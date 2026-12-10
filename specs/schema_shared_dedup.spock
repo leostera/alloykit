@@ -12,16 +12,33 @@ const KEY_INCLUDES_NON_STRICT: Bool;
 const KEY_ENCODES_CYCLE_BACKREF: Bool;
 const STAGE_HELPER_BEFORE_EMIT: Bool;
 
-type NodeTag = | ObjA | CyclicNode
-type SchemaSpec = { tag: NodeTag, non_strict: Bool, cycle_depth: 0..=2 }
+type NodeTag =
+    | ObjA
+    | CyclicNode
+
+struct SchemaSpec {
+    tag: NodeTag,
+    non_strict: Bool,
+    cycle_depth: 0..=2,
+}
+
 type SchemaPair =
     | SharedIsomorphicStrict
     | StrictThenNonStrictSameObj
     | DistinctCycleDepths
     | HelperFailsHalfway
 
-type Payload = | OnlyA | AWithExtraB | Depth1Cycle | Depth2Cycle
-type Phase = | EmitS0 | EmitS1 | Validate | Done
+type Payload =
+    | OnlyA
+    | AWithExtraB
+    | Depth1Cycle
+    | Depth2Cycle
+
+type Phase =
+    | EmitS0
+    | EmitS1
+    | Validate
+    | Done
 
 struct CanonKey {
     tag: NodeTag,
@@ -29,24 +46,24 @@ struct CanonKey {
     cycle_key: 0..=2,
 }
 
-fn compute_key(spec: SchemaSpec) -> CanonKey {
+fn compute_key(s: SchemaSpec) -> CanonKey {
     CanonKey {
-        tag: spec.tag,
-        strict_key: if KEY_INCLUDES_NON_STRICT { spec.non_strict } else { false },
-        cycle_key: if KEY_ENCODES_CYCLE_BACKREF { spec.cycle_depth } else { 0 },
+        tag: s.tag,
+        strict_key: if KEY_INCLUDES_NON_STRICT { s.non_strict } else { false },
+        cycle_key: if KEY_ENCODES_CYCLE_BACKREF { s.cycle_depth } else { 0 },
     }
 }
 
-fn eval_validator(spec: SchemaSpec, p: Payload) -> Bool {
-    match spec.tag {
+fn eval_validator(s: SchemaSpec, p: Payload) -> Bool {
+    match s.tag {
         ObjA => match p {
             OnlyA => true,
-            AWithExtraB => spec.non_strict,
+            AWithExtraB => s.non_strict,
             _ => false,
         },
         CyclicNode => match p {
-            Depth1Cycle => spec.cycle_depth == 1,
-            Depth2Cycle => spec.cycle_depth == 2,
+            Depth1Cycle => s.cycle_depth == 1,
+            Depth2Cycle => s.cycle_depth == 2,
             _ => false,
         },
     }
@@ -54,19 +71,19 @@ fn eval_validator(spec: SchemaSpec, p: Payload) -> Bool {
 
 fn s0_spec_for(pair: SchemaPair) -> SchemaSpec {
     match pair {
-        SharedIsomorphicStrict => { tag: ObjA, non_strict: false, cycle_depth: 0 },
-        StrictThenNonStrictSameObj => { tag: ObjA, non_strict: false, cycle_depth: 0 },
-        DistinctCycleDepths => { tag: CyclicNode, non_strict: false, cycle_depth: 1 },
-        HelperFailsHalfway => { tag: ObjA, non_strict: false, cycle_depth: 0 },
+        SharedIsomorphicStrict => SchemaSpec { tag: ObjA, non_strict: false, cycle_depth: 0 },
+        StrictThenNonStrictSameObj => SchemaSpec { tag: ObjA, non_strict: false, cycle_depth: 0 },
+        DistinctCycleDepths => SchemaSpec { tag: CyclicNode, non_strict: false, cycle_depth: 1 },
+        HelperFailsHalfway => SchemaSpec { tag: ObjA, non_strict: false, cycle_depth: 0 },
     }
 }
 
 fn s1_spec_for(pair: SchemaPair) -> SchemaSpec {
     match pair {
-        SharedIsomorphicStrict => { tag: ObjA, non_strict: false, cycle_depth: 0 },
-        StrictThenNonStrictSameObj => { tag: ObjA, non_strict: true, cycle_depth: 0 },
-        DistinctCycleDepths => { tag: CyclicNode, non_strict: false, cycle_depth: 2 },
-        HelperFailsHalfway => { tag: ObjA, non_strict: false, cycle_depth: 0 },
+        SharedIsomorphicStrict => SchemaSpec { tag: ObjA, non_strict: false, cycle_depth: 0 },
+        StrictThenNonStrictSameObj => SchemaSpec { tag: ObjA, non_strict: true, cycle_depth: 0 },
+        DistinctCycleDepths => SchemaSpec { tag: CyclicNode, non_strict: false, cycle_depth: 2 },
+        HelperFailsHalfway => SchemaSpec { tag: ObjA, non_strict: false, cycle_depth: 0 },
     }
 }
 
@@ -84,7 +101,8 @@ struct State {
 
 impl State {
     action init() -> State {
-        any p: SchemaPair, pay: Payload {
+        any p: SchemaPair,
+        pay: Payload {
             State {
                 pair: p,
                 payload: pay,
@@ -92,7 +110,7 @@ impl State {
                 registry: {},
                 dead_reg_entries: 0,
                 s1_reused: false,
-                s1_resolved: { tag: ObjA, non_strict: false, cycle_depth: 0 },
+                s1_resolved: SchemaSpec { tag: ObjA, non_strict: false, cycle_depth: 0 },
                 nat_ok: false,
                 cmp_ok: false,
             }
@@ -106,7 +124,10 @@ impl State {
         if self.pair == HelperFailsHalfway {
             // Helper site 0 compiles, then site 1 fails -> staged rollback leaves registry untouched!
             if STAGE_HELPER_BEFORE_EMIT {
-                Self { ..self, phase: EmitS1 }
+                Self {
+                    ..self,
+                    phase: EmitS1,
+                }
             } else {
                 Self {
                     ..self,
@@ -180,7 +201,10 @@ model fixed {
     const STAGE_HELPER_BEFORE_EMIT = true;
     init = State::init;
     next = State::next;
-    invariants = [State::obs_equiv_and_zero_leaks, State::deduplicates_isomorphic_subschemas];
+    invariants = [
+        State::obs_equiv_and_zero_leaks,
+        State::deduplicates_isomorphic_subschemas,
+    ];
     terminal = State::is_done;
 }
 

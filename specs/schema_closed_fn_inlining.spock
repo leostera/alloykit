@@ -46,7 +46,7 @@ fn eval_in_env(
         EvalDynamic => if is_aot_csp { CspCrash } else { Val(1) },
         IncCounterDefault => match frozen_default {
             Some(c) => Val(c),
-            None => Val((counter + 1).to_int()),
+            None => Val(counter + 1),
         },
         MismatchedWrapHelper =>
             if uniform_wrapper {

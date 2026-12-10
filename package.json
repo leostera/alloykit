@@ -10,7 +10,7 @@
     "clean": "tsc -b --clean tsconfig.build.json",
     "check": "tsc --noEmit",
     "lint": "semguard check",
-    "specs": "spock test specs/",
+    "specs": "spock check specs/",
     "formal": "cd formal && lake build",
     "test": "bun test test/",
     "bench:workerd": "bun bench/multi-runtime.ts",

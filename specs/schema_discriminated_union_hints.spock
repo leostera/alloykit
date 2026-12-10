@@ -54,6 +54,24 @@ fn eval_native_union(shape: UnionShape, input: Option<JsObj>) -> EvalOut {
     }
 }
 
+fn eval_switch_obj(shape: UnionShape, o: JsObj) -> EvalOut {
+    // JS property read v.tag yields TagUndef when !o.has_tag!
+    let read_tag = if o.has_tag { o.tag_val } else { TagUndef };
+    match read_tag {
+        TagA =>
+            if shape == MutatingTagField && o.pay == Pay1 {
+                OkTag(1)
+            } else {
+                eval_branch1(shape, o)
+            },
+        TagB => eval_branch2(shape, o),
+        TagUndef => {
+            let key_ok = if CHECK_IN_BEFORE_UNDEF_TAG { o.has_tag } else { true };
+            if shape == HasUndefinedTagCase && key_ok && o.pay == Pay1 { OkTag(1) } else { Fail }
+        },
+    }
+}
+
 // Compiled switch(v.tag) dispatch with knownDisc optimization
 fn eval_compiled_union(shape: UnionShape, input: Option<JsObj>) -> EvalOut {
     let allow_switch =
@@ -64,28 +82,7 @@ fn eval_compiled_union(shape: UnionShape, input: Option<JsObj>) -> EvalOut {
     } else {
         match input {
             None => if CHECK_OBJECT_BEFORE_SWITCH { Fail } else { TypeCrash },
-            Some(o) => {
-                // JS property read v.tag yields TagUndef when !o.has_tag!
-                let read_tag = if o.has_tag { o.tag_val } else { TagUndef };
-                match read_tag {
-                    TagA =>
-                        // switch jumps ONLY to branch 1 (never falls through to branch 2!);
-                        // if knownDisc skipped tag transform, MutatingTagField returns raw OkTag(1) instead of OkTag(2)!
-                        if shape == MutatingTagField && o.pay == Pay1 {
-                            OkTag(1)
-                        } else {
-                            eval_branch1(shape, o)
-                        },
-                    TagB => eval_branch2(shape, o),
-                    TagUndef =>
-                        if shape == HasUndefinedTagCase {
-                            let key_ok = if CHECK_IN_BEFORE_UNDEF_TAG { o.has_tag } else { true };
-                            if key_ok && o.pay == Pay1 { OkTag(1) } else { Fail }
-                        } else {
-                            Fail
-                        },
-                }
-            },
+            Some(o) => eval_switch_obj(shape, o),
         }
     }
 }
