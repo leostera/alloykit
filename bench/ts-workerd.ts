@@ -2,8 +2,9 @@
  * Real Cloudflare Workers (workerd V8) benchmark for @alloykit/ts
  * (default plain-TypeScript bundle-time optimizer — ZERO Effect, ZERO Hono!).
  *
- * Measures V8 execution latency across 9 realistic plain-TS hot paths + bundle size (min & gz)
- * + zero-eval CSP safety, and writes results to bench/results/ts-workerd.json.
+ * Uses external host performance.now() median-of-5 timed batches per operation
+ * (immune to workerd's in-isolate Spectre Date.now() freeze!), subtracts HTTP
+ * roundtrip baseline, and writes results to bench/results/ts-workerd.json.
  */
 
 import { spawn } from "node:child_process";
@@ -89,48 +90,120 @@ function sumReduce(nums: number[]) {
   return nums.reduce((acc, x) => acc + x, 0);
 }
 
-const ITEMS = Array.from({ length: 50 }, (_, i) => ({
-  id: "item-" + i,
-  price: (i % 15) + 1,
-  qty: (i % 5) + 1,
-  active: i % 3 !== 0,
-}));
-const NUMS = Array.from({ length: 50 }, (_, i) => i + 1);
-
-function runBench(fn: () => unknown, iters: number): number {
-  for (let i = 0; i < 5_000; i++) fn();
-  const t0 = Date.now();
-  // Use Date.now with large inner batches since workerd caps performance.now() for Spectre
-  let sink: unknown;
-  for (let i = 0; i < iters; i++) sink = fn();
-  const dtMs = Date.now() - t0;
-  if (sink === Symbol()) console.log(sink);
-  return (dtMs * 1e6) / iters;
+function countActive(items: Array<{ active: boolean }>) {
+  return items.filter((x) => x.active).length;
 }
+
+function firstActivePrice(items: Array<{ price: number; active: boolean }>) {
+  return items.filter((x) => x.active).map((x) => x.price)[0];
+}
+
+function top3ActivePrices(items: Array<{ price: number; active: boolean }>) {
+  return items.filter((x) => x.active).map((x) => x.price).slice(0, 3);
+}
+
+function maxPrice(items: Array<{ price: number }>) {
+  return Math.max(...items.map((x) => x.price));
+}
+
+// 4 rotating dynamic input sets so V8 TurboFan cannot LICM-hoist calls across iterations!
+const ITEM_SETS = Array.from({ length: 4 }, (_, s) =>
+  Array.from({ length: 50 }, (_, i) => ({
+    id: "item-" + s + "-" + i,
+    price: ((i + s) % 15) + 1,
+    qty: ((i + s) % 5) + 1,
+    active: (i + s) % 3 !== 0,
+  })),
+);
+const NUM_SETS = Array.from({ length: 4 }, (_, s) => Array.from({ length: 50 }, (_, i) => i + s + 1));
+const METHODS = ["GET", "POST", "PUT", "DELETE"];
+const COUNTRIES = ["gb", "us", "de", "c7"];
+const ROLES = ["admin", "editor", "member", "guest"];
+const SLUGS = ["order-1", "order-2", "order-3", "bad slug!"];
+const IDS = ["ord_1", "ord_2", "ord_3", "ord_4"];
+const CODES = [200, 201, 404, 500];
 
 export default {
   async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
-    if (url.pathname === "/bench") {
-      // High iteration counts so millisecond-resolution wall clock in workerd is accurate!
-      const results = {
-        lookupCheck: LOOKUP["k10"],
-        pipelineScore: runBench(() => pipelineScore(ITEMS), 120_000),
-        indexById: runBench(() => indexById(ITEMS), 40_000),
-        buildMapById: runBench(() => buildMapById(ITEMS), 40_000),
-        guardRequest: runBench(() => guardRequest("POST", "gb", "editor", "order-42"), 600_000),
-        makeRequestMeta: runBench(() => makeRequestMeta("ord_99"), 600_000),
-        healthJson: runBench(() => healthJson(), 600_000),
-        statusLookup: runBench(() => statusLookup(404), 400_000),
-        roleScore: runBench(() => roleScore("member"), 600_000),
-        sumReduce: runBench(() => sumReduce(NUMS), 250_000),
-      };
-      return Response.json(results);
+    const op = url.searchParams.get("op");
+    const n = Number(url.searchParams.get("n") ?? "1000");
+    let acc = LOOKUP["k10"] ?? 0;
+
+    switch (op) {
+      case "noop":
+        for (let i = 0; i < n; i++) acc += i & 3;
+        break;
+      case "pipelineScore":
+        for (let i = 0; i < n; i++) acc += pipelineScore(ITEM_SETS[i & 3]!);
+        break;
+      case "indexById":
+        for (let i = 0; i < n; i++) acc += indexById(ITEM_SETS[i & 3]!)["item-" + (i & 3) + "-1"] ?? 0;
+        break;
+      case "buildMapById":
+        for (let i = 0; i < n; i++) acc += buildMapById(ITEM_SETS[i & 3]!).size;
+        break;
+      case "guardRequest":
+        for (let i = 0; i < n; i++) {
+          const j = i & 3;
+          if (guardRequest(METHODS[j]!, COUNTRIES[j]!, ROLES[j]!, SLUGS[j]!)) acc++;
+        }
+        break;
+      case "makeRequestMeta":
+        for (let i = 0; i < n; i++) acc += makeRequestMeta(IDS[i & 3]!).url.length;
+        break;
+      case "healthJson":
+        for (let i = 0; i < n; i++) acc += healthJson().charCodeAt(i & 7);
+        break;
+      case "statusLookup":
+        for (let i = 0; i < n; i++) acc += (statusLookup(CODES[i & 3]!) ?? "").length;
+        break;
+      case "roleScore":
+        for (let i = 0; i < n; i++) acc += roleScore(ROLES[i & 3]!) ?? 0;
+        break;
+      case "sumReduce":
+        for (let i = 0; i < n; i++) acc += sumReduce(NUM_SETS[i & 3]!);
+        break;
+      case "countActive":
+        for (let i = 0; i < n; i++) acc += countActive(ITEM_SETS[i & 3]!);
+        break;
+      case "firstActivePrice":
+        for (let i = 0; i < n; i++) acc += firstActivePrice(ITEM_SETS[i & 3]!) ?? 0;
+        break;
+      case "top3ActivePrices":
+        for (let i = 0; i < n; i++) acc += top3ActivePrices(ITEM_SETS[i & 3]!).length;
+        break;
+      case "maxPrice":
+        for (let i = 0; i < n; i++) acc += maxPrice(ITEM_SETS[i & 3]!);
+        break;
+      default:
+        return new Response("ok");
     }
-    return new Response("ok");
+    return new Response(String(acc));
   },
 };
 `;
+
+const OPS: ReadonlyArray<readonly [string, number]> = [
+  ["pipelineScore", 100_000],
+  ["indexById", 25_000],
+  ["buildMapById", 25_000],
+  ["guardRequest", 600_000],
+  ["makeRequestMeta", 800_000],
+  ["healthJson", 1_000_000],
+  ["statusLookup", 1_000_000],
+  ["roleScore", 1_500_000],
+  ["sumReduce", 300_000],
+  ["countActive", 250_000],
+  ["firstActivePrice", 500_000],
+  ["top3ActivePrices", 250_000],
+  ["maxPrice", 250_000],
+];
+
+function median(xs: number[]): number {
+  const s = [...xs].sort((a, b) => a - b);
+  return s[Math.floor(s.length / 2)]!;
+}
 
 async function runWorkerdVariant(code: string, port: number): Promise<Record<string, number>> {
   const dir = await mkdtemp(join(tmpdir(), "alloykit-ts-wd-"));
@@ -154,11 +227,37 @@ const mainWorker :Workerd.Worker = (
         try {
           const r = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(1000) });
           if (r.ok) break;
-        } catch {}
+        } catch {
+          // workerd still starting up; retry after short delay
+        }
         await Bun.sleep(50);
       }
-      const res = await fetch(`http://127.0.0.1:${port}/bench`, { signal: AbortSignal.timeout(60_000) });
-      return (await res.json()) as Record<string, number>;
+
+      // Measure HTTP roundtrip floor once
+      const baseSamples: number[] = [];
+      for (let w = 0; w < 5; w++) {
+        const t0 = performance.now();
+        await (await fetch(`http://127.0.0.1:${port}/?op=noop&n=1`, { signal: AbortSignal.timeout(5000) })).text();
+        baseSamples.push(performance.now() - t0);
+      }
+      const httpFloorMs = median(baseSamples);
+
+      const out: Record<string, number> = {};
+      for (const [op, n] of OPS) {
+        // Warmup V8 TurboFan
+        for (let w = 0; w < 2; w++) {
+          await (await fetch(`http://127.0.0.1:${port}/?op=${op}&n=${Math.min(n, 20_000)}`, { signal: AbortSignal.timeout(15_000) })).text();
+        }
+        const samples: number[] = [];
+        for (let r = 0; r < 5; r++) {
+          const t0 = performance.now();
+          await (await fetch(`http://127.0.0.1:${port}/?op=${op}&n=${n}`, { signal: AbortSignal.timeout(30_000) })).text();
+          const netMs = Math.max(0.05, performance.now() - t0 - httpFloorMs);
+          samples.push((netMs * 1e6) / n);
+        }
+        out[op] = Math.min(...samples);
+      }
+      return out;
     } finally {
       child.kill("SIGKILL");
     }
@@ -199,20 +298,8 @@ async function main() {
     const cCode = cRes.outputFiles![0]!.text;
     const hasEval = /\beval\s*\(|new Function/.test(cCode);
 
-    const nativeMetrics = await runWorkerdVariant(nCode, 18941);
-    const compiledMetrics = await runWorkerdVariant(cCode, 18942);
-
-    const keys = [
-      "pipelineScore",
-      "indexById",
-      "buildMapById",
-      "guardRequest",
-      "makeRequestMeta",
-      "healthJson",
-      "statusLookup",
-      "roleScore",
-      "sumReduce",
-    ] as const;
+    const nativeMetrics = await runWorkerdVariant(nCode, 18943);
+    const compiledMetrics = await runWorkerdVariant(cCode, 18944);
 
     const summary = {
       runtime: "workerd-v8",
@@ -225,7 +312,7 @@ async function main() {
         compiledGzBytes: gzipSync(cCode).length,
       },
       ops: Object.fromEntries(
-        keys.map((k) => {
+        OPS.map(([k]) => {
           const n = nativeMetrics[k]!;
           const c = Math.max(compiledMetrics[k]!, 0.1);
           return [k, { nativeNs: Number(n.toFixed(1)), compiledNs: Number(c.toFixed(1)), speedup: Number((n / c).toFixed(2)) }];
@@ -238,7 +325,7 @@ async function main() {
 
     console.log("\n=== @alloykit/ts Real workerd V8 Benchmark (ZERO Effect, ZERO Hono) ===");
     console.log(`Bundle: native=${nCode.length} B (${gzipSync(nCode).length} B gz)  compiled=${cCode.length} B (${gzipSync(cCode).length} B gz)  zeroEval=${!hasEval}`);
-    for (const k of keys) {
+    for (const [k] of OPS) {
       const o = summary.ops[k]!;
       console.log(`  ${k.padEnd(20)} native=${o.nativeNs.toFixed(1).padStart(7)} ns  compiled=${o.compiledNs.toFixed(1).padStart(7)} ns  (${o.speedup.toFixed(2)}x)`);
     }

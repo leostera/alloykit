@@ -1,58 +1,78 @@
 {
   "runtime": "workerd-v8",
-  "timestamp": "2026-12-10T05:19:58.464Z",
+  "timestamp": "2026-12-10T05:26:10.177Z",
   "zeroEval": true,
   "bundle": {
-    "nativeMinBytes": 1921,
-    "compiledMinBytes": 2041,
-    "nativeGzBytes": 1039,
-    "compiledGzBytes": 948
+    "nativeMinBytes": 2932,
+    "compiledMinBytes": 3949,
+    "nativeGzBytes": 1270,
+    "compiledGzBytes": 1432
   },
   "ops": {
     "pipelineScore": {
-      "nativeNs": 10733.3,
-      "compiledNs": 191.7,
-      "speedup": 56
+      "nativeNs": 565.3,
+      "compiledNs": 155.6,
+      "speedup": 3.63
     },
     "indexById": {
-      "nativeNs": 30050,
-      "compiledNs": 8650,
-      "speedup": 3.47
+      "nativeNs": 4169.8,
+      "compiledNs": 1792.9,
+      "speedup": 2.33
     },
     "buildMapById": {
-      "nativeNs": 10775,
-      "compiledNs": 7125,
-      "speedup": 1.51
+      "nativeNs": 3492.2,
+      "compiledNs": 1223.5,
+      "speedup": 2.85
     },
     "guardRequest": {
-      "nativeNs": 1051.7,
-      "compiledNs": 278.3,
-      "speedup": 3.78
+      "nativeNs": 244.8,
+      "compiledNs": 79.3,
+      "speedup": 3.09
     },
     "makeRequestMeta": {
-      "nativeNs": 348.3,
-      "compiledNs": 26.7,
-      "speedup": 13.06
+      "nativeNs": 98.2,
+      "compiledNs": 45.7,
+      "speedup": 2.15
     },
     "healthJson": {
-      "nativeNs": 475,
-      "compiledNs": 150,
-      "speedup": 3.17
+      "nativeNs": 198.5,
+      "compiledNs": 25.1,
+      "speedup": 7.91
     },
     "statusLookup": {
-      "nativeNs": 1230,
-      "compiledNs": 20,
-      "speedup": 61.5
+      "nativeNs": 310.4,
+      "compiledNs": 5.2,
+      "speedup": 59.58
     },
     "roleScore": {
-      "nativeNs": 21.7,
-      "compiledNs": 16.7,
-      "speedup": 1.3
+      "nativeNs": 17.9,
+      "compiledNs": 5.6,
+      "speedup": 3.18
     },
     "sumReduce": {
-      "nativeNs": 804,
-      "compiledNs": 124,
-      "speedup": 6.48
+      "nativeNs": 80.3,
+      "compiledNs": 30,
+      "speedup": 2.68
+    },
+    "countActive": {
+      "nativeNs": 208.6,
+      "compiledNs": 102.7,
+      "speedup": 2.03
+    },
+    "firstActivePrice": {
+      "nativeNs": 265.8,
+      "compiledNs": 15.8,
+      "speedup": 16.85
+    },
+    "top3ActivePrices": {
+      "nativeNs": 300.2,
+      "compiledNs": 31.8,
+      "speedup": 9.45
+    },
+    "maxPrice": {
+      "nativeNs": 289.2,
+      "compiledNs": 72.5,
+      "speedup": 3.99
     }
   }
 }

@@ -29,6 +29,10 @@ export type PipelineTerminal =
   | { readonly kind: "find"; readonly param: string; readonly bodyExpr: string }
   | { readonly kind: "findIndex"; readonly param: string; readonly bodyExpr: string }
   | { readonly kind: "join"; readonly sepExpr: string }
+  | { readonly kind: "count" }
+  | { readonly kind: "first" }
+  | { readonly kind: "take"; readonly limit: number }
+  | { readonly kind: "mathExtreme"; readonly op: "max" | "min" }
   | { readonly kind: "toSet" }
   | {
       readonly kind: "toMap";
@@ -201,6 +205,47 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number): string {
       break;
     }
 
+    case "count":
+      prologue.push(`let ${outVar} = 0;`);
+      leafEmitter = () => [`${outVar}++;`];
+      epilogue.push(`return ${outVar};`);
+      break;
+
+    case "first":
+      leafEmitter = (v) => [`return ${v};`];
+      epilogue.push(`return undefined;`);
+      break;
+
+    case "take": {
+      const lim = ir.terminal.limit;
+      if (lim === 0) {
+        // Still validate Array.isArray via wrapper, then immediately return []
+        prologue.push(`return [];`);
+        leafEmitter = () => [];
+      } else {
+        prologue.push(`const ${outVar} = [];`);
+        leafEmitter = (v) => [`${outVar}.push(${v}); if (${outVar}.length >= ${lim}) return ${outVar};`];
+        epilogue.push(`return ${outVar};`);
+      }
+      break;
+    }
+
+    case "mathExtreme": {
+      const isMax = ir.terminal.op === "max";
+      const numVar = `__ak_num${id}`;
+      prologue.push(`let ${outVar} = ${isMax ? "-Infinity" : "Infinity"};`);
+      const cmp = isMax
+        ? `${numVar} > ${outVar} || (${numVar} === 0 && ${outVar} === 0 && Object.is(${numVar}, 0))`
+        : `${numVar} < ${outVar} || (${numVar} === 0 && ${outVar} === 0 && Object.is(${numVar}, -0))`;
+      leafEmitter = (v) => [
+        `const ${numVar} = +${v};`,
+        `if (Number.isNaN(${numVar})) return NaN;`,
+        `if (${cmp}) ${outVar} = ${numVar};`,
+      ];
+      epilogue.push(`return ${outVar};`);
+      break;
+    }
+
     case "toSet":
       prologue.push(`const ${outVar} = new Set();`);
       leafEmitter = (v) => [`${outVar}.add(${v});`];
@@ -243,7 +288,9 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number): string {
     `const ${valVar} = ${arrVar}[${idxVar}];`,
     ...(ir.terminal.kind === "join" && !hasFilterOrFlatMap
       ? [`if (${valVar} === undefined && !(${idxVar} in ${arrVar})) { if (${firstVar}) { ${firstVar} = false; } else { ${outVar} += __ak_sep${id}; } continue; }`]
-      : [`if (${valVar} === undefined && !(${idxVar} in ${arrVar})) continue;`]),
+      : ir.terminal.kind === "mathExtreme" && !hasFilterOrFlatMap
+        ? [`if (${valVar} === undefined && !(${idxVar} in ${arrVar})) return NaN;`]
+        : [`if (${valVar} === undefined && !(${idxVar} in ${arrVar})) continue;`]),
     ...innerLoop,
     `}`,
     ...epilogue,
@@ -304,6 +351,27 @@ export function emitStaticMapGetUnroll(
   for (const [kLit, vLit] of pairs) {
     const cmp = kLit === "NaN" ? `Number.isNaN(${kv})` : `${kv} === ${kLit}`;
     expr = `${cmp} ? ${vLit} : ${expr}`;
+  }
+  return keyIsSimpleIdent ? `(${expr})` : `(((${kv}) => (${expr}))(${keyExpr}))`;
+}
+
+/**
+ * Emit an unrolled fast-path for small (<= 8 entries) primitive-valued inline object
+ * lookups `({ a: 1, b: 2 })[k]`, falling back to hoisted `tblVar[k]` on miss so
+ * prototype keys (`toString`), Symbols, and numeric key coercion remain 100% spec-exact!
+ */
+export function emitStaticObjLookupFastPath(
+  entries: ReadonlyArray<readonly [string, string]>,
+  tblVar: string,
+  keyExpr: string,
+  keyIsSimpleIdent: boolean,
+  id: number,
+): string {
+  const kv = keyIsSimpleIdent ? keyExpr : `__ak_ok${id}`;
+  let expr = `${tblVar}[${kv}]`;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const [kLit, vLit] = entries[i]!;
+    expr = `${kv} === ${kLit} ? ${vLit} : ${expr}`;
   }
   return keyIsSimpleIdent ? `(${expr})` : `(((${kv}) => (${expr}))(${keyExpr}))`;
 }

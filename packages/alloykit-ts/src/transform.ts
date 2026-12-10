@@ -23,6 +23,7 @@
  *      + pure curried factory specialization
  */
 
+import { readFileSync } from "node:fs";
 import ts from "typescript";
 import {
   applyTextEdits,
@@ -39,6 +40,7 @@ import {
   emitFusedPipeline,
   emitStaticIncludesUnroll,
   emitStaticMapGetUnroll,
+  emitStaticObjLookupFastPath,
   serializeComptimeValue,
   type ArrayPipelineIR,
   type PipelineStage,
@@ -48,6 +50,7 @@ import {
   collectImmutableConsts,
   evalStaticExpr,
   isFlatPrimitiveContainer,
+  resolveRelativeTsModule,
   staticConstToLiteral,
   type StaticConstValue,
 } from "./const-eval.js";
@@ -382,7 +385,7 @@ function matchArrayPipeline(
   sf: ts.SourceFile,
   source: string,
   minStages: number,
-  containerKind?: "toSet" | "toMap" | "toObject",
+  customTerminal?: PipelineTerminal,
   outerWrapExpr?: { readonly prefix: string; readonly suffix: string },
 ): ArrayPipelineIR | null {
   const chain: Array<{ readonly method: string; readonly call: ts.CallExpression }> = [];
@@ -405,7 +408,8 @@ function matchArrayPipeline(
   chain.reverse();
 
   const stages: PipelineStage[] = [];
-  let terminal: PipelineTerminal = containerKind ? { kind: containerKind } : { kind: "collect" };
+  let terminal: PipelineTerminal = customTerminal ?? { kind: "collect" };
+  const containerKind = customTerminal?.kind;
 
   for (let i = 0; i < chain.length; i++) {
     const step = chain[i]!;
@@ -472,7 +476,7 @@ function matchArrayPipeline(
       continue;
     }
 
-    if (!isLast || containerKind) return null;
+    if (!isLast || customTerminal) return null;
 
     if (step.method === "reduce") {
       if (args.length !== 2) return null;
@@ -619,9 +623,13 @@ interface PureInlineHelper {
   readonly name: string;
   readonly params: ReadonlyArray<string>;
   readonly bodyExpr: ts.Expression;
+  readonly bodySource: string;
+  readonly bodySf: ts.SourceFile;
   readonly paramUses: ReadonlyMap<string, number>;
   readonly freeVars: ReadonlySet<string>;
 }
+
+const ALLOWED_CLOSED_GLOBALS = new Set(["Math", "Number", "String", "Boolean", "Infinity", "NaN", "undefined"]);
 
 function collectFreeVars(node: ts.Node, bound: ReadonlySet<string>): Set<string> {
   const free = new Set<string>();
@@ -641,10 +649,12 @@ function collectFreeVars(node: ts.Node, bound: ReadonlySet<string>): Set<string>
 /**
  * Collect top-level non-exported pure curried factories AND pure small inlineable helpers.
  */
-function collectPureHelpers(sf: ts.SourceFile, source: string): {
+function collectPureHelpers(sf: ts.SourceFile, source: string, filePath?: string): {
   readonly factories: Map<string, PureCurriedFactory>;
   readonly inlinables: Map<string, PureInlineHelper>;
+  readonly importedHelperModules: Set<string>;
 } {
+  const importedHelperModules = new Set<string>();
   const factories = new Map<string, PureCurriedFactory>();
   const inlinables = new Map<string, PureInlineHelper>();
 
@@ -692,6 +702,8 @@ function collectPureHelpers(sf: ts.SourceFile, source: string): {
       name,
       params,
       bodyExpr,
+      bodySource: source,
+      bodySf: sf,
       paramUses: countParamUses(bodyExpr, params),
       freeVars: collectFreeVars(bodyExpr, new Set(params)),
     });
@@ -711,8 +723,75 @@ function collectPureHelpers(sf: ts.SourceFile, source: string): {
       }
     }
   }
-  void source;
-  return { factories, inlinables };
+  // Cross-file closed pure small-function inlining from relative imports (./utils.ts, etc.)
+  // Strict soundness: ONLY exported helpers whose freeVars are a subset of ALLOWED_CLOSED_GLOBALS!
+  if (filePath) {
+    for (const stmt of sf.statements) {
+      if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+      const clause = stmt.importClause;
+      if (!clause || clause.isTypeOnly || !clause.namedBindings || !ts.isNamedImports(clause.namedBindings)) continue;
+      const resolved = resolveRelativeTsModule(filePath, stmt.moduleSpecifier.text);
+      if (!resolved) continue;
+      let extSrc: string;
+      try {
+        extSrc = readFileSync(resolved, "utf8");
+      } catch {
+        continue;
+      }
+      const extSf = ts.createSourceFile(resolved, extSrc, ts.ScriptTarget.Latest, true);
+      const extHelpers = new Map<string, PureInlineHelper>();
+      const registerExported = (expName: string, fn: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration) => {
+        if (fn.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return;
+        if (fn.asteriskToken) return;
+        const params: string[] = [];
+        for (const p of fn.parameters) {
+          if (p.dotDotDotToken || p.initializer || !ts.isIdentifier(p.name)) return;
+          params.push(p.name.text);
+        }
+        const bodyExpr = extractSingleReturnBody(fn);
+        if (!bodyExpr || !isStaticallyPureExpr(bodyExpr)) return;
+        if (bodyExpr.getEnd() - bodyExpr.getStart(extSf) > 180) return;
+        const freeVars = collectFreeVars(bodyExpr, new Set(params));
+        for (const fv of freeVars) {
+          if (!ALLOWED_CLOSED_GLOBALS.has(fv)) return; // Reject module-private captures!
+        }
+        extHelpers.set(expName, {
+          name: expName,
+          params,
+          bodyExpr,
+          bodySource: extSrc,
+          bodySf: extSf,
+          paramUses: countParamUses(bodyExpr, params),
+          freeVars,
+        });
+      };
+      for (const estmt of extSf.statements) {
+        if (!isExportedStatement(estmt)) continue;
+        if (ts.isFunctionDeclaration(estmt) && estmt.name) {
+          registerExported(estmt.name.text, estmt);
+        } else if (ts.isVariableStatement(estmt) && (estmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
+          for (const d of estmt.declarationList.declarations) {
+            if (!ts.isIdentifier(d.name) || !d.initializer) continue;
+            const init = unwrapParens(d.initializer);
+            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+              registerExported(d.name.text, init);
+            }
+          }
+        }
+      }
+      let anyImported = false;
+      for (const el of clause.namedBindings.elements) {
+        if (el.isTypeOnly) continue;
+        const orig = el.propertyName ? el.propertyName.text : el.name.text;
+        const h = extHelpers.get(orig);
+        if (!h) continue;
+        inlinables.set(el.name.text, { ...h, name: el.name.text });
+        anyImported = true;
+      }
+      if (anyImported) importedHelperModules.add(stmt.moduleSpecifier.text);
+    }
+  }
+  return { factories, inlinables, importedHelperModules };
 }
 
 /** Syntactically guaranteed to return a real JS Array (safe to omit Array.isArray guard & fallback!). */
@@ -793,7 +872,7 @@ function extractStaticPrimitiveObject(
   expr: ts.Expression,
   constEnv: ReadonlyMap<string, StaticConstValue>,
   shadowed: ReadonlySet<string>,
-): string | null {
+): { readonly literal: string; readonly entries: Array<readonly [string, string]> } | null {
   let u = expr;
   while (ts.isParenthesizedExpression(u) || ts.isAsExpression(u) || ts.isSatisfiesExpression(u)) {
     u = u.expression;
@@ -801,10 +880,12 @@ function extractStaticPrimitiveObject(
   if (!ts.isObjectLiteralExpression(u) || u.properties.length < 2) return null;
   const v = evalStaticExpr(u, constEnv, shadowed);
   if (!v || v.kind !== "obj") return null;
-  for (const val of v.props.values()) {
+  const entries: Array<readonly [string, string]> = [];
+  for (const [k, val] of v.props) {
     if (val.kind !== "prim") return null;
+    entries.push([JSON.stringify(k), staticConstToLiteral(val)]);
   }
-  return staticConstToLiteral(v);
+  return { literal: staticConstToLiteral(v), entries };
 }
 
 /**
@@ -1070,7 +1151,7 @@ async function runTsPass(
   }
 
   const { env: constEnv, importedModules: constImportedModules } = collectImmutableConsts(sf, filePath);
-  const { factories, inlinables } = collectPureHelpers(sf, source);
+  const { factories, inlinables, importedHelperModules } = collectPureHelpers(sf, source, filePath);
 
   const edits: TextEdit[] = [];
   const hoistedDecls: string[] = [];
@@ -1179,11 +1260,39 @@ async function runTsPass(
       }
     }
 
-    // 0d. Static inline lookup object hoisting: `({ a: 1, b: 2 })[k]` -> hoisted module-level table!
+    // 0d. Fused `xs.filter(p).length` -> zero-alloc count loop!
+    if (
+      ts.isPropertyAccessExpression(node) &&
+      node.name.text === "length" &&
+      ts.isCallExpression(unwrapParens(node.expression))
+    ) {
+      const innerCall = unwrapParens(node.expression) as ts.CallExpression;
+      const pipeIr = matchArrayPipeline(innerCall, sf, source, 1, { kind: "count" }, { prefix: "", suffix: ".length" });
+      if (pipeIr && pipeIr.stages.some((s) => s.kind === "filter" || s.kind === "flatMap")) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:fusedFilterLength" });
+        return;
+      }
+    }
+
+    // 0e. Fused `xs.filter(p).map(f)[0]` -> short-circuiting first-match loop!
+    //     AND static inline lookup object hoisting: `({ a: 1, b: 2 })[k]` -> hoisted module-level table!
     if (
       ts.isElementAccessExpression(node) &&
       !(ts.isBinaryExpression(node.parent) && node.parent.left === node && node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken)
     ) {
+      const idxVal = evalStaticExpr(node.argumentExpression, localConsts, shadowed);
+      if (idxVal && idxVal.kind === "prim" && idxVal.value === 0 && ts.isCallExpression(unwrapParens(node.expression))) {
+        const innerCall = unwrapParens(node.expression) as ts.CallExpression;
+        const pipeIr = matchArrayPipeline(innerCall, sf, source, 1, { kind: "first" }, { prefix: "", suffix: "[0]" });
+        if (pipeIr && pipeIr.stages.some((s) => s.kind === "filter" || s.kind === "flatMap")) {
+          edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
+          sites++;
+          options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:fusedFirst" });
+          return;
+        }
+      }
       const foldedRead = evalStaticExpr(node, localConsts, shadowed);
       if (foldedRead && foldedRead.kind === "prim") {
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: staticConstToLiteral(foldedRead) });
@@ -1191,12 +1300,17 @@ async function runTsPass(
         options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:constFold" });
         return;
       }
-      const primObjLit = extractStaticPrimitiveObject(node.expression, localConsts, shadowed);
-      if (primObjLit !== null) {
-        const tblVar = `__ak_tbl${uid++}`;
-        hoistedDecls.push(`const ${tblVar} = ${primObjLit};`);
+      const primObj = extractStaticPrimitiveObject(node.expression, localConsts, shadowed);
+      if (primObj !== null) {
+        const id = uid++;
+        const tblVar = `__ak_tbl${id}`;
+        hoistedDecls.push(`const ${tblVar} = ${primObj.literal};`);
         const keySrc = source.slice(node.argumentExpression.getStart(sf), node.argumentExpression.getEnd());
-        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `${tblVar}[${keySrc}]` });
+        const repl =
+          primObj.entries.length <= 8
+            ? emitStaticObjLookupFastPath(primObj.entries, tblVar, keySrc, ts.isIdentifier(unwrapParens(node.argumentExpression)), id)
+            : `${tblVar}[${keySrc}]`;
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: repl });
         sites++;
         options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:hoistLookupObj" });
         return;
@@ -1314,7 +1428,7 @@ async function runTsPass(
             sf,
             source,
             1,
-            ctor === "Set" ? "toSet" : "toMap",
+            { kind: ctor === "Set" ? "toSet" : "toMap" },
             { prefix: `new ${ctor}(`, suffix: ")" },
           );
           if (pipeIr) {
@@ -1341,6 +1455,31 @@ async function runTsPass(
             // Invalid regex syntax -> preserve runtime throw behavior!
           }
         }
+      }
+    }
+
+    // 4b. Static array spread scalarization: `[...STATIC_ARR, x]` (flat primitive arrays only!)
+    if (ts.isArrayLiteralExpression(node) && node.elements.some((el) => ts.isSpreadElement(el))) {
+      let hasStaticSpread = false;
+      const expanded: string[] = [];
+      for (const el of node.elements) {
+        if (ts.isSpreadElement(el)) {
+          const sp = evalStaticExpr(el.expression, localConsts, shadowed);
+          if (sp && sp.kind === "arr" && isFlatPrimitiveContainer(sp)) {
+            hasStaticSpread = true;
+            for (const it of sp.items) expanded.push(staticConstToLiteral(it));
+          } else {
+            expanded.push(source.slice(el.getStart(sf), el.getEnd()));
+          }
+        } else {
+          expanded.push(source.slice(el.getStart(sf), el.getEnd()));
+        }
+      }
+      if (hasStaticSpread) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `[${expanded.join(", ")}]` });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:arraySpreadScalarize" });
+        return;
       }
     }
 
@@ -1439,6 +1578,135 @@ async function runTsPass(
         return;
       }
 
+      // 7b. Fused `Math.max(...xs.map/filter(...))` & `Math.min(...xs.map/filter(...))`
+      if (
+        !shadowed.has("Math") &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        ts.isIdentifier(node.expression.expression) &&
+        node.expression.expression.text === "Math" &&
+        (node.expression.name.text === "max" || node.expression.name.text === "min") &&
+        node.arguments.length === 1 &&
+        ts.isSpreadElement(node.arguments[0]!)
+      ) {
+        const inner = unwrapParens(node.arguments[0]!.expression);
+        if (ts.isCallExpression(inner)) {
+          const op = node.expression.name.text as "max" | "min";
+          const pipeIr = matchArrayPipeline(inner, sf, source, 1, { kind: "mathExtreme", op }, {
+            prefix: `Math.${op}(...`,
+            suffix: ")",
+          });
+          if (pipeIr) {
+            edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
+            sites++;
+            options.onDiagnostic?.({ filePath, kind: "compiled", site: `ts:fusedMath${op}` });
+            return;
+          }
+        }
+      }
+
+      // 7c. Fused `xs.filter(p).map(f).at(0)` -> short-circuit first; `xs.filter(p).map(f).slice(0, K)` -> early-exit take!
+      if (ts.isPropertyAccessExpression(node.expression) && ts.isCallExpression(unwrapParens(node.expression.expression))) {
+        const m = node.expression.name.text;
+        const innerCall = unwrapParens(node.expression.expression) as ts.CallExpression;
+        if (m === "at" && node.arguments.length === 1) {
+          const idxVal = evalStaticExpr(node.arguments[0]!, localConsts, shadowed);
+          if (idxVal && idxVal.kind === "prim" && idxVal.value === 0) {
+            const pipeIr = matchArrayPipeline(innerCall, sf, source, 1, { kind: "first" }, { prefix: "", suffix: ".at(0)" });
+            if (pipeIr && pipeIr.stages.some((s) => s.kind === "filter" || s.kind === "flatMap")) {
+              edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
+              sites++;
+              options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:fusedAt0" });
+              return;
+            }
+          }
+        } else if (m === "slice" && node.arguments.length === 2) {
+          const startVal = evalStaticExpr(node.arguments[0]!, localConsts, shadowed);
+          const endVal = evalStaticExpr(node.arguments[1]!, localConsts, shadowed);
+          if (
+            startVal && startVal.kind === "prim" && startVal.value === 0 &&
+            endVal && endVal.kind === "prim" && typeof endVal.value === "number" &&
+            Number.isInteger(endVal.value) && endVal.value >= 0
+          ) {
+            const pipeIr = matchArrayPipeline(
+              innerCall,
+              sf,
+              source,
+              1,
+              { kind: "take", limit: endVal.value },
+              { prefix: "", suffix: `.slice(0, ${endVal.value})` },
+            );
+            if (pipeIr && pipeIr.stages.some((s) => s.kind === "filter" || s.kind === "flatMap")) {
+              edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
+              sites++;
+              options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:fusedTake" });
+              return;
+            }
+          }
+        }
+      }
+
+      // 7d. `Object.assign({}, STATIC_A, { x: 1 })` -> single monomorphic object literal!
+      if (
+        !shadowed.has("Object") &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        ts.isIdentifier(node.expression.expression) &&
+        node.expression.expression.text === "Object" &&
+        node.expression.name.text === "assign" &&
+        node.arguments.length >= 2 &&
+        ts.isObjectLiteralExpression(unwrapParens(node.arguments[0]!)) &&
+        (unwrapParens(node.arguments[0]!) as ts.ObjectLiteralExpression).properties.length === 0
+      ) {
+        const expandedProps: string[] = [];
+        let ok = true;
+        for (let i = 1; i < node.arguments.length; i++) {
+          const arg = unwrapParens(node.arguments[i]!);
+          if (ts.isSpreadElement(arg)) { ok = false; break; }
+          const sv = evalStaticExpr(arg, localConsts, shadowed);
+          if (sv && sv.kind === "obj" && isFlatPrimitiveContainer(sv)) {
+            for (const [k, v] of sv.props) expandedProps.push(`${JSON.stringify(k)}: ${staticConstToLiteral(v)}`);
+          } else if (ts.isObjectLiteralExpression(arg) && arg.properties.every((p) => ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p))) {
+            for (const p of arg.properties) expandedProps.push(source.slice(p.getStart(sf), p.getEnd()));
+          } else {
+            ok = false;
+            break;
+          }
+        }
+        if (ok && expandedProps.length > 0) {
+          edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `({ ${expandedProps.join(", ")} })` });
+          sites++;
+          options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:objectAssignScalarize" });
+          return;
+        }
+      }
+
+      // 7e. Pure IIFE beta-reduction: `((p1) => expr)(lit)` -> `expr[p1:=lit]` (cleans up cross-pass IIFEs!)
+      if (!ts.isPropertyAccessExpression(node.expression) && !ts.isIdentifier(node.expression)) {
+        const callee = unwrapParens(node.expression);
+        if (
+          ts.isArrowFunction(callee) &&
+          !callee.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) &&
+          !callee.asteriskToken &&
+          !ts.isBlock(callee.body) &&
+          callee.parameters.length === node.arguments.length &&
+          callee.parameters.length > 0 &&
+          callee.parameters.every((p) => !p.dotDotDotToken && !p.initializer && ts.isIdentifier(p.name)) &&
+          node.arguments.every((a) => isSimpleLiteralExpr(a)) &&
+          isStaticallyPureExpr(callee.body)
+        ) {
+          const bMap = new Map<string, string>();
+          for (let i = 0; i < callee.parameters.length; i++) {
+            const pn = (callee.parameters[i]!.name as ts.Identifier).text;
+            const a = node.arguments[i]!;
+            bMap.set(pn, `(${source.slice(a.getStart(sf), a.getEnd())})`);
+          }
+          const reduced = parameterizePureExpr(callee.body, sf, source, bMap);
+          edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `(${reduced})` });
+          sites++;
+          options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:betaReduce" });
+          return;
+        }
+      }
+
       // 8. Container-fused `Object.fromEntries(xs.filter/map(x => [k, v]))`
       if (
         !shadowed.has("Object") &&
@@ -1450,7 +1718,7 @@ async function runTsPass(
       ) {
         const inner = unwrapParens(node.arguments[0]!);
         if (ts.isCallExpression(inner)) {
-          const pipeIr = matchArrayPipeline(inner, sf, source, 1, "toObject", {
+          const pipeIr = matchArrayPipeline(inner, sf, source, 1, { kind: "toObject" }, {
             prefix: "Object.fromEntries(",
             suffix: ")",
           });
@@ -1653,7 +1921,7 @@ async function runTsPass(
             }
           }
 
-          let inlined = parameterizePureExpr(h.bodyExpr, sf, source, map);
+          let inlined = parameterizePureExpr(h.bodyExpr, h.bodySf, h.bodySource, map);
           if (sideEffectPre.length > 0) {
             inlined = `(${sideEffectPre.join(", ")}, (${inlined}))`;
           }
@@ -1723,9 +1991,9 @@ async function runTsPass(
     prunableBindings.add(name);
   }
 
-  if (comptimeNames.size > 0 || prunableBindings.size > 0 || constImportedModules.size > 0) {
+  if (comptimeNames.size > 0 || prunableBindings.size > 0 || constImportedModules.size > 0 || importedHelperModules.size > 0) {
     transformed = pruneDeadCode(transformed, filePath, {
-      prunableModules: (spec) => spec === "@alloykit/ts" || constImportedModules.has(spec),
+      prunableModules: (spec) => spec === "@alloykit/ts" || constImportedModules.has(spec) || importedHelperModules.has(spec),
       prunableBindings,
     });
   }

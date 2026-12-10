@@ -1,0 +1,59 @@
+// Soundness of @alloykit/ts non-exported TypeScript `enum` inlining & IIFE deletion:
+//   Folding `Status.Active -> "ACTIVE"` and pruning the runtime enum IIFE is ONLY sound
+//   when the enum is non-exported and every reference is a static member read (`Status.Active`).
+//   Dynamic reverse lookup (`Role[val]`) or escaping `Status` as a value MUST keep the enum!
+//
+// Code: packages/alloykit-ts/src/const-eval.ts (EnumDeclaration handling)
+
+const CHECK_ENUM_ESCAPE: Bool;
+
+type EnumUse = | StaticMemberRead | DynamicReverseLookup | ExportedEnum
+type Phase = | Start | Done
+
+struct State {
+    use_kind: EnumUse,
+    phase: Phase,
+    broken_enum_access: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any u: EnumUse {
+            State { use_kind: u, phase: Start, broken_enum_access: false }
+        }
+    }
+
+    action inline_enum(self) -> State {
+        require self.phase == Start;
+        let safe = self.use_kind == StaticMemberRead;
+        let do_inline = safe || !CHECK_ENUM_ESCAPE;
+        Self {
+            ..self,
+            phase: Done,
+            broken_enum_access: do_inline && !safe,
+        }
+    }
+
+    action next(self) -> State { self.inline_enum() }
+
+    fn never_break_enum_runtime_object(self) -> Bool {
+        !self.broken_enum_access
+    }
+}
+
+model fixed {
+    const CHECK_ENUM_ESCAPE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_break_enum_runtime_object];
+    deadlock = false;
+}
+
+model reverse_lookup_escape_bug {
+    const CHECK_ENUM_ESCAPE = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_break_enum_runtime_object];
+    deadlock = false;
+    expect = invariant;
+}

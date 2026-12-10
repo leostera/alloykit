@@ -266,6 +266,27 @@ export function evalStaticExpr(
               return { kind: "arr", items: s.split(ps[0]).map((part) => ({ kind: "prim" as const, value: part })) };
             }
             break;
+          case "replace":
+            if (ps.length === 2 && typeof ps[0] === "string" && typeof ps[1] === "string") {
+              return { kind: "prim", value: s.replace(ps[0], ps[1]) };
+            }
+            break;
+          case "replaceAll":
+            if (ps.length === 2 && typeof ps[0] === "string" && typeof ps[1] === "string") {
+              return { kind: "prim", value: s.replaceAll(ps[0], ps[1]) };
+            }
+            break;
+          case "padStart":
+            if (ps.length === 1 && typeof ps[0] === "number" && ps[0] <= 256) return { kind: "prim", value: s.padStart(ps[0]) };
+            if (ps.length === 2 && typeof ps[0] === "number" && ps[0] <= 256 && typeof ps[1] === "string") return { kind: "prim", value: s.padStart(ps[0], ps[1]) };
+            break;
+          case "padEnd":
+            if (ps.length === 1 && typeof ps[0] === "number" && ps[0] <= 256) return { kind: "prim", value: s.padEnd(ps[0]) };
+            if (ps.length === 2 && typeof ps[0] === "number" && ps[0] <= 256 && typeof ps[1] === "string") return { kind: "prim", value: s.padEnd(ps[0], ps[1]) };
+            break;
+          case "charCodeAt":
+            if (ps.length === 1 && typeof ps[0] === "number") return { kind: "prim", value: s.charCodeAt(ps[0]) };
+            break;
         }
       }
     }
@@ -279,6 +300,23 @@ export function evalStaticExpr(
             .map((it) => (it as { readonly kind: "prim"; readonly value: unknown }).value)
             .join(sepVal.value === undefined ? "," : String(sepVal.value));
           return { kind: "prim", value: joined };
+        }
+      }
+    }
+  }
+
+  if (ts.isCallExpression(u) && ts.isIdentifier(u.expression) && u.arguments.length === 1 && !shadowed.has(u.expression.text)) {
+    const fnName = u.expression.text;
+    if (fnName === "encodeURIComponent" || fnName === "decodeURIComponent" || fnName === "btoa" || fnName === "atob") {
+      const av = evalStaticExpr(u.arguments[0]!, env, shadowed);
+      if (av && av.kind === "prim" && typeof av.value === "string") {
+        try {
+          if (fnName === "encodeURIComponent") return { kind: "prim", value: encodeURIComponent(av.value) };
+          if (fnName === "decodeURIComponent") return { kind: "prim", value: decodeURIComponent(av.value) };
+          if (fnName === "btoa") return { kind: "prim", value: btoa(av.value) };
+          if (fnName === "atob") return { kind: "prim", value: atob(av.value) };
+        } catch {
+          // Invalid URI/base64 -> preserve runtime throw!
         }
       }
     }
@@ -410,7 +448,8 @@ function isReadOnlyContainerUse(id: ts.Identifier): boolean {
     return true;
   }
 
-  // Element read: arr[0] (not LHS of assignment)
+  // Element read: arr[0] or obj["k"] (not LHS of assignment; dynamic obj[k] is read-only for plain objects,
+  // but check caller doesn't mutate returned value)
   if (ts.isElementAccessExpression(parent) && parent.expression === id) {
     return !isMutatedOrEscapedAccess(parent);
   }
@@ -419,17 +458,20 @@ function isReadOnlyContainerUse(id: ts.Identifier): boolean {
   if (ts.isSpreadAssignment(parent) && parent.expression === id) return true;
   if (ts.isSpreadElement(parent) && parent.expression === id) return true;
 
-  // Object.keys(obj) / Object.values(obj) / Object.entries(obj)
+  // Object.keys/values/entries(obj) AND Object.assign(target, ...sources) where id is a source (arg >= 1)
   if (
     ts.isCallExpression(parent) &&
-    parent.arguments.length === 1 &&
-    parent.arguments[0] === id &&
     ts.isPropertyAccessExpression(parent.expression) &&
     ts.isIdentifier(parent.expression.expression) &&
     parent.expression.expression.text === "Object"
   ) {
     const m = parent.expression.name.text;
-    return m === "keys" || m === "values" || m === "entries";
+    if ((m === "keys" || m === "values" || m === "entries") && parent.arguments.length === 1 && parent.arguments[0] === id) {
+      return true;
+    }
+    if (m === "assign" && parent.arguments.length >= 2 && parent.arguments.indexOf(id) >= 1) {
+      return true;
+    }
   }
 
   return false;
@@ -485,7 +527,7 @@ function isAssignmentOp(kind: ts.SyntaxKind): boolean {
  * Primitives are always immutable in JS; objects & arrays are included ONLY if
  * non-exported AND every use in the file passes `isReadOnlyContainerUse` (escape/mutation sound!).
  */
-function resolveRelativeTsModule(fromFile: string, specifier: string): string | null {
+export function resolveRelativeTsModule(fromFile: string, specifier: string): string | null {
   if (!specifier.startsWith("./") && !specifier.startsWith("../")) return null;
   const base = resolve(dirname(fromFile), specifier);
   const candidates = [
@@ -553,7 +595,7 @@ export function collectImmutableConsts(
   sf: ts.SourceFile,
   filePath?: string,
 ): { readonly env: Map<string, StaticConstValue>; readonly importedModules: Set<string> } {
-  const candidates = new Map<string, { readonly val: StaticConstValue; readonly isExported: boolean; readonly isImported: boolean }>();
+  const candidates = new Map<string, { readonly val: StaticConstValue; readonly isExported: boolean; readonly isImported: boolean; readonly isEnum?: boolean }>();
   const env = new Map<string, StaticConstValue>();
   const importedModules = new Set<string>();
 
@@ -581,8 +623,41 @@ export function collectImmutableConsts(
     }
   }
 
-  // Pass 1: evaluate candidate top-level const declarations in declaration order
+  // Pass 1: evaluate candidate top-level const & non-exported enum declarations in declaration order
   for (const stmt of sf.statements) {
+    if (ts.isEnumDeclaration(stmt)) {
+      const isExp = Boolean(stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
+      if (isExp) continue;
+      const props = new Map<string, StaticConstValue>();
+      let nextNum: number | null = 0;
+      let ok = true;
+      for (const m of stmt.members) {
+        if (!ts.isIdentifier(m.name) && !ts.isStringLiteral(m.name)) {
+          ok = false;
+          break;
+        }
+        const mName = m.name.text;
+        if (m.initializer) {
+          const mv = evalStaticExpr(m.initializer, env, new Set());
+          if (!mv || mv.kind !== "prim" || (typeof mv.value !== "number" && typeof mv.value !== "string")) {
+            ok = false;
+            break;
+          }
+          props.set(mName, mv);
+          nextNum = typeof mv.value === "number" ? mv.value + 1 : null;
+        } else if (nextNum !== null) {
+          props.set(mName, { kind: "prim", value: nextNum });
+          nextNum++;
+        } else {
+          ok = false;
+          break;
+        }
+      }
+      if (ok && props.size > 0) {
+        candidates.set(stmt.name.text, { val: { kind: "obj", props }, isExported: false, isImported: false, isEnum: true });
+      }
+      continue;
+    }
     if (!ts.isVariableStatement(stmt)) continue;
     if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) continue;
     const isExp = Boolean(stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
@@ -615,7 +690,13 @@ export function collectImmutableConsts(
     if (ts.isIdentifier(node) && isValueIdentifierReference(node) && !shadowed.has(node.text)) {
       const cand = candidates.get(node.text);
       if (cand && cand.val.kind !== "prim" && !escapedContainers.has(node.text)) {
-        if (!isReadOnlyContainerUse(node)) {
+        if (cand.isEnum) {
+          // Non-exported TS enum: allow ONLY static `Enum.Member` reads (never `Enum[dyn]` reverse lookup!)
+          const p = node.parent;
+          const staticMemberRead =
+            ts.isPropertyAccessExpression(p) && p.expression === node && !isMutatedOrEscapedAccess(p);
+          if (!staticMemberRead) escapedContainers.add(node.text);
+        } else if (!isReadOnlyContainerUse(node)) {
           escapedContainers.add(node.text);
         }
       }

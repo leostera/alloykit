@@ -1,0 +1,74 @@
+// Soundness of @alloykit/ts Wave 4 fused pipeline terminals:
+//   1. `xs.filter(p).slice(0, k)` may ONLY fuse with early-exit when `k` is a compile-time
+//      non-negative integer (`k >= 0`); negative `k` (e.g. `slice(0, -1)`) means "drop last"!
+//   2. `Math.max(...xs.map(f))` on a sparse array MUST return `NaN` on a hole (matching JS
+//      spread passing `undefined` to `Math.max`), whereas `Math.max(...xs.filter(p).map(f))` skips holes!
+//
+// Code: packages/alloykit-ts/src/ir.ts & transform.ts
+
+const REQUIRE_NONNEG_SLICE_LIMIT: Bool;
+const SPARSE_MAP_MAX_RETURNS_NAN: Bool;
+
+type CaseKind = | ValidSliceTake | NegativeSlice | SparseMapMax | SparseFilterMapMax
+type Phase = | Start | Done
+
+struct State {
+    kind: CaseKind,
+    phase: Phase,
+    wrong_result: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any k: CaseKind {
+            State { kind: k, phase: Start, wrong_result: false }
+        }
+    }
+
+    action lower(self) -> State {
+        require self.phase == Start;
+        if self.kind == ValidSliceTake || self.kind == SparseFilterMapMax {
+            Self { ..self, phase: Done, wrong_result: false }
+        } else if self.kind == NegativeSlice {
+            Self { ..self, phase: Done, wrong_result: !REQUIRE_NONNEG_SLICE_LIMIT }
+        } else {
+            // SparseMapMax
+            Self { ..self, phase: Done, wrong_result: !SPARSE_MAP_MAX_RETURNS_NAN }
+        }
+    }
+
+    action next(self) -> State { self.lower() }
+
+    fn preserves_exact_ecmascript_semantics(self) -> Bool {
+        !self.wrong_result
+    }
+}
+
+model fixed {
+    const REQUIRE_NONNEG_SLICE_LIMIT = true;
+    const SPARSE_MAP_MAX_RETURNS_NAN = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_exact_ecmascript_semantics];
+    deadlock = false;
+}
+
+model negative_slice_bug {
+    const REQUIRE_NONNEG_SLICE_LIMIT = false;
+    const SPARSE_MAP_MAX_RETURNS_NAN = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_exact_ecmascript_semantics];
+    deadlock = false;
+    expect = invariant;
+}
+
+model sparse_math_max_bug {
+    const REQUIRE_NONNEG_SLICE_LIMIT = true;
+    const SPARSE_MAP_MAX_RETURNS_NAN = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_exact_ecmascript_semantics];
+    deadlock = false;
+    expect = invariant;
+}

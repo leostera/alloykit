@@ -538,4 +538,124 @@ export function handle(method: string, id: string) {
       await pair.cleanup();
     }
   });
+
+  test("Wave 4: filter.length, filter[0]/at(0), slice(0,K) early-exit, Math.max/min spread fusion, TS enum erasure, Object.assign, array spread, encodeURIComponent/btoa", async () => {
+    const src = `
+      enum Status { Pending = "PENDING", Active = "ACTIVE" }
+      enum Role { User = 0, Admin = 1 }
+      enum ReverseUsed { A = 0, B = 1 }
+
+      const BASE_ROLES = ["user", "member"];
+      const BASE_OPTS = { timeout: 3000, retries: 2 };
+
+      export function wave4Pipelines(items: Array<{ price: number; active: boolean }>) {
+        return {
+          activeCount: items.filter((x) => x.active).length,
+          firstPrice: items.filter((x) => x.active).map((x) => x.price)[0],
+          firstAt0: items.filter((x) => x.active).map((x) => x.price).at(0),
+          top2: items.filter((x) => x.active).map((x) => x.price).slice(0, 2),
+          dropLast: items.filter((x) => x.active).map((x) => x.price).slice(0, -1),
+          maxPrice: Math.max(...items.map((x) => x.price)),
+          minActive: Math.min(...items.filter((x) => x.active).map((x) => x.price)),
+        };
+      }
+
+      export function sparseMaxCheck(): number {
+        const sparse: number[] = [];
+        sparse[0] = 5;
+        sparse[2] = 10;
+        return Math.max(...sparse.map((x) => x * 2));
+      }
+
+      export function enumsAndStatics(r: number, id: string) {
+        return {
+          status: Status.Active,
+          isAdmin: r === Role.Admin,
+          revName: ReverseUsed[r],
+          roles: [...BASE_ROLES, "guest"],
+          opts: Object.assign({}, BASE_OPTS, { id }),
+          encoded: encodeURIComponent("hello world?"),
+          b64: btoa("alloy:kit"),
+          padded: "7".padStart(4, "0"),
+          replaced: "a-b-c".replaceAll("-", "_"),
+        };
+      }
+    `;
+
+    const pair = await buildTsPair(src);
+    try {
+      // Static non-exported enums Status & Role completely erased (no runtime IIFE!), ReverseUsed preserved!
+      expect(pair.compiledCode).not.toContain("var Status");
+      expect(pair.compiledCode).not.toContain("var Role");
+      expect(pair.compiledCode).toContain("ReverseUsed");
+      expect(pair.compiledCode).not.toContain("Object.assign");
+      expect(pair.compiledCode).not.toContain("encodeURIComponent");
+      expect(pair.compiledCode).not.toContain("btoa");
+      expect(pair.compiledCode).toContain('"hello%20world%3F"');
+      expect(pair.compiledCode).toContain('"0007"');
+
+      const items = [
+        { price: 10, active: false },
+        { price: 25, active: true },
+        { price: 5, active: true },
+        { price: 40, active: true },
+        { price: 15, active: false },
+      ];
+      expect(pair.compiledMod.wave4Pipelines(items)).toEqual(pair.nativeMod.wave4Pipelines(items));
+      expect(pair.compiledMod.wave4Pipelines([])).toEqual(pair.nativeMod.wave4Pipelines([]));
+      expect(Number.isNaN(pair.compiledMod.sparseMaxCheck())).toBe(true);
+      expect(pair.compiledMod.enumsAndStatics(1, "x")).toEqual(pair.nativeMod.enumsAndStatics(1, "x"));
+      expect(pair.compiledMod.enumsAndStatics(0, "y")).toEqual(pair.nativeMod.enumsAndStatics(0, "y"));
+    } finally {
+      await pair.cleanup();
+    }
+  });
+
+  test("Wave 4: Cross-file closed pure small-function inlining & private-capture soundness guard", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "alloykit-ts-xffn-"));
+    try {
+      await writeFile(
+        join(dir, "math.ts"),
+        `const SECRET_OFFSET = 100;
+export function clamp(x: number, min: number, max: number): number {
+  return x < min ? min : x > max ? max : x;
+}
+export function withSecret(x: number): number {
+  return x + SECRET_OFFSET;
+}
+`,
+      );
+      const entry = join(dir, "app.ts");
+      await writeFile(
+        entry,
+        `import { clamp, withSecret } from "./math.js";
+export function process(nums: number[]) {
+  return {
+    total: nums.filter((n) => n > 0).map((n) => clamp(n * 10, 0, 50)).reduce((a, b) => a + b, 0),
+    secret: withSecret(7),
+  };
+}
+`,
+      );
+      const [nRes, cRes] = await Promise.all([
+        esbuild.build({ entryPoints: [entry], bundle: true, format: "esm", platform: "neutral", write: false }),
+        esbuild.build({ entryPoints: [entry], bundle: true, format: "esm", platform: "neutral", write: false, plugins: [alloykitEsbuild()] }),
+      ]);
+      const nCode = nRes.outputFiles![0]!.text;
+      const cCode = cRes.outputFiles![0]!.text;
+      // Closed clamp() inlined across files AND fused into the loop; withSecret() kept safe (not inlined)!
+      expect(cCode).not.toContain("function clamp(");
+      expect(cCode).toContain("SECRET_OFFSET");
+      expect(cCode).toContain("for (let __ak_i");
+      const nOut = join(dir, "n.mjs");
+      const cOut = join(dir, "c.mjs");
+      await writeFile(nOut, nCode);
+      await writeFile(cOut, cCode);
+      const nMod = await import(pathToFileURL(nOut).href);
+      const cMod = await import(pathToFileURL(cOut).href);
+      expect(cMod.process([-3, 1, 4, 9])).toEqual(nMod.process([-3, 1, 4, 9]));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

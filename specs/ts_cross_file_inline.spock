@@ -1,0 +1,58 @@
+// Soundness of @alloykit/ts cross-file pure small-function inlining:
+//   An exported pure helper from `./utils.ts` may ONLY be inlined into an importing module
+//   if its body is strictly CLOSED (zero free variables other than whitelisted globals Math/Number/String/Boolean).
+//   Inlining a helper that captures a module-private binding in `./utils.ts` would throw ReferenceError!
+//
+// Code: packages/alloykit-ts/src/transform.ts (collectCrossFilePureHelpers)
+
+const REQUIRE_CLOSED_BODY: Bool;
+
+type HelperKind = | ClosedPure | CapturesModulePrivate
+type Phase = | Start | Done
+
+struct State {
+    kind: HelperKind,
+    phase: Phase,
+    reference_error: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any k: HelperKind {
+            State { kind: k, phase: Start, reference_error: false }
+        }
+    }
+
+    action inline_cross_file(self) -> State {
+        require self.phase == Start;
+        let allow = self.kind == ClosedPure || !REQUIRE_CLOSED_BODY;
+        Self {
+            ..self,
+            phase: Done,
+            reference_error: allow && self.kind == CapturesModulePrivate,
+        }
+    }
+
+    action next(self) -> State { self.inline_cross_file() }
+
+    fn never_reference_missing_private_binding(self) -> Bool {
+        !self.reference_error
+    }
+}
+
+model fixed {
+    const REQUIRE_CLOSED_BODY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_reference_missing_private_binding];
+    deadlock = false;
+}
+
+model private_capture_escape_bug {
+    const REQUIRE_CLOSED_BODY = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_reference_missing_private_binding];
+    deadlock = false;
+    expect = invariant;
+}
