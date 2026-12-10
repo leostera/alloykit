@@ -221,4 +221,63 @@ theorem exact_optional_rejects_explicit_undefined {V : Type} (pred : V → Bool)
     (∀ v : V, checkExactOptional pred (.presentVal v) = checkOptional pred (.presentVal v)) := by
   exact ⟨rfl, rfl, rfl, fun _ => rfl⟩
 
+/-! ## Pure Closed-Function AOT Inlining & Wrapped Polymorphic Helper Specialization -/
+
+/-- Simple expression AST over variable references and binary/unary pure operations,
+    used to model closed-function bodies (`v.custom`, `v.check`, `v.transform`)
+    relocated from their defining lexical scope into an inline AOT validator. -/
+inductive ClosedExpr where
+  | lit (n : Int)
+  | var (name : String)
+  | neg (e : ClosedExpr)
+  | add (a b : ClosedExpr)
+  deriving DecidableEq, Repr
+
+/-- Free variables of a `ClosedExpr`. -/
+def ClosedExpr.freeVars : ClosedExpr → List String
+  | .lit _ => []
+  | .var x => [x]
+  | .neg e => e.freeVars
+  | .add a b => a.freeVars ++ b.freeVars
+
+/-- Evaluates a `ClosedExpr` under variable environment `env`. -/
+def ClosedExpr.eval (env : String → Int) : ClosedExpr → Int
+  | .lit n => n
+  | .var x => env x
+  | .neg e => -(e.eval env)
+  | .add a b => a.eval env + b.eval env
+
+/-- Theorem 7 (Closed-Function Relocation Soundness):
+    If `e` only references parameters/pure builtins on which the defining lexical
+    environment `defEnv` and the AOT inlined environment `aotEnv` agree, relocating
+    `e` into the compiled validator preserves exact semantics for every input. -/
+theorem closed_fn_inlining_env_independent (e : ClosedExpr)
+    (defEnv aotEnv : String → Int)
+    (hAgree : ∀ x, x ∈ e.freeVars → defEnv x = aotEnv x) :
+    e.eval aotEnv = e.eval defEnv := by
+  induction e with
+  | lit _ => rfl
+  | var x =>
+    have hx : x ∈ ClosedExpr.freeVars (.var x) := by simp [ClosedExpr.freeVars]
+    exact (hAgree x hx).symm
+  | neg e ih =>
+    simp only [ClosedExpr.eval]
+    rw [ih (fun x hx => hAgree x hx)]
+  | add a b iha ihb =>
+    simp only [ClosedExpr.eval]
+    rw [iha (fun x hx => hAgree x (List.mem_append_left _ hx)),
+        ihb (fun x hx => hAgree x (List.mem_append_right _ hx))]
+
+/-- Theorem 8 (Wrapped Polymorphic Helper Specialization):
+    Specializing a non-escaping helper `H(schema, raw) = post(parse (wrapSchema schema) raw)`
+    (e.g., `v.safeParse(v.array(row), rows)`) by pre-compiling `wrapSchema S_i` at every
+    call site preserves exact observable output whenever `compiled_i` is extensionally
+    equivalent to `parse (wrapSchema S_i)`. -/
+theorem wrapped_poly_helper_specialization_equiv {S I O R : Type}
+    (wrapSchema : S → S) (parse : S → I → O) (post : O → R)
+    (schema : S) (compiled : I → O)
+    (hCompiled : ∀ x, compiled x = parse (wrapSchema schema) x) (raw : I) :
+    post (compiled raw) = post (parse (wrapSchema schema) raw) := by
+  rw [hCompiled]
+
 end AlloyKit.SchemaMultiFrontend
