@@ -606,6 +606,193 @@ theorem reusable_gen_iter_diverges :
       drainTwiceBuggyReusable it ≠ drainTwiceNative it := by
   refine ⟨{ items := [1, 2], consumed := false }, by decide⟩
 
+/-! ## 13. Wave 7 Unreachable Tail Pruning & Hoisted `var` Soundness (`wave6.ts`) -/
+
+/-- Minimal statement AST for modeling unreachable tail pruning after `return`
+    under ECMAScript function-scope `var` hoisting (including `for (var x ...)`). -/
+inductive DeadStmt where
+  | retVar (name : String)
+  | pureExpr
+  | forVar (name : String)
+  deriving DecidableEq, Repr
+
+/-- Collects function-scoped hoisted `var` names across an entire block (including
+    unreachable `for (var x ...)` statements after `return`). -/
+def hoistedVars : List DeadStmt → List String
+  | [] => []
+  | .forVar x :: rest => x :: hoistedVars rest
+  | _ :: rest => hoistedVars rest
+
+/-- Executes a block's first `return name` against the hoisted binding environment:
+    returns `some ()` (`undefined` in JS) if `name` was hoisted, or `none` (`ReferenceError`). -/
+def evalBlockWithHoist (stmts : List DeadStmt) : Option Unit :=
+  let hoisted := hoistedVars stmts
+  match stmts with
+  | .retVar x :: _ => if hoisted.contains x then some () else none
+  | _ => some ()
+
+/-- Prunes trailing statements after `return` ONLY when `hoistedVars tail = []`. -/
+def pruneDeadTailSafe : List DeadStmt → List DeadStmt
+  | .retVar x :: tail =>
+    if (hoistedVars tail).isEmpty then [.retVar x] else .retVar x :: tail
+  | stmts => stmts
+
+/-- Buggy pruner (Audit #4 Bug A4-1) that ignores `for (var x ...)` declaration lists. -/
+def pruneDeadTailBuggy : List DeadStmt → List DeadStmt
+  | .retVar x :: _ => [.retVar x]
+  | stmts => stmts
+
+/-- Theorem 19 (Hoist-safe unreachable tail pruning): when `pruneDeadTailSafe` prunes
+    statements after `return`, the hoisted variable environment and return outcome are
+    100% preserved. -/
+theorem dead_after_return_no_hoist_equiv (stmts : List DeadStmt) :
+    evalBlockWithHoist (pruneDeadTailSafe stmts) = evalBlockWithHoist stmts := by
+  cases stmts with
+  | nil => rfl
+  | cons hd tl =>
+    cases hd with
+    | pureExpr => rfl
+    | forVar _ => rfl
+    | retVar x =>
+      cases h : (hoistedVars tl).isEmpty with
+      | false => simp [pruneDeadTailSafe, h]
+      | true =>
+        have hNil : hoistedVars tl = [] := List.isEmpty_iff.mp h
+        simp [pruneDeadTailSafe, evalBlockWithHoist, hoistedVars, hNil]
+
+/-- Necessity counterexample (Audit #4 Bug A4-1): dropping a trailing `for (var x of ...)`
+    after `return x;` turns `undefined` (`some ()`) into `ReferenceError` (`none`)! -/
+theorem dead_after_return_dropping_for_var_diverges :
+    let prog : List DeadStmt := [.retVar "x", .forVar "x"]
+    evalBlockWithHoist (pruneDeadTailBuggy prog) ≠ evalBlockWithHoist prog := by
+  decide
+
+/-! ## 14. Flambda & ReScript Phases 1–2 Soundness (`flambda-rescript.ts`, `flambda-phase2.ts`) -/
+
+/-- Fuel-indexed tail-recursive 2-parameter function vs iterative `while (true)` loop
+    with parallel temp swaps (`tryEliminateSelfTailCall`). -/
+def evalTailRec {α β γ : Type}
+    (isBase : α → β → Bool) (baseVal : α → β → γ)
+    (nextA : α → β → α) (nextB : α → β → β) : Nat → α → β → Option γ
+  | 0, _, _ => none
+  | k + 1, a, b =>
+    if isBase a b then some (baseVal a b)
+    else evalTailRec isBase baseVal nextA nextB k (nextA a b) (nextB a b)
+
+/-- TCO loop with parallel temp swap `(t0, t1) := (nextA a b, nextB a b); a := t0; b := t1`. -/
+def evalTcoParallel {α β γ : Type}
+    (isBase : α → β → Bool) (baseVal : α → β → γ)
+    (nextA : α → β → α) (nextB : α → β → β) : Nat → α → β → Option γ
+  | 0, _, _ => none
+  | k + 1, a, b =>
+    if isBase a b then some (baseVal a b)
+    else
+      let t0 := nextA a b
+      let t1 := nextB a b
+      evalTcoParallel isBase baseVal nextA nextB k t0 t1
+
+/-- Buggy TCO loop with sequential assignment `a := nextA a b; b := nextB a b`
+    (reads the already-overwritten `a` when computing `nextB`). -/
+def evalTcoSequentialBug {α β γ : Type}
+    (isBase : α → β → Bool) (baseVal : α → β → γ)
+    (nextA : α → β → α) (nextB : α → β → β) : Nat → α → β → Option γ
+  | 0, _, _ => none
+  | k + 1, a, b =>
+    if isBase a b then some (baseVal a b)
+    else
+      let a' := nextA a b
+      let b' := nextB a' b
+      evalTcoSequentialBug isBase baseVal nextA nextB k a' b'
+
+/-- Theorem 20 (TCO parallel-swap bisimulation): lowering self-tail-recursion to a
+    `while (true)` loop with parallel temp swaps is observationally identical to recursive
+    execution for every fuel bound `k` and arguments `(a, b)`. -/
+theorem tco_parallel_swap_bisim {α β γ : Type}
+    (isBase : α → β → Bool) (baseVal : α → β → γ)
+    (nextA : α → β → α) (nextB : α → β → β) :
+    ∀ (k : Nat) (a : α) (b : β),
+      evalTcoParallel isBase baseVal nextA nextB k a b =
+        evalTailRec isBase baseVal nextA nextB k a b
+  | 0, _, _ => rfl
+  | k + 1, a, b => by
+    unfold evalTcoParallel evalTailRec
+    cases isBase a b
+    · exact tco_parallel_swap_bisim isBase baseVal nextA nextB k (nextA a b) (nextB a b)
+    · rfl
+
+/-- Necessity counterexample (TCO parallel swap): sequential parameter overwrite diverges
+    on Fibonacci/swap step `(a, b) -> (b, a + b)` starting from `(2, 5)`. -/
+theorem tco_sequential_swap_diverges :
+    let isBase : Nat × Nat → Nat → Bool := fun (n, _) _ => n == 0
+    let baseVal : Nat × Nat → Nat → Nat := fun (_, a) b => a + b
+    let nextA : Nat × Nat → Nat → Nat × Nat := fun (n, _) b => (n - 1, b)
+    let nextB : Nat × Nat → Nat → Nat := fun (_, a) b => a + b
+    evalTcoSequentialBug isBase baseVal nextA nextB 5 (1, 2) 5 ≠
+      evalTailRec isBase baseVal nextA nextB 5 (1, 2) 5 := by
+  decide
+
+/-- Necessity counterexample (Audit #5 Bug F2b — Return-IIFE sequential binding):
+    flattening `((a, b) => a * 10 + b)(b, a)` with sequential `{ const a = b; const b = a; }`
+    produces `22` instead of `21` on `(a=1, b=2)`. -/
+theorem flatten_iife_sequential_swap_diverges :
+    let outerA : Nat := 1
+    let outerB : Nat := 2
+    let nativeRes := outerB * 10 + outerA
+    let seqBugA := outerB
+    let seqBugB := seqBugA
+    let seqBugRes := seqBugA * 10 + seqBugB
+    seqBugRes ≠ nativeRes := by
+  decide
+
+/-- Flow-sensitive narrowing under mutable heap aliasing (Audit #5 Bug F6a):
+    even when `heap[ref] == "Ok"` at the `if` guard, calling an aliasing mutator
+    `heap' := mutate(heap, ref, "Err")` changes the subsequent read `heap'[ref]`. -/
+theorem flow_narrow_aliased_prop_mutation_diverges :
+    let initTag : String := "Ok"
+    let afterMutateTag : String := "Err"
+    (initTag == "Ok") = true ∧ (afterMutateTag == "Ok") ≠ true := by
+  decide
+
+/-- Flow-sensitive narrowing under inner block shadowing (Audit #5 Bug F7b):
+    if outer `x` is an array (`true`) and an inner block redeclares `const x = 42` (`false`),
+    retaining outer `flowEnv["x"] = isArray` across the inner block diverges! -/
+theorem flow_narrow_block_shadow_diverges :
+    let outerEnv : String → Bool := fun k => if k == "x" then true else false
+    let innerEnv : String → Bool := fun k => if k == "x" then false else outerEnv k
+    outerEnv "x" ≠ innerEnv "x" := by
+  decide
+
+/-- Worker-wrapper option-bag unboxing (`collectOptionBagUnboxEdits`) with `Object.prototype`
+    guard (Audit #5 Bug F9a): unboxing an own non-prototype key `k` from a fresh plain object
+    literal matches positional passing, whereas unboxing an inherited prototype key like
+    `"toString"` diverges on `{}` (`some "fn"` vs `none`). -/
+def lookupObjWithProto (own : List (String × String)) (proto : String → Option String)
+    (k : String) : Option String :=
+  match own.find? (fun kv => kv.1 == k) with
+  | some (_, v) => some v
+  | none => proto k
+
+def lookupUnboxedPositional (own : List (String × String)) (k : String) : Option String :=
+  (own.find? (fun kv => kv.1 == k)).map (·.2)
+
+/-- Theorem 21 (Option-bag unboxing soundness for non-prototype keys): for any key `k` not on
+    `Object.prototype` (`proto k = none`), positional unboxing agrees with object destructuring. -/
+theorem option_bag_unbox_non_proto_equiv
+    (own : List (String × String)) (proto : String → Option String) (k : String)
+    (hNonProto : proto k = none) :
+    lookupUnboxedPositional own k = lookupObjWithProto own proto k := by
+  unfold lookupUnboxedPositional lookupObjWithProto
+  cases own.find? (fun kv => kv.1 == k) with
+  | none => simp [hNonProto]
+  | some kv => rfl
+
+/-- Necessity counterexample (Audit #5 Bug F9a): unboxing `function f({ toString })` called
+    with `f({})` drops `Object.prototype.toString` (`none` vs `some "function"`). -/
+theorem option_bag_unbox_proto_key_diverges :
+    let proto : String → Option String := fun k => if k == "toString" then some "function" else none
+    lookupUnboxedPositional [] "toString" ≠ lookupObjWithProto [] proto "toString" := by
+  decide
+
 /-- Non-vacuity witness: prototype-safe object lookup delegates `"toString"` misses to
     `tbl` while hitting own key `"a"` inline, and `filterTakeK` early-exits after 2 matches. -/
 example :

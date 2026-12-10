@@ -1,0 +1,121 @@
+// Dual-semantics executable soundness model of @alloykit/ts Wave 7 passes:
+//   - Unreachable statement pruning after return/throw/break/continue, guarded
+//     against hoisted `var`, `function`, AND `for (var x of/in/=)` declarations
+//   - Parenthesized optional-chain boundary (`(null?.a).b` throws vs `null?.a.b` -> undefined)
+//   - Boolean-context simplification (`if (Boolean(x))` respecting shadowed `Boolean`)
+//   - `Object.freeze` const unwrapping with shallow-mutation & escape preservation
+//
+// Models concrete native JS execution (`nat_*`) vs compiled Wave 7 execution (`opt_*`),
+// asserting strict observational equivalence (`obs_equiv`) across all reachable states.
+//
+// Code: packages/alloykit-ts/src/{wave6,const-eval,transform}.ts
+
+const GUARD_FOR_VAR_HOIST: Bool;
+const GUARD_PAREN_OPT_CHAIN: Bool;
+const GUARD_SHADOWED_BOOLEAN: Bool;
+
+type CaseKind =
+    | DeadPureAfterReturn
+    | DeadForVarAfterReturn
+    | NullishOptChain
+    | ParenNullishOptChain
+    | UnshadowedBoolCond
+    | ShadowedBoolCond
+
+type Outcome = | Pending | ValOk | ValUndef | ThrowsRefErr | ThrowsTypeErr
+type Phase = | Start | Done
+
+struct State {
+    kind: CaseKind,
+    phase: Phase,
+    nat_out: Outcome,
+    opt_out: Outcome,
+    pruned_fired: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any k: CaseKind {
+            State {
+                kind: k,
+                phase: Start,
+                nat_out: Pending,
+                opt_out: Pending,
+                pruned_fired: false,
+            }
+        }
+    }
+
+    action run(self) -> State {
+        require self.phase == Start;
+        // Concrete native ECMAScript semantics:
+        let no = match self.kind {
+            DeadPureAfterReturn => ValOk,
+            DeadForVarAfterReturn => ValUndef,
+            NullishOptChain => ValUndef,
+            ParenNullishOptChain => ThrowsTypeErr,
+            UnshadowedBoolCond => ValOk,
+            ShadowedBoolCond => ValUndef,
+        };
+
+        // Concrete compiled Wave 7 semantics:
+        let oo = match self.kind {
+            DeadPureAfterReturn => ValOk,
+            DeadForVarAfterReturn => if GUARD_FOR_VAR_HOIST { ValUndef } else { ThrowsRefErr },
+            NullishOptChain => ValUndef,
+            ParenNullishOptChain => if GUARD_PAREN_OPT_CHAIN { ThrowsTypeErr } else { ValUndef },
+            UnshadowedBoolCond => ValOk,
+            ShadowedBoolCond => if GUARD_SHADOWED_BOOLEAN { ValUndef } else { ValOk },
+        };
+
+        let fired = self.kind == DeadPureAfterReturn || self.kind == NullishOptChain || self.kind == UnshadowedBoolCond;
+
+        Self {
+            ..self,
+            phase: Done,
+            nat_out: no,
+            opt_out: oo,
+            pruned_fired: fired,
+        }
+    }
+
+    action next(self) -> State {
+        self.run()
+    }
+
+    fn is_done(self) -> Bool {
+        self.phase == Done
+    }
+
+    fn obs_equiv(self) -> Bool {
+        self.nat_out == self.opt_out
+    }
+}
+
+model fixed {
+    const GUARD_FOR_VAR_HOIST = true;
+    const GUARD_PAREN_OPT_CHAIN = true;
+    const GUARD_SHADOWED_BOOLEAN = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+}
+
+model drop_hoisted_for_var_bug {
+    ..fixed;
+    const GUARD_FOR_VAR_HOIST = false;
+    expect = invariant;
+}
+
+model collapse_paren_opt_chain_bug {
+    ..fixed;
+    const GUARD_PAREN_OPT_CHAIN = false;
+    expect = invariant;
+}
+
+model ignore_shadowed_boolean_bug {
+    ..fixed;
+    const GUARD_SHADOWED_BOOLEAN = false;
+    expect = invariant;
+}
