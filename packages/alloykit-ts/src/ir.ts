@@ -376,6 +376,95 @@ export function emitStaticObjLookupFastPath(
   return keyIsSimpleIdent ? `(${expr})` : `(((${kv}) => (${expr}))(${keyExpr}))`;
 }
 
+export interface ObjectEntriesFusionIR {
+  readonly objExpr: string;
+  readonly originalExpr: string;
+  readonly stages: ReadonlyArray<
+    | { readonly kind: "filter"; readonly keyParam: string; readonly valParam: string; readonly bodyExpr: string }
+    | { readonly kind: "map"; readonly keyParam: string; readonly valParam: string; readonly bodyExpr: string }
+  >;
+  readonly terminal:
+    | { readonly kind: "collect" }
+    | { readonly kind: "toObject"; readonly keyExpr?: string; readonly valExpr?: string }
+    | { readonly kind: "toMap"; readonly keyExpr?: string; readonly valExpr?: string }
+    | { readonly kind: "count" };
+}
+
+/**
+ * Emit a zero-tuple-allocation `for..in` loop for fused `Object.entries(obj).filter(([k, v]) => ...)`
+ * and `Object.fromEntries(Object.entries(obj).filter(([k, v]) => ...))`.
+ *
+ * Soundness guard: falls back to native `Object.entries(obj)` if `obj` is null/undefined,
+ * non-object (e.g. string), or an Array, and checks `Object.prototype.hasOwnProperty.call(obj, k)`!
+ */
+export function emitFusedObjectEntries(ir: ObjectEntriesFusionIR, id: number): string {
+  const objVar = `__ak_eo${id}`;
+  const keyVar = `__ak_ek${id}`;
+  const valVar = `__ak_ev${id}`;
+  const outVar = `__ak_er${id}`;
+  const hasOwn = "Object.prototype.hasOwnProperty";
+
+  const bodyLines: string[] = [];
+  let curExpr = `[${keyVar}, ${valVar}]`;
+  let isTupleDirect = true;
+
+  for (let s = 0; s < ir.stages.length; s++) {
+    const st = ir.stages[s]!;
+    if (st.kind === "filter") {
+      const cond = st.bodyExpr.replaceAll(st.keyParam, keyVar).replaceAll(st.valParam, valVar);
+      bodyLines.push(`if (!(${cond})) continue;`);
+    } else {
+      const nv = `__ak_es${id}_${s}`;
+      const mapped = st.bodyExpr.replaceAll(st.keyParam, keyVar).replaceAll(st.valParam, valVar);
+      bodyLines.push(`const ${nv} = ${mapped};`);
+      curExpr = nv;
+      isTupleDirect = false;
+    }
+  }
+
+  let prologue = "";
+  let leaf = "";
+  let epilogue = `return ${outVar};`;
+
+  switch (ir.terminal.kind) {
+    case "collect":
+      prologue = `const ${outVar} = [];`;
+      leaf = `${outVar}.push(${curExpr});`;
+      break;
+    case "count":
+      prologue = `let ${outVar} = 0;`;
+      leaf = `${outVar}++;`;
+      break;
+    case "toObject":
+      prologue = `const ${outVar} = {};`;
+      if (ir.terminal.keyExpr !== undefined && ir.terminal.valExpr !== undefined) {
+        const ke = ir.terminal.keyExpr.replaceAll("__AK_EK__", keyVar).replaceAll("__AK_EV__", valVar);
+        const ve = ir.terminal.valExpr.replaceAll("__AK_EK__", keyVar).replaceAll("__AK_EV__", valVar);
+        leaf = `${outVar}[${ke}] = ${ve};`;
+      } else if (isTupleDirect) {
+        leaf = `${outVar}[${keyVar}] = ${valVar};`;
+      } else {
+        leaf = `${outVar}[${curExpr}[0]] = ${curExpr}[1];`;
+      }
+      break;
+    case "toMap":
+      prologue = `const ${outVar} = new Map();`;
+      if (ir.terminal.keyExpr !== undefined && ir.terminal.valExpr !== undefined) {
+        const ke = ir.terminal.keyExpr.replaceAll("__AK_EK__", keyVar).replaceAll("__AK_EV__", valVar);
+        const ve = ir.terminal.valExpr.replaceAll("__AK_EK__", keyVar).replaceAll("__AK_EV__", valVar);
+        leaf = `${outVar}.set(${ke}, ${ve});`;
+      } else if (isTupleDirect) {
+        leaf = `${outVar}.set(${keyVar}, ${valVar});`;
+      } else {
+        leaf = `${outVar}.set(${curExpr}[0], ${curExpr}[1]);`;
+      }
+      break;
+  }
+
+  const fallback = ir.originalExpr.replace("__AK_OBJ__", objVar);
+  return `(((${objVar}) => { if (typeof ${objVar} !== "object" || ${objVar} === null || Array.isArray(${objVar})) return ${fallback}; ${prologue} for (const ${keyVar} in ${objVar}) { if (!${hasOwn}.call(${objVar}, ${keyVar})) continue; const ${valVar} = ${objVar}[${keyVar}]; ${bodyLines.join(" ")} ${leaf} } ${epilogue} })(${ir.objExpr}))`;
+}
+
 export function serializeComptimeValue(value: unknown, seen: Set<object> = new Set()): string {
   if (value === null) return "null";
   if (value === undefined) return "undefined";

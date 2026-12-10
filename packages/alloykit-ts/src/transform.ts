@@ -37,12 +37,14 @@ import {
 } from "@alloykit/core";
 import {
   AlloyTsUnsupportedError,
+  emitFusedObjectEntries,
   emitFusedPipeline,
   emitStaticIncludesUnroll,
   emitStaticMapGetUnroll,
   emitStaticObjLookupFastPath,
   serializeComptimeValue,
   type ArrayPipelineIR,
+  type ObjectEntriesFusionIR,
   type PipelineStage,
   type PipelineTerminal,
 } from "./ir.js";
@@ -322,24 +324,197 @@ function extractPureUnaryCallback(
   sf: ts.SourceFile,
   source: string,
   placeholder: string,
-): { readonly paramPlaceholder: string; readonly bodyExpr: string; readonly rawBody: ts.Expression; readonly paramName: string } | null {
+  shadowed?: ReadonlySet<string>,
+): { readonly paramPlaceholder: string; readonly bodyExpr: string; readonly rawBody?: ts.Expression; readonly paramName?: string } | null {
   if (!arg) return null;
   const u = unwrapParens(arg);
+
+  // Point-free pure constructors: `.filter(Boolean)`, `.map(Number)`, `.map(String)`
+  if (ts.isIdentifier(u) && !(shadowed?.has(u.text))) {
+    if (u.text === "Boolean") return { paramPlaceholder: placeholder, bodyExpr: `Boolean(${placeholder})` };
+    if (u.text === "Number") return { paramPlaceholder: placeholder, bodyExpr: `Number(${placeholder})` };
+    if (u.text === "String") return { paramPlaceholder: placeholder, bodyExpr: `String(${placeholder})` };
+  }
+
   if (!ts.isArrowFunction(u) && !ts.isFunctionExpression(u)) return null;
   if (u.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return null;
   if (u.asteriskToken) return null;
   if (u.parameters.length !== 1) return null;
   const p = u.parameters[0]!;
-  if (p.dotDotDotToken || p.initializer || !ts.isIdentifier(p.name)) return null;
+  if (p.dotDotDotToken || p.initializer) return null;
 
   const bodyExpr = extractSingleReturnBody(u);
   if (!bodyExpr || !isStaticallyPureExpr(bodyExpr)) return null;
-  const map = new Map([[p.name.text, placeholder]]);
+
+  if (ts.isIdentifier(p.name)) {
+    const map = new Map([[p.name.text, placeholder]]);
+    return {
+      paramPlaceholder: placeholder,
+      bodyExpr: parameterizePureExpr(bodyExpr, sf, source, map),
+      rawBody: bodyExpr,
+      paramName: p.name.text,
+    };
+  }
+
+  // Object-destructured param: `({ active, name: n }) => ...` (no defaults/rest/nested)
+  if (ts.isObjectBindingPattern(p.name) && p.name.elements.length > 0) {
+    const map = new Map<string, string>();
+    for (const el of p.name.elements) {
+      if (el.dotDotDotToken || el.initializer || !ts.isIdentifier(el.name)) return null;
+      const key = el.propertyName
+        ? (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName) || ts.isNumericLiteral(el.propertyName)
+            ? el.propertyName.text
+            : null)
+        : el.name.text;
+      if (key === null) return null;
+      map.set(el.name.text, `${placeholder}[${JSON.stringify(key)}]`);
+    }
+    return {
+      paramPlaceholder: placeholder,
+      bodyExpr: parameterizePureExpr(bodyExpr, sf, source, map),
+    };
+  }
+
+  // Tuple-destructured param: `([k, v]) => ...` (no defaults/rest/nested)
+  if (ts.isArrayBindingPattern(p.name) && p.name.elements.length > 0) {
+    const map = new Map<string, string>();
+    for (let idx = 0; idx < p.name.elements.length; idx++) {
+      const el = p.name.elements[idx]!;
+      if (ts.isOmittedExpression(el)) continue;
+      if (el.dotDotDotToken || el.initializer || !ts.isIdentifier(el.name)) return null;
+      map.set(el.name.text, `${placeholder}[${idx}]`);
+    }
+    if (map.size === 0) return null;
+    return {
+      paramPlaceholder: placeholder,
+      bodyExpr: parameterizePureExpr(bodyExpr, sf, source, map),
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Match a zero-tuple `Object.entries(obj).filter(([k, v]) => ...).map(([k, v]) => ...)` pipeline!
+ */
+function matchObjectEntriesPipeline(
+  call: ts.CallExpression,
+  sf: ts.SourceFile,
+  source: string,
+  terminal: ObjectEntriesFusionIR["terminal"],
+  outerWrapExpr?: { readonly prefix: string; readonly suffix: string },
+): ObjectEntriesFusionIR | null {
+  const chain: Array<{ readonly method: "filter" | "map"; readonly call: ts.CallExpression }> = [];
+  let cur: ts.Expression = call;
+
+  while (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+    const m = cur.expression.name.text;
+    if (m !== "filter" && m !== "map") break;
+    chain.push({ method: m, call: cur });
+    cur = cur.expression.expression;
+  }
+
+  if (chain.length === 0) return null;
+  // Base must be `Object.entries(objExpr)`!
+  const base = unwrapParens(cur);
+  if (
+    !ts.isCallExpression(base) ||
+    base.arguments.length !== 1 ||
+    !ts.isPropertyAccessExpression(base.expression) ||
+    !ts.isIdentifier(base.expression.expression) ||
+    base.expression.expression.text !== "Object" ||
+    base.expression.name.text !== "entries"
+  ) {
+    return null;
+  }
+  const objArg = base.arguments[0]!;
+  if (ts.isIdentifier(unwrapParens(objArg)) && (unwrapParens(objArg) as ts.Identifier).text.startsWith("__ak_eo")) {
+    return null; // Never re-lower inside generated fallback!
+  }
+
+  chain.reverse();
+  const stages: Array<
+    | { readonly kind: "filter"; readonly keyParam: string; readonly valParam: string; readonly bodyExpr: string }
+    | { readonly kind: "map"; readonly keyParam: string; readonly valParam: string; readonly bodyExpr: string }
+  > = [];
+  let outTerminal = terminal;
+
+  for (let i = 0; i < chain.length; i++) {
+    const step = chain[i]!;
+    const isLast = i === chain.length - 1;
+    if (step.call.arguments.length !== 1) return null;
+    const fn = unwrapParens(step.call.arguments[0]!);
+    if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return null;
+    if (fn.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) || fn.asteriskToken) return null;
+    if (fn.parameters.length !== 1) return null;
+    const p = fn.parameters[0]!;
+    if (p.dotDotDotToken || p.initializer || !ts.isArrayBindingPattern(p.name)) return null;
+    if (p.name.elements.length < 1 || p.name.elements.length > 2) return null;
+
+    const e0 = p.name.elements[0]!;
+    const e1 = p.name.elements[1];
+    let kName: string | null = null;
+    let vName: string | null = null;
+    if (!ts.isOmittedExpression(e0)) {
+      if (e0.dotDotDotToken || e0.initializer || !ts.isIdentifier(e0.name)) return null;
+      kName = e0.name.text;
+    }
+    if (e1 && !ts.isOmittedExpression(e1)) {
+      if (e1.dotDotDotToken || e1.initializer || !ts.isIdentifier(e1.name)) return null;
+      vName = e1.name.text;
+    }
+    const bodyExpr = extractSingleReturnBody(fn);
+    if (!bodyExpr || !isStaticallyPureExpr(bodyExpr)) return null;
+
+    // Only pure filter stages may precede a final map stage (once mapped to non-tuple, bail)
+    if (stages.some((s) => s.kind === "map")) return null;
+
+    // Tuple scalarization on final map `([k, v]) => [newK, newV]` into Object.fromEntries / new Map!
+    if (isLast && step.method === "map" && (terminal.kind === "toObject" || terminal.kind === "toMap")) {
+      const raw = unwrapParens(bodyExpr);
+      if (
+        ts.isArrayLiteralExpression(raw) &&
+        raw.elements.length === 2 &&
+        !ts.isSpreadElement(raw.elements[0]!) &&
+        !ts.isSpreadElement(raw.elements[1]!) &&
+        !ts.isOmittedExpression(raw.elements[0]!) &&
+        !ts.isOmittedExpression(raw.elements[1]!)
+      ) {
+        const pMap = new Map<string, string>();
+        if (kName) pMap.set(kName, "__AK_EK__");
+        if (vName) pMap.set(vName, "__AK_EV__");
+        outTerminal = {
+          kind: terminal.kind,
+          keyExpr: parameterizePureExpr(raw.elements[0]!, sf, source, pMap),
+          valExpr: parameterizePureExpr(raw.elements[1]!, sf, source, pMap),
+        };
+        continue;
+      }
+    }
+
+    const kp = `__AK_EK${i}__`;
+    const vp = `__AK_EV${i}__`;
+    const pMap = new Map<string, string>();
+    if (kName) pMap.set(kName, kp);
+    if (vName) pMap.set(vName, vp);
+    stages.push({
+      kind: step.method,
+      keyParam: kp,
+      valParam: vp,
+      bodyExpr: parameterizePureExpr(bodyExpr, sf, source, pMap),
+    });
+  }
+
+  const objExpr = source.slice(objArg.getStart(sf), objArg.getEnd());
+  const tailSrc = source.slice(base.getEnd(), call.getEnd());
+  const coreFallback = `Object.entries(__AK_OBJ__)${tailSrc}`;
+  const originalExpr = outerWrapExpr ? `${outerWrapExpr.prefix}${coreFallback}${outerWrapExpr.suffix}` : coreFallback;
+
   return {
-    paramPlaceholder: placeholder,
-    bodyExpr: parameterizePureExpr(bodyExpr, sf, source, map),
-    rawBody: bodyExpr,
-    paramName: p.name.text,
+    objExpr,
+    originalExpr,
+    stages,
+    terminal: outTerminal,
   };
 }
 
@@ -422,7 +597,7 @@ function matchArrayPipeline(
       if (!cb) return null;
 
       // Tuple scalarization for `new Map(xs.map(x => [k, v]))` and `Object.fromEntries(xs.map(x => [k, v]))`!
-      if (isLast && (containerKind === "toMap" || containerKind === "toObject") && step.method === "map") {
+      if (isLast && (containerKind === "toMap" || containerKind === "toObject") && step.method === "map" && cb.rawBody && cb.paramName) {
         const raw = unwrapParens(cb.rawBody);
         if (ts.isArrayLiteralExpression(raw) && raw.elements.length === 2 &&
             !ts.isSpreadElement(raw.elements[0]!) && !ts.isSpreadElement(raw.elements[1]!) &&
@@ -438,7 +613,7 @@ function matchArrayPipeline(
       // Unwrap single-arg pure IIFE inside map stages:
       // `map(x => ((p) => clampBody)(arg))` -> `map(x => arg)` + `map(p => clampBody)`
       // Eliminates inner arrow closure call inside fused loops!
-      if (step.method === "map") {
+      if (step.method === "map" && cb.rawBody && cb.paramName) {
         const raw = unwrapParens(cb.rawBody);
         if (
           ts.isCallExpression(raw) &&
@@ -1260,13 +1435,22 @@ async function runTsPass(
       }
     }
 
-    // 0d. Fused `xs.filter(p).length` -> zero-alloc count loop!
+    // 0d. Fused `Object.entries(obj).filter(...).length` AND `xs.filter(p).length` -> zero-alloc count loop!
     if (
       ts.isPropertyAccessExpression(node) &&
       node.name.text === "length" &&
       ts.isCallExpression(unwrapParens(node.expression))
     ) {
       const innerCall = unwrapParens(node.expression) as ts.CallExpression;
+      if (!shadowed.has("Object")) {
+        const oeIr = matchObjectEntriesPipeline(innerCall, sf, source, { kind: "count" }, { prefix: "", suffix: ".length" });
+        if (oeIr) {
+          edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedObjectEntries(oeIr, uid++) });
+          sites++;
+          options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:fusedEntriesCount" });
+          return;
+        }
+      }
       const pipeIr = matchArrayPipeline(innerCall, sf, source, 1, { kind: "count" }, { prefix: "", suffix: ".length" });
       if (pipeIr && pipeIr.stages.some((s) => s.kind === "filter" || s.kind === "flatMap")) {
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
@@ -1423,6 +1607,15 @@ async function runTsPass(
       if ((ctor === "Set" || ctor === "Map") && args.length === 1) {
         const inner = unwrapParens(args[0]!);
         if (ts.isCallExpression(inner)) {
+          if (ctor === "Map" && !shadowed.has("Object")) {
+            const oeIr = matchObjectEntriesPipeline(inner, sf, source, { kind: "toMap" }, { prefix: "new Map(", suffix: ")" });
+            if (oeIr) {
+              edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedObjectEntries(oeIr, uid++) });
+              sites++;
+              options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:fusedEntriesMap" });
+              return;
+            }
+          }
           const pipeIr = matchArrayPipeline(
             inner,
             sf,
@@ -1707,7 +1900,37 @@ async function runTsPass(
         }
       }
 
-      // 8. Container-fused `Object.fromEntries(xs.filter/map(x => [k, v]))`
+      // 7f. Static `new TextEncoder().encode("static string")` -> `new Uint8Array([...bytes])`!
+      if (
+        !shadowed.has("TextEncoder") &&
+        !shadowed.has("Uint8Array") &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "encode" &&
+        node.arguments.length === 1
+      ) {
+        const recv = unwrapParens(node.expression.expression);
+        if (
+          ts.isNewExpression(recv) &&
+          ts.isIdentifier(recv.expression) &&
+          recv.expression.text === "TextEncoder" &&
+          (!recv.arguments || recv.arguments.length === 0)
+        ) {
+          const strVal = evalStaticExpr(node.arguments[0]!, localConsts, shadowed);
+          if (strVal && strVal.kind === "prim" && typeof strVal.value === "string") {
+            const bytes = new TextEncoder().encode(strVal.value);
+            edits.push({
+              start: node.getStart(sf),
+              end: node.getEnd(),
+              replacement: `new Uint8Array([${Array.from(bytes).join(", ")}])`,
+            });
+            sites++;
+            options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:staticTextEncoder" });
+            return;
+          }
+        }
+      }
+
+      // 8. Container-fused `Object.fromEntries(Object.entries(obj).filter/map(...))` AND `Object.fromEntries(xs.filter/map(x => [k, v]))`
       if (
         !shadowed.has("Object") &&
         ts.isPropertyAccessExpression(node.expression) &&
@@ -1718,6 +1941,16 @@ async function runTsPass(
       ) {
         const inner = unwrapParens(node.arguments[0]!);
         if (ts.isCallExpression(inner)) {
+          const oeIr = matchObjectEntriesPipeline(inner, sf, source, { kind: "toObject" }, {
+            prefix: "Object.fromEntries(",
+            suffix: ")",
+          });
+          if (oeIr) {
+            edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedObjectEntries(oeIr, uid++) });
+            sites++;
+            options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:fusedEntriesFromEntries" });
+            return;
+          }
           const pipeIr = matchArrayPipeline(inner, sf, source, 1, { kind: "toObject" }, {
             prefix: "Object.fromEntries(",
             suffix: ")",
@@ -1825,6 +2058,17 @@ async function runTsPass(
         sites++;
         options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:staticCallFold" });
         return;
+      }
+
+      // 9c. Zero-tuple `Object.entries(obj).filter/map(([k, v]) => ...)` fusion!
+      if (!shadowed.has("Object")) {
+        const oeIr = matchObjectEntriesPipeline(node, sf, source, { kind: "collect" });
+        if (oeIr) {
+          edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedObjectEntries(oeIr, uid++) });
+          sites++;
+          options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:fusedObjectEntries" });
+          return;
+        }
       }
 
       // 10. Pure array pipeline fusion (>= 2 stages, OR single-stage .reduce() which is ~4.2x faster!)

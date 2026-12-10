@@ -658,4 +658,67 @@ export function process(nums: number[]) {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("Wave 5: point-free filter(Boolean)/map(Number), destructured callbacks ({a})/([k,v]), Object.entries fusion, TextEncoder, static URL, JSON.parse consts", async () => {
+    const src = `
+      const CFG_JSON = JSON.parse('{"host":"edge.example.com","retries":4}');
+
+      export function cleanAndSum(raw: Array<string | null | undefined>): number {
+        return raw.filter(Boolean).map(Number).reduce((a, b) => a + b, 0);
+      }
+
+      export function destructuredCallbacks(users: Array<{ name: string; active: boolean }>) {
+        return users.filter(({ active }) => active).map(({ name }) => name.toUpperCase());
+      }
+
+      export function stripUndefined(obj: Record<string, number | undefined>) {
+        return Object.fromEntries(
+          Object.entries(obj).filter(([, v]) => v !== undefined).map(([k, v]) => [k.toUpperCase(), (v as number) * 2]),
+        );
+      }
+
+      export function countPositiveEntries(obj: Record<string, number>): number {
+        return Object.entries(obj).filter(([, v]) => v > 0).length;
+      }
+
+      export function edgeStatics() {
+        const u = new URL("https://api.example.com:8443/v2/orders?limit=25#top");
+        return {
+          bytes: Array.from(new TextEncoder().encode("data: ok\\n\\n")),
+          path: new URL("https://api.example.com/v2/orders?limit=25").pathname,
+          limit: new URL("https://api.example.com/v2/orders?limit=25").searchParams.get("limit"),
+          hex: Number.parseInt("ff", 16),
+          cfgHost: CFG_JSON.host,
+          cfgRetries: CFG_JSON.retries,
+          uOrigin: u.origin,
+        };
+      }
+    `;
+
+    const pair = await buildTsPair(src);
+    try {
+      expect(pair.compiledCode).not.toContain("new TextEncoder");
+      expect(pair.compiledCode).not.toContain("JSON.parse");
+      expect(pair.compiledCode).not.toContain("Number.parseInt");
+      expect(pair.compiledCode).toContain("for (const __ak_ek");
+      expect(pair.compiledCode).toContain("255");
+      expect(pair.compiledCode).toContain('"edge.example.com"');
+
+      expect(pair.compiledMod.cleanAndSum(["10", null, "25", "", undefined, "5"])).toBe(40);
+      expect(pair.compiledMod.destructuredCallbacks([
+        { name: "alice", active: true },
+        { name: "bob", active: false },
+        { name: "carol", active: true },
+      ])).toEqual(["ALICE", "CAROL"]);
+      expect(pair.compiledMod.stripUndefined({ a: 1, b: undefined, c: 3 })).toEqual({ A: 2, C: 6 });
+      // Prototype safety on Object.entries fusion!
+      const proto = { inherited: 999 };
+      const child = Object.assign(Object.create(proto), { own: 5, neg: -1 });
+      expect(pair.compiledMod.countPositiveEntries(child)).toBe(1);
+      // Fresh Uint8Array on every call (zero aliasing!)
+      expect(pair.compiledMod.edgeStatics()).toEqual(pair.nativeMod.edgeStatics());
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

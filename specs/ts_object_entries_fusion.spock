@@ -1,0 +1,74 @@
+// Soundness of @alloykit/ts `Object.entries(obj).filter(([k, v]) => ...)` zero-tuple fusion:
+//   Replacing `Object.entries(obj)` with `for (const k in obj)` is ONLY sound when:
+//     1. Non-object / null / undefined / Array inputs hit the runtime guard and fall back
+//        to native `Object.entries(obj)` (preserving TypeError on null & char-index on strings!).
+//     2. Inherited prototype keys are skipped via `Object.prototype.hasOwnProperty.call(obj, k)`.
+//
+// Code: packages/alloykit-ts/src/ir.ts (emitFusedObjectEntries)
+
+const GUARD_PLAIN_OBJECT: Bool;
+const CHECK_HAS_OWN: Bool;
+
+type InputKind = | PlainObject | ProtoPollutedObject | NullOrString
+type Phase = | Start | Done
+
+struct State {
+    kind: InputKind,
+    phase: Phase,
+    wrong_behavior: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any k: InputKind {
+            State { kind: k, phase: Start, wrong_behavior: false }
+        }
+    }
+
+    action run(self) -> State {
+        require self.phase == Start;
+        if self.kind == PlainObject {
+            Self { ..self, phase: Done, wrong_behavior: false }
+        } else if self.kind == ProtoPollutedObject {
+            Self { ..self, phase: Done, wrong_behavior: !CHECK_HAS_OWN }
+        } else {
+            // NullOrString
+            Self { ..self, phase: Done, wrong_behavior: !GUARD_PLAIN_OBJECT }
+        }
+    }
+
+    action next(self) -> State { self.run() }
+
+    fn preserves_object_entries_semantics(self) -> Bool {
+        !self.wrong_behavior
+    }
+}
+
+model fixed {
+    const GUARD_PLAIN_OBJECT = true;
+    const CHECK_HAS_OWN = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_object_entries_semantics];
+    deadlock = false;
+}
+
+model missing_null_guard_bug {
+    const GUARD_PLAIN_OBJECT = false;
+    const CHECK_HAS_OWN = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_object_entries_semantics];
+    deadlock = false;
+    expect = invariant;
+}
+
+model missing_has_own_bug {
+    const GUARD_PLAIN_OBJECT = true;
+    const CHECK_HAS_OWN = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_object_entries_semantics];
+    deadlock = false;
+    expect = invariant;
+}

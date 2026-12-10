@@ -106,6 +106,18 @@ function maxPrice(items: Array<{ price: number }>) {
   return Math.max(...items.map((x) => x.price));
 }
 
+function cleanEntries(obj: Record<string, number | undefined>) {
+  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined));
+}
+
+function encodeSseChunk() {
+  return new TextEncoder().encode("data: ok\\n\\n");
+}
+
+function filterTruthySum(raw: Array<string | null>) {
+  return raw.filter(Boolean).map(Number).reduce((a, b) => a + b, 0);
+}
+
 // 4 rotating dynamic input sets so V8 TurboFan cannot LICM-hoist calls across iterations!
 const ITEM_SETS = Array.from({ length: 4 }, (_, s) =>
   Array.from({ length: 50 }, (_, i) => ({
@@ -122,6 +134,10 @@ const ROLES = ["admin", "editor", "member", "guest"];
 const SLUGS = ["order-1", "order-2", "order-3", "bad slug!"];
 const IDS = ["ord_1", "ord_2", "ord_3", "ord_4"];
 const CODES = [200, 201, 404, 500];
+const REC_SETS = Array.from({ length: 4 }, (_, s) => ({ a: s + 1, b: undefined, c: s + 3, d: undefined, e: s + 5, f: s + 7 }));
+const RAW_SETS = Array.from({ length: 4 }, (_, s) =>
+  Array.from({ length: 40 }, (_, i) => (i % 3 === 0 ? null : String(i + s))),
+);
 
 export default {
   async fetch(req: Request): Promise<Response> {
@@ -176,6 +192,15 @@ export default {
       case "maxPrice":
         for (let i = 0; i < n; i++) acc += maxPrice(ITEM_SETS[i & 3]!);
         break;
+      case "cleanEntries":
+        for (let i = 0; i < n; i++) acc += cleanEntries(REC_SETS[i & 3]!).a ?? 0;
+        break;
+      case "encodeSseChunk":
+        for (let i = 0; i < n; i++) acc += encodeSseChunk()[i & 7]!;
+        break;
+      case "filterTruthySum":
+        for (let i = 0; i < n; i++) acc += filterTruthySum(RAW_SETS[i & 3]!);
+        break;
       default:
         return new Response("ok");
     }
@@ -198,6 +223,9 @@ const OPS: ReadonlyArray<readonly [string, number]> = [
   ["firstActivePrice", 500_000],
   ["top3ActivePrices", 250_000],
   ["maxPrice", 250_000],
+  ["cleanEntries", 120_000],
+  ["encodeSseChunk", 500_000],
+  ["filterTruthySum", 120_000],
 ];
 
 function median(xs: number[]): number {

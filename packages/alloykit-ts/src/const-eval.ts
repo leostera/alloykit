@@ -212,18 +212,53 @@ export function evalStaticExpr(
       }
     }
 
-    // JSON.stringify(staticConst)
+    // JSON.stringify(staticConst) & JSON.parse(staticJsonStr)
+    if (ts.isIdentifier(recv) && recv.text === "JSON" && !shadowed.has("JSON") && u.arguments.length === 1) {
+      if (method === "stringify") {
+        const arg = evalStaticExpr(u.arguments[0]!, env, shadowed);
+        if (arg) {
+          const res = JSON.stringify(staticConstToPlainJs(arg));
+          return { kind: "prim", value: res };
+        }
+      } else if (method === "parse") {
+        const arg = evalStaticExpr(u.arguments[0]!, env, shadowed);
+        if (arg && arg.kind === "prim" && typeof arg.value === "string") {
+          try {
+            return plainJsToStaticConst(JSON.parse(arg.value));
+          } catch {
+            // Invalid JSON -> preserve runtime SyntaxError!
+          }
+        }
+      }
+    }
+
+    // Number.parseInt / Number.parseFloat on static strings
+    if (ts.isIdentifier(recv) && recv.text === "Number" && !shadowed.has("Number")) {
+      if (method === "parseInt" && (u.arguments.length === 1 || u.arguments.length === 2)) {
+        const s = evalStaticExpr(u.arguments[0]!, env, shadowed);
+        const r = u.arguments.length === 2 ? evalStaticExpr(u.arguments[1]!, env, shadowed) : { kind: "prim" as const, value: undefined };
+        if (s && s.kind === "prim" && typeof s.value === "string" && r && r.kind === "prim") {
+          return { kind: "prim", value: Number.parseInt(s.value, typeof r.value === "number" ? r.value : undefined) };
+        }
+      } else if (method === "parseFloat" && u.arguments.length === 1) {
+        const s = evalStaticExpr(u.arguments[0]!, env, shadowed);
+        if (s && s.kind === "prim" && typeof s.value === "string") {
+          return { kind: "prim", value: Number.parseFloat(s.value) };
+        }
+      }
+    }
+
+    // Static `new URL("https://...").searchParams.get("k")`
     if (
-      ts.isIdentifier(recv) &&
-      recv.text === "JSON" &&
-      !shadowed.has("JSON") &&
-      method === "stringify" &&
-      u.arguments.length === 1
+      method === "get" &&
+      u.arguments.length === 1 &&
+      ts.isPropertyAccessExpression(recv) &&
+      recv.name.text === "searchParams"
     ) {
-      const arg = evalStaticExpr(u.arguments[0]!, env, shadowed);
-      if (arg) {
-        const res = JSON.stringify(staticConstToPlainJs(arg));
-        return { kind: "prim", value: res };
+      const urlObj = evalStaticUrl(recv.expression, env, shadowed);
+      const keyVal = evalStaticExpr(u.arguments[0]!, env, shadowed);
+      if (urlObj && keyVal && keyVal.kind === "prim" && typeof keyVal.value === "string") {
+        return { kind: "prim", value: urlObj.searchParams.get(keyVal.value) };
       }
     }
 
@@ -305,9 +340,27 @@ export function evalStaticExpr(
     }
   }
 
-  if (ts.isCallExpression(u) && ts.isIdentifier(u.expression) && u.arguments.length === 1 && !shadowed.has(u.expression.text)) {
+  if (ts.isCallExpression(u) && ts.isIdentifier(u.expression) && !shadowed.has(u.expression.text)) {
     const fnName = u.expression.text;
-    if (fnName === "encodeURIComponent" || fnName === "decodeURIComponent" || fnName === "btoa" || fnName === "atob") {
+    if (fnName === "parseInt" && (u.arguments.length === 1 || u.arguments.length === 2)) {
+      const s = evalStaticExpr(u.arguments[0]!, env, shadowed);
+      const r = u.arguments.length === 2 ? evalStaticExpr(u.arguments[1]!, env, shadowed) : { kind: "prim" as const, value: undefined };
+      if (s && s.kind === "prim" && typeof s.value === "string" && r && r.kind === "prim") {
+        return { kind: "prim", value: parseInt(s.value, typeof r.value === "number" ? r.value : undefined) };
+      }
+    } else if (fnName === "parseFloat" && u.arguments.length === 1) {
+      const s = evalStaticExpr(u.arguments[0]!, env, shadowed);
+      if (s && s.kind === "prim" && typeof s.value === "string") {
+        return { kind: "prim", value: parseFloat(s.value) };
+      }
+    } else if ((fnName === "Number" || fnName === "String" || fnName === "Boolean") && u.arguments.length === 1) {
+      const av = evalStaticExpr(u.arguments[0]!, env, shadowed);
+      if (av && av.kind === "prim") {
+        if (fnName === "Number") return { kind: "prim", value: Number(av.value) };
+        if (fnName === "String") return { kind: "prim", value: String(av.value) };
+        return { kind: "prim", value: Boolean(av.value) };
+      }
+    } else if (u.arguments.length === 1 && (fnName === "encodeURIComponent" || fnName === "decodeURIComponent" || fnName === "btoa" || fnName === "atob")) {
       const av = evalStaticExpr(u.arguments[0]!, env, shadowed);
       if (av && av.kind === "prim" && typeof av.value === "string") {
         try {
@@ -323,6 +376,22 @@ export function evalStaticExpr(
   }
 
   if (ts.isPropertyAccessExpression(u)) {
+    // Static `new URL("https://...").pathname / .origin / .host / .hostname / .protocol / .port / .search / .hash / .href`
+    const staticUrl = evalStaticUrl(u.expression, env, shadowed);
+    if (staticUrl) {
+      switch (u.name.text) {
+        case "href": return { kind: "prim", value: staticUrl.href };
+        case "origin": return { kind: "prim", value: staticUrl.origin };
+        case "protocol": return { kind: "prim", value: staticUrl.protocol };
+        case "host": return { kind: "prim", value: staticUrl.host };
+        case "hostname": return { kind: "prim", value: staticUrl.hostname };
+        case "port": return { kind: "prim", value: staticUrl.port };
+        case "pathname": return { kind: "prim", value: staticUrl.pathname };
+        case "search": return { kind: "prim", value: staticUrl.search };
+        case "hash": return { kind: "prim", value: staticUrl.hash };
+      }
+    }
+
     if (ts.isIdentifier(u.expression) && u.expression.text === "Math" && !shadowed.has("Math")) {
       switch (u.name.text) {
         case "PI": return { kind: "prim", value: Math.PI };
@@ -714,6 +783,60 @@ export function collectImmutableConsts(
   }
 
   return { env, importedModules };
+}
+
+function evalStaticUrl(
+  expr: ts.Expression,
+  env: ReadonlyMap<string, StaticConstValue>,
+  shadowed: ReadonlySet<string>,
+): URL | null {
+  const u = unwrap(expr);
+  if (!ts.isNewExpression(u) || !ts.isIdentifier(u.expression) || u.expression.text !== "URL" || shadowed.has("URL")) {
+    return null;
+  }
+  const args = u.arguments ?? [];
+  if (args.length !== 1 && args.length !== 2) return null;
+  const a0 = evalStaticExpr(args[0]!, env, shadowed);
+  if (!a0 || a0.kind !== "prim" || typeof a0.value !== "string") return null;
+  const a1 = args.length === 2 ? evalStaticExpr(args[1]!, env, shadowed) : null;
+  if (args.length === 2) {
+    if (!a1 || a1.kind !== "prim" || typeof a1.value !== "string") return null;
+    try {
+      return new URL(a0.value, a1.value);
+    } catch {
+      return null;
+    }
+  }
+  try {
+    return new URL(a0.value);
+  } catch {
+    return null;
+  }
+}
+
+function plainJsToStaticConst(val: unknown): StaticConstValue | null {
+  if (val === null || val === undefined || typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
+    return { kind: "prim", value: val };
+  }
+  if (Array.isArray(val)) {
+    const items: StaticConstValue[] = [];
+    for (const el of val) {
+      const c = plainJsToStaticConst(el);
+      if (!c) return null;
+      items.push(c);
+    }
+    return { kind: "arr", items };
+  }
+  if (typeof val === "object") {
+    const props = new Map<string, StaticConstValue>();
+    for (const [k, v] of Object.entries(val)) {
+      const c = plainJsToStaticConst(v);
+      if (!c) return null;
+      props.set(k, c);
+    }
+    return { kind: "obj", props };
+  }
+  return null;
 }
 
 /** Convert a StaticConstValue into a plain JS value (for compile-time JSON.stringify). */
