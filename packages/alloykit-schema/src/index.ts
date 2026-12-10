@@ -17,8 +17,10 @@ export {
 
 export {
   compileIRToModule,
+  createSharedEmitRegistry,
   emitInlineParser,
   emitInlineStringifier,
+  SharedEmitRegistry,
   type CompileTarget,
   type InlineEmitResult,
   type ObjectEmitHints,

@@ -1,0 +1,113 @@
+// Soundness of file-wide SharedEmitRegistry sub-validator deduplication:
+//   1. Strict vs non-strict validators for the same IR node MUST have distinct canonical
+//      keys (otherwise an intersection's non-strict inner validator collides with a strict
+//      object validator and accepts extra keys!).
+//   2. Cyclic/recursive subgraphs MUST encode DFS-numbered back-references (`@idx`) so
+//      non-isomorphic cycles never collide while isomorphic recursive sub-schemas across
+//      different outer schemas share ONE hoisted validator function.
+//   3. Failed atomic helper specialization MUST NOT emit dead shared validators into
+//      the module-level registry.
+//
+// Code: packages/alloykit-schema/src/codegen.ts (SharedEmitRegistry, canonicalSubgraphKey),
+//       packages/alloykit-schema/src/transform.ts (transformSchemaSource).
+
+const KEY_INCLUDES_NON_STRICT: Bool;
+const KEY_ENCODES_CYCLE_BACKREF: Bool;
+const STAGE_HELPER_BEFORE_EMIT: Bool;
+
+type Scenario =
+    | SharedIsomorphicCycle
+    | StrictVsNonStrictSameNode
+    | DistinctCycleShapes
+    | FailedHelperRollback
+
+type Phase = | Start | Done
+
+struct State {
+    sc: Scenario,
+    phase: Phase,
+    unsound_collision_or_leak: Bool,
+    deduplicated_shared_cycle: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any s: Scenario {
+            State {
+                sc: s,
+                phase: Start,
+                unsound_collision_or_leak: false,
+                deduplicated_shared_cycle: false,
+            }
+        }
+    }
+
+    action emit(self) -> State {
+        require self.phase == Start;
+        let bad_ns = self.sc == StrictVsNonStrictSameNode && !KEY_INCLUDES_NON_STRICT;
+        let bad_cyc = self.sc == DistinctCycleShapes && !KEY_ENCODES_CYCLE_BACKREF;
+        let bad_help = self.sc == FailedHelperRollback && !STAGE_HELPER_BEFORE_EMIT;
+        Self {
+            ..self,
+            phase: Done,
+            unsound_collision_or_leak: bad_ns || bad_cyc || bad_help,
+            deduplicated_shared_cycle: self.sc == SharedIsomorphicCycle,
+        }
+    }
+
+    action next(self) -> State { self.emit() }
+
+    fn zero_unsound_collisions_or_leaks(self) -> Bool {
+        !self.unsound_collision_or_leak
+    }
+
+    fn deduplicates_isomorphic_recursive_subschemas(self) -> Bool {
+        !(self.phase == Done && self.sc == SharedIsomorphicCycle) || self.deduplicated_shared_cycle
+    }
+}
+
+model fixed {
+    const KEY_INCLUDES_NON_STRICT = true;
+    const KEY_ENCODES_CYCLE_BACKREF = true;
+    const STAGE_HELPER_BEFORE_EMIT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::zero_unsound_collisions_or_leaks,
+        State::deduplicates_isomorphic_recursive_subschemas,
+    ];
+    deadlock = false;
+}
+
+model ignore_non_strict_flag_bug {
+    const KEY_INCLUDES_NON_STRICT = false;
+    const KEY_ENCODES_CYCLE_BACKREF = true;
+    const STAGE_HELPER_BEFORE_EMIT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::zero_unsound_collisions_or_leaks];
+    deadlock = false;
+    expect = invariant;
+}
+
+model ignore_cycle_backref_bug {
+    const KEY_INCLUDES_NON_STRICT = true;
+    const KEY_ENCODES_CYCLE_BACKREF = false;
+    const STAGE_HELPER_BEFORE_EMIT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::zero_unsound_collisions_or_leaks];
+    deadlock = false;
+    expect = invariant;
+}
+
+model unrolled_failed_helper_pollutes_bug {
+    const KEY_INCLUDES_NON_STRICT = true;
+    const KEY_ENCODES_CYCLE_BACKREF = true;
+    const STAGE_HELPER_BEFORE_EMIT = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::zero_unsound_collisions_or_leaks];
+    deadlock = false;
+    expect = invariant;
+}

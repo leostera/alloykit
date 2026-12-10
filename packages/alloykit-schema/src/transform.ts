@@ -12,7 +12,7 @@ import {
   applyTextEdits,
   collectBindingNames,
   collectImportBindings,
-  evaluateExpressionSlice,
+  evaluateExpressionSlices,
   extendShadowedScope,
   isExportedStatement,
   isValueIdentifierReference,
@@ -20,9 +20,11 @@ import {
   pruneDeadCode,
   type AlloyKitAdapter,
   type AlloyKitAdapterContext,
+  type BatchedSliceOutcome,
   type TextEdit,
 } from "@alloykit/core";
 import {
+  createSharedEmitRegistry,
   emitInlineParser,
   emitInlineStringifier,
   type ParserResultStyle,
@@ -935,11 +937,92 @@ export async function transformSchemaSource(
 
   const basePrefix = pickSafePrefix(source, "__ak_sc_");
   const rtPrefix = `${basePrefix}rt_`;
+  const sharedRegistry = createSharedEmitRegistry(`${basePrefix}sh_`, rtPrefix);
 
   const edits: TextEdit[] = [];
   const helperDecls: string[] = [];
   const allUsedRuntime = new Set<string>();
   const compiledCache = new Map<string, string>();
+
+  // Batch-evaluate ALL unique direct & bare-helper schema expressions in ONE esbuild + import() pass!
+  const directExprKeys: string[] = [];
+  const directExprNodes: ts.Expression[] = [];
+  const directExprSeen = new Set<string>();
+  const addDirectExpr = (expr: ts.Expression): void => {
+    const key = source.slice(expr.getStart(sf), expr.getEnd());
+    if (directExprSeen.has(key)) return;
+    directExprSeen.add(key);
+    directExprKeys.push(key);
+    directExprNodes.push(expr);
+  };
+  for (const site of sites) addDirectExpr(site.schemaExpr);
+  for (const h of helpers) {
+    if (h.wrapperTemplate !== null) continue;
+    for (const cs of h.callSites) addDirectExpr(cs.schemaArg);
+  }
+
+  const evalOutcomes = new Map<string, BatchedSliceOutcome>();
+  if (directExprNodes.length > 0) {
+    const outcomes = await evaluateExpressionSlices(
+      sf,
+      source,
+      filePath,
+      directExprNodes,
+      options.nodePaths,
+    );
+    for (let i = 0; i < directExprKeys.length; i++) {
+      evalOutcomes.set(directExprKeys[i]!, outcomes[i]!);
+    }
+  }
+
+  // Batch-evaluate any wrapped helper schema expressions (e.g. `v.array((RowSchema))`) in ONE pass!
+  const wrappedExprSources: string[] = [];
+  const wrappedExprSeen = new Set<string>();
+  for (const h of helpers) {
+    if (h.wrapperTemplate === null) continue;
+    for (const cs of h.callSites) {
+      const schemaSrc = source.slice(cs.schemaArg.getStart(sf), cs.schemaArg.getEnd());
+      const effectiveSrc = h.wrapperTemplate.split(WRAPPER_PARAM_SENTINEL).join(`(${schemaSrc})`);
+      if (!wrappedExprSeen.has(effectiveSrc)) {
+        wrappedExprSeen.add(effectiveSrc);
+        wrappedExprSources.push(effectiveSrc);
+      }
+    }
+  }
+  const wrappedOutcomes = new Map<string, BatchedSliceOutcome>();
+  if (wrappedExprSources.length > 0) {
+    const appendedStmts = wrappedExprSources.map((s) => `(${s});`).join("\n");
+    const wrappedSource = `${source}\n${appendedStmts}\n`;
+    const wrappedSf = ts.createSourceFile(filePath, wrappedSource, ts.ScriptTarget.ESNext, true);
+    const tailCount = wrappedExprSources.length;
+    const tailStmts = wrappedSf.statements.slice(-tailCount);
+    const wrappedExprNodes: ts.Expression[] = [];
+    const validKeys: string[] = [];
+    for (let i = 0; i < tailCount; i++) {
+      const stmt = tailStmts[i];
+      if (stmt && ts.isExpressionStatement(stmt)) {
+        wrappedExprNodes.push(stmt.expression);
+        validKeys.push(wrappedExprSources[i]!);
+      } else {
+        wrappedOutcomes.set(wrappedExprSources[i]!, {
+          ok: false,
+          error: new AlloySchemaCompileError("$", "failed to synthesize wrapped helper schema expression"),
+        });
+      }
+    }
+    if (wrappedExprNodes.length > 0) {
+      const outcomes = await evaluateExpressionSlices(
+        wrappedSf,
+        wrappedSource,
+        filePath,
+        wrappedExprNodes,
+        options.nodePaths,
+      );
+      for (let i = 0; i < validKeys.length; i++) {
+        wrappedOutcomes.set(validKeys[i]!, outcomes[i]!);
+      }
+    }
+  }
 
   let compiledSites = 0;
   let fallbackSites = 0;
@@ -953,13 +1036,13 @@ export async function transformSchemaSource(
     let parserVar = compiledCache.get(cacheKey);
     if (parserVar === undefined) {
       try {
-        const liveSchema = await evaluateExpressionSlice(
-          sf,
-          source,
-          filePath,
-          site.schemaExpr,
-          options.nodePaths,
-        );
+        const outcome = evalOutcomes.get(schemaSrc);
+        if (!outcome || !outcome.ok) {
+          throw outcome && !outcome.ok
+            ? outcome.error
+            : new AlloySchemaCompileError("$", `missing evaluated schema slice for ${schemaSrc}`);
+        }
+        const liveSchema = outcome.value;
         const { frontend, ir } = extractAnySchemaIR(liveSchema, site.extractVariant);
         if (site.kind === "auto" && site.autoStyle && site.autoStyle !== "alloy" && frontend !== site.autoStyle) {
           throw new AlloySchemaCompileError(
@@ -977,6 +1060,7 @@ export async function transformSchemaSource(
                 rtPrefix,
                 kind: site.kind === "macro_json" ? "json" : "parser",
                 resultStyle: style,
+                sharedRegistry,
               });
 
         for (const rtName of emitted.usedRuntime) {
@@ -1044,13 +1128,14 @@ export async function transformSchemaSource(
   }
 
   // Compile polymorphic schema-parameter helpers (e.g. parseJsonBody(c, putBodySchema))
-  // Atomically per helper: if ALL call sites compile, rewrite call-site schema args -> compiled parsers
-  // and inner `v.safeParse(schema, raw)` -> `schema.safeParse(raw)`!
+  // Atomically per helper: extract ALL call-site IRs first; only emit into `sharedRegistry`
+  // once EVERY call site succeeds so failing helpers never leave dead shared validators!
   for (const h of helpers) {
-    const compiledArgs: Array<{ readonly schemaArg: ts.Expression; readonly parserVar: string }> = [];
-    const stagedDecls: string[] = [];
-    const stagedRuntime = new Set<string>();
-    const stagedCache = new Map<string, string>();
+    const extracted: Array<
+      | { readonly schemaArg: ts.Expression; readonly cachedVar: string }
+      | { readonly schemaArg: ts.Expression; readonly cacheKey: string; readonly ir: CompiledIR }
+    > = [];
+    const localIrByCacheKey = new Map<string, CompiledIR>();
     let allOk = true;
 
     for (const cs of h.callSites) {
@@ -1060,79 +1145,85 @@ export async function transformSchemaSource(
           ? h.wrapperTemplate.split(WRAPPER_PARAM_SENTINEL).join(`(${schemaSrc})`)
           : schemaSrc;
       const cacheKey = `auto\0${h.style}\0default\0${effectiveSchemaSrc}`;
-      let parserVar = compiledCache.get(cacheKey) ?? stagedCache.get(cacheKey);
-      if (parserVar === undefined) {
-        try {
-          let liveSchema: unknown;
-          if (h.wrapperTemplate !== null) {
-            const wrappedSource = `${source}\n(${effectiveSchemaSrc});\n`;
-            const wrappedSf = ts.createSourceFile(filePath, wrappedSource, ts.ScriptTarget.ESNext, true);
-            const lastStmt = wrappedSf.statements[wrappedSf.statements.length - 1];
-            if (!lastStmt || !ts.isExpressionStatement(lastStmt)) {
-              throw new AlloySchemaCompileError("$", `failed to synthesize wrapped schema for helper ${h.fnName}`);
-            }
-            liveSchema = await evaluateExpressionSlice(
-              wrappedSf,
-              wrappedSource,
-              filePath,
-              lastStmt.expression,
-              options.nodePaths,
-            );
-          } else {
-            liveSchema = await evaluateExpressionSlice(sf, source, filePath, cs.schemaArg, options.nodePaths);
-          }
-          const { frontend, ir } = extractAnySchemaIR(liveSchema, "default");
-          if (frontend !== h.style) {
-            throw new AlloySchemaCompileError(
-              "$",
-              `helper ${h.fnName} expects ${h.style} schema, got ${frontend}`,
-            );
-          }
-          const id = schemaCounter++;
-          const localPrefix = `${basePrefix}s${id}_`;
-          const emitted = emitInlineParser(ir, {
-            prefix: localPrefix,
-            rtPrefix,
-            kind: "parser",
-            resultStyle: h.style,
-          });
-          for (const rtName of emitted.usedRuntime) stagedRuntime.add(rtName);
-          parserVar = `${basePrefix}P${id}`;
-          if (emitted.decls.length > 0) stagedDecls.push(emitted.decls);
-          stagedDecls.push(`const ${parserVar} = ${emitted.expr};`);
-          stagedCache.set(cacheKey, parserVar);
-        } catch (err) {
-          allOk = false;
-          const reason = err instanceof Error ? err.message : String(err);
-          if (onUnsupported === "warn") {
-            console.warn(`[alloykit/schema] fallback at ${filePath} (helper:${h.fnName}): ${reason}`);
-          }
-          fallbackSites++;
-          options.onDiagnostic?.({
-            adapter: "schema",
-            filePath,
-            kind: "fallback",
-            site: `helper:${h.fnName}`,
-            reason,
-          });
-          break;
-        }
+      const existingVar = compiledCache.get(cacheKey);
+      if (existingVar !== undefined) {
+        extracted.push({ schemaArg: cs.schemaArg, cachedVar: existingVar });
+        continue;
       }
-      compiledArgs.push({ schemaArg: cs.schemaArg, parserVar });
+      const prevIr = localIrByCacheKey.get(cacheKey);
+      if (prevIr !== undefined) {
+        extracted.push({ schemaArg: cs.schemaArg, cacheKey, ir: prevIr });
+        continue;
+      }
+      try {
+        const outcome =
+          h.wrapperTemplate !== null
+            ? wrappedOutcomes.get(effectiveSchemaSrc)
+            : evalOutcomes.get(schemaSrc);
+        if (!outcome || !outcome.ok) {
+          throw outcome && !outcome.ok
+            ? outcome.error
+            : new AlloySchemaCompileError("$", `missing evaluated schema slice for helper ${h.fnName}`);
+        }
+        const { frontend, ir } = extractAnySchemaIR(outcome.value, "default");
+        if (frontend !== h.style) {
+          throw new AlloySchemaCompileError(
+            "$",
+            `helper ${h.fnName} expects ${h.style} schema, got ${frontend}`,
+          );
+        }
+        localIrByCacheKey.set(cacheKey, ir);
+        extracted.push({ schemaArg: cs.schemaArg, cacheKey, ir });
+      } catch (err) {
+        allOk = false;
+        const reason = err instanceof Error ? err.message : String(err);
+        if (onUnsupported === "warn") {
+          console.warn(`[alloykit/schema] fallback at ${filePath} (helper:${h.fnName}): ${reason}`);
+        }
+        fallbackSites++;
+        options.onDiagnostic?.({
+          adapter: "schema",
+          filePath,
+          kind: "fallback",
+          site: `helper:${h.fnName}`,
+          reason,
+        });
+        break;
+      }
     }
 
     if (!allOk) continue;
 
-    // Commit staged declarations, runtime imports, call-site rewrites, and inner-call rewrites!
-    for (const d of stagedDecls) helperDecls.push(d);
-    for (const r of stagedRuntime) allUsedRuntime.add(r);
-    for (const [k, v] of stagedCache) compiledCache.set(k, v);
-
-    for (const ca of compiledArgs) {
+    // All call sites succeeded -> emit atomically into sharedRegistry and commit edits!
+    for (const item of extracted) {
+      let parserVar: string;
+      if ("cachedVar" in item) {
+        parserVar = item.cachedVar;
+      } else {
+        const prev = compiledCache.get(item.cacheKey);
+        if (prev !== undefined) {
+          parserVar = prev;
+        } else {
+          const id = schemaCounter++;
+          const localPrefix = `${basePrefix}s${id}_`;
+          const emitted = emitInlineParser(item.ir, {
+            prefix: localPrefix,
+            rtPrefix,
+            kind: "parser",
+            resultStyle: h.style,
+            sharedRegistry,
+          });
+          for (const rtName of emitted.usedRuntime) allUsedRuntime.add(rtName);
+          parserVar = `${basePrefix}P${id}`;
+          if (emitted.decls.length > 0) helperDecls.push(emitted.decls);
+          helperDecls.push(`const ${parserVar} = ${emitted.expr};`);
+          compiledCache.set(item.cacheKey, parserVar);
+        }
+      }
       edits.push({
-        start: ca.schemaArg.getStart(sf),
-        end: ca.schemaArg.getEnd(),
-        replacement: ca.parserVar,
+        start: item.schemaArg.getStart(sf),
+        end: item.schemaArg.getEnd(),
+        replacement: parserVar,
       });
       compiledSites++;
       options.onDiagnostic?.({
@@ -1163,6 +1254,12 @@ export async function transformSchemaSource(
   }
 
   if (compiledSites === 0) return null;
+
+  for (const rtName of sharedRegistry.usedRuntime) {
+    allUsedRuntime.add(rtName);
+  }
+  const sharedDecls = sharedRegistry.flushDecls();
+  const allDecls = sharedDecls.length > 0 ? [sharedDecls, ...helperDecls] : helperDecls;
 
   let transformed = applyTextEdits(source, edits);
 
@@ -1204,7 +1301,7 @@ export async function transformSchemaSource(
       break;
     }
   }
-  const declBlock = `\n${helperDecls.join("\n\n")}\n`;
+  const declBlock = `\n${allDecls.join("\n\n")}\n`;
   const prefixSep = prologueEnd > 0 && transformed[prologueEnd - 1] !== "\n" ? "\n" : "";
   transformed =
     transformed.slice(0, prologueEnd) +

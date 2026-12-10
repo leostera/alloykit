@@ -996,4 +996,92 @@ describe("@alloykit/schema differential oracle", () => {
       await pair.cleanup();
     }
   });
+
+  test("Batched slice evaluation + file-wide SharedEmitRegistry deduplicates shared recursive sub-schemas (KeystoneDB jsonValue/tupleItem pattern)", async () => {
+    const src = `
+      import * as v from "valibot";
+      import { z } from "zod";
+
+      type JsonValue = string | number | boolean | null | JsonValue[] | { [k: string]: JsonValue };
+      const jsonValueSchema: v.GenericSchema<JsonValue> = v.lazy(() =>
+        v.union([
+          v.string(),
+          v.number(),
+          v.boolean(),
+          v.null(),
+          v.array(jsonValueSchema),
+          v.record(v.string(), jsonValueSchema),
+        ]),
+      );
+
+      type TupleItem = string | number | boolean | null | TupleItem[];
+      const tupleItemSchema: v.GenericSchema<TupleItem> = v.lazy(() =>
+        v.union([v.string(), v.number(), v.boolean(), v.null(), v.array(tupleItemSchema)]),
+      );
+
+      const PutBody = v.object({ key: v.array(tupleItemSchema), value: jsonValueSchema, ttl: v.optional(v.number()) });
+      const BatchPutBody = v.object({ entries: v.array(v.object({ key: v.array(tupleItemSchema), value: jsonValueSchema })) });
+      const CasBody = v.object({ key: v.array(tupleItemSchema), expected: jsonValueSchema, next: jsonValueSchema });
+      const PatchBody = v.object({ key: v.array(tupleItemSchema), patch: v.record(v.string(), jsonValueSchema) });
+      const QueryBody = v.object({ prefix: v.array(tupleItemSchema), filter: v.optional(jsonValueSchema) });
+      const DeleteBody = v.object({ keys: v.array(v.array(tupleItemSchema)) });
+      const StrictPair = z.strictObject({ a: z.string() });
+      const IntersectPair = z.intersection(StrictPair, z.strictObject({ b: z.number() }));
+
+      function parseJsonBody<S extends v.GenericSchema>(schema: S, raw: unknown) {
+        return v.safeParse(schema, raw);
+      }
+
+      export function handlePut(x: unknown) { return parseJsonBody(PutBody, x); }
+      export function handleBatch(x: unknown) { return parseJsonBody(BatchPutBody, x); }
+      export function handleCas(x: unknown) { return parseJsonBody(CasBody, x); }
+      export function handlePatch(x: unknown) { return parseJsonBody(PatchBody, x); }
+      export function handleQuery(x: unknown) { return parseJsonBody(QueryBody, x); }
+      export function handleDelete(x: unknown) { return parseJsonBody(DeleteBody, x); }
+      export function handleStrict(x: unknown) { return StrictPair.safeParse(x); }
+      export function handleIntersect(x: unknown) { return IntersectPair.safeParse(x); }
+    `;
+
+    const pair = await buildPair(src, { onUnsupported: "error" });
+    try {
+      assertZeroEval(pair.compiledCode);
+      expect(pair.compiledCode).not.toContain("safeParseAsync");
+      expect(pair.compiledCode).not.toContain("ValiError");
+
+      // Verify shared recursive sub-schemas were emitted ONCE (not duplicated per outer schema!)
+      // Count how many validator functions check `no union variant matched` — jsonValue + tupleItem = 2 (NOT 10+!)
+      const unionFnMatches = pair.compiledCode.match(/no union variant matched/g) ?? [];
+      expect(unionFnMatches.length).toBe(2);
+
+      // Verify exact parity on deeply nested recursive payloads & strict/intersect isolation!
+      const nestedJson = { a: [1, "x", true, null, { deep: [2, false] }] };
+      const nestedKey = ["users", 42, ["sub", null]];
+      expect(pair.compiledMod.handlePut!({ key: nestedKey, value: nestedJson })).toEqual(
+        pair.nativeMod.handlePut!({ key: nestedKey, value: nestedJson }),
+      );
+      expect(pair.compiledMod.handleBatch!({ entries: [{ key: nestedKey, value: nestedJson }] })).toEqual(
+        pair.nativeMod.handleBatch!({ entries: [{ key: nestedKey, value: nestedJson }] }),
+      );
+      expect(pair.compiledMod.handleCas!({ key: nestedKey, expected: null, next: nestedJson })).toEqual(
+        pair.nativeMod.handleCas!({ key: nestedKey, expected: null, next: nestedJson }),
+      );
+      expect(pair.compiledMod.handlePatch!({ key: nestedKey, patch: { x: nestedJson } })).toEqual(
+        pair.nativeMod.handlePatch!({ key: nestedKey, patch: { x: nestedJson } }),
+      );
+      expect(pair.compiledMod.handleQuery!({ prefix: nestedKey, filter: nestedJson })).toEqual(
+        pair.nativeMod.handleQuery!({ prefix: nestedKey, filter: nestedJson }),
+      );
+      expect(pair.compiledMod.handleDelete!({ keys: [nestedKey] })).toEqual(
+        pair.nativeMod.handleDelete!({ keys: [nestedKey] }),
+      );
+      // Strict vs non-strict intersection MUST NOT collide in SharedEmitRegistry!
+      expect((pair.compiledMod.handleStrict!({ a: "ok", b: 1 }) as { success: boolean }).success).toBe(false);
+      expect(pair.compiledMod.handleIntersect!({ a: "ok", b: 1 })).toEqual(
+        pair.nativeMod.handleIntersect!({ a: "ok", b: 1 }),
+      );
+      expect((pair.compiledMod.handleIntersect!({ a: "ok", b: 1, c: 2 }) as { success: boolean }).success).toBe(false);
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

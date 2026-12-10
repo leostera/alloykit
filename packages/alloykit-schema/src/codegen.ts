@@ -53,6 +53,68 @@ export interface InlineEmitResult {
   readonly usedRuntime: ReadonlySet<string>;
 }
 
+/**
+ * File-wide deduplication registry shared across multiple `emitInlineParser` calls
+ * in the same module. Deduplicates hoisted constants (regexes, sets, closed pure
+ * functions) and structurally isomorphic (including cyclic/recursive) sub-validators.
+ */
+export class SharedEmitRegistry {
+  readonly prefix: string;
+  readonly rtPrefix: string;
+  readonly usedRuntime = new Set<string>();
+  usesNumKeyRegex = false;
+  readonly regexes = new Map<string, string>();
+  readonly customFns = new Map<string, string>();
+  readonly valueSets = new Map<string, string>();
+  readonly keySets = new Map<string, string>();
+  readonly subValidators = new Map<string, string>();
+  readonly emittedFns = new Map<string, string>();
+  readonly specializedFns = new Map<string, string>();
+  readonly emittedSpecialized: string[] = [];
+
+  constructor(prefix: string, rtPrefix: string) {
+    this.prefix = prefix;
+    this.rtPrefix = rtPrefix;
+  }
+
+  /** Number of unique shared sub-validator functions registered so far. */
+  get sharedFunctionCount(): number {
+    return this.subValidators.size;
+  }
+
+  /** Flush all deduplicated module-level declarations in deterministic order. */
+  flushDecls(): string {
+    const parts: string[] = [];
+    if (this.usesNumKeyRegex) {
+      parts.push(`const ${this.prefix}NUM_KEY_RE = /^(?:0|[1-9]\\d*)(?:\\.\\d+)?$/;`);
+    }
+    for (const [lit, name] of this.regexes) {
+      parts.push(`const ${name} = ${lit};`);
+    }
+    for (const [code, name] of this.valueSets) {
+      parts.push(`const ${name} = ${code};`);
+    }
+    for (const [code, name] of this.keySets) {
+      parts.push(`const ${name} = ${code};`);
+    }
+    for (const [fnSrc, name] of this.customFns) {
+      parts.push(`const ${name} = (${fnSrc});`);
+    }
+    for (const decl of this.emittedSpecialized) {
+      parts.push(decl);
+    }
+    for (const fn of this.emittedFns.values()) {
+      parts.push(fn);
+    }
+    return parts.join("\n");
+  }
+}
+
+/** Create a file-wide deduplication registry for `emitInlineParser`. */
+export function createSharedEmitRegistry(prefix: string, rtPrefix = "__ak_sc_"): SharedEmitRegistry {
+  return new SharedEmitRegistry(prefix, rtPrefix);
+}
+
 const PROTO_KEYS = new Set<string>([
   "__proto__",
   "constructor",
@@ -215,10 +277,162 @@ function unwrapYupCoreNode(nodes: ReadonlyArray<IRNode>, id: NodeId): IRNode | u
   return undefined;
 }
 
+function canonicalPrimitive(v: unknown): string {
+  if (v === undefined) return "U";
+  if (v === null) return "N";
+  if (typeof v === "boolean") return v ? "T" : "F";
+  if (typeof v === "number") {
+    if (Number.isNaN(v)) return "DNaN";
+    if (Object.is(v, -0)) return "D-0";
+    return "D" + String(v);
+  }
+  if (typeof v === "bigint") return "B" + v.toString();
+  if (typeof v === "string") return "S" + JSON.stringify(v);
+  return "?" + String(v);
+}
+
+function canonicalConstExpr(c: ConstExprIR): string {
+  switch (c.kind) {
+    case "primitive":
+      return "P:" + canonicalPrimitive(c.value);
+    case "date":
+      return "DT:" + canonicalPrimitive(c.ms);
+    case "array":
+      return "A:[" + c.items.map(canonicalConstExpr).join(",") + "]";
+    case "object":
+      return "O:{" + c.entries.map(([k, v]) => JSON.stringify(k) + ":" + canonicalConstExpr(v)).join(",") + "}";
+  }
+}
+
+function canonicalUnknown(v: unknown): string {
+  if (v === null || v === undefined || typeof v !== "object") return canonicalPrimitive(v);
+  if (Array.isArray(v)) return "[" + v.map(canonicalUnknown).join(",") + "]";
+  const rec = v as Record<string, unknown>;
+  const keys = Object.keys(rec).sort();
+  return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalUnknown(rec[k])).join(",") + "}";
+}
+
+/**
+ * Compute a sound canonical structural signature for the reachable IR subgraph
+ * rooted at `rootId` (handling arbitrary cyclic/recursive graphs via DFS-numbered
+ * back-references). Two subgraphs produce the same signature iff they are isomorphic
+ * with identical semantics.
+ */
+function canonicalSubgraphKey(ir: CompiledIR, rootId: NodeId, nonStrict: boolean): string {
+  const localIds = new Map<NodeId, number>();
+
+  const ser = (id: NodeId): string => {
+    const existing = localIds.get(id);
+    if (existing !== undefined) return `@${existing}`;
+    const localIdx = localIds.size;
+    localIds.set(id, localIdx);
+    const n = ir.nodes[id];
+    if (!n) return `#${localIdx}:MISSING`;
+    const meta = `#${localIdx}:${n.kind}|${ir.mutates[id] ? 1 : 0}|${ir.optin[id] ?? ""}|${ir.optout[id] ?? ""}|`;
+    switch (n.kind) {
+      case "string":
+        return meta + `${n.coerce ? 1 : 0}|${n.coerceMode ?? ""}|${n.lengthUnit ?? ""}|${canonicalUnknown(n.checks)}`;
+      case "number":
+        return meta + `${n.coerce ? 1 : 0}|${n.coerceMode ?? ""}|${n.allowInfinity ? 1 : 0}|${canonicalUnknown(n.checks)}`;
+      case "bigint":
+        return meta + `${n.coerce ? 1 : 0}|${canonicalUnknown(n.checks)}`;
+      case "boolean":
+        return meta + `${n.coerce ? 1 : 0}|${n.coerceMode ?? ""}`;
+      case "date":
+        return meta + `${n.coerce ? 1 : 0}|${n.coerceMode ?? ""}|${canonicalUnknown(n.checks)}`;
+      case "null":
+      case "undefined":
+      case "void":
+      case "nan":
+      case "any":
+      case "unknown":
+      case "never":
+      case "function":
+        return meta;
+      case "literal":
+        return meta + n.values.map(canonicalPrimitive).join(",");
+      case "enum":
+        return meta + n.values.map(canonicalPrimitive).join(",");
+      case "object": {
+        const modeStr =
+          n.mode.kind === "catchall" ? `catchall(${ser(n.mode.schema)})` : n.mode.kind;
+        const propsStr = n.properties
+          .map((p) => `${JSON.stringify(p.key)}:${ser(p.schema)}`)
+          .join(",");
+        return (
+          meta +
+          `${modeStr}|${n.acceptsArray ? 1 : 0}|${n.ownExtraKeys ? 1 : 0}|${n.acceptsFunction ? 1 : 0}|${n.ownKeysOnly ? 1 : 0}|${n.plainObjectOnly ? 1 : 0}|${n.omitUndefinedProps ? 1 : 0}|${n.preserveObjectIdentity ? 1 : 0}|${n.yupObject ?? ""}|${canonicalUnknown(n.yupFnDefaultKeys)}|${canonicalUnknown(n.yupStrictFieldKeys)}|${canonicalUnknown(n.yupProtoRejectKeys)}|[${propsStr}]`
+        );
+      }
+      case "array":
+        return meta + `${ser(n.element)}|${n.preserveHoles ? 1 : 0}|${n.preserveSparseHoles ?? ""}|${canonicalUnknown(n.checks)}`;
+      case "tuple":
+        return (
+          meta +
+          `[${n.items.map(ser).join(",")}]|${n.rest !== null ? ser(n.rest) : "-"}|${n.stripExtra ? 1 : 0}|${n.exactLength ? 1 : 0}|${n.preserveHoles ? 1 : 0}|${canonicalUnknown(n.checks)}`
+        );
+      case "record":
+        return (
+          meta +
+          `${ser(n.key)}|${ser(n.value)}|${n.partial ? 1 : 0}|${canonicalUnknown(n.requiredKeys)}|${n.skipProtoKeys ? 1 : 0}`
+        );
+      case "set":
+        return meta + `${ser(n.value)}|${n.checkSizeAfterTransform ? 1 : 0}|${canonicalUnknown(n.checks)}`;
+      case "map":
+        return meta + `${ser(n.key)}|${ser(n.value)}|${n.checkSizeAfterTransform ? 1 : 0}|${canonicalUnknown(n.checks)}`;
+      case "optional":
+        return meta + `${ser(n.inner)}|${n.exact ? 1 : 0}|${n.shallow ? 1 : 0}`;
+      case "nullable":
+        return meta + `${ser(n.inner)}|${n.shallow ? 1 : 0}`;
+      case "nonoptional":
+      case "readonly":
+        return meta + ser(n.inner);
+      case "default":
+        return (
+          meta +
+          `${ser(n.inner)}|${canonicalConstExpr(n.value)}|${n.exact ? 1 : 0}|${n.parseDefault ? 1 : 0}`
+        );
+      case "prefault":
+        return (
+          meta +
+          `${ser(n.inner)}|${canonicalConstExpr(n.value)}|${n.trigger ?? ""}|${n.requiredKey ? 1 : 0}`
+        );
+      case "catch":
+        return (
+          meta +
+          `${ser(n.inner)}|${canonicalConstExpr(n.value)}|${n.fallbackOnMissing ? 1 : 0}|${n.inheritOptionality ? 1 : 0}`
+        );
+      case "exclude":
+        return meta + `${ser(n.inner)}|${n.values.map(canonicalPrimitive).join(",")}`;
+      case "union": {
+        const discStr = n.discriminator
+          ? `${JSON.stringify(n.discriminator.key)}:[${n.discriminator.cases
+              .map((c) => `${canonicalPrimitive(c.value)}=>${ser(c.target)}`)
+              .join(",")}]`
+          : "-";
+        return meta + `[${n.options.map(ser).join(",")}]|${discStr}|${n.shallow ? 1 : 0}`;
+      }
+      case "intersection":
+        return meta + `${ser(n.left)}|${ser(n.right)}|${n.preserveStrict ? 1 : 0}`;
+      case "pipe":
+        return meta + `${ser(n.in)}|${ser(n.out)}`;
+      case "builtin_transform":
+        return meta + n.op;
+      case "custom_check":
+        return meta + `${JSON.stringify(n.fnSource)}|${JSON.stringify(n.message)}`;
+      case "custom_transform":
+        return meta + JSON.stringify(n.fnSource);
+    }
+  };
+
+  return `${nonStrict ? "NS" : "S"}:${ser(rootId)}`;
+}
+
 class SchemaCodeEmitter {
   private readonly ir: CompiledIR;
   private readonly prefix: string;
   private readonly rtPrefix: string;
+  private readonly registry: SharedEmitRegistry | null;
   readonly usedRuntime = new Set<string>();
   private readonly regexes = new Map<string, string>();
   private readonly valueSets = new Map<string, string>();
@@ -229,61 +443,101 @@ class SchemaCodeEmitter {
   private readonly calledNonStrictFns = new Set<NodeId>();
   private readonly emittedNonStrictFns = new Map<NodeId, string>();
   private readonly specializedFns = new Map<string, string>();
+  private readonly canonicalCache = new Map<string, string>();
+  private readonly sharedWorklist: Array<{ readonly id: NodeId; readonly nonStrict: boolean; readonly fnName: string }> = [];
   private usesNumKeyRegex = false;
 
-  constructor(ir: CompiledIR, prefix: string, rtPrefix: string) {
+  constructor(ir: CompiledIR, prefix: string, rtPrefix: string, registry?: SharedEmitRegistry) {
     this.ir = ir;
     this.prefix = prefix;
     this.rtPrefix = rtPrefix;
+    this.registry = registry ?? null;
   }
 
   private rt(name: string): string {
     this.usedRuntime.add(name);
+    if (this.registry) this.registry.usedRuntime.add(name);
     return `${this.rtPrefix}${name}`;
+  }
+
+  private getCanonicalKey(id: NodeId, nonStrict: boolean): string {
+    const k = `${nonStrict ? 1 : 0}:${id}`;
+    let cached = this.canonicalCache.get(k);
+    if (cached === undefined) {
+      cached = canonicalSubgraphKey(this.ir, id, nonStrict);
+      this.canonicalCache.set(k, cached);
+    }
+    return cached;
   }
 
   private addRegex(spec: RegexSpec): string {
     const lit = jsRegexLiteral(spec);
-    const existing = this.regexes.get(lit);
+    const map = this.registry ? this.registry.regexes : this.regexes;
+    const pfx = this.registry ? this.registry.prefix : this.prefix;
+    const existing = map.get(lit);
     if (existing) return existing;
-    const name = `${this.prefix}R${this.regexes.size}`;
-    this.regexes.set(lit, name);
+    const name = `${pfx}R${map.size}`;
+    map.set(lit, name);
     return name;
   }
 
   private addCustomFn(fnSource: string): string {
-    const existing = this.customFns.get(fnSource);
+    const map = this.registry ? this.registry.customFns : this.customFns;
+    const pfx = this.registry ? this.registry.prefix : this.prefix;
+    const existing = map.get(fnSource);
     if (existing) return existing;
-    const name = `${this.prefix}F${this.customFns.size}`;
-    this.customFns.set(fnSource, name);
+    const name = `${pfx}F${map.size}`;
+    map.set(fnSource, name);
     return name;
   }
 
   private addValueSet(values: ReadonlyArray<PrimitiveLiteral>): string {
     const code = `new Set([${values.map(jsPrimitive).join(", ")}])`;
-    const existing = this.valueSets.get(code);
+    const map = this.registry ? this.registry.valueSets : this.valueSets;
+    const pfx = this.registry ? this.registry.prefix : this.prefix;
+    const existing = map.get(code);
     if (existing) return existing;
-    const name = `${this.prefix}V${this.valueSets.size}`;
-    this.valueSets.set(code, name);
+    const name = `${pfx}V${map.size}`;
+    map.set(code, name);
     return name;
   }
 
   private addKeySet(keys: ReadonlyArray<string>): string {
     const code = `new Set([${keys.map(jsString).join(", ")}])`;
-    const existing = this.keySets.get(code);
+    const map = this.registry ? this.registry.keySets : this.keySets;
+    const pfx = this.registry ? this.registry.prefix : this.prefix;
+    const existing = map.get(code);
     if (existing) return existing;
-    const name = `${this.prefix}K${this.keySets.size}`;
-    this.keySets.set(code, name);
+    const name = `${pfx}K${map.size}`;
+    map.set(code, name);
     return name;
   }
 
   private callFn(id: NodeId): string {
+    if (this.registry) {
+      const sig = this.getCanonicalKey(id, false);
+      const existing = this.registry.subValidators.get(sig);
+      if (existing) return existing;
+      const fnName = `${this.registry.prefix}p${this.registry.subValidators.size}`;
+      this.registry.subValidators.set(sig, fnName);
+      this.sharedWorklist.push({ id, nonStrict: false, fnName });
+      return fnName;
+    }
     this.calledFns.add(id);
     return `${this.prefix}p${id}`;
   }
 
   private callNonStrictFn(id: NodeId): string {
     if (!canRejectKeys(this.ir.nodes, id)) return this.callFn(id);
+    if (this.registry) {
+      const sig = this.getCanonicalKey(id, true);
+      const existing = this.registry.subValidators.get(sig);
+      if (existing) return existing;
+      const fnName = `${this.registry.prefix}p${this.registry.subValidators.size}`;
+      this.registry.subValidators.set(sig, fnName);
+      this.sharedWorklist.push({ id, nonStrict: true, fnName });
+      return fnName;
+    }
     this.calledNonStrictFns.add(id);
     return `${this.prefix}pn${id}`;
   }
@@ -297,19 +551,23 @@ class SchemaCodeEmitter {
     if (!node || node.kind !== "object" || node.preserveObjectIdentity || node.yupObject) {
       return this.callFn(id);
     }
-    const specKey = `${id}:${discKey}:${jsPrimitive(discVal)}`;
-    const existing = this.specializedFns.get(specKey);
+    const specMap = this.registry ? this.registry.specializedFns : this.specializedFns;
+    const specList = this.registry ? this.registry.emittedSpecialized : this.emittedSpecialized;
+    const pfx = this.registry ? this.registry.prefix : this.prefix;
+    const specKey = this.registry
+      ? `${this.getCanonicalKey(id, false)}:${discKey}:${jsPrimitive(discVal)}`
+      : `${id}:${discKey}:${jsPrimitive(discVal)}`;
+    const existing = specMap.get(specKey);
     if (existing) return existing;
-    const fnName = `${this.prefix}d${id}_${this.specializedFns.size}`;
-    this.specializedFns.set(specKey, fnName);
+    const fnName = `${pfx}d${specMap.size}`;
+    specMap.set(specKey, fnName);
     const mut = this.ir.mutates[id] === true;
     const bodyLines = this.emitStandardObjectBody(node, mut, node.mode, {
       skipObjectCheck: true,
       knownDisc: { key: discKey, value: discVal },
     });
     const decl = `function ${fnName}(v) {\n${bodyLines.join("\n")}\n}`;
-    this.specializedFns.set(specKey, fnName);
-    this.emittedSpecialized.push(decl);
+    specList.push(decl);
     return fnName;
   }
 
@@ -1548,8 +1806,8 @@ class SchemaCodeEmitter {
     return "false";
   }
 
-  private emitNodeFn(id: NodeId, node: IRNode, nonStrict: boolean): string {
-    const fnName = nonStrict ? `${this.prefix}pn${id}` : `${this.prefix}p${id}`;
+  private emitNodeFn(id: NodeId, node: IRNode, nonStrict: boolean, overrideFnName?: string): string {
+    const fnName = overrideFnName ?? (nonStrict ? `${this.prefix}pn${id}` : `${this.prefix}p${id}`);
     const mut = this.ir.mutates[id] === true;
     const errSym = () => this.rt("_ERR");
     const fail = () => this.rt("_fail");
@@ -1943,12 +2201,15 @@ class SchemaCodeEmitter {
           lines.push(`  return _o;`);
         } else {
           const allowNumKeyCoerce = !node.skipProtoKeys;
-          if (allowNumKeyCoerce) this.usesNumKeyRegex = true;
+          if (allowNumKeyCoerce) {
+            if (this.registry) this.registry.usesNumKeyRegex = true;
+            else this.usesNumKeyRegex = true;
+          }
           const isBlocked = (kVar: string) =>
             node.skipProtoKeys
               ? `${kVar} === "__proto__" || ${kVar} === "constructor" || ${kVar} === "prototype"`
               : `${kVar} === "__proto__"`;
-          const numRe = `${this.prefix}NUM_KEY_RE`;
+          const numRe = `${this.registry ? this.registry.prefix : this.prefix}NUM_KEY_RE`;
           lines.push(`  const _o = {};`);
           lines.push(`  for (const _k of Object.keys(v)) {`);
           lines.push(`    if (${isBlocked("_k")}) continue;`);
@@ -2201,6 +2462,19 @@ class SchemaCodeEmitter {
   }
 
   emitDeclsAndRoot(): { readonly decls: string; readonly rootFnName: string } {
+    if (this.registry) {
+      const rootFnName = this.callFn(this.ir.rootId);
+      while (this.sharedWorklist.length > 0) {
+        const item = this.sharedWorklist.pop()!;
+        if (this.registry.emittedFns.has(item.fnName)) continue;
+        const node = this.ir.nodes[item.id];
+        if (!node) continue;
+        const body = this.emitNodeFn(item.id, node, item.nonStrict, item.fnName);
+        this.registry.emittedFns.set(item.fnName, body);
+      }
+      return { decls: "", rootFnName };
+    }
+
     this.calledFns.add(this.ir.rootId);
     const worklist: Array<{ id: NodeId; nonStrict: boolean }> = [{ id: this.ir.rootId, nonStrict: false }];
     while (worklist.length > 0) {
@@ -2258,6 +2532,8 @@ class SchemaCodeEmitter {
 /**
  * Emit an inline-embeddable compiled parser/json-parser for a CompiledIR,
  * using `prefix` for local declarations and `rtPrefix` for imported runtime helpers.
+ * Pass a `sharedRegistry` to deduplicate hoisted constants and structurally isomorphic
+ * (including recursive) sub-validators across all schemas compiled in the same file.
  */
 export function emitInlineParser(
   ir: CompiledIR,
@@ -2266,10 +2542,11 @@ export function emitInlineParser(
     readonly rtPrefix?: string;
     readonly kind?: "parser" | "json";
     readonly resultStyle?: ParserResultStyle;
+    readonly sharedRegistry?: SharedEmitRegistry;
   },
 ): InlineEmitResult {
   const rtPrefix = options.rtPrefix ?? "__ak_sc_";
-  const emitter = new SchemaCodeEmitter(ir, options.prefix, rtPrefix);
+  const emitter = new SchemaCodeEmitter(ir, options.prefix, rtPrefix, options.sharedRegistry);
   const { decls, rootFnName } = emitter.emitDeclsAndRoot();
 
   const kind = options.kind ?? "parser";
