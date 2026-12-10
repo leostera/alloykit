@@ -467,12 +467,13 @@ export function handle(method: string, id: string) {
         return BITS.mask;
       }
 
-      // 2. Nested sub-object mutation/alias MUST NOT fold stale value!
-      const NESTED = { inner: { x: 1 } };
-      export function nestedMut(): number {
+      // 2. Nested sub-object & nested array mutation/alias MUST NOT fold stale value!
+      const NESTED = { inner: { x: 1 }, items: [1, 2] };
+      export function nestedMut(): { x: number; len: number } {
         const ref = NESTED.inner;
         ref.x = 77;
-        return NESTED.inner.x;
+        NESTED.items.push(3);
+        return { x: NESTED.inner.x, len: NESTED.items.length };
       }
 
       // 3. Shallow spread identity: { ...OBJ } with nested object MUST preserve reference identity!
@@ -528,7 +529,7 @@ export function handle(method: string, id: string) {
     const pair = await buildTsPair(src);
     try {
       expect(pair.compiledMod.shiftMut()).toBe(pair.nativeMod.shiftMut());
-      expect(pair.compiledMod.nestedMut()).toBe(pair.nativeMod.nestedMut());
+      expect(pair.compiledMod.nestedMut()).toEqual(pair.nativeMod.nestedMut());
       expect(pair.compiledMod.shallowIdentity()).toBe(true);
       expect(pair.compiledMod.cbvEdgeCases()).toEqual(pair.nativeMod.cbvEdgeCases());
       expect(pair.compiledMod.lexicalHygiene()).toBe(15);

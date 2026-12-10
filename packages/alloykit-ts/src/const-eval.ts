@@ -570,7 +570,7 @@ export function isFlatPrimitiveContainer(v: StaticConstValue): boolean {
   return true;
 }
 
-function isAssignmentOp(kind: ts.SyntaxKind): boolean {
+export function isAssignmentOp(kind: ts.SyntaxKind): boolean {
   return (
     kind === ts.SyntaxKind.EqualsToken ||
     kind === ts.SyntaxKind.PlusEqualsToken ||

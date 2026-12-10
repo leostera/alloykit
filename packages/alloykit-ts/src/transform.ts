@@ -51,6 +51,7 @@ import {
 import {
   collectImmutableConsts,
   evalStaticExpr,
+  isAssignmentOp,
   isFlatPrimitiveContainer,
   resolveRelativeTsModule,
   staticConstToLiteral,
@@ -153,23 +154,7 @@ function isStaticallyPureExpr(node: ts.Node): boolean {
   }
 
   if (ts.isBinaryExpression(node)) {
-    const op = node.operatorToken.kind;
-    if (
-      op === ts.SyntaxKind.EqualsToken ||
-      op === ts.SyntaxKind.PlusEqualsToken ||
-      op === ts.SyntaxKind.MinusEqualsToken ||
-      op === ts.SyntaxKind.AsteriskEqualsToken ||
-      op === ts.SyntaxKind.SlashEqualsToken ||
-      op === ts.SyntaxKind.PercentEqualsToken ||
-      op === ts.SyntaxKind.AmpersandEqualsToken ||
-      op === ts.SyntaxKind.BarEqualsToken ||
-      op === ts.SyntaxKind.CaretEqualsToken ||
-      op === ts.SyntaxKind.QuestionQuestionEqualsToken ||
-      op === ts.SyntaxKind.AmpersandAmpersandEqualsToken ||
-      op === ts.SyntaxKind.BarBarEqualsToken
-    ) {
-      return false;
-    }
+    if (isAssignmentOp(node.operatorToken.kind)) return false;
     return isStaticallyPureExpr(node.left) && isStaticallyPureExpr(node.right);
   }
 
@@ -1464,7 +1449,7 @@ async function runTsPass(
     //     AND static inline lookup object hoisting: `({ a: 1, b: 2 })[k]` -> hoisted module-level table!
     if (
       ts.isElementAccessExpression(node) &&
-      !(ts.isBinaryExpression(node.parent) && node.parent.left === node && node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken)
+      !(ts.isBinaryExpression(node.parent) && node.parent.left === node && isAssignmentOp(node.parent.operatorToken.kind))
     ) {
       const idxVal = evalStaticExpr(node.argumentExpression, localConsts, shadowed);
       if (idxVal && idxVal.kind === "prim" && idxVal.value === 0 && ts.isCallExpression(unwrapParens(node.expression))) {
@@ -1712,7 +1697,7 @@ async function runTsPass(
         ts.isBinaryExpression(node)) &&
       // Do NOT rewrite the LHS of an assignment or callee of a method call
       !(ts.isCallExpression(node.parent) && node.parent.expression === node) &&
-      !(ts.isBinaryExpression(node.parent) && node.parent.left === node && node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken)
+      !(ts.isBinaryExpression(node.parent) && node.parent.left === node && isAssignmentOp(node.parent.operatorToken.kind))
     ) {
       const folded = evalStaticExpr(node, localConsts, shadowed);
       if (folded && folded.kind === "prim") {
