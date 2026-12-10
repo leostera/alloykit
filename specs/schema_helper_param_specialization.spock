@@ -1,0 +1,90 @@
+// Soundness of @alloykit/schema polymorphic schema-parameter helper specialization:
+//   When a local helper `parseJsonBody(c, schema)` wraps `v.safeParse(schema, raw)`:
+//     1. Specialization MUST be atomic across ALL call sites of `parseJsonBody`: if even
+//        one call site passes an uncompilable dynamic schema, NEITHER the helper body nor
+//        any call site may be rewritten!
+//     2. If `parseJsonBody` escapes as a bare value (e.g. exported or passed to another fn),
+//        it MUST NOT be specialized (an external caller might pass a native Valibot schema!).
+//
+// Code: packages/alloykit-schema/src/transform.ts (collectSchemaHelperCandidates)
+
+const REQUIRE_ALL_CALLS_COMPILE: Bool;
+const CHECK_HELPER_ESCAPE: Bool;
+
+type HelperCase = | AllStaticClosed | MixedStaticAndDynamic | HelperEscapes
+type Phase = | Start | Done
+
+struct State {
+    kind: HelperCase,
+    phase: Phase,
+    mismatched_caller_crash: Bool,
+    stripped_library_cleanly: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any k: HelperCase {
+            State {
+                kind: k,
+                phase: Start,
+                mismatched_caller_crash: false,
+                stripped_library_cleanly: false,
+            }
+        }
+    }
+
+    action specialize(self) -> State {
+        require self.phase == Start;
+        let calls_ok = self.kind != MixedStaticAndDynamic || !REQUIRE_ALL_CALLS_COMPILE;
+        let esc_ok = self.kind != HelperEscapes || !CHECK_HELPER_ESCAPE;
+        let do_spec = calls_ok && esc_ok;
+        Self {
+            ..self,
+            phase: Done,
+            mismatched_caller_crash: do_spec && self.kind != AllStaticClosed,
+            stripped_library_cleanly: do_spec && self.kind == AllStaticClosed,
+        }
+    }
+
+    action next(self) -> State { self.specialize() }
+
+    fn never_crash_dynamic_or_external_caller(self) -> Bool {
+        !self.mismatched_caller_crash
+    }
+
+    fn specializes_closed_all_static_helper(self) -> Bool {
+        !(self.phase == Done && self.kind == AllStaticClosed) || self.stripped_library_cleanly
+    }
+}
+
+model fixed {
+    const REQUIRE_ALL_CALLS_COMPILE = true;
+    const CHECK_HELPER_ESCAPE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_crash_dynamic_or_external_caller,
+        State::specializes_closed_all_static_helper,
+    ];
+    deadlock = false;
+}
+
+model partial_specialize_bug {
+    const REQUIRE_ALL_CALLS_COMPILE = false;
+    const CHECK_HELPER_ESCAPE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_crash_dynamic_or_external_caller];
+    deadlock = false;
+    expect = invariant;
+}
+
+model escaped_helper_bug {
+    const REQUIRE_ALL_CALLS_COMPILE = true;
+    const CHECK_HELPER_ESCAPE = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_crash_dynamic_or_external_caller];
+    deadlock = false;
+    expect = invariant;
+}

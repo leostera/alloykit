@@ -36,6 +36,8 @@ export interface CompiledHandlerIR {
   readonly scalarUsesEnv: boolean;
   readonly scalarUsesExecCtx: boolean;
   readonly needsFullCtx: boolean;
+  /** True if handler takes a 2nd `next` parameter or is an opaque function/factory reference. */
+  readonly usesNext?: boolean;
 }
 
 export interface RouteEntryIR {

@@ -1,0 +1,70 @@
+// Soundness of @alloykit/hono middleware-free method-grouped first-match fast path:
+//   Partitioning routes by HTTP method and short-circuiting on first match (zero __ak_chain!)
+//   is ONLY sound when:
+//     1. ZERO middleware (`app.use`) exists and NO handler takes `next` (`usesNext == false`).
+//     2. No `ALL` / multi-method route intervenes across HTTP methods.
+//
+// Code: packages/alloykit-hono/src/codegen.ts (emitHonoFetch)
+
+const CHECK_NO_MW_OR_NEXT: Bool;
+const CHECK_NO_ALL_ROUTE: Bool;
+
+type AppKind = | CleanMethodRoutes | HasMiddlewareOrNext | HasAllRoute
+type Phase = | Start | Done
+
+struct State {
+    kind: AppKind,
+    phase: Phase,
+    wrong_dispatch: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any k: AppKind {
+            State { kind: k, phase: Start, wrong_dispatch: false }
+        }
+    }
+
+    action compile(self) -> State {
+        require self.phase == Start;
+        let allow_fast = self.kind != HasMiddlewareOrNext || !CHECK_NO_MW_OR_NEXT;
+        let allow_partition = self.kind != HasAllRoute || !CHECK_NO_ALL_ROUTE;
+        let bad = (self.kind == HasMiddlewareOrNext && allow_fast) || (self.kind == HasAllRoute && allow_partition);
+        Self { ..self, phase: Done, wrong_dispatch: bad }
+    }
+
+    action next(self) -> State { self.compile() }
+
+    fn preserves_hono_dispatch_semantics(self) -> Bool {
+        !self.wrong_dispatch
+    }
+}
+
+model fixed {
+    const CHECK_NO_MW_OR_NEXT = true;
+    const CHECK_NO_ALL_ROUTE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_hono_dispatch_semantics];
+    deadlock = false;
+}
+
+model skip_mw_guard_bug {
+    const CHECK_NO_MW_OR_NEXT = false;
+    const CHECK_NO_ALL_ROUTE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_hono_dispatch_semantics];
+    deadlock = false;
+    expect = invariant;
+}
+
+model partition_across_all_bug {
+    const CHECK_NO_MW_OR_NEXT = true;
+    const CHECK_NO_ALL_ROUTE = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_hono_dispatch_semantics];
+    deadlock = false;
+    expect = invariant;
+}

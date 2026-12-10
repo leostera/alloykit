@@ -194,21 +194,11 @@ export function emitHonoFetch(
   const used = new Set<keyof HonoRuntimeRefs>(["path", "makeApp", "head"]);
   const middlewares = app.entries.filter((e) => e.kind === "middleware");
   const routes = app.entries.filter((e) => e.kind === "route");
-  // Check if any two routes overlap or any route handler takes (c, next) / non-scalarizable multi-step
-  const hasChainedRoutes =
-    routes.some((r) => r.handlers.length > 1 || r.handlers.some((h) => h.needsFullCtx)) ||
-    (() => {
-      const seen = new Set<string>();
-      for (const r of routes) {
-        for (const m of r.methods) {
-          const k = `${m}:${r.path.raw}`;
-          if (seen.has(k)) return true;
-          seen.add(k);
-        }
-      }
-      return false;
-    })();
-  const hasAnyMiddleware = middlewares.length > 0 || hasChainedRoutes || app.onErrorHandler !== undefined || app.notFoundHandler !== undefined;
+  // Middleware-free fast path: safe whenever there is ZERO middleware, every route has 1 handler,
+  // and no handler takes a `next` parameter (first matched route short-circuits immediately, even with
+  // custom app.onError / app.notFound / full _HonoCtx handlers!).
+  const hasChainedRoutes = routes.some((r) => r.handlers.length > 1 || r.handlers.some((h) => h.usesNext));
+  const hasAnyMiddleware = middlewares.length > 0 || hasChainedRoutes;
   const hasCustomOnError = app.onErrorHandler !== undefined;
   const hasCustomNotFound = app.notFoundHandler !== undefined;
 
@@ -260,12 +250,58 @@ ${nf.scalarBodyJs}
     lines.push(`  const __ak_isHead = __ak_method === "HEAD";`);
     lines.push(`  try {`);
 
-    // Check if ALL routes are exact static single-handler routes -> group by method into O(1) switch!
-    const allStaticSingle =
-      routes.length > 0 &&
-      routes.every((r) => r.path.isStatic && r.handlers.length === 1 && r.methods.length === 1 && !r.methods.includes("ALL"));
+    // Helper: emit a list of single-handler routes belonging to the SAME HTTP method
+    // in exact registration order, coalescing contiguous static routes into O(1) switch(__ak_path)!
+    let matchIdx = 0;
+    const nfArg = hasCustomNotFound ? `, ${hoistedNotFound!}` : "";
+    const emitMethodRoutes = (list: ReadonlyArray<RouteEntryIR>, canBeHead: boolean, baseIndent: string): void => {
+      let i = 0;
+      while (i < list.length) {
+        const r = list[i]!;
+        if (r.path.isStatic) {
+          const batch: RouteEntryIR[] = [r];
+          const seenPaths = new Set<string>([r.path.raw]);
+          let j = i + 1;
+          while (j < list.length && list[j]!.path.isStatic) {
+            if (!seenPaths.has(list[j]!.path.raw)) {
+              seenPaths.add(list[j]!.path.raw);
+              batch.push(list[j]!);
+            }
+            j++;
+          }
+          if (batch.length >= 2) {
+            lines.push(`${baseIndent}switch (__ak_path) {`);
+            for (const br of batch) {
+              lines.push(`${baseIndent}  case ${JSON.stringify(br.path.raw)}: {`);
+              lines.push(emitSingleHandlerReturn(br.handlers[0]!, new Map(), canBeHead, rt, used, errorCall, notFoundCall, nfArg, `${baseIndent}    `));
+              lines.push(`${baseIndent}  }`);
+            }
+            lines.push(`${baseIndent}}`);
+            i = j;
+            continue;
+          }
+        }
+        const id = `__ak_m${matchIdx++}`;
+        if (!r.path.isStatic && r.path.paramNames.length > 0) used.add("dec");
+        const matcher = emitPathMatcher(r.path, "__ak_path", rt.dec, id);
+        if (matcher.declVar) lines.push(`${baseIndent}let ${matcher.declVar};`);
+        lines.push(`${baseIndent}if (${matcher.cond}) {`);
+        if (matcher.setup) {
+          for (const sl of matcher.setup.split("\n")) lines.push(`${baseIndent}  ${sl}`);
+        }
+        lines.push(emitSingleHandlerReturn(r.handlers[0]!, matcher.paramVars, canBeHead, rt, used, errorCall, notFoundCall, nfArg, `${baseIndent}  `));
+        lines.push(`${baseIndent}}`);
+        i++;
+      }
+    };
 
-    if (allStaticSingle) {
+    // If every route targets a single concrete HTTP method (zero ALL/multi-method routes),
+    // partition by HTTP method first! GET /health NEVER touches POST regexes!
+    const canPartitionByMethod =
+      routes.length > 0 &&
+      routes.every((r) => r.methods.length === 1 && !r.methods.includes("ALL"));
+
+    if (canPartitionByMethod) {
       const byMethod = new Map<HttpMethod, RouteEntryIR[]>();
       for (const r of routes) {
         const m = r.methods[0]!;
@@ -274,34 +310,24 @@ ${nf.scalarBodyJs}
           list = [];
           byMethod.set(m, list);
         }
-        // Preserve first-registered wins on duplicate method+path
-        if (!list.some((x) => x.path.raw === r.path.raw)) {
-          list.push(r);
-        }
+        list.push(r);
       }
 
+      let firstMethod = true;
       for (const [method, list] of byMethod) {
         const mCond = method === "GET" ? `__ak_method === "GET" || __ak_isHead` : `__ak_method === ${JSON.stringify(method)}`;
-        lines.push(`    if (${mCond}) {`);
-        lines.push(`      switch (__ak_path) {`);
-        for (const r of list) {
-          const h = r.handlers[0]!;
-          lines.push(`        case ${JSON.stringify(r.path.raw)}: {`);
-          lines.push(emitSingleHandlerReturn(h, new Map(), method === "GET", rt, used, errorCall, "          "));
-          lines.push(`        }`);
-        }
-        lines.push(`      }`);
+        lines.push(`    ${firstMethod ? "if" : "else if"} (${mCond}) {`);
+        emitMethodRoutes(list, method === "GET", "      ");
         lines.push(`    }`);
+        firstMethod = false;
       }
     } else {
-      // General fast path: emit routes in exact registration order,
-      // coalescing contiguous same-method exact static routes into switch(__ak_path)!
+      // General registration-order fast path (with ALL / multi-method routes present),
+      // still short-circuiting immediately on first match!
       let i = 0;
-      let matchIdx = 0;
       while (i < routes.length) {
         const r = routes[i]!;
-        // Try coalescing >= 2 contiguous static routes with the same single method
-        if (r.path.isStatic && r.handlers.length === 1 && r.methods.length === 1 && !r.methods.includes("ALL")) {
+        if (r.path.isStatic && r.methods.length === 1 && !r.methods.includes("ALL")) {
           const method = r.methods[0]!;
           const batch: RouteEntryIR[] = [r];
           const seenPaths = new Set<string>([r.path.raw]);
@@ -309,7 +335,6 @@ ${nf.scalarBodyJs}
           while (
             j < routes.length &&
             routes[j]!.path.isStatic &&
-            routes[j]!.handlers.length === 1 &&
             routes[j]!.methods.length === 1 &&
             routes[j]!.methods[0] === method
           ) {
@@ -325,7 +350,7 @@ ${nf.scalarBodyJs}
             lines.push(`      switch (__ak_path) {`);
             for (const br of batch) {
               lines.push(`        case ${JSON.stringify(br.path.raw)}: {`);
-              lines.push(emitSingleHandlerReturn(br.handlers[0]!, new Map(), method === "GET", rt, used, errorCall, "          "));
+              lines.push(emitSingleHandlerReturn(br.handlers[0]!, new Map(), method === "GET", rt, used, errorCall, notFoundCall, nfArg, "          "));
               lines.push(`        }`);
             }
             lines.push(`      }`);
@@ -335,7 +360,6 @@ ${nf.scalarBodyJs}
           }
         }
 
-        // Single route (static, parameterized, wildcard, or multi-handler)
         const mCond = methodCondExpr(r.methods, "__ak_method");
         const canBeHead = methodMatches(r.methods, "GET");
         const id = `__ak_m${matchIdx++}`;
@@ -348,13 +372,7 @@ ${nf.scalarBodyJs}
         if (matcher.setup) {
           for (const sl of matcher.setup.split("\n")) lines.push(`      ${sl}`);
         }
-        if (r.handlers.length === 1) {
-          lines.push(emitSingleHandlerReturn(r.handlers[0]!, matcher.paramVars, canBeHead, rt, used, errorCall, "      "));
-        } else {
-          used.add("HonoCtx");
-          const paramsObj = buildParamsObject(matcher.paramVars);
-          lines.push(emitChainDispatch(r.handlers, paramsObj, canBeHead, rt, errorCall, "      "));
-        }
+        lines.push(emitSingleHandlerReturn(r.handlers[0]!, matcher.paramVars, canBeHead, rt, used, errorCall, notFoundCall, nfArg, "      "));
         lines.push(`    }`);
         i++;
       }
@@ -487,28 +505,27 @@ function emitSingleHandlerReturn(
   rt: HonoRuntimeRefs,
   used: Set<keyof HonoRuntimeRefs>,
   errorCall: (e: string) => string,
+  notFoundCall: () => string,
+  nfArg: string,
   indent: string,
 ): string {
+  const headExpr = (v: string) => (canBeHead ? `__ak_isHead ? ${rt.head}(${v}) : ${v}` : v);
   if (!h.needsFullCtx && h.scalarBodyJs !== undefined) {
     if (h.scalarUsesQuery) used.add("query");
-    // Substitute param placeholders __AK_PARAM__<name>__ with extracted local variables!
     let body = h.scalarBodyJs.replace(/__AK_PARAM__([A-Za-z0-9_$]+)__/g, (_m, name: string) => {
       return paramVars.get(name) ?? "undefined";
     });
     body = body.replace(/__AK_ALL_PARAMS__/g, buildParamsObject(paramVars));
     if (h.scalarIsAsync) {
-      used.add("notFound");
       const iife = `(async () => {
 ${body}
 })()`;
-      const norm = `(__ak_v instanceof Response ? __ak_v : ${rt.notFound}())`;
-      return `${indent}return Promise.resolve(${iife}).then((__ak_v) => { const __ak_out = ${norm}; return ${canBeHead ? `__ak_isHead ? ${rt.head}(__ak_out) : __ak_out` : "__ak_out"}; }).catch((__ak_err) => ${errorCall("__ak_err")});`;
+      const norm = `(__ak_v instanceof Response ? __ak_v : ${notFoundCall()})`;
+      return `${indent}return Promise.resolve(${iife}).then((__ak_v) => { const __ak_out = ${norm}; return ${headExpr("__ak_out")}; }).catch((__ak_err) => ${errorCall("__ak_err")});`;
     }
-    // Direct expression fast path (zero IIFE closure allocation on hot sync routes!)
     const trimmed = body.trim();
     if (trimmed.startsWith("return ") && trimmed.endsWith(";") && trimmed.indexOf("return ", 7) === -1 && !trimmed.includes("\n")) {
       const expr = trimmed.slice(7, -1);
-      // Known sync Response helpers (_json/_text/_html/_body/_redirect/_notFound) NEVER return a Promise!
       const isSyncResp =
         expr.startsWith(`${rt.json}(`) ||
         expr.startsWith(`${rt.text}(`) ||
@@ -517,34 +534,34 @@ ${body}
         expr.startsWith(`${rt.redirect}(`) ||
         expr.startsWith(`${rt.notFound}(`);
       if (isSyncResp) {
-        return `${indent}return ${canBeHead ? `__ak_isHead ? ${rt.head}(${expr}) : ${expr}` : expr};`;
+        return `${indent}return ${headExpr(expr)};`;
       }
       return [
         `${indent}const __ak_r = ${expr};`,
-        `${indent}if (__ak_r && typeof __ak_r.then === "function") return __ak_r.then((__ak_v) => (${canBeHead ? `__ak_isHead ? ${rt.head}(__ak_v) : __ak_v` : "__ak_v"})).catch((__ak_err) => ${errorCall("__ak_err")});`,
-        `${indent}return ${canBeHead ? `__ak_isHead ? ${rt.head}(__ak_r) : __ak_r` : "__ak_r"};`,
+        `${indent}if (__ak_r && typeof __ak_r.then === "function") return __ak_r.then((__ak_v) => (${headExpr("__ak_v")})).catch((__ak_err) => ${errorCall("__ak_err")});`,
+        `${indent}return ${headExpr("__ak_r")};`,
       ].join("\n");
     }
-    used.add("notFound");
     const iife = `(() => {
 ${body}
 })()`;
     return [
       `${indent}const __ak_r = ${iife};`,
-      `${indent}if (__ak_r && typeof __ak_r.then === "function") return __ak_r.then((__ak_v) => { const __ak_o = __ak_v instanceof Response ? __ak_v : ${rt.notFound}(); return ${canBeHead ? `__ak_isHead ? ${rt.head}(__ak_o) : __ak_o` : "__ak_o"}; }).catch((__ak_err) => ${errorCall("__ak_err")});`,
-      `${indent}const __ak_o = __ak_r instanceof Response ? __ak_r : ${rt.notFound}();`,
-      `${indent}return ${canBeHead ? `__ak_isHead ? ${rt.head}(__ak_o) : __ak_o` : "__ak_o"};`,
+      `${indent}if (__ak_r && typeof __ak_r.then === "function") return __ak_r.then((__ak_v) => { const __ak_o = __ak_v instanceof Response ? __ak_v : ${notFoundCall()}; return ${headExpr("__ak_o")}; }).catch((__ak_err) => ${errorCall("__ak_err")});`,
+      `${indent}const __ak_o = __ak_r instanceof Response ? __ak_r : ${notFoundCall()};`,
+      `${indent}return ${headExpr("__ak_o")};`,
     ].join("\n");
   }
 
   used.add("HonoCtx");
   const paramsObj = buildParamsObject(paramVars);
+  const resolveResp = (valVar: string) =>
+    `if (${valVar} instanceof Response && !__ak_c.finalized) __ak_c.res = ${valVar}; const __ak_out = __ak_c.finalized ? __ak_c.res : ${notFoundCall()}; return __ak_out && typeof __ak_out.then === "function" ? __ak_out.then((__ak_nf2) => ${headExpr("__ak_nf2")}).catch((__ak_err) => ${errorCall("__ak_err")}) : ${headExpr("__ak_out")};`;
   return [
-    `${indent}const __ak_c = new ${rt.HonoCtx}(__ak_req, __ak_path, ${paramsObj}, __ak_env, __ak_ctx);`,
+    `${indent}const __ak_c = new ${rt.HonoCtx}(__ak_req, __ak_path, ${paramsObj}, __ak_env, __ak_ctx${nfArg});`,
     `${indent}const __ak_r = (${h.rawFnSource})(__ak_c);`,
-    `${indent}if (__ak_r && typeof __ak_r.then === "function") return __ak_r.then((__ak_v) => { const __ak_out = __ak_v instanceof Response ? __ak_v : __ak_c.res; return ${canBeHead ? `__ak_isHead ? ${rt.head}(__ak_out) : __ak_out` : "__ak_out"}; }).catch((__ak_err) => ${errorCall("__ak_err")});`,
-    `${indent}const __ak_out = __ak_r instanceof Response ? __ak_r : __ak_c.res;`,
-    `${indent}return ${canBeHead ? `__ak_isHead ? ${rt.head}(__ak_out) : __ak_out` : "__ak_out"};`,
+    `${indent}if (__ak_r && typeof __ak_r.then === "function") return __ak_r.then((__ak_v) => { ${resolveResp("__ak_v")} }).catch((__ak_err) => ${errorCall("__ak_err")});`,
+    `${indent}${resolveResp("__ak_r")}`,
   ].join("\n");
 }
 

@@ -14,6 +14,8 @@ import {
   collectImportBindings,
   evaluateExpressionSlice,
   extendShadowedScope,
+  isExportedStatement,
+  isValueIdentifierReference,
   pickSafePrefix,
   pruneDeadCode,
   type AlloyKitAdapter,
@@ -117,6 +119,21 @@ interface CandidateCallSite {
   readonly label: string;
 }
 
+interface SchemaHelperInnerCall {
+  readonly callNode: ts.CallExpression;
+  readonly argExpr: ts.Expression;
+  readonly method: "parse" | "safeParse" | "is";
+}
+
+interface SchemaHelperCandidate {
+  readonly fnName: string;
+  readonly paramName: string;
+  readonly paramIdx: number;
+  readonly style: "valibot" | "zod" | "yup";
+  readonly innerCalls: ReadonlyArray<SchemaHelperInnerCall>;
+  readonly callSites: ReadonlyArray<{ readonly callNode: ts.CallExpression; readonly schemaArg: ts.Expression }>;
+}
+
 function referencesAnyIdentifier(node: ts.Node, names: ReadonlySet<string>): boolean {
   let found = false;
   const visit = (n: ts.Node): void => {
@@ -196,12 +213,168 @@ function isValidationExecutionExpr(expr: ts.Expression, macroNames: ReadonlySet<
   return false;
 }
 
+/**
+ * Collect top-level non-exported helper functions that accept a schema parameter
+ * (e.g. `async function parseJsonBody(c, schema) { ... v.safeParse(schema, raw) ... }`)
+ * and are only ever called directly with schema arguments.
+ */
+function collectSchemaHelperCandidates(
+  sf: ts.SourceFile,
+  valibotNamespaces: ReadonlySet<string>,
+  valibotNamedFns: ReadonlyMap<string, "parse" | "safeParse" | "is">,
+  zodSeeds: ReadonlySet<string>,
+  yupSeeds: ReadonlySet<string>,
+): { readonly helpers: SchemaHelperCandidate[]; readonly suppressedInnerCalls: Set<ts.CallExpression> } {
+  const fnDefs = new Map<string, { readonly node: ts.FunctionDeclaration | ts.ArrowFunction | ts.FunctionExpression; readonly params: ReadonlyArray<string>; readonly body: ts.ConciseBody }>();
+
+  for (const stmt of sf.statements) {
+    if (isExportedStatement(stmt)) continue;
+    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+      const params: string[] = [];
+      let ok = true;
+      for (const p of stmt.parameters) {
+        if (p.dotDotDotToken || !ts.isIdentifier(p.name)) { ok = false; break; }
+        params.push(p.name.text);
+      }
+      if (ok && params.length > 0) fnDefs.set(stmt.name.text, { node: stmt, params, body: stmt.body });
+    } else if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
+      for (const d of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(d.name) || !d.initializer) continue;
+        let init = d.initializer;
+        while (ts.isParenthesizedExpression(init)) init = init.expression;
+        if (!ts.isArrowFunction(init) && !ts.isFunctionExpression(init)) continue;
+        const params: string[] = [];
+        let ok = true;
+        for (const p of init.parameters) {
+          if (p.dotDotDotToken || !ts.isIdentifier(p.name)) { ok = false; break; }
+          params.push(p.name.text);
+        }
+        if (ok && params.length > 0) fnDefs.set(d.name.text, { node: init, params, body: init.body });
+      }
+    }
+  }
+
+  if (fnDefs.size === 0) return { helpers: [], suppressedInnerCalls: new Set() };
+
+  // Find (fnName, paramIdx) pairs where param is ONLY used as schema operand of one frontend style
+  const rawHelpers: Array<Omit<SchemaHelperCandidate, "callSites">> = [];
+  for (const [fnName, def] of fnDefs) {
+    for (let paramIdx = 0; paramIdx < def.params.length; paramIdx++) {
+      const paramName = def.params[paramIdx]!;
+      let style: "valibot" | "zod" | "yup" | null = null;
+      let valid = true;
+      const innerCalls: SchemaHelperInnerCall[] = [];
+
+      const scan = (n: ts.Node, shadowed: ReadonlySet<string>): void => {
+        if (!valid || ts.isTypeNode(n)) return;
+        const nextShadow =
+          n !== def.node && (ts.isFunctionLike(n) || ts.isBlock(n))
+            ? extendShadowedScope(n, shadowed)
+            : shadowed;
+
+        if (ts.isIdentifier(n) && n.text === paramName && !shadowed.has(paramName) && isValueIdentifierReference(n)) {
+          const p = n.parent;
+          // Valibot: v.safeParse(schema, raw) / safeParse(schema, raw)
+          if (ts.isCallExpression(p) && p.arguments.length === 2 && p.arguments[0] === n) {
+            let vMethod: "parse" | "safeParse" | "is" | undefined;
+            if (
+              ts.isPropertyAccessExpression(p.expression) &&
+              ts.isIdentifier(p.expression.expression) &&
+              valibotNamespaces.has(p.expression.expression.text) &&
+              !shadowed.has(p.expression.expression.text)
+            ) {
+              const m = p.expression.name.text;
+              if (m === "parse" || m === "safeParse" || m === "is") vMethod = m;
+            } else if (ts.isIdentifier(p.expression) && !shadowed.has(p.expression.text)) {
+              vMethod = valibotNamedFns.get(p.expression.text);
+            }
+            if (vMethod && (style === null || style === "valibot")) {
+              style = "valibot";
+              innerCalls.push({ callNode: p, argExpr: p.arguments[1]!, method: vMethod });
+              return;
+            }
+          }
+          // Zod: schema.safeParse(raw) / schema.parse(raw)
+          // Yup: schema.validateSync(raw) / schema.isValidSync(raw)
+          if (ts.isPropertyAccessExpression(p) && p.expression === n && ts.isCallExpression(p.parent) && p.parent.expression === p && p.parent.arguments.length === 1) {
+            const m = p.name.text;
+            if (zodSeeds.size > 0 && (m === "parse" || m === "safeParse") && (style === null || style === "zod")) {
+              style = "zod";
+              innerCalls.push({ callNode: p.parent, argExpr: p.parent.arguments[0]!, method: m });
+              return;
+            }
+            if (yupSeeds.size > 0 && (m === "validateSync" || m === "isValidSync") && (style === null || style === "yup")) {
+              style = "yup";
+              innerCalls.push({ callNode: p.parent, argExpr: p.parent.arguments[0]!, method: m === "isValidSync" ? "is" : "parse" });
+              return;
+            }
+          }
+          // Any other use of schemaParam -> unsafe to specialize!
+          valid = false;
+          return;
+        }
+        ts.forEachChild(n, (c) => scan(c, nextShadow));
+      };
+
+      scan(def.body, new Set());
+      if (valid && style && innerCalls.length > 0) {
+        rawHelpers.push({ fnName, paramName, paramIdx, style, innerCalls });
+        break; // At most one schema param per helper
+      }
+    }
+  }
+
+  if (rawHelpers.length === 0) return { helpers: [], suppressedInnerCalls: new Set() };
+
+  // Collect ALL references to each candidate helper across the file; bail if helper escapes!
+  const helperByName = new Map(rawHelpers.map((h) => [h.fnName, h]));
+  const callsByName = new Map<string, Array<{ readonly callNode: ts.CallExpression; readonly schemaArg: ts.Expression }>>();
+  const escapedHelpers = new Set<string>();
+
+  const scanCalls = (n: ts.Node, shadowed: ReadonlySet<string>): void => {
+    if (ts.isTypeNode(n)) return;
+    const nextShadow =
+      ts.isFunctionLike(n) || ts.isBlock(n) ? extendShadowedScope(n, shadowed) : shadowed;
+
+    if (ts.isIdentifier(n) && helperByName.has(n.text) && !shadowed.has(n.text) && isValueIdentifierReference(n)) {
+      const h = helperByName.get(n.text)!;
+      const p = n.parent;
+      if (
+        ts.isCallExpression(p) &&
+        p.expression === n &&
+        !p.arguments.some((a) => ts.isSpreadElement(a)) &&
+        p.arguments.length > h.paramIdx
+      ) {
+        let list = callsByName.get(n.text);
+        if (!list) { list = []; callsByName.set(n.text, list); }
+        list.push({ callNode: p, schemaArg: p.arguments[h.paramIdx]! });
+      } else {
+        escapedHelpers.add(n.text);
+      }
+    }
+    ts.forEachChild(n, (c) => scanCalls(c, nextShadow));
+  };
+  scanCalls(sf, new Set());
+
+  const helpers: SchemaHelperCandidate[] = [];
+  const suppressedInnerCalls = new Set<ts.CallExpression>();
+  for (const h of rawHelpers) {
+    if (escapedHelpers.has(h.fnName)) continue;
+    const cs = callsByName.get(h.fnName);
+    if (!cs || cs.length === 0) continue;
+    helpers.push({ ...h, callSites: cs });
+    for (const ic of h.innerCalls) suppressedInnerCalls.add(ic.callNode);
+  }
+  return { helpers, suppressedInnerCalls };
+}
+
 function collectCallSites(
   sf: ts.SourceFile,
   source: string,
   auto: boolean,
 ): {
   readonly sites: CandidateCallSite[];
+  readonly helpers: SchemaHelperCandidate[];
   readonly prunableBindings: Set<string>;
 } {
   const imports = collectImportBindings(sf);
@@ -254,8 +427,12 @@ function collectCallSites(
     ...yupBindings.prunableNames,
   ]);
 
+  const { helpers, suppressedInnerCalls } = auto
+    ? collectSchemaHelperCandidates(sf, valibotNamespaces, valibotNamedFns, zodSeeds, yupSeeds)
+    : { helpers: [], suppressedInnerCalls: new Set<ts.CallExpression>() };
+
   const sites: CandidateCallSite[] = [];
-  const skipSubtree = new Set<ts.Node>();
+  const skipSubtree = new Set<ts.Node>(suppressedInnerCalls);
 
   const visit = (node: ts.Node, shadowed: ReadonlySet<string>): void => {
     if (skipSubtree.has(node)) return;
@@ -434,7 +611,7 @@ function collectCallSites(
   };
 
   visit(sf, new Set<string>());
-  return { sites, prunableBindings };
+  return { sites, helpers, prunableBindings };
 }
 
 /**
@@ -460,8 +637,8 @@ export async function transformSchemaSource(
   const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.ESNext, true);
   const auto = options.auto ?? true;
   const onUnsupported = options.onUnsupported ?? "fallback";
-  const { sites, prunableBindings } = collectCallSites(sf, source, auto);
-  if (sites.length === 0) return null;
+  const { sites, helpers, prunableBindings } = collectCallSites(sf, source, auto);
+  if (sites.length === 0 && helpers.length === 0) return null;
 
   const basePrefix = pickSafePrefix(source, "__ak_sc_");
   const rtPrefix = `${basePrefix}rt_`;
@@ -565,6 +742,95 @@ export async function transformSchemaSource(
       kind: "compiled",
       site: site.label,
     });
+  }
+
+  // Compile polymorphic schema-parameter helpers (e.g. parseJsonBody(c, putBodySchema))
+  // Atomically per helper: if ALL call sites compile, rewrite call-site schema args -> compiled parsers
+  // and inner `v.safeParse(schema, raw)` -> `schema.safeParse(raw)`!
+  for (const h of helpers) {
+    const compiledArgs: Array<{ readonly schemaArg: ts.Expression; readonly parserVar: string }> = [];
+    const stagedDecls: string[] = [];
+    const stagedRuntime = new Set<string>();
+    const stagedCache = new Map<string, string>();
+    let allOk = true;
+
+    for (const cs of h.callSites) {
+      const schemaSrc = source.slice(cs.schemaArg.getStart(sf), cs.schemaArg.getEnd());
+      const cacheKey = `auto\0${h.style}\0default\0${schemaSrc}`;
+      let parserVar = compiledCache.get(cacheKey) ?? stagedCache.get(cacheKey);
+      if (parserVar === undefined) {
+        try {
+          const liveSchema = await evaluateExpressionSlice(sf, source, filePath, cs.schemaArg, options.nodePaths);
+          const { ir } = extractAnySchemaIR(liveSchema, "default");
+          const id = schemaCounter++;
+          const localPrefix = `${basePrefix}s${id}_`;
+          const emitted = emitInlineParser(ir, {
+            prefix: localPrefix,
+            rtPrefix,
+            kind: "parser",
+            resultStyle: h.style,
+          });
+          for (const rtName of emitted.usedRuntime) stagedRuntime.add(rtName);
+          parserVar = `${basePrefix}P${id}`;
+          if (emitted.decls.length > 0) stagedDecls.push(emitted.decls);
+          stagedDecls.push(`const ${parserVar} = ${emitted.expr};`);
+          stagedCache.set(cacheKey, parserVar);
+        } catch (err) {
+          allOk = false;
+          const reason = err instanceof Error ? err.message : String(err);
+          fallbackSites++;
+          options.onDiagnostic?.({
+            adapter: "schema",
+            filePath,
+            kind: "fallback",
+            site: `helper:${h.fnName}`,
+            reason,
+          });
+          break;
+        }
+      }
+      compiledArgs.push({ schemaArg: cs.schemaArg, parserVar });
+    }
+
+    if (!allOk) continue;
+
+    // Commit staged declarations, runtime imports, call-site rewrites, and inner-call rewrites!
+    for (const d of stagedDecls) helperDecls.push(d);
+    for (const r of stagedRuntime) allUsedRuntime.add(r);
+    for (const [k, v] of stagedCache) compiledCache.set(k, v);
+
+    for (const ca of compiledArgs) {
+      edits.push({
+        start: ca.schemaArg.getStart(sf),
+        end: ca.schemaArg.getEnd(),
+        replacement: ca.parserVar,
+      });
+      compiledSites++;
+      options.onDiagnostic?.({
+        adapter: "schema",
+        filePath,
+        kind: "compiled",
+        site: `helper:${h.fnName}`,
+      });
+    }
+
+    for (const ic of h.innerCalls) {
+      if (h.style === "valibot") {
+        edits.push({
+          start: ic.callNode.getStart(sf),
+          end: ic.argExpr.getStart(sf),
+          replacement: `${h.paramName}.${ic.method}(`,
+        });
+      } else if (h.style === "yup") {
+        // schema.validateSync(x) -> schema.parse(x); schema.isValidSync(x) -> schema.is(x)
+        edits.push({
+          start: ic.callNode.expression.getStart(sf),
+          end: ic.callNode.expression.getEnd(),
+          replacement: `${h.paramName}.${ic.method}`,
+        });
+      }
+      // For Zod: `schema.safeParse(x)` / `schema.parse(x)` already matches compiled parser API!
+    }
   }
 
   if (compiledSites === 0) return null;

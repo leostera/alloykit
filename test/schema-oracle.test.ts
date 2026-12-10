@@ -623,4 +623,44 @@ describe("@alloykit/schema differential oracle", () => {
       await pair.cleanup();
     }
   });
+
+  test("Polymorphic schema-parameter helper specialization (KeystoneDB parseJsonBody pattern) strips Valibot 100%", async () => {
+    const src = `
+      import * as v from "valibot";
+
+      const PutSchema = v.object({
+        key: v.pipe(v.string(), v.minLength(1)),
+        val: v.number(),
+      });
+      const GetSchema = v.object({
+        key: v.pipe(v.string(), v.minLength(1)),
+      });
+
+      function parseBody<S extends v.GenericSchema>(schema: S, raw: unknown) {
+        const res = v.safeParse(schema, raw);
+        return res.success ? { ok: true, data: res.output } : { ok: false };
+      }
+
+      export function handlePut(raw: unknown) {
+        return parseBody(PutSchema, raw);
+      }
+      export function handleGet(raw: unknown) {
+        return parseBody(GetSchema, raw);
+      }
+    `;
+
+    const pair = await buildPair(src);
+    try {
+      assertZeroEval(pair.compiledCode);
+      expect(pair.compiledCode).not.toContain("safeParseAsync");
+      expect(pair.compiledCode).not.toContain("minLength");
+
+      expect(pair.compiledMod.handlePut!({ key: "k1", val: 42 })).toEqual(pair.nativeMod.handlePut!({ key: "k1", val: 42 }));
+      expect(pair.compiledMod.handlePut!({ key: "", val: 42 })).toEqual(pair.nativeMod.handlePut!({ key: "", val: 42 }));
+      expect(pair.compiledMod.handleGet!({ key: "k1" })).toEqual(pair.nativeMod.handleGet!({ key: "k1" }));
+      expect(pair.compiledMod.handleGet!({ key: 123 })).toEqual(pair.nativeMod.handleGet!({ key: 123 }));
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

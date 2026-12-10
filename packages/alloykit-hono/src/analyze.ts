@@ -97,6 +97,7 @@ export function analyzeHandler(
       scalarUsesEnv: false,
       scalarUsesExecCtx: false,
       needsFullCtx: true,
+      usesNext: true,
     };
   }
 
@@ -109,6 +110,7 @@ export function analyzeHandler(
       scalarUsesEnv: false,
       scalarUsesExecCtx: false,
       needsFullCtx: true,
+      usesNext: true,
     };
   }
 
