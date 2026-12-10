@@ -1081,6 +1081,12 @@ export function process(nums: number[]) {
         function hoistedFn() { return "HOISTED_OK"; }
       }
 
+      // Audit #4 A4-1 regressions: hoisted for / for-of / for-in / labelled var after return!
+      export function hoistedForVar() { return x1; for (var x1 = 1; x1 < 2; x1++) {} }
+      export function hoistedForOfVar() { return x2; for (var x2 of [1, 2]) {} }
+      export function hoistedForInVar() { return x3; for (var x3 in { a: 1 }) {} }
+      export function hoistedLabelledForVar() { return x4; lbl: for (var x4 = 0; x4 < 1; x4++) {} }
+
       export function singleRestOnly(...unused: unknown[]) {
         return 42;
       }
@@ -1100,6 +1106,10 @@ export function process(nums: number[]) {
       expect(pair.compiledMod.wave7Exprs(0)).toEqual(pair.nativeMod.wave7Exprs(0));
       expect(pair.compiledMod.deadAfterReturn()).toBe("FAST_RETURN");
       expect(pair.compiledMod.hoistedVarAfterReturn()).toBe("undefined:HOISTED_OK");
+      expect(pair.compiledMod.hoistedForVar()).toBeUndefined();
+      expect(pair.compiledMod.hoistedForOfVar()).toBeUndefined();
+      expect(pair.compiledMod.hoistedForInVar()).toBeUndefined();
+      expect(pair.compiledMod.hoistedLabelledForVar()).toBeUndefined();
       expect(pair.compiledMod.singleRestOnly(1, 2, 3)).toBe(42);
     } finally {
       await pair.cleanup();

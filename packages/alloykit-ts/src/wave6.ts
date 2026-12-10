@@ -745,8 +745,8 @@ export function collectUnreachableAfterTermEdits(block: ts.Block): TextEdit[] {
       return;
     }
     if (
-      ts.isVariableStatement(n) &&
-      (n.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0
+      ts.isVariableDeclarationList(n) &&
+      (n.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0
     ) {
       hasHoisted = true;
       return;

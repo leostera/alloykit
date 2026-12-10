@@ -227,20 +227,6 @@ export function evalStaticExpr(
       }
     }
 
-    // Object.freeze({ ... }) / Object.freeze([...]) -> StaticConstValue (when Object not shadowed!)
-    if (
-      ts.isIdentifier(recv) &&
-      recv.text === "Object" &&
-      !shadowed.has("Object") &&
-      method === "freeze" &&
-      u.arguments.length === 1
-    ) {
-      const inner = evalStaticExpr(u.arguments[0]!, env, shadowed);
-      if (inner && (inner.kind === "obj" || inner.kind === "arr")) {
-        return inner;
-      }
-    }
-
     // JSON.stringify(staticConst) & JSON.parse(staticJsonStr)
     if (ts.isIdentifier(recv) && recv.text === "JSON" && !shadowed.has("JSON") && u.arguments.length === 1) {
       if (method === "stringify") {

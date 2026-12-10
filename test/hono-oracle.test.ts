@@ -578,6 +578,12 @@ describe("@alloykit/hono differential oracle", () => {
         const ItemStd = Schema.toStandardSchemaV1(
           Schema.Struct({ sku: Schema.String, qty: Schema.Number }),
         );
+        const BracketStd = Schema.toStandardSchemaV1(
+          Schema.Struct({ "a]b": Schema.Number, 'a"b]c': Schema.String }),
+        );
+        export function checkBracketStd(v: unknown) {
+          return BracketStd["~standard"].validate(v);
+        }
         const app = new Hono();
         app.post("/items", sValidator("json", ItemStd), (c) => {
           const item = c.req.valid("json");
@@ -606,7 +612,14 @@ describe("@alloykit/hono differential oracle", () => {
       assertHonoStrippedAndSafe(effCode);
       expect(effCode).not.toContain("node_modules/effect");
       expect(effCode).not.toContain("@hono/standard-validator");
-      const effApp = ((await import(pathToFileURL(effOut).href)) as { default: { fetch: (r: Request) => Promise<Response> | Response } }).default;
+      const effMod = (await import(pathToFileURL(effOut).href)) as {
+        default: { fetch: (r: Request) => Promise<Response> | Response };
+        checkBracketStd: (v: unknown) => { issues?: Array<{ path?: Array<PropertyKey> }> };
+      };
+      const effApp = effMod.default;
+      // Audit #4 A4-2 regression: quoted keys containing "]" & escaped quotes in _parseStdPath!
+      expect(effMod.checkBracketStd({ "a]b": "bad", 'a"b]c': "ok" }).issues?.[0]?.path).toEqual(["a]b"]);
+      expect(effMod.checkBracketStd({ "a]b": 1, 'a"b]c': 99 }).issues?.[0]?.path).toEqual(['a"b]c']);
       const er1 = await effApp.fetch(new Request("http://localhost/items", {
         method: "POST",
         headers: { "content-type": "application/json" },

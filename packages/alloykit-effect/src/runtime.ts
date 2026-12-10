@@ -209,16 +209,25 @@ function _parseStdPath(raw: string): Array<PropertyKey> {
       if (i > start) out.push(raw.slice(start, i));
     } else if (ch === "[") {
       i++;
-      const end = raw.indexOf("]", i);
-      if (end === -1) break;
-      const inner = raw.slice(i, end);
-      if (inner.startsWith('"') && inner.endsWith('"')) {
-        try { out.push(JSON.parse(inner) as string); } catch { out.push(inner.slice(1, -1)); }
+      if (raw[i] === '"') {
+        const start = i;
+        i++;
+        while (i < raw.length) {
+          if (raw[i] === "\\") { i += 2; continue; }
+          if (raw[i] === '"') { i++; break; }
+          i++;
+        }
+        const quoted = raw.slice(start, i);
+        try { out.push(JSON.parse(quoted) as string); } catch { out.push(quoted.slice(1, -1)); }
+        if (raw[i] === "]") i++;
       } else {
+        const end = raw.indexOf("]", i);
+        if (end === -1) break;
+        const inner = raw.slice(i, end);
         const n = Number(inner);
         out.push(Number.isInteger(n) && String(n) === inner ? n : inner);
+        i = end + 1;
       }
-      i = end + 1;
     } else {
       const start = i;
       while (i < raw.length && raw[i] !== "." && raw[i] !== "[") i++;
