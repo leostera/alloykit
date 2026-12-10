@@ -383,4 +383,126 @@ theorem global_fold_respects_toplevel_shadow {V : Type}
     resolveName blkEnv topEnv globalEnv name = globalEnv name := by
   simp [resolveName, hBlk, hTop]
 
+/-! ## Adversarial Non-Vacuity Witnesses & Necessity Counterexamples -/
+
+/-- Buggy dense `.map(f).join(sep)` that invokes `f` on holes (using default `0`) instead
+    of emitting an empty slot. -/
+def buggyDenseMapJoin (f : Nat → String) (sep : String) : List (Option Nat) → String
+  | [] => ""
+  | [x] => f (x.getD 0)
+  | x :: rest => f (x.getD 0) ++ sep ++ buggyDenseMapJoin f sep rest
+
+/-- Necessity counterexample (Audit #1 Bug 1): omitting the sparse-hole guard invokes `f`
+    on `none` holes and diverges from `joinRef sep (sparseMap f xs)`. -/
+theorem sparse_map_join_without_hole_guard_diverges :
+    ∃ (f : Nat → String) (sep : String) (xs : List (Option Nat)),
+      buggyDenseMapJoin f sep xs ≠ joinRef sep (sparseMap f xs) := by
+  refine ⟨fun n => s!"v{n}", ",", [some 1, none, some 2], ?_⟩
+  decide
+
+/-- Buggy naive CBV inlining that substitutes impure argument `e2` directly into the
+    unreached branch of `cond ? 1 : e2`, dropping `e2`'s side effect. -/
+def naiveShortCircuitInline {σ : Type}
+    (e1 : Stateful σ Bool) (e2 : Stateful σ Nat) (s0 : σ) : Nat × σ :=
+  let (b, s1) := e1 s0
+  if b then (1, s1) else e2 s1
+
+/-- Reference CBV evaluation of `pick(e1, e2)` where `pick(b, y) = b ? 1 : y`: evaluates
+    BOTH `e1` and `e2` eagerly left-to-right BEFORE entering `pick`. -/
+def cbvRefShortCircuit {σ : Type}
+    (e1 : Stateful σ Bool) (e2 : Stateful σ Nat) (s0 : σ) : Nat × σ :=
+  let (b, s1) := e1 s0
+  let (y, s2) := e2 s1
+  if b then (1, s2) else (y, s2)
+
+/-- Necessity counterexample (Audit #1 Bug 2): naive substitution drops the side effect of
+    `++count` when `b = true`, diverging from CBV semantics. -/
+theorem cbv_naive_subst_drops_short_circuit_effect :
+    ∃ (e1 : Stateful Nat Bool) (e2 : Stateful Nat Nat) (s0 : Nat),
+      naiveShortCircuitInline e1 e2 s0 ≠ cbvRefShortCircuit e1 e2 s0 := by
+  refine ⟨fun s => (true, s), fun s => (s + 1, s + 1), 0, ?_⟩
+  decide
+
+/-- Buggy reordered destructuring `const a = e2, b = e1` emitted in binding order instead
+    of RHS literal order `{ b: e1, a: e2 }`. -/
+def destructureReordered {σ α β : Type}
+    (e1 : Stateful σ α) (e2 : Stateful σ β) (s0 : σ) : (β × α) × σ :=
+  let (v2, s1) := e2 s0
+  let (v1, s2) := e1 s1
+  ((v2, v1), s2)
+
+def destructureRhsOrderRef {σ α β : Type}
+    (e1 : Stateful σ α) (e2 : Stateful σ β) (s0 : σ) : (β × α) × σ :=
+  let (v1, s1) := e1 s0
+  let (v2, s2) := e2 s1
+  ((v2, v1), s2)
+
+/-- Necessity counterexample (Audit #2 Bug 1): reordering stateful RHS initializers
+    `{ b: x++, a: x * 10 }` into binding order `{ a, b }` diverges (`(10, 1)` vs `(20, 1)`). -/
+theorem destructure_reordered_impure_diverges :
+    ∃ (e1 : Stateful Nat Nat) (e2 : Stateful Nat Nat) (s0 : Nat),
+      destructureReordered e1 e2 s0 ≠ destructureRhsOrderRef e1 e2 s0 := by
+  refine ⟨fun x => (x, x + 1), fun x => (x * 10, x), 1, ?_⟩
+  decide
+
+/-- Buggy destructuring with STATEFUL default `d1` evaluated before `e2`, vs reference JS
+    which finishes evaluating all RHS properties `e1, e2` BEFORE running default `d1`. -/
+def destructureStatefulDefRef {σ α β : Type}
+    (e1 : Stateful σ (Option α)) (e2 : Stateful σ β) (d1 : Stateful σ α) (s0 : σ) :
+    (α × β) × σ :=
+  let (v1, s1) := e1 s0
+  let (v2, s2) := e2 s1
+  match v1 with
+  | some a => ((a, v2), s2)
+  | none =>
+    let (a, s3) := d1 s2
+    ((a, v2), s3)
+
+def destructureStatefulDefInterleaved {σ α β : Type}
+    (e1 : Stateful σ (Option α)) (e2 : Stateful σ β) (d1 : Stateful σ α) (s0 : σ) :
+    (α × β) × σ :=
+  let (v1, s1) := e1 s0
+  let (a, s2) := match v1 with
+    | some x => (x, s1)
+    | none => d1 s1
+  let (v2, s3) := e2 s2
+  ((a, v2), s3)
+
+/-- Necessity counterexample (Audit #2 Bugs 4–5): evaluating an impure default `d1` before
+    later impure RHS `e2` produces log `["rhsA", "defA", "rhsB"]` vs `["rhsA", "rhsB", "defA"]`. -/
+theorem destructure_impure_default_before_rhs_diverges :
+    ∃ (e1 : Stateful (List String) (Option Nat))
+      (e2 : Stateful (List String) Nat)
+      (d1 : Stateful (List String) Nat),
+      destructureStatefulDefInterleaved e1 e2 d1 [] ≠ destructureStatefulDefRef e1 e2 d1 [] := by
+  refine ⟨
+    fun log => (none, log ++ ["rhsA"]),
+    fun log => (2, log ++ ["rhsB"]),
+    fun log => (1, log ++ ["defA"]),
+    ?_
+  ⟩
+  decide
+
+/-- Necessity counterexample (Audit #2 Class 2): folding a builtin against `globalEnv`
+    when `topEnv` shadows it diverges from `resolveName`. -/
+theorem global_fold_unsound_when_toplevel_shadowed :
+    ∃ (blkEnv topEnv globalEnv : String → Option String) (name : String),
+      blkEnv name = none ∧ topEnv name ≠ none ∧
+      resolveName blkEnv topEnv globalEnv name ≠ globalEnv name := by
+  refine ⟨
+    fun _ => none,
+    fun k => if k == "URL" then some "/custom" else none,
+    fun k => if k == "URL" then some "/real" else none,
+    "URL", rfl, by decide, by decide
+  ⟩
+
+/-- Non-vacuity witness: prototype-safe object lookup delegates `"toString"` misses to
+    `tbl` while hitting own key `"a"` inline, and `filterTakeK` early-exits after 2 matches. -/
+example :
+    let tbl : String → Option Nat := fun k => if k == "a" then some 1 else if k == "toString" then some 99 else none
+    objLookupUnrolled tbl [("a", some 1)] "toString" = some 99 ∧
+    objLookupUnrolled tbl [("a", some 1)] "a" = some 1 ∧
+    filterTake (fun n => decide (n > 1)) 2 [0, 2, 1, 5, 9] = [2, 5] := by
+  decide
+
 end AlloyKit.TsSoundness

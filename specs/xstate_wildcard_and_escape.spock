@@ -1,113 +1,102 @@
-// Soundness of @alloykit/xstate wildcard `"*"` precedence & fallback escape guards.
+// Dual-semantics soundness of @alloykit/xstate wildcard `"*"` transition precedence
+// AND unsupported-feature fallback (`parallel`, `invoke`, `.provide()`, `self` actor ref).
 //
-// Proves:
-//   1. Bottom-up per-level event resolution: when a child state defines wildcard "*"
-//      and its parent defines specific event `FOO`, event `FOO` MUST select `child:*`
-//      (matching XState v5.33.5 SCXML resolution), NOT `parent:FOO`.
-//   2. Unsupported / dynamic patterns (`Parallel`, `Invoke`, `AfterTimer`,
-//      `ProvideEscape`, `ActorArgSelf`) MUST trigger graceful fallback rather than
-//      miscompiling with missing semantics.
-//
-// Code: packages/alloykit-xstate/src/ir.ts (eventCases per-ancestor specific-then-"*"),
-//       packages/alloykit-xstate/src/analyze.ts (UNSUPPORTED_STATE_PROPS,
-//       UNSUPPORTED_MACHINE_METHODS, UNSUPPORTED_DESTRUCTURED_ACTOR_KEYS).
+// Models a concrete 2-level statechart (`parent` with specific `GO -> target 2`, `child`
+// with wildcard `* -> target 1`) plus unsupported dynamic features (`ParallelInvoke`,
+// `DynamicProvide`, `UsesActorSelf`).
+// In XState v5, child states ALWAYS take precedence over ancestor states (even child `*`
+// beats parent specific `GO`!), whereas checking all specific events globally before `*`
+// wrongly selects parent target `2` instead of child target `1`!
+// Asserts pure observational equivalence (`opt_target == nat_target && opt_err == nat_err`)!
 
-const PER_LEVEL_WILDCARD: Bool;
-const GUARD_UNSUPPORTED_FEATURES: Bool;
-const GUARD_PROVIDE_ESCAPE: Bool;
-const GUARD_ACTOR_SELF_ARG: Bool;
+const CHILD_BEFORE_PARENT_WILDCARD: Bool;
+const BAIL_ON_PARALLEL_OR_INVOKE: Bool;
+const BAIL_ON_DYNAMIC_PROVIDE: Bool;
+const BAIL_ON_ACTOR_SELF: Bool;
 
-type Pattern =
+type MachinePat =
     | StaticClean
     | ChildWildcardVsParentSpecific
-    | ParallelRegion
-    | InvokeOrAfter
-    | ProvideEscape
-    | ActorArgSelf
+    | ParallelOrInvoke
+    | DynamicProvideOverride
+    | UsesActorSelf
 
-type Phase = | Start | Done
+type Phase = | RunNative | RunCompiled | Done
 
 struct State {
-    pat: Pattern,
+    pat: MachinePat,
     phase: Phase,
     compiled: Bool,
-    selected_child_wildcard: Bool,
-    wildcard_precedence_bug: Bool,
-    miscompiled_unsupported: Bool,
+    // Observable transition target (1 = child wildcard, 2 = parent specific, 10 = provided override, -1 = crash)
+    nat_target: Int,
+    opt_target: Int,
 }
 
 impl State {
     action init() -> State {
-        any p: Pattern {
-            State {
-                pat: p,
-                phase: Start,
-                compiled: false,
-                selected_child_wildcard: false,
-                wildcard_precedence_bug: false,
-                miscompiled_unsupported: false,
+        any p: MachinePat {
+            State { pat: p, phase: RunNative, compiled: false, nat_target: 0, opt_target: 0 }
+        }
+    }
+
+    action run_native(self) -> State {
+        require self.phase == RunNative;
+        let nat = if self.pat == StaticClean {
+            1
+        } else if self.pat == ChildWildcardVsParentSpecific {
+            // XState v5 checks child (specific then `*`) BEFORE parent -> selects child wildcard (1)!
+            1
+        } else if self.pat == ParallelOrInvoke {
+            5
+        } else if self.pat == DynamicProvideOverride {
+            // `machine.provide({ guards: ... })` overrides guard at runtime -> target 10
+            10
+        } else {
+            // UsesActorSelf: `action({ self })` accesses live actor ref -> succeeds (7)
+            7
+        };
+        Self { ..self, phase: RunCompiled, nat_target: nat }
+    }
+
+    action run_compiled(self) -> State {
+        require self.phase == RunCompiled;
+        if self.pat == StaticClean {
+            Self { ..self, phase: Done, compiled: true, opt_target: 1 }
+        } else if self.pat == ChildWildcardVsParentSpecific {
+            // Buggy global-specific-before-wildcard jumps to parent's specific `GO` (2) instead of child `*` (1)!
+            let opt = if CHILD_BEFORE_PARENT_WILDCARD { 1 } else { 2 };
+            Self { ..self, phase: Done, compiled: true, opt_target: opt }
+        } else if self.pat == ParallelOrInvoke {
+            if BAIL_ON_PARALLEL_OR_INVOKE {
+                Self { ..self, phase: Done, compiled: false, opt_target: 5 }
+            } else {
+                // Compiling parallel/invoke into flat single-state FSM drops parallel region -> wrong target 1!
+                Self { ..self, phase: Done, compiled: true, opt_target: 1 }
+            }
+        } else if self.pat == DynamicProvideOverride {
+            if BAIL_ON_DYNAMIC_PROVIDE {
+                Self { ..self, phase: Done, compiled: false, opt_target: 10 }
+            } else {
+                // Ignoring `.provide()` runs stale static guard -> target 1 instead of 10!
+                Self { ..self, phase: Done, compiled: true, opt_target: 1 }
+            }
+        } else {
+            // UsesActorSelf
+            if BAIL_ON_ACTOR_SELF {
+                Self { ..self, phase: Done, compiled: false, opt_target: 7 }
+            } else {
+                // Stripping actor instance passes `self = undefined` -> TypeError crash (-1)!
+                Self { ..self, phase: Done, compiled: true, opt_target: -1 }
             }
         }
     }
 
-    action handle_static_clean(self) -> State {
-        require self.phase == Start && self.pat == StaticClean;
-        Self { ..self, phase: Done, compiled: true }
-    }
-
-    action handle_child_wildcard(self) -> State {
-        require self.phase == Start && self.pat == ChildWildcardVsParentSpecific;
-        if PER_LEVEL_WILDCARD {
-            Self { ..self, phase: Done, compiled: true, selected_child_wildcard: true }
-        } else {
-            Self { ..self, phase: Done, compiled: true, selected_child_wildcard: false, wildcard_precedence_bug: true }
-        }
-    }
-
-    action handle_unsupported_feature(self) -> State {
-        require self.phase == Start && (self.pat == ParallelRegion || self.pat == InvokeOrAfter);
-        if GUARD_UNSUPPORTED_FEATURES {
-            Self { ..self, phase: Done, compiled: false }
-        } else {
-            Self { ..self, phase: Done, compiled: true, miscompiled_unsupported: true }
-        }
-    }
-
-    action handle_provide_escape(self) -> State {
-        require self.phase == Start && self.pat == ProvideEscape;
-        if GUARD_PROVIDE_ESCAPE {
-            Self { ..self, phase: Done, compiled: false }
-        } else {
-            Self { ..self, phase: Done, compiled: true, miscompiled_unsupported: true }
-        }
-    }
-
-    action handle_actor_self_arg(self) -> State {
-        require self.phase == Start && self.pat == ActorArgSelf;
-        if GUARD_ACTOR_SELF_ARG {
-            Self { ..self, phase: Done, compiled: false }
-        } else {
-            Self { ..self, phase: Done, compiled: true, miscompiled_unsupported: true }
-        }
-    }
-
     action next(self) -> State {
-        any {
-            self.handle_static_clean(),
-            self.handle_child_wildcard(),
-            self.handle_unsupported_feature(),
-            self.handle_provide_escape(),
-            self.handle_actor_self_arg(),
-        }
+        any { self.run_native(), self.run_compiled() }
     }
 
-    fn wildcard_precedence_sound(self) -> Bool {
-        !self.wildcard_precedence_bug
-            && (!(self.phase == Done && self.pat == ChildWildcardVsParentSpecific) || self.selected_child_wildcard)
-    }
-
-    fn never_miscompile_dynamic_xstate(self) -> Bool {
-        !self.miscompiled_unsupported
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || self.opt_target == self.nat_target
     }
 
     fn compiles_static_machines(self) -> Bool {
@@ -116,64 +105,60 @@ impl State {
 }
 
 model fixed {
-    const PER_LEVEL_WILDCARD = true;
-    const GUARD_UNSUPPORTED_FEATURES = true;
-    const GUARD_PROVIDE_ESCAPE = true;
-    const GUARD_ACTOR_SELF_ARG = true;
+    const CHILD_BEFORE_PARENT_WILDCARD = true;
+    const BAIL_ON_PARALLEL_OR_INVOKE = true;
+    const BAIL_ON_DYNAMIC_PROVIDE = true;
+    const BAIL_ON_ACTOR_SELF = true;
     init = State::init;
     next = State::next;
-    invariants = [
-        State::wildcard_precedence_sound,
-        State::never_miscompile_dynamic_xstate,
-        State::compiles_static_machines,
-    ];
+    invariants = [State::obs_equiv, State::compiles_static_machines];
     deadlock = false;
 }
 
 model global_specific_before_wildcard_bug {
-    const PER_LEVEL_WILDCARD = false;
-    const GUARD_UNSUPPORTED_FEATURES = true;
-    const GUARD_PROVIDE_ESCAPE = true;
-    const GUARD_ACTOR_SELF_ARG = true;
+    const CHILD_BEFORE_PARENT_WILDCARD = false;
+    const BAIL_ON_PARALLEL_OR_INVOKE = true;
+    const BAIL_ON_DYNAMIC_PROVIDE = true;
+    const BAIL_ON_ACTOR_SELF = true;
     init = State::init;
     next = State::next;
-    invariants = [State::wildcard_precedence_sound];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
 model missing_parallel_invoke_guard_bug {
-    const PER_LEVEL_WILDCARD = true;
-    const GUARD_UNSUPPORTED_FEATURES = false;
-    const GUARD_PROVIDE_ESCAPE = true;
-    const GUARD_ACTOR_SELF_ARG = true;
+    const CHILD_BEFORE_PARENT_WILDCARD = true;
+    const BAIL_ON_PARALLEL_OR_INVOKE = false;
+    const BAIL_ON_DYNAMIC_PROVIDE = true;
+    const BAIL_ON_ACTOR_SELF = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_miscompile_dynamic_xstate];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
 model missing_provide_escape_bug {
-    const PER_LEVEL_WILDCARD = true;
-    const GUARD_UNSUPPORTED_FEATURES = true;
-    const GUARD_PROVIDE_ESCAPE = false;
-    const GUARD_ACTOR_SELF_ARG = true;
+    const CHILD_BEFORE_PARENT_WILDCARD = true;
+    const BAIL_ON_PARALLEL_OR_INVOKE = true;
+    const BAIL_ON_DYNAMIC_PROVIDE = false;
+    const BAIL_ON_ACTOR_SELF = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_miscompile_dynamic_xstate];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
 model missing_actor_self_guard_bug {
-    const PER_LEVEL_WILDCARD = true;
-    const GUARD_UNSUPPORTED_FEATURES = true;
-    const GUARD_PROVIDE_ESCAPE = true;
-    const GUARD_ACTOR_SELF_ARG = false;
+    const CHILD_BEFORE_PARENT_WILDCARD = true;
+    const BAIL_ON_PARALLEL_OR_INVOKE = true;
+    const BAIL_ON_DYNAMIC_PROVIDE = true;
+    const BAIL_ON_ACTOR_SELF = false;
     init = State::init;
     next = State::next;
-    invariants = [State::never_miscompile_dynamic_xstate];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

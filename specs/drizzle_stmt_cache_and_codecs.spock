@@ -1,15 +1,12 @@
-// Soundness of @alloykit/drizzle runtime statement caching & null-preserving column codecs:
-//   1. Statement cache isolation: `bun:sqlite` prepared statements MUST be cached in a
-//      WeakMap keyed by Database instance (`_stmtCache.get(db).get(sql)`). A flat global
-//      `Map<sql, Stmt>` would return DB1's prepared statement when DB2 runs the same SQL,
-//      causing cross-database leakage or closed-handle failures.
-//   2. Cache reuse: repeated execution of the same SQL on the same DB instance hits the cache.
-//   3. Null-preserving codecs: encoding/decoding `null` on `sqlite_boolean`, `sqlite_timestamp`,
-//      `sqlite_timestamp_ms`, and `json` columns MUST return `null` (never coerce to `0`,
-//      `false`, `Date(0)`, or `"null"`).
+// Dual-semantics soundness of @alloykit/drizzle statement caching & null-preserving column codecs.
 //
-// Code: packages/alloykit-drizzle/src/runtime.ts (_stmtCache, _prepBun, _encBool/_decBool,
-//       _encTs/_decTs, _encJson/_decJson).
+// Models two SQLite Database instances (`DbA` with row value `100`, `DbB` with row value `200`)
+// and nullable column values (`NullVal` = -1 vs `NonNullVal` = 42).
+//   - Query 1 prepares `SELECT v FROM t` on `DbA`, caching `(owner = DbA, row_val = 100)`.
+//   - Query 2 runs on `second_db` (`DbA` or `DbB`): WeakMap-per-DB returns `100` on `DbA` (cache hit)
+//     and prepares fresh `200` on `DbB` (cache miss), whereas a flat global `Map<sql, stmt>`
+//     wrongly returns `DbA`'s row `100` when querying `DbB`!
+//   - Codec roundtrip: `null` (-1) MUST decode to `null` (-1), never `0` (`Date(0)` / `false`)!
 
 const KEY_CACHE_BY_DB_INSTANCE: Bool;
 const PRESERVE_NULL_IN_CODECS: Bool;
@@ -23,61 +20,73 @@ struct State {
     val_kind: ValueKind,
     phase: Phase,
     cached_owner: DbId,
+    cached_db_val: Int,
     cache_hit: Bool,
-    cross_db_stmt_leak: Bool,
-    null_corrupted: Bool,
+    // Native vs compiled query & codec results
+    nat_query_val: Int,
+    opt_query_val: Int,
+    nat_codec_val: Int,
+    opt_codec_val: Int,
 }
 
 impl State {
     action init() -> State {
-        any db2: DbId {
-            any vk: ValueKind {
-                State {
-                    second_db: db2,
-                    val_kind: vk,
-                    phase: Start,
-                    cached_owner: DbA,
-                    cache_hit: false,
-                    cross_db_stmt_leak: false,
-                    null_corrupted: false,
-                }
+        any db2: DbId, vk: ValueKind {
+            State {
+                second_db: db2,
+                val_kind: vk,
+                phase: Start,
+                cached_owner: DbA,
+                cached_db_val: 0,
+                cache_hit: false,
+                nat_query_val: 0,
+                opt_query_val: 0,
+                nat_codec_val: 0,
+                opt_codec_val: 0,
             }
         }
     }
 
     action prepare_first_on_db_a(self) -> State {
         require self.phase == Start;
-        Self { ..self, phase: FirstPrepared, cached_owner: DbA }
+        Self { ..self, phase: FirstPrepared, cached_owner: DbA, cached_db_val: 100 }
     }
 
     action execute_second(self) -> State {
         require self.phase == FirstPrepared;
+        let nat_q = if self.second_db == DbA { 100 } else { 200 };
         if KEY_CACHE_BY_DB_INSTANCE {
             let hit = self.second_db == self.cached_owner;
+            let opt_q = if hit { self.cached_db_val } else { 200 };
             Self {
                 ..self,
                 phase: SecondExecuted,
                 cache_hit: hit,
-                cross_db_stmt_leak: false,
+                nat_query_val: nat_q,
+                opt_query_val: opt_q,
             }
         } else {
+            // Flat global Map<sql, stmt> always hits DbA's cached statement (`100`) even for DbB!
             Self {
                 ..self,
                 phase: SecondExecuted,
                 cache_hit: true,
-                cross_db_stmt_leak: self.second_db != self.cached_owner,
+                nat_query_val: nat_q,
+                opt_query_val: self.cached_db_val,
             }
         }
     }
 
     action roundtrip_codec(self) -> State {
         require self.phase == SecondExecuted;
-        let corrupted = self.val_kind == NullVal && !PRESERVE_NULL_IN_CODECS;
-        Self {
-            ..self,
-            phase: Done,
-            null_corrupted: corrupted,
-        }
+        // Encoded: -1 = null, 42 = non-null value, 0 = corrupted Date(0)/false coercion
+        let nat_c = if self.val_kind == NullVal { -1 } else { 42 };
+        let opt_c = if self.val_kind == NullVal {
+            if PRESERVE_NULL_IN_CODECS { -1 } else { 0 }
+        } else {
+            42
+        };
+        Self { ..self, phase: Done, nat_codec_val: nat_c, opt_codec_val: opt_c }
     }
 
     action next(self) -> State {
@@ -88,16 +97,15 @@ impl State {
         }
     }
 
-    fn no_cross_db_statement_leak(self) -> Bool {
-        !self.cross_db_stmt_leak
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || (
+            self.opt_query_val == self.nat_query_val
+            && self.opt_codec_val == self.nat_codec_val
+        )
     }
 
     fn same_db_reuses_prepared_stmt(self) -> Bool {
         !(self.phase == Done && self.second_db == DbA) || self.cache_hit
-    }
-
-    fn null_values_never_corrupted(self) -> Bool {
-        !self.null_corrupted
     }
 }
 
@@ -106,11 +114,7 @@ model fixed {
     const PRESERVE_NULL_IN_CODECS = true;
     init = State::init;
     next = State::next;
-    invariants = [
-        State::no_cross_db_statement_leak,
-        State::same_db_reuses_prepared_stmt,
-        State::null_values_never_corrupted,
-    ];
+    invariants = [State::obs_equiv, State::same_db_reuses_prepared_stmt];
     deadlock = false;
 }
 
@@ -119,17 +123,17 @@ model global_sql_cache_cross_db_bug {
     const PRESERVE_NULL_IN_CODECS = true;
     init = State::init;
     next = State::next;
-    invariants = [State::no_cross_db_statement_leak];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
-model null_coercion_codec_bug {
+model null_codec_coercion_bug {
     const KEY_CACHE_BY_DB_INSTANCE = true;
     const PRESERVE_NULL_IN_CODECS = false;
     init = State::init;
     next = State::next;
-    invariants = [State::null_values_never_corrupted];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

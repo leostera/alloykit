@@ -1,73 +1,127 @@
-// Soundness of @alloykit/hono cross-file sub-router escape analysis:
-//   When a file exports a Hono factory (`export function createApiRoutes() { const app = new Hono(); ... return app; }`)
-//   or reads parent context variables (`c.get(...)`) without local `c.set(...)`, an external real Hono
-//   parent may mount it via `parent.route(prefix, subApp)` which reads `subApp.routes.map(...)`.
-//   Compiling such an escaping sub-router into `_makeApp` crashes real Hono at runtime!
+// Dual-semantics soundness of cross-file Hono sub-router escape (`app.route("/api", sub)`).
 //
-// Code: packages/alloykit-hono/src/analyze.ts (analyzeScopeStatements)
+// Models a child Hono module (`exported_default`, `exported_named`, `has_fetch_consumer`)
+// mounted into a parent Hono router via `parent.route("/api", child)`.
+// Actually simulates `parent.route(...)` checking `child.routes` (which only exists on a
+// real `Hono` instance, NOT on a compiled `{ fetch }` shim!), and compares native HTTP
+// status (`200`) against compiled HTTP status (`200` vs `500` TypeError crash!).
 
-const CHECK_EXPORTED_FN_RETURN: Bool;
-const CHECK_PARENT_CTX_READ: Bool;
+const BAIL_ON_NAMED_EXPORT: Bool;
+const BAIL_ON_DEFAULT_EXPORT: Bool;
 
-type AppShape = | StandaloneWorker | ExportedSubRouterFactory | ParentCtxSubRouter
-type Phase = | Start | Done
+type ExportKind = | LocalPrivate | ExportDefault | ExportNamed
+type ParentUsage = | MountSubRouter | CallFetchOnly
+type Phase = | CompileChild | MountAndRequest | Done
 
 struct State {
-    shape: AppShape,
+    exp: ExportKind,
+    usage: ParentUsage,
     phase: Phase,
-    runtime_route_crash: Bool,
+    // Does compiled child expose `.routes` (real Hono instance)?
+    compiled_has_routes_prop: Bool,
+    compiled_used_aot: Bool,
+    // Native vs compiled status (200 = OK, 500 = TypeError: child.routes is undefined)
+    nat_status: Int,
+    opt_status: Int,
 }
 
 impl State {
     action init() -> State {
-        any s: AppShape {
-            State { shape: s, phase: Start, runtime_route_crash: false }
+        any e: ExportKind, u: ParentUsage {
+            // LocalPrivate apps cannot be mounted by another file
+            require !(e == LocalPrivate && u == MountSubRouter);
+            State {
+                exp: e,
+                usage: u,
+                phase: CompileChild,
+                compiled_has_routes_prop: true,
+                compiled_used_aot: false,
+                nat_status: 0,
+                opt_status: 0,
+            }
         }
     }
 
-    action analyze(self) -> State {
-        require self.phase == Start;
-        let compile_exported_fn = self.shape == ExportedSubRouterFactory && !CHECK_EXPORTED_FN_RETURN;
-        let compile_parent_ctx = self.shape == ParentCtxSubRouter && !CHECK_PARENT_CTX_READ;
+    action compile_child(self) -> State {
+        require self.phase == CompileChild;
+        let should_bail =
+            (self.exp == ExportNamed && BAIL_ON_NAMED_EXPORT)
+            || (self.exp == ExportDefault && BAIL_ON_DEFAULT_EXPORT);
+        if should_bail {
+            // Preserve real Hono instance (keeps `.routes` for parent.route())
+            Self {
+                ..self,
+                phase: MountAndRequest,
+                compiled_has_routes_prop: true,
+                compiled_used_aot: false,
+            }
+        } else {
+            // Replace with AOT `{ fetch }` shim (strips Hono class & `.routes` array!)
+            Self {
+                ..self,
+                phase: MountAndRequest,
+                compiled_has_routes_prop: false,
+                compiled_used_aot: true,
+            }
+        }
+    }
+
+    action mount_and_request(self) -> State {
+        require self.phase == MountAndRequest;
+        // Native Hono instance ALWAYS has `.routes` and `.fetch`, so returns 200
+        let nat = 200;
+        // Compiled child: `parent.route()` requires `.routes`; `fetch()` only needs `.fetch`
+        let opt = if self.usage == MountSubRouter && !self.compiled_has_routes_prop {
+            500
+        } else {
+            200
+        };
         Self {
             ..self,
             phase: Done,
-            runtime_route_crash: compile_exported_fn || compile_parent_ctx,
+            nat_status: nat,
+            opt_status: opt,
         }
     }
 
-    action next(self) -> State { self.analyze() }
+    action next(self) -> State {
+        any { self.compile_child(), self.mount_and_request() }
+    }
 
-    fn never_break_parent_hono_route_mount(self) -> Bool {
-        !self.runtime_route_crash
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || self.opt_status == self.nat_status
+    }
+
+    fn compiles_private_apps(self) -> Bool {
+        !(self.phase == Done && self.exp == LocalPrivate) || self.compiled_used_aot
     }
 }
 
 model fixed {
-    const CHECK_EXPORTED_FN_RETURN = true;
-    const CHECK_PARENT_CTX_READ = true;
+    const BAIL_ON_NAMED_EXPORT = true;
+    const BAIL_ON_DEFAULT_EXPORT = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_break_parent_hono_route_mount];
+    invariants = [State::obs_equiv, State::compiles_private_apps];
     deadlock = false;
 }
 
-model exported_factory_escape_bug {
-    const CHECK_EXPORTED_FN_RETURN = false;
-    const CHECK_PARENT_CTX_READ = true;
+model compile_exported_named_subrouter_bug {
+    const BAIL_ON_NAMED_EXPORT = false;
+    const BAIL_ON_DEFAULT_EXPORT = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_break_parent_hono_route_mount];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
-model parent_ctx_subrouter_bug {
-    const CHECK_EXPORTED_FN_RETURN = true;
-    const CHECK_PARENT_CTX_READ = false;
+model compile_exported_default_subrouter_bug {
+    const BAIL_ON_NAMED_EXPORT = true;
+    const BAIL_ON_DEFAULT_EXPORT = false;
     init = State::init;
     next = State::next;
-    invariants = [State::never_break_parent_hono_route_mount];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

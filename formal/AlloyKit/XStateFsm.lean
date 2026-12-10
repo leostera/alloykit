@@ -359,4 +359,50 @@ theorem reentrant_fifo_queue_order {Ctx α : Type}
         rw [h1] at hRest
         simp only [hRest, List.append_assoc]
 
+/-! ## Adversarial Non-Vacuity Witnesses & Necessity Counterexamples -/
+
+/-- Buggy LIFO (stack) re-entrant queue drain that executes the newest enqueued event
+    before earlier enqueued events. -/
+def drainLifoBug {Ctx α : Type}
+    (step : ActorConfig Ctx → EventTag → ActorConfig Ctx × List α)
+    (q : List EventTag) (cfg : ActorConfig Ctx) : ActorConfig Ctx × List α :=
+  runTrace step cfg q.reverse
+
+/-- Necessity counterexample (Bug-Hunt): draining re-entrant subscriber events in LIFO
+    order instead of FIFO order diverges on `[1, 2]`. -/
+theorem lifo_reentrant_queue_diverges_from_fifo :
+    ∃ (step : ActorConfig Nat → EventTag → ActorConfig Nat × List EventTag)
+      (cfg : ActorConfig Nat) (q : List EventTag),
+      drainLifoBug step q cfg ≠ drainFifo step q cfg := by
+  refine ⟨
+    fun cfg ev => (cfg, [ev]),
+    { state := 0, ctx := 0, done := false },
+    [1, 2],
+    ?_
+  ⟩
+  simp [drainLifoBug, drainFifo, runTrace]
+
+/-- Non-vacuity witness: a concrete 2-state hierarchical machine (`0 -> 1` on event `7`)
+    with exit & entry actions satisfies `flat_switch_trace_bisimulation` with identical
+    trace `[100, 200]`. -/
+example :
+    let m : HierMachine Nat Nat := {
+      ancestors := fun s => [s]
+      isFinal := fun _ => false
+      onNode := fun n ev =>
+        if n == 0 && ev == 7 then
+          [{ guard := none, target := 1,
+             exitActions := [.effect (fun _ _ => 100)],
+             transActions := [],
+             entryActions := [.effect (fun _ _ => 200)] }]
+        else []
+      lower := fun _ _ c => c
+    }
+    let cfg0 : ActorConfig Nat := { state := 0, ctx := 0, done := false }
+    runTrace (stepFlat m) cfg0 [7] =
+      ({ state := 1, ctx := 0, done := false }, [100, 200]) ∧
+    runTrace (stepFlat m) cfg0 [7] = runTrace (stepHier m) cfg0 [7] := by
+  simp [runTrace, stepFlat, stepHier, stepWith, selectFirstEdge, compileFlatTable,
+        selectHier, selectHierAux, applyEdge, evalGuard, runActions, pruneAfterUnconditional]
+
 end AlloyKit.XStateFsm

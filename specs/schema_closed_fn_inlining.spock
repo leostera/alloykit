@@ -1,76 +1,123 @@
-// Soundness of pure closed-function AOT inlining (`v.custom`, `v.check`, `v.transform`),
-// 0-arg deterministic defaults/fallbacks (`() => null`, `() => ({})`), and wrapped
-// polymorphic helper specialization (`v.safeParse(v.array(row), rows)`).
+// Dual-semantics soundness of pure closed-function AOT inlining (`v.custom`, `v.check`,
+// `v.transform`), 0-arg deterministic defaults (`() => 0`), and wrapped polymorphic helpers.
 //
-// Invariants:
-//   1. Any closure capturing a free non-builtin variable MUST bail to fallback (never
-//      emit a dangling reference or stale value).
-//   2. Any function using `this`, `eval`, `new Function`, or `async` MUST bail
-//      (preserves zero-eval CSP and synchronous runtime semantics).
-//   3. Dynamic default/fallback functions with parameters (`fn.length > 0`) or
-//      non-deterministic results (`() => ++n`) MUST bail to fallback.
-//   4. Wrapped helper specialization (`v.array(row)`) MUST require EVERY use of `row`
-//      in the helper to share the EXACT same wrapper template and capture no other local.
-//
-// Code: packages/alloykit-schema/src/closed-fn.ts,
-//       packages/alloykit-schema/src/valibot.ts,
-//       packages/alloykit-schema/src/transform.ts.
+// Models concrete defining-scope vs AOT-scope environments (`def_limit = 10`, `aot_limit = 0`),
+// stateful counter defaults (`tick = 1` vs `tick = 2` on two calls), CSP `eval` violation,
+// and wrapped helper invocations (`v.array(row)` vs `v.optional(row)`).
+// Simulates BOTH native execution (`nat_r1`, `nat_r2`) and compiled execution (`opt_r1`, `opt_r2`,
+// `opt_csp_err`) and asserts exact observational equivalence!
 
 const CHECK_FREE_VARS: Bool;
 const REJECT_UNSAFE_SYNTAX: Bool;
 const CHECK_PURE_ZERO_ARG_DEFAULT: Bool;
 const REQUIRE_UNIFORM_WRAPPER: Bool;
 
-type CaseKind =
-    | PureClosedFn
-    | FreeVarCapture
-    | UnsafeThisEvalAsync
-    | ImpureOrParamDefault
-    | MismatchedHelperWrappers
+type FnCase =
+    | PureClosedCheck       // (x) => x > 5 (no free vars)
+    | FreeVarCapture        // (x) => x > limit (limit = 10 in def scope, missing/0 in AOT scope!)
+    | UnsafeEvalSyntax      // uses `eval` or `this` (CSP/runtime error if inlined into workerd!)
+    | StatefulDefaultFn     // () => ++counter (returns 1 on call 1, 2 on call 2)
+    | MismatchedWrapper     // helper uses v.array(s) at site 1 and v.optional(s) at site 2
 
-type Phase = | Start | Done
+type Phase = | RunNative | CompileAndRun | Done
 
 struct State {
-    kind: CaseKind,
+    kind: FnCase,
+    input_x: Int,
     phase: Phase,
-    unsound_inline: Bool,
-    inlined_pure_closed: Bool,
+    inlined: Bool,
+    // Results across 2 invocations (r = -99 means ReferenceError/CSP crash)
+    nat_r1: Int,
+    nat_r2: Int,
+    opt_r1: Int,
+    opt_r2: Int,
 }
 
 impl State {
     action init() -> State {
-        any k: CaseKind {
+        any k: FnCase, x in { 3, 7, 12 } {
             State {
                 kind: k,
-                phase: Start,
-                unsound_inline: false,
-                inlined_pure_closed: false,
+                input_x: x,
+                phase: RunNative,
+                inlined: false,
+                nat_r1: 0,
+                nat_r2: 0,
+                opt_r1: 0,
+                opt_r2: 0,
             }
         }
     }
 
-    action compile_site(self) -> State {
-        require self.phase == Start;
-        let bad_free = self.kind == FreeVarCapture && !CHECK_FREE_VARS;
-        let bad_syntax = self.kind == UnsafeThisEvalAsync && !REJECT_UNSAFE_SYNTAX;
-        let bad_def = self.kind == ImpureOrParamDefault && !CHECK_PURE_ZERO_ARG_DEFAULT;
-        let bad_wrap = self.kind == MismatchedHelperWrappers && !REQUIRE_UNIFORM_WRAPPER;
-        Self {
-            ..self,
-            phase: Done,
-            unsound_inline: bad_free || bad_syntax || bad_def || bad_wrap,
-            inlined_pure_closed: self.kind == PureClosedFn,
+    action run_native(self) -> State {
+        require self.phase == RunNative;
+        if self.kind == PureClosedCheck {
+            let ok = if self.input_x > 5 { 1 } else { 0 };
+            Self { ..self, phase: CompileAndRun, nat_r1: ok, nat_r2: ok }
+        } else if self.kind == FreeVarCapture {
+            // In defining lexical scope, `limit = 10`
+            let ok = if self.input_x > 10 { 1 } else { 0 };
+            Self { ..self, phase: CompileAndRun, nat_r1: ok, nat_r2: ok }
+        } else if self.kind == UnsafeEvalSyntax {
+            // Native fallback executes inside host runtime without violating AOT zero-eval contract
+            Self { ..self, phase: CompileAndRun, nat_r1: 1, nat_r2: 1 }
+        } else if self.kind == StatefulDefaultFn {
+            // () => ++counter produces 1 on first call, 2 on second call
+            Self { ..self, phase: CompileAndRun, nat_r1: 1, nat_r2: 2 }
+        } else {
+            // MismatchedWrapper: site 1 expects array (returns 10), site 2 expects optional (returns 20)
+            Self { ..self, phase: CompileAndRun, nat_r1: 10, nat_r2: 20 }
         }
     }
 
-    action next(self) -> State { self.compile_site() }
-
-    fn never_inline_unsound_closure_or_wrapper(self) -> Bool {
-        !self.unsound_inline
+    action compile_and_run(self) -> State {
+        require self.phase == CompileAndRun;
+        if self.kind == PureClosedCheck {
+            let ok = if self.input_x > 5 { 1 } else { 0 };
+            Self { ..self, phase: Done, inlined: true, opt_r1: ok, opt_r2: ok }
+        } else if self.kind == FreeVarCapture {
+            if CHECK_FREE_VARS {
+                // Safe fallback preserves defining closure (`limit = 10`)
+                Self { ..self, phase: Done, inlined: false, opt_r1: self.nat_r1, opt_r2: self.nat_r2 }
+            } else {
+                // Inlined into AOT validator where `limit` is missing -> ReferenceError (-99)!
+                Self { ..self, phase: Done, inlined: true, opt_r1: -99, opt_r2: -99 }
+            }
+        } else if self.kind == UnsafeEvalSyntax {
+            if REJECT_UNSAFE_SYNTAX {
+                Self { ..self, phase: Done, inlined: false, opt_r1: self.nat_r1, opt_r2: self.nat_r2 }
+            } else {
+                // Emitted `eval`/`this` into workerd AOT validator -> CSP/TypeError (-99)!
+                Self { ..self, phase: Done, inlined: true, opt_r1: -99, opt_r2: -99 }
+            }
+        } else if self.kind == StatefulDefaultFn {
+            if CHECK_PURE_ZERO_ARG_DEFAULT {
+                Self { ..self, phase: Done, inlined: false, opt_r1: self.nat_r1, opt_r2: self.nat_r2 }
+            } else {
+                // Frozen build-time constant `1` returned on BOTH calls instead of `1, 2`!
+                Self { ..self, phase: Done, inlined: true, opt_r1: 1, opt_r2: 1 }
+            }
+        } else {
+            // MismatchedWrapper
+            if REQUIRE_UNIFORM_WRAPPER {
+                Self { ..self, phase: Done, inlined: false, opt_r1: self.nat_r1, opt_r2: self.nat_r2 }
+            } else {
+                // Compiled site 1's wrapper `v.array(s)` used for site 2 as well -> returns 10, 10!
+                Self { ..self, phase: Done, inlined: true, opt_r1: 10, opt_r2: 10 }
+            }
+        }
     }
 
-    fn inlines_pure_closed_fn(self) -> Bool {
-        !(self.phase == Done && self.kind == PureClosedFn) || self.inlined_pure_closed
+    action next(self) -> State {
+        any { self.run_native(), self.compile_and_run() }
+    }
+
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || (self.opt_r1 == self.nat_r1 && self.opt_r2 == self.nat_r2)
+    }
+
+    fn inlines_pure_closed(self) -> Bool {
+        !(self.phase == Done && self.kind == PureClosedCheck) || self.inlined
     }
 }
 
@@ -81,10 +128,7 @@ model fixed {
     const REQUIRE_UNIFORM_WRAPPER = true;
     init = State::init;
     next = State::next;
-    invariants = [
-        State::never_inline_unsound_closure_or_wrapper,
-        State::inlines_pure_closed_fn,
-    ];
+    invariants = [State::obs_equiv, State::inlines_pure_closed];
     deadlock = false;
 }
 
@@ -95,7 +139,7 @@ model free_var_capture_bug {
     const REQUIRE_UNIFORM_WRAPPER = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_inline_unsound_closure_or_wrapper];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
@@ -107,7 +151,7 @@ model unsafe_this_eval_async_bug {
     const REQUIRE_UNIFORM_WRAPPER = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_inline_unsound_closure_or_wrapper];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
@@ -119,7 +163,7 @@ model impure_default_fn_bug {
     const REQUIRE_UNIFORM_WRAPPER = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_inline_unsound_closure_or_wrapper];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
@@ -131,7 +175,7 @@ model mismatched_helper_wrapper_bug {
     const REQUIRE_UNIFORM_WRAPPER = false;
     init = State::init;
     next = State::next;
-    invariants = [State::never_inline_unsound_closure_or_wrapper];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

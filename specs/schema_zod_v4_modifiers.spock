@@ -1,131 +1,156 @@
-// Soundness of Zod v4 modifier extraction in @alloykit/schema:
-//   1. `z.xor([A, B])` sets `def.inclusive = false` on a `union` def; it MUST bail
-//      to fallback rather than silently compiling as an inclusive `z.union`.
-//   2. `z.codec(...)` / `z.stringbool()` attach `def.transform` on a `pipe` def; they
-//      MUST bail rather than dropping the transform and rejecting valid inputs.
-//   3. `z.exactOptional()` carries the `$ZodExactOptional` trait on an `optional` def;
-//      it MUST emit `exact: true` so missing keys pass while explicit `undefined` fails.
-//   4. `z.looseRecord(k, v)` sets `def.mode = "loose"` on a `record` def; it MUST bail
-//      rather than rejecting unmatched keys that Zod v4 passes through untouched.
+// Dual-semantics soundness of Zod v4 specialized modifiers:
+//   - `z.xor([A, B])`: MUST succeed iff EXACTLY ONE branch matches (unlike `z.union` which
+//     succeeds when BOTH A and B match!).
+//   - `z.exactOptional(T)`: MUST accept absent key and REJECT explicit `{ k: undefined }`!
+//   - `z.stringbool()`: coerces `"true"` -> `true` (not plain boolean)!
+//   - `z.looseRecord(K, V)`: preserves non-matching keys instead of rejecting them!
 //
-// Code: packages/alloykit-schema/src/zod.ts (visitV4, buildV4Node).
+// Executes BOTH native Zod v4 semantics (`nat_ok`) AND compiled semantics (`opt_ok`) over
+// concrete inputs and asserts exact observational equivalence!
 
-const GUARD_XOR_INCLUSIVE: Bool;
-const GUARD_CODEC_TRANSFORM: Bool;
-const DISTINGUISH_EXACT_OPTIONAL: Bool;
-const GUARD_LOOSE_RECORD: Bool;
+const BAIL_ON_ZOD_XOR: Bool;
+const EXACT_OPTIONAL_REJECTS_UNDEF: Bool;
+const BAIL_ON_STRINGBOOL: Bool;
+const BAIL_ON_LOOSE_RECORD: Bool;
 
-type SchemaKind =
-    | PlainUnion
-    | XorExclusive
-    | CodecOrStringbool
-    | ExactOptionalExplicitUndef
-    | LooseRecordUnmatchedKey
-
-type Phase = | Start | Done
+type ZodV4Case = | PlainUnion | ZodXorBothMatch | ZodExactOptUndef | ZodStringBool | ZodLooseRecord
+type Phase = | RunNative | RunCompiled | Done
 
 struct State {
-    kind: SchemaKind,
+    kind: ZodV4Case,
     phase: Phase,
-    silent_parity_violation: Bool,
-    compiled_plain_union: Bool,
+    compiled_aot: Bool,
+    nat_ok: Bool,
+    opt_ok: Bool,
 }
 
 impl State {
     action init() -> State {
-        any k: SchemaKind {
+        any k: ZodV4Case {
             State {
                 kind: k,
-                phase: Start,
-                silent_parity_violation: false,
-                compiled_plain_union: false,
+                phase: RunNative,
+                compiled_aot: false,
+                nat_ok: false,
+                opt_ok: false,
             }
         }
     }
 
-    action extract(self) -> State {
-        require self.phase == Start;
-        let bad_xor = self.kind == XorExclusive && !GUARD_XOR_INCLUSIVE;
-        let bad_codec = self.kind == CodecOrStringbool && !GUARD_CODEC_TRANSFORM;
-        let bad_exact = self.kind == ExactOptionalExplicitUndef && !DISTINGUISH_EXACT_OPTIONAL;
-        let bad_loose = self.kind == LooseRecordUnmatchedKey && !GUARD_LOOSE_RECORD;
-        Self {
-            ..self,
-            phase: Done,
-            silent_parity_violation: bad_xor || bad_codec || bad_exact || bad_loose,
-            compiled_plain_union: self.kind == PlainUnion,
+    action run_native(self) -> State {
+        require self.phase == RunNative;
+        // Native Zod v4 outcomes on the distinguishing adversarial payload for each construct:
+        // - PlainUnion on payload matching both A & B -> true
+        // - ZodXorBothMatch on payload matching both A & B -> false (exclusive OR!)
+        // - ZodExactOptUndef on `{ k: undefined }` -> false
+        // - ZodStringBool on `"true"` -> true
+        // - ZodLooseRecord on `{ nonMatchKey: 1 }` -> true
+        let nat = self.kind == PlainUnion || self.kind == ZodStringBool || self.kind == ZodLooseRecord;
+        Self { ..self, phase: RunCompiled, nat_ok: nat }
+    }
+
+    action run_compiled(self) -> State {
+        require self.phase == RunCompiled;
+        if self.kind == PlainUnion {
+            Self { ..self, phase: Done, compiled_aot: true, opt_ok: true }
+        } else if self.kind == ZodXorBothMatch {
+            if BAIL_ON_ZOD_XOR {
+                // Fallback to native z.xor -> false
+                Self { ..self, phase: Done, compiled_aot: false, opt_ok: false }
+            } else {
+                // Miscompiled as z.union -> returns true when both branches match!
+                Self { ..self, phase: Done, compiled_aot: true, opt_ok: true }
+            }
+        } else if self.kind == ZodExactOptUndef {
+            // Compiled AOT: rejects explicit undefined iff EXACT_OPTIONAL_REJECTS_UNDEF
+            Self { ..self, phase: Done, compiled_aot: true, opt_ok: !EXACT_OPTIONAL_REJECTS_UNDEF }
+        } else if self.kind == ZodStringBool {
+            if BAIL_ON_STRINGBOOL {
+                Self { ..self, phase: Done, compiled_aot: false, opt_ok: true }
+            } else {
+                // Miscompiled as plain boolean -> rejects `"true"` (false)!
+                Self { ..self, phase: Done, compiled_aot: true, opt_ok: false }
+            }
+        } else {
+            // ZodLooseRecord
+            if BAIL_ON_LOOSE_RECORD {
+                Self { ..self, phase: Done, compiled_aot: false, opt_ok: true }
+            } else {
+                // Miscompiled as strict record -> rejects `{ nonMatchKey: 1 }` (false)!
+                Self { ..self, phase: Done, compiled_aot: true, opt_ok: false }
+            }
         }
     }
 
-    action next(self) -> State { self.extract() }
-
-    fn zero_silent_parity_violations(self) -> Bool {
-        !self.silent_parity_violation
+    action next(self) -> State {
+        any { self.run_native(), self.run_compiled() }
     }
 
-    fn compiles_plain_unions(self) -> Bool {
-        !(self.phase == Done && self.kind == PlainUnion) || self.compiled_plain_union
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || self.opt_ok == self.nat_ok
+    }
+
+    fn compiles_plain_union_and_exact_opt(self) -> Bool {
+        !(self.phase == Done && (self.kind == PlainUnion || self.kind == ZodExactOptUndef))
+        || self.compiled_aot
     }
 }
 
 model fixed {
-    const GUARD_XOR_INCLUSIVE = true;
-    const GUARD_CODEC_TRANSFORM = true;
-    const DISTINGUISH_EXACT_OPTIONAL = true;
-    const GUARD_LOOSE_RECORD = true;
+    const BAIL_ON_ZOD_XOR = true;
+    const EXACT_OPTIONAL_REJECTS_UNDEF = true;
+    const BAIL_ON_STRINGBOOL = true;
+    const BAIL_ON_LOOSE_RECORD = true;
     init = State::init;
     next = State::next;
-    invariants = [
-        State::zero_silent_parity_violations,
-        State::compiles_plain_unions,
-    ];
+    invariants = [State::obs_equiv, State::compiles_plain_union_and_exact_opt];
     deadlock = false;
 }
 
-model xor_compiled_as_union_bug {
-    const GUARD_XOR_INCLUSIVE = false;
-    const GUARD_CODEC_TRANSFORM = true;
-    const DISTINGUISH_EXACT_OPTIONAL = true;
-    const GUARD_LOOSE_RECORD = true;
+model compile_xor_as_union_bug {
+    const BAIL_ON_ZOD_XOR = false;
+    const EXACT_OPTIONAL_REJECTS_UNDEF = true;
+    const BAIL_ON_STRINGBOOL = true;
+    const BAIL_ON_LOOSE_RECORD = true;
     init = State::init;
     next = State::next;
-    invariants = [State::zero_silent_parity_violations];
-    deadlock = false;
-    expect = invariant;
-}
-
-model codec_transform_dropped_bug {
-    const GUARD_XOR_INCLUSIVE = true;
-    const GUARD_CODEC_TRANSFORM = false;
-    const DISTINGUISH_EXACT_OPTIONAL = true;
-    const GUARD_LOOSE_RECORD = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::zero_silent_parity_violations];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
 model exact_optional_accepts_undef_bug {
-    const GUARD_XOR_INCLUSIVE = true;
-    const GUARD_CODEC_TRANSFORM = true;
-    const DISTINGUISH_EXACT_OPTIONAL = false;
-    const GUARD_LOOSE_RECORD = true;
+    const BAIL_ON_ZOD_XOR = true;
+    const EXACT_OPTIONAL_REJECTS_UNDEF = false;
+    const BAIL_ON_STRINGBOOL = true;
+    const BAIL_ON_LOOSE_RECORD = true;
     init = State::init;
     next = State::next;
-    invariants = [State::zero_silent_parity_violations];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
-model loose_record_rejects_unmatched_bug {
-    const GUARD_XOR_INCLUSIVE = true;
-    const GUARD_CODEC_TRANSFORM = true;
-    const DISTINGUISH_EXACT_OPTIONAL = true;
-    const GUARD_LOOSE_RECORD = false;
+model miscompile_stringbool_bug {
+    const BAIL_ON_ZOD_XOR = true;
+    const EXACT_OPTIONAL_REJECTS_UNDEF = true;
+    const BAIL_ON_STRINGBOOL = false;
+    const BAIL_ON_LOOSE_RECORD = true;
     init = State::init;
     next = State::next;
-    invariants = [State::zero_silent_parity_violations];
+    invariants = [State::obs_equiv];
+    deadlock = false;
+    expect = invariant;
+}
+
+model miscompile_loose_record_bug {
+    const BAIL_ON_ZOD_XOR = true;
+    const EXACT_OPTIONAL_REJECTS_UNDEF = true;
+    const BAIL_ON_STRINGBOOL = true;
+    const BAIL_ON_LOOSE_RECORD = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

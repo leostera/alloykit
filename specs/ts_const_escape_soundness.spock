@@ -1,136 +1,166 @@
-// Soundness of @alloykit/ts immutable const lattice, nested sub-object escape analysis,
-// and shallow-spread scalarization (`{ ...STATIC_OBJ }`).
+// Dual-semantics soundness of @alloykit/ts immutable const propagation, escape analysis,
+// and shallow object-spread scalarization (`ts:constFold`, `ts:spreadScalarize`).
 //
-// Models three real soundness bugs caught by formal audit of `const-eval.ts` & `transform.ts`:
-//   1. `missing_shift_assign_bug`: `isAssignmentOp` omitting `<<=`, `>>=`, `>>>=`, `**=`
-//      treats `cfg.bits <<= 2` as read-only and folds `cfg.bits` on the LHS -> SyntaxError!
-//   2. `nested_subobject_escape_bug`: `isMutatedOrEscapedAccess` allowing `cfg.items.push(3)`
-//      or `const ref = cfg.nested; ref.x = 99` leaves `cfg` in `constEnv` and folds stale values!
-//   3. `shallow_spread_clone_bug`: expanding `{ ...DEF }` when `DEF` holds a nested mutable
-//      object/array turns a JS shallow copy (shared reference identity) into a deep clone!
+// Simulates a concrete mutable JS heap across 5 programs:
+//   1. `PurePrimConst`:  `const C = { v: 1 }; return C.v`              -> native 1 (folded!)
+//   2. `BitShiftAssign`: `const C = { bits: 1 }; C.bits <<= 2; C.bits` -> native 4 (vs SyntaxError -1!)
+//   3. `NestedPush`:     `const C = { xs: [1,2] }; C.xs.push(3); len`  -> native 3 (vs stale fold 2!)
+//   4. `NestedAliasMut`: `const C = { n: { x: 1 } }; ref = C.n; ref.x = 99; C.n.x` -> native 99 (vs stale 1!)
+//   5. `ShallowSpread`:  `const b = { ...DEF }; DEF.n.x = 99; b.n.x`   -> native 99 (vs deep-clone 1!)
 //
-// Code: packages/alloykit-ts/src/const-eval.ts (isAssignmentOp, isReadOnlyContainerUse),
-//       packages/alloykit-ts/src/transform.ts (ts:spreadScalarize).
+// Asserts pure observational equivalence (`opt_val == nat_val`)!
 
-const CHECK_ALL_ASSIGN_OPS: Bool;
-const CHECK_NESTED_ESCAPE: Bool;
+const FULL_ASSIGNMENT_OPS: Bool;
+const MARK_ROOT_ON_NESTED_MUT: Bool;
+const MARK_ROOT_ON_NESTED_ALIAS: Bool;
 const ONLY_PRIMITIVE_SPREAD: Bool;
 
-type ProgramKind =
-    | PurePrimConst
-    | ShiftAssignMut
-    | NestedMutOrAlias
-    | NestedObjectSpread
-
-type Phase = | Start | Done
+type Prog = | PurePrimConst | BitShiftAssign | NestedPush | NestedAliasMut | ShallowSpread
+type Phase = | RunNative | RunCompiled | Done
 
 struct State {
-    prog: ProgramKind,
+    prog: Prog,
     phase: Phase,
-    folded: Bool,
-    syntax_or_stale_bug: Bool,
-    aliasing_broken: Bool,
+    folded_or_scalarized: Bool,
+    // Observable output value (-1 = SyntaxError `1 <<= 2`)
+    nat_val: Int,
+    opt_val: Int,
 }
 
 impl State {
     action init() -> State {
-        any p: ProgramKind {
+        any p: Prog {
             State {
                 prog: p,
-                phase: Start,
-                folded: false,
-                syntax_or_stale_bug: false,
-                aliasing_broken: false,
+                phase: RunNative,
+                folded_or_scalarized: false,
+                nat_val: 0,
+                opt_val: 0,
             }
         }
     }
 
-    action analyze_and_fold(self) -> State {
-        require self.phase == Start;
+    action run_native(self) -> State {
+        require self.phase == RunNative;
+        let nat = if self.prog == PurePrimConst {
+            1
+        } else if self.prog == BitShiftAssign {
+            4
+        } else if self.prog == NestedPush {
+            3
+        } else {
+            // NestedAliasMut and ShallowSpread both observe mutated nested field = 99
+            99
+        };
+        Self { ..self, phase: RunCompiled, nat_val: nat }
+    }
+
+    action run_compiled(self) -> State {
+        require self.phase == RunCompiled;
         if self.prog == PurePrimConst {
-            Self { ..self, phase: Done, folded: true }
-        } else if self.prog == ShiftAssignMut {
-            if CHECK_ALL_ASSIGN_OPS {
-                Self { ..self, phase: Done, folded: false }
+            Self { ..self, phase: Done, folded_or_scalarized: true, opt_val: 1 }
+        } else if self.prog == BitShiftAssign {
+            if FULL_ASSIGNMENT_OPS {
+                // `C.bits <<= 2` recognized as write -> C marked escaped -> returns 4
+                Self { ..self, phase: Done, folded_or_scalarized: false, opt_val: 4 }
             } else {
-                Self { ..self, phase: Done, folded: true, syntax_or_stale_bug: true }
+                // Bug: `1 <<= 2` emitted on LHS -> SyntaxError (-1)!
+                Self { ..self, phase: Done, folded_or_scalarized: true, opt_val: -1 }
             }
-        } else if self.prog == NestedMutOrAlias {
-            if CHECK_NESTED_ESCAPE {
-                Self { ..self, phase: Done, folded: false }
+        } else if self.prog == NestedPush {
+            if MARK_ROOT_ON_NESTED_MUT {
+                Self { ..self, phase: Done, folded_or_scalarized: false, opt_val: 3 }
             } else {
-                Self { ..self, phase: Done, folded: true, syntax_or_stale_bug: true }
+                // Bug: `C.xs.length` folded to stale initial length 2 instead of 3!
+                Self { ..self, phase: Done, folded_or_scalarized: true, opt_val: 2 }
+            }
+        } else if self.prog == NestedAliasMut {
+            if MARK_ROOT_ON_NESTED_ALIAS {
+                Self { ..self, phase: Done, folded_or_scalarized: false, opt_val: 99 }
+            } else {
+                // Bug: `C.n.x` folded to stale initial value 1 instead of 99!
+                Self { ..self, phase: Done, folded_or_scalarized: true, opt_val: 1 }
             }
         } else {
-            // NestedObjectSpread: `{ ...DEF }` where `DEF = { nested: { x: 1 } }`
+            // ShallowSpread
             if ONLY_PRIMITIVE_SPREAD {
-                Self { ..self, phase: Done, folded: false }
+                // Bails on nested object field -> preserves JS shallow spread aliasing -> 99
+                Self { ..self, phase: Done, folded_or_scalarized: false, opt_val: 99 }
             } else {
-                Self { ..self, phase: Done, folded: true, aliasing_broken: true }
+                // Bug: deep-clones `{ n: { x: 1 } }` -> `b.n.x` reads stale 1 instead of 99!
+                Self { ..self, phase: Done, folded_or_scalarized: true, opt_val: 1 }
             }
         }
     }
 
     action next(self) -> State {
-        self.analyze_and_fold()
+        any { self.run_native(), self.run_compiled() }
     }
 
-    fn no_stale_fold_or_syntax_error(self) -> Bool {
-        !self.syntax_or_stale_bug
-    }
-
-    fn preserves_shallow_spread_aliasing(self) -> Bool {
-        !self.aliasing_broken
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || self.opt_val == self.nat_val
     }
 
     fn folds_pure_prim_consts(self) -> Bool {
-        !(self.phase == Done && self.prog == PurePrimConst) || self.folded
+        !(self.phase == Done && self.prog == PurePrimConst) || self.folded_or_scalarized
     }
 }
 
 model fixed {
-    const CHECK_ALL_ASSIGN_OPS = true;
-    const CHECK_NESTED_ESCAPE = true;
+    const FULL_ASSIGNMENT_OPS = true;
+    const MARK_ROOT_ON_NESTED_MUT = true;
+    const MARK_ROOT_ON_NESTED_ALIAS = true;
     const ONLY_PRIMITIVE_SPREAD = true;
     init = State::init;
     next = State::next;
-    invariants = [
-        State::no_stale_fold_or_syntax_error,
-        State::preserves_shallow_spread_aliasing,
-        State::folds_pure_prim_consts,
-    ];
+    invariants = [State::obs_equiv, State::folds_pure_prim_consts];
     deadlock = false;
 }
 
-model missing_shift_assign_bug {
-    const CHECK_ALL_ASSIGN_OPS = false;
-    const CHECK_NESTED_ESCAPE = true;
+model missing_bitshift_assign_op_bug {
+    const FULL_ASSIGNMENT_OPS = false;
+    const MARK_ROOT_ON_NESTED_MUT = true;
+    const MARK_ROOT_ON_NESTED_ALIAS = true;
     const ONLY_PRIMITIVE_SPREAD = true;
     init = State::init;
     next = State::next;
-    invariants = [State::no_stale_fold_or_syntax_error];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
-model nested_subobject_escape_bug {
-    const CHECK_ALL_ASSIGN_OPS = true;
-    const CHECK_NESTED_ESCAPE = false;
+model missing_nested_mut_escape_bug {
+    const FULL_ASSIGNMENT_OPS = true;
+    const MARK_ROOT_ON_NESTED_MUT = false;
+    const MARK_ROOT_ON_NESTED_ALIAS = true;
     const ONLY_PRIMITIVE_SPREAD = true;
     init = State::init;
     next = State::next;
-    invariants = [State::no_stale_fold_or_syntax_error];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
-model shallow_spread_clone_bug {
-    const CHECK_ALL_ASSIGN_OPS = true;
-    const CHECK_NESTED_ESCAPE = true;
+model missing_nested_alias_escape_bug {
+    const FULL_ASSIGNMENT_OPS = true;
+    const MARK_ROOT_ON_NESTED_MUT = true;
+    const MARK_ROOT_ON_NESTED_ALIAS = false;
+    const ONLY_PRIMITIVE_SPREAD = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
+    deadlock = false;
+    expect = invariant;
+}
+
+model deep_clone_spread_aliasing_bug {
+    const FULL_ASSIGNMENT_OPS = true;
+    const MARK_ROOT_ON_NESTED_MUT = true;
+    const MARK_ROOT_ON_NESTED_ALIAS = true;
     const ONLY_PRIMITIVE_SPREAD = false;
     init = State::init;
     next = State::next;
-    invariants = [State::preserves_shallow_spread_aliasing];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

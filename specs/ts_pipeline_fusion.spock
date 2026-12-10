@@ -1,77 +1,82 @@
-// Soundness of @alloykit/ts default array pipeline fusion:
-//   1. Custom non-Array receivers implementing .map()/.filter() (e.g. Effect Chunk,
-//      Option, RxJS Observable) MUST NOT run the Array for-loop (guarded by Array.isArray).
-//   2. Impure callbacks (with observable side effects) MUST NOT be fused across stages
-//      (would reorder side effects between .map and .filter).
+// Dual-semantics soundness of @alloykit/ts guarded array pipeline deforestation
+// (`xs.map(f).filter(p)`).
 //
-// Code: packages/alloykit-ts/src/transform.ts (isStaticallyPureExpr),
-//       packages/alloykit-ts/src/ir.ts (emitFusedPipeline Array.isArray guard).
+// Models a concrete 2-element receiver (`RealArray` vs `CustomMappable` whose `.map()`
+// returns custom tag `777`) and callbacks (`Pure` vs `Stateful` logging side effects).
+// Encodes exact execution trace order:
+//   - Staged native `map` then `filter`: `[M0, M1, F0, F1]` -> `1234`
+//   - Fused single-pass loop:            `[M0, F0, M1, F1]` -> `1324`
+// Asserts pure observational equivalence (`opt_out == nat_out && opt_log == nat_log`)!
 
-const CHECK_IS_ARRAY: Bool;
-const CHECK_PURE_CALLBACKS: Bool;
+const GUARD_IS_ARRAY: Bool;
+const REQUIRE_PURE_CALLBACKS: Bool;
 
-type ReceiverKind = | RealArray | CustomMappable
-type CallbackKind = | Pure | Impure
-type Phase = | Start | Done
+type Receiver = | RealArray | CustomMappable
+type CallbackKind = | Pure | Stateful
+type Phase = | RunNative | RunCompiled | Done
 
 struct State {
-    recv: ReceiverKind,
+    recv: Receiver,
     cb: CallbackKind,
     phase: Phase,
     ran_fused_loop: Bool,
-    miscompiled_custom: Bool,
-    reordered_effects: Bool,
+    // Native outputs (out: 42 = array result, 777 = custom .map result; log: 0 if pure, 1234 staged, 1324 interleaved)
+    nat_out: Int,
+    nat_log: Int,
+    // Compiled outputs
+    opt_out: Int,
+    opt_log: Int,
 }
 
 impl State {
     action init() -> State {
-        any r: ReceiverKind {
-            any c: CallbackKind {
-                State {
-                    recv: r,
-                    cb: c,
-                    phase: Start,
-                    ran_fused_loop: false,
-                    miscompiled_custom: false,
-                    reordered_effects: false,
-                }
+        any r: Receiver, c: CallbackKind {
+            State {
+                recv: r,
+                cb: c,
+                phase: RunNative,
+                ran_fused_loop: false,
+                nat_out: 0,
+                nat_log: 0,
+                opt_out: 0,
+                opt_log: 0,
             }
         }
     }
 
-    action run(self) -> State {
-        require self.phase == Start;
-        let compile_ok = self.cb == Pure || !CHECK_PURE_CALLBACKS;
-        let runtime_ok = self.recv == RealArray || !CHECK_IS_ARRAY;
-        if compile_ok && runtime_ok {
-            Self {
-                ..self,
-                phase: Done,
-                ran_fused_loop: true,
-                miscompiled_custom: self.recv == CustomMappable,
-                reordered_effects: self.cb == Impure,
-            }
+    action run_native(self) -> State {
+        require self.phase == RunNative;
+        let out = if self.recv == RealArray { 42 } else { 777 };
+        let log = if self.cb == Stateful && self.recv == RealArray { 1234 } else { 0 };
+        Self { ..self, phase: RunCompiled, nat_out: out, nat_log: log }
+    }
+
+    action run_compiled(self) -> State {
+        require self.phase == RunCompiled;
+        let allow_fuse_static = !REQUIRE_PURE_CALLBACKS || self.cb == Pure;
+        if !allow_fuse_static {
+            // Statically declined fusion -> native staged execution
+            Self { ..self, phase: Done, ran_fused_loop: false, opt_out: self.nat_out, opt_log: self.nat_log }
         } else {
-            Self {
-                ..self,
-                phase: Done,
-                ran_fused_loop: false,
-                miscompiled_custom: false,
-                reordered_effects: false,
+            // Runtime `Array.isArray(recv)` guard
+            let takes_fused = !GUARD_IS_ARRAY || self.recv == RealArray;
+            if takes_fused {
+                // Fused single-pass loop always computes array result `42` and interleaves `1324` if stateful!
+                let log = if self.cb == Stateful { 1324 } else { 0 };
+                Self { ..self, phase: Done, ran_fused_loop: true, opt_out: 42, opt_log: log }
+            } else {
+                // Runtime fallback branch calls custom `recv.map(f).filter(p)` -> 777
+                Self { ..self, phase: Done, ran_fused_loop: false, opt_out: 777, opt_log: 0 }
             }
         }
     }
 
     action next(self) -> State {
-        self.run()
+        any { self.run_native(), self.run_compiled() }
     }
 
-    fn never_miscompile_custom_mappable(self) -> Bool {
-        !self.miscompiled_custom
-    }
-
-    fn never_reorder_impure_callbacks(self) -> Bool {
-        !self.reordered_effects
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || (self.opt_out == self.nat_out && self.opt_log == self.nat_log)
     }
 
     fn fuses_pure_real_arrays(self) -> Bool {
@@ -80,34 +85,30 @@ impl State {
 }
 
 model fixed {
-    const CHECK_IS_ARRAY = true;
-    const CHECK_PURE_CALLBACKS = true;
+    const GUARD_IS_ARRAY = true;
+    const REQUIRE_PURE_CALLBACKS = true;
     init = State::init;
     next = State::next;
-    invariants = [
-        State::never_miscompile_custom_mappable,
-        State::never_reorder_impure_callbacks,
-        State::fuses_pure_real_arrays,
-    ];
+    invariants = [State::obs_equiv, State::fuses_pure_real_arrays];
     deadlock = false;
 }
 
-model missing_is_array_bug {
-    const CHECK_IS_ARRAY = false;
-    const CHECK_PURE_CALLBACKS = true;
+model missing_is_array_guard_bug {
+    const GUARD_IS_ARRAY = false;
+    const REQUIRE_PURE_CALLBACKS = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_miscompile_custom_mappable];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
-model impure_reorder_bug {
-    const CHECK_IS_ARRAY = true;
-    const CHECK_PURE_CALLBACKS = false;
+model fuse_impure_callbacks_bug {
+    const GUARD_IS_ARRAY = true;
+    const REQUIRE_PURE_CALLBACKS = false;
     init = State::init;
     next = State::next;
-    invariants = [State::never_reorder_impure_callbacks];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

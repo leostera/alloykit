@@ -1,58 +1,76 @@
-// Soundness of @alloykit/ts cross-file pure small-function inlining:
-//   An exported pure helper from `./utils.ts` may ONLY be inlined into an importing module
-//   if its body is strictly CLOSED (zero free variables other than whitelisted globals Math/Number/String/Boolean).
-//   Inlining a helper that captures a module-private binding in `./utils.ts` would throw ReferenceError!
+// Dual-semantics soundness of cross-file closed pure small-function inlining in @alloykit/ts.
 //
-// Code: packages/alloykit-ts/src/transform.ts (collectCrossFilePureHelpers)
+// Models Module A exporting `f(x)` (`ClosedFn`: `x + 1` vs `CapturesPrivate`: `x + SECRET`
+// where `SECRET = 42` is unexported in Module A), called from Module B as `f(10)`.
+// Native JS evaluates `f(10)` in Module A's closure (`11` or `52`). Inlining `x + SECRET`
+// directly into Module B without `SECRET` in scope throws `ReferenceError` (`-1`)!
 
-const REQUIRE_CLOSED_BODY: Bool;
+const REQUIRE_ZERO_FREE_PRIVATE_VARS: Bool;
 
-type HelperKind = | ClosedPure | CapturesModulePrivate
-type Phase = | Start | Done
+type FnShape = | ClosedPure | CapturesModulePrivate
+type Phase = | RunNative | RunCompiled | Done
 
 struct State {
-    kind: HelperKind,
+    shape: FnShape,
     phase: Phase,
-    reference_error: Bool,
+    inlined: Bool,
+    // Output value (-1 = ReferenceError: SECRET is not defined)
+    nat_val: Int,
+    opt_val: Int,
 }
 
 impl State {
     action init() -> State {
-        any k: HelperKind {
-            State { kind: k, phase: Start, reference_error: false }
+        any s: FnShape {
+            State { shape: s, phase: RunNative, inlined: false, nat_val: 0, opt_val: 0 }
         }
     }
 
-    action inline_cross_file(self) -> State {
-        require self.phase == Start;
-        let allow = self.kind == ClosedPure || !REQUIRE_CLOSED_BODY;
-        Self {
-            ..self,
-            phase: Done,
-            reference_error: allow && self.kind == CapturesModulePrivate,
+    action run_native(self) -> State {
+        require self.phase == RunNative;
+        let nat = if self.shape == ClosedPure { 11 } else { 52 };
+        Self { ..self, phase: RunCompiled, nat_val: nat }
+    }
+
+    action run_compiled(self) -> State {
+        require self.phase == RunCompiled;
+        let allow_inline = self.shape == ClosedPure || !REQUIRE_ZERO_FREE_PRIVATE_VARS;
+        if allow_inline {
+            // Inlined body evaluated in Module B's scope: `SECRET` is undefined -> ReferenceError (-1)!
+            let opt = if self.shape == ClosedPure { 11 } else { -1 };
+            Self { ..self, phase: Done, inlined: true, opt_val: opt }
+        } else {
+            // Calls imported `f(10)` in Module A's closure -> 52
+            Self { ..self, phase: Done, inlined: false, opt_val: self.nat_val }
         }
     }
 
-    action next(self) -> State { self.inline_cross_file() }
+    action next(self) -> State {
+        any { self.run_native(), self.run_compiled() }
+    }
 
-    fn never_reference_missing_private_binding(self) -> Bool {
-        !self.reference_error
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || self.opt_val == self.nat_val
+    }
+
+    fn inlines_closed_pure_fn(self) -> Bool {
+        !(self.phase == Done && self.shape == ClosedPure) || self.inlined
     }
 }
 
 model fixed {
-    const REQUIRE_CLOSED_BODY = true;
+    const REQUIRE_ZERO_FREE_PRIVATE_VARS = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_reference_missing_private_binding];
+    invariants = [State::obs_equiv, State::inlines_closed_pure_fn];
     deadlock = false;
 }
 
-model private_capture_escape_bug {
-    const REQUIRE_CLOSED_BODY = false;
+model inline_private_capture_bug {
+    const REQUIRE_ZERO_FREE_PRIVATE_VARS = false;
     init = State::init;
     next = State::next;
-    invariants = [State::never_reference_missing_private_binding];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

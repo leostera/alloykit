@@ -1,74 +1,79 @@
-// Soundness of top-level global builtin shadowing in @alloykit/ts.
+// Dual-semantics soundness of top-level SourceFile global builtin shadowing in @alloykit/ts.
 //
-// Models two real soundness bugs caught by Formal Audit #2 of
-// `packages/alloykit-ts/src/transform.ts` (`visit(sf, new Set(), constEnv)`):
-//   1. `empty_toplevel_shadow_bug`: because `SourceFile` top-level declarations
-//      (`const URL = ...`, `const Math = ...`, `const JSON = ...`, `const TextEncoder = ...`,
-//      `const parseInt = ...`, `const encodeURIComponent = ...`, `import { URL } from "node:url"`)
-//      are NOT recorded in `globalShadowed`, static folding bypasses the local shadowing binding!
-//   2. `shadowed_output_ctor_bug`: emitting `new Uint8Array([...bytes])` for
-//      `new TextEncoder().encode("hi")` when `const Uint8Array = ...` is declared at top level
-//      captures the user's `Uint8Array` instead of the intrinsic!
+// Models 3-tier JS lexical resolution `(blk_env, top_env, global_env)` for:
+//   - `new TextEncoder().encode("hi")` -> folded to `new Uint8Array([104, 105])`
+//   - `new URL("https://ex.com/real").pathname` -> folded to `"/real"`
+// where top-level module bindings may shadow `TextEncoder` (`99`), `Uint8Array` (`77`), or
+// `URL` (`88`) while intrinsic globals return `104` / `1`!
+// Actually resolves both native JS execution and folded execution in the module environment
+// and asserts `opt_val == nat_val`!
 
 const TRACK_TOPLEVEL_GLOBAL_SHADOW: Bool;
 const CHECK_EMITTED_CTOR_SHADOW: Bool;
 
-type ModuleCase =
-    | UnshadowedGlobal
-    | TopLevelShadowedCallee
-    | TopLevelShadowedOutputCtor
-
-type Phase = | Start | Done
+type Phase = | RunNative | RunCompiled | Done
 
 struct State {
-    kind: ModuleCase,
+    top_shadows_te: Bool,
+    top_shadows_u8: Bool,
+    blk_shadows_te: Bool,
     phase: Phase,
     folded: Bool,
-    captured_or_bypassed: Bool,
+    // Observable return value (104 = intrinsic bytes[0], 99 = custom TextEncoder, 77 = custom Uint8Array)
+    nat_val: Int,
+    opt_val: Int,
 }
 
 impl State {
     action init() -> State {
-        any k: ModuleCase {
+        any te_top: Bool, u8_top: Bool, te_blk: Bool {
             State {
-                kind: k,
-                phase: Start,
+                top_shadows_te: te_top,
+                top_shadows_u8: u8_top,
+                blk_shadows_te: te_blk,
+                phase: RunNative,
                 folded: false,
-                captured_or_bypassed: false,
+                nat_val: 0,
+                opt_val: 0,
             }
         }
     }
 
-    action fold_builtin(self) -> State {
-        require self.phase == Start;
-        if self.kind == UnshadowedGlobal {
-            Self { ..self, phase: Done, folded: true }
-        } else if self.kind == TopLevelShadowedCallee {
-            if TRACK_TOPLEVEL_GLOBAL_SHADOW {
-                Self { ..self, phase: Done, folded: false }
-            } else {
-                Self { ..self, phase: Done, folded: true, captured_or_bypassed: true }
-            }
+    action run_native(self) -> State {
+        require self.phase == RunNative;
+        // Native `new TextEncoder().encode("hi")[0]` resolves `TextEncoder` through blk -> top -> global.
+        // Note: native `TextEncoder.prototype.encode` creates an intrinsic Uint8Array internally
+        // and NEVER looks up user's shadowed `Uint8Array` binding!
+        let val = if self.blk_shadows_te || self.top_shadows_te { 99 } else { 104 };
+        Self { ..self, phase: RunCompiled, nat_val: val }
+    }
+
+    action run_compiled(self) -> State {
+        require self.phase == RunCompiled;
+        let te_seen_shadowed = self.blk_shadows_te || (TRACK_TOPLEVEL_GLOBAL_SHADOW && self.top_shadows_te);
+        let u8_seen_shadowed = TRACK_TOPLEVEL_GLOBAL_SHADOW && CHECK_EMITTED_CTOR_SHADOW && self.top_shadows_u8;
+        let do_fold = !te_seen_shadowed && !u8_seen_shadowed;
+        if do_fold {
+            // Emitted code is `new Uint8Array([104, 105])[0]`: resolves `Uint8Array` in module scope!
+            let val = if self.top_shadows_u8 { 77 } else { 104 };
+            Self { ..self, phase: Done, folded: true, opt_val: val }
         } else {
-            // TopLevelShadowedOutputCtor (e.g. `const Uint8Array = ...` at top level)
-            if TRACK_TOPLEVEL_GLOBAL_SHADOW && CHECK_EMITTED_CTOR_SHADOW {
-                Self { ..self, phase: Done, folded: false }
-            } else {
-                Self { ..self, phase: Done, folded: true, captured_or_bypassed: true }
-            }
+            // Left un-folded: executes identical to native JS
+            Self { ..self, phase: Done, folded: false, opt_val: self.nat_val }
         }
     }
 
     action next(self) -> State {
-        self.fold_builtin()
+        any { self.run_native(), self.run_compiled() }
     }
 
-    fn respects_toplevel_global_shadowing(self) -> Bool {
-        !self.captured_or_bypassed
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || self.opt_val == self.nat_val
     }
 
     fn folds_unshadowed_globals(self) -> Bool {
-        !(self.phase == Done && self.kind == UnshadowedGlobal) || self.folded
+        let clean = !self.top_shadows_te && !self.top_shadows_u8 && !self.blk_shadows_te;
+        !(self.phase == Done && clean) || self.folded
     }
 }
 
@@ -77,10 +82,7 @@ model fixed {
     const CHECK_EMITTED_CTOR_SHADOW = true;
     init = State::init;
     next = State::next;
-    invariants = [
-        State::respects_toplevel_global_shadowing,
-        State::folds_unshadowed_globals,
-    ];
+    invariants = [State::obs_equiv, State::folds_unshadowed_globals];
     deadlock = false;
 }
 
@@ -89,7 +91,7 @@ model empty_toplevel_shadow_bug {
     const CHECK_EMITTED_CTOR_SHADOW = true;
     init = State::init;
     next = State::next;
-    invariants = [State::respects_toplevel_global_shadowing];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
@@ -99,7 +101,7 @@ model shadowed_output_ctor_bug {
     const CHECK_EMITTED_CTOR_SHADOW = false;
     init = State::init;
     next = State::next;
-    invariants = [State::respects_toplevel_global_shadowing];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

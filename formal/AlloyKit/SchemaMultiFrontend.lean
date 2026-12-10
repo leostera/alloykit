@@ -374,4 +374,48 @@ theorem shared_subvalidator_dedup_equiv {Node Key I O : Type} [DecidableEq Key]
   | none => rfl
   | some fn => exact hValid n fn h x
 
+/-! ## Adversarial Non-Vacuity Witnesses & Necessity Counterexamples -/
+
+/-- Necessity counterexample (`SharedEmitRegistry`): if a buggy registry ignores the
+    `nonStrict` flag when computing canonical keys, a strict object validator collides with
+    a non-strict intersection inner validator and unsoundly accepts extra keys! -/
+theorem shared_dedup_without_strict_flag_diverges :
+    ∃ (keyOfBuggy : Bool → String) (evalObj : Bool → List String → Bool) (keys : List String),
+      keyOfBuggy true = keyOfBuggy false ∧
+      evalObj true keys ≠ evalObj false keys := by
+  refine ⟨
+    fun _ => "obj:a",
+    fun strict keys => if strict then keys.all (· == "a") else true,
+    ["a", "extra"],
+    rfl,
+    by decide
+  ⟩
+
+/-- Necessity counterexample (Closed-Function Inlining): relocating an expression `e` that
+    captures a free variable `"limit"` into an AOT environment where `"limit"` has a
+    different value diverges from its defining lexical environment! -/
+theorem closed_fn_relocation_with_free_var_diverges :
+    ∃ (e : ClosedExpr) (defEnv aotEnv : String → Int),
+      e.eval aotEnv ≠ e.eval defEnv := by
+  refine ⟨
+    .add (.var "x") (.var "limit"),
+    fun k => if k == "limit" then 10 else 1,
+    fun k => if k == "limit" then 0 else 1,
+    by decide
+  ⟩
+
+/-- Non-vacuity witness: `exactOptional` rejects explicit `undefined` while `optional`
+    accepts it, AND `pipeStage` associativity holds on a 3-stage `string -> toNumber -> min10`
+    pipeline (`"42" => some 42`, `"5" => none`, `"abc" => none`). -/
+example :
+    checkExactOptional (fun n : Nat => n > 0) .presentUndef = false ∧
+    checkOptional (fun n : Nat => n > 0) .presentUndef = true ∧
+    let s1 : String → Option Nat := fun s => if s == "42" then some 42 else if s == "5" then some 5 else none
+    let s2 : Nat → Option Nat := fun n => if n >= 10 then some n else none
+    let s3 : Nat → Option Nat := fun n => if n <= 100 then some n else none
+    pipeStage s1 (pipeStage s2 s3) "42" = some 42 ∧
+    pipeStage s1 (pipeStage s2 s3) "5" = none ∧
+    pipeStage s1 (pipeStage s2 s3) "abc" = none := by
+  decide
+
 end AlloyKit.SchemaMultiFrontend

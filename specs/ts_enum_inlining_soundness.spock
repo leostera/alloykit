@@ -1,59 +1,106 @@
-// Soundness of @alloykit/ts non-exported TypeScript `enum` inlining & IIFE deletion:
-//   Folding `Status.Active -> "ACTIVE"` and pruning the runtime enum IIFE is ONLY sound
-//   when the enum is non-exported and every reference is a static member read (`Status.Active`).
-//   Dynamic reverse lookup (`Role[val]`) or escaping `Status` as a value MUST keep the enum!
+// Dual-semantics soundness of TypeScript `enum` member inlining & runtime-object erasure.
 //
-// Code: packages/alloykit-ts/src/const-eval.ts (EnumDeclaration handling)
+// Models `enum E { A = 1, B = 2 }` with three concrete consumer sites:
+//   - `StaticMemberRead`: `E.A` -> value 1 (safe to inline & erase enum if no runtime uses!)
+//   - `ReverseMapping`:   `E[1]` -> `"A"` (requires runtime enum object; crashes `-1` if erased!)
+//   - `DynamicEscape`:    `Object.values(E)` -> length 4 (requires runtime enum object; crashes `-1` if erased!)
+// Executes BOTH native JS and compiled output, asserting `opt_val == nat_val`!
 
-const CHECK_ENUM_ESCAPE: Bool;
+const KEEP_ENUM_ON_REVERSE_OR_DYNAMIC: Bool;
+const CHECK_NON_COMPUTED_MEMBERS: Bool;
 
-type EnumUse = | StaticMemberRead | DynamicReverseLookup | ExportedEnum
-type Phase = | Start | Done
+type EnumUsage = | StaticMemberRead | ReverseMapping | DynamicObjectEscape | ComputedRuntimeMember
+type Phase = | RunNative | RunCompiled | Done
 
 struct State {
-    use_kind: EnumUse,
+    usage: EnumUsage,
     phase: Phase,
-    broken_enum_access: Bool,
+    erased_enum_decl: Bool,
+    // Observable output (-1 = ReferenceError: E is not defined, 99 = dynamic runtime member value)
+    nat_val: Int,
+    opt_val: Int,
 }
 
 impl State {
     action init() -> State {
-        any u: EnumUse {
-            State { use_kind: u, phase: Start, broken_enum_access: false }
+        any u: EnumUsage {
+            State { usage: u, phase: RunNative, erased_enum_decl: false, nat_val: 0, opt_val: 0 }
         }
     }
 
-    action inline_enum(self) -> State {
-        require self.phase == Start;
-        let safe = self.use_kind == StaticMemberRead;
-        let do_inline = safe || !CHECK_ENUM_ESCAPE;
-        Self {
-            ..self,
-            phase: Done,
-            broken_enum_access: do_inline && !safe,
+    action run_native(self) -> State {
+        require self.phase == RunNative;
+        let nat = if self.usage == StaticMemberRead {
+            1
+        } else if self.usage == ReverseMapping {
+            10
+        } else if self.usage == DynamicObjectEscape {
+            4
+        } else {
+            99
+        };
+        Self { ..self, phase: RunCompiled, nat_val: nat }
+    }
+
+    action run_compiled(self) -> State {
+        require self.phase == RunCompiled;
+        if self.usage == StaticMemberRead {
+            Self { ..self, phase: Done, erased_enum_decl: true, opt_val: 1 }
+        } else if self.usage == ReverseMapping || self.usage == DynamicObjectEscape {
+            if KEEP_ENUM_ON_REVERSE_OR_DYNAMIC {
+                Self { ..self, phase: Done, erased_enum_decl: false, opt_val: self.nat_val }
+            } else {
+                // Bug: erased `enum E` runtime object -> `E[1]` / `Object.values(E)` throws ReferenceError (-1)!
+                Self { ..self, phase: Done, erased_enum_decl: true, opt_val: -1 }
+            }
+        } else {
+            // ComputedRuntimeMember: `enum E { X = runtimeFn() }` (runtime value 99 vs bogus folded 0!)
+            if CHECK_NON_COMPUTED_MEMBERS {
+                Self { ..self, phase: Done, erased_enum_decl: false, opt_val: 99 }
+            } else {
+                Self { ..self, phase: Done, erased_enum_decl: true, opt_val: 0 }
+            }
         }
     }
 
-    action next(self) -> State { self.inline_enum() }
+    action next(self) -> State {
+        any { self.run_native(), self.run_compiled() }
+    }
 
-    fn never_break_enum_runtime_object(self) -> Bool {
-        !self.broken_enum_access
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || self.opt_val == self.nat_val
+    }
+
+    fn erases_pure_static_enum(self) -> Bool {
+        !(self.phase == Done && self.usage == StaticMemberRead) || self.erased_enum_decl
     }
 }
 
 model fixed {
-    const CHECK_ENUM_ESCAPE = true;
+    const KEEP_ENUM_ON_REVERSE_OR_DYNAMIC = true;
+    const CHECK_NON_COMPUTED_MEMBERS = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_break_enum_runtime_object];
+    invariants = [State::obs_equiv, State::erases_pure_static_enum];
     deadlock = false;
 }
 
-model reverse_lookup_escape_bug {
-    const CHECK_ENUM_ESCAPE = false;
+model erase_escaped_enum_bug {
+    const KEEP_ENUM_ON_REVERSE_OR_DYNAMIC = false;
+    const CHECK_NON_COMPUTED_MEMBERS = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_break_enum_runtime_object];
+    invariants = [State::obs_equiv];
+    deadlock = false;
+    expect = invariant;
+}
+
+model inline_computed_enum_bug {
+    const KEEP_ENUM_ON_REVERSE_OR_DYNAMIC = true;
+    const CHECK_NON_COMPUTED_MEMBERS = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

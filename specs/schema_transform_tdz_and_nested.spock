@@ -1,113 +1,131 @@
-// Soundness of @alloykit/schema AST module rewriting:
-//   1. Compiled `const __ak_sc_P0 = ...` declarations MUST be emitted after top-level
-//      imports and BEFORE user module body statements so top-level `Schema.parse(...)`
-//      never hits a Temporal Dead Zone ReferenceError.
-//   2. Nested auto-mode calls (`Outer.parse(Inner.parse(x))`) MUST emit callee-only
-//      TextEdits so inner and outer edits never overlap.
-//   3. Macro-compiled bindings (`const p = compile(S)`) MUST be excluded from
-//      library-derived schema bindings so `p.parse(x)` is never double-compiled.
-//
-// Code: packages/alloykit-schema/src/transform.ts (collectLibraryDerivedBindings, transformSchemaSource).
+// Dual-semantics soundness of `@alloykit/schema` source rewriting:
+//   1. Top-level compiled parser declarations MUST be inserted BEFORE top-level statements
+//      (after imports & directive prologues), otherwise top-level `const x = S.parse(raw)`
+//      hits a TDZ ReferenceError before `const __ak_P0 = ...` initializes!
+//   2. Nested calls `Outer.parse(Inner.parse(x))` MUST replace only the callee span
+//      (non-overlapping edits), otherwise editing the full outer call span corrupts/erases
+//      the inner edit!
+//   3. Explicit `compileSchema(S)` macro MUST NOT also be matched by auto-mode on its
+//      surrounding `.parse()` call (preventing double-compilation overlapping spans!).
 
-const DECLS_BEFORE_USER_BODY: Bool;
-const CALLEE_ONLY_EDITS: Bool;
-const EXCLUDE_MACRO_BINDINGS: Bool;
+const INSERT_DECLS_AFTER_IMPORTS: Bool;
+const EDIT_CALLEE_SPAN_ONLY: Bool;
+const SKIP_MACRO_SITES_IN_AUTO: Bool;
 
-type PatternKind = | TopLevelExec | NestedCalls | MacroThenParse
-type Phase = | Start | Done
+type SourceShape = | TopLevelEval | NestedParseCalls | ExplicitCompileMacro
+type Phase = | Rewrite | ExecuteModule | Done
 
 struct State {
-    pat: PatternKind,
+    shape: SourceShape,
     phase: Phase,
-    tdz_error: Bool,
-    overlapping_edits: Bool,
-    double_compiled_macro: Bool,
+    // Concrete span ranges [edit0_start..edit0_end] and [edit1_start..edit1_end]
+    edit0_end: Int,
+    edit1_start: Int,
+    // Declaration order (decl_line vs use_line)
+    decl_line: Int,
+    use_line: Int,
+    // Execution results (1 = valid result, -1 = TDZ ReferenceError, -2 = corrupted overlapping text)
+    nat_out: Int,
+    opt_out: Int,
 }
 
 impl State {
     action init() -> State {
-        any pk: PatternKind {
+        any s: SourceShape {
             State {
-                pat: pk,
-                phase: Start,
-                tdz_error: false,
-                overlapping_edits: false,
-                double_compiled_macro: false,
+                shape: s,
+                phase: Rewrite,
+                edit0_end: 0,
+                edit1_start: 100,
+                decl_line: 0,
+                use_line: 0,
+                nat_out: 0,
+                opt_out: 0,
             }
         }
     }
 
     action rewrite(self) -> State {
-        require self.phase == Start;
-        Self {
-            ..self,
-            phase: Done,
-            tdz_error: self.pat == TopLevelExec && !DECLS_BEFORE_USER_BODY,
-            overlapping_edits: self.pat == NestedCalls && !CALLEE_ONLY_EDITS,
-            double_compiled_macro: self.pat == MacroThenParse && !EXCLUDE_MACRO_BINDINGS,
+        require self.phase == Rewrite;
+        if self.shape == TopLevelEval {
+            // Imports end at line 2; top-level `const x = S.parse(raw)` is at line 5; EOF is line 20.
+            let dl = if INSERT_DECLS_AFTER_IMPORTS { 3 } else { 20 };
+            Self { ..self, phase: ExecuteModule, decl_line: dl, use_line: 5 }
+        } else if self.shape == NestedParseCalls {
+            // Outer call is [10..40]; outer callee is [10..21]; inner call is [22..39].
+            let e0_end = if EDIT_CALLEE_SPAN_ONLY { 21 } else { 40 };
+            Self { ..self, phase: ExecuteModule, edit0_end: e0_end, edit1_start: 22, decl_line: 3, use_line: 5 }
+        } else {
+            // Explicit `compileSchema(S).parse(x)`: macro span is [10..26]; auto span would be [10..34]
+            let e0_end = if SKIP_MACRO_SITES_IN_AUTO { 26 } else { 34 };
+            let e1_start = if SKIP_MACRO_SITES_IN_AUTO { 100 } else { 10 };
+            Self { ..self, phase: ExecuteModule, edit0_end: e0_end, edit1_start: e1_start, decl_line: 3, use_line: 5 }
         }
     }
 
+    action execute_module(self) -> State {
+        require self.phase == ExecuteModule;
+        let nat = 1;
+        let has_overlap = self.edit0_end > self.edit1_start;
+        let has_tdz = self.decl_line > self.use_line;
+        let opt = if has_overlap {
+            -2
+        } else if has_tdz {
+            -1
+        } else {
+            1
+        };
+        Self { ..self, phase: Done, nat_out: nat, opt_out: opt }
+    }
+
     action next(self) -> State {
-        self.rewrite()
+        any { self.rewrite(), self.execute_module() }
     }
 
-    fn no_tdz_on_top_level(self) -> Bool {
-        !self.tdz_error
-    }
-
-    fn no_overlapping_edits(self) -> Bool {
-        !self.overlapping_edits
-    }
-
-    fn no_double_compile_macro(self) -> Bool {
-        !self.double_compiled_macro
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || self.opt_out == self.nat_out
     }
 }
 
 model fixed {
-    const DECLS_BEFORE_USER_BODY = true;
-    const CALLEE_ONLY_EDITS = true;
-    const EXCLUDE_MACRO_BINDINGS = true;
+    const INSERT_DECLS_AFTER_IMPORTS = true;
+    const EDIT_CALLEE_SPAN_ONLY = true;
+    const SKIP_MACRO_SITES_IN_AUTO = true;
     init = State::init;
     next = State::next;
-    invariants = [
-        State::no_tdz_on_top_level,
-        State::no_overlapping_edits,
-        State::no_double_compile_macro,
-    ];
+    invariants = [State::obs_equiv];
     deadlock = false;
 }
 
-model appended_decls_tdz_bug {
-    const DECLS_BEFORE_USER_BODY = false;
-    const CALLEE_ONLY_EDITS = true;
-    const EXCLUDE_MACRO_BINDINGS = true;
+model decls_at_eof_tdz_bug {
+    const INSERT_DECLS_AFTER_IMPORTS = false;
+    const EDIT_CALLEE_SPAN_ONLY = true;
+    const SKIP_MACRO_SITES_IN_AUTO = true;
     init = State::init;
     next = State::next;
-    invariants = [State::no_tdz_on_top_level];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
-model full_call_span_overlap_bug {
-    const DECLS_BEFORE_USER_BODY = true;
-    const CALLEE_ONLY_EDITS = false;
-    const EXCLUDE_MACRO_BINDINGS = true;
+model nested_overlapping_edits_bug {
+    const INSERT_DECLS_AFTER_IMPORTS = true;
+    const EDIT_CALLEE_SPAN_ONLY = false;
+    const SKIP_MACRO_SITES_IN_AUTO = true;
     init = State::init;
     next = State::next;
-    invariants = [State::no_overlapping_edits];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
-model macro_binding_double_compile_bug {
-    const DECLS_BEFORE_USER_BODY = true;
-    const CALLEE_ONLY_EDITS = true;
-    const EXCLUDE_MACRO_BINDINGS = false;
+model double_compile_macro_bug {
+    const INSERT_DECLS_AFTER_IMPORTS = true;
+    const EDIT_CALLEE_SPAN_ONLY = true;
+    const SKIP_MACRO_SITES_IN_AUTO = false;
     init = State::init;
     next = State::next;
-    invariants = [State::no_double_compile_macro];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

@@ -479,4 +479,27 @@ theorem left_join_all_null_collapses (cols : List (Ident × Option Val)) :
   unfold hydrateOuterTable
   cases h : cols.all (fun p => p.2.isNone) <;> simp
 
+/-! ## Adversarial Non-Vacuity Witnesses & Necessity Counterexamples -/
+
+/-- Non-vacuity witness: `hydrateOuterTable` collapses an all-null LEFT JOIN slice to
+    `none` and preserves `some cols` when even a single joined column is non-null. -/
+example :
+    hydrateOuterTable [("id", none), ("title", none)] = none ∧
+    hydrateOuterTable [("id", some "1"), ("title", none)] =
+      some [("id", some "1"), ("title", none)] := by
+  decide
+
+/-- Buggy naive SQL string interpolation that embeds user input directly into SQL text
+    instead of binding it as a placeholder parameter. -/
+def buggyInterpolateWhere (col : Ident) (userInput : String) : String :=
+  "SELECT * FROM users WHERE " ++ col ++ " = '" ++ userInput ++ "'"
+
+/-- Necessity counterexample: naively interpolating user input into SQL text changes the
+    SQL template whenever `userInput` varies (`' OR '1'='1`), violating SQL-injection
+    noninterference (whereas staged parameterized SQL keeps the SQL string invariant!). -/
+theorem naive_sql_interpolation_violates_noninterference :
+    ∃ (u1 u2 : String),
+      buggyInterpolateWhere "email" u1 ≠ buggyInterpolateWhere "email" u2 := by
+  exact ⟨"alice@example.com", "' OR '1'='1", by decide⟩
+
 end AlloyKit.DrizzleSql

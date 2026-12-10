@@ -1,88 +1,114 @@
-// Soundness of Data.TaggedError lowering in the presence of Effect v4 yieldable
-// errors (`yield* new MyError()`).
+// Dual-semantics soundness of lowering `Data.TaggedError` / `Schema.TaggedErrorClass`
+// into plain lightweight `class E extends Error` (stripping `Effect`'s Yieldable mixin).
 //
-// In Effect v4, `Data.TaggedError` subclasses implement `Symbol.iterator` so they
-// can be directly yielded inside native `Effect.gen` bodies. Replacing a
-// `Data.TaggedError` class with a lightweight prototype-linked `_taggedError`
-// strips `Symbol.iterator` — which is ONLY sound when:
-//   (a) the error class is non-exported, AND
-//   (b) zero fallback sites exist, AND
-//   (c) post-pruning AST inspection proves zero native `Effect` references remain.
+// A real `Effect` `TaggedError` is Yieldable (`yield* new E()` inside native `Effect.gen`
+// succeeds in producing a typed failure `Fail(E)`). A lowered plain `class E extends Error`
+// does NOT implement `[Symbol.iterator]`, so `yield* new E()` inside ANY surviving native
+// `Effect.gen` (or an external importer when `E` is exported) throws `TypeError` (`Crash`)!
 //
-// Caught on real third-party Effect v4 libraries: `effetch` and `effect-machine`.
-// Code: packages/alloykit-effect/src/transform.ts (canLowerTaggedErrors).
+// Executes BOTH native and compiled worlds and asserts exact observational equivalence!
 
-const CHECK_NO_SURVIVING_NATIVE_EFFECT: Bool;
-const CHECK_NON_EXPORTED: Bool;
+const REQUIRE_NOT_EXPORTED: Bool;
+const REQUIRE_ZERO_NATIVE_EFFECT: Bool;
 
-type Phase = | Start | Done
+type Outcome = | TypedFail | TypeErrorCrash
+type Phase = | Compile | RunConsumers | Done
 
 struct State {
     is_exported: Bool,
     native_effect_survives: Bool,
     phase: Phase,
-    lowered_tagged_error: Bool,
-    yield_crash: Bool,
+    lowered_to_plain_error: Bool,
+    // Outcomes of `yield* new MyErr()` in all consumers
+    nat_outcome: Outcome,
+    opt_outcome: Outcome,
 }
 
 impl State {
     action init() -> State {
-        any exp: Bool {
-            any nat: Bool {
-                State {
-                    is_exported: exp,
-                    native_effect_survives: nat,
-                    phase: Start,
-                    lowered_tagged_error: false,
-                    yield_crash: false,
-                }
+        any exp: Bool, nat_eff: Bool {
+            State {
+                is_exported: exp,
+                native_effect_survives: nat_eff,
+                phase: Compile,
+                lowered_to_plain_error: false,
+                nat_outcome: TypedFail,
+                opt_outcome: TypedFail,
             }
         }
     }
 
-    action transform(self) -> State {
-        require self.phase == Start;
-        let ok_export = !self.is_exported || !CHECK_NON_EXPORTED;
-        let ok_native = !self.native_effect_survives || !CHECK_NO_SURVIVING_NATIVE_EFFECT;
-        if ok_export && ok_native {
-            let crashes = self.is_exported || self.native_effect_survives;
-            Self { ..self, phase: Done, lowered_tagged_error: true, yield_crash: crashes }
+    action compile(self) -> State {
+        require self.phase == Compile;
+        let can_lower =
+            (!REQUIRE_NOT_EXPORTED || !self.is_exported)
+            && (!REQUIRE_ZERO_NATIVE_EFFECT || !self.native_effect_survives);
+        Self {
+            ..self,
+            phase: RunConsumers,
+            lowered_to_plain_error: can_lower,
+        }
+    }
+
+    action run_consumers(self) -> State {
+        require self.phase == RunConsumers;
+        // Native TaggedError is always Yieldable -> TypedFail everywhere
+        let nat = TypedFail;
+        // If lowered to plain Error (missing [Symbol.iterator]), ANY native Effect consumer
+        // (either in-module surviving Effect.gen or an external importer of exported E) crashes!
+        let needs_yieldable = self.is_exported || self.native_effect_survives;
+        let opt = if self.lowered_to_plain_error && needs_yieldable {
+            TypeErrorCrash
         } else {
-            Self { ..self, phase: Done, lowered_tagged_error: false, yield_crash: false }
+            TypedFail
+        };
+        Self {
+            ..self,
+            phase: Done,
+            nat_outcome: nat,
+            opt_outcome: opt,
         }
     }
 
     action next(self) -> State {
-        self.transform()
+        any { self.compile(), self.run_consumers() }
     }
 
-    fn no_yield_crash(self) -> Bool {
-        !self.yield_crash
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || self.opt_outcome == self.nat_outcome
     }
 
-    fn lowers_when_fully_erased_private(self) -> Bool {
-        !(self.phase == Done && !self.is_exported && !self.native_effect_survives) || self.lowered_tagged_error
+    fn lowers_fully_private_erased_errors(self) -> Bool {
+        !(self.phase == Done && !self.is_exported && !self.native_effect_survives)
+        || self.lowered_to_plain_error
     }
 }
 
 model fixed {
-    const CHECK_NO_SURVIVING_NATIVE_EFFECT = true;
-    const CHECK_NON_EXPORTED = true;
+    const REQUIRE_NOT_EXPORTED = true;
+    const REQUIRE_ZERO_NATIVE_EFFECT = true;
     init = State::init;
     next = State::next;
-    invariants = [
-        State::no_yield_crash,
-        State::lowers_when_fully_erased_private,
-    ];
+    invariants = [State::obs_equiv, State::lowers_fully_private_erased_errors];
     deadlock = false;
 }
 
-model surviving_native_effect_bug {
-    const CHECK_NO_SURVIVING_NATIVE_EFFECT = false;
-    const CHECK_NON_EXPORTED = true;
+model lower_exported_error_bug {
+    const REQUIRE_NOT_EXPORTED = false;
+    const REQUIRE_ZERO_NATIVE_EFFECT = true;
     init = State::init;
     next = State::next;
-    invariants = [State::no_yield_crash];
+    invariants = [State::obs_equiv];
+    deadlock = false;
+    expect = invariant;
+}
+
+model lower_with_surviving_native_effect_bug {
+    const REQUIRE_NOT_EXPORTED = true;
+    const REQUIRE_ZERO_NATIVE_EFFECT = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

@@ -155,4 +155,34 @@ theorem join_point_early_return_sound (e1 e2 : ExtEff) (v : Val) :
     ]) = (v, [e1.evt]) := by
   simp [cpsCompileGen, cpsCompileList, runEff]
 
+/-! ## Adversarial Non-Vacuity Witnesses & Necessity Counterexamples -/
+
+/-- Non-vacuity witness: a branching generator with both fallthrough and yield bindings
+    produces exact trace `[10, 20]` and value `30` under `cpsCompileGen`, matching `evalGen`. -/
+example :
+    let e1 : ExtEff := { evt := 10, out := 10 }
+    let e2 : ExtEff := { evt := 20, out := 20 }
+    let stmts : List GenStmt := [
+      .ifBranch (fun x => x == 0) [.yieldBind (fun _ => e1) (fun s r => s + r)] [],
+      .yieldBind (fun _ => e2) (fun s r => s + r),
+      .ret (fun s => s)
+    ]
+    runEff [] (cpsCompileGen 0 stmts) = (30, [10, 20]) ∧
+    runEff [] (cpsCompileGen 0 stmts) = evalGen 0 stmts := by
+  simp [cpsCompileGen, cpsCompileList, evalGen, evalGenList, runEff]
+
+/-- Necessity counterexample: a buggy CPS lowering that drops early-return short-circuiting
+    and runs the join continuation `e2` after an early `ret` diverges in both value and trace. -/
+theorem buggy_cps_running_join_after_early_return_diverges :
+    ∃ (e1 e2 : ExtEff) (v : Val),
+      let buggy := Eff.flatMap (.ext e1) (fun _ => .flatMap (.ext e2) (fun r => .succeed r))
+      let ref := evalGen 0 [
+        .ifBranch (fun _ => true) [.yieldBind (fun _ => e1) (fun _ x => x), .ret (fun _ => v)] [],
+        .yieldBind (fun _ => e2) (fun _ x => x),
+        .ret (fun x => x)
+      ]
+      runEff [] buggy ≠ ref := by
+  refine ⟨{ evt := 1, out := 10 }, { evt := 2, out := 20 }, 99, ?_⟩
+  simp [evalGen, evalGenList, runEff]
+
 end AlloyKit.CpsGeneratorErasure

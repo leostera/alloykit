@@ -1,104 +1,134 @@
-// Soundness of Tier-2 CPS Generator Erasure (cps.ts + transform.ts):
-//   1. Effect.fnUntracedEager executes sync effects EAGERLY at call time, whereas
-//      Effect.fnUntraced is LAZY (wrapped in Effect.suspend). Lowering fnUntracedEager
-//      via lazy CPS breaks eager semantics (caught on upstream EffectEager.test.ts!).
-//   2. A non-tail `if/else` with an early `return` must NOT execute the join-point
-//      continuation `k()`; a falling-through branch MUST execute `k()` once.
+// Dual-semantics soundness of @alloykit/effect Tier-2 CPS `Effect.gen` erasure.
 //
-// Code: packages/alloykit-effect/src/transform.ts (fusedFnUntraced),
-//       packages/alloykit-effect/src/cps.ts (emitStmts join-point continuation).
+// Models a real multi-step generator:
+//   Effect.gen(function* () {
+//     const x = yield* step1;
+//     if (early) return x + 10;
+//     const y = yield* step2;
+//     return x + y;
+//   })
+// where `step1` may fail, `early` may trigger an early return, and an outer argument
+// `makeEff(inc())` may be eager (evaluated once before the branch) vs lazy.
+// Executes BOTH the native generator step-by-step AND the CPS-compiled continuation chain,
+// and asserts exact observational equivalence on `(ret_val, step2_ran, arg_evals)`!
 
-const EXCLUDE_EAGER_FROM_LAZY_CPS: Bool;
-const EARLY_RETURN_SKIPS_JOIN: Bool;
+const SHORT_CIRCUIT_EARLY_RETURN: Bool;
+const PRESERVE_EAGER_ARG_EVAL: Bool;
 
-type FnKind = | LazyFnUntraced | EagerFnUntraced
-type BranchAction = | EarlyReturn | FallThrough
-type Phase = | Start | Done
+type Step1Outcome = | Ok5 | FailErr
+type Branch = | EarlyRet | FallThrough
+type Phase = | Init | RunNative | RunCompiled | Done
 
 struct State {
-    fn_kind: FnKind,
-    branch: BranchAction,
+    s1: Step1Outcome,
+    branch: Branch,
+    arg_has_side_effect: Bool,
     phase: Phase,
-    rewritten_lazy: Bool,
-    eager_semantics_broken: Bool,
-    join_runs: Int,
+    // Native execution results (ret: -1 = FailErr)
+    nat_ret: Int,
+    nat_step2_runs: Int,
+    nat_arg_evals: Int,
+    // CPS-compiled execution results
+    opt_ret: Int,
+    opt_step2_runs: Int,
+    opt_arg_evals: Int,
 }
 
 impl State {
     action init() -> State {
-        any fk: FnKind {
-            any br: BranchAction {
-                State {
-                    fn_kind: fk,
-                    branch: br,
-                    phase: Start,
-                    rewritten_lazy: false,
-                    eager_semantics_broken: false,
-                    join_runs: 0,
-                }
+        any s1: Step1Outcome, br: Branch, eff: Bool {
+            State {
+                s1: s1,
+                branch: br,
+                arg_has_side_effect: eff,
+                phase: Init,
+                nat_ret: 0,
+                nat_step2_runs: 0,
+                nat_arg_evals: 0,
+                opt_ret: 0,
+                opt_step2_runs: 0,
+                opt_arg_evals: 0,
             }
         }
     }
 
-    action lower_and_run(self) -> State {
-        require self.phase == Start;
-        if self.fn_kind == EagerFnUntraced && EXCLUDE_EAGER_FROM_LAZY_CPS {
-            // Left on native Effect.fnUntracedEager
-            let jr = if self.branch == EarlyReturn { 0 } else { 1 };
-            Self { ..self, phase: Done, rewritten_lazy: false, eager_semantics_broken: false, join_runs: jr }
+    action run_native(self) -> State {
+        require self.phase == Init;
+        // Native JS evaluates eager argument expression before yield* step1
+        let arg_e = if self.arg_has_side_effect { 1 } else { 0 };
+        if self.s1 == FailErr {
+            Self { ..self, phase: RunNative, nat_ret: -1, nat_step2_runs: 0, nat_arg_evals: arg_e }
+        } else if self.branch == EarlyRet {
+            // Early return inside `if` exits generator immediately: step2 NEVER runs!
+            Self { ..self, phase: RunNative, nat_ret: 15, nat_step2_runs: 0, nat_arg_evals: arg_e }
         } else {
-            let broken = self.fn_kind == EagerFnUntraced;
-            let jr = if self.branch == EarlyReturn && EARLY_RETURN_SKIPS_JOIN { 0 } else { 1 };
-            Self { ..self, phase: Done, rewritten_lazy: true, eager_semantics_broken: broken, join_runs: jr }
+            // Fallthrough runs step2 (returning 7) and returns 5 + 7 = 12
+            Self { ..self, phase: RunNative, nat_ret: 12, nat_step2_runs: 1, nat_arg_evals: arg_e }
+        }
+    }
+
+    action run_compiled(self) -> State {
+        require self.phase == RunNative;
+        // If PRESERVE_EAGER_ARG_EVAL is false, moving arg inside a lazy thunk skips it on fail!
+        let arg_e = if !self.arg_has_side_effect {
+            0
+        } else if PRESERVE_EAGER_ARG_EVAL || self.s1 == Ok5 {
+            1
+        } else {
+            0
+        };
+        if self.s1 == FailErr {
+            Self { ..self, phase: Done, opt_ret: -1, opt_step2_runs: 0, opt_arg_evals: arg_e }
+        } else if self.branch == EarlyRet {
+            if SHORT_CIRCUIT_EARLY_RETURN {
+                Self { ..self, phase: Done, opt_ret: 15, opt_step2_runs: 0, opt_arg_evals: arg_e }
+            } else {
+                // Bug: forgot to bypass join continuation on early return -> runs step2!
+                Self { ..self, phase: Done, opt_ret: 12, opt_step2_runs: 1, opt_arg_evals: arg_e }
+            }
+        } else {
+            Self { ..self, phase: Done, opt_ret: 12, opt_step2_runs: 1, opt_arg_evals: arg_e }
         }
     }
 
     action next(self) -> State {
-        self.lower_and_run()
+        any { self.run_native(), self.run_compiled() }
     }
 
-    fn preserves_eager_semantics(self) -> Bool {
-        !self.eager_semantics_broken
-    }
-
-    fn early_return_skips_join_cont(self) -> Bool {
-        !(self.phase == Done && self.branch == EarlyReturn) || self.join_runs == 0
-    }
-
-    fn fallthrough_runs_join_cont_once(self) -> Bool {
-        !(self.phase == Done && self.branch == FallThrough) || self.join_runs == 1
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || (
+            self.opt_ret == self.nat_ret
+            && self.opt_step2_runs == self.nat_step2_runs
+            && self.opt_arg_evals == self.nat_arg_evals
+        )
     }
 }
 
 model fixed {
-    const EXCLUDE_EAGER_FROM_LAZY_CPS = true;
-    const EARLY_RETURN_SKIPS_JOIN = true;
+    const SHORT_CIRCUIT_EARLY_RETURN = true;
+    const PRESERVE_EAGER_ARG_EVAL = true;
     init = State::init;
     next = State::next;
-    invariants = [
-        State::preserves_eager_semantics,
-        State::early_return_skips_join_cont,
-        State::fallthrough_runs_join_cont_once,
-    ];
+    invariants = [State::obs_equiv];
     deadlock = false;
 }
 
-model eager_wrapped_lazy_bug {
-    const EXCLUDE_EAGER_FROM_LAZY_CPS = false;
-    const EARLY_RETURN_SKIPS_JOIN = true;
+model join_runs_on_early_return_bug {
+    const SHORT_CIRCUIT_EARLY_RETURN = false;
+    const PRESERVE_EAGER_ARG_EVAL = true;
     init = State::init;
     next = State::next;
-    invariants = [State::preserves_eager_semantics];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
-model join_runs_after_early_return_bug {
-    const EXCLUDE_EAGER_FROM_LAZY_CPS = true;
-    const EARLY_RETURN_SKIPS_JOIN = false;
+model lazy_skips_eager_arg_bug {
+    const SHORT_CIRCUIT_EARLY_RETURN = true;
+    const PRESERVE_EAGER_ARG_EVAL = false;
     init = State::init;
     next = State::next;
-    invariants = [State::early_return_skips_join_cont];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

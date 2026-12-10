@@ -409,4 +409,25 @@ theorem lowering_sound (e : EffectExpr) (env : Env) (tr : Trace) :
     simp only [lower, evalLowered, evalRef]
     exact ih (fun s' => if s' == s then v else env s') tr
 
+/-! ## Adversarial Non-Vacuity Witnesses & Necessity Counterexamples -/
+
+/-- Non-vacuity witness: a non-trivial infallible program wrapped in `catchTag`
+    actually has its dead `catchTag` handler erased by `lower` (producing a strictly
+    smaller `Lowered` AST), while preserving exact trace & outcome. -/
+example :
+    let prog : EffectExpr := .catchTag (.succeed 42) 1 (fun _ => .succeed 0)
+    (inferCaps (.succeed 42)).canFail = false ∧
+    evalLowered (fun _ => 0) [] (lower prog) = (.ok 42, []) ∧
+    evalLowered (fun _ => 0) [] (lower prog) = evalRef (fun _ => 0) [] prog := by
+  exact ⟨rfl, rfl, rfl⟩
+
+/-- Necessity counterexample: if a buggy compiler elides `catchTag` without checking
+    `canFail = false`, it diverges on a failing effect (`fail { tag := 1, code := 404 }`). -/
+theorem eliding_catch_on_failing_effect_diverges :
+    ∃ (e : EffectExpr) (t : Tag) (h : TaggedErr → EffectExpr) (env : Env) (tr : Trace),
+      (inferCaps e).canFail = true ∧
+      evalLowered env tr (lower e) ≠ evalRef env tr (.catchTag e t h) := by
+  refine ⟨.fail { tag := 1, code := 404 }, 1, fun _ => .succeed 99, fun _ => 0, [], rfl, ?_⟩
+  decide
+
 end AlloyKit.EffectLowering

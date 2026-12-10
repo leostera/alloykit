@@ -1,70 +1,198 @@
-// Soundness of @alloykit/hono middleware-free method-grouped first-match fast path:
-//   Partitioning routes by HTTP method and short-circuiting on first match (zero __ak_chain!)
-//   is ONLY sound when:
-//     1. ZERO middleware (`app.use`) exists and NO handler takes `next` (`usesNext == false`).
-//     2. No `ALL` / multi-method route intervenes across HTTP methods.
+// Dual-semantics soundness of @alloykit/hono middleware-free method-grouped fast-path dispatch.
 //
-// Code: packages/alloykit-hono/src/codegen.ts (emitHonoFetch)
+// Models a concrete 2-route Hono app `[r0, r1]` with optional middleware `has_mw` and
+// concrete HTTP requests `(req_method, req_path)`. Executes BOTH:
+//   - Native Hono linear registration-order dispatch (`nat_handler`, `nat_mw_ran`), AND
+//   - Compiled method-partitioned bucket dispatch (`opt_handler`, `opt_mw_ran`),
+// and asserts observational equivalence (`nat_handler == opt_handler && nat_mw_ran == opt_mw_ran`).
+//
+// Disabling any guard (allowing `ALL` routes into buckets, ignoring middleware, or omitting
+// the `HEAD -> GET` mapping) causes the actual simulated compiled dispatch to return a
+// DIFFERENT handler or skip middleware compared to native Hono!
 
-const CHECK_NO_MW_OR_NEXT: Bool;
-const CHECK_NO_ALL_ROUTE: Bool;
+const GUARD_NO_ALL_ROUTE: Bool;
+const GUARD_NO_MIDDLEWARE: Bool;
+const MAP_HEAD_TO_GET: Bool;
 
-type AppKind = | CleanMethodRoutes | HasMiddlewareOrNext | HasAllRoute
-type Phase = | Start | Done
+type Method = | Get | Post | Head | All
+type ReqMethod = | ReqGet | ReqPost | ReqHead
+type Path = | P0 | P1
+type Phase = | Setup | RunNative | RunCompiled | Done
 
 struct State {
-    kind: AppKind,
+    r0_m: Method,
+    r1_m: Method,
+    has_mw: Bool,
+    req_m: ReqMethod,
+    req_p: Path,
     phase: Phase,
-    wrong_dispatch: Bool,
+    // Native execution outputs (handler id: 0 = 404, 1 = r0, 2 = r1)
+    nat_handler: Int,
+    nat_mw_ran: Bool,
+    // Compiled execution outputs
+    used_fast_path: Bool,
+    opt_handler: Int,
+    opt_mw_ran: Bool,
+}
+
+fn route_matches_native(rm: Method, reqm: ReqMethod) -> Bool {
+    rm == All
+    || (rm == Get && (reqm == ReqGet || reqm == ReqHead))
+    || (rm == Post && reqm == ReqPost)
+    || (rm == Head && reqm == ReqHead)
+}
+
+fn route_matches_exact_bucket(rm: Method, reqm: ReqMethod) -> Bool {
+    if reqm == ReqGet {
+        rm == Get
+    } else if reqm == ReqPost {
+        rm == Post
+    } else {
+        // ReqHead: maps to GET bucket iff MAP_HEAD_TO_GET is true
+        rm == Head || (MAP_HEAD_TO_GET && rm == Get)
+    }
 }
 
 impl State {
     action init() -> State {
-        any k: AppKind {
-            State { kind: k, phase: Start, wrong_dispatch: false }
+        any r0m: Method, r1m: Method, mw: Bool, reqm: ReqMethod, reqp: Path {
+            // r0 is at P0; r1 is at P0 (overlapping to test priority!) or P1
+            require r0m != Head && r1m != Head; // analyze.ts rejects explicit HEAD routes
+            State {
+                r0_m: r0m,
+                r1_m: r1m,
+                has_mw: mw,
+                req_m: reqm,
+                req_p: reqp,
+                phase: Setup,
+                nat_handler: 0,
+                nat_mw_ran: false,
+                used_fast_path: false,
+                opt_handler: 0,
+                opt_mw_ran: false,
+            }
         }
     }
 
-    action compile(self) -> State {
-        require self.phase == Start;
-        let allow_fast = self.kind != HasMiddlewareOrNext || !CHECK_NO_MW_OR_NEXT;
-        let allow_partition = self.kind != HasAllRoute || !CHECK_NO_ALL_ROUTE;
-        let bad = (self.kind == HasMiddlewareOrNext && allow_fast) || (self.kind == HasAllRoute && allow_partition);
-        Self { ..self, phase: Done, wrong_dispatch: bad }
+    action run_native(self) -> State {
+        require self.phase == Setup;
+        // Native Hono scans routes linearly [r0@P0, r1@P0] and runs middleware if registered
+        let h = if self.req_p == P0 && route_matches_native(self.r0_m, self.req_m) {
+            1
+        } else if self.req_p == P0 && route_matches_native(self.r1_m, self.req_m) {
+            2
+        } else {
+            0
+        };
+        Self {
+            ..self,
+            phase: RunNative,
+            nat_handler: h,
+            nat_mw_ran: self.has_mw,
+        }
     }
 
-    action next(self) -> State { self.compile() }
+    action run_compiled(self) -> State {
+        require self.phase == RunNative;
+        let has_all = self.r0_m == All || self.r1_m == All;
+        let allow_fast = (!GUARD_NO_ALL_ROUTE || !has_all) && (!GUARD_NO_MIDDLEWARE || !self.has_mw);
+        if allow_fast {
+            // Fast path: skip middleware, check exact-method bucket first, then ALL bucket
+            let h_exact = if self.req_p == P0 && route_matches_exact_bucket(self.r0_m, self.req_m) {
+                1
+            } else if self.req_p == P0 && route_matches_exact_bucket(self.r1_m, self.req_m) {
+                2
+            } else {
+                0
+            };
+            let h = if h_exact != 0 {
+                h_exact
+            } else if self.req_p == P0 && self.r0_m == All {
+                1
+            } else if self.req_p == P0 && self.r1_m == All {
+                2
+            } else {
+                0
+            };
+            Self {
+                ..self,
+                phase: Done,
+                used_fast_path: true,
+                opt_handler: h,
+                opt_mw_ran: false,
+            }
+        } else {
+            // Fallback: standard linear onion dispatch
+            let h = if self.req_p == P0 && route_matches_native(self.r0_m, self.req_m) {
+                1
+            } else if self.req_p == P0 && route_matches_native(self.r1_m, self.req_m) {
+                2
+            } else {
+                0
+            };
+            Self {
+                ..self,
+                phase: Done,
+                used_fast_path: false,
+                opt_handler: h,
+                opt_mw_ran: self.has_mw,
+            }
+        }
+    }
 
-    fn preserves_hono_dispatch_semantics(self) -> Bool {
-        !self.wrong_dispatch
+    action next(self) -> State {
+        any { self.run_native(), self.run_compiled() }
+    }
+
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || (self.opt_handler == self.nat_handler && self.opt_mw_ran == self.nat_mw_ran)
+    }
+
+    fn fast_path_fires_on_clean_apps(self) -> Bool {
+        let clean = !self.has_mw && self.r0_m != All && self.r1_m != All;
+        !(self.phase == Done && clean) || self.used_fast_path
     }
 }
 
 model fixed {
-    const CHECK_NO_MW_OR_NEXT = true;
-    const CHECK_NO_ALL_ROUTE = true;
+    const GUARD_NO_ALL_ROUTE = true;
+    const GUARD_NO_MIDDLEWARE = true;
+    const MAP_HEAD_TO_GET = true;
     init = State::init;
     next = State::next;
-    invariants = [State::preserves_hono_dispatch_semantics];
+    invariants = [State::obs_equiv, State::fast_path_fires_on_clean_apps];
     deadlock = false;
 }
 
-model skip_mw_guard_bug {
-    const CHECK_NO_MW_OR_NEXT = false;
-    const CHECK_NO_ALL_ROUTE = true;
+model partition_all_route_bug {
+    const GUARD_NO_ALL_ROUTE = false;
+    const GUARD_NO_MIDDLEWARE = true;
+    const MAP_HEAD_TO_GET = true;
     init = State::init;
     next = State::next;
-    invariants = [State::preserves_hono_dispatch_semantics];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
-model partition_across_all_bug {
-    const CHECK_NO_MW_OR_NEXT = true;
-    const CHECK_NO_ALL_ROUTE = false;
+model skip_middleware_bug {
+    const GUARD_NO_ALL_ROUTE = true;
+    const GUARD_NO_MIDDLEWARE = false;
+    const MAP_HEAD_TO_GET = true;
     init = State::init;
     next = State::next;
-    invariants = [State::preserves_hono_dispatch_semantics];
+    invariants = [State::obs_equiv];
+    deadlock = false;
+    expect = invariant;
+}
+
+model missing_head_to_get_bug {
+    const GUARD_NO_ALL_ROUTE = true;
+    const GUARD_NO_MIDDLEWARE = true;
+    const MAP_HEAD_TO_GET = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

@@ -1,162 +1,222 @@
-// Soundness of discriminated-union switch dispatch with ObjectEmitHints.
+// Dual-semantics soundness of discriminated union `switch (v[tag])` dispatch & `ObjectEmitHints`.
 //
-// Invariants:
-//   1. Outer object guard runs BEFORE reading `v[discKey]` so non-objects / arrays
-//      never crash or bypass validation when `skipObjectCheck: true` is passed.
-//   2. Switch dispatch is ONLY synthesized when branch tags are pairwise disjoint
-//      (overlapping tags MUST fall back to sequential union trial).
-//   3. When a discriminator case accepts `null`, presence `discKey in v` is checked
-//      before switching so missing keys are rejected cleanly.
-//   4. `knownDisc` only skips re-validating the tag field when that field is non-mutating.
-//
-// Code: packages/alloykit-schema/src/ir.ts (tryBuildDiscriminator),
-//       packages/alloykit-schema/src/codegen.ts (callDiscBranch, union case).
+// Models a concrete 2-branch union over payloads (`NonObjNull`, `MissingTag`, `TagAValid`,
+// `TagAInvalidBranch1ValidBranch2`, `TagAMutated`) and union shapes (`DisjointStatic`,
+// `OverlappingTagA`, `MutatingTagField`).
+// Executes BOTH native sequential branch matching (`nat_ok`, `nat_out_tag`) AND compiled
+// switch dispatch (`opt_ok`, `opt_out_tag`, `opt_crashed`), asserting exact observational
+// equivalence!
 
-const GUARD_OUTER_OBJECT: Bool;
+const CHECK_OBJECT_BEFORE_SWITCH: Bool;
+const CHECK_IN_BEFORE_UNDEF_TAG: Bool;
 const REQUIRE_DISJOINT_TAGS: Bool;
-const CHECK_KEY_IN_FOR_NULL_TAG: Bool;
-const REQUIRE_NON_MUTATING_TAG: Bool;
+const CHECK_NON_MUTATING_TAG: Bool;
 
-type UnionShape = | DisjointStatic | OverlappingTags | NullTagBranch | MutatingTagBranch
-type InputShape = | ValidObj | NonObject | MissingDiscKey
-type Phase = | Start | Done
+type UnionShape = | DisjointStatic | OverlappingTagA | MutatingTagField | HasUndefinedTagCase
+type Payload = | NonObjNull | MissingTag | TagA1 | TagA2
+type Phase = | RunNative | RunCompiled | Done
 
 struct State {
     shape: UnionShape,
-    input: InputShape,
+    payload: Payload,
     phase: Phase,
-    crashed_non_object: Bool,
-    shadowed_overlapping_branch: Bool,
-    misclassified_missing_null_tag: Bool,
-    skipped_tag_mutation: Bool,
     used_fast_switch: Bool,
+    // Native outputs (out_tag: 0 = fail, 1 = raw tag, 2 = mutated tag)
+    nat_ok: Bool,
+    nat_out_tag: Int,
+    // Compiled outputs
+    opt_ok: Bool,
+    opt_out_tag: Int,
+    opt_crashed: Bool,
 }
 
 impl State {
     action init() -> State {
-        any sh: UnionShape {
-            any inp: InputShape {
-                State {
-                    shape: sh,
-                    input: inp,
-                    phase: Start,
-                    crashed_non_object: false,
-                    shadowed_overlapping_branch: false,
-                    misclassified_missing_null_tag: false,
-                    skipped_tag_mutation: false,
-                    used_fast_switch: false,
-                }
+        any s: UnionShape, p: Payload {
+            State {
+                shape: s,
+                payload: p,
+                phase: RunNative,
+                used_fast_switch: false,
+                nat_ok: false,
+                nat_out_tag: 0,
+                opt_ok: false,
+                opt_out_tag: 0,
+                opt_crashed: false,
             }
         }
     }
 
-    action dispatch(self) -> State {
-        require self.phase == Start;
-        let built_switch = self.shape != OverlappingTags || !REQUIRE_DISJOINT_TAGS;
-        let crash = built_switch && self.input == NonObject && !GUARD_OUTER_OBJECT;
-        let shadow = built_switch && self.shape == OverlappingTags && self.input == ValidObj;
-        let miss_null =
-            built_switch && self.shape == NullTagBranch && self.input == MissingDiscKey && !CHECK_KEY_IN_FOR_NULL_TAG;
-        let skip_mut =
-            built_switch && self.shape == MutatingTagBranch && self.input == ValidObj && !REQUIRE_NON_MUTATING_TAG;
+    action run_native(self) -> State {
+        require self.phase == RunNative;
+        if self.payload == NonObjNull {
+            Self { ..self, phase: RunCompiled, nat_ok: false, nat_out_tag: 0 }
+        } else if self.shape == HasUndefinedTagCase {
+            // Branch 1 requires `{ tag: undefined }` (own key present!), NOT missing tag!
+            Self { ..self, phase: RunCompiled, nat_ok: self.payload == TagA1, nat_out_tag: if self.payload == TagA1 { 1 } else { 0 } }
+        } else if self.shape == OverlappingTagA {
+            // Branch 1 accepts TagA1; Branch 2 ALSO has tag="A" and accepts TagA2!
+            let ok = self.payload == TagA1 || self.payload == TagA2;
+            Self { ..self, phase: RunCompiled, nat_ok: ok, nat_out_tag: if ok { 1 } else { 0 } }
+        } else if self.shape == MutatingTagField {
+            // Tag field has a transform/default producing mutated tag 2
+            let ok = self.payload == TagA1;
+            Self { ..self, phase: RunCompiled, nat_ok: ok, nat_out_tag: if ok { 2 } else { 0 } }
+        } else {
+            // DisjointStatic: branch 1 accepts TagA1, branch 2 accepts TagA2
+            let ok = self.payload == TagA1 || self.payload == TagA2;
+            Self { ..self, phase: RunCompiled, nat_ok: ok, nat_out_tag: if ok { 1 } else { 0 } }
+        }
+    }
 
-        Self {
-            ..self,
-            phase: Done,
-            crashed_non_object: crash,
-            shadowed_overlapping_branch: shadow,
-            misclassified_missing_null_tag: miss_null,
-            skipped_tag_mutation: skip_mut,
-            used_fast_switch: self.shape == DisjointStatic && built_switch,
+    action run_compiled(self) -> State {
+        require self.phase == RunCompiled;
+        let allow_switch =
+            (!REQUIRE_DISJOINT_TAGS || self.shape != OverlappingTagA)
+            && (!CHECK_NON_MUTATING_TAG || self.shape != MutatingTagField);
+        if !allow_switch {
+            // Fallback to sequential union dispatch: matches native identically
+            Self {
+                ..self,
+                phase: Done,
+                used_fast_switch: false,
+                opt_ok: self.nat_ok,
+                opt_out_tag: self.nat_out_tag,
+                opt_crashed: false,
+            }
+        } else if self.payload == NonObjNull {
+            // Reading `v.tag` without `typeof v === "object" && v !== null` throws TypeError!
+            Self {
+                ..self,
+                phase: Done,
+                used_fast_switch: true,
+                opt_ok: false,
+                opt_out_tag: 0,
+                opt_crashed: !CHECK_OBJECT_BEFORE_SWITCH,
+            }
+        } else if self.shape == HasUndefinedTagCase {
+            // `switch (v.tag) { case undefined: ... }` matches MissingTag if `"tag" in v` omitted!
+            let ok = if self.payload == MissingTag {
+                !CHECK_IN_BEFORE_UNDEF_TAG
+            } else {
+                self.payload == TagA1
+            };
+            Self {
+                ..self,
+                phase: Done,
+                used_fast_switch: true,
+                opt_ok: ok,
+                opt_out_tag: if ok { 1 } else { 0 },
+                opt_crashed: false,
+            }
+        } else if self.shape == OverlappingTagA {
+            // Switch jumps ONLY to branch 1 on tag "A", never trying branch 2 -> rejects TagA2!
+            let ok = self.payload == TagA1;
+            Self {
+                ..self,
+                phase: Done,
+                used_fast_switch: true,
+                opt_ok: ok,
+                opt_out_tag: if ok { 1 } else { 0 },
+                opt_crashed: false,
+            }
+        } else if self.shape == MutatingTagField {
+            // `knownDisc` skips re-running tag field transform -> emits raw tag 1 instead of 2!
+            let ok = self.payload == TagA1;
+            Self {
+                ..self,
+                phase: Done,
+                used_fast_switch: true,
+                opt_ok: ok,
+                opt_out_tag: if ok { 1 } else { 0 },
+                opt_crashed: false,
+            }
+        } else {
+            // DisjointStatic: fast switch matches both TagA1 and TagA2
+            let ok = self.payload == TagA1 || self.payload == TagA2;
+            Self {
+                ..self,
+                phase: Done,
+                used_fast_switch: true,
+                opt_ok: ok,
+                opt_out_tag: if ok { 1 } else { 0 },
+                opt_crashed: false,
+            }
         }
     }
 
     action next(self) -> State {
-        self.dispatch()
+        any { self.run_native(), self.run_compiled() }
     }
 
-    fn never_crash_on_non_object(self) -> Bool {
-        !self.crashed_non_object
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || (
+            !self.opt_crashed
+            && self.opt_ok == self.nat_ok
+            && self.opt_out_tag == self.nat_out_tag
+        )
     }
 
-    fn never_shadow_overlapping_tags(self) -> Bool {
-        !self.shadowed_overlapping_branch
-    }
-
-    fn never_misclassify_missing_null_tag(self) -> Bool {
-        !self.misclassified_missing_null_tag
-    }
-
-    fn never_skip_tag_mutation(self) -> Bool {
-        !self.skipped_tag_mutation
-    }
-
-    fn optimizes_disjoint_static_unions(self) -> Bool {
+    fn optimizes_disjoint_static(self) -> Bool {
         !(self.phase == Done && self.shape == DisjointStatic) || self.used_fast_switch
     }
 }
 
 model fixed {
-    const GUARD_OUTER_OBJECT = true;
+    const CHECK_OBJECT_BEFORE_SWITCH = true;
+    const CHECK_IN_BEFORE_UNDEF_TAG = true;
     const REQUIRE_DISJOINT_TAGS = true;
-    const CHECK_KEY_IN_FOR_NULL_TAG = true;
-    const REQUIRE_NON_MUTATING_TAG = true;
+    const CHECK_NON_MUTATING_TAG = true;
     init = State::init;
     next = State::next;
-    invariants = [
-        State::never_crash_on_non_object,
-        State::never_shadow_overlapping_tags,
-        State::never_misclassify_missing_null_tag,
-        State::never_skip_tag_mutation,
-        State::optimizes_disjoint_static_unions,
-    ];
+    invariants = [State::obs_equiv, State::optimizes_disjoint_static];
     deadlock = false;
 }
 
-model missing_outer_object_guard_bug {
-    const GUARD_OUTER_OBJECT = false;
+model missing_object_guard_bug {
+    const CHECK_OBJECT_BEFORE_SWITCH = false;
+    const CHECK_IN_BEFORE_UNDEF_TAG = true;
     const REQUIRE_DISJOINT_TAGS = true;
-    const CHECK_KEY_IN_FOR_NULL_TAG = true;
-    const REQUIRE_NON_MUTATING_TAG = true;
+    const CHECK_NON_MUTATING_TAG = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_crash_on_non_object];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
-model overlapping_tags_switch_bug {
-    const GUARD_OUTER_OBJECT = true;
+model missing_in_undef_tag_bug {
+    const CHECK_OBJECT_BEFORE_SWITCH = true;
+    const CHECK_IN_BEFORE_UNDEF_TAG = false;
+    const REQUIRE_DISJOINT_TAGS = true;
+    const CHECK_NON_MUTATING_TAG = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
+    deadlock = false;
+    expect = invariant;
+}
+
+model overlapping_tag_shadow_bug {
+    const CHECK_OBJECT_BEFORE_SWITCH = true;
+    const CHECK_IN_BEFORE_UNDEF_TAG = true;
     const REQUIRE_DISJOINT_TAGS = false;
-    const CHECK_KEY_IN_FOR_NULL_TAG = true;
-    const REQUIRE_NON_MUTATING_TAG = true;
+    const CHECK_NON_MUTATING_TAG = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_shadow_overlapping_tags];
-    deadlock = false;
-    expect = invariant;
-}
-
-model missing_null_key_guard_bug {
-    const GUARD_OUTER_OBJECT = true;
-    const REQUIRE_DISJOINT_TAGS = true;
-    const CHECK_KEY_IN_FOR_NULL_TAG = false;
-    const REQUIRE_NON_MUTATING_TAG = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::never_misclassify_missing_null_tag];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
 model skip_mutating_tag_bug {
-    const GUARD_OUTER_OBJECT = true;
+    const CHECK_OBJECT_BEFORE_SWITCH = true;
+    const CHECK_IN_BEFORE_UNDEF_TAG = true;
     const REQUIRE_DISJOINT_TAGS = true;
-    const CHECK_KEY_IN_FOR_NULL_TAG = true;
-    const REQUIRE_NON_MUTATING_TAG = false;
+    const CHECK_NON_MUTATING_TAG = false;
     init = State::init;
     next = State::next;
-    invariants = [State::never_skip_tag_mutation];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

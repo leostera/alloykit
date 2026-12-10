@@ -191,4 +191,42 @@ theorem method_partition_first_match_equiv (reqM : Method) (reqP : Path) :
       | true => rfl
       | false => exact method_partition_first_match_equiv reqM reqP rest
 
+/-! ## Adversarial Non-Vacuity Witnesses & Necessity Counterexamples -/
+
+/-- Non-vacuity witness: on a multi-method route table `[POST /items -> 1, GET /items -> 2]`
+    with a `HEAD /items` request, `dispatchMethodPartitioned` selects handler `2` (matching
+    Hono's GET-matches-HEAD rule) identically to `dispatchMethodLinear`. -/
+example :
+    let routes : List MethodRoute := [
+      { method := .POST, path := 10, handler := 1 },
+      { method := .GET,  path := 10, handler := 2 }
+    ]
+    dispatchMethodPartitioned .HEAD 10 routes = some 2 ∧
+    dispatchMethodPartitioned .HEAD 10 routes = dispatchMethodLinear .HEAD 10 routes := by
+  decide
+
+/-- Necessity counterexample: if a buggy router puts an `ALL` wildcard route into a
+    separate bucket checked AFTER exact-method routes, an earlier `ALL` auth guard
+    is bypassed by a later `GET` route! -/
+def evalAllLinear (reqM : Method) (reqP : Path) :
+    List (Option Method × Path × HandlerId) → Option HandlerId
+  | [] => none
+  | (om, p, h) :: rest =>
+    let mOk := match om with | none => true | some m => methodMatches m reqM
+    if mOk && p == reqP then some h else evalAllLinear reqM reqP rest
+
+def evalAllBuggyBucketed (reqM : Method) (reqP : Path)
+    (routes : List (Option Method × Path × HandlerId)) : Option HandlerId :=
+  let exact := routes.filter (fun r => match r.1 with | some m => methodMatches m reqM | none => false)
+  let wild  := routes.filter (fun r => r.1.isNone)
+  match (exact.find? (fun r => r.2.1 == reqP)) with
+  | some r => some r.2.2
+  | none => (wild.find? (fun r => r.2.1 == reqP)).map (·.2.2)
+
+theorem method_partition_unsound_when_all_route_precedes_get :
+    ∃ (routes : List (Option Method × Path × HandlerId)) (reqM : Method) (reqP : Path),
+      evalAllBuggyBucketed reqM reqP routes ≠ evalAllLinear reqM reqP routes := by
+  refine ⟨[(none, 42, 1), (some .GET, 42, 2)], .GET, 42, ?_⟩
+  decide
+
 end AlloyKit.HonoRouting

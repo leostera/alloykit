@@ -124,7 +124,7 @@
 {\small\textbf{\color{accentBlue}Abstract.}\enspace
 Modern TypeScript applications rely heavily on expressive declarative libraries---algebraic effect systems (\code{Effect}), schema validators (\code{Zod}, \code{Valibot}, \code{ArkType}, \code{Yup}, \code{Effect Schema}), HTTP and RPC routers (\code{Hono}, \code{tRPC}), typed SQL builders (\code{Drizzle ORM}), and hierarchical statecharts (\code{XState}). Although these libraries offer strong static types and ergonomic composition, they execute by constructing heap-allocated ASTs, fiber schedules, trie routers, and interpreter closures at runtime---paying a steep abstraction tax on every isolate boot and every request. On CSP-restricted edge runtimes such as Cloudflare \workerd{}, dynamic JIT compilation via \code{eval} or \code{new Function} is forbidden, leaving developers trapped between idiomatic abstractions and hand-written boilerplate.
 
-This technical report presents \ak{}, a modular bundle-time staging compiler for TypeScript that eliminates library and language abstraction overhead statically at build time without emitting \code{eval} or runtime code generation. \ak{} unites a shared compiler kernel (\pkg{core}) and a default plain-TypeScript optimizer (\pkg{ts}) with six composable library staging adapters (\pkg{effect}, \pkg{schema}, \pkg{hono}, \pkg{drizzle}, \pkg{xstate}, and \pkg{trpc}) across Vite, esbuild, and Bun. Soundness is anchored by a three-tier assurance discipline: \textbf{11 zero-\code{sorry} Lean~4.36.0 proof modules} (3,234 lines), \textbf{54 Spock bounded-model specifications} (182/182 positive and negative counterexample models), and \textbf{6,970 differential and upstream oracle checks} plus \textbf{2,850+} production Cloudflare Workflows Worker tests. Across all seven adapters benchmarked on Cloudflare \workerd{}, \ak{} shrinks minified library bundles by \textbf{2.2$\times$--154.1$\times$}, cuts per-isolate RSS by \textbf{8.9$\times$--804.3$\times$}, accelerates cold boot by up to \textbf{31.1$\times$}, and speeds up hot-path execution by up to \textbf{373.4$\times$} (and up to \textbf{125.9$\times$} on plain TypeScript) while guaranteeing deterministic fallback whenever dynamic runtime features are required.\par}
+This technical report presents \ak{}, a modular bundle-time staging compiler for TypeScript that eliminates library and language abstraction overhead statically at build time without emitting \code{eval} or runtime code generation. \ak{} unites a shared compiler kernel (\pkg{core}) and a default plain-TypeScript optimizer (\pkg{ts}) with six composable library staging adapters (\pkg{effect}, \pkg{schema}, \pkg{hono}, \pkg{drizzle}, \pkg{xstate}, and \pkg{trpc}) across Vite, esbuild, and Bun. Soundness is anchored by a three-tier assurance discipline: \textbf{11 zero-\code{sorry} Lean~4.36.0 proof modules} (3,695 lines, 92 theorems with non-vacuity witnesses and necessity counterexamples), \textbf{54 dual-semantics Spock specifications} (191/191 positive and negative counterexample models), and \textbf{6,970 differential and upstream oracle checks} plus \textbf{2,850+} production Cloudflare Workflows Worker tests. Across all seven adapters benchmarked on Cloudflare \workerd{}, \ak{} shrinks minified library bundles by \textbf{2.2$\times$--154.1$\times$}, cuts per-isolate RSS by \textbf{8.9$\times$--804.3$\times$}, accelerates cold boot by up to \textbf{31.1$\times$}, and speeds up hot-path execution by up to \textbf{373.4$\times$} (and up to \textbf{125.9$\times$} on plain TypeScript) while guaranteeing deterministic fallback whenever dynamic runtime features are required.\par}
 \vspace{0.35em}\noindent\rule{\linewidth}{0.6pt}
 \end{quote}
 
@@ -169,7 +169,7 @@ This technical report serves as the top-level architectural, formal, and empiric
   \item \textbf{Unified Staging Architecture (\S\ref{sec:arch}):} The \pkg{core} compiler kernel, \code{AlloyKitAdapter} protocol, lexical scope tracker, heritage-aware AST pruner, and zero-\code{eval} bundler plugins for Vite, esbuild, and Bun.
   \item \textbf{Default Plain-TypeScript Staging \& Audit Forensics (\S\ref{sec:ts}):} \pkg{ts}, covering guarded array pipeline deforestation, immutable \code{const} propagation, call-by-value inlining, and membership hoisting---together with two formal soundness audits (\textbf{15} \pkg{ts} soundness bugs across destructuring, shadowing, CBV inlining, sparse arrays, and alias escape) and a cross-adapter adversarial bug hunt (\textbf{51} parity, soundness, and security fixes across all six adapters).
   \item \textbf{Six Production Library Staging Adapters (\S\ref{sec:adapters}):} Complete technical overview of \pkg{effect}, \pkg{schema} (Zod, Valibot, ArkType, Yup, plus Effect Schema~v4), \pkg{hono}, \pkg{drizzle}, \pkg{xstate}, and \pkg{trpc}.
-  \item \textbf{Mechanized Verification Suite (\S\ref{sec:formal}):} \textbf{11 Lean~4.36.0 modules} (3,234 lines, 0 \code{sorry}, 0 \code{axiom}), \textbf{54 Spock specs} (182/182 models passing in 0.42\,s), \textbf{6,970 differential and upstream oracle checks} plus \textbf{2,850+} production Cloudflare Workflows tests (22 Vite~8 Workers), \textbf{163/163} \code{mcpfs-server} tests, \textbf{12/12} KeystoneDB \workerd{} tests, and 0 Semguard errors across 105 Datalog rules.
+  \item \textbf{Mechanized Verification Suite (\S\ref{sec:formal}):} \textbf{11 Lean~4.36.0 modules} (3,695 lines, 92 theorems + 11 non-vacuity witnesses, 0 \code{sorry}, 0 \code{axiom}, 0 \code{native\_decide}), \textbf{54 dual-semantics Spock specs} (191/191 models passing in 0.98\,s), \textbf{6,970 differential and upstream oracle checks} plus \textbf{2,850+} production Cloudflare Workflows tests (22 Vite~8 Workers), \textbf{163/163} \code{mcpfs-server} tests, \textbf{12/12} KeystoneDB \workerd{} tests, and 0 Semguard errors across 105 Datalog rules.
   \item \textbf{End-to-End \workerd{} Empirical Evaluation (\S\ref{sec:eval}):} Five-metric evaluation (minified/gzip bundle size, hot latency, isolate RSS, cold boot, and parity) across all seven adapters---including all four \pkg{schema} frontends (Zod~v4, Valibot~v1, ArkType~v2, Yup~v1) and plain TypeScript (\pkg{ts})---on Cloudflare \workerd{} (V8), supplemented by multi-runtime validation on Node.js~v26 and Bun~1.4.5.
 \end{enumerate}
 
@@ -329,10 +329,10 @@ A follow-up audit (\emph{Formal Audit~\#2}) against Waves~3--5 of \pkg{ts} uncov
 \toprule
 \textbf{Adapter} & \textbf{Upstream Target} & \textbf{Staged Output \& Key Optimizations} & \textbf{Lean~4 Module(s)} & \textbf{Spock} \\
 \midrule
-\code{\scriptsize @alloykit/ts} & Plain TypeScript & Deforested loops, const lattice, CBV inline, \code{Set} hoist & \code{\scriptsize TsFusion}, \code{\scriptsize TsSoundness} & 17 specs (48~mod.) \\
-\code{\scriptsize @alloykit/effect} & \code{\scriptsize effect@4.2.1} & Direct sync/async, CPS \code{Effect.gen}, LIFO \code{Scope}, memoized \code{Layer} & \code{\scriptsize EffectLowering}, \code{\scriptsize ScopedAndLayers}, \code{\scriptsize CpsGeneratorErasure} & 5 specs (13~mod.) \\
-\code{\scriptsize @alloykit/schema} & Zod, Valibot, ArkType, Yup, Effect Schema & Unified schema IR $\to$ deduplicated zero-\code{eval} parsers \& JSON stringifiers & \code{\scriptsize SchemaElision}, \code{\scriptsize SchemaMultiFrontend} & 10 specs (45~mod.) \\
-\code{\scriptsize @alloykit/hono} & \code{\scriptsize hono@5.0.0} & Flat static/parametric router, scalarized \code{Context}, Hono$\bowtie$Effect$\bowtie$Drizzle & \code{\scriptsize HonoRouting} & 3 specs (8~mod.) \\
+\code{\scriptsize @alloykit/ts} & Plain TypeScript & Deforested loops, const lattice, CBV inline, \code{Set} hoist & \code{\scriptsize TsFusion}, \code{\scriptsize TsSoundness} & 17 specs (57~mod.) \\
+\code{\scriptsize @alloykit/effect} & \code{\scriptsize effect@4.2.1} & Direct sync/async, CPS \code{Effect.gen}, LIFO \code{Scope}, memoized \code{Layer} & \code{\scriptsize EffectLowering}, \code{\scriptsize ScopedAndLayers}, \code{\scriptsize CpsGeneratorErasure} & 5 specs (14~mod.) \\
+\code{\scriptsize @alloykit/schema} & Zod, Valibot, ArkType, Yup, Effect Schema & Unified schema IR $\to$ deduplicated zero-\code{eval} parsers \& JSON stringifiers & \code{\scriptsize SchemaElision}, \code{\scriptsize SchemaMultiFrontend} & 10 specs (43~mod.) \\
+\code{\scriptsize @alloykit/hono} & \code{\scriptsize hono@5.0.0} & Flat static/parametric router, scalarized \code{Context}, Hono$\bowtie$Effect$\bowtie$Drizzle & \code{\scriptsize HonoRouting} & 3 specs (9~mod.) \\
 \code{\scriptsize @alloykit/drizzle} & \code{\scriptsize drizzle-orm@0.45.4} & Pre-compiled SQLite/D1/PG SQL templates + monomorphic row hydration & \code{\scriptsize DrizzleSql} & 6 specs (23~mod.) \\
 \code{\scriptsize @alloykit/xstate} & \code{\scriptsize xstate@5.33.5} & Flat integer-tagged \code{switch} FSM, LCA exit/entry, guard short-circuit & \code{\scriptsize XStateFsm} & 6 specs (26~mod.) \\
 \code{\scriptsize @alloykit/trpc} & \code{\scriptsize @trpc/server@11.36.9} & Flattened \code{switch (path)} dispatch, staged middleware ctx chain, batch HTTP & \code{\scriptsize TrpcRouting} & 6 specs (17~mod.) \\
@@ -420,11 +420,11 @@ Bundle-time staging compilers fail silently when an optimization violates a subt
 ]
   \node[tier, fill=accentBlue!12, minimum width=7.2cm] (t1) {%
     \textbf{\color{accentBlue}Tier 1: Mechanized Proofs (Lean 4.36.0)}\\[2pt]
-    \footnotesize 11 modules $\cdot$ 3,234 LOC $\cdot$ \textbf{0 \code{sorry}} $\cdot$ \textbf{0 \code{axiom}} $\cdot$ \code{lake build} (26 jobs)
+    \footnotesize 11 modules $\cdot$ 3,695 LOC $\cdot$ 92 theorems + 11 witnesses $\cdot$ \textbf{0 \code{sorry}} $\cdot$ \code{lake build} (26 jobs)
   };
   \node[tier, fill=accentTeal!10, draw=accentTeal, minimum width=9.6cm, below=0.45cm of t1] (t2) {%
-    \textbf{\color{accentTeal}Tier 2: Bounded Model Checking (Spock)}\\[2pt]
-    \footnotesize 54 specifications $\cdot$ \textbf{182/182 models passing} (0.42\,s) $\cdot$ Positive \code{fixed} + Negative \code{expect = invariant;}
+    \textbf{\color{accentTeal}Tier 2: Dual-Semantics Bounded Model Checking (Spock)}\\[2pt]
+    \footnotesize 54 specifications $\cdot$ \textbf{191/191 models passing} (0.98\,s) $\cdot$ \code{obs\_equiv} + Negative \code{expect = invariant;}
   };
   \node[tier, fill=accentAmber!10, draw=accentAmber, minimum width=12.0cm, below=0.45cm of t2] (t3) {%
     \textbf{\color{accentAmber}Tier 3: Differential \& Upstream Oracle Corpus}\\[2pt]
@@ -436,59 +436,59 @@ Bundle-time staging compilers fail silently when an optimization violates a subt
 \label{fig:verification-pyramid}
 \end{figure}
 
-\subsection{Tier 1: Mechanized Lean~4.36.0 Proofs (11 Modules, 3,234 LOC, 0 \code{sorry})}
+\subsection{Tier 1: Mechanized Lean~4.36.0 Proofs (11 Modules, 3,695 LOC, 92 Theorems, 0 \code{sorry})}
 
-All eleven Lean~4.36.0 modules reside under \fpath{formal/AlloyKit/}, are unified under \fpath{formal/AlloyKit.lean}, and compile cleanly under \code{lake build} (26 jobs) with \textbf{zero \code{sorry}} and \textbf{zero custom \code{axiom}}. \Cref{tab:lean-suite} catalogs every module and its headline theorems.
+All eleven Lean~4.36.0 modules reside under \fpath{formal/AlloyKit/}, are unified under \fpath{formal/AlloyKit.lean}, and compile cleanly under \code{lake build} (26 jobs) with \textbf{zero \code{sorry}}, \textbf{zero custom \code{axiom}}, and \textbf{zero \code{native\_decide}}. To eliminate vacuous proofs, every module pairs its positive preservation theorems with both concrete \emph{non-vacuity witness \code{example}s} (demonstrating satisfiable hypotheses on inputs that genuinely transform) and \emph{necessity counterexample theorems} ($\exists x,\, \neg\mathrm{Guard}(x) \land \mathrm{evalBuggy}(x) \neq \mathrm{evalNative}(x)$). \Cref{tab:lean-suite} catalogs every module and its headline theorems.
 
 \begin{table}[t]
 \centering
-\caption{Complete inventory of \ak{}'s Lean~4.36.0 mechanized proof suite (\fpath{formal/AlloyKit/*.lean}, 3,234 total lines, 0 \code{sorry}, 0 \code{axiom}).}
+\caption{Complete inventory of \ak{}'s Lean~4.36.0 mechanized proof suite (\fpath{formal/AlloyKit/*.lean}, 3,695 total lines, 92 theorems + 11 non-vacuity witnesses, 0 \code{sorry}, 0 \code{axiom}).}
 \label{tab:lean-suite}
 \footnotesize
 \begin{tabularx}{\textwidth}{@{}l r L@{}}
 \toprule
-\textbf{Lean 4 Module} & \textbf{LOC} & \textbf{Key Mechanized Theorems} \\
+\textbf{Lean 4 Module} & \textbf{LOC} & \textbf{Key Mechanized Theorems \& Necessity Counterexamples} \\
 \midrule
-\code{EffectLowering.lean} & 412 & Sync/async channel bisimulation, \code{Fail}/\code{Die} separation, capability monotonicity, fallback soundness \\
-\code{ScopedAndLayers.lean} & 304 & Lexical \code{Scope} LIFO finalizer ordering, defect-safe finalizer composition, diamond \code{Layer} single-build memoization \\
-\code{CpsGeneratorErasure.lean} & 158 & CPS \code{Effect.gen} erasure equivalence, eager-vs.-lazy evaluation preservation, early-return join-point soundness \\
-\code{SchemaElision.lean} & 153 & Zero-\code{eval} validator equivalence, fast-path primitive/object rejection parity, error-path preservation \\
-\code{SchemaMultiFrontend.lean} & 377 & \code{monomorphic\_literal\_sound}, \code{strict\_object\_extra\_key\_sound}, \code{poly/wrapped\_helper\_specialization}, \code{exact\_optional}, \code{closed\_fn\_inlining}, \code{pipe\_chained\_schema\_assoc}, \code{to\_number}, \code{shared\_subvalidator\_dedup\_equiv} \\
-\code{HonoRouting.lean} & 194 & Static route dispatch equivalence, parametric extraction parity, middleware onion unwinding, \code{method\_partition\_first\_match\_equiv} \\
-\code{TsFusion.lean} & 106 & Guarded \code{Array.isArray} filter/map/reduce deforestation equivalence, callback purity ordering \\
-\code{TsSoundness.lean} & 386 & \code{sparse\_map\_join\_equiv}, \code{cbv\_eager\_bind}, \code{primitive\_spread\_invariant}, \code{static\_map\_lookup\_last\_wins}, \code{filter\_first/take\_k/count}, \code{prototype\_safe\_obj\_lookup}, \code{object\_entries\_zero\_tuple\_fusion}, \code{destructure\_scalarize}, \code{global\_fold\_respects\_toplevel\_shadow} \\
-\code{DrizzleSql.lean} & 482 & \code{select\_staging\_preserves\_sql\_and\_params}, \code{pg\_placeholder\_numbering\_bijection}, \code{sql\_injection\_noninterference}, \code{static\_projection\_equiv}, \code{left\_join\_all\_null\_collapses} \\
-\code{TrpcRouting.lean} & 300 & \code{flatten\_router\_equiv\_tree} (last-writer-wins \code{mergeRouters}), \code{execChain\_append}, \code{middleware\_compose\_assoc}, \code{middleware\_error\_short\_circuits}, \code{hoisted\_once\_preserves\_state\_across\_requests} \\
-\code{XStateFsm.lean} & 362 & \code{flat\_switch\_trace\_bisimulation}, \code{prune\_unconditional\_sound}, \code{exit\_transition\_entry\_order}, \code{final\_state\_absorbing}, \code{reentrant\_fifo\_queue\_order} \\
+\code{EffectLowering.lean} & 433 & Sync/async channel bisimulation, \code{Fail}/\code{Die} separation, capability monotonicity, \code{eliding\_catch\_on\_failing\_effect\_diverges} \\
+\code{ScopedAndLayers.lean} & 336 & Lexical \code{Scope} LIFO finalizers, diamond \code{Layer} single-build memoization, \code{unmemoized\_diamond\_builds\_shared\_layer\_twice} \\
+\code{CpsGeneratorErasure.lean} & 188 & CPS \code{Effect.gen} erasure bisimulation, early-return join points, \code{buggy\_cps\_running\_join\_after\_early\_return\_diverges} \\
+\code{SchemaElision.lean} & 173 & Zero-\code{eval} validator equivalence, key-check elision, \code{buggy\_key\_elision\_on\_undef\_accepting\_schema\_diverges} \\
+\code{SchemaMultiFrontend.lean} & 421 & \code{monomorphic\_literal\_sound}, \code{poly/wrapped\_helper\_specialization}, \code{exact\_optional}, \code{closed\_fn\_inlining}, \code{pipe\_chained\_schema\_assoc}, \code{shared\_subvalidator\_dedup\_equiv}, + 2 necessity counterexamples \\
+\code{HonoRouting.lean} & 232 & Static switch equivalence, middleware onion unwinding, \code{method\_partition\_first\_match\_equiv}, \code{method\_partition\_unsound\_when\_all\_route\_precedes\_get} \\
+\code{TsFusion.lean} & 162 & Guarded \code{Array.isArray} filter/map/reduce deforestation equivalence, \code{impure\_callback\_fusion\_reorders\_side\_effects} \\
+\code{TsSoundness.lean} & 508 & \code{sparse\_map\_join\_equiv}, \code{cbv\_eager\_bind}, \code{primitive\_spread\_invariant}, \code{filter\_first/take/count}, \code{object\_entries\_fusion}, \code{destructure\_scalarize}, \code{global\_fold\_toplevel\_shadow}, + 5 necessity counterexamples \\
+\code{DrizzleSql.lean} & 505 & \code{select\_staging\_preserves\_sql\_and\_params}, \code{pg\_placeholder\_bijection}, \code{sql\_injection\_noninterference}, \code{left\_join\_all\_null\_collapses}, \code{naive\_sql\_interpolation\_violates\_noninterference} \\
+\code{TrpcRouting.lean} & 329 & \code{flatten\_router\_equiv\_tree} (last-writer-wins \code{mergeRouters}), \code{execChain\_append}, \code{middleware\_error\_short\_circuits}, \code{per\_request\_factory\_reinit\_loses\_state} \\
+\code{XStateFsm.lean} & 408 & \code{flat\_switch\_trace\_bisimulation}, \code{prune\_unconditional\_sound}, \code{exit\_transition\_entry\_order}, \code{reentrant\_fifo\_queue\_order}, \code{lifo\_reentrant\_queue\_diverges\_from\_fifo} \\
 \midrule
-\textbf{Total (11 modules)} & \textbf{3,234} & \textbf{100\% verified by Lean~4.36.0 kernel (\code{lake build}, 26 jobs, 0 \code{sorry})} \\
+\textbf{Total (11 modules)} & \textbf{3,695} & \textbf{92 theorems + 11 witnesses verified by Lean~4.36.0 kernel (\code{lake build}, 26 jobs, 0 \code{sorry})} \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-\subsection{Tier 2: Spock Bounded-Model Specifications (54 Specs, 182/182 Models)}
+\subsection{Tier 2: Dual-Semantics Spock Specifications (54 Specs, 191/191 Models)}
 
-Every Spock specification under \fpath{specs/*.spock} models the protocol state machine of an optimization and enforces a strict \textbf{dual-model discipline}: each file defines both a passing \code{fixed} model (verifying all safety invariants across all reachable states) and one or more negative bug models annotated with \code{expect = invariant;} (proving that removing any single soundness guard produces a concrete invariant-violating counterexample). Running \code{spock test specs/} exhaustively checks all \textbf{182 models across 54 specifications in 0.42 seconds} (\Cref{tab:spock-suite}).
+Every Spock specification under \fpath{specs/*.spock} models concrete native and compiled execution semantics over finite data (route tables, mutable heaps, sparse arrays, lexical scopes, schema registries, SQL rows, and FSM graphs) and enforces an \textbf{adversarial dual-model discipline}: each file defines a passing \code{fixed} model asserting observational equivalence (\code{obs\_equiv}) plus optimization-firing reachability, alongside negative bug models (\code{expect = invariant;}) where disabling a soundness guard causes simulated compiled execution to genuinely diverge from simulated native execution. Running \code{spock test specs/} exhaustively checks all \textbf{191 models across 54 specifications in 0.98 seconds} (\Cref{tab:spock-suite}).
 
 \begin{table}[t]
 \centering
-\caption{Summary of \ak{}'s 54 Spock specifications (182/182 passing models in 0.42\,s). Every spec includes both a passing \code{fixed} model and negative \code{expect = invariant;} counterexample models.}
+\caption{Summary of \ak{}'s 54 dual-semantics Spock specifications (191/191 passing models in 0.98\,s). Every spec includes both a passing \code{fixed} model and negative \code{expect = invariant;} counterexample models.}
 \label{tab:spock-suite}
 \footnotesize
 \begin{tabularx}{\textwidth}{@{}l c L@{}}
 \toprule
 \textbf{Subsystem} & \textbf{Specs / Models} & \textbf{Verified Protocol Invariants \& Counterexample Bug Models} \\
 \midrule
-\pkg{ts} & 17 / 48 & Pipeline fusion, sparse \code{findIndex}/\code{.map().join()} \& labelled \code{for..of}, switch collapse, lookup hoist aliasing, enum \& cross-file inlining, \code{Object.entries}/\code{fromEntries} proto \& join sep, inline size budgets, const/nested escape \& shallow spread, CBV inlining \& capture, destructuring order/proto/defaults, top-level global shadowing \\
-\pkg{schema} & 10 / 45 & Multi-frontend parity, monomorphic key elision, polymorphic \& wrapped schema-param helper specialization, pure closed-fn AOT inlining, \code{SharedEmitRegistry} recursive sub-validator deduplication, discriminated union hints, error unwind \& lazy stack, transform TDZ/nested, \code{TaggedError} yieldability \\
+\pkg{ts} & 17 / 57 & Pipeline fusion, sparse \code{findIndex}/\code{.map().join()} \& labelled \code{for..of}, switch collapse, lookup hoist aliasing, enum \& cross-file inlining, \code{Object.entries}/\code{fromEntries} proto \& join sep, inline size budgets, const/nested escape \& shallow spread, CBV inlining \& capture, destructuring order/proto/defaults, top-level global shadowing \\
+\pkg{schema} & 10 / 43 & Multi-frontend parity, monomorphic key elision, polymorphic \& wrapped schema-param helper specialization, pure closed-fn AOT inlining, \code{SharedEmitRegistry} recursive sub-validator deduplication, discriminated union hints, error unwind \& lazy stack, transform TDZ/nested, \code{TaggedError} yieldability \\
 \pkg{xstate} & 6 / 26 & Transition exit/entry order, SCXML LCA domain \& \code{reenter}, \code{always}/\code{onDone} microstep drain, re-entrant \code{onDone}, wildcard \code{"*"} precedence \& dynamic callables/escape \\
 \pkg{drizzle} & 6 / 23 & Parameter binding \& SQL-injection noninterference, insert defaults \& dialect placeholders, join projection \& outer-join runtime-\code{undefined} hydration, scope/ctor soundness, prepared statement cache \& codecs \\
 \pkg{trpc} & 6 / 17 & Middleware \code{ctx} augmentation, batch raw-input memoization \& 207 Multi-Status, escape/type-only export stripping, last-writer-wins \code{mergeRouters}, factory hoist-once, scope shadowing \& mutation \\
-\pkg{effect} & 5 / 13 & Channel unwinding (\code{Fail}/\code{Die}), diamond \code{Layer} memoization, LIFO \code{Scope} finalizers, cross-file private capture, CPS \code{Effect.gen} join points \\
-\pkg{hono} & 3 / 8 & Middleware onion error unwinding, middleware-free method-grouped fast-path dispatch, cross-file sub-router escape soundness \\
+\pkg{effect} & 5 / 14 & Channel unwinding (\code{Fail}/\code{Die}), diamond \code{Layer} memoization, LIFO \code{Scope} finalizers, cross-file private capture, CPS \code{Effect.gen} join points \\
+\pkg{hono} & 3 / 9 & Middleware onion error unwinding, middleware-free method-grouped fast-path dispatch, cross-file sub-router escape soundness \\
 \pkg{core} & 1 / 2 & Heritage-aware AST pruning (\code{heritage\_skip\_bug} never prunes live base class) \\
 \midrule
-\textbf{Total} & \textbf{54 / 182} & \textbf{182 passed, 0 failed across all 8 subsystems (0.42\,s total wall time)} \\
+\textbf{Total} & \textbf{54 / 191} & \textbf{191 passed, 0 failed across all 8 subsystems (0.98\,s total wall time)} \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -498,7 +498,7 @@ Every Spock specification under \fpath{specs/*.spock} models the protocol state 
 Formal models prove the design; differential oracles test the TypeScript compiler implementation against unmodified upstream libraries on real V8 and JavaScriptCore runtimes:
 \begin{itemize}
   \item \textbf{Local Equivalence \& Fuzz Suites (9 test files, 61 tests, 2,218 assertions):} Differential oracles for \pkg{effect} (including 250 adversarial Worker payloads and 800 randomized parameterized sync/async executions), \pkg{schema}, \pkg{hono}, \pkg{drizzle} (live \code{bun:sqlite}, D1 bindings, Postgres dialect, and Hono $\bowtie$ Drizzle fusion), \pkg{xstate} (including 300-event randomized hierarchical fuzzing), \pkg{trpc} (HTTP, batching, middleware, errors), and \pkg{ts}---augmented by \textbf{51} cross-adapter adversarial bug-hunt regression checks and \textbf{15} formal-audit regressions.
-  \item \textbf{Production Worker Integration (Cloudflare Workflows, KeystoneDB \& \code{mcpfs-server}):} Zero-config \code{alloykit()} passes \textbf{2,850+} real Cloudflare Workflows Norns/\workerd{} tests across \textbf{22} Vite~8 Workers (0 regressions), \textbf{12/12} KeystoneDB \workerd{} tests (\textbf{2.34$\times$} faster \code{POST /keystone/acme/put}, \textbf{$-14.9\%$} gzip bundle, \textbf{$-69.2\%$} raw / \textbf{$-41.3\%$} gzip emitted validator size via \code{SharedEmitRegistry} and batched slice evaluation), and \textbf{163/163} \code{mcpfs-server} tests (\textbf{6.9$\times$} faster Vite build; Zod parsers \textbf{2.85$\times$--9.31$\times$} faster).
+  \item \textbf{Production Worker Integration (Cloudflare Workflows, KeystoneDB \& \code{mcpfs-server}):} Zero-config \code{alloykit()} passes \textbf{2,850+} real Cloudflare Workflows Norns/\workerd{} tests across \textbf{22} Vite~8 Workers (0 regressions), \textbf{12/12} KeystoneDB \workerd{} tests (every route faster: \textbf{2.26$\times$} \code{POST /keystone/acme/put}, \textbf{1.62$\times$} 404, \textbf{1.26$\times$} 400, \textbf{1.15$\times$} \code{/health}; \textbf{$-15.5\%$} gzip bundle; \textbf{427\,ms} Vite build, \textbf{9.3$\times$} faster via \code{SharedEmitRegistry} and batched slice evaluation), and \textbf{163/163} \code{mcpfs-server} tests (\textbf{6.9$\times$} faster Vite build; Zod parsers \textbf{2.85$\times$--9.31$\times$} faster).
   \item \textbf{Upstream \code{Effect-TS/effect@4.2.1} Oracle:} 30 upstream Vitest suites (\textbf{1,379/1,379} tests passing, 0 regressions).
   \item \textbf{Third-Party Effect v4 Ecosystem Oracle:} Real-world libraries compiled end-to-end---\code{effect-machine} (1,955), \code{effetch} (744), and \code{effect-local} (55)---\textbf{2,754/2,754} passing, 0 regressions.
   \item \textbf{Upstream \code{honojs/hono@5.0.0} Oracle:} 19 upstream suites (\textbf{619/619} passing, 202 apps AOT-compiled, 0 regressions).

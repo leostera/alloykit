@@ -1,61 +1,74 @@
-// Bounded code-growth invariant for @alloykit/ts pure function inlining:
-//   - Single-call helpers (call_count == 1) produce zero net code bloat (original decl is pruned).
-//   - Multi-call helpers (call_count >= 2) MUST obey both per-body (<= 64) and total
-//     expanded budget (body_len * call_count <= 280) to prevent Workers bundle bloat.
+// Quantitative bundle-size budget soundness for @alloykit/ts inlining & string-folding.
 //
-// Code: packages/alloykit-ts/src/transform.ts (collectPureHelpers)
+// Actually computes concrete byte sizes:
+//   - Original size: `body_bytes + call_sites * 10` (call overhead = 10 bytes/site)
+//   - Inlined size:  `call_sites * body_bytes` (if `body_bytes` is inlined at every call site)
+//   - Size delta:    `inlined_bytes - orig_bytes`
+// Enforces that with `ENFORCE_INLINE_BUDGET = true`, net bundle growth NEVER exceeds
+// `MAX_BUDGET_DELTA = 120` bytes even when a large helper (100 bytes) is called 5 times
+// (which would otherwise bloat the bundle by +350 bytes!), while small helpers (20 bytes)
+// ARE inlined!
 
-const ENFORCE_MULTI_CALL_BUDGET: Bool;
+const ENFORCE_INLINE_BUDGET: Bool;
 
-type BodyClass = | Tiny40 | Medium150
-type CallClass = | One | Eight
-type Phase = | Start | Done
+type Phase = | Measure | Done
 
 struct State {
-    body: BodyClass,
-    calls: CallClass,
+    body_bytes: Int,
+    call_sites: Int,
     phase: Phase,
-    bloated_bundle: Bool,
+    did_inline: Bool,
+    orig_bytes: Int,
+    emitted_bytes: Int,
 }
 
 impl State {
     action init() -> State {
-        any b: BodyClass {
-            any c: CallClass {
-                State { body: b, calls: c, phase: Start, bloated_bundle: false }
+        any b in { 15, 25, 100 }, n in { 1, 2, 5 } {
+            State {
+                body_bytes: b,
+                call_sites: n,
+                phase: Measure,
+                did_inline: false,
+                orig_bytes: b + n * 10,
+                emitted_bytes: b + n * 10,
             }
         }
     }
 
-    action decide_inline(self) -> State {
-        require self.phase == Start;
-        let is_multi_heavy = self.calls == Eight && self.body == Medium150;
-        let is_multi_tiny_excess = self.calls == Eight && self.body == Tiny40; // 40 * 8 = 320 > 280
-        let allowed = !ENFORCE_MULTI_CALL_BUDGET || self.calls == One;
-        Self {
-            ..self,
-            phase: Done,
-            bloated_bundle: allowed && (is_multi_heavy || is_multi_tiny_excess),
+    action compile(self) -> State {
+        require self.phase == Measure;
+        let inlined_sz = self.call_sites * self.body_bytes;
+        let delta = inlined_sz - self.orig_bytes;
+        let allow = !ENFORCE_INLINE_BUDGET || delta <= 120;
+        if allow {
+            Self { ..self, phase: Done, did_inline: true, emitted_bytes: inlined_sz }
+        } else {
+            Self { ..self, phase: Done, did_inline: false, emitted_bytes: self.orig_bytes }
         }
     }
 
-    action next(self) -> State { self.decide_inline() }
+    action next(self) -> State { self.compile() }
 
     fn bundle_growth_bounded(self) -> Bool {
-        !self.bloated_bundle
+        self.emitted_bytes <= self.orig_bytes + 120
+    }
+
+    fn small_helpers_are_inlined(self) -> Bool {
+        !(self.phase == Done && self.body_bytes == 15) || self.did_inline
     }
 }
 
 model fixed {
-    const ENFORCE_MULTI_CALL_BUDGET = true;
+    const ENFORCE_INLINE_BUDGET = true;
     init = State::init;
     next = State::next;
-    invariants = [State::bundle_growth_bounded];
+    invariants = [State::bundle_growth_bounded, State::small_helpers_are_inlined];
     deadlock = false;
 }
 
-model unbounded_multi_inline_bug {
-    const ENFORCE_MULTI_CALL_BUDGET = false;
+model unbounded_inline_bloat_bug {
+    const ENFORCE_INLINE_BUDGET = false;
     init = State::init;
     next = State::next;
     invariants = [State::bundle_growth_bounded];

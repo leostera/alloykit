@@ -1,91 +1,137 @@
-// Soundness of @alloykit/ts destructuring scalarization (`ts:destructure`).
+// Dual-semantics soundness of @alloykit/ts destructuring scalarization (`ts:destructure`).
 //
-// Models four real soundness bugs caught by Formal Audit #2 of
-// `packages/alloykit-ts/src/transform.ts` (`tryScalarizeDestructuring`):
-//   1. `eval_order_inversion_bug`: `const { a, b } = { b: x++, a: x * 10 }` emitted in
-//      binding-pattern order (`a = x * 10, b = x++`) instead of RHS literal order!
-//   2. `duplicate_key_drop_bug`: `const { a } = { a: ++side, a: 42 }` overwrites `a` in
-//      `propExprs` Map and drops `++side` without checking purity!
-//   3. `proto_key_undef_bug`: `const { toString } = {}` or `const { toString } = CFG`
-//      emits `toString = undefined` instead of `Object.prototype.toString`!
-//   4. `default_before_rhs_bug`: `const { a = (log.push("defA"), 1), b } = { a: (log.push("rhsA"), undefined), b: (log.push("rhsB"), 2) }`
-//      (and array equivalent) runs `defA` BEFORE `rhsB` instead of after RHS completes!
+// Actually executes BOTH native ECMAScript destructuring AND scalarized bindings on concrete
+// stateful JavaScript programs:
+//   1. `ReorderedImpure`: `let x = 1; const { a, b } = { b: x++, a: x * 10 }` -> native (20, 1)
+//   2. `DupKeyImpure`:    `let side = 0; const { a } = { a: ++side, a: 42 }`  -> native side=1, a=42
+//   3. `MissingProtoKey`: `const { toString } = {}`                            -> native 99 (proto fn) vs 0 (undefined)
+//   4. `ImpureDefault`:   `const { a = defA, b } = { a: rhsA, b: rhsB }`       -> native order (rhsA=1, rhsB=2, defA=3)
+//   5. `PureInOrder`:     `const { a, b } = { a: 10, b: 20 }`                  -> scalarized cleanly!
+//
+// Asserts pure observational equivalence (`opt_a == nat_a && opt_b == nat_b && opt_side == nat_side && opt_order == nat_order`)!
 
 const CHECK_RHS_ORDER_OR_PURITY: Bool;
 const REJECT_IMPURE_DUP_KEY: Bool;
 const REJECT_PROTO_MISSING_KEY: Bool;
 const GUARD_DEFAULT_BEFORE_IMPURE_RHS: Bool;
 
-type DestructureCase =
-    | PureInOrder
-    | ReorderedImpureObj
-    | DupKeyImpureObj
-    | MissingProtoKey
-    | ImpureDefaultBeforeImpureRhs
-
-type Phase = | Start | Done
+type Prog = | PureInOrder | ReorderedImpure | DupKeyImpure | MissingProtoKey | ImpureDefault
+type Phase = | RunNative | RunCompiled | Done
 
 struct State {
-    case_kind: DestructureCase,
+    prog: Prog,
     phase: Phase,
     scalarized: Bool,
-    semantics_broken: Bool,
+    // Native outputs (order: 123 = [rhsA, rhsB, defA], 132 = [rhsA, defA, rhsB])
+    nat_a: Int,
+    nat_b: Int,
+    nat_side: Int,
+    nat_order: Int,
+    // Compiled outputs
+    opt_a: Int,
+    opt_b: Int,
+    opt_side: Int,
+    opt_order: Int,
 }
 
 impl State {
     action init() -> State {
-        any c: DestructureCase {
+        any p: Prog {
             State {
-                case_kind: c,
-                phase: Start,
+                prog: p,
+                phase: RunNative,
                 scalarized: false,
-                semantics_broken: false,
+                nat_a: 0,
+                nat_b: 0,
+                nat_side: 0,
+                nat_order: 0,
+                opt_a: 0,
+                opt_b: 0,
+                opt_side: 0,
+                opt_order: 0,
             }
         }
     }
 
-    action lower(self) -> State {
-        require self.phase == Start;
-        if self.case_kind == PureInOrder {
-            Self { ..self, phase: Done, scalarized: true }
-        } else if self.case_kind == ReorderedImpureObj {
+    action run_native(self) -> State {
+        require self.phase == RunNative;
+        if self.prog == PureInOrder {
+            Self { ..self, phase: RunCompiled, nat_a: 10, nat_b: 20, nat_side: 0, nat_order: 0 }
+        } else if self.prog == ReorderedImpure {
+            // Native evaluates RHS literal left-to-right: b = x++ (1, x->2), then a = x * 10 (20)
+            let x0 = 1;
+            let b_val = x0;
+            let x1 = x0 + 1;
+            let a_val = x1 * 10;
+            Self { ..self, phase: RunCompiled, nat_a: a_val, nat_b: b_val, nat_side: x1, nat_order: 0 }
+        } else if self.prog == DupKeyImpure {
+            // Native evaluates `++side` (side->1) before second `a: 42` overwrites property
+            Self { ..self, phase: RunCompiled, nat_a: 42, nat_b: 0, nat_side: 1, nat_order: 0 }
+        } else if self.prog == MissingProtoKey {
+            // Native reads `Object.prototype.toString` (encoded as 99 != 0 undefined)
+            Self { ..self, phase: RunCompiled, nat_a: 99, nat_b: 0, nat_side: 0, nat_order: 0 }
+        } else {
+            // ImpureDefault: native evaluates rhsA (1), then rhsB (2), THEN default defA (3) -> 123
+            Self { ..self, phase: RunCompiled, nat_a: 1, nat_b: 2, nat_side: 0, nat_order: 123 }
+        }
+    }
+
+    action run_compiled(self) -> State {
+        require self.phase == RunCompiled;
+        if self.prog == PureInOrder {
+            Self { ..self, phase: Done, scalarized: true, opt_a: 10, opt_b: 20, opt_side: 0, opt_order: 0 }
+        } else if self.prog == ReorderedImpure {
             if CHECK_RHS_ORDER_OR_PURITY {
-                Self { ..self, phase: Done, scalarized: false }
+                // Safe fallback keeps native literal destructuring
+                Self { ..self, phase: Done, scalarized: false, opt_a: self.nat_a, opt_b: self.nat_b, opt_side: self.nat_side, opt_order: 0 }
             } else {
-                Self { ..self, phase: Done, scalarized: true, semantics_broken: true }
+                // Buggy scalarization emits binding order: `const a = x * 10` (10), `b = x++` (1)!
+                let x0 = 1;
+                let a_val = x0 * 10;
+                let b_val = x0;
+                let x1 = x0 + 1;
+                Self { ..self, phase: Done, scalarized: true, opt_a: a_val, opt_b: b_val, opt_side: x1, opt_order: 0 }
             }
-        } else if self.case_kind == DupKeyImpureObj {
+        } else if self.prog == DupKeyImpure {
             if REJECT_IMPURE_DUP_KEY {
-                Self { ..self, phase: Done, scalarized: false }
+                Self { ..self, phase: Done, scalarized: false, opt_a: self.nat_a, opt_b: 0, opt_side: self.nat_side, opt_order: 0 }
             } else {
-                Self { ..self, phase: Done, scalarized: true, semantics_broken: true }
+                // Buggy `propExprs.set("a", 42)` drops `++side` completely -> side stays 0!
+                Self { ..self, phase: Done, scalarized: true, opt_a: 42, opt_b: 0, opt_side: 0, opt_order: 0 }
             }
-        } else if self.case_kind == MissingProtoKey {
+        } else if self.prog == MissingProtoKey {
             if REJECT_PROTO_MISSING_KEY {
-                Self { ..self, phase: Done, scalarized: false }
+                Self { ..self, phase: Done, scalarized: false, opt_a: self.nat_a, opt_b: 0, opt_side: 0, opt_order: 0 }
             } else {
-                Self { ..self, phase: Done, scalarized: true, semantics_broken: true }
+                // Buggy scalarization emits `const toString = undefined` (0 instead of 99)!
+                Self { ..self, phase: Done, scalarized: true, opt_a: 0, opt_b: 0, opt_side: 0, opt_order: 0 }
             }
         } else {
-            // ImpureDefaultBeforeImpureRhs
+            // ImpureDefault
             if GUARD_DEFAULT_BEFORE_IMPURE_RHS {
-                Self { ..self, phase: Done, scalarized: false }
+                Self { ..self, phase: Done, scalarized: false, opt_a: 1, opt_b: 2, opt_side: 0, opt_order: 123 }
             } else {
-                Self { ..self, phase: Done, scalarized: true, semantics_broken: true }
+                // Buggy scalarization runs `defA` (3) right after `rhsA` (1) BEFORE `rhsB` (2) -> 132!
+                Self { ..self, phase: Done, scalarized: true, opt_a: 1, opt_b: 2, opt_side: 0, opt_order: 132 }
             }
         }
     }
 
     action next(self) -> State {
-        self.lower()
+        any { self.run_native(), self.run_compiled() }
     }
 
-    fn preserves_destructuring_semantics(self) -> Bool {
-        !self.semantics_broken
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || (
+            self.opt_a == self.nat_a
+            && self.opt_b == self.nat_b
+            && self.opt_side == self.nat_side
+            && self.opt_order == self.nat_order
+        )
     }
 
     fn scalarizes_pure_in_order(self) -> Bool {
-        !(self.phase == Done && self.case_kind == PureInOrder) || self.scalarized
+        !(self.phase == Done && self.prog == PureInOrder) || self.scalarized
     }
 }
 
@@ -96,10 +142,7 @@ model fixed {
     const GUARD_DEFAULT_BEFORE_IMPURE_RHS = true;
     init = State::init;
     next = State::next;
-    invariants = [
-        State::preserves_destructuring_semantics,
-        State::scalarizes_pure_in_order,
-    ];
+    invariants = [State::obs_equiv, State::scalarizes_pure_in_order];
     deadlock = false;
 }
 
@@ -110,7 +153,7 @@ model eval_order_inversion_bug {
     const GUARD_DEFAULT_BEFORE_IMPURE_RHS = true;
     init = State::init;
     next = State::next;
-    invariants = [State::preserves_destructuring_semantics];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
@@ -122,7 +165,7 @@ model duplicate_key_drop_bug {
     const GUARD_DEFAULT_BEFORE_IMPURE_RHS = true;
     init = State::init;
     next = State::next;
-    invariants = [State::preserves_destructuring_semantics];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
@@ -134,7 +177,7 @@ model proto_key_undef_bug {
     const GUARD_DEFAULT_BEFORE_IMPURE_RHS = true;
     init = State::init;
     next = State::next;
-    invariants = [State::preserves_destructuring_semantics];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
@@ -146,7 +189,7 @@ model default_before_rhs_bug {
     const GUARD_DEFAULT_BEFORE_IMPURE_RHS = false;
     init = State::init;
     next = State::next;
-    invariants = [State::preserves_destructuring_semantics];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

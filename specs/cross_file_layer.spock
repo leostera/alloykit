@@ -1,95 +1,127 @@
-// Soundness of cross-file Layer specialization (module-graph.ts):
-//   1. An exported Layer that captures an unexported module-private binding MUST
-//      NOT be inlined into an importing module (would produce ReferenceError).
-//   2. Layer.provideMerge exposes BOTH target and dep tags, while Layer.provide
-//      exposes only target tags.
+// Dual-semantics soundness of cross-file Layer specialization (`Layer.provide` / `provideMerge`).
 //
-// Code: packages/alloykit-effect/src/module-graph.ts (hasUnsafeFreeRefs),
-//       packages/alloykit-effect/src/ir.ts (layerProvidedTags).
+// Models Module A exporting `LiveLayer` (which may capture a private unexported const `secret = 42`
+// inside Module A) and Module B combining `LiveLayer` via `Layer.provide` or `Layer.provideMerge`.
+// Simulates BOTH native cross-module execution (where Module A's closure accesses `secret = 42`,
+// `provide` hides `Dep`, and `provideMerge` exposes `Dep`) AND compiled execution (where inlining
+// Module A's body into Module B fails with ReferenceError `-1` if `secret` is unexported!).
 
-const CHECK_FREE_REFS: Bool;
-const MERGE_EXPOSES_DEP: Bool;
+const GUARD_NO_PRIVATE_CAPTURE: Bool;
+const PROVIDE_HIDES_DEP: Bool;
 
-type OpKind = | Provide | ProvideMerge
-type Phase = | Start | Done
+type LayerOp = | Provide | ProvideMerge
+type Phase = | RunNative | CompileAndRun | Done
 
 struct State {
-    op: OpKind,
     captures_private: Bool,
+    op: LayerOp,
     phase: Phase,
+    // Native service map outputs (val: 42 = ok, -1 = ReferenceError)
+    nat_val: Int,
+    nat_exposes_dep: Bool,
+    // Compiled outputs
     inlined: Bool,
-    reference_error: Bool,
-    exposes_dep: Bool,
+    opt_val: Int,
+    opt_exposes_dep: Bool,
 }
 
 impl State {
     action init() -> State {
-        any op: OpKind {
-            any priv: Bool {
-                State {
-                    op: op,
-                    captures_private: priv,
-                    phase: Start,
-                    inlined: false,
-                    reference_error: false,
-                    exposes_dep: false,
-                }
+        any cap: Bool, op: LayerOp {
+            State {
+                captures_private: cap,
+                op: op,
+                phase: RunNative,
+                nat_val: 0,
+                nat_exposes_dep: false,
+                inlined: false,
+                opt_val: 0,
+                opt_exposes_dep: false,
             }
         }
     }
 
-    action specialize(self) -> State {
-        require self.phase == Start;
-        if self.captures_private && CHECK_FREE_REFS {
-            Self { ..self, phase: Done, inlined: false, reference_error: false, exposes_dep: false }
-        } else {
-            let exp_dep = if self.op == ProvideMerge { MERGE_EXPOSES_DEP } else { false };
+    action run_native(self) -> State {
+        require self.phase == RunNative;
+        // Native Module A always resolves its own private closure `secret = 42`.
+        // `Layer.provide` hides `Dep`; `Layer.provideMerge` exposes `Dep`.
+        Self {
+            ..self,
+            phase: CompileAndRun,
+            nat_val: 42,
+            nat_exposes_dep: self.op == ProvideMerge,
+        }
+    }
+
+    action compile_and_run(self) -> State {
+        require self.phase == CompileAndRun;
+        let can_inline = !GUARD_NO_PRIVATE_CAPTURE || !self.captures_private;
+        if can_inline {
+            // Inlining Module A's body into Module B: if it references Module A's unexported
+            // `secret`, Module B throws ReferenceError (-1)!
+            let val = if self.captures_private { -1 } else { 42 };
+            let exp_dep = if self.op == ProvideMerge {
+                true
+            } else {
+                !PROVIDE_HIDES_DEP
+            };
             Self {
                 ..self,
                 phase: Done,
                 inlined: true,
-                reference_error: self.captures_private,
-                exposes_dep: exp_dep,
+                opt_val: val,
+                opt_exposes_dep: exp_dep,
+            }
+        } else {
+            // Safe fallback: keep Module A's exported runtime layer intact
+            Self {
+                ..self,
+                phase: Done,
+                inlined: false,
+                opt_val: 42,
+                opt_exposes_dep: self.op == ProvideMerge,
             }
         }
     }
 
     action next(self) -> State {
-        self.specialize()
+        any { self.run_native(), self.compile_and_run() }
     }
 
-    fn no_private_capture_reference_error(self) -> Bool {
-        !self.reference_error
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || (self.opt_val == self.nat_val && self.opt_exposes_dep == self.nat_exposes_dep)
     }
 
-    fn provide_merge_exposes_dep(self) -> Bool {
-        !(self.phase == Done && self.inlined && self.op == ProvideMerge) || self.exposes_dep
-    }
-
-    fn provide_hides_dep(self) -> Bool {
-        !(self.phase == Done && self.inlined && self.op == Provide) || !self.exposes_dep
+    fn inlines_closed_layers(self) -> Bool {
+        !(self.phase == Done && !self.captures_private) || self.inlined
     }
 }
 
 model fixed {
-    const CHECK_FREE_REFS = true;
-    const MERGE_EXPOSES_DEP = true;
+    const GUARD_NO_PRIVATE_CAPTURE = true;
+    const PROVIDE_HIDES_DEP = true;
     init = State::init;
     next = State::next;
-    invariants = [
-        State::no_private_capture_reference_error,
-        State::provide_merge_exposes_dep,
-        State::provide_hides_dep,
-    ];
+    invariants = [State::obs_equiv, State::inlines_closed_layers];
     deadlock = false;
 }
 
-model unsafe_private_capture_bug {
-    const CHECK_FREE_REFS = false;
-    const MERGE_EXPOSES_DEP = true;
+model inline_private_capture_bug {
+    const GUARD_NO_PRIVATE_CAPTURE = false;
+    const PROVIDE_HIDES_DEP = true;
     init = State::init;
     next = State::next;
-    invariants = [State::no_private_capture_reference_error];
+    invariants = [State::obs_equiv];
+    deadlock = false;
+    expect = invariant;
+}
+
+model provide_leaks_dep_bug {
+    const GUARD_NO_PRIVATE_CAPTURE = true;
+    const PROVIDE_HIDES_DEP = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

@@ -297,4 +297,33 @@ theorem hoisted_once_preserves_state_across_requests {S I O : Type}
       (s2, o1, o2) :=
   rfl
 
+/-! ## Adversarial Non-Vacuity Witnesses & Necessity Counterexamples -/
+
+/-- Buggy per-request re-initialization of a stateful factory (re-invokes `initFactory ()`
+    before every request, losing state accumulated by `r1`). -/
+def runPerRequestReinit {S I O : Type}
+    (initFactory : Unit → S) (handle : S → I → S × O) (r1 r2 : I) : S × O × O :=
+  let (_, o1) := handle (initFactory ()) r1
+  let (s2, o2) := handle (initFactory ()) r2
+  (s2, o1, o2)
+
+/-- Necessity counterexample (Bug-Hunt): re-invoking a stateful factory per request resets
+    a monotonic counter (`o2 = 1` instead of `o2 = 2`), diverging from hoisted-once execution! -/
+theorem per_request_factory_reinit_loses_state :
+    ∃ (initFactory : Unit → Nat) (handle : Nat → Unit → Nat × Nat),
+      runPerRequestReinit initFactory handle () () ≠
+      runTwoRequests handle (initFactory ()) () () := by
+  refine ⟨fun () => 0, fun s () => (s + 1, s + 1), ?_⟩
+  decide
+
+/-- Non-vacuity witness: `mergeRouters` last-writer-wins flattens overlapping route
+    `[1]` to handler `2` (overriding `1`) identically to `lookupTree`. -/
+example :
+    let r1 : RouterTree := .router [(1, .proc 1), (2, .proc 10)]
+    let r2 : RouterTree := .router [(1, .proc 2), (3, .proc 20)]
+    let merged : RouterTree := .merge r1 r2
+    lookupFlat [1] (flattenTree [] merged) = some 2 ∧
+    lookupFlat [1] (flattenTree [] merged) = lookupTree merged [1] := by
+  decide
+
 end AlloyKit.TrpcRouting

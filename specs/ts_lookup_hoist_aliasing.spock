@@ -1,58 +1,79 @@
-// Soundness of @alloykit/ts lookup-table hoisting (`new Map([[k, v]]).get(k)` & `({ k: v })[k]`):
-//   Hoisting a literal Map/Object lookup out of a function to module scope is ONLY sound
-//   when all values are immutable primitives. If a value is a mutable object/array (e.g.
-//   `({ a: [] })[k]`), hoisting would alias the same mutable object across calls!
+// Dual-semantics soundness of hoisting static `{ k: v }[x]` / `new Map(...).get(x)` tables.
 //
-// Code: packages/alloykit-ts/src/transform.ts (lookup hoisting & unrolling)
+// Simulates TWO sequential calls to `function lookup(k) { return TBL[k]; }` where caller 1
+// mutates the returned value if it is an object/array (`r1.len += 1`), and caller 2 reads
+// `r2.len`!
+//   - Primitive value `{ a: 10 }[k]`: immutable -> hoisting shares table safely (r2 == 10)!
+//   - Mutable object/array value `{ a: [1] }[k]`: native allocates a fresh array per call
+//     (r2.len == 1), whereas hoisting the table shares ONE mutable array across calls (r2.len == 2)!
 
-const REQUIRE_PRIMITIVE_VALUES: Bool;
+const REQUIRE_PRIMITIVE_VALUES_TO_HOIST: Bool;
 
-type ValueKind = | PrimitiveVal | MutableObjectVal
-type Phase = | Start | Done
+type ValKind = | PrimitiveVal | MutableArrayVal
+type Phase = | RunNative | RunCompiled | Done
 
 struct State {
-    val_kind: ValueKind,
+    kind: ValKind,
     phase: Phase,
-    aliased_across_calls: Bool,
+    hoisted: Bool,
+    // Observed length/value on call 2 AFTER call 1 mutates call 1's returned value
+    nat_call2: Int,
+    opt_call2: Int,
 }
 
 impl State {
     action init() -> State {
-        any v: ValueKind {
-            State { val_kind: v, phase: Start, aliased_across_calls: false }
+        any k: ValKind {
+            State { kind: k, phase: RunNative, hoisted: false, nat_call2: 0, opt_call2: 0 }
         }
     }
 
-    action hoist(self) -> State {
-        require self.phase == Start;
-        let allow = self.val_kind == PrimitiveVal || !REQUIRE_PRIMITIVE_VALUES;
-        Self {
-            ..self,
-            phase: Done,
-            aliased_across_calls: allow && self.val_kind == MutableObjectVal,
+    action run_native(self) -> State {
+        require self.phase == RunNative;
+        // Native evaluates literal freshly on every call: call 2 ALWAYS sees initial value (10 or len=1)!
+        let nat = if self.kind == PrimitiveVal { 10 } else { 1 };
+        Self { ..self, phase: RunCompiled, nat_call2: nat }
+    }
+
+    action run_compiled(self) -> State {
+        require self.phase == RunCompiled;
+        let do_hoist = self.kind == PrimitiveVal || !REQUIRE_PRIMITIVE_VALUES_TO_HOIST;
+        if do_hoist {
+            // If MutableArrayVal was hoisted into a module-level table, call 1's `push` mutates
+            // the shared array in place, so call 2 observes `len = 2` instead of `1`!
+            let opt = if self.kind == PrimitiveVal { 10 } else { 2 };
+            Self { ..self, phase: Done, hoisted: true, opt_call2: opt }
+        } else {
+            Self { ..self, phase: Done, hoisted: false, opt_call2: self.nat_call2 }
         }
     }
 
-    action next(self) -> State { self.hoist() }
+    action next(self) -> State {
+        any { self.run_native(), self.run_compiled() }
+    }
 
-    fn never_alias_mutable_lookup_values(self) -> Bool {
-        !self.aliased_across_calls
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || self.opt_call2 == self.nat_call2
+    }
+
+    fn hoists_primitive_tables(self) -> Bool {
+        !(self.phase == Done && self.kind == PrimitiveVal) || self.hoisted
     }
 }
 
 model fixed {
-    const REQUIRE_PRIMITIVE_VALUES = true;
+    const REQUIRE_PRIMITIVE_VALUES_TO_HOIST = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_alias_mutable_lookup_values];
+    invariants = [State::obs_equiv, State::hoists_primitive_tables];
     deadlock = false;
 }
 
-model hoist_mutable_bug {
-    const REQUIRE_PRIMITIVE_VALUES = false;
+model hoist_mutable_value_aliasing_bug {
+    const REQUIRE_PRIMITIVE_VALUES_TO_HOIST = false;
     init = State::init;
     next = State::next;
-    invariants = [State::never_alias_mutable_lookup_values];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

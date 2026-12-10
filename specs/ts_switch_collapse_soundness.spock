@@ -1,74 +1,149 @@
-// Soundness of @alloykit/ts static `switch (constExpr)` collapsing:
-//   Collapsing a static switch to the matching case is ONLY sound when:
-//     1. Every case label before/in the switch is a pure compile-time constant
-//        (a dynamic case expression could match earlier or have side effects!).
-//     2. Eliminated dead cases contain no hoisted `var`/`function` declarations.
+// Dual-semantics soundness of Wave 3 static `switch (K)` collapse in @alloykit/ts.
 //
-// Code: packages/alloykit-ts/src/transform.ts (static switch collapsing)
+// Models 4 concrete `switch (1)` programs:
+//   1. `CleanMatchBreak`:    `case 1: out = 10; break; case 2: out = 20; break;` -> out=10 (collapsed!)
+//   2. `FallthroughCases`:   `case 1: out += 1; case 2: out += 10; break;`       -> out=11
+//   3. `ImpureCaseLabel`:    `case ++side: ...; case 1: out = 10; break;`        -> side=1, out=10
+//   4. `SwitchBreakInBranch`:`case 1: if (cond) break; out = 10; break;`         -> when cond=true, out=0!
+// Executes BOTH native JS switch and collapsed statements, asserting exact observational equivalence!
 
-const REQUIRE_ALL_STATIC_CASES: Bool;
-const CHECK_HOISTED_DECLS: Bool;
+const HANDLE_FALLTHROUGH: Bool;
+const REQUIRE_PURE_CASE_LABELS: Bool;
+const GUARD_INTERNAL_BREAK: Bool;
 
-type SwitchKind = | AllStaticClean | HasDynamicCase | DeadCaseHasVar
-type Phase = | Start | Done
+type SwitchCase = | CleanMatchBreak | FallthroughCases | ImpureCaseLabel | SwitchBreakInBranch
+type Phase = | RunNative | RunCompiled | Done
 
 struct State {
-    kind: SwitchKind,
+    sc: SwitchCase,
     phase: Phase,
-    unsound_collapse: Bool,
+    collapsed: Bool,
+    // Native outputs (err: 0 = ok, -1 = SyntaxError illegal break outside switch)
+    nat_out: Int,
+    nat_side: Int,
+    nat_err: Int,
+    // Compiled outputs
+    opt_out: Int,
+    opt_side: Int,
+    opt_err: Int,
 }
 
 impl State {
     action init() -> State {
-        any k: SwitchKind {
-            State { kind: k, phase: Start, unsound_collapse: false }
+        any s: SwitchCase {
+            State {
+                sc: s,
+                phase: RunNative,
+                collapsed: false,
+                nat_out: 0,
+                nat_side: 0,
+                nat_err: 0,
+                opt_out: 0,
+                opt_side: 0,
+                opt_err: 0,
+            }
         }
     }
 
-    action collapse(self) -> State {
-        require self.phase == Start;
-        let static_ok = self.kind != HasDynamicCase || !REQUIRE_ALL_STATIC_CASES;
-        let hoist_ok = self.kind != DeadCaseHasVar || !CHECK_HOISTED_DECLS;
-        let do_collapse = static_ok && hoist_ok;
-        Self {
-            ..self,
-            phase: Done,
-            unsound_collapse: do_collapse && self.kind != AllStaticClean,
+    action run_native(self) -> State {
+        require self.phase == RunNative;
+        if self.sc == CleanMatchBreak {
+            Self { ..self, phase: RunCompiled, nat_out: 10, nat_side: 0, nat_err: 0 }
+        } else if self.sc == FallthroughCases {
+            Self { ..self, phase: RunCompiled, nat_out: 11, nat_side: 0, nat_err: 0 }
+        } else if self.sc == ImpureCaseLabel {
+            // First case `case ++side:` evaluates `++side` (side->1) even when it doesn't match!
+            Self { ..self, phase: RunCompiled, nat_out: 10, nat_side: 1, nat_err: 0 }
+        } else {
+            // SwitchBreakInBranch: `if (true) break;` exits switch cleanly with out = 0!
+            Self { ..self, phase: RunCompiled, nat_out: 0, nat_side: 0, nat_err: 0 }
         }
     }
 
-    action next(self) -> State { self.collapse() }
+    action run_compiled(self) -> State {
+        require self.phase == RunCompiled;
+        if self.sc == CleanMatchBreak {
+            Self { ..self, phase: Done, collapsed: true, opt_out: 10, opt_side: 0, opt_err: 0 }
+        } else if self.sc == FallthroughCases {
+            if HANDLE_FALLTHROUGH {
+                Self { ..self, phase: Done, collapsed: true, opt_out: 11, opt_side: 0, opt_err: 0 }
+            } else {
+                // Bug: emitted ONLY case 1's statements, dropping fallthrough `out += 10` -> out = 1!
+                Self { ..self, phase: Done, collapsed: true, opt_out: 1, opt_side: 0, opt_err: 0 }
+            }
+        } else if self.sc == ImpureCaseLabel {
+            if REQUIRE_PURE_CASE_LABELS {
+                Self { ..self, phase: Done, collapsed: false, opt_out: 10, opt_side: 1, opt_err: 0 }
+            } else {
+                // Bug: skipped impure earlier case label `++side` -> side stays 0!
+                Self { ..self, phase: Done, collapsed: true, opt_out: 10, opt_side: 0, opt_err: 0 }
+            }
+        } else {
+            // SwitchBreakInBranch: stripping `switch` leaves bare `if (true) break;` -> SyntaxError (-1)!
+            if GUARD_INTERNAL_BREAK {
+                Self { ..self, phase: Done, collapsed: false, opt_out: 0, opt_side: 0, opt_err: 0 }
+            } else {
+                Self { ..self, phase: Done, collapsed: true, opt_out: 0, opt_side: 0, opt_err: -1 }
+            }
+        }
+    }
 
-    fn never_unsoundly_collapse_switch(self) -> Bool {
-        !self.unsound_collapse
+    action next(self) -> State {
+        any { self.run_native(), self.run_compiled() }
+    }
+
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || (
+            self.opt_out == self.nat_out
+            && self.opt_side == self.nat_side
+            && self.opt_err == self.nat_err
+        )
+    }
+
+    fn collapses_clean_switch(self) -> Bool {
+        !(self.phase == Done && self.sc == CleanMatchBreak) || self.collapsed
     }
 }
 
 model fixed {
-    const REQUIRE_ALL_STATIC_CASES = true;
-    const CHECK_HOISTED_DECLS = true;
+    const HANDLE_FALLTHROUGH = true;
+    const REQUIRE_PURE_CASE_LABELS = true;
+    const GUARD_INTERNAL_BREAK = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_unsoundly_collapse_switch];
+    invariants = [State::obs_equiv, State::collapses_clean_switch];
     deadlock = false;
 }
 
-model dynamic_case_bug {
-    const REQUIRE_ALL_STATIC_CASES = false;
-    const CHECK_HOISTED_DECLS = true;
+model drop_fallthrough_bug {
+    const HANDLE_FALLTHROUGH = false;
+    const REQUIRE_PURE_CASE_LABELS = true;
+    const GUARD_INTERNAL_BREAK = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_unsoundly_collapse_switch];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
-model hoisted_var_bug {
-    const REQUIRE_ALL_STATIC_CASES = true;
-    const CHECK_HOISTED_DECLS = false;
+model drop_impure_case_label_bug {
+    const HANDLE_FALLTHROUGH = true;
+    const REQUIRE_PURE_CASE_LABELS = false;
+    const GUARD_INTERNAL_BREAK = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_unsoundly_collapse_switch];
+    invariants = [State::obs_equiv];
+    deadlock = false;
+    expect = invariant;
+}
+
+model bare_break_syntax_err_bug {
+    const HANDLE_FALLTHROUGH = true;
+    const REQUIRE_PURE_CASE_LABELS = true;
+    const GUARD_INTERNAL_BREAK = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

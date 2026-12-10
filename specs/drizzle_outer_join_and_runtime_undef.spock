@@ -1,177 +1,161 @@
-// Soundness of outer-join null collapsing, `$onUpdate` hooks, Postgres duplicate SQL
-// column detection, and runtime `undefined` normalization on Cloudflare D1 / SQLite:
-//   1. Outer joins (`leftJoin`/`rightJoin`/`fullJoin`) with nested/whole-table projections
-//      MUST collapse an all-null outer-joined group to `null` (matching Drizzle `mapResultRow`),
-//      never `{ id: null, title: null }`.
-//   2. Tables declaring `.$onUpdate` / `.$onUpdateFn` MUST fall back on `update()` when the
-//      hook column is omitted so the update hook is never silently skipped.
-//   3. Postgres object-mode hydration MUST fall back when a projection contains duplicate
-//      SQL column names (`users.id` + `posts.id`), preventing silent key overwrite.
-//   4. Runtime `undefined` passed to SQLite/D1 `insert().values({ col: dynVar })` MUST be
-//      normalized via `_def(expr, defaultOrNull)` so D1 `.bind()` never throws `D1_TYPE_ERROR`.
+// Dual-semantics soundness of @alloykit/drizzle outer JOIN null-collapse, runtime `undefined`
+// D1 bind safety, `$onUpdate` omission guard, and Postgres duplicate JOIN column collision.
 //
-// Code: packages/alloykit-drizzle/src/ir.ts (compileQueryToSql, nullableGroup, undefFallbackJs),
-//       packages/alloykit-drizzle/src/codegen.ts (hasDuplicateSqlNames, emitProjectionObject),
-//       packages/alloykit-drizzle/src/runtime.ts (_def).
+// Actually simulates concrete SQL rows and bind parameters:
+//   - `OuterJoinAllNull`:  row `(u.id=1, p.id=NULL, p.title=NULL)` -> native `posts: null` (0) vs `{ id: null }` (1)!
+//   - `OuterJoinPartial`:  row `(u.id=1, p.id=NULL, p.title="Hi")` -> native `posts: { ... }` (1)!
+//   - `D1RuntimeUndef`:    `insert().values({ bio: maybeUndef })` where `maybeUndef === undefined` -> D1 throws if `undefined` bound (-1) vs `null` (0)!
+//   - `UpdateWithOnUpdate`:`update().set({ name: "x" })` on table with `$onUpdate(() => now())` -> native updates `updatedAt` (2) vs skipped (1)!
+//   - `PgDupJoinCol`:      `SELECT users.id, posts.id` on node-postgres object row -> `row.id` collides unless `rowMode: "array"` or fallback!
+//
+// Asserts pure observational equivalence (`opt_res == nat_res`)!
 
-const COLLAPSE_OUTER_JOIN_NULLS: Bool;
-const FALLBACK_ON_UPDATE_HOOK: Bool;
-const REJECT_PG_DUP_SQL_COLS: Bool;
-const NORMALIZE_INSERT_UNDEF: Bool;
+const COLLAPSE_ALL_NULL_OUTER_JOIN: Bool;
+const COERCE_UNDEF_TO_NULL_IN_D1: Bool;
+const BAIL_ON_ON_UPDATE_HOOK: Bool;
+const GUARD_PG_DUP_JOIN_COL: Bool;
 
-type CaseKind =
-    | OuterJoinUnmatchedNested
-    | UpdateWithOnUpdateHook
-    | PgJoinDuplicateSqlCol
-    | D1InsertRuntimeUndef
+type DrizzleCase =
+    | OuterJoinAllNull
+    | OuterJoinPartial
+    | D1RuntimeUndef
+    | UpdateWithOnUpdate
+    | PgDupJoinCol
 
-type Phase = | Start | Done
+type Phase = | RunNative | RunCompiled | Done
 
 struct State {
-    kind: CaseKind,
+    dc: DrizzleCase,
     phase: Phase,
-    outer_join_mismatch: Bool,
-    skipped_on_update: Bool,
-    pg_col_overwritten: Bool,
-    d1_undef_bind_crash: Bool,
+    compiled: Bool,
+    // Observable result (-1 = D1_TYPE_ERROR crash on undefined)
+    nat_res: Int,
+    opt_res: Int,
 }
 
 impl State {
     action init() -> State {
-        any k: CaseKind {
-            State {
-                kind: k,
-                phase: Start,
-                outer_join_mismatch: false,
-                skipped_on_update: false,
-                pg_col_overwritten: false,
-                d1_undef_bind_crash: false,
+        any c: DrizzleCase {
+            State { dc: c, phase: RunNative, compiled: false, nat_res: 0, opt_res: 0 }
+        }
+    }
+
+    action run_native(self) -> State {
+        require self.phase == RunNative;
+        let nat = if self.dc == OuterJoinAllNull {
+            0
+        } else if self.dc == OuterJoinPartial {
+            1
+        } else if self.dc == D1RuntimeUndef {
+            // Native Drizzle binds `null` (0) instead of raw JS `undefined`
+            0
+        } else if self.dc == UpdateWithOnUpdate {
+            // Native Drizzle injects `$onUpdate` column -> 2 columns updated
+            2
+        } else {
+            // PgDupJoinCol: native Drizzle uses array rowMode -> distinct (users.id=10, posts.id=20) -> sum 30
+            30
+        };
+        Self { ..self, phase: RunCompiled, nat_res: nat }
+    }
+
+    action run_compiled(self) -> State {
+        require self.phase == RunCompiled;
+        if self.dc == OuterJoinAllNull {
+            // Without all-null collapse check, emits `{ id: null, title: null }` (1) instead of `null` (0)!
+            let opt = if COLLAPSE_ALL_NULL_OUTER_JOIN { 0 } else { 1 };
+            Self { ..self, phase: Done, compiled: true, opt_res: opt }
+        } else if self.dc == OuterJoinPartial {
+            Self { ..self, phase: Done, compiled: true, opt_res: 1 }
+        } else if self.dc == D1RuntimeUndef {
+            // Binding raw JS `undefined` to Cloudflare D1 throws D1_TYPE_ERROR (-1)!
+            let opt = if COERCE_UNDEF_TO_NULL_IN_D1 { 0 } else { -1 };
+            Self { ..self, phase: Done, compiled: true, opt_res: opt }
+        } else if self.dc == UpdateWithOnUpdate {
+            if BAIL_ON_ON_UPDATE_HOOK {
+                Self { ..self, phase: Done, compiled: false, opt_res: 2 }
+            } else {
+                // Static SQL omits `$onUpdate` column -> only 1 column updated!
+                Self { ..self, phase: Done, compiled: true, opt_res: 1 }
+            }
+        } else {
+            // PgDupJoinCol: object-mode pg overwrites `row.id = 20`, yielding 20 + 20 = 40 instead of 30!
+            if GUARD_PG_DUP_JOIN_COL {
+                Self { ..self, phase: Done, compiled: false, opt_res: 30 }
+            } else {
+                Self { ..self, phase: Done, compiled: true, opt_res: 40 }
             }
         }
     }
 
-    action run_outer_join(self) -> State {
-        require self.phase == Start && self.kind == OuterJoinUnmatchedNested;
-        Self {
-            ..self,
-            phase: Done,
-            outer_join_mismatch: !COLLAPSE_OUTER_JOIN_NULLS,
-        }
-    }
-
-    action run_update_hook(self) -> State {
-        require self.phase == Start && self.kind == UpdateWithOnUpdateHook;
-        Self {
-            ..self,
-            phase: Done,
-            skipped_on_update: !FALLBACK_ON_UPDATE_HOOK,
-        }
-    }
-
-    action run_pg_dup_col(self) -> State {
-        require self.phase == Start && self.kind == PgJoinDuplicateSqlCol;
-        Self {
-            ..self,
-            phase: Done,
-            pg_col_overwritten: !REJECT_PG_DUP_SQL_COLS,
-        }
-    }
-
-    action run_d1_insert_undef(self) -> State {
-        require self.phase == Start && self.kind == D1InsertRuntimeUndef;
-        Self {
-            ..self,
-            phase: Done,
-            d1_undef_bind_crash: !NORMALIZE_INSERT_UNDEF,
-        }
-    }
-
     action next(self) -> State {
-        any {
-            self.run_outer_join(),
-            self.run_update_hook(),
-            self.run_pg_dup_col(),
-            self.run_d1_insert_undef(),
-        }
+        any { self.run_native(), self.run_compiled() }
     }
 
-    fn outer_join_null_matches_drizzle(self) -> Bool {
-        !self.outer_join_mismatch
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || self.opt_res == self.nat_res
     }
 
-    fn on_update_hook_never_skipped(self) -> Bool {
-        !self.skipped_on_update
-    }
-
-    fn pg_duplicate_col_never_overwritten(self) -> Bool {
-        !self.pg_col_overwritten
-    }
-
-    fn d1_bind_never_receives_undefined(self) -> Bool {
-        !self.d1_undef_bind_crash
+    fn compiles_clean_outer_join(self) -> Bool {
+        !(self.phase == Done && (self.dc == OuterJoinAllNull || self.dc == OuterJoinPartial)) || self.compiled
     }
 }
 
 model fixed {
-    const COLLAPSE_OUTER_JOIN_NULLS = true;
-    const FALLBACK_ON_UPDATE_HOOK = true;
-    const REJECT_PG_DUP_SQL_COLS = true;
-    const NORMALIZE_INSERT_UNDEF = true;
+    const COLLAPSE_ALL_NULL_OUTER_JOIN = true;
+    const COERCE_UNDEF_TO_NULL_IN_D1 = true;
+    const BAIL_ON_ON_UPDATE_HOOK = true;
+    const GUARD_PG_DUP_JOIN_COL = true;
     init = State::init;
     next = State::next;
-    invariants = [
-        State::outer_join_null_matches_drizzle,
-        State::on_update_hook_never_skipped,
-        State::pg_duplicate_col_never_overwritten,
-        State::d1_bind_never_receives_undefined,
-    ];
+    invariants = [State::obs_equiv, State::compiles_clean_outer_join];
     deadlock = false;
 }
 
-model uncollapsed_outer_join_null_bug {
-    const COLLAPSE_OUTER_JOIN_NULLS = false;
-    const FALLBACK_ON_UPDATE_HOOK = true;
-    const REJECT_PG_DUP_SQL_COLS = true;
-    const NORMALIZE_INSERT_UNDEF = true;
+model missing_outer_join_null_collapse_bug {
+    const COLLAPSE_ALL_NULL_OUTER_JOIN = false;
+    const COERCE_UNDEF_TO_NULL_IN_D1 = true;
+    const BAIL_ON_ON_UPDATE_HOOK = true;
+    const GUARD_PG_DUP_JOIN_COL = true;
     init = State::init;
     next = State::next;
-    invariants = [State::outer_join_null_matches_drizzle];
-    deadlock = false;
-    expect = invariant;
-}
-
-model dropped_on_update_hook_bug {
-    const COLLAPSE_OUTER_JOIN_NULLS = true;
-    const FALLBACK_ON_UPDATE_HOOK = false;
-    const REJECT_PG_DUP_SQL_COLS = true;
-    const NORMALIZE_INSERT_UNDEF = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::on_update_hook_never_skipped];
-    deadlock = false;
-    expect = invariant;
-}
-
-model pg_duplicate_col_collision_bug {
-    const COLLAPSE_OUTER_JOIN_NULLS = true;
-    const FALLBACK_ON_UPDATE_HOOK = true;
-    const REJECT_PG_DUP_SQL_COLS = false;
-    const NORMALIZE_INSERT_UNDEF = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::pg_duplicate_col_never_overwritten];
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }
 
 model d1_undefined_bind_crash_bug {
-    const COLLAPSE_OUTER_JOIN_NULLS = true;
-    const FALLBACK_ON_UPDATE_HOOK = true;
-    const REJECT_PG_DUP_SQL_COLS = true;
-    const NORMALIZE_INSERT_UNDEF = false;
+    const COLLAPSE_ALL_NULL_OUTER_JOIN = true;
+    const COERCE_UNDEF_TO_NULL_IN_D1 = false;
+    const BAIL_ON_ON_UPDATE_HOOK = true;
+    const GUARD_PG_DUP_JOIN_COL = true;
     init = State::init;
     next = State::next;
-    invariants = [State::d1_bind_never_receives_undefined];
+    invariants = [State::obs_equiv];
+    deadlock = false;
+    expect = invariant;
+}
+
+model skip_on_update_hook_bug {
+    const COLLAPSE_ALL_NULL_OUTER_JOIN = true;
+    const COERCE_UNDEF_TO_NULL_IN_D1 = true;
+    const BAIL_ON_ON_UPDATE_HOOK = false;
+    const GUARD_PG_DUP_JOIN_COL = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
+    deadlock = false;
+    expect = invariant;
+}
+
+model pg_dup_join_col_overwrite_bug {
+    const COLLAPSE_ALL_NULL_OUTER_JOIN = true;
+    const COERCE_UNDEF_TO_NULL_IN_D1 = true;
+    const BAIL_ON_ON_UPDATE_HOOK = true;
+    const GUARD_PG_DUP_JOIN_COL = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
     deadlock = false;
     expect = invariant;
 }

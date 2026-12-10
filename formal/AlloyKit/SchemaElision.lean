@@ -150,4 +150,24 @@ theorem discriminated_union_hints_sound
       cases hDisc
   simp [checkRef, checkFieldsRef, hhas, hDisc]
 
+/-! ## Adversarial Non-Vacuity Witnesses & Necessity Counterexamples -/
+
+/-- Non-vacuity witness: `rejectsUndefined .string = true`, so `checkFieldOpt` elides the
+    `hasKey` check on a missing `"name"` field while still rejecting `[]` identically to
+    `hasKey && checkRef`. -/
+example :
+    rejectsUndefined .string = true ∧
+    checkFieldOpt [] 1 .string = false ∧
+    checkFieldOpt [(1, .str 7)] 1 .string = true := by
+  decide
+
+/-- Necessity counterexample: eliding the `hasKey` check on a field whose schema accepts
+    `undefined` (`.undef` or `.any`) unsoundly accepts an object missing key `2`! -/
+theorem buggy_key_elision_on_undef_accepting_schema_diverges :
+    ∃ (objFields : List (Key × JsVal)) (k : Key) (s : SchemaAst),
+      rejectsUndefined s = false ∧
+      checkRef s (lookupKey objFields k) ≠ (hasKey objFields k && checkRef s (lookupKey objFields k)) := by
+  refine ⟨[], 2, .undef, rfl, ?_⟩
+  decide
+
 end AlloyKit.SchemaElision

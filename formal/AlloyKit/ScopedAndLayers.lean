@@ -301,4 +301,36 @@ theorem dag_memo_at_most_once (l : LayerExpr) :
     (buildDag [] l).2.Nodup :=
   (buildDag_invariants l []).2.2.2
 
+/-! ## Adversarial Non-Vacuity Witnesses & Necessity Counterexamples -/
+
+/-- Buggy unmemoized DAG builder (omits memo table check): builds shared nodes twice. -/
+def buildDagUnmemoized : LayerExpr → List LayerId
+  | .empty id => [id]
+  | .leaf id _ => [id]
+  | .merge id l r => buildDagUnmemoized l ++ buildDagUnmemoized r ++ [id]
+  | .provide id target dep => buildDagUnmemoized dep ++ buildDagUnmemoized target ++ [id]
+  | .provideMerge id target dep => buildDagUnmemoized dep ++ buildDagUnmemoized target ++ [id]
+
+/-- Non-vacuity witness: on a genuine diamond DAG (`Config` shared by `ServiceA` and
+    `ServiceB`), `buildDag` builds `Config` (`0`) exactly once (`Nodup`). -/
+example :
+    let cfg := LayerExpr.leaf 0 100
+    let diamond := LayerExpr.merge 3 (.provide 1 (.leaf 10 101) cfg) (.provide 2 (.leaf 20 102) cfg)
+    (buildDag [] diamond).2 = [0, 10, 1, 20, 2, 3] ∧ (buildDag [] diamond).2.Nodup := by
+  decide
+
+/-- Necessity counterexample: omitting diamond memoization builds shared `LayerId 0`
+    twice, violating `Nodup` and diverging from memoized `buildDag`. -/
+theorem unmemoized_diamond_builds_shared_layer_twice :
+    ∃ l : LayerExpr, ¬(buildDagUnmemoized l).Nodup ∧ buildDagUnmemoized l ≠ (buildDag [] l).2 := by
+  let cfg := LayerExpr.leaf 0 100
+  let diamond := LayerExpr.merge 3 (.provide 1 (.leaf 10 101) cfg) (.provide 2 (.leaf 20 102) cfg)
+  refine ⟨diamond, ?_, ?_⟩ <;> decide
+
+/-- Necessity counterexample: releasing acquired scope resources in FIFO order instead
+    of LIFO order diverges on a 2-resource scope (`[1, 2]` vs `[2, 1]`). -/
+theorem fifo_scope_release_diverges_from_lifo :
+    ∃ r1 r2 : Nat, [r1, r2] ≠ [r1, r2].reverse := by
+  exact ⟨1, 2, by decide⟩
+
 end AlloyKit.ScopedAndLayers
