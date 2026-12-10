@@ -844,6 +844,11 @@ describe("@alloykit/schema differential oracle", () => {
 
       const NumberSchema = v.custom<number>((x) => typeof x === "number" && Number.isFinite(x));
       const NotArraySchema = v.custom<unknown>((x) => !Array.isArray(x));
+      const StrictNotArrayObj = v.pipe(NotArraySchema, v.object({ id: v.string(), count: NumberSchema }));
+      const LooseNotArrayObj = v.pipe(NotArraySchema, v.looseObject({ k: v.string() }));
+      const NotArrayRec = v.pipe(NotArraySchema, v.record(v.string(), NumberSchema));
+      const ChainedCustom = v.pipe(NotArraySchema, v.custom<unknown>((x) => x !== null));
+      const JwtExpSchema = v.pipe(v.union([v.string(), v.number()]), v.toNumber());
       const RangeSchema = v.pipe(
         v.strictObject({ min: NumberSchema, max: NumberSchema }),
         v.check((o) => o.min <= o.max, "min must be <= max"),
@@ -874,6 +879,11 @@ describe("@alloykit/schema differential oracle", () => {
       export function parseScope(x: unknown) { return v.parse(ScopeSchema, x); }
       export function parseRev(x: unknown) { return v.parse(RevSchema, x); }
       export function parseDefaults(x: unknown) { return v.parse(DefaultsSchema, x); }
+      export function parseNotArrObj(x: unknown) { return v.safeParse(StrictNotArrayObj, x); }
+      export function parseNotArrLoose(x: unknown) { return v.safeParse(LooseNotArrayObj, x); }
+      export function parseNotArrRec(x: unknown) { return v.safeParse(NotArrayRec, x); }
+      export function parseChainedCustom(x: unknown) { return v.safeParse(ChainedCustom, x); }
+      export function parseJwtExp(x: unknown) { return v.safeParse(JwtExpSchema, x); }
       export function queryA(rows: unknown) { return queryAccount("acc1", RowA, rows); }
       export function queryB(rows: unknown) { return queryAccount("acc2", RowB, rows); }
     `;
@@ -918,6 +928,28 @@ describe("@alloykit/schema differential oracle", () => {
       expect(await pair.compiledMod.queryB!([{ name: "wf" }])).toEqual(
         await pair.nativeMod.queryB!([{ name: "wf" }]),
       );
+
+      // v.pipe(NotArraySchema, v.object / v.looseObject / v.record / v.custom) & v.toNumber()
+      for (const x of [{ id: "ok", count: 1 }, Object.assign([], { id: "ok", count: 1 }), null, { id: "ok", count: NaN }]) {
+        expect((pair.compiledMod.parseNotArrObj!(x) as { success: boolean }).success).toBe(
+          (pair.nativeMod.parseNotArrObj!(x) as { success: boolean }).success,
+        );
+      }
+      expect(pair.compiledMod.parseNotArrLoose!({ k: "a", extra: 9 })).toEqual(
+        pair.nativeMod.parseNotArrLoose!({ k: "a", extra: 9 }),
+      );
+      expect((pair.compiledMod.parseNotArrLoose!(Object.assign([], { k: "a" })) as { success: boolean }).success).toBe(false);
+      expect(pair.compiledMod.parseNotArrRec!({ a: 1, b: 2 })).toEqual(pair.nativeMod.parseNotArrRec!({ a: 1, b: 2 }));
+      expect((pair.compiledMod.parseNotArrRec!([]) as { success: boolean }).success).toBe(false);
+      expect((pair.compiledMod.parseChainedCustom!({ ok: true }) as { success: boolean }).success).toBe(true);
+      expect((pair.compiledMod.parseChainedCustom!(null) as { success: boolean }).success).toBe(false);
+      expect((pair.compiledMod.parseChainedCustom!([]) as { success: boolean }).success).toBe(false);
+      for (const exp of ["1700000000", 1700000000, "abc", "", "Infinity", NaN, null]) {
+        const cmp = pair.compiledMod.parseJwtExp!(exp) as { success: boolean; output: unknown };
+        const nat = pair.nativeMod.parseJwtExp!(exp) as { success: boolean; output: unknown };
+        expect(cmp.success).toBe(nat.success);
+        if (nat.success) expect(cmp.output).toBe(nat.output);
+      }
     } finally {
       await pair.cleanup();
     }

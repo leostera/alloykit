@@ -237,7 +237,7 @@ export type IRNode =
   | { readonly kind: "pipe"; readonly in: NodeId; readonly out: NodeId }
   | {
       readonly kind: "builtin_transform";
-      readonly op: "parse_json";
+      readonly op: "parse_json" | "to_number";
     }
   | {
       readonly kind: "custom_check";

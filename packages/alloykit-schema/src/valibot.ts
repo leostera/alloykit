@@ -432,7 +432,9 @@ function extractValibotDefaultConst(
 }
 
 function isCustomPipeStep(action: RawValibotItem): boolean {
+  if (action.kind === "schema") return true;
   if (action.kind === "validation" && action.type === "check") return true;
+  if (action.kind === "transformation" && action.type === "to_number") return true;
   if (
     action.kind === "transformation" &&
     action.type === "transform" &&
@@ -534,12 +536,32 @@ export function extractValibotIR(schema: unknown): CompiledIR {
     path: string,
   ): IRNode {
     let cur = baseNode;
-    for (const action of trailing) {
+    for (let i = 0; i < trailing.length; i++) {
+      const action = trailing[i]!;
       if (action.kind === "metadata") continue;
+      if (action.kind === "schema") {
+        const rest = trailing.slice(i + 1);
+        if (rest.length > 0 && !Object.hasOwn(action, "fallback") && action.type !== "lazy") {
+          const combined = [...collectPipeActions(action), ...rest];
+          const nextNode = buildNodeWithPipe(action, combined, `${path}|>${action.type}`);
+          return { kind: "pipe", in: alloc(cur), out: alloc(nextNode) };
+        }
+        const nextId = visit(action, `${path}|>${action.type}`);
+        cur = { kind: "pipe", in: alloc(cur), out: nextId };
+        continue;
+      }
       if (action.kind === "transformation") {
         if (action.type === "brand" || action.type === "flavor") continue;
         if (action.type === "readonly") {
           cur = { kind: "readonly", inner: alloc(cur) };
+          continue;
+        }
+        if (action.type === "to_number") {
+          cur = {
+            kind: "pipe",
+            in: alloc(cur),
+            out: alloc({ kind: "builtin_transform", op: "to_number" }),
+          };
           continue;
         }
         if (action.type === "transform") {

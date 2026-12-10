@@ -2174,8 +2174,12 @@ class SchemaCodeEmitter {
         break;
 
       case "builtin_transform":
-        lines.push(`  if (typeof v !== "string") return ${fail()}("expected string");`);
-        lines.push(`  try { return JSON.parse(v); } catch { return ${fail()}("invalid JSON"); }`);
+        if (node.op === "to_number") {
+          lines.push(`  try { const _n = Number(v); if (Number.isNaN(_n)) return ${fail()}("expected number"); return _n; } catch { return ${fail()}("expected number"); }`);
+        } else {
+          lines.push(`  if (typeof v !== "string") return ${fail()}("expected string");`);
+          lines.push(`  try { return JSON.parse(v); } catch { return ${fail()}("invalid JSON"); }`);
+        }
         break;
 
       case "custom_check": {
