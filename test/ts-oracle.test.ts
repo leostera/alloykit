@@ -1190,4 +1190,86 @@ export function process(nums: number[]) {
       await pair.cleanup();
     }
   });
+
+  test("Flambda Phase 2: flow-sensitive narrowing (Array.isArray elides fallback guard, typeof, non-null, _tag, mutated-let soundness), option-bag unboxing (eval-order safe!), & pre-staging dead-branch unlock", async () => {
+    const src = `
+      // 1. Flow-sensitive Array.isArray narrowing elides redundant Array.isArray fallback in fused loop!
+      export function sumIfArray(xs: unknown): number {
+        if (Array.isArray(xs)) {
+          const check = Array.isArray(xs);
+          const s = xs.filter((n: number) => n > 0).map((n: number) => n * 3).reduce((a: number, b: number) => a + b, 0);
+          return check ? s : -1;
+        }
+        return 0;
+      }
+
+      // 2. Flow-sensitive typeof + non-null + discriminated _tag narrowing
+      export function describeTagged(v: { _tag: "Ok"; value: number } | { _tag: "Err"; msg: string } | null) {
+        if (v != null && v._tag === "Ok") {
+          const safe = v ?? { _tag: "Err", msg: "x" };
+          const isOk = v._tag === "Ok";
+          const isErr = v._tag === "Err";
+          return (isOk && !isErr ? safe?.value : -1);
+        }
+        return -1;
+      }
+
+      // 3. Adversarial soundness: mutated let inside branch MUST NOT be narrowed!
+      export function mutatedLetFlow(x: number | null): number {
+        let cur = x;
+        if (cur != null) {
+          cur = null;
+          return cur ?? 77;
+        }
+        return 0;
+      }
+
+      // 4. Flambda worker-wrapper option-bag unboxing: zero { host, port, tls } allocation!
+      function formatUrl({ host, port = 443, tls = true }: { host: string; port?: number; tls?: boolean }): string {
+        return (tls ? "https://" : "http://") + host + ":" + port;
+      }
+      export function makeEndpoints(h: string) {
+        return [
+          formatUrl({ host: h, port: 8443 }),
+          formatUrl({ tls: false, host: h, port: 80 }),
+        ];
+      }
+
+      // 5. Adversarial soundness: out-of-order impure option-bag MUST NOT reorder side effects!
+      function pairFn({ a, b }: { a: number; b: number }): number {
+        return a * 10 + b;
+      }
+      export function impureOrderCheck(): number {
+        let c = 0;
+        return pairFn({ b: ++c, a: ++c });
+      }
+    `;
+
+    const pair = await buildTsPair(src);
+    try {
+      // Flow narrowing elided the nested Array.isArray fallback inside sumIfArray!
+      expect(pair.compiledMod.sumIfArray([-1, 2, 3])).toBe(15);
+      expect(pair.compiledMod.sumIfArray("nope")).toBe(0);
+      expect(pair.compiledCode).not.toContain("if (!Array.isArray(__ak_a");
+
+      // Flow narrowing simplified v != null && v._tag === "Ok"
+      expect(pair.compiledMod.describeTagged({ _tag: "Ok", value: 42 })).toBe(42);
+      expect(pair.compiledMod.describeTagged({ _tag: "Err", msg: "boom" })).toBe(-1);
+      expect(pair.compiledMod.describeTagged(null)).toBe(-1);
+
+      // Mutated-let soundness guard held!
+      expect(pair.compiledMod.mutatedLetFlow(10)).toBe(77);
+      expect(pair.compiledMod.mutatedLetFlow(null)).toBe(0);
+
+      // Option-bag unboxed to flat positional parameters!
+      expect(pair.compiledCode).toContain("function formatUrl(host, port = 443, tls = true)");
+      expect(pair.compiledMod.makeEndpoints("api.dev")).toEqual(pair.nativeMod.makeEndpoints("api.dev"));
+
+      // Impure out-of-order option bag preserved exact evaluation order (b=1, a=2 => 21)!
+      expect(pair.compiledMod.impureOrderCheck()).toBe(21);
+      expect(pair.compiledMod.impureOrderCheck()).toBe(pair.nativeMod.impureOrderCheck());
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

@@ -35,7 +35,7 @@ import { transformDrizzleSource } from "@alloykit/drizzle";
 import { transformXStateSource } from "@alloykit/xstate";
 import { transformTrpcSource } from "@alloykit/trpc";
 import { transformHonoSource } from "@alloykit/hono";
-import { transformTsSource } from "@alloykit/ts/compiler";
+import { runPreStagingConstFold, transformTsSource } from "@alloykit/ts/compiler";
 
 export interface AlloyKitViteOptions extends EffectTransformOptions {
   /** Also compile during `vite dev` (default: false). */
@@ -99,6 +99,11 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
         ...(options.onDiagnostic ? { onDiagnostic: options.onDiagnostic } : {}),
       };
 
+      if (options.ts !== false) {
+        const preFolded = runPreStagingConstFold(current, cleanId);
+        if (preFolded !== null) { current = preFolded; changed = true; }
+      }
+
       if (options.effect !== false) {
         const effRes = await transformEffectSource(current, cleanId, options);
         if (effRes) { current = effRes.code; changed = true; }
@@ -152,7 +157,10 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
       }
 
       if (options.ts !== false) {
-        const tsRes = await transformTsSource(current, cleanId, baseOpts);
+        const tsRes = await transformTsSource(current, cleanId, {
+          ...baseOpts,
+          ...(options.optimize ? { optimize: options.optimize } : {}),
+        });
         if (tsRes) { current = tsRes.code; changed = true; }
       }
 

@@ -3,6 +3,7 @@
  */
 
 export {
+  runPreStagingConstFold,
   transformTsSource,
   tsAdapter,
   type TsTransformOptions,

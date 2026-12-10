@@ -34,6 +34,7 @@ import {
   isValueIdentifierReference,
   pruneDeadCode,
   type AlloyKitAdapter,
+  type OptimizePreset,
   type TextEdit,
 } from "@alloykit/core";
 import {
@@ -42,6 +43,16 @@ import {
   tryEliminateSelfTailCall,
   tryFlattenReturnIife,
 } from "./flambda-rescript.js";
+import {
+  collectMutatedIdentifiers,
+  collectOptionBagUnboxEdits,
+  extractConditionFacts,
+  getPresetBudgets,
+  tryFlowNarrowExpr,
+  type FlowEnv,
+  type FlowFact,
+  type PresetBudgets,
+} from "./flambda-phase2.js";
 import {
   AlloyTsUnsupportedError,
   emitFusedObjectEntries,
@@ -81,6 +92,7 @@ import {
 
 export interface TsTransformOptions {
   readonly onUnsupported?: "fallback" | "warn" | "error";
+  readonly optimize?: OptimizePreset;
   readonly onDiagnostic?: (diag: {
     readonly filePath: string;
     readonly kind: "compiled" | "fallback";
@@ -568,6 +580,7 @@ function matchArrayPipeline(
   minStages: number,
   customTerminal?: PipelineTerminal,
   outerWrapExpr?: { readonly prefix: string; readonly suffix: string },
+  flowEnv?: FlowEnv,
 ): ArrayPipelineIR | null {
   const chain: Array<{ readonly method: string; readonly call: ts.CallExpression }> = [];
   let cur: ts.Expression = call;
@@ -699,7 +712,7 @@ function matchArrayPipeline(
   const recvStart = cur.getStart(sf);
   const recvEnd = cur.getEnd();
   const receiverExpr = source.slice(recvStart, recvEnd);
-  const receiverIsKnownArray = isGuaranteedArrayExpr(cur);
+  const receiverIsKnownArray = isGuaranteedArrayExpr(cur, flowEnv);
   const callEnd = call.getEnd();
   const coreFallback = `__AK_RECV__${source.slice(recvEnd, callEnd)}`;
   const originalExpr = outerWrapExpr ? `${outerWrapExpr.prefix}${coreFallback}${outerWrapExpr.suffix}` : coreFallback;
@@ -908,7 +921,7 @@ function loadExportedPureHelpersCached(resolved: string): Map<string, PureInline
   return extHelpers;
 }
 
-function collectPureHelpers(sf: ts.SourceFile, source: string, filePath?: string): {
+function collectPureHelpers(sf: ts.SourceFile, source: string, filePath: string | undefined, budgets: PresetBudgets): {
   readonly factories: Map<string, PureCurriedFactory>;
   readonly inlinables: Map<string, PureInlineHelper>;
   readonly importedHelperModules: Set<string>;
@@ -943,7 +956,7 @@ function collectPureHelpers(sf: ts.SourceFile, source: string, filePath?: string
     const bodyExpr = extractSingleReturnBody(fn);
     if (!bodyExpr || !isStaticallyPureExpr(bodyExpr)) return;
     const len = bodyExpr.getEnd() - bodyExpr.getStart(sf);
-    if (len > 180) return;
+    if (len > budgets.maxSingleInlineChars) return;
     // Reject self-recursion (check if `name` appears free inside bodyExpr)
     let selfRef = false;
     const checkRec = (n: ts.Node): void => {
@@ -1021,7 +1034,7 @@ function collectPureHelpers(sf: ts.SourceFile, source: string, filePath?: string
     for (const [name, h] of [...inlinables]) {
       const count = callCounts.get(name) ?? 0;
       const bodyLen = h.bodyExpr.getEnd() - h.bodyExpr.getStart(h.bodySf);
-      if (count >= 2 && (bodyLen > 64 || bodyLen * count > 280)) {
+      if (count >= 2 && (bodyLen > budgets.maxMultiInlineChars || bodyLen * count > budgets.maxMultiTotalChars)) {
         inlinables.delete(name);
       }
     }
@@ -1031,9 +1044,10 @@ function collectPureHelpers(sf: ts.SourceFile, source: string, filePath?: string
 }
 
 /** Syntactically guaranteed to return a real JS Array (safe to omit Array.isArray guard & fallback!). */
-function isGuaranteedArrayExpr(expr: ts.Expression): boolean {
+function isGuaranteedArrayExpr(expr: ts.Expression, flowEnv?: FlowEnv): boolean {
   const u = unwrapParens(expr);
   if (ts.isArrayLiteralExpression(u)) return true;
+  if (flowEnv && ts.isIdentifier(u) && flowEnv.get(u.text)?.isArray) return true;
   if (ts.isCallExpression(u) && ts.isPropertyAccessExpression(u.expression)) {
     const recv = u.expression.expression;
     const m = u.expression.name.text;
@@ -1422,8 +1436,9 @@ async function runTsPass(
     }
   }
 
+  const budgets = getPresetBudgets(options.optimize);
   const { env: constEnv, importedModules: constImportedModules } = collectImmutableConsts(sf, filePath);
-  const { factories, inlinables, importedHelperModules } = collectPureHelpers(sf, source, filePath);
+  const { factories, inlinables, importedHelperModules } = collectPureHelpers(sf, source, filePath, budgets);
   const fuelFns = collectFuelPureFunctions(sf);
 
   const edits: TextEdit[] = [];
@@ -1435,11 +1450,11 @@ async function runTsPass(
 
   // Phase 1 Pass B (ReScript lam_arity): Uncurried arity specialization (runs cleanly before expression walk)
   const uncurryPlan = collectUncurryPlan(sf, source);
-  const uncurriedSpans: Array<{ readonly start: number; readonly end: number }> = [];
+  const coveredSpans: Array<{ readonly start: number; readonly end: number }> = [];
   if (uncurryPlan.edits.length > 0) {
     for (const e of uncurryPlan.edits) {
       edits.push(e);
-      uncurriedSpans.push({ start: e.start, end: e.end });
+      coveredSpans.push({ start: e.start, end: e.end });
     }
     for (const h of uncurryPlan.hoistedDecls) hoistedDecls.push(h);
     for (const p of uncurryPlan.prunableNames) prunableBindings.add(p);
@@ -1447,16 +1462,27 @@ async function runTsPass(
     options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:uncurry" });
   }
 
+  // Phase 2 Pass B (Flambda unbox_closures): Option-bag worker-wrapper unboxing
+  const unboxEdits = collectOptionBagUnboxEdits(sf, source, constEnv);
+  for (const e of unboxEdits) {
+    if (coveredSpans.some((sp) => !(e.end <= sp.start || e.start >= sp.end))) continue;
+    edits.push(e);
+    coveredSpans.push({ start: e.start, end: e.end });
+    sites++;
+    options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:unboxOptions" });
+  }
+
   const visit = (
     node: ts.Node,
     shadowed: ReadonlySet<string>,
     localConsts: ReadonlyMap<string, StaticConstValue>,
     inFunction = false,
+    flowEnv: FlowEnv = new Map(),
   ): void => {
     if (ts.isTypeNode(node)) return;
     const nodeStart = node.getStart(sf);
     const nodeEnd = node.getEnd();
-    if (uncurriedSpans.some((sp) => nodeStart >= sp.start && nodeEnd <= sp.end)) return;
+    if (coveredSpans.some((sp) => nodeStart >= sp.start && nodeEnd <= sp.end)) return;
 
     // Phase 1 Pass A (ReScript js_pass_tailcall_inline): Self-tail-call elimination -> while (true)
     if (ts.isFunctionDeclaration(node) && node.name && node.body) {
@@ -1500,7 +1526,7 @@ async function runTsPass(
         }
       }
       for (const stmt of node.statements) {
-        visit(stmt, blockShadow, blockConsts, inFunction);
+        visit(stmt, blockShadow, blockConsts, inFunction, flowEnv);
         if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
           for (const d of stmt.declarationList.declarations) {
             if (ts.isIdentifier(d.name) && d.initializer) {
@@ -1525,6 +1551,17 @@ async function runTsPass(
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: scalarized });
         sites++;
         options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:destructureScalarize" });
+        return;
+      }
+    }
+
+    // 0a-2. Phase 2 Flow-sensitive shape & tag narrowing (Flambda Simple_value_approx)
+    if (flowEnv.size > 0 && ts.isExpression(node)) {
+      const narrowed = tryFlowNarrowExpr(node, sf, source, flowEnv, shadowed);
+      if (narrowed !== null) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: narrowed });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:flowNarrow" });
         return;
       }
     }
@@ -1659,7 +1696,7 @@ async function runTsPass(
           return;
         }
       }
-      const pipeIr = matchArrayPipeline(innerCall, sf, source, 1, { kind: "count" }, { prefix: "", suffix: ".length" });
+      const pipeIr = matchArrayPipeline(innerCall, sf, source, 1, { kind: "count" }, { prefix: "", suffix: ".length" }, flowEnv);
       if (pipeIr && pipeIr.stages.some((s) => s.kind === "filter" || s.kind === "flatMap")) {
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
         sites++;
@@ -1677,7 +1714,7 @@ async function runTsPass(
       const idxVal = evalStaticExpr(node.argumentExpression, localConsts, shadowed);
       if (idxVal && idxVal.kind === "prim" && idxVal.value === 0 && ts.isCallExpression(unwrapParens(node.expression))) {
         const innerCall = unwrapParens(node.expression) as ts.CallExpression;
-        const pipeIr = matchArrayPipeline(innerCall, sf, source, 1, { kind: "first" }, { prefix: "", suffix: "[0]" });
+        const pipeIr = matchArrayPipeline(innerCall, sf, source, 1, { kind: "first" }, { prefix: "", suffix: "[0]" }, flowEnv);
         if (pipeIr && pipeIr.stages.some((s) => s.kind === "filter" || s.kind === "flatMap")) {
           edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
           sites++;
@@ -1723,6 +1760,22 @@ async function runTsPass(
           return;
         }
       }
+      // Phase 2 Flow-sensitive narrowing: propagate proven facts into `then` and `else` branches!
+      const mutThen = collectMutatedIdentifiers(node.thenStatement);
+      const mutElse = node.elseStatement ? collectMutatedIdentifiers(node.elseStatement) : new Set<string>();
+      const { thenFacts, elseFacts } = extractConditionFacts(node.expression, shadowed, mutThen, mutElse);
+      if (thenFacts.size > 0 || elseFacts.size > 0) {
+        visit(node.expression, shadowed, localConsts, inFunction, flowEnv);
+        const thenFlow = new Map<string, FlowFact>(flowEnv);
+        for (const [k, f] of thenFacts) thenFlow.set(k, { ...(thenFlow.get(k) ?? {}), ...f });
+        visit(node.thenStatement, shadowed, localConsts, inFunction, thenFlow);
+        if (node.elseStatement) {
+          const elseFlow = new Map<string, FlowFact>(flowEnv);
+          for (const [k, f] of elseFacts) elseFlow.set(k, { ...(elseFlow.get(k) ?? {}), ...f });
+          visit(node.elseStatement, shadowed, localConsts, inFunction, elseFlow);
+        }
+        return;
+      }
     }
 
     // 2. `for (const x of arr.filter(p).map(f)) { body }` loop fusion (never wrap labelled loops!)
@@ -1735,7 +1788,7 @@ async function runTsPass(
         ts.isIdentifier(init.declarations[0]!.name) &&
         ts.isCallExpression(expr)
       ) {
-        const pipeIr = matchArrayPipeline(expr, sf, source, 1);
+        const pipeIr = matchArrayPipeline(expr, sf, source, 1, undefined, undefined, flowEnv);
         if (pipeIr && pipeIr.terminal.kind === "collect" && !pipeIr.stages.some((s) => s.kind === "flatMap")) {
           const id = uid++;
           const arrVar = `__ak_fa${id}`;
@@ -2281,7 +2334,7 @@ async function runTsPass(
                 });
               } else {
                 const setVar = `__ak_set${id}`;
-                hoistedDecls.push(`const ${setVar} = new Set([${keys.join(", ")}]);`);
+                hoistedDecls.push(`const ${setVar} = /*#__PURE__*/ new Set([${keys.join(", ")}]);`);
                 edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `${setVar}.has(${targetSrc})` });
               }
             } else if (mapEntries.length <= 8) {
@@ -2292,7 +2345,7 @@ async function runTsPass(
               });
             } else {
               const mapVar = `__ak_map${id}`;
-              hoistedDecls.push(`const ${mapVar} = new Map([${mapEntries.map(([k, v]) => `[${k}, ${v}]`).join(", ")}]);`);
+              hoistedDecls.push(`const ${mapVar} = /*#__PURE__*/ new Map([${mapEntries.map(([k, v]) => `[${k}, ${v}]`).join(", ")}]);`);
               edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `${mapVar}.get(${targetSrc})` });
             }
             sites++;
@@ -2328,7 +2381,7 @@ async function runTsPass(
             edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement });
           } else {
             const setVar = `__ak_set${id}`;
-            hoistedDecls.push(`const ${setVar} = new Set([${staticItems.join(", ")}]);`);
+            hoistedDecls.push(`const ${setVar} = /*#__PURE__*/ new Set([${staticItems.join(", ")}]);`);
             edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `${setVar}.has(${targetSrc})` });
           }
           sites++;
@@ -2360,7 +2413,7 @@ async function runTsPass(
       // 10. Pure array pipeline fusion (>= 2 stages, OR single-stage .reduce() which is ~4.2x faster!)
       const isSingleReduce =
         ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "reduce";
-      const pipeIr = matchArrayPipeline(node, sf, source, isSingleReduce ? 1 : 2);
+      const pipeIr = matchArrayPipeline(node, sf, source, isSingleReduce ? 1 : 2, undefined, undefined, flowEnv);
       if (pipeIr) {
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
         sites++;
@@ -2469,8 +2522,21 @@ async function runTsPass(
       }
     }
 
+    // Drop shadowed/mutated identifiers from flowEnv when crossing a new scope
+    let nextFlow = flowEnv;
+    if (nextFlow.size > 0 && (ts.isFunctionLike(node) || nextShadow !== shadowed)) {
+      if (ts.isFunctionLike(node)) {
+        nextFlow = new Map();
+      } else {
+        const filtered = new Map<string, FlowFact>();
+        for (const [k, v] of nextFlow) {
+          if (!nextShadow.has(k)) filtered.set(k, v);
+        }
+        nextFlow = filtered;
+      }
+    }
     const nextInFn = inFunction || ts.isFunctionLike(node);
-    ts.forEachChild(node, (child) => visit(child, nextShadow, nextConsts, nextInFn));
+    ts.forEachChild(node, (child) => visit(child, nextShadow, nextConsts, nextInFn, nextFlow));
   };
 
   // Seed initial `shadowed` with any top-level declarations/imports that shadow JS/Web global builtins
@@ -2585,6 +2651,44 @@ export async function transformTsSource(
 
   if (totalSites === 0) return null;
   return { code: current, compiledSites: totalSites };
+}
+
+/**
+ * Pre-staging lightweight constant & dead-branch fold (OCaml Flambda phase ordering):
+ * Runs BEFORE library adapters (Effect / Schema / Drizzle / XState / tRPC / Hono) so
+ * feature-flagged dead branches like `if (ENABLE_ADMIN) { app.get(...); }` vanish
+ * prior to library analysis, unlocking full AOT compilation of the live branch!
+ */
+export function runPreStagingConstFold(source: string, filePath: string): string | null {
+  if (!source.includes("if") || !source.includes("const")) return null;
+  const sf = getSharedSourceFile(filePath, source);
+  const { env: constEnv } = collectImmutableConsts(sf, filePath);
+  if (constEnv.size === 0) return null;
+
+  const edits: TextEdit[] = [];
+  const visit = (node: ts.Node, shadowed: ReadonlySet<string>): void => {
+    if (ts.isTypeNode(node)) return;
+    if (ts.isIfStatement(node)) {
+      const condVal = evalStaticExpr(node.expression, constEnv, shadowed);
+      if (condVal && condVal.kind === "prim") {
+        const live = condVal.value ? node.thenStatement : node.elseStatement;
+        const dead = condVal.value ? node.elseStatement : node.thenStatement;
+        if (!dead || !containsHoistedDecl(dead)) {
+          edits.push({
+            start: node.getStart(sf),
+            end: node.getEnd(),
+            replacement: live ? source.slice(live.getStart(sf), live.getEnd()) : "",
+          });
+          return;
+        }
+      }
+    }
+    const nextSh = ts.isFunctionLike(node) || ts.isBlock(node) ? extendShadowedScope(node, shadowed) : shadowed;
+    ts.forEachChild(node, (c) => visit(c, nextSh));
+  };
+  visit(sf, new Set());
+  if (edits.length === 0) return null;
+  return applyTextEdits(source, edits);
 }
 
 /** Built-in default TypeScript optimizer adapter for AlloyKit plugins. */

@@ -36,7 +36,7 @@ import { transformDrizzleSource } from "@alloykit/drizzle";
 import { transformXStateSource } from "@alloykit/xstate";
 import { transformTrpcSource } from "@alloykit/trpc";
 import { transformHonoSource } from "@alloykit/hono";
-import { transformTsSource } from "@alloykit/ts/compiler";
+import { runPreStagingConstFold, transformTsSource } from "@alloykit/ts/compiler";
 
 export interface AlloyKitBunOptions extends EffectTransformOptions {
   /** File path filter (default: /\.[cm]?[jt]sx?$/). */
@@ -87,6 +87,11 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
           ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
           ...(options.onDiagnostic ? { onDiagnostic: options.onDiagnostic } : {}),
         };
+
+        if (options.ts !== false) {
+          const preFolded = runPreStagingConstFold(current, args.path);
+          if (preFolded !== null) { current = preFolded; changed = true; }
+        }
 
         if (options.effect !== false) {
           const effRes = await transformEffectSource(current, args.path, options);
@@ -141,7 +146,10 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
         }
 
         if (options.ts !== false) {
-          const tsRes = await transformTsSource(current, args.path, baseOpts);
+          const tsRes = await transformTsSource(current, args.path, {
+            ...baseOpts,
+            ...(options.optimize ? { optimize: options.optimize } : {}),
+          });
           if (tsRes) { current = tsRes.code; changed = true; }
         }
 

@@ -1,0 +1,87 @@
+// Dual-semantics executable soundness model of AlloyKit Phase 2 Flambda passes:
+//   - Flow-sensitive shape/tag narrowing (mutated-let guard)
+//   - Worker-wrapper option-bag unboxing (out-of-order impure arg eval guard)
+//   - Pre-staging dead-branch fold (hoisted var declaration guard)
+//
+// Code: packages/alloykit-ts/src/flambda-phase2.ts, packages/alloykit-ts/src/transform.ts
+
+const GUARD_MUTATED_LET_FLOW: Bool;
+const GUARD_UNBOX_IMPURE_REORDER: Bool;
+const GUARD_PRESTAGE_HOISTED_VAR: Bool;
+
+type CaseKind =
+    | NarrowMutatedLet
+    | UnboxOutOfOrderImpure
+    | PreStageHoistedVar
+
+type Phase = | Start | Done
+
+struct State {
+    kind: CaseKind,
+    phase: Phase,
+    nat_out: 0..20,
+    opt_out: 0..20,
+}
+
+impl State {
+    action init() -> State {
+        any k: CaseKind {
+            State { kind: k, phase: Start, nat_out: 0, opt_out: 0 }
+        }
+    }
+
+    action run(self) -> State {
+        require self.phase == Start;
+        let nv = match self.kind {
+            NarrowMutatedLet => 7,
+            UnboxOutOfOrderImpure => 12,
+            PreStageHoistedVar => 1,
+        };
+        let ov = match self.kind {
+            NarrowMutatedLet => if GUARD_MUTATED_LET_FLOW { 7 } else { 0 },
+            UnboxOutOfOrderImpure => if GUARD_UNBOX_IMPURE_REORDER { 12 } else { 15 },
+            PreStageHoistedVar => if GUARD_PRESTAGE_HOISTED_VAR { 1 } else { 0 },
+        };
+        Self { ..self, phase: Done, nat_out: nv, opt_out: ov }
+    }
+
+    action next(self) -> State {
+        self.run()
+    }
+
+    fn is_done(self) -> Bool {
+        self.phase == Done
+    }
+
+    fn obs_equiv(self) -> Bool {
+        self.nat_out == self.opt_out
+    }
+}
+
+model fixed {
+    const GUARD_MUTATED_LET_FLOW = true;
+    const GUARD_UNBOX_IMPURE_REORDER = true;
+    const GUARD_PRESTAGE_HOISTED_VAR = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+}
+
+model narrow_mutated_let_bug {
+    ..fixed;
+    const GUARD_MUTATED_LET_FLOW = false;
+    expect = invariant;
+}
+
+model unbox_impure_reorder_bug {
+    ..fixed;
+    const GUARD_UNBOX_IMPURE_REORDER = false;
+    expect = invariant;
+}
+
+model prestage_drop_hoisted_var_bug {
+    ..fixed;
+    const GUARD_PRESTAGE_HOISTED_VAR = false;
+    expect = invariant;
+}

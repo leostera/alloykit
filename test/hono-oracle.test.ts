@@ -624,4 +624,32 @@ describe("@alloykit/hono differential oracle", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("Pre-staging const/branch fold (Flambda phase ordering): dead feature-flagged dynamic Hono route folds BEFORE @alloykit/hono, unlocking 100% hono stripping", async () => {
+    const src = `
+      import { Hono } from "hono";
+
+      const ENABLE_DEBUG_ADMIN = false;
+      const app = new Hono();
+      app.get("/health", (c) => c.json({ ok: true }));
+      if (ENABLE_DEBUG_ADMIN) {
+        const dynamicPath = "/" + Math.random().toString(36);
+        app.get(dynamicPath, (c) => c.text("debug"));
+      }
+
+      export default app;
+    `;
+    const pair = await buildHonoPair(src);
+    try {
+      // Without pre-staging fold, dynamicPath would disqualify Hono AOT!
+      // With pre-staging fold, the dead branch vanishes first -> hono stripped 100%!
+      expect(pair.compiledCode).not.toContain("hono-base");
+      const nRes = await pair.nativeApp.fetch(new Request("http://localhost/health"));
+      const cRes = await pair.compiledApp.fetch(new Request("http://localhost/health"));
+      expect(cRes.status).toBe(nRes.status);
+      expect(await cRes.json()).toEqual(await nRes.json());
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

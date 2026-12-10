@@ -38,7 +38,7 @@ import { transformDrizzleSource } from "@alloykit/drizzle";
 import { transformXStateSource } from "@alloykit/xstate";
 import { transformTrpcSource } from "@alloykit/trpc";
 import { transformHonoSource } from "@alloykit/hono";
-import { transformTsSource } from "@alloykit/ts/compiler";
+import { runPreStagingConstFold, transformTsSource } from "@alloykit/ts/compiler";
 
 export interface AlloyKitEsbuildOptions extends EffectTransformOptions {
   /** File path filter (default: /\.[cm]?[jt]sx?$/). */
@@ -96,6 +96,12 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
           ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
           ...(options.onDiagnostic ? { onDiagnostic: options.onDiagnostic } : {}),
         };
+
+        // 0. Pre-staging lightweight const/dead-branch fold (unlocks library adapters on feature-flagged code!)
+        if (options.ts !== false) {
+          const preFolded = runPreStagingConstFold(current, args.path);
+          if (preFolded !== null) { current = preFolded; changed = true; }
+        }
 
         // 1. Effect v4 + Effect Schema v4
         if (options.effect !== false) {
@@ -160,7 +166,10 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
 
         // 8. Default general-purpose TypeScript optimizer (@alloykit/ts)
         if (options.ts !== false) {
-          const tsRes = await transformTsSource(current, args.path, baseOpts);
+          const tsRes = await transformTsSource(current, args.path, {
+            ...baseOpts,
+            ...(options.optimize ? { optimize: options.optimize } : {}),
+          });
           if (tsRes) { current = tsRes.code; changed = true; }
         }
 
