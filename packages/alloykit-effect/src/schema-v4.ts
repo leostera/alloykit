@@ -137,7 +137,32 @@ function isSimpleLiteral(ast: RawAst): boolean {
   return ast._tag === "Literal" && (typeof ast.literal === "string" || typeof ast.literal === "number" || typeof ast.literal === "boolean");
 }
 
-function emitNode(ctx: EmitCtx, ast: RawAst, v: string, pathExpr: string): string {
+/** True if validating `undefined` against `ast` is guaranteed to fail (so `key in obj` is redundant). */
+function rejectsUndefined(ast: RawAst): boolean {
+  switch (ast._tag) {
+    case "String":
+    case "Number":
+    case "Boolean":
+    case "BigInt":
+    case "Null":
+    case "Arrays":
+    case "Objects":
+      return true;
+    case "Literal":
+      return ast.literal !== undefined;
+    case "Union":
+      return (ast.types?.length ?? 0) > 0 && ast.types!.every(rejectsUndefined);
+    default:
+      return false;
+  }
+}
+
+interface ObjectEmitHints {
+  readonly skipObjectCheck?: boolean;
+  readonly knownDisc?: { readonly key: string; readonly literal: string | number | boolean };
+}
+
+function emitNode(ctx: EmitCtx, ast: RawAst, v: string, pathExpr: string, hints?: ObjectEmitHints): string {
   if (ast.encoding) {
     throw new AlloyEffectUnsupportedError(`Unsupported Effect Schema v4 transformation encoding on ${ast._tag}`);
   }
@@ -213,8 +238,38 @@ function emitNode(ctx: EmitCtx, ast: RawAst, v: string, pathExpr: string): strin
       if (idxSigs.length > 0) {
         throw new AlloyEffectUnsupportedError("Effect Schema v4 indexSignatures not yet supported in vertical slice");
       }
+      let code = hints?.skipObjectCheck
+        ? ""
+        : `if (typeof ${v} !== "object" || ${v} === null || Array.isArray(${v})) ${failStmt(ctx, pathExpr, "expected object")}\n`;
+
+      const hasOptional = props.some((p) => Boolean(p.type.context?.isOptional));
+      if (!hasOptional) {
+        // Fast path: validate all fields BEFORE allocating a single monomorphic object literal!
+        const fields: string[] = [];
+        for (const prop of props) {
+          if (typeof prop.name !== "string") {
+            throw new AlloyEffectUnsupportedError("Symbol property keys not supported");
+          }
+          const keyLit = JSON.stringify(prop.name);
+          if (hints?.knownDisc && hints.knownDisc.key === prop.name && (prop.type.checks?.length ?? 0) === 0) {
+            fields.push(`[${keyLit}]: ${JSON.stringify(hints.knownDisc.literal)}`);
+            continue;
+          }
+          const propVar = nextVar(ctx, "_p");
+          const propPath = `${pathExpr} + "." + ${keyLit}`;
+          if (!rejectsUndefined(prop.type)) {
+            code += `if (!(${keyLit} in ${v})) ${failStmt(ctx, propPath, "missing required property")}\n`;
+          }
+          code += `let ${propVar} = ${v}[${keyLit}];\n`;
+          code += emitNode(ctx, prop.type, propVar, propPath);
+          fields.push(`[${keyLit}]: ${propVar}`);
+        }
+        code += `${v} = { ${fields.join(", ")} };\n`;
+        code += emitChecks(ctx, v, pathExpr, ast.checks);
+        return code;
+      }
+
       const outVar = nextVar(ctx, "_o");
-      let code = `if (typeof ${v} !== "object" || ${v} === null || Array.isArray(${v})) ${failStmt(ctx, pathExpr, "expected object")}\n`;
       code += `const ${outVar} = {};\n`;
       for (const prop of props) {
         if (typeof prop.name !== "string") {
@@ -234,7 +289,9 @@ function emitNode(ctx: EmitCtx, ast: RawAst, v: string, pathExpr: string): strin
           code += `  ${outVar}[${keyLit}] = ${propVar};\n`;
           code += `}\n`;
         } else {
-          code += `if (!(${keyLit} in ${v})) ${failStmt(ctx, propPath, "missing required property")}\n`;
+          if (!rejectsUndefined(prop.type)) {
+            code += `if (!(${keyLit} in ${v})) ${failStmt(ctx, propPath, "missing required property")}\n`;
+          }
           code += `let ${propVar} = ${v}[${keyLit}];\n`;
           code += propCheck;
           code += `${outVar}[${keyLit}] = ${propVar};\n`;
@@ -273,12 +330,12 @@ function emitNode(ctx: EmitCtx, ast: RawAst, v: string, pathExpr: string): strin
           }
           if (validDisc) {
             const keyLit = JSON.stringify(discKey);
-            let code = `if (typeof ${v} !== "object" || ${v} === null) ${failStmt(ctx, pathExpr, "expected object")}\n`;
+            let code = `if (typeof ${v} !== "object" || ${v} === null || Array.isArray(${v})) ${failStmt(ctx, pathExpr, "expected object")}\n`;
             code += `switch (${v}[${keyLit}]) {\n`;
             for (const branch of types) {
-              const litVal = branch.propertySignatures!.find((p) => p.name === discKey)!.type.literal;
+              const litVal = branch.propertySignatures!.find((p) => p.name === discKey)!.type.literal as string | number | boolean;
               code += `  case ${JSON.stringify(litVal)}: {\n`;
-              code += emitNode(ctx, branch, v, pathExpr);
+              code += emitNode(ctx, branch, v, pathExpr, { skipObjectCheck: true, knownDisc: { key: discKey, literal: litVal } });
               code += `    break;\n  }\n`;
             }
             code += `  default: ${failStmt(ctx, `${pathExpr} + "." + ${keyLit}`, "unexpected discriminator")}\n`;

@@ -489,4 +489,160 @@ describe("@alloykit/effect differential oracle", () => {
       await pair.cleanup();
     }
   });
+
+  test("Lexical Effect.scoped (LIFO acquireRelease & addFinalizer on Ok/Fail/Die) + Layer.provideMerge + Layer.empty", async () => {
+    const src = `
+      import { Effect, Layer, Context, Exit } from "effect";
+
+      class Base extends Context.Service<Base, { readonly n: number }>()("Base") {}
+      class Derived extends Context.Service<Derived, { readonly doubled: number }>()("Derived") {}
+
+      const BaseLive = Layer.succeed(Base, { n: 21 });
+      const DerivedLive = Layer.effect(
+        Derived,
+        Effect.gen(function* () {
+          const b = yield* Base;
+          return { doubled: b.n * 2 };
+        }),
+      );
+      const BothLive = DerivedLive.pipe(Layer.provideMerge(BaseLive), Layer.provide(Layer.empty));
+
+      export function runScopedAndMerge() {
+        const log: string[] = [];
+
+        const okVal = Effect.runSync(
+          Effect.gen(function* () {
+            const a = yield* Effect.acquireRelease(
+              Effect.sync(() => { log.push("acq:A"); return "A"; }),
+              (r, ex) => Effect.sync(() => { log.push("rel:" + r + ":" + ex._tag); }),
+            );
+            const b = yield* Effect.acquireRelease(
+              Effect.sync(() => { log.push("acq:B"); return "B"; }),
+              (r, ex) => Effect.sync(() => { log.push("rel:" + r + ":" + ex._tag); }),
+            );
+            yield* Effect.addFinalizer((ex) => Effect.sync(() => { log.push("fin:" + ex._tag); }));
+            return a + "+" + b;
+          }).pipe(Effect.scoped),
+        );
+
+        const failExit = Effect.runSyncExit(
+          Effect.gen(function* () {
+            yield* Effect.acquireRelease(
+              Effect.sync(() => { log.push("acq:F1"); return "F1"; }),
+              (r, ex) => Effect.sync(() => { log.push("rel:" + r + ":" + ex._tag); }),
+            );
+            yield* Effect.fail("boom");
+            yield* Effect.acquireRelease(
+              Effect.sync(() => { log.push("acq:F2"); return "F2"; }),
+              (r) => Effect.sync(() => { log.push("rel:" + r); }),
+            );
+            return "unreachable";
+          }).pipe(Effect.scoped),
+        );
+
+        const merged = Effect.runSync(
+          Effect.gen(function* () {
+            const b = yield* Base;
+            const d = yield* Derived;
+            return b.n + d.doubled;
+          }).pipe(Effect.provide(BothLive)),
+        );
+
+        return { okVal, failIsFailure: Exit.isFailure(failExit), merged, log };
+      }
+    `;
+
+    const pair = await buildAndLoadPair(src);
+    try {
+      assertEffectStrippedAndSafe(pair.compiledCode);
+      expect(pair.compiledMod.runScopedAndMerge()).toEqual(pair.nativeMod.runScopedAndMerge());
+    } finally {
+      await pair.cleanup();
+    }
+  });
+
+  test("Cross-file module specialization: imported Context.Service + Layer across files erase Effect completely", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "alloykit-xfile-"));
+    try {
+      await writeFile(
+        join(tmpDir, "services.ts"),
+        `
+        import { Context, Effect, Layer } from "effect";
+
+        export class Config extends Context.Service<Config, { readonly mult: number }>()("Config") {}
+        export class Calc extends Context.Service<Calc, { readonly apply: (n: number) => Effect.Effect<number> }>()("Calc") {}
+
+        export const ConfigLive = Layer.succeed(Config, { mult: 7 });
+        export const CalcLive = Layer.effect(
+          Calc,
+          Effect.gen(function* () {
+            const cfg = yield* Config;
+            return {
+              apply: (n: number) => Effect.succeed(n * cfg.mult),
+            };
+          }),
+        );
+        export const AppLive = CalcLive.pipe(Layer.provideMerge(ConfigLive));
+        `,
+      );
+      const entryPath = join(tmpDir, "entry.ts");
+      await writeFile(
+        entryPath,
+        `
+        import { Effect } from "effect";
+        import { AppLive, Calc, Config } from "./services.js";
+
+        export function compute(x: number): number {
+          return Effect.runSync(
+            Effect.gen(function* () {
+              const cfg = yield* Config;
+              const calc = yield* Calc;
+              const res = yield* calc.apply(x);
+              return res + cfg.mult;
+            }).pipe(Effect.provide(AppLive)),
+          );
+        }
+        `,
+      );
+
+      const [nativeRes, compiledRes] = await Promise.all([
+        esbuild.build({
+          entryPoints: [entryPath],
+          bundle: true,
+          format: "esm",
+          platform: "neutral",
+          mainFields: ["module", "main"],
+          nodePaths: [join(REPO_ROOT, "node_modules")],
+          write: false,
+        }),
+        esbuild.build({
+          entryPoints: [entryPath],
+          bundle: true,
+          format: "esm",
+          platform: "neutral",
+          mainFields: ["module", "main"],
+          nodePaths: [join(REPO_ROOT, "node_modules")],
+          alias: { "@alloykit/effect/runtime": RUNTIME_ENTRY },
+          write: false,
+          plugins: [alloykitEsbuild({ onUnsupported: "error" })],
+        }),
+      ]);
+
+      const nativeCode = nativeRes.outputFiles![0]!.text;
+      const compiledCode = compiledRes.outputFiles![0]!.text;
+      assertEffectStrippedAndSafe(compiledCode);
+
+      const nOut = join(tmpDir, "native.mjs");
+      const cOut = join(tmpDir, "compiled.mjs");
+      await writeFile(nOut, nativeCode);
+      await writeFile(cOut, compiledCode);
+
+      const nMod = await import(pathToFileURL(nOut).href);
+      const cMod = await import(pathToFileURL(cOut).href);
+      expect(cMod.compute(6)).toBe(nMod.compute(6));
+      expect(cMod.compute(6)).toBe(49);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

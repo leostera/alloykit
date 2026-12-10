@@ -22,6 +22,8 @@ export interface EffectCaps {
   readonly canDie: boolean;
   /** Service tag names yielded via `yield* ServiceTag`. */
   readonly services: ReadonlySet<string>;
+  /** True if evaluation registers finalizers requiring an enclosing `Effect.scoped`. */
+  readonly needsScope?: boolean;
 }
 
 export const PURE_CAPS: EffectCaps = {
@@ -29,6 +31,7 @@ export const PURE_CAPS: EffectCaps = {
   canFail: false,
   canDie: false,
   services: new Set(),
+  needsScope: false,
 };
 
 export function mergeCaps(a: EffectCaps, b: EffectCaps): EffectCaps {
@@ -39,6 +42,7 @@ export function mergeCaps(a: EffectCaps, b: EffectCaps): EffectCaps {
     canFail: a.canFail || b.canFail,
     canDie: a.canDie || b.canDie,
     services,
+    needsScope: Boolean(a.needsScope || b.needsScope),
   };
 }
 
@@ -52,11 +56,13 @@ export function removeServices(caps: EffectCaps, provided: ReadonlySet<string>):
 }
 
 export type LayerIR =
+  | { readonly kind: "LayerEmpty"; readonly id: string; readonly caps: EffectCaps }
   | { readonly kind: "LayerSucceed"; readonly id: string; readonly tag: string; readonly implExpr: string; readonly caps: EffectCaps }
   | { readonly kind: "LayerSync"; readonly id: string; readonly tag: string; readonly thunkExpr: string; readonly caps: EffectCaps }
   | { readonly kind: "LayerEffect"; readonly id: string; readonly tag: string; readonly effect: EffectIR; readonly caps: EffectCaps }
   | { readonly kind: "LayerMerge"; readonly id: string; readonly layers: ReadonlyArray<LayerIR>; readonly caps: EffectCaps }
-  | { readonly kind: "LayerProvide"; readonly id: string; readonly target: LayerIR; readonly dependency: LayerIR; readonly caps: EffectCaps };
+  | { readonly kind: "LayerProvide"; readonly id: string; readonly target: LayerIR; readonly dependency: LayerIR; readonly caps: EffectCaps }
+  | { readonly kind: "LayerProvideMerge"; readonly id: string; readonly target: LayerIR; readonly dependency: LayerIR; readonly caps: EffectCaps };
 
 export type GenStep =
   | { readonly kind: "YieldBind"; readonly declKind: "const" | "let" | "var"; readonly pattern: string; readonly effect: EffectIR }
@@ -162,6 +168,21 @@ export type EffectIR =
       readonly caps: EffectCaps;
     }
   | { readonly kind: "Gen"; readonly steps: ReadonlyArray<GenStep>; readonly caps: EffectCaps }
+  | { readonly kind: "Scoped"; readonly body: EffectIR; readonly caps: EffectCaps }
+  | {
+      readonly kind: "AcquireRelease";
+      readonly acquire: EffectIR;
+      readonly releaseParam: string | null;
+      readonly releaseExitParam: string | null;
+      readonly release: EffectIR;
+      readonly caps: EffectCaps;
+    }
+  | {
+      readonly kind: "AddFinalizer";
+      readonly exitParam: string | null;
+      readonly finalizer: EffectIR;
+      readonly caps: EffectCaps;
+    }
   | { readonly kind: "Service"; readonly tag: string; readonly caps: EffectCaps }
   | { readonly kind: "ProvideService"; readonly inner: EffectIR; readonly tag: string; readonly implExpr: string; readonly caps: EffectCaps }
   | { readonly kind: "ProvideLayer"; readonly inner: EffectIR; readonly layer: LayerIR; readonly caps: EffectCaps }
@@ -184,6 +205,8 @@ export interface MatchIR {
 /** Collect all service tags directly provided by a LayerIR. */
 export function layerProvidedTags(layer: LayerIR, out = new Set<string>()): Set<string> {
   switch (layer.kind) {
+    case "LayerEmpty":
+      return out;
     case "LayerSucceed":
     case "LayerSync":
     case "LayerEffect":
@@ -193,6 +216,10 @@ export function layerProvidedTags(layer: LayerIR, out = new Set<string>()): Set<
       for (const l of layer.layers) layerProvidedTags(l, out);
       return out;
     case "LayerProvide":
+      layerProvidedTags(layer.target, out);
+      return out;
+    case "LayerProvideMerge":
+      layerProvidedTags(layer.dependency, out);
       layerProvidedTags(layer.target, out);
       return out;
   }

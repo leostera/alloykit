@@ -128,7 +128,11 @@ export function tryEmitCpsGenBody(
   let counter = 0;
   const fresh = (p: string) => `__ak_c${p}${counter++}`;
 
-  function emitStmts(stmts: ReadonlyArray<ts.Statement>, startIdx: number): string | null {
+  function emitStmts(
+    stmts: ReadonlyArray<ts.Statement>,
+    startIdx: number,
+    fallthroughExpr: string = `${effectNs}.void`,
+  ): string | null {
     const lines: string[] = [];
 
     for (let i = startIdx; i < stmts.length; i++) {
@@ -174,14 +178,18 @@ export function tryEmitCpsGenBody(
         const patText = sliceNode(sf, source, decl.name);
         const rest = stmts.slice(i + 1);
 
-        // If nothing remains after this yield, still run the effect and return void
+        // If nothing remains after this yield, jump to fallthrough or return void
         if (rest.length === 0) {
-          lines.push(`return ${effectNs}.asVoid(${yieldExpr});`);
+          if (fallthroughExpr === `${effectNs}.void`) {
+            lines.push(`return ${effectNs}.asVoid(${yieldExpr});`);
+          } else {
+            lines.push(`return ${effectNs}.flatMap(${yieldExpr}, () => ${fallthroughExpr});`);
+          }
           return lines.join("\n");
         }
 
         // Pure tail optimization: use Effect.map instead of Effect.flatMap + Effect.succeed!
-        if (isPureTail(rest)) {
+        if (fallthroughExpr === `${effectNs}.void` && isPureTail(rest)) {
           const tailBody = rest.map((s) => sliceNode(sf, source, s)).join("\n");
           if (isLet) {
             const tmp = fresh("v");
@@ -192,7 +200,7 @@ export function tryEmitCpsGenBody(
           return lines.join("\n");
         }
 
-        const restBody = emitStmts(stmts, i + 1);
+        const restBody = emitStmts(stmts, i + 1, fallthroughExpr);
         if (restBody === null) return null;
         if (isLet) {
           const tmp = fresh("v");
@@ -215,15 +223,19 @@ export function tryEmitCpsGenBody(
           const yieldExpr = sliceNode(sf, source, u.expression);
           const rest = stmts.slice(i + 1);
           if (rest.length === 0) {
-            lines.push(`return ${effectNs}.asVoid(${yieldExpr});`);
+            if (fallthroughExpr === `${effectNs}.void`) {
+              lines.push(`return ${effectNs}.asVoid(${yieldExpr});`);
+            } else {
+              lines.push(`return ${effectNs}.flatMap(${yieldExpr}, () => ${fallthroughExpr});`);
+            }
             return lines.join("\n");
           }
-          if (isPureTail(rest)) {
+          if (fallthroughExpr === `${effectNs}.void` && isPureTail(rest)) {
             const tailBody = rest.map((s) => sliceNode(sf, source, s)).join("\n");
             lines.push(`return ${effectNs}.map(${yieldExpr}, () => {\n${tailBody}\n});`);
             return lines.join("\n");
           }
-          const restBody = emitStmts(stmts, i + 1);
+          const restBody = emitStmts(stmts, i + 1, fallthroughExpr);
           if (restBody === null) return null;
           lines.push(`return ${effectNs}.flatMap(${yieldExpr}, () => {\n${restBody}\n});`);
           return lines.join("\n");
@@ -258,20 +270,30 @@ export function tryEmitCpsGenBody(
 
         // 4c. Tail if / else (last statement in block)
         if (isLast) {
-          const thenBody = emitStmts(thenStmts, 0);
+          const thenBody = emitStmts(thenStmts, 0, fallthroughExpr);
           if (thenBody === null) return null;
           if (elseStmts !== null) {
-            const elseBody = emitStmts(elseStmts, 0);
+            const elseBody = emitStmts(elseStmts, 0, fallthroughExpr);
             if (elseBody === null) return null;
             lines.push(`if (${condText}) {\n${thenBody}\n} else {\n${elseBody}\n}`);
           } else {
-            lines.push(`if (${condText}) {\n${thenBody}\n}\nreturn ${effectNs}.void;`);
+            lines.push(`if (${condText}) {\n${thenBody}\n} else {\nreturn ${fallthroughExpr};\n}`);
           }
           return lines.join("\n");
         }
 
-        // Non-tail if with yield*/return and fallthrough: fall back to native generator
-        return null;
+        // 4d. Non-tail if/else with yield* or early return -> emit join-point continuation!
+        const restBody = emitStmts(stmts, i + 1, fallthroughExpr);
+        if (restBody === null) return null;
+        const joinFn = fresh("k");
+        const joinCall = `${joinFn}()`;
+        const thenBody = emitStmts(thenStmts, 0, joinCall);
+        if (thenBody === null) return null;
+        const elseBody = elseStmts !== null ? emitStmts(elseStmts, 0, joinCall) : `return ${joinCall};`;
+        if (elseBody === null) return null;
+        lines.push(`const ${joinFn} = () => {\n${restBody}\n};`);
+        lines.push(`if (${condText}) {\n${thenBody}\n} else {\n${elseBody}\n}`);
+        return lines.join("\n");
       }
 
       // 5. Any other statement: only safe raw if it contains neither yield* nor return
@@ -281,7 +303,7 @@ export function tryEmitCpsGenBody(
       lines.push(sliceNode(sf, source, stmt));
     }
 
-    lines.push(`return ${effectNs}.void;`);
+    lines.push(`return ${fallthroughExpr};`);
     return lines.join("\n");
   }
 

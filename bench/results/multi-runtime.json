@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-10T02:48:44.861Z",
+  "timestamp": "2026-12-10T04:00:25.591Z",
   "machine": {
     "platform": "darwin",
     "arch": "arm64",
@@ -8,11 +8,11 @@
   "effectVersion": "4.2.1",
   "bundle": {
     "nativeMinBytes": 376187,
-    "compiledMinBytes": 7354,
-    "minRatio": 51.2,
+    "compiledMinBytes": 5807,
+    "minRatio": 64.8,
     "nativeGzBytes": 125122,
-    "compiledGzBytes": 1769,
-    "gzRatio": 70.7,
+    "compiledGzBytes": 1604,
+    "gzRatio": 78,
     "hasEval": false,
     "effectStripped": true
   },
@@ -20,29 +20,29 @@
     "bun": {
       "runtimeVersion": "Bun 1.4.5",
       "valid": {
-        "native": 25004.3,
-        "compiled": 640.6,
-        "speedup": 39
+        "native": 17358.7,
+        "compiled": 237.3,
+        "speedup": 73.1
       },
       "managedValid": {
-        "native": 7043.5,
-        "compiled": 231.1,
-        "speedup": 30.5
+        "native": 3253.2,
+        "compiled": 159.8,
+        "speedup": 20.4
       },
       "typedErr": {
-        "native": 23483.6,
-        "compiled": 976,
-        "speedup": 24.1
+        "native": 13243.8,
+        "compiled": 539.3,
+        "speedup": 24.6
       },
       "schemaReject": {
-        "native": 21418.7,
-        "compiled": 612.3,
-        "speedup": 35
+        "native": 11986.2,
+        "compiled": 261.5,
+        "speedup": 45.8
       },
       "asyncValid": {
-        "native": 19822.8,
-        "compiled": 1519.5,
-        "speedup": 13
+        "native": 15083.6,
+        "compiled": 1007.2,
+        "speedup": 15
       },
       "coldHeapDeltaKb": {
         "native": 2549,
@@ -50,99 +50,99 @@
         "ratio": 53.1
       },
       "rssDeltaKb": {
-        "native": 8208.1,
+        "native": 8224.1,
         "compiled": 1,
-        "ratio": 8208.1
+        "ratio": 8224.1
       },
       "coldStartupDeltaMs": {
-        "native": 25.74,
-        "compiled": 0.38,
-        "speedup": 67.7
+        "native": 28.6,
+        "compiled": 0.81,
+        "speedup": 35.3
       }
     },
     "node": {
       "runtimeVersion": "Node v26.14.0",
       "valid": {
-        "native": 25870.5,
-        "compiled": 523.3,
-        "speedup": 49.4
+        "native": 15647.3,
+        "compiled": 111.3,
+        "speedup": 140.6
       },
       "managedValid": {
-        "native": 6603.6,
-        "compiled": 252.7,
-        "speedup": 26.1
+        "native": 3645.9,
+        "compiled": 67.1,
+        "speedup": 54.4
       },
       "typedErr": {
-        "native": 32960.2,
-        "compiled": 431.2,
-        "speedup": 76.4
+        "native": 18934.4,
+        "compiled": 137.1,
+        "speedup": 138.1
       },
       "schemaReject": {
-        "native": 17290.1,
-        "compiled": 138.5,
-        "speedup": 124.8
+        "native": 12896.5,
+        "compiled": 100.2,
+        "speedup": 128.7
       },
       "asyncValid": {
-        "native": 13134.9,
-        "compiled": 567.1,
-        "speedup": 23.2
+        "native": 12766.4,
+        "compiled": 356.7,
+        "speedup": 35.8
       },
       "coldHeapDeltaKb": {
-        "native": 2636.4,
-        "compiled": 28.1,
-        "ratio": 93.8
+        "native": 2622.8,
+        "compiled": 24.2,
+        "ratio": 108.4
       },
       "rssDeltaKb": {
-        "native": 11872.6,
-        "compiled": 1,
-        "ratio": 11872.6
+        "native": 12256.7,
+        "compiled": 64,
+        "ratio": 191.5
       },
       "coldStartupDeltaMs": {
-        "native": 20.64,
-        "compiled": 0.17,
-        "speedup": 121.4
+        "native": 28.1,
+        "compiled": 0.24,
+        "speedup": 117.1
       }
     },
     "workerd": {
       "coldHeapDeltaKb": {
-        "native": 1984.6,
-        "compiled": 22.7,
-        "ratio": 87.4
+        "native": 1984.5,
+        "compiled": 19.5,
+        "ratio": 101.8
       },
       "rssDeltaPerIsolateKb": {
         "native": 5746,
-        "compiled": 69,
-        "ratio": 83.3
+        "compiled": 16,
+        "ratio": 359.1
       },
       "coldBootDeltaPerIsolateMs": {
-        "native": 28.52,
-        "compiled": 0.65,
-        "speedup": 43.9
+        "native": 27.41,
+        "compiled": 0.88,
+        "speedup": 31.1
       },
       "valid": {
-        "native": 11076.5,
-        "compiled": 106.6,
-        "speedup": 103.9
+        "native": 10901.8,
+        "compiled": 51.6,
+        "speedup": 211.3
       },
       "managedValid": {
-        "native": 3651.9,
-        "compiled": 46.2,
-        "speedup": 79
+        "native": 3641.3,
+        "compiled": 33.5,
+        "speedup": 108.7
       },
       "typedErr": {
-        "native": 16147.7,
-        "compiled": 135.6,
-        "speedup": 119.1
+        "native": 16245.7,
+        "compiled": 87.6,
+        "speedup": 185.5
       },
       "schemaReject": {
-        "native": 14464.8,
-        "compiled": 106.8,
-        "speedup": 135.4
+        "native": 14778.2,
+        "compiled": 65.6,
+        "speedup": 225.3
       },
       "asyncValid": {
-        "native": 11341.6,
-        "compiled": 530.9,
-        "speedup": 21.4
+        "native": 11568.2,
+        "compiled": 279.5,
+        "speedup": 41.4
       }
     }
   }

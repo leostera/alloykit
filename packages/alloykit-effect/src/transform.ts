@@ -41,6 +41,7 @@ import {
   type RuntimeNames,
 } from "./codegen.js";
 import { tryEmitCpsGenBody } from "./cps.js";
+import { populateCrossFileBindings } from "./module-graph.js";
 import { AlloyEffectUnsupportedError, layerProvidedTags, type EffectIR, type LayerIR } from "./ir.js";
 import { compileEffectV4Schema } from "./schema-v4.js";
 
@@ -192,6 +193,9 @@ export async function transformEffectSource(
   const edits: TextEdit[] = [];
   let compiledCount = 0;
   let fallbackCount = 0;
+
+  // ── Pass 0.5: Cross-file specialization for relative imports (Context.Service & self-contained Layers) ──
+  const crossFileSpecifiers = await populateCrossFileBindings(sf, filePath, ctx, emitBodyFn);
 
   // ── Pass 1: Collect declarations (top-level AND function-block-local Layers / Effect helpers) ──
 
@@ -440,6 +444,8 @@ export async function transformEffectSource(
 
   const localPrunableNames = new Set(localPrunableStmts.map((l) => l.name));
   const coveredSpans: Array<{ start: number; end: number }> = [];
+  // Check conservatively whether any source call could construct a _Die sentinel (Effect.die / dieSync / orDie / orDieWith)
+  const moduleMayConstructDie = /\b(die|dieSync|orDie|orDieWith)\b/.test(source);
   const isInsideCovered = (node: ts.Node) => {
     const s = node.getStart(sf);
     const e = node.getEnd();
@@ -557,8 +563,7 @@ export async function transformEffectSource(
 
         if (
           !isPrunableHelperInit &&
-          (isNsMember(node.expression, "Effect", "fnUntraced", ctx, shadowed) ||
-            isNsMember(node.expression, "Effect", "fnUntracedEager", ctx, shadowed)) &&
+          isNsMember(node.expression, "Effect", "fnUntraced", ctx, shadowed) &&
           node.arguments.length === 1
         ) {
           const genArg = unwrapParens(node.arguments[0]!);
@@ -634,9 +639,11 @@ export async function transformEffectSource(
         const effIr = await analyzeEffectExpr(call.bridgeExpr, ctx, call.shadowed, new Map(), {
           emitEffectBodyFn: emitBodyFn,
         });
-        if (effIr.caps.services.size > 0) {
+        if (effIr.caps.services.size > 0 || effIr.caps.needsScope) {
           throw new AlloyEffectUnsupportedError(
-            `Unprovided Effect service(s) in bridged test: ${[...effIr.caps.services].join(", ")}`,
+            effIr.caps.needsScope
+              ? "Unprovided Scope in bridged test"
+              : `Unprovided Effect service(s) in bridged test: ${[...effIr.caps.services].join(", ")}`,
           );
         }
         // Find local binding name for Effect namespace
@@ -867,6 +874,9 @@ export async function transformEffectSource(
         const effIr = await analyzeEffectExpr(call.node.arguments[0]!, ctx, call.shadowed, new Map(), {
           emitEffectBodyFn: emitBodyFn,
         });
+        if (effIr.caps.needsScope) {
+          throw new AlloyEffectUnsupportedError(`Unprovided Scope in ManagedRuntime ${call.mrtName}`);
+        }
         for (const reqSvc of effIr.caps.services) {
           if (!mrt.provided.has(reqSvc)) {
             throw new AlloyEffectUnsupportedError(`Unprovided service ${reqSvc} in ManagedRuntime ${call.mrtName}`);
@@ -878,14 +888,26 @@ export async function transformEffectSource(
         }
         const runnerKey: keyof RuntimeNames =
           call.kind === "mrtRunSync" ? "runSync" : call.kind === "mrtRunSyncExit" ? "runSyncExit" : call.kind === "mrtRunPromise" ? "runPromise" : "runPromiseExit";
-        usedRuntime.add(runnerKey);
-        const envExpr = mrt.isAsyncLayer ? `await ${mrt.compiledVar}.get()` : `${mrt.compiledVar}.get()`;
+        const envExpr = mrt.isAsyncLayer
+          ? `await ${mrt.compiledVar}.get()`
+          : `(${mrt.compiledVar}.e ?? ${mrt.compiledVar}.g())`;
         const asyncKw = effIr.caps.isAsync || mrt.isAsyncLayer ? "async " : "";
         const bodyJs = emitEffectBody(effIr, cgCtx, `${prefix}menv`);
+        const directSafe =
+          (call.kind === "mrtRunSync" || call.kind === "mrtRunPromise") &&
+          !effIr.caps.canFail &&
+          !moduleMayConstructDie;
+        let replacement: string;
+        if (directSafe) {
+          replacement = `(${asyncKw}() => { const ${prefix}menv = ${envExpr};\n${bodyJs}\n})()`;
+        } else {
+          usedRuntime.add(runnerKey);
+          replacement = `${rt[runnerKey]}(${asyncKw}() => { const ${prefix}menv = ${envExpr};\n${bodyJs}\n})`;
+        }
         edits.push({
           start: call.node.getStart(sf),
           end: call.node.getEnd(),
-          replacement: `${rt[runnerKey]}(${asyncKw}() => { const ${prefix}menv = ${envExpr};\n${bodyJs}\n})`,
+          replacement,
         });
         compiledCount++;
         options.onDiagnostic?.({ filePath, kind: "compiled", site: call.kind });
@@ -897,9 +919,11 @@ export async function transformEffectSource(
         emitEffectBodyFn: emitBodyFn,
       });
 
-      if (effIr.caps.services.size > 0) {
+      if (effIr.caps.services.size > 0 || effIr.caps.needsScope) {
         throw new AlloyEffectUnsupportedError(
-          `Unprovided Effect service(s) at run boundary: ${[...effIr.caps.services].join(", ")}`,
+          effIr.caps.needsScope
+            ? "Unprovided Scope at run boundary"
+            : `Unprovided Effect service(s) at run boundary: ${[...effIr.caps.services].join(", ")}`,
         );
       }
 
@@ -908,12 +932,22 @@ export async function transformEffectSource(
       }
 
       const runnerKey: keyof RuntimeNames = call.kind;
-      usedRuntime.add(runnerKey);
       const thunkJs = emitEffectThunk(effIr, cgCtx, false);
+      const directSafe =
+        (call.kind === "runSync" || call.kind === "runPromise") &&
+        !effIr.caps.canFail &&
+        !moduleMayConstructDie;
+      let replacement: string;
+      if (directSafe) {
+        replacement = `${thunkJs}()`;
+      } else {
+        usedRuntime.add(runnerKey);
+        replacement = `${rt[runnerKey]}(${thunkJs})`;
+      }
       edits.push({
         start: call.node.getStart(sf),
         end: call.node.getEnd(),
-        replacement: `${rt[runnerKey]}(${thunkJs})`,
+        replacement,
       });
       compiledCount++;
       options.onDiagnostic?.({ filePath, kind: "compiled", site: call.kind });
@@ -1076,7 +1110,7 @@ export async function transformEffectSource(
 
   // ── Pass 4: Prune unreferenced pure Effect declarations & unused `effect` imports ──
   transformed = pruneDeadCode(transformed, filePath, {
-    prunableModules: isEffectModuleSpecifier,
+    prunableModules: (spec) => isEffectModuleSpecifier(spec) || crossFileSpecifiers.has(spec),
     prunableBindings: ctx.prunableBindings,
   });
 

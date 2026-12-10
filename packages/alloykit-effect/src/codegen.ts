@@ -28,6 +28,8 @@ export interface CodegenContext {
   readonly usedRuntime: Set<keyof RuntimeNames>;
   /** When set (hybrid/bridge mode), ExitWrap constructs native Exit.succeed/fail/die. */
   readonly nativeExitNs?: string | null;
+  /** Active lexical scope finalizer stack variable inside `Effect.scoped`. */
+  readonly scopeVar?: string | null;
   varCounter: number;
 }
 
@@ -53,6 +55,7 @@ export function emitEffectBody(ir: EffectIR, ctx: CodegenContext, envVar = ctx.e
     envVar,
     usedRuntime: ctx.usedRuntime,
     nativeExitNs: ctx.nativeExitNs ?? null,
+    scopeVar: ctx.scopeVar ?? null,
     get varCounter() {
       return ctx.varCounter;
     },
@@ -132,6 +135,66 @@ function emitEvalInto(ir: EffectIR, outVar: string, ctx: CodegenContext): string
 
     case "Suspend":
       return emitEvalInto(ir.body, outVar, ctx);
+
+    case "Map": {
+      const innerVar = freshVar(ctx, "_m");
+      const evalInner = emitEvalInto(ir.inner, innerVar, ctx);
+      if (!ir.inner.caps.canFail) {
+        return `${evalInner}\nconst ${outVar} = (${ir.fnExpr})(${innerVar});`;
+      }
+      return `${evalInner}\nconst ${outVar} = ${isFail()}(${innerVar}) ? ${innerVar} : (${ir.fnExpr})(${innerVar});`;
+    }
+
+    case "CatchTags": {
+      const innerVar = freshVar(ctx, "_ct");
+      const evalInner = emitEvalInto(ir.inner, innerVar, ctx);
+      if (!ir.inner.caps.canFail) {
+        return `${evalInner}\nconst ${outVar} = ${innerVar};`;
+      }
+      const cases = ir.cases.map((c) => {
+        const bindLine = c.param !== null ? `const ${c.param} = ${innerVar}.e;\n` : "";
+        const hVar = freshVar(ctx, "_ch");
+        const evalH = emitEvalInto(c.handler, hVar, ctx);
+        return `  case ${JSON.stringify(c.tag)}: {\n${bindLine}${evalH}\n${outVar} = ${hVar};\nbreak;\n  }`;
+      });
+      return (
+        `let ${outVar};\n${evalInner}\n` +
+        `if (${isFail()}(${innerVar}) && ${innerVar}.e !== null && typeof ${innerVar}.e === "object") {\n` +
+        `  switch (${innerVar}.e._tag) {\n${cases.join("\n")}\n  default: ${outVar} = ${innerVar};\n  }\n` +
+        `} else { ${outVar} = ${innerVar}; }`
+      );
+    }
+
+    case "CatchTag": {
+      const innerVar = freshVar(ctx, "_ct");
+      const evalInner = emitEvalInto(ir.inner, innerVar, ctx);
+      if (!ir.inner.caps.canFail) {
+        return `${evalInner}\nconst ${outVar} = ${innerVar};`;
+      }
+      const bindLine = ir.param !== null ? `const ${ir.param} = ${innerVar}.e;\n` : "";
+      const hVar = freshVar(ctx, "_ch");
+      const evalH = emitEvalInto(ir.handler, hVar, ctx);
+      return (
+        `let ${outVar};\n${evalInner}\n` +
+        `if (${isFail()}(${innerVar}) && ${innerVar}.e !== null && typeof ${innerVar}.e === "object" && ${innerVar}.e._tag === ${JSON.stringify(ir.tag)}) {\n` +
+        `${bindLine}${evalH}\n${outVar} = ${hVar};\n} else { ${outVar} = ${innerVar}; }`
+      );
+    }
+
+    case "CatchAll": {
+      const innerVar = freshVar(ctx, "_ca");
+      const evalInner = emitEvalInto(ir.inner, innerVar, ctx);
+      if (!ir.inner.caps.canFail) {
+        return `${evalInner}\nconst ${outVar} = ${innerVar};`;
+      }
+      const bindLine = ir.param !== null ? `const ${ir.param} = ${innerVar}.e;\n` : "";
+      const hVar = freshVar(ctx, "_ch");
+      const evalH = emitEvalInto(ir.handler, hVar, ctx);
+      return (
+        `let ${outVar};\n${evalInner}\n` +
+        `if (${isFail()}(${innerVar})) {\n${bindLine}${evalH}\n${outVar} = ${hVar};\n} else { ${outVar} = ${innerVar}; }`
+      );
+    }
 
     default: {
       // Complex combinator: evaluate in a zero-overhead inline IIFE
@@ -594,6 +657,63 @@ function emitReturn(ir: EffectIR, ctx: CodegenContext): string {
     case "Gen":
       return emitGenSteps(ir.steps, ctx);
 
+    case "Scoped": {
+      const scVar = freshVar(ctx, "_sc");
+      const resVar = freshVar(ctx, "_sr");
+      const threwVar = freshVar(ctx, "_st");
+      const errVar = freshVar(ctx, "_se");
+      const exitVar = freshVar(ctx, "_sx");
+      const idxVar = freshVar(ctx, "_si");
+      const scCtx: CodegenContext = {
+        rt: ctx.rt,
+        envVar: ctx.envVar,
+        usedRuntime: ctx.usedRuntime,
+        nativeExitNs: ctx.nativeExitNs ?? null,
+        scopeVar: scVar,
+        get varCounter() { return ctx.varCounter; },
+        set varCounter(v: number) { ctx.varCounter = v; },
+      };
+      const isAsync = ir.caps.isAsync;
+      const asyncKw = isAsync ? "async " : "";
+      const awaitKw = isAsync ? "await " : "";
+      const bodyCode = emitReturn(ir.body, scCtx);
+      const mkExit = ctx.nativeExitNs
+        ? `${threwVar} ? ${ctx.nativeExitNs}.die(${useRt(ctx, "unwrapDie")}(${errVar})) : ${isFail()}(${resVar}) ? ${ctx.nativeExitNs}.fail(${resVar}.e) : ${ctx.nativeExitNs}.succeed(${resVar})`
+        : `${threwVar} ? { _tag: "Failure", cause: { _tag: "Die", defect: ${useRt(ctx, "unwrapDie")}(${errVar}), reasons: [{ _tag: "Die", defect: ${useRt(ctx, "unwrapDie")}(${errVar}) }] } } : ${isFail()}(${resVar}) ? { _tag: "Failure", cause: { _tag: "Fail", error: ${resVar}.e, reasons: [{ _tag: "Fail", error: ${resVar}.e }] } } : { _tag: "Success", value: ${resVar} }`;
+      return (
+        `const ${scVar} = [];\nlet ${resVar}, ${threwVar} = false, ${errVar};\n` +
+        `try {\n  ${resVar} = ${awaitKw}(${asyncKw}() => {\n${bodyCode}\n  })();\n} catch (_e) { ${threwVar} = true; ${errVar} = _e; }\n` +
+        `if (${scVar}.length > 0) {\n  const ${exitVar} = ${mkExit};\n  for (let ${idxVar} = ${scVar}.length - 1; ${idxVar} >= 0; ${idxVar}--) {\n    ${awaitKw}${scVar}[${idxVar}](${exitVar});\n  }\n}\n` +
+        `if (${threwVar}) throw ${errVar};\nreturn ${resVar};`
+      );
+    }
+
+    case "AcquireRelease": {
+      const scVar = ctx.scopeVar;
+      if (!scVar) throw new Error("AcquireRelease emitted outside Scoped context");
+      const resVar = freshVar(ctx, "_ar");
+      const evalAcq = emitEvalInto(ir.acquire, resVar, ctx);
+      const failCheck = ir.acquire.caps.canFail ? `if (${isFail()}(${resVar})) return ${resVar};\n` : "";
+      const relAsync = ir.release.caps.isAsync ? "async " : "";
+      const exitParam = ir.releaseExitParam ?? "_ex";
+      const resBind = ir.releaseParam !== null ? `const ${ir.releaseParam} = ${resVar};\n` : "";
+      const relBody = emitReturn(ir.release, ctx);
+      return (
+        `${evalAcq}\n${failCheck}` +
+        `${scVar}.push(${relAsync}(${exitParam}) => {\n${resBind}${relBody}\n});\n` +
+        `return ${resVar};`
+      );
+    }
+
+    case "AddFinalizer": {
+      const scVar = ctx.scopeVar;
+      if (!scVar) throw new Error("AddFinalizer emitted outside Scoped context");
+      const finAsync = ir.finalizer.caps.isAsync ? "async " : "";
+      const exitParam = ir.exitParam ?? "_ex";
+      const finBody = emitReturn(ir.finalizer, ctx);
+      return `${scVar}.push(${finAsync}(${exitParam}) => {\n${finBody}\n});\nreturn undefined;`;
+    }
+
     case "ProvideService": {
       const nextEnv = freshVar(ctx, "_env");
       const base = ctx.envVar ? `...${ctx.envVar}, ` : "";
@@ -603,12 +723,16 @@ function emitReturn(ir: EffectIR, ctx: CodegenContext): string {
 
     case "ProvideLayer": {
       const memo = new Map<string, string>(); // layer.id -> built env object var
+      const singleTags = new Map<string, { readonly tag: string; readonly expr: string }>();
       const lines: string[] = [];
-      const layerEnvVar = emitLayerBuild(ir.layer, ctx, ctx.envVar, memo, lines);
-      const nextEnv = freshVar(ctx, "_env");
-      const base = ctx.envVar ? `...${ctx.envVar}, ` : "";
-      lines.push(`const ${nextEnv} = { ${base}...${layerEnvVar} };`);
-      lines.push(emitEffectBody(ir.inner, ctx, nextEnv));
+      const layerEnvVar = emitLayerBuild(ir.layer, ctx, ctx.envVar, memo, singleTags, lines);
+      if (!ctx.envVar) {
+        lines.push(emitEffectBody(ir.inner, ctx, layerEnvVar));
+      } else {
+        const nextEnv = freshVar(ctx, "_env");
+        lines.push(`const ${nextEnv} = { ...${ctx.envVar}, ...${layerEnvVar} };`);
+        lines.push(emitEffectBody(ir.inner, ctx, nextEnv));
+      }
       return lines.join("\n");
     }
   }
@@ -617,25 +741,29 @@ function emitReturn(ir: EffectIR, ctx: CodegenContext): string {
 /** Emit standalone diamond-memoized Layer initialization expression for `ManagedRuntime.make(layer)`. */
 export function emitManagedRuntimeInit(layer: LayerIR, ctx: CodegenContext): string {
   const memo = new Map<string, string>();
+  const singleTags = new Map<string, { readonly tag: string; readonly expr: string }>();
   const lines: string[] = [];
-  const layerEnvVar = emitLayerBuild(layer, ctx, "", memo, lines);
+  const layerEnvVar = emitLayerBuild(layer, ctx, "", memo, singleTags, lines);
   lines.push(`return ${layerEnvVar};`);
   if (layer.caps.isAsync) {
     return `(() => { let _p; return { get: () => (_p ??= (async () => {\n${lines.join("\n")}\n})()) }; })()`;
   }
-  return `(() => { let _e; return { get: () => (_e !== undefined ? _e : (_e = (() => {\n${lines.join("\n")}\n})())) }; })()`;
+  return `{ e: undefined, g() { return this.e = (() => {\n${lines.join("\n")}\n})(); } }`;
 }
 
 /**
  * Emit diamond-memoized Layer construction.
  * Each unique Layer `id` in a DAG is evaluated AT MOST ONCE per `provide` scope,
  * matching Effect's Layer memoization semantics.
+ * Single-tag leaf layers record their tag+var so LayerMerge emits one flat object literal
+ * with zero intermediate wrapper objects or object spreads.
  */
 function emitLayerBuild(
   layer: LayerIR,
   ctx: CodegenContext,
   parentEnvVar: string,
   memo: Map<string, string>,
+  singleTags: Map<string, { readonly tag: string; readonly expr: string }>,
   lines: string[],
 ): string {
   const existing = memo.get(layer.id);
@@ -645,13 +773,26 @@ function emitLayerBuild(
   memo.set(layer.id, envOut);
 
   switch (layer.kind) {
-    case "LayerSucceed":
-      lines.push(`const ${envOut} = { [${JSON.stringify(layer.tag)}]: (${layer.implExpr}) };`);
+    case "LayerEmpty": {
+      lines.push(`const ${envOut} = {};`);
       return envOut;
+    }
 
-    case "LayerSync":
-      lines.push(`const ${envOut} = { [${JSON.stringify(layer.tag)}]: (${layer.thunkExpr})() };`);
+    case "LayerSucceed": {
+      const v = freshVar(ctx, "_ls");
+      lines.push(`const ${v} = (${layer.implExpr});`);
+      lines.push(`const ${envOut} = { [${JSON.stringify(layer.tag)}]: ${v} };`);
+      singleTags.set(envOut, { tag: layer.tag, expr: v });
       return envOut;
+    }
+
+    case "LayerSync": {
+      const v = freshVar(ctx, "_ls");
+      lines.push(`const ${v} = (${layer.thunkExpr})();`);
+      lines.push(`const ${envOut} = { [${JSON.stringify(layer.tag)}]: ${v} };`);
+      singleTags.set(envOut, { tag: layer.tag, expr: v });
+      return envOut;
+    }
 
     case "LayerEffect": {
       const svcVal = freshVar(ctx, "_svc");
@@ -671,26 +812,52 @@ function emitLayerBuild(
         lines.push(`if (${useRt(ctx, "isFail")}(${svcVal})) return ${svcVal};`);
       }
       lines.push(`const ${envOut} = { [${JSON.stringify(layer.tag)}]: ${svcVal} };`);
+      singleTags.set(envOut, { tag: layer.tag, expr: svcVal });
       return envOut;
     }
 
     case "LayerMerge": {
       const parts: string[] = [];
       for (const child of layer.layers) {
-        const childVar = emitLayerBuild(child, ctx, parentEnvVar, memo, lines);
-        parts.push(`...${childVar}`);
+        const childVar = emitLayerBuild(child, ctx, parentEnvVar, memo, singleTags, lines);
+        const st = singleTags.get(childVar);
+        if (st) {
+          parts.push(`[${JSON.stringify(st.tag)}]: ${st.expr}`);
+        } else {
+          parts.push(`...${childVar}`);
+        }
       }
       lines.push(`const ${envOut} = { ${parts.join(", ")} };`);
       return envOut;
     }
 
     case "LayerProvide": {
-      const depVar = emitLayerBuild(layer.dependency, ctx, parentEnvVar, memo, lines);
-      const mergedParent = freshVar(ctx, "_lp");
-      const base = parentEnvVar ? `...${parentEnvVar}, ` : "";
-      lines.push(`const ${mergedParent} = { ${base}...${depVar} };`);
-      const targetVar = emitLayerBuild(layer.target, ctx, mergedParent, memo, lines);
-      lines.push(`const ${envOut} = ${targetVar};`);
+      const depVar = emitLayerBuild(layer.dependency, ctx, parentEnvVar, memo, singleTags, lines);
+      let nextParent = depVar;
+      if (parentEnvVar) {
+        nextParent = freshVar(ctx, "_lp");
+        lines.push(`const ${nextParent} = { ...${parentEnvVar}, ...${depVar} };`);
+      }
+      const targetVar = emitLayerBuild(layer.target, ctx, nextParent, memo, singleTags, lines);
+      const st = singleTags.get(targetVar);
+      if (st) singleTags.set(envOut, st);
+      memo.set(layer.id, targetVar);
+      return targetVar;
+    }
+
+    case "LayerProvideMerge": {
+      const depVar = emitLayerBuild(layer.dependency, ctx, parentEnvVar, memo, singleTags, lines);
+      let nextParent = depVar;
+      if (parentEnvVar) {
+        nextParent = freshVar(ctx, "_lp");
+        lines.push(`const ${nextParent} = { ...${parentEnvVar}, ...${depVar} };`);
+      }
+      const targetVar = emitLayerBuild(layer.target, ctx, nextParent, memo, singleTags, lines);
+      const dSt = singleTags.get(depVar);
+      const tSt = singleTags.get(targetVar);
+      const p1 = dSt ? `[${JSON.stringify(dSt.tag)}]: ${dSt.expr}` : `...${depVar}`;
+      const p2 = tSt ? `[${JSON.stringify(tSt.tag)}]: ${tSt.expr}` : `...${targetVar}`;
+      lines.push(`const ${envOut} = { ${p1}, ${p2} };`);
       return envOut;
     }
   }

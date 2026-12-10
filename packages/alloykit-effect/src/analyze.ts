@@ -418,6 +418,11 @@ export async function analyzeLayerExpr(
 ): Promise<LayerIR> {
   const u = unwrapParens(node);
 
+  // Layer.empty static constant
+  if (isNsMember(u, "Layer", "empty", ctx, shadowed)) {
+    return { kind: "LayerEmpty", id: namedId ?? `L${ctx.layerIdCounter++}`, caps: PURE_CAPS };
+  }
+
   // Reference to a previously analyzed module-level Layer const (preserves DAG identity for diamond memoization!)
   if (ts.isIdentifier(u) && !shadowed.has(u.text)) {
     const existing = ctx.layers.get(u.text);
@@ -485,12 +490,12 @@ export async function analyzeLayerExpr(
       return { kind: "LayerMerge", id, layers, caps };
     }
 
-    if (member === "provide" && u.arguments.length === 2) {
+    if ((member === "provide" || member === "provideMerge") && u.arguments.length === 2) {
       const target = await analyzeLayerExpr(u.arguments[0]!, ctx, shadowed, emitEffectBodyFn, localServiceVars);
       const dep = await analyzeLayerExpr(u.arguments[1]!, ctx, shadowed, emitEffectBodyFn, localServiceVars);
       const provided = layerProvidedTags(dep);
       const caps = mergeCaps(dep.caps, removeServices(target.caps, provided));
-      return { kind: "LayerProvide", id, target, dependency: dep, caps };
+      return { kind: member === "provideMerge" ? "LayerProvideMerge" : "LayerProvide", id, target, dependency: dep, caps };
     }
   }
 
@@ -508,11 +513,11 @@ async function applyLayerPipeStep(
   const s = unwrapParens(step);
   if (ts.isCallExpression(s)) {
     const member = getNsMember(s.expression, "Layer", ctx, shadowed);
-    if (member === "provide" && s.arguments.length === 1) {
+    if ((member === "provide" || member === "provideMerge") && s.arguments.length === 1) {
       const dep = await analyzeLayerExpr(s.arguments[0]!, ctx, shadowed, emitEffectBodyFn, localServiceVars);
       const provided = layerProvidedTags(dep);
       const caps = mergeCaps(dep.caps, removeServices(target.caps, provided));
-      return { kind: "LayerProvide", id: `L${ctx.layerIdCounter++}`, target, dependency: dep, caps };
+      return { kind: member === "provideMerge" ? "LayerProvideMerge" : "LayerProvide", id: `L${ctx.layerIdCounter++}`, target, dependency: dep, caps };
     }
   }
   throw new AlloyEffectUnsupportedError(`Unsupported Layer pipe step: ${exprText(ctx, s).slice(0, 80)}`);
@@ -960,7 +965,47 @@ export async function analyzeEffectExpr(
       };
     }
 
-    // Unary data-first combinators: Effect.exit(e), Effect.flip(e), Effect.asVoid(e), Effect.orDie(e), Effect.ignore(e)
+    case "acquireRelease": {
+      if (u.arguments.length !== 2) throw new AlloyEffectUnsupportedError("Effect.acquireRelease expects 2 args");
+      const acquire = await analyzeEffectExpr(u.arguments[0]!, ctx, shadowed, localServiceVars, extra);
+      const relCb = extractMultiCallback(u.arguments[1]!, ctx, 2);
+      if (!relCb) throw new AlloyEffectUnsupportedError("Effect.acquireRelease expects release callback");
+      const relExpr = extractCallbackExprBody(relCb);
+      if (!relExpr) throw new AlloyEffectUnsupportedError("Effect.acquireRelease release expects expression body");
+      const release = await analyzeEffectExpr(relExpr, ctx, extendShadowedScope(relCb.fnNode, shadowed), localServiceVars, extra);
+      if (release.caps.canFail || release.kind === "Die") {
+        throw new AlloyEffectUnsupportedError("Effect.acquireRelease with failable/die release falls back to native Effect");
+      }
+      return {
+        kind: "AcquireRelease",
+        acquire,
+        releaseParam: relCb.params[0] ?? null,
+        releaseExitParam: relCb.params[1] ?? null,
+        release,
+        caps: { ...mergeCaps(acquire.caps, release.caps), canFail: acquire.caps.canFail, needsScope: true },
+      };
+    }
+
+    case "addFinalizer": {
+      if (u.arguments.length !== 1) throw new AlloyEffectUnsupportedError("Effect.addFinalizer expects 1 arg");
+      const finCb = extractCallback(u.arguments[0]!, ctx);
+      if (!finCb) throw new AlloyEffectUnsupportedError("Effect.addFinalizer expects callback");
+      const finExpr = extractCallbackExprBody(finCb);
+      if (!finExpr) throw new AlloyEffectUnsupportedError("Effect.addFinalizer expects expression body");
+      const finalizer = await analyzeEffectExpr(finExpr, ctx, extendShadowedScope(finCb.fnNode, shadowed), localServiceVars, extra);
+      if (finalizer.caps.canFail || finalizer.kind === "Die") {
+        throw new AlloyEffectUnsupportedError("Effect.addFinalizer with failable/die finalizer falls back to native Effect");
+      }
+      return {
+        kind: "AddFinalizer",
+        exitParam: finCb.param,
+        finalizer,
+        caps: { ...finalizer.caps, canFail: false, needsScope: true },
+      };
+    }
+
+    // Unary data-first combinators: Effect.scoped(e), Effect.exit(e), Effect.flip(e), Effect.asVoid(e), Effect.orDie(e), Effect.ignore(e)
+    case "scoped":
     case "exit":
     case "flip":
     case "asVoid":
@@ -1133,7 +1178,7 @@ async function analyzeForEachCall(
   };
 }
 
-const UNARY_PIPE_OPS = new Set(["exit", "flip", "asVoid", "orDie", "ignore"]);
+const UNARY_PIPE_OPS = new Set(["scoped", "exit", "flip", "asVoid", "orDie", "ignore"]);
 
 async function applyEffectPipeStep(
   target: EffectIR,
@@ -1268,6 +1313,9 @@ async function applyEffectOp(
 
     case "asVoid":
       return { kind: "As", inner: target, valueExpr: "undefined", caps: target.caps };
+
+    case "scoped":
+      return { kind: "Scoped", body: target, caps: { ...target.caps, needsScope: false } };
 
     case "exit":
       return {
