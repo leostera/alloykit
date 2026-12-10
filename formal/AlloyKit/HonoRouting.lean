@@ -144,4 +144,51 @@ theorem head_preserves_status_strips_body (r : HttpResp) :
     (stripHeadBody r).status = r.status ∧ (stripHeadBody r).bodyLen = 0 :=
   ⟨rfl, rfl⟩
 
+/-! ## Middleware-Free Method-Grouped First-Match Fast Path -/
+
+structure MethodRoute where
+  method : Method
+  path : Path
+  handler : HandlerId
+  deriving DecidableEq, Repr
+
+/-- Does a single concrete route method match the incoming HTTP method
+    (with GET routes also matching HEAD per Hono semantics)? -/
+def methodMatches (routeM reqM : Method) : Bool :=
+  routeM == reqM || (routeM == .GET && reqM == .HEAD)
+
+/-- Reference linear registration-order first-match dispatch over single-method routes. -/
+def dispatchMethodLinear (reqM : Method) (reqP : Path) : List MethodRoute → Option HandlerId
+  | [] => none
+  | r :: rest =>
+    if methodMatches r.method reqM && r.path == reqP then some r.handler
+    else dispatchMethodLinear reqM reqP rest
+
+/-- Method-partitioned fast-path dispatch: filters routes matching `reqM` first, then
+    takes the first path match in registration order. -/
+def dispatchMethodPartitioned (reqM : Method) (reqP : Path) (routes : List MethodRoute) :
+    Option HandlerId :=
+  ((routes.filter (fun r => methodMatches r.method reqM)).find? (fun r => r.path == reqP)).map
+    (·.handler)
+
+/-- Main Theorem 2: For middleware-free apps whose routes have single concrete HTTP
+    methods (no `ALL` wildcards), partitioning routes by HTTP method and taking the
+    first path match is 100% equivalent to linear registration-order dispatch. -/
+theorem method_partition_first_match_equiv (reqM : Method) (reqP : Path) :
+    ∀ (routes : List MethodRoute),
+      dispatchMethodPartitioned reqM reqP routes = dispatchMethodLinear reqM reqP routes
+  | [] => rfl
+  | r :: rest => by
+    unfold dispatchMethodPartitioned
+    simp only [List.filter, dispatchMethodLinear]
+    cases hm : methodMatches r.method reqM with
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte, Bool.false_and]
+      exact method_partition_first_match_equiv reqM reqP rest
+    | true =>
+      simp only [Bool.true_and, List.find?]
+      cases hp : (r.path == reqP) with
+      | true => rfl
+      | false => exact method_partition_first_match_equiv reqM reqP rest
+
 end AlloyKit.HonoRouting

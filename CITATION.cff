@@ -1,6 +1,6 @@
 cff-version: 1.2.0
-title: "AlloyKit: Bundle-Time Partial Evaluation for TypeScript Libraries"
-message: "If you use AlloyKit or the Lean 4 mechanization in research, talks, benchmarks, or derivative tools, please cite the paper below."
+title: "AlloyKit: Capability-Guided Bundle-Time Staging for TypeScript"
+message: "If you use AlloyKit, its Lean 4 proofs, Spock specifications, or companion papers in research, talks, benchmarks, or derivative tools, please cite the technical report or relevant companion paper below."
 type: software
 authors:
   - family-names: Ostera
@@ -8,21 +8,29 @@ authors:
     email: leandro@ostera.io
     affiliation: Cloudflare
 repository-code: "https://github.com/leostera/alloykit"
-url: "https://github.com/leostera/alloykit"
+url: "https://alloykit.leostera.dev"
 license: MIT
 version: "0.1.0"
 date-released: "2026-12-10"
 keywords:
   - compilers
   - partial-evaluation
+  - staging
   - algebraic-effects
   - effect-ts
+  - hono
+  - drizzle
+  - xstate
+  - trpc
+  - schema-validation
   - typescript
   - lean4
+  - spock
+  - formal-verification
   - cloudflare-workers
 preferred-citation:
   type: report
-  title: "Capability-Guided Bundle-Time Lowering of Algebraic Effects in TypeScript"
+  title: "AlloyKit: Capability-Guided Bundle-Time Staging for TypeScript"
   authors:
     - family-names: Ostera
       given-names: Leandro
@@ -30,4 +38,55 @@ preferred-citation:
       affiliation: Cloudflare
   year: 2026
   month: 12
-  url: "https://github.com/leostera/alloykit/blob/main/paper/capability-guided-effect-lowering.pdf"
+  institution:
+    name: Cloudflare
+  url: "https://github.com/leostera/alloykit/blob/main/paper/alloykit-technical-report.pdf"
+references:
+  - type: report
+    title: "AlloyKit: Capability-Guided Bundle-Time Staging for TypeScript"
+    authors:
+      - family-names: Ostera
+        given-names: Leandro
+        email: leandro@ostera.io
+        affiliation: Cloudflare
+    year: 2026
+    month: 12
+    institution:
+      name: Cloudflare
+    url: "https://github.com/leostera/alloykit/blob/main/paper/alloykit-technical-report.pdf"
+  - type: report
+    title: "Capability-Guided Bundle-Time Lowering of Algebraic Effects in TypeScript"
+    authors:
+      - family-names: Ostera
+        given-names: Leandro
+        email: leandro@ostera.io
+        affiliation: Cloudflare
+    year: 2026
+    month: 12
+    institution:
+      name: Cloudflare
+    url: "https://github.com/leostera/alloykit/blob/main/paper/capability-guided-effect-lowering.pdf"
+  - type: report
+    title: "Zero-Eval Schema Partial Evaluation for Restricted JavaScript Runtimes"
+    authors:
+      - family-names: Ostera
+        given-names: Leandro
+        email: leandro@ostera.io
+        affiliation: Cloudflare
+    year: 2026
+    month: 12
+    institution:
+      name: Cloudflare
+    url: "https://github.com/leostera/alloykit/blob/main/paper/zero-eval-schema-partial-evaluation.pdf"
+  - type: report
+    title: "Cross-Library Bundle-Time Staging: Fusing Routers, Effects, and Plain TypeScript"
+    authors:
+      - family-names: Ostera
+        given-names: Leandro
+        email: leandro@ostera.io
+        affiliation: Cloudflare
+    year: 2026
+    month: 12
+    institution:
+      name: Cloudflare
+    url: "https://github.com/leostera/alloykit/blob/main/paper/cross-library-bundle-time-staging.pdf"

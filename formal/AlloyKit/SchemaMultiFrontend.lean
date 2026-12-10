@@ -168,4 +168,57 @@ theorem fallback_pruning_sound (fallbackSites : Nat) (h : fallbackSites > 0) :
   | zero => cases h
   | succ _ => rfl
 
+/-! ## Polymorphic Schema-Parameter Helper Atomic Specialization -/
+
+/-- A local helper wrapping validation with arbitrary post-processing `wrap`
+    (e.g., `parseJsonBody(c, schema)` calling `v.safeParse(schema, raw)`). -/
+def polyHelper {S I O R : Type} (parse : S → I → O) (wrap : O → R) (schema : S) (raw : I) : R :=
+  wrap (parse schema raw)
+
+/-- Monomorphized specialization for a statically known schema compiled to `compiled`. -/
+def specializedHelper {I O R : Type} (compiled : I → O) (wrap : O → R) (raw : I) : R :=
+  wrap (compiled raw)
+
+/-- Theorem 5: Specializing a non-escaping polymorphic schema helper at every call site
+    `H(S_i, raw)` to `H_i(raw)` preserves exact observable output whenever `compiled_i`
+    is extensionally equivalent to `parse S_i`. -/
+theorem poly_helper_atomic_specialization_equiv {S I O R : Type}
+    (parse : S → I → O) (wrap : O → R) (schema : S) (compiled : I → O)
+    (hCompiled : ∀ x, compiled x = parse schema x) (raw : I) :
+    specializedHelper compiled wrap raw = polyHelper parse wrap schema raw := by
+  unfold specializedHelper polyHelper
+  rw [hCompiled]
+
+/-! ## Exact-Optional vs Optional Property Presence Parity (`z.exactOptional` / `v.exactOptional`) -/
+
+/-- Three-valued property lookup outcome on a JS object: absent key, present with `undefined`,
+    or present with a defined value `v`. -/
+inductive PropLookup (V : Type) where
+  | absent
+  | presentUndef
+  | presentVal (v : V)
+  deriving DecidableEq, Repr
+
+/-- Standard `optional(T)` accepts absent keys AND explicit `undefined` values. -/
+def checkOptional {V : Type} (pred : V → Bool) : PropLookup V → Bool
+  | .absent => true
+  | .presentUndef => true
+  | .presentVal v => pred v
+
+/-- Strict `exactOptional(T)` accepts absent keys ONLY; explicit `{ k: undefined }` fails. -/
+def checkExactOptional {V : Type} (pred : V → Bool) : PropLookup V → Bool
+  | .absent => true
+  | .presentUndef => false
+  | .presentVal v => pred v
+
+/-- Theorem 6 (Bug-Hunt Exact-Optional Separation):
+    `exactOptional` agrees with `optional` on absent keys and defined values, and
+    strictly rejects explicit `undefined` where `optional` accepts it. -/
+theorem exact_optional_rejects_explicit_undefined {V : Type} (pred : V → Bool) :
+    checkExactOptional pred .absent = true ∧
+    checkExactOptional pred .presentUndef = false ∧
+    checkOptional pred .presentUndef = true ∧
+    (∀ v : V, checkExactOptional pred (.presentVal v) = checkOptional pred (.presentVal v)) := by
+  exact ⟨rfl, rfl, rfl, fun _ => rfl⟩
+
 end AlloyKit.SchemaMultiFrontend

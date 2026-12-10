@@ -321,4 +321,42 @@ theorem final_state_absorbing {Ctx α : Type} (m : HierMachine Ctx α)
     rw [ih cfg hDone]
     rfl
 
+/-! ## Re-entrant Subscriber `send()` FIFO Queue Discipline -/
+
+/-- Drain a FIFO queue of re-entrantly enqueued events using a single-step transition
+    function `step`. Because enqueued events are appended to the tail and drained after
+    the outer transition commits, `drainFifo step (q1 ++ q2) cfg` equals draining `q1`
+    followed by draining `q2`. -/
+def drainFifo {Ctx α : Type}
+    (step : ActorConfig Ctx → EventTag → ActorConfig Ctx × List α)
+    (q : List EventTag) (cfg : ActorConfig Ctx) : ActorConfig Ctx × List α :=
+  runTrace step cfg q
+
+/-- Main Theorem 4 (Bug-Hunt FIFO Re-entrancy Composition):
+    Draining two consecutive re-entrant event batches `q1 ++ q2` in FIFO order yields the
+    exact same final actor configuration and concatenated observable trace as draining
+    `q1` completely and then draining `q2` from the resulting committed configuration. -/
+theorem reentrant_fifo_queue_order {Ctx α : Type}
+    (step : ActorConfig Ctx → EventTag → ActorConfig Ctx × List α)
+    (q1 q2 : List EventTag) :
+    ∀ cfg : ActorConfig Ctx,
+      let (cfg1, t1) := drainFifo step q1 cfg
+      let (cfg2, t2) := drainFifo step q2 cfg1
+      drainFifo step (q1 ++ q2) cfg = (cfg2, t1 ++ t2) := by
+  induction q1 with
+  | nil =>
+    intro cfg
+    simp [drainFifo, runTrace]
+  | cons ev rest ih =>
+    intro cfg
+    simp only [drainFifo, List.cons_append, runTrace]
+    cases h : step cfg ev with
+    | mk cfg' t0 =>
+      have hRest := ih cfg'
+      simp only [drainFifo] at hRest
+      cases h1 : runTrace step cfg' rest with
+      | mk cfg1 t1 =>
+        rw [h1] at hRest
+        simp only [hRest, List.append_assoc]
+
 end AlloyKit.XStateFsm

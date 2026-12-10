@@ -156,4 +156,231 @@ theorem primitive_spread_invariant_under_heap_mutation (H H' : Nat → Nat)
   | prim n => rfl
   | ref a => simp [isPrim] at hPrim
 
+/-! ## 4. Wave 3: Static `new Map([[k, v], ...]).get(q)` Last-Writer-Wins Unrolling -/
+
+/-- Reference JS `new Map(entries).get(q)` via left-to-right insertion (last key wins). -/
+def mapGetRef {κ ν : Type} [DecidableEq κ] (entries : List (κ × ν)) (q : κ) : Option ν :=
+  entries.foldl (fun acc (k, v) => if k = q then some v else acc) none
+
+/-- Unrolled right-to-left conditional chain `if q = kn then some vn else ...`. -/
+def mapGetUnrolled {κ ν : Type} [DecidableEq κ] : List (κ × ν) → κ → Option ν
+  | [], _ => none
+  | (k, v) :: rest, q =>
+    match mapGetUnrolled rest q with
+    | some v' => some v'
+    | none => if k = q then some v else none
+
+private theorem mapGetRef_foldl_some {κ ν : Type} [DecidableEq κ]
+    (entries : List (κ × ν)) (q : κ) (init : Option ν) :
+    entries.foldl (fun acc (k, v) => if k = q then some v else acc) init =
+      match mapGetUnrolled entries q with
+      | some v' => some v'
+      | none => init := by
+  induction entries generalizing init with
+  | nil => rfl
+  | cons kv rest ih =>
+    rcases kv with ⟨k, v⟩
+    simp only [List.foldl, mapGetUnrolled]
+    rw [ih]
+    cases h : mapGetUnrolled rest q with
+    | some v' => rfl
+    | none => by_cases hk : k = q <;> simp [hk]
+
+/-- Main Theorem 4 (Wave 3): Static `new Map(entries).get(q)` unrolling matches
+    left-to-right JS `Map` insertion with last-writer-wins semantics for all keys. -/
+theorem static_map_lookup_last_wins_equiv {κ ν : Type} [DecidableEq κ]
+    (entries : List (κ × ν)) (q : κ) :
+    mapGetUnrolled entries q = mapGetRef entries q := by
+  unfold mapGetRef
+  rw [mapGetRef_foldl_some]
+  cases mapGetUnrolled entries q <;> rfl
+
+/-! ## 5. Wave 4: Early-Exit `xs.filter(p)[0]` & `xs.filter(p).slice(0, k)` Soundness -/
+
+/-- Single-pass early-exit loop for `xs.filter(p)[0]`. -/
+def filterFirst {α : Type} (p : α → Bool) : List α → Option α
+  | [] => none
+  | x :: xs => if p x then some x else filterFirst p xs
+
+/-- Main Theorem 5 (Wave 4): Early-exiting on the first element satisfying `p`
+    produces the exact same `Option α` as `(xs.filter p).head?`. -/
+theorem filter_first_early_exit_equiv {α : Type} (p : α → Bool) :
+    ∀ (xs : List α), filterFirst p xs = (xs.filter p).head?
+  | [] => rfl
+  | x :: xs => by
+    simp only [filterFirst, List.filter]
+    cases h : p x with
+    | true => rfl
+    | false => exact filter_first_early_exit_equiv p xs
+
+/-- Single-pass early-exit loop for `xs.filter(p).slice(0, k)` stopping once `k = 0`. -/
+def filterTake {α : Type} (p : α → Bool) : Nat → List α → List α
+  | 0, _ => []
+  | _, [] => []
+  | k + 1, x :: xs => if p x then x :: filterTake p k xs else filterTake p (k + 1) xs
+
+/-- Main Theorem 6 (Wave 4): Early-exiting `xs.filter(p).slice(0, k)` as soon as `k`
+    matches are collected equals `(xs.filter p).take k`. -/
+theorem filter_take_k_early_exit_equiv {α : Type} (p : α → Bool) :
+    ∀ (k : Nat) (xs : List α), filterTake p k xs = (xs.filter p).take k
+  | 0, _ => by simp [filterTake]
+  | _ + 1, [] => rfl
+  | k + 1, x :: xs => by
+    simp only [filterTake, List.filter]
+    cases h : p x with
+    | true =>
+      simp only [↓reduceIte, List.take_succ_cons]
+      rw [filter_take_k_early_exit_equiv p k xs]
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      exact filter_take_k_early_exit_equiv p (k + 1) xs
+
+/-- Zero-allocation counter loop for `xs.filter(p).length`. -/
+def filterCount {α : Type} (p : α → Bool) (acc : Nat) : List α → Nat
+  | [] => acc
+  | x :: xs => filterCount p (if p x then acc + 1 else acc) xs
+
+private theorem filterCount_acc {α : Type} (p : α → Bool) :
+    ∀ (xs : List α) (acc : Nat), filterCount p acc xs = acc + (xs.filter p).length
+  | [], acc => by simp [filterCount]
+  | x :: xs, acc => by
+    simp only [filterCount, List.filter]
+    cases h : p x with
+    | true =>
+      simp only [↓reduceIte, List.length_cons]
+      rw [filterCount_acc p xs (acc + 1)]
+      omega
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      exact filterCount_acc p xs acc
+
+/-- Main Theorem 7 (Wave 4): Zero-allocation integer counter loop equals `(xs.filter p).length`. -/
+theorem filter_count_equiv {α : Type} (p : α → Bool) (xs : List α) :
+    filterCount p 0 xs = (xs.filter p).length := by
+  rw [filterCount_acc]
+  omega
+
+/-- Unrolled prototype-safe object lookup: checks own static entries first and falls
+    back to the hoisted table `tbl` on miss (preserving `toString`/Symbol/prototype keys). -/
+def objLookupUnrolled {κ ν : Type} [DecidableEq κ] (tbl : κ → ν) : List (κ × ν) → κ → ν
+  | [], q => tbl q
+  | (k, v) :: rest, q => if q = k then v else objLookupUnrolled tbl rest q
+
+/-- Main Theorem 8 (Wave 4): Unrolling own static entries before delegating misses to
+    `tbl` is 100% equivalent to `tbl q` for ALL keys `q` (own keys AND prototype keys)
+    whenever every unrolled entry `(k, v)` satisfies `tbl k = v`. -/
+theorem prototype_safe_obj_lookup_equiv {κ ν : Type} [DecidableEq κ]
+    (tbl : κ → ν) (entries : List (κ × ν))
+    (hAgree : ∀ k v, (k, v) ∈ entries → tbl k = v) (q : κ) :
+    objLookupUnrolled tbl entries q = tbl q := by
+  induction entries with
+  | nil => rfl
+  | cons kv rest ih =>
+    rcases kv with ⟨k, v⟩
+    simp only [objLookupUnrolled]
+    by_cases hq : q = k
+    · subst hq
+      simp only [↓reduceIte]
+      exact (hAgree q v (by simp)).symm
+    · simp only [hq, ↓reduceIte]
+      exact ih (fun k' v' hm => hAgree k' v' (by simp [hm]))
+
+/-! ## 6. Wave 5: Zero-Tuple `Object.entries(obj)` Fusion with `hasOwn` Guard -/
+
+/-- Entry encountered during `for (const k in obj)`: may be an own property
+    (`isOwn = true`) or inherited from `Object.prototype` (`isOwn = false`). -/
+structure PropEntry (κ ν : Type) where
+  key : κ
+  val : ν
+  isOwn : Bool
+
+/-- Reference `Object.entries(obj)` materializes only own properties as `(k, v)` pairs. -/
+def objectEntriesRef {κ ν : Type} : List (PropEntry κ ν) → List (κ × ν)
+  | [] => []
+  | e :: rest => if e.isOwn then (e.key, e.val) :: objectEntriesRef rest else objectEntriesRef rest
+
+/-- Fused zero-tuple `for (const k in obj) { if (!hasOwn) continue; if (p k v) emit (f k v) }` loop. -/
+def fusedEntriesFilterMap {κ ν ρ : Type} (p : κ → ν → Bool) (f : κ → ν → ρ) :
+    List (PropEntry κ ν) → List ρ
+  | [] => []
+  | e :: rest =>
+    if e.isOwn then
+      if p e.key e.val then f e.key e.val :: fusedEntriesFilterMap p f rest
+      else fusedEntriesFilterMap p f rest
+    else
+      fusedEntriesFilterMap p f rest
+
+/-- Main Theorem 9 (Wave 5): Zero-tuple `for..in` + `hasOwn` fusion over `Object.entries(obj)`
+    produces the exact same result as materializing `Object.entries(obj)` followed by
+    `.filter(([k, v]) => p k v).map(([k, v]) => f k v)`. -/
+theorem object_entries_zero_tuple_fusion_equiv {κ ν ρ : Type}
+    (p : κ → ν → Bool) (f : κ → ν → ρ) :
+    ∀ (props : List (PropEntry κ ν)),
+      fusedEntriesFilterMap p f props =
+        ((objectEntriesRef props).filter (fun kv => p kv.1 kv.2)).map (fun kv => f kv.1 kv.2)
+  | [] => rfl
+  | e :: rest => by
+    simp only [fusedEntriesFilterMap, objectEntriesRef]
+    cases hOwn : e.isOwn with
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      exact object_entries_zero_tuple_fusion_equiv p f rest
+    | true =>
+      simp only [↓reduceIte, List.filter]
+      cases hp : p e.key e.val with
+      | true =>
+        simp only [↓reduceIte, List.map]
+        rw [object_entries_zero_tuple_fusion_equiv p f rest]
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        exact object_entries_zero_tuple_fusion_equiv p f rest
+
+/-! ## 7. Formal Audit #2: Destructuring Scalarization & Top-Level Global Shadowing -/
+
+/-- Reference JS destructuring of a 2-field literal `{ k1: e1, k2: e2 }` with pure
+    default `d1` for `k1`: evaluates `e1`, then `e2` (constructing the literal), and
+    ONLY AFTERWARDS applies default `d1` if `v1 = none`. -/
+def destructureRef {σ α β : Type}
+    (e1 : Stateful σ (Option α)) (e2 : Stateful σ β) (d1 : α)
+    (s0 : σ) : (α × β) × σ :=
+  let (v1, s1) := e1 s0
+  let (v2, s2) := e2 s1
+  let a := v1.getD d1
+  ((a, v2), s2)
+
+/-- Scalarized in-order destructuring `const a = (v1 ?? d1), b = e2`: applies pure
+    default `d1` immediately after `e1` and before `e2`. -/
+def destructureScalarized {σ α β : Type}
+    (e1 : Stateful σ (Option α)) (e2 : Stateful σ β) (d1 : α)
+    (s0 : σ) : (α × β) × σ :=
+  let (v1, s1) := e1 s0
+  let a := v1.getD d1
+  let (v2, s2) := e2 s1
+  ((a, v2), s2)
+
+/-- Main Theorem 10 (Audit #2): Scalarizing an in-order destructuring preserves exact
+    values and final state whenever the default value `d1` is pure (side-effect-free). -/
+theorem destructure_scalarize_pure_in_order_equiv {σ α β : Type}
+    (e1 : Stateful σ (Option α)) (e2 : Stateful σ β) (d1 : α) (s0 : σ) :
+    destructureScalarized e1 e2 d1 s0 = destructureRef e1 e2 d1 s0 :=
+  rfl
+
+/-- Lexical lookup resolves block-local bindings first, then module top-level bindings,
+    and finally global intrinsics. -/
+def resolveName {V : Type} (blkEnv topEnv globalEnv : String → Option V) (name : String) : Option V :=
+  match blkEnv name with
+  | some v => some v
+  | none =>
+    match topEnv name with
+    | some v => some v
+    | none => globalEnv name
+
+/-- Main Theorem 11 (Audit #2): Constant-folding a builtin `name` against `globalEnv`
+    is sound iff `name` is shadowed in NEITHER `blkEnv` NOR `topEnv`. -/
+theorem global_fold_respects_toplevel_shadow {V : Type}
+    (blkEnv topEnv globalEnv : String → Option V) (name : String)
+    (hBlk : blkEnv name = none) (hTop : topEnv name = none) :
+    resolveName blkEnv topEnv globalEnv name = globalEnv name := by
+  simp [resolveName, hBlk, hTop]
+
 end AlloyKit.TsSoundness

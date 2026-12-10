@@ -34,6 +34,7 @@
 \setcounter{topnumber}{3}
 \setcounter{totalnumber}{5}
 
+% Palette (matches Papers 1 & 3)
 \definecolor{ink}{HTML}{111827}
 \definecolor{slate}{HTML}{475569}
 \definecolor{accent}{HTML}{0F5C6E}
@@ -42,7 +43,9 @@
 \definecolor{amber}{HTML}{B45309}
 \definecolor{amberbg}{HTML}{FEF3C7}
 \definecolor{crimson}{HTML}{991B1B}
+\definecolor{crimsonbg}{HTML}{FEE2E2}
 \definecolor{emerald}{HTML}{065F46}
+\definecolor{emeraldbg}{HTML}{D1FAE5}
 \definecolor{codebg}{HTML}{F8FAFC}
 \definecolor{coderule}{HTML}{CBD5E1}
 \definecolor{codekw}{HTML}{0F5C6E}
@@ -50,6 +53,7 @@
 \definecolor{codecmt}{HTML}{64748B}
 \definecolor{codetype}{HTML}{1E3A5F}
 
+% Headers & Footers
 \pagestyle{fancy}
 \setlength{\headheight}{22pt}
 \fancyhf{}
@@ -59,6 +63,7 @@
 \renewcommand{\headrulewidth}{0.4pt}
 \renewcommand{\headrule}{\hbox to\headwidth{\color{coderule}\leaders\hrule height \headrulewidth\hfill}}
 
+% Section Styling
 \titleformat{\section}{\large\bfseries\color{ink}}{\thesection}{0.65em}{}[\vspace{2pt}{\color{coderule}\titlerule[0.5pt]}]
 \titleformat{\subsection}{\normalsize\bfseries\color{accent}}{\thesubsection}{0.55em}{}
 \titleformat{\subsubsection}{\normalsize\itshape\color{navy}}{\thesubsubsection}{0.5em}{}
@@ -68,6 +73,7 @@
 
 \captionsetup{font=small,labelfont={bf,color=ink},textfont={color=ink},skip=6pt}
 
+% Theorem Environments
 \theoremstyle{definition}
 \newtheorem{definition}{Definition}[section]
 \theoremstyle{plain}
@@ -77,6 +83,7 @@
 \theoremstyle{remark}
 \newtheorem{remark}[definition]{Remark}
 
+% Notation Macros
 \newcommand{\code}[1]{\texttt{#1}}
 \newcommand{\kw}[1]{\mathsf{#1}}
 \newcommand{\caps}[1]{\langle #1 \rangle}
@@ -84,16 +91,11 @@
 \newcommand{\Ok}{\mathsf{Ok}}
 \newcommand{\Fail}{\mathsf{Fail}}
 \newcommand{\Die}{\mathsf{Die}}
-\newcommand{\inferrule}[3]{%
-  \begin{array}{@{}c@{}}
-    \textsc{\scriptsize #1}\\[1pt]
-    \dfrac{\displaystyle #2}{\displaystyle #3}
-  \end{array}%
-}
 
+% Code Listings
 \lstdefinelanguage{TSJS}{
   morekeywords={import,export,from,const,let,var,function,return,if,else,switch,case,default,break,for,of,in,while,try,catch,finally,throw,new,class,extends,async,await,yield,typeof,instanceof,readonly,unknown,number,string,boolean,void,true,false,null,undefined},
-  morekeywords=[2]{Effect,Layer,Context,ManagedRuntime,Data,Match,Schema,Exit,Cause,Hono,Promise,Error,Object,Array,Number,Response,Request,URL},
+  morekeywords=[2]{Effect,Layer,Context,ManagedRuntime,Data,Match,Schema,Exit,Cause,Hono,Promise,Error,Object,Array,Number,RegExp,Response,Request,URL,Headers},
   sensitive=true,
   morecomment=[l]{//},
   morecomment=[s]{/*}{*/},
@@ -125,179 +127,807 @@
   upquote=true
 }
 
-
-\title{\Large\bfseries\color{ink} Cross-Library Bundle-Time Staging in TypeScript: Composing Effect, Schema, and HTTP-Router Partial Evaluators}
-\author{Leandro Ostera \\ \small Cloudflare \\ \small \texttt{leandro@ostera.io}}
-\date{\small AlloyKit Technical Report \#4 (Architecture \& Composition Draft) \quad---\quad \today}
-
 \begin{document}
-\maketitle
+
+% Custom Title Block (matches Papers 1 & 3)
+\begin{center}
+  {\LARGE\bfseries\color{ink} Cross-Library Bundle-Time Staging in TypeScript:\\[4pt]
+  Composing Effect, Schema, and HTTP-Router Partial Evaluators\par}
+  \vspace{12pt}
+  {\normalsize\bfseries\color{ink} Leandro Ostera}\\[3pt]
+  {\small\color{slate} Cloudflare \quad$\cdot$\quad \href{mailto:leandro@ostera.io}{\code{leandro@ostera.io}}}\\[5pt]
+  {\small\color{slate} December 2026}
+\end{center}
 \thispagestyle{plain}
 
-\begin{abstract}
-Modern TypeScript backend and edge applications rarely depend on a single high-level abstraction: a typical Cloudflare Worker stacks an HTTP router (e.g., Hono), a runtime schema validator (Effect Schema or Zod), an algebraic effect and dependency-injection layer (Effect v4), and a typed query builder (Drizzle). Optimizing each library in isolation leaves substantial glue overhead at the seams---allocating intermediate \code{Context} wrappers, parsing JSON into untyped objects only to re-validate them, constructing \code{Exit} envelopes just to unwrap them into HTTP status codes, and retaining multiple runtime dispatchers in the final bundle.
+% Clean, airy academic abstract
+\vspace{6pt}
+\begin{quote}
+\small
+\setlength{\parskip}{6pt}
+\noindent\rule{\linewidth}{0.5pt}\\[4pt]
+\noindent{\bfseries\color{accent}\textsc{Abstract.}}\hspace{0.5em}%
+Production TypeScript edge applications rarely rely on a single high-level library: a typical Cloudflare Worker stacks an HTTP router (Hono), a declarative validator (Effect Schema~v4), and an algebraic effect runtime (Effect~v4 with \code{Layer} and \code{ManagedRuntime}). Optimizing any one library in isolation leaves substantial glue overhead at the seams---allocating \code{Context} wrappers, retaining multiple runtime dispatchers, and shipping hundreds of kilobytes of interpreter code into every serverless isolate.
 
-We present the \textbf{AlloyKit} multi-adapter bundle-time staging architecture (\code{@alloykit/core} + library adapters + esbuild/Vite/Bun plugins) and formulate a capability-indexed \emph{staged adapter composition algebra} that fuses independent domain partial evaluators across library boundaries without coupling their internal IRs. We characterize the exact interface contract---\emph{boundary ABI}, \emph{capability lattice}, \emph{pure declaration slice}, and \emph{fixpoint pruner}---that allows adapters to compose. We ground the design in our fully implemented and measured two-library fusion (\code{@alloykit/effect} $+$ Effect Schema v4, achieving $211.3\times$ request speedup and $78.0\times$ gzipped bundle reduction on Cloudflare \code{workerd}) and specify the concrete lowering contracts for Adapter~\#2 (\code{@alloykit/hono}) and Adapter~\#3 (\code{@alloykit/drizzle}) toward single-function, zero-runtime edge Workers.
-\end{abstract}
+We present AlloyKit's multi-adapter bundle-time staging architecture---built around \code{@alloykit/core}'s unified \code{AlloyKitAdapter} contract, esbuild/Vite/Bun plugins, default-on plain TypeScript optimization (\code{@alloykit/ts}), \code{@alloykit/effect}, and standalone \code{@alloykit/hono}---and formalize a capability-indexed composition algebra distinguishing \emph{vertical unboxed-ABI fusion} (Effect $\bowtie$ Schema~v4) from \emph{ordered sequential staging} (Effect $\to$ Hono $\to$ user adapters $\to$ plain TS). Using static route extraction, \code{Context} scalarization, $O(1)$ static-route \code{switch} coalescing, guarded array pipeline fusion, \code{comptime} evaluation, and escape-safe pruning, AlloyKit erases both \code{hono} and \code{effect} 100\% from a full-stack Worker with zero \code{eval}. Backed by six Lean~4.36.0 proof modules (1{,}280 lines, zero \code{sorry}), 22 Spock models, and 6{,}223 zero-regression checks---including 619/619 real upstream \code{honojs/hono@5.0.0} tests (202 Hono apps compiled AOT)---three-library fusion on Cloudflare \code{workerd} V8 shrinks minified bundles $74.2\times$ ($385.1 \to 5.19\text{ KB}$), cuts OS RSS per isolate $652.9\times$ ($6{,}529 \to 10\text{ KB}$), and speeds up cold isolate boot $9.0\times$ while achieving $1.1\times$--$1.5\times$ end-to-end HTTP speedup (and $108.7\times$--$225.3\times$ on pure-JS handlers).\\[2pt]
+\noindent\rule{\linewidth}{0.5pt}
+\end{quote}
 
+\vspace{6pt}
+
+% =============================================================================
 \section{Introduction: The Multi-Library Seam Tax}
-Consider a realistic TypeScript Cloudflare Worker written with idiomatic libraries: Hono for routing and middleware, Effect Schema v4 for request decoding, and Effect v4 for typed errors and service injection:
-\begin{lstlisting}[caption={Idiomatic multi-library Worker: three distinct runtime interpreters execute per request.}]
+\label{sec:intro}
+% =============================================================================
+
+Modern TypeScript backend and edge applications are layered compositions of domain-specific libraries. A single Cloudflare Worker routinely combines an HTTP router such as Hono~\cite{hono} for path matching and middleware, Effect Schema~v4~\cite{effectts} for request validation, and Effect~v4 for typed error channels, structured scopes, and \code{Layer}/\code{ManagedRuntime} dependency injection. Each library provides genuine static-typing and architectural value, yet each also embeds its own runtime interpreter inside the production JavaScript bundle.
+
+\subsection{Motivating Full-Stack Worker: Before and After Three-Library Fusion}
+
+Figure~\ref{fig:fullstack-src} presents a realistic full-stack Worker taken verbatim from our benchmark suite (\code{bench/hono-workerd.ts}). It registers static and parameterized routes on Hono~v5.0.0, decodes discriminated-union request payloads with Effect Schema~v4, injects a \code{Policy} service through an isolate-scoped \code{ManagedRuntime}, and handles typed domain failures (\code{LimitExceeded}) and schema rejections without throwing raw exceptions.
+
+\begin{figure}[tbp]
+\begin{lstlisting}[title={Source TypeScript (\code{bench/hono-workerd.ts}): Hono~v5 + Effect~v4 + Schema~v4 + \code{ManagedRuntime}.}]
+import { Hono } from "hono";
+import { Context, Data, Effect, Exit, Layer, ManagedRuntime, Schema } from "effect";
+
+class LimitExceeded extends Data.TaggedError("LimitExceeded")<{
+  readonly amount: number;
+  readonly limit: number;
+}> {}
+
+const OrderInput = Schema.Struct({
+  sku: Schema.String.pipe(Schema.check(Schema.isMinLength(1))),
+  amount: Schema.Number.pipe(Schema.check(Schema.isGreaterThan(0))),
+  tier: Schema.Union([
+    Schema.Struct({ _tag: Schema.Literal("standard") }),
+    Schema.Struct({ _tag: Schema.Literal("priority"), rushFee: Schema.Number }),
+  ]),
+});
+
+class Policy extends Context.Service<Policy, { readonly maxAmount: number; readonly taxBps: number }>()("Policy") {}
+const PolicyLive = Layer.succeed(Policy, { maxAmount: 1000, taxBps: 800 });
+const rt = ManagedRuntime.make(PolicyLive);
+
 const app = new Hono();
-app.use("*", requestIdMiddleware);
+app.get("/health", (c) => c.json({ ok: true }));
+app.get("/users/:id", (c) => c.json({ id: c.req.param("id"), q: c.req.query("q") ?? null }));
 app.post("/orders/:tenant", async (c) => {
+  const tenant = c.req.param("tenant");
   const raw = await c.req.json();
-  const exit = await rt.runPromiseExit(handleOrder(c.req.param("tenant"), raw));
-  return Exit.isSuccess(exit)
-    ? c.json(exit.value, 200)
-    : c.json({ error: exit.cause }, 400);
+  const exit = rt.runSyncExit(
+    Effect.gen(function* () {
+      const input = yield* Schema.decodeUnknownEffect(OrderInput)(raw);
+      const policy = yield* Policy;
+      if (input.amount > policy.maxAmount) {
+        return yield* Effect.fail(new LimitExceeded({ amount: input.amount, limit: policy.maxAmount }));
+      }
+      const rush = input.tier._tag === "priority" ? input.tier.rushFee : 0;
+      const tax = Math.round((input.amount * policy.taxBps) / 10000);
+      return { tenant, sku: input.sku, total: input.amount + rush + tax };
+    }),
+  );
+  if (Exit.isSuccess(exit)) return c.json(exit.value, 200);
+  return c.json({ error: exit.cause.reasons[0]?._tag ?? "Unknown" }, 400);
 });
 export default app;
 \end{lstlisting}
-Even if an isolated optimizer erases Hono's \code{RegExpRouter} or erases Effect's fiber loop separately, three seam taxes remain:
+\caption{Idiomatic multi-library Cloudflare Worker combining Hono~v5, Effect~v4, Effect Schema~v4, and \code{ManagedRuntime}. Three independent runtime interpreters execute on every \code{POST /orders/:tenant} request.}
+\label{fig:fullstack-src}
+\end{figure}
+
+Optimizing any single library in isolation leaves three \emph{seam taxes} intact:
 \begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
-  \item \textbf{Cross-library wrapper allocation:} Hono allocates a \code{Context} object and middleware \code{next()} closure chain; Effect allocates an \code{Exit} envelope on \code{runPromiseExit}; Schema allocates a \code{SchemaError} tree that Effect wraps into a \code{Cause} only for the HTTP handler to unwrap it back to JSON.
-  \item \textbf{Cross-module opacity:} Services, Layers, and Schemas live in separate files from route definitions; single-file compilers cannot specialize across relative imports.
-  \item \textbf{Residual runtime retention:} If any single library seam retains a live runtime reference, the bundler must ship that library's entire dispatch machinery into every isolate.
+  \item \textbf{Cross-library wrapper allocation:} Hono allocates a \code{Context} object and runs \code{RegExpRouter}/\code{SmartRouter} matching; Effect allocates a fiber, generator frame, and \code{Context} lookup map; Schema traverses a combinator AST and builds \code{SchemaError} trees---every seam boxing values just for the next layer to unbox them.
+  \item \textbf{Cross-module opacity:} Real apps separate \code{Context.Service}, \code{Layer}, and \code{Schema} definitions into sibling modules; single-file optimizers stall at relative \code{import} boundaries.
+  \item \textbf{Residual runtime retention:} If even one seam leaves a live import of \code{"hono"} or \code{"effect"}, the bundler must ship that library's entire dispatch machinery into every isolate, multiplying per-isolate RSS and cold-boot parse time.
 \end{enumerate}
 
-AlloyKit addresses this with a shared bundle-time meta-optimization substrate (\code{@alloykit/core}) and composable library adapters. Rather than building one monolithic compiler per stack, each adapter exposes a narrow \emph{staged lowering contract} that lets upstream adapters consume downstream adapters' zero-allocation ABIs directly.
+Figure~\ref{fig:fullstack-out} shows the exact JavaScript produced by AlloyKit's two-pass bundler plugin (\code{@alloykit/effect} then \code{@alloykit/hono}). Both \code{"hono"} and \code{"effect"} are 100\% stripped; there is zero \code{eval}, zero \code{RegExp} routing, zero \code{URL}/\code{URLSearchParams} WebIDL allocation, zero \code{\_HonoCtx} allocation, zero generator frames, and zero fiber runtime.
 
-\paragraph{Status of Implementation vs.\ Design.}
-To maintain strict scientific honesty, we explicitly distinguish implemented, verified components from planned adapter extensions throughout this draft:
-\begin{itemize}[leftmargin=1.6em,itemsep=1pt]
-  \item \textbf{Implemented, formally verified, and benchmarked:} \code{@alloykit/core} (AST edit engine, scope tracking, build-time slice evaluator, iterative heritage-aware pruner), bundler plugins (\code{@alloykit/esbuild}, \code{@alloykit/vite}, \code{@alloykit/bun}), cross-file module specialization (\code{module-graph.ts}), and the fused \textbf{Effect v4 $+$ Effect Schema v4} adapter (\code{@alloykit/effect}), verified with Lean~4.36.0 (4 modules, 0 \code{sorry}), Spock (17/17 models), and 4,133 upstream/third-party tests.
-  \item \textbf{Architectural specification (next adapters):} \code{@alloykit/hono} (static route/middleware lowering into a flat Worker \code{fetch} handler) and \code{@alloykit/drizzle} (prepared SQL AST specialization), designed here against the exact \code{@alloykit/core} adapter contract.
+\begin{figure}[tbp]
+\begin{lstlisting}[basicstyle=\ttfamily\scriptsize\color{ink},title={Actual compiled output emitted by Pass~1 (\code{@alloykit/effect}) $\to$ Pass~2 (\code{@alloykit/hono}) on Figure~\ref{fig:fullstack-src}.}]
+import { _dec as __ak_h_dec, _head as __ak_h_head, _json as __ak_h_json,
+         _makeApp as __ak_h_makeApp, _notFound as __ak_h_notFound,
+         _onError as __ak_h_onError, _path as __ak_h_path, _query as __ak_h_query }
+  from "@alloykit/hono/runtime";
+import { _schemaFail as __ak_schemaFail, _isFail as __ak_isFail, _fail as __ak_fail,
+         _runSyncExit as __ak_runSyncExit, _taggedError as __ak_taggedError,
+         _exitIsSuccess as __ak_exitIsSuccess }
+  from "@alloykit/effect/runtime";
+
+const __ak_mrt_rt = { e: undefined, g() { return this.e = (() => {
+  const _ls3 = ({ maxAmount: 1000, taxBps: 800 });
+  return { ["Policy"]: _ls3 };
+})(); } };
+class LimitExceeded extends __ak_taggedError("LimitExceeded") {}
+const app = __ak_h_makeApp(__ak_hono_fetch_app_0);
+export default app;
+
+function __ak_hono_fetch_app_0(__ak_req, __ak_env, __ak_ctx) {
+  const __ak_url = __ak_req.url;
+  const __ak_path = __ak_h_path(__ak_url);
+  const __ak_method = __ak_req.method;
+  const __ak_isHead = __ak_method === "HEAD";
+  try {
+    if ((__ak_method === "GET" || __ak_method === "HEAD") && (__ak_path === "/health")) {
+      return __ak_isHead ? __ak_h_head(__ak_h_json({ ok: true })) : __ak_h_json({ ok: true });
+    }
+    if ((__ak_method === "GET" || __ak_method === "HEAD") &&
+        (__ak_path.startsWith("/users/") && __ak_path.indexOf("/", 7) === -1 && __ak_path.length > 7)) {
+      const __ak_m1_p_id = __ak_h_dec(__ak_path.slice(7));
+      return __ak_isHead
+        ? __ak_h_head(__ak_h_json({ id: __ak_m1_p_id, q: __ak_h_query(__ak_url, "q") ?? null }))
+        : __ak_h_json({ id: __ak_m1_p_id, q: __ak_h_query(__ak_url, "q") ?? null });
+    }
+    if ((__ak_method === "POST") &&
+        (__ak_path.startsWith("/orders/") && __ak_path.indexOf("/", 8) === -1 && __ak_path.length > 8)) {
+      const __ak_m2_p_tenant = __ak_h_dec(__ak_path.slice(8));
+      return Promise.resolve((async () => {
+        const tenant = __ak_m2_p_tenant;
+        const raw = await __ak_req.json();
+        const exit = __ak_runSyncExit(() => {
+          const __ak_menv = (__ak_mrt_rt.e ?? __ak_mrt_rt.g());
+          const _y0 = ((_v) => { /* inline zero-eval OrderInput validator + switch(_p2["_tag"]) */ })(raw);
+          if (__ak_isFail(_y0)) return _y0;
+          const input = _y0, policy = __ak_menv["Policy"];
+          if (input.amount > policy.maxAmount)
+            return __ak_fail(new LimitExceeded({ amount: input.amount, limit: policy.maxAmount }));
+          const rush = input.tier._tag === "priority" ? input.tier.rushFee : 0;
+          const tax = Math.round((input.amount * policy.taxBps) / 10000);
+          return ({ tenant, sku: input.sku, total: input.amount + rush + tax });
+        });
+        if (__ak_exitIsSuccess(exit)) return __ak_h_json(exit.value, 200);
+        return __ak_h_json({ error: exit.cause.reasons[0]?._tag ?? "Unknown" }, 400);
+      })()).catch((__ak_err) => __ak_h_onError(__ak_err));
+    }
+    const __ak_nf = __ak_h_notFound();
+    return __ak_isHead ? __ak_h_head(__ak_nf) : __ak_nf;
+  } catch (__ak_err) { return __ak_h_onError(__ak_err); }
+}
+\end{lstlisting}
+\caption{Exact compiled output (abbreviating only the inner \code{OrderInput} validator shown in full in~\cite{ostera2026zeroevalschema}). Both \code{hono} and \code{effect} are 100\% erased; minified size drops $74.2\times$ ($385.08 \to 5.19\text{ KB}$) and per-isolate RSS drops $652.9\times$.}
+\label{fig:fullstack-out}
+\end{figure}
+
+\subsection{Implemented System vs.\ Planned Extensions}
+
+To preserve strict scientific clarity, we distinguish implemented, verified, and benchmarked adapters from planned future extensions:
+\begin{itemize}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Implemented, formally verified, and benchmarked today:}
+    (1)~\code{@alloykit/core} (unified \code{AlloyKitAdapter} contract, edit engine, lexical scope tracker, SHA-256 cached build-time slice evaluator, 16-pass heritage-aware fixpoint pruner);
+    (2)~unified bundler plugins (\code{@alloykit/esbuild}, \code{@alloykit/vite}, \code{@alloykit/bun}) running \code{@alloykit/effect} $\to$ \code{@alloykit/hono} $\to$ user \code{adapters} $\to$ default-on \code{@alloykit/ts};
+    (3)~\code{@alloykit/effect} with vertical Effect $\bowtie$ Schema~v4 fusion and cross-file \code{module-graph.ts} specialization;
+    (4)~standalone \code{@alloykit/hono} (zero Effect requirement) with static route extraction, \code{Context} scalarization, $O(1)$ static \code{switch} coalescing, sub-app inlining, and middleware onion lowering;
+    (5)~default-on \code{@alloykit/ts} optimizing plain TypeScript via guarded array pipeline fusion, \code{comptime(() => ...)}, curried factory specialization, and static \code{Object.keys/values/entries} folding;
+    (6)~six zero-\code{sorry} Lean~4.36.0 proof modules (1{,}280 lines), 22 Spock models across 9 specs, 6{,}223 zero-regression oracle checks (including 619/619 upstream \code{honojs/hono@5.0.0} tests with 202 apps compiled AOT), and full 5-metric \code{workerd} benchmarks.
+  \item \textbf{Planned future extensions (\S\ref{sec:future}):}
+    Additional ecosystem adapters via \code{AlloyKitAdapter} (\code{@alloykit/drizzle} for bundle-time SQL template partial evaluation, plus Zod/XState/tRPC/JSX) and cross-pass \code{Exit}-box elision across the Hono $\bowtie$ Effect response boundary.
 \end{itemize}
 
-\section{The AlloyKit Adapter Architecture}
+% =============================================================================
+\section{The AlloyKit Multi-Adapter Architecture}
 \label{sec:arch}
+% =============================================================================
 
-\begin{figure}[t]
+Rather than building a monolithic compiler tied to one fixed combination of libraries, AlloyKit factors shared staging infrastructure into \code{@alloykit/core} and encapsulates each library's semantics inside a self-contained adapter package. Figure~\ref{fig:alloykit-arch} shows the complete architecture as implemented in the repository.
+
+\begin{figure}[tbp]
 \centering
+\resizebox{\textwidth}{!}{%
 \begin{tikzpicture}[
-  node distance=5mm and 6mm,
-  core/.style={draw=navy,fill=codebg,rounded corners=3pt,minimum height=9mm,align=center,font=\footnotesize\bfseries,inner sep=5pt},
-  adap/.style={draw=accent,fill=accentlight,rounded corners=3pt,minimum height=9mm,align=center,font=\footnotesize,inner sep=5pt},
-  plan/.style={draw=amber,fill=amberbg,dashed,rounded corners=3pt,minimum height=9mm,align=center,font=\footnotesize,inner sep=5pt},
-  plug/.style={draw=coderule,fill=white,rounded corners=3pt,minimum height=8mm,align=center,font=\footnotesize,inner sep=4pt},
+  node distance=6mm and 11mm,
+  core/.style={draw=navy,fill=codebg,rounded corners=3pt,minimum height=10mm,align=center,font=\footnotesize\bfseries,inner sep=6pt},
+  adap/.style={draw=accent,fill=accentlight,rounded corners=3pt,minimum height=13mm,align=center,font=\footnotesize,inner sep=5pt},
+  plan/.style={draw=amber,fill=amberbg,dashed,rounded corners=3pt,minimum height=13mm,align=center,font=\footnotesize,inner sep=5pt},
+  plug/.style={draw=coderule,fill=white,rounded corners=3pt,minimum height=8mm,align=center,font=\footnotesize,inner sep=5pt},
   arrow/.style={-{Stealth[length=2.2mm]},thick,color=slate}
 ]
-  \node[plug] (esb) {\code{@alloykit/esbuild}};
-  \node[plug,right=of esb] (vit) {\code{@alloykit/vite}};
-  \node[plug,right=of vit] (bun) {\code{@alloykit/bun}};
+  % Bottom row first so core & plugins center cleanly above it
+  \node[adap] (eff) {\textbf{\code{@alloykit/effect}}\\Effect~v4 + Layers + Scope\\+ Cross-File + CPS\\{\scriptsize(Implemented \& Verified)}};
+  \node[adap,right=10mm of eff] (sch) {\textbf{Schema~v4 Compiler}\\Zero-\code{eval} AST Lowering\\(\code{schema-v4.ts})\\{\scriptsize(Vertically Fused)}};
+  \node[adap,right=12mm of sch] (hon) {\textbf{\code{@alloykit/hono}}\\Static Router + Scalarized\\Context + Onion Dispatch\\{\scriptsize(Standalone \& Verified)}};
+  \node[adap,right=10mm of hon] (tsp) {\textbf{\code{@alloykit/ts}}\\Array Fusion + \code{comptime}\\+ Currying + \code{Object.*}\\{\scriptsize(Default-On Plain TS)}};
+  \node[plan,right=9mm of tsp] (drz) {\textbf{Custom / Drizzle}\\User \code{AlloyKitAdapter}\\SQL / Zod / tRPC\\{\scriptsize(Extensible Hook)}};
 
-  \node[core,below=7mm of vit,minimum width=102mm] (core) {\code{@alloykit/core}: Scope $\cdot$ Cross-File Graph $\cdot$ Slice Eval $\cdot$ Edit Engine $\cdot$ Fixpoint Pruner};
+  \coordinate (midBot) at ($(eff.north west)!0.5!(drz.north east)$);
+  \node[core,above=10mm of midBot,minimum width=212mm] (core) {\code{@alloykit/core}: \code{adapter.ts} (\code{AlloyKitAdapter}) $\cdot$ \code{edits.ts} $\cdot$ \code{scope.ts} $\cdot$ \code{eval-slice.ts} $\cdot$ \code{pruning.ts}};
 
-  \node[adap,below left=8mm and -22mm of core] (eff) {\textbf{\code{@alloykit/effect}}\\Effect v4 + Layers + Scope\\(Implemented \& Verified)};
-  \node[adap,below=8mm of core] (sch) {\textbf{Schema v4 Compiler}\\Zero-\code{eval} AST Lowering\\(Fused into Effect ABI)};
-  \node[plan,below right=8mm and -22mm of core] (hon) {\textbf{\code{@alloykit/hono}}\\Static Router + Middleware\\(Adapter \#2 Spec)};
+  \node[plug,above=8mm of core] (vit) {\code{@alloykit/vite} (\code{enforce:"pre"})};
+  \node[plug,left=14mm of vit] (esb) {\code{@alloykit/esbuild}};
+  \node[plug,right=14mm of vit] (bun) {\code{@alloykit/bun}};
 
   \draw[arrow] (esb.south) -- (core.north -| esb.south);
   \draw[arrow] (vit.south) -- (core.north);
   \draw[arrow] (bun.south) -- (core.north -| bun.south);
+
   \draw[arrow] (core.south -| eff.north) -- (eff.north);
-  \draw[arrow] (core.south) -- (sch.north);
+  \draw[arrow] (core.south -| sch.north) -- (sch.north);
   \draw[arrow] (core.south -| hon.north) -- (hon.north);
-  \draw[arrow,color=accent,thick,<->] (eff.east) -- (sch.west);
-  \draw[arrow,color=amber,dashed,<->] (sch.east) -- (hon.west);
-\end{tikzpicture}
-\caption{AlloyKit meta-optimizer architecture. Bundler plugins delegate to \code{@alloykit/core}; library adapters compose through shared zero-allocation calling conventions and fixpoint dead-code pruning.}
+  \draw[arrow] (core.south -| tsp.north) -- (tsp.north);
+  \draw[arrow,dashed,color=amber] (core.south -| drz.north) -- (drz.north);
+
+  \draw[arrow,color=accent,thick,<->] (eff.east) -- node[above=2pt,font=\scriptsize\bfseries\color{accent}]{ABI} (sch.west);
+  \draw[arrow,color=navy,thick,->] (sch.east) -- node[above=2pt,font=\scriptsize\bfseries\color{navy}]{Pass 1$\to$2} (hon.west);
+  \draw[arrow,color=navy,thick,->] (hon.east) -- node[above=2pt,font=\scriptsize\bfseries\color{navy}]{$\to$ TS} (tsp.west);
+  \draw[arrow,color=amber,dashed,<->] (tsp.east) -- (drz.west);
+\end{tikzpicture}%
+}
+\caption{AlloyKit multi-adapter bundle-time staging architecture. Bundler plugins run \code{@alloykit/effect} ($\bowtie$ Schema~v4) $\to$ standalone \code{@alloykit/hono} $\to$ user \code{adapters} $\to$ default-on \code{@alloykit/ts} over \code{@alloykit/core}'s \code{AlloyKitAdapter} substrate.}
 \label{fig:alloykit-arch}
 \end{figure}
 
-Every AlloyKit adapter \(\mathcal{A}\) implements a four-component contract over a TypeScript module \(M\):
+\subsection{The Four-Tuple Staged Adapter Contract}
+
+Every AlloyKit library adapter $\mathcal{A}$ operates over a TypeScript source file $M$ via a uniform four-component contract:
+
 \begin{definition}[Staged Library Adapter Contract]
-An adapter \(\mathcal{A} = (\mathcal{M}_\mathcal{A}, \mathcal{K}_\mathcal{A}, \mathcal{L}_\mathcal{A}, \mathcal{P}_\mathcal{A})\) consists of:
-\begin{enumerate}[leftmargin=1.6em,itemsep=1pt]
-  \item \textbf{Module Ownership (\(\mathcal{M}_\mathcal{A}\)):} predicate identifying library import specifiers eligible for pruning (e.g., \code{"effect"}, \code{"effect/*"}, \code{"hono"}).
-  \item \textbf{Capability Summary (\(\mathcal{K}_\mathcal{A}\)):} a bounded join-semilattice characterizing runtime requirements of lowered fragments (for Effect: \(\kappa = (a, f, d, S, \sigma) \in \mathbb{B}^3 \times \mathcal{P}(\mathsf{Tag}) \times \mathbb{B}\); for Hono: static route table vs.\ dynamic middleware escape).
-  \item \textbf{Lowering Pass (\(\mathcal{L}_\mathcal{A}\)):} a source-to-source edit generator emitting pure JavaScript with explicit \emph{graceful fallback} (\code{onUnsupported: "fallback"}) whenever an expression exceeds the static fragment.
-  \item \textbf{Pure Declaration Set (\(\mathcal{P}_\mathcal{A}\)):} non-exported top-level bindings whose definitions are observationally pure once all call sites are lowered, handed to \code{@alloykit/core}'s fixpoint pruner.
+\label{def:adapter-contract}
+An AlloyKit adapter is a four-tuple $\mathcal{A} = (\mathcal{M}_\mathcal{A},\; \mathcal{K}_\mathcal{A},\; \mathcal{L}_\mathcal{A},\; \mathcal{P}_\mathcal{A})$ where:
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Module Ownership ($\mathcal{M}_\mathcal{A} : \mathsf{Specifier} \to \mathbb{B}$):} Decides which import specifiers belong to $\mathcal{A}$ and are eligible for unused-import stripping once call sites lower (for Effect: \code{"effect"}, \code{"effect/*"}, plus specialized relative service modules; for Hono: \code{"hono"}, \code{"hono/tiny"}, \code{"hono/quick"}, \code{"hono/hono-base"}).
+  \item \textbf{Capability Summary ($\mathcal{K}_\mathcal{A}$):} A static analysis domain characterizing whether each fragment lies inside $\mathcal{A}$'s compilable subset and which fast path applies. For \code{@alloykit/effect}, $\mathcal{K}_{\text{eff}}$ is the five-component capability semilattice $\kappa = \caps{a, f, d, S, \sigma}$~\cite{ostera2026effectlowering}; for \code{@alloykit/hono}, $\mathcal{K}_{\text{hono}}$ tracks static vs.\ escaping app references, middleware presence, and per-handler \code{Context} scalarizability (\code{needsFullCtx}, \code{scalarUsesQuery}, \code{scalarUsesEnv}, \code{scalarUsesExecCtx}).
+  \item \textbf{Source-to-Source Lowering Pass ($\mathcal{L}_\mathcal{A}$):} Produces non-overlapping \code{TextEdit} patches emitting zero-\code{eval} JavaScript against a minimal zero-dependency runtime (\code{@alloykit/<lib>/runtime}), preserving an explicit \emph{graceful fallback} (\code{onUnsupported: "fallback"}) whenever any expression exceeds $\mathcal{K}_\mathcal{A}$'s static fragment.
+  \item \textbf{Pure Declaration Set ($\mathcal{P}_\mathcal{A}(M)$):} Non-exported top-level declarations whose definitions are observationally pure once their consumers lower (e.g., \code{Schema.Struct}, \code{Layer.succeed}, \code{Context.Service}, or inlined private Hono sub-apps \code{isSubAppOnly}), passed to \code{@alloykit/core}'s 16-pass heritage-aware fixpoint pruner (\code{pruneDeadCode}).
 \end{enumerate}
 \end{definition}
 
+\subsection{Shared \code{@alloykit/core} Substrate, \code{AlloyKitAdapter}, and Unified Bundler Plugins}
+
+\code{packages/alloykit-core/src/adapter.ts} materializes Definition~\ref{def:adapter-contract} as a tiny TypeScript interface (\code{AlloyKitAdapter}) and sequential runner (\code{runAlloyKitAdapters}):
+\begin{lstlisting}[title={Unified adapter contract in \code{packages/alloykit-core/src/adapter.ts} and bundler pipeline in \code{packages/alloykit-esbuild/src/index.ts}.}]
+export interface AlloyKitAdapter {
+  readonly name: string;
+  transform(source: string, filePath: string, ctx: AlloyKitAdapterContext):
+    Promise<string | null> | string | null;
+}
+
+// Unified bundler hook (identical in @alloykit/esbuild, @alloykit/vite, @alloykit/bun):
+// 1. Specialized adapters: @alloykit/effect -> @alloykit/hono -> user options.adapters
+const effRes = await transformEffectSource(current, args.path, options);
+if (effRes) current = effRes.code;
+const honoRes = transformHonoSource(current, args.path, honoOpts);
+if (honoRes) current = honoRes.code;
+if (options.adapters?.length) {
+  const customRes = await runAlloyKitAdapters(current, args.path, options.adapters, ctx);
+  if (customRes !== null) current = customRes;
+}
+// 2. Default-on general-purpose TypeScript optimizer (@alloykit/ts; opt-out via ts: false)
+if (options.ts !== false) {
+  const tsRes = await transformTsSource(current, args.path, tsOpts);
+  if (tsRes) current = tsRes.code;
+}
+\end{lstlisting}
+Every plugin exposes \code{adapters?: ReadonlyArray<AlloyKitAdapter>} so future first-party adapters (Drizzle, Zod, XState, tRPC, JSX) and user-defined domain compilers plug directly into the same pass pipeline, while \code{@alloykit/hono} works 100\% standalone even when a project never imports \code{effect} (as demonstrated by all 619/619 upstream Hono~v5 tests). Four primitives in \code{@alloykit/core} are shared across all adapters: (i)~\code{applyTextEdits} for reverse-offset non-overlapping patching; (ii)~\code{extendShadowedScope} and \code{isValueIdentifierReference} for lexical shadowing soundness; (iii)~\code{evaluateExpressionSlice} for SHA-256 cached build-time evaluation; and (iv)~\code{pruneDeadCode} for heritage-aware fixpoint dead-binding and dead-import removal (visiting \code{ts.ExpressionWithTypeArguments.expression} before skipping type nodes).
+
+% =============================================================================
 \section{The Staged Composition Algebra}
 \label{sec:algebra}
+% =============================================================================
 
-Why does composing two AlloyKit adapters outperform running them sequentially as opaque black boxes? Because an outer adapter can \emph{request an inner adapter's unboxed ABI} rather than its public JS wrapper!
+Composing independent library partial evaluators raises a fundamental compiler-design question: \emph{when should two adapters communicate through a shared internal ABI, and when can they compose purely through ordered source-to-source passes?} AlloyKit formalizes both composition operators and uses each where its coupling-to-speedup ratio is optimal.
 
-\subsection{Case Study 1 (Implemented): Effect $\bowtie$ Schema v4 Fusion}
-When Effect Schema v4 is used standalone, \code{Schema.decodeUnknownSync(S)(x)} throws on failure; inside Effect, \code{Schema.decodeUnknownEffect(S)(x)} normally allocates an \code{Effect} interpreter node. In AlloyKit's fused composition (\code{analyze.ts} + \code{schema-v4.ts}), the Effect adapter calls \code{compileSchemaV4} parameterized by \code{CompiledSchemaHelpers}:
+\subsection{Two Composition Operators: Vertical Fusion ($\bowtie_{\text{ABI}}$) vs.\ Ordered Staging ($\circ$)}
+
+\begin{definition}[Vertical Unboxed-ABI Fusion ($\mathcal{A}_1 \bowtie_{\text{ABI}} \mathcal{A}_2$)]
+Two adapters compose \emph{vertically} when outer adapter $\mathcal{A}_1$ invokes inner adapter $\mathcal{A}_2$'s code generator directly, parameterizing $\mathcal{A}_2$'s error/return emitter with $\mathcal{A}_1$'s internal unboxed calling convention $H_{\mathcal{A}_1}$:
 \[
-\mathsf{failExpr}(p, m) = \text{\code{"\_fail(\_ParseError("}} + p + \text{\code{", "}} + m + \text{\code{"))"}}
+\sem{e}_{\mathcal{A}_1 \bowtie_{\text{ABI}} \mathcal{A}_2} \;=\; \mathcal{L}_{\mathcal{A}_1}\bigl(e,\; \text{subcall} \mapsto \mathcal{L}_{\mathcal{A}_2}(\cdot;\, H_{\mathcal{A}_1})\bigr).
 \]
-The schema validator therefore returns directly into Effect's zero-allocation 3-channel ABI (raw \code{v} on success, \code{\_Fail(\_ParseError)} on failure). No intermediate \code{Effect} node, no \code{try/catch} wrapper, and no \code{Exit} box is ever allocated between validation and business logic.
+Zero intermediate wrapper objects cross the boundary between $\mathcal{A}_1$ and $\mathcal{A}_2$.
+\end{definition}
 
-\subsection{Cross-File Specialization as Composition Glue}
-Real multi-library applications separate service/schema definitions (\code{services.ts}) from handlers (\code{entry.ts}). AlloyKit's \code{module-graph.ts} resolves static relative ES imports at bundle time, extracting exported \code{Context.Service} tags, self-contained \code{Layer} DAGs (using globally unique module-qualified IDs for cross-file diamond memoization), and \code{serviceMethods}, guarded by a free-identifier escape check (\code{hasUnsafeFreeRefs}, model-checked in \code{specs/cross\_file\_layer.spock}). Adding the specialized relative specifier to \code{prunableModules} allows bundlers to erase both \code{effect} \emph{and} the imported service module completely when all call sites compile.
+\begin{definition}[Ordered Sequential Staging ($\mathcal{A}_2 \circ \mathcal{A}_1$)]
+Two adapters compose \emph{sequentially} when pass $\mathcal{A}_1$ transforms module $M$ into valid TypeScript/JavaScript $M_1 = \mathcal{L}_{\mathcal{A}_1}(M)$ (pruning $\mathcal{M}_{\mathcal{A}_1}$ and $\mathcal{P}_{\mathcal{A}_1}$), and pass $\mathcal{A}_2$ then analyzes and transforms $M_1$ into $M_2 = \mathcal{L}_{\mathcal{A}_2}(M_1)$ without importing or coupling to $\mathcal{A}_1$'s internal IR:
+\[
+(\mathcal{A}_2 \circ \mathcal{A}_1)(M) \;=\; \mathsf{Prune}_{\mathcal{M}_2, \mathcal{P}_2}\!\left(\mathcal{L}_{\mathcal{A}_2}\!\left(\mathsf{Prune}_{\mathcal{M}_1, \mathcal{P}_1}(\mathcal{L}_{\mathcal{A}_1}(M))\right)\right).
+\]
+\end{definition}
 
-\subsection{Case Study 2 (Adapter \#2 Spec): Hono $\bowtie$ Effect $\bowtie$ Schema Fusion}
-Applying the exact same unboxed-ABI composition principle to Hono yields a three-way fusion for static Cloudflare Workers:
+\subsection{Pass-Ordering Invariant: Why Effect Must Precede Hono}
+
+Sequential staging is \emph{not} commutative. Consider a route handler \code{app.post("/orders/:tenant", async (c) => \{ ... \})} whose body calls \code{rt.runSyncExit(Effect.gen(...))} and \code{c.json(...)}.
+
+\begin{invariant}[Inner-to-Outer Pass Ordering]
+\label{inv:pass-order}
+Let $\mathcal{A}_{\text{inner}}$ lower expressions nested inside callbacks owned by $\mathcal{A}_{\text{outer}}$ (here $\mathcal{A}_{\text{inner}} = \code{@alloykit/effect}$ and $\mathcal{A}_{\text{outer}} = \code{@alloykit/hono}$). Running $\mathcal{A}_{\text{inner}}$ before $\mathcal{A}_{\text{outer}}$ guarantees two properties that the reverse order violates:
+\begin{enumerate}[leftmargin=1.6em,itemsep=1pt]
+  \item \textbf{Scalarization visibility:} Pass~1 replaces \code{Effect.gen}, \code{Schema.decodeUnknownEffect}, and \code{rt.runSyncExit} inside the handler body with plain JavaScript referencing only local variables and \code{c.req.param}, \code{c.req.json}, and \code{c.json}. Pass~2 (\code{@alloykit/hono}) then sees the already-lowered body and scalarizes \code{c} completely inside the inlined route arm! If Hono ran first, Hono would copy raw \code{Effect.gen} syntax into its synthetic \code{\_\_ak\_hono\_fetch\_app} helper function, potentially obscuring lexical scope or \code{Exit} patterns from Effect's analyzer.
+  \item \textbf{Disjoint runtime pruning:} Pass~1 deletes \code{import ... from "effect"} and injects only \code{import ... from "@alloykit/effect/runtime"}. Pass~2 never touches \code{@alloykit/effect/runtime} imports and deletes \code{import \{ Hono \} from "hono"}, leaving strictly the union of the two minimal runtimes.
+\end{enumerate}
+\end{invariant}
+
+\subsection{Cross-File Module Specialization as Composition Glue}
+
+Multi-library applications rarely place schemas, services, layers, and HTTP routes in a single file. \code{packages/alloykit-effect/src/module-graph.ts} resolves static relative ES imports (\code{./services.js}, \code{../layers.ts}) at bundle time:
+\begin{itemize}[leftmargin=1.6em,itemsep=2pt]
+  \item It extracts exported \code{Context.Service} tags, self-contained \code{Layer} DAGs (assigning module-qualified globally unique node IDs so cross-file diamond layers are still memoized at most once), and pure \code{serviceMethods}.
+  \item Before inlining any imported \code{Layer} into a consumer module, \code{hasUnsafeFreeRefs} verifies that the layer initializer does not capture unexported private module state (model-checked in \code{specs/cross\_file\_layer.spock}, catching \code{unsafe\_private\_capture\_bug}).
+  \item Specialized relative specifiers are added to \code{prunableModules}, enabling \code{pruneDeadCode} to erase \emph{both} \code{"effect"} and the imported service module when all call sites compile.
+\end{itemize}
+
+% =============================================================================
+\section{Case Study I: Vertical Fusion (Effect $\bowtie$ Schema~v4)}
+\label{sec:effect-schema}
+% =============================================================================
+
+Our first composition instantiates vertical unboxed-ABI fusion ($\mathcal{A}_{\text{eff}} \bowtie_{\text{ABI}} \mathcal{A}_{\text{sch}}$) inside \code{@alloykit/effect} (\code{analyze.ts} + \code{schema-v4.ts})~\cite{ostera2026effectlowering,ostera2026zeroevalschema}.
+
+\paragraph{The Seam Problem.}
+In native Effect~v4, \code{yield* Schema.decodeUnknownEffect(OrderInput)(raw)} allocates an \code{Effect} primitive node wrapping the schema interpreter, yields it to the fiber scheduler, builds a nested \code{SchemaError} / \code{Issue} tree on rejection, and wraps it in a \code{Cause}. If \code{@alloykit/effect} called a standalone throwing validator (\code{decodeUnknownSync}) via sequential composition, every schema call inside \code{Effect.gen} would require a \code{try/catch} block that allocates an exception and re-wraps it into \code{\_fail(e)}.
+
+\paragraph{Vertical ABI Injection.}
+Instead, \code{@alloykit/effect} invokes \code{compileEffectV4Schema(liveSchema, helpers)} with:
+\[
+\mathsf{failExpr}(p, m) = \code{\_\_ak\_schemaFail(}p, m\code{)},\qquad
+\mathsf{isFailExpr}(x) = \code{\_\_ak\_isFail(}x\code{)}.
+\]
+The emitted validator validates fields into flat locals (eliding \code{"k" in \_v} via \code{rejectsUndefined}), dispatches discriminated unions via $O(1)$ \code{switch} with \code{ObjectEmitHints}, constructs a single monomorphic object literal on success, and returns \code{new \_Fail(\_makeParseError(p, m))}---using our lazy-stack prototype-linked error ABI---directly on Effect's $\Fail$ channel. The surrounding compiled \code{Effect.gen} body consumes the result with a single monomorphic check \code{if (\_\_ak\_isFail(\_y0)) return \_y0;}. On \code{workerd} V8, this vertical fusion cuts schema rejection from $14{,}778\text{ ns}$ to $65.6\text{ ns}$ ($225.3\times$) and valid \code{ManagedRuntime} execution from $3{,}641\text{ ns}$ to $33.5\text{ ns}$ ($108.7\times$).
+
+% =============================================================================
+\section{Case Study II: \code{@alloykit/hono} and Three-Library Fusion}
+\label{sec:hono}
+% =============================================================================
+
+We now present \code{@alloykit/hono} (\code{packages/alloykit-hono/src/}), AlloyKit's second full library adapter, which lowers static Hono~v5 applications into flat, zero-router Worker \code{fetch} functions and composes sequentially with \code{@alloykit/effect} to erase both \code{hono} and \code{effect} from full-stack Workers.
+
+\subsection{Pure Route IR and Path Parsing (\code{ir.ts})}
+
+Following AlloyKit's compiler-purity discipline, \code{packages/alloykit-hono/src/ir.ts} (177 lines) has zero dependency on TypeScript, Hono, or any bundler. It represents an analyzed Hono application as \code{HonoAppIR}:
+\begin{align*}
+\mathsf{HonoAppIR} &::= \langle \text{varName},\; \text{entries}: \overrightarrow{\mathsf{RouteEntryIR}},\; \text{notFoundHandler}?,\; \text{onErrorHandler}? \rangle \\
+\mathsf{RouteEntryIR} &::= \langle \text{kind} \in \{\kw{route}, \kw{middleware}\},\; \text{methods}: \overrightarrow{\mathsf{HttpMethod}}, \\
+  &\qquad \text{path}: \mathsf{ParsedPath},\; \text{handlers}: \overrightarrow{\mathsf{CompiledHandlerIR}} \rangle \\
+\mathsf{PathSegment} &::= \kw{static}(s) \;\mid\; \kw{param}(name, regex?) \;\mid\; \kw{wildcard}
+\end{align*}
+
+\code{parseHonoPath} parses exact static paths (\code{"/"}, \code{"/health"}), named parameters (\code{"/users/:id"}, \code{"/orders/\allowbreak :tenant/\allowbreak items/:itemId"}), regex-constrained parameters (\code{"/posts/:num\{[0-9]+\}"}), and trailing wildcards (\code{"*"}, \code{"/*"}, \code{"/api/*"}). Patterns outside this static fragment---optional parameters (\code{":id?"}), mid-path wildcards (\code{"/a/*/b"}), inline partial-segment parameters, or relative paths---throw \code{AlloyHonoUnsupportedError}, triggering clean fallback to native Hono. \code{joinHonoPaths} implements Hono's exact path-concatenation semantics for \code{app.basePath(...)} and \code{app.route("/prefix", subApp)}.
+
+\subsection{Static App Extraction, Sub-App Inlining, and Escape Analysis (\code{analyze.ts})}
+
+\code{analyzeHonoModule} (813 lines) performs a two-pass static analysis over top-level and block-scoped \code{new Hono()} instances:
+
 \begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
-  \item \textbf{Static Route Graph Extraction:} collect top-level \code{app.get/post/put/delete(path, handler)} and \code{app.use(prefix, mw)} registrations when no dynamic route registration escapes. Partition routes by HTTP method and static prefix into a zero-allocation \code{switch (req.method)} + prefix/segment tree (eliminating \code{RegExpRouter} compilation at cold boot).
-  \item \textbf{Context Scalarization:} track which \code{Context} accessors each handler uses (\code{c.req.param}, \code{c.req.json}, \code{c.json}). Instead of allocating a Hono \code{Context} object per request, bind extracted path segments to local variables and lower \code{c.json(v, 200)} directly to a static \code{Response} with shared JSON headers.
-  \item \textbf{Direct ABI Handoff to \code{@alloykit/effect}:} when a Hono route handler calls \code{rt.runPromiseExit(eff)} or \code{Effect.runSyncExit(eff)}, fuse the \code{Exit} match directly into the HTTP response branches---bypassing \code{CompiledExit} object allocation entirely and returning raw \code{Response} objects from the \(\Ok\) and \(\Fail\) channels!
+  \item \textbf{Pass~1 --- Static Registration Collection:} Recognizes top-level \code{const app = new Hono()...} declarations (supporting fluent chaining via \code{unwrapHonoChain}) and top-level registration statements (\code{app.get}, \code{post}, \code{put}, \code{delete}, \code{patch}, \code{options}, \code{all}, \code{on}, \code{use}, \code{notFound}, \code{onError}, \code{basePath}, \code{route}). Custom constructor options (\code{new Hono(\{ strict: false \})} or custom routers) conservatively trigger fallback. When \code{app.route("/api", subApp)} mounts a local statically-analyzed sub-app, every entry of \code{subApp} is prefixed via \code{joinHonoPaths} and inlined directly into the parent's entry list, marking \code{subApp.isSubAppOnly = true} so \code{pruneDeadCode} deletes the now-redundant sub-app binding if non-exported!
+  \item \textbf{Pass~2 --- Whole-Module Escape Analysis:} Scans every remaining top-level statement outside \code{app}'s declaration and registrations. Only four reference shapes are permitted for a compiled \code{app}: \code{export default app}, \code{export \{ app \}}, \code{app.fetch}, and \code{app.request} (plus parent \code{app.route(..., app)}). Any other value reference---such as passing \code{app} into a dynamic route-registration helper \code{registerAdminRoutes(app)}---sets \code{app.escaped = true} and falls back cleanly to native Hono.
 \end{enumerate}
 
-\begin{lstlisting}[caption={Target fused Cloudflare Worker output for Hono $\bowtie$ Effect $\bowtie$ Schema: zero router, zero fiber runtime, zero \code{Context} or \code{Exit} wrapper allocation.}]
-export default {
-  async fetch(req) {
-    const url = req.url;
-    const pStart = url.indexOf("/", 8);
-    if (req.method === "POST" && url.startsWith("/orders/", pStart)) {
-      const tenant = url.slice(pStart + 8);
-      const raw = await req.json();
-      const env = __ak_mrt_rt.e ?? __ak_mrt_rt.g();
-      const res = await __ak_handleOrder(tenant, raw, env);
-      if (_isFail(res)) {
-        return new Response(
-          JSON.stringify({ error: res.e._tag }),
-          { status: 400, headers: _JH },
-        );
-      }
-      return new Response(JSON.stringify(res), { status: 200, headers: _JH });
-    }
-    return new Response("Not Found", { status: 404 });
-  }
-};
-\end{lstlisting}
+\subsection{\code{Context} Scalarization (\code{analyzeHandler})}
+\label{sec:scalarization}
 
-\subsection{Case Study 3 (Adapter \#3 Spec): Drizzle $\bowtie$ Effect Fusion}
-Typed query builders like Drizzle construct immutable SQL AST chains (such as \code{db.select().from(users)}) and serialize them into parameterized SQL strings on every query. Under the same \code{@alloykit/core} slice-evaluation contract, static query shapes with dynamic bind parameters can be partially evaluated at bundle time into constant SQL templates (\code{"SELECT id, email FROM users WHERE id = ?1"}) plus direct D1/Postgres prepared-statement binding, feeding directly into Effect's async \code{tryPromise} lowering without retaining Drizzle's AST builder on hot read paths.
+Allocating a Hono \code{Context} object on every request creates heap pressure and indirect property dispatch even for trivial JSON endpoints. For every single-parameter (or zero-parameter) arrow/function handler \code{(c) => ...}, \code{analyzeHandler} walks the handler body tracking lexical shadowing via \code{@alloykit/core}'s \code{extendShadowedScope} and attempts full \code{Context} scalarization according to Table~\ref{tab:scalarize}.
 
-\section{Empirical Baseline: Two-Library Staged Fusion Today}
-\label{sec:baseline}
-
-Table~\ref{tab:staged-baseline} summarizes our currently verified two-library fusion (\code{@alloykit/effect} $\bowtie$ Effect Schema v4, including cross-file specialization and lazy-hoisted \code{ManagedRuntime}) on Cloudflare \code{workerd}, establishing the empirical baseline that Adapters \#2 and \#3 will extend across the full HTTP-to-DB request path.
-
-\begin{table}[t]
+\begin{table}[tbp]
 \centering
-\caption{Measured Two-Library Fusion Baseline (Effect v4 $+$ Effect Schema v4 on \code{workerd} V8, commit \code{99e1d32}).}
-\label{tab:staged-baseline}
-\footnotesize
-\begin{tabular}{@{}lrrr@{}}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}ll>{\raggedright\arraybackslash}X@{}}
 \toprule
-\textbf{Dimension (5 Core Metrics)} & \textbf{Native Stack} & \textbf{AlloyKit Fused} & \textbf{Gain} \\
+\textbf{Hono \code{Context} Expression} & \textbf{Scalarized Replacement} & \textbf{Runtime / Allocation Effect} \\
 \midrule
-1. Correctness (local + upstream + 3rd-party libs) & 4,133 tests & 4,133 / 0 regress & 100\% parity \\
-2. Latency (\code{Effect.provide} / \code{ManagedRuntime}) & 10,902\,ns / 3,641\,ns & 51.6\,ns / 33.5\,ns & \textbf{211.3$\times$ / 108.7$\times$} \\
-3. Bundle size (min / gzip, zero \code{eval}) & 367.4\,KB / 122.2\,KB & 5.67\,KB / 1.57\,KB & \textbf{64.8$\times$ / 78.0$\times$} \\
-4. Memory per isolate (cold heap $\Delta$ / RSS $\Delta$) & 1,985\,KB / 5,746\,KB & 19.5\,KB / 16.0\,KB & \textbf{101.8$\times$ / 359.1$\times$} \\
-5. Cold isolate boot $\Delta$ (\code{workerd} V8) & 27.41\,ms & 0.88\,ms & \textbf{31.1$\times$} \\
+\code{c.text/json/html/body/redirect/notFound(...)} & \code{\_\_ak\_h\_\{text,json,html,body,redirect,notFound\}(...)} & Direct \code{Response} with shared static headers; inner args recursively scalarized! \\[2pt]
+\code{c.req.param("id")} / \code{c.req.param()} & Local var \code{\_\_ak\_m<i>\_p\_id} / \code{\{ id: ... \}} & Zero lookup table; substituted directly at codegen time \\[2pt]
+\code{c.req.query("q")} / \code{c.req.query()} & \code{\_\_ak\_h\_query(\_\_ak\_url, "q")} & Pure-JS index scanner; zero \code{URL}/\code{URLSearchParams} WebIDL alloc \\[2pt]
+\code{c.req.header(k)} & \code{(\_\_ak\_req.headers.get(k) ?? undefined)} & Direct native \code{Headers.get} call \\[2pt]
+\code{c.req.\{json,text,arrayBuffer,blob,formData\}()} & \code{\_\_ak\_req.\{json,text,...\}()} & Direct native \code{Request} body read \\[2pt]
+\code{c.req.\{raw,url,method,path\}} & \code{\_\_ak\_req}, \code{\_\_ak\_url}, \code{\_\_ak\_method}, \code{\_\_ak\_path} & Flat stack locals \\[2pt]
+\code{c.env}, \code{c.executionCtx} & \code{\_\_ak\_env}, \code{\_\_ak\_ctx} & Direct Worker \code{fetch(req, env, ctx)} arguments \\[2pt]
+\code{c.header(...)}, \code{c.status(...)}, \code{c.set/get/var}, bare \code{c} & \textit{Disables scalarization (\code{needsFullCtx = true})} & Allocates lightweight \code{\_HonoCtx} only for that route/middleware \\
 \bottomrule
-\end{tabular}
+\end{tabularx}
+\caption{\code{Context} scalarization rewrite table in \code{packages/alloykit-hono/src/analyze.ts}. Nested calls such as \code{c.json(\{ id: c.req.param("id") \})} are recursively scalarized bottom-up.}
+\label{tab:scalarize}
 \end{table}
 
-\section{Formal Foundation and Roadmap}
-Each adapter composition invariant rests on mechanized proofs in \code{formal/AlloyKit/} (Lean~4.36.0, 0 \code{sorry}): \code{EffectLowering.lean} (3-channel ABI bisimulation), \code{ScopedAndLayers.lean} (lexical LIFO scopes and cross-file Layer DAG diamond memoization), \code{CpsGeneratorErasure.lean} (Tier-2 library generator erasure), and \code{SchemaElision.lean} (\code{rejectsUndefined} and \code{ObjectEmitHints} soundness), backed by 17 Spock counterexample models in \code{specs/}.
+Observe that argument expressions inside \code{c.json(...)} are walked \emph{first} and folded via \code{applyTextEdits} before replacing the outer call, so nested accesses like \code{c.json(\{ id: c.req.param("id"), q: c.req.query("q") \})} scalarize cleanly into a single zero-\code{Context} expression. Conversely, any escape of bare \code{c} (e.g., \code{helper(c)}) or stateful response mutation (\code{c.header(...)}, \code{c.set(...)}) sets \code{needsFullCtx = true} without aborting compilation of the rest of the app.
 
-The next milestone is implementing \code{@alloykit/hono} against the exact adapter contract defined in \S\ref{sec:arch}--\S\ref{sec:algebra}, mechanizing static route-tree dispatch equivalence in Lean~4, and benchmarking end-to-end three-library fusion (Hono $\bowtie$ Effect $\bowtie$ Schema) on real \code{workerd} HTTP requests.
+\subsection{Dual-Mode Code Generation (\code{codegen.ts}) and Zero-Dependency Runtime}
+\label{sec:hono-codegen}
 
-\begin{thebibliography}{9}
-\bibitem{lms} T. Rompf and M. Odersky. Lightweight Modular Staging: A Pragmatic Approach to Runtime Code Generation and Compiled DSLs. \emph{GPCE}, 2010.
-\bibitem{futamura} Y. Futamura. Partial Evaluation of Computation Process---An Approach to a Compiler-Compiler. \emph{Systems, Computers, Controls}, 1971.
-\bibitem{koka} N. Xie and D. Leijen. Generalized Evidence Passing for Effect Handlers. \emph{ICFP}, 2021.
+\code{emitHonoFetch} (575 lines) compiles \code{HonoAppIR} into one of two specialized dispatch topologies depending on whether the app contains any middleware entries:
+
+\paragraph{Mode 1: Zero-Middleware Fast Path (Zero \code{\_HonoCtx}, $O(1)$ Static \code{switch}).}
+When no middleware is registered, \code{emitHonoFetch} emits flat registration-order routing with four targeted optimizations:
+\begin{enumerate}[leftmargin=1.6em,itemsep=1.5pt]
+  \item \textbf{Contiguous static-route \code{switch} coalescing:} When all routes are exact static single-handler routes---or whenever $\ge 2$ contiguous routes share a single HTTP method and exact static paths---they are grouped into an $O(1)$ \code{switch (\_\_ak\_path)} table, deduplicating duplicate paths via \code{seenPaths} so Hono's \emph{first-registered-wins} semantics are preserved identically (mechanized in \code{HonoRouting.lean}, \S\ref{sec:formal}).
+  \item \textbf{Zero-\code{RegExp} single-trailing-param fast path:} Routes of the form \code{"/users/:id"} or \code{"/orders/:tenant"} emit pure string-index guards:
+  \[
+    \code{\_\_ak\_path.startsWith("/users/") \&\& \_\_ak\_path.indexOf("/", 7) === -1 \&\& \_\_ak\_path.length > 7}
+  \]
+  extracting the parameter via \code{\_\_ak\_h\_dec(\_\_ak\_path.slice(7))} with zero \code{RegExp} execution or array allocation! Multi-segment dynamic paths (e.g., \code{"/orders/:tenant/items/:itemId"}) emit a single compiled static \code{RegExp} literal with zero \code{.split("/")}.
+  \item \textbf{Direct sync return (zero IIFE closure):} Single-statement synchronous scalarized handlers calling known sync helpers (\code{\_json}, \code{\_text}, \code{\_html}, \code{\_body}, \code{\_redirect}, \code{\_notFound}) return directly without wrapping in an IIFE or \code{Promise.resolve}.
+  \item \textbf{Automatic \code{HEAD} handling:} Every \code{GET} route matches \code{HEAD} requests and wraps the response in \code{\_\_ak\_h\_head(res)} (preserving exact HTTP status and headers while stripping the response body).
+\end{enumerate}
+
+\paragraph{Mode 2: Middleware Onion Path (Exact Hono \code{compose} Error Semantics).}
+When \code{app.use(...)} middleware is present, \code{emitHonoFetch} still erases 100\% of Hono's router, matching entries in registration order into \code{\_\_ak\_chain} and \code{\_\_ak\_params}, allocating one lightweight \code{\_HonoCtx}, and running an inline \code{\_\_ak\_dispatch(i)} onion loop with a double-\code{next()} guard. Crucially, as Figure~\ref{fig:onion} illustrates, route exceptions (synchronous throws or rejected promises) are caught \emph{inside} the inner \code{\_\_ak\_dispatch} frame via \code{\_\_ak\_handleErr}, which runs \code{onError} to populate \code{\_\_ak\_c.res} and \emph{resolves} \code{next()} so outer middleware post-\code{next()} hooks (such as \code{c.header("x-trace", "traced")}) still decorate the error response---matching Hono's \code{compose} semantics identically!
+
+\begin{figure}[tbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=5mm and 14mm,
+  mw/.style={draw=navy,fill=codebg,rounded corners=3pt,minimum height=11mm,align=center,font=\scriptsize,inner sep=5pt},
+  rt/.style={draw=crimson,fill=crimsonbg,rounded corners=3pt,minimum height=11mm,align=center,font=\scriptsize,inner sep=5pt},
+  ok/.style={draw=emerald,fill=emeraldbg,rounded corners=3pt,minimum height=11mm,align=center,font=\scriptsize,inner sep=5pt},
+  arrow/.style={-{Stealth[length=2.2mm]},thick,color=navy},
+  errarrow/.style={-{Stealth[length=2.2mm]},thick,dashed,color=crimson}
+]
+  \node[mw] (op) {Outer MW Pre\\\code{c.set("reqId",...)}};
+  \node[mw,right=10mm of op] (ip) {Inner Auth MW\\\code{if (!auth) return 401}};
+  \node[rt,right=16mm of ip] (route) {Route Handler\\Throws \code{Error} / Rejects};
+  \node[ok,right=18mm of route] (catch) {\code{\_\_ak\_handleErr}\\Sets \code{c.res = onError(e)}\\Resolves \code{next()}};
+  \node[mw,right=10mm of catch] (post) {Outer MW Post\\\code{c.header("x-trace",...)}};
+
+  \draw[arrow] (op) -- (ip);
+  \draw[arrow] (ip) -- node[above=2pt,font=\scriptsize\color{slate}]{authorized} (route);
+  \draw[arrow,color=emerald] (route) -- node[above=2pt,align=center,font=\scriptsize\color{emerald}]{caught\\[-1pt]inside onion} (catch);
+  \draw[arrow,color=emerald] (catch) -- (post);
+  \draw[errarrow] (ip.south) -- ++(0,-6.5mm) -| node[pos=0.25,below=2pt,font=\scriptsize\color{crimson}]{401 short-circuit (skips route)} (post.south);
+\end{tikzpicture}%
+}
+\caption{Middleware onion dispatch in \code{@alloykit/hono}. Catching route errors inside \code{\_\_ak\_dispatch} resolves \code{next()} so outer post-\code{next()} headers still run on 500 error responses, while 401 auth short-circuits bypass the route completely (model-checked in \code{hono\_middleware\_onion.spock}).}
+\label{fig:onion}
+\end{figure}
+
+\paragraph{Zero-Dependency Runtime (\code{runtime.ts}).}
+\code{packages/alloykit-hono/src/runtime.ts} (517 lines, zero external imports) provides fast zero-\code{URL}-alloc pathname extraction (\code{\_path}), percent-decoding that short-circuits when \code{indexOf("\%") === -1} (\code{\_dec}), pure-JS lazy query parsing without WebIDL \code{URLSearchParams} (\code{\_query}), shared header maps (\code{JSON\_HDR}, \code{HTML\_HDR}, \code{TEXT\_HDR}), response helpers, the lazy \code{\_HonoCtx} class (tree-shaken away whenever no middleware or non-scalarizable route needs it, supporting per-frame \code{\_params} scoping, bound \code{c.text}/\code{c.json}/\code{c.html} methods for destructuring, lazy placeholder \code{c.res.headers} preservation, and Hono's \code{Context is not finalized} 500 guard), and \code{\_makeApp(fetchFn)} exposing both \code{.fetch(req, env, ctx)} and Hono's test convenience \code{.request(input, init, env, ctx)}.
+
+% =============================================================================
+\section{Case Study III: Default Plain-TypeScript Staging (\code{@alloykit/ts})}
+\label{sec:ts}
+% =============================================================================
+
+A key insight from building \code{@alloykit/effect} and \code{@alloykit/hono} is that the exact same \code{@alloykit/core} primitives---lexical scope tracking, purity analysis, build-time slice evaluation, and fixpoint dead-code pruning---immediately optimize \emph{plain TypeScript} even in files with zero Effect or Hono imports. \code{@alloykit/ts} (\code{packages/alloykit-ts/src/}: \code{ir.ts} 198 lines, \code{transform.ts} 658 lines, zero-dependency \code{comptime} entry) therefore runs \emph{by default} as the final pass in \code{@alloykit/esbuild}, \code{@alloykit/vite}, and \code{@alloykit/bun} (opt-out via \code{ts: false}).
+
+\code{@alloykit/ts} performs four sound bundle-time optimizations over arbitrary TypeScript modules:
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Guarded array pipeline fusion (deforestation):} Chains of \code{.map}, \code{.filter}, \code{.reduce}, \code{.some}, \code{.every}, and \code{.find} over pure arrow callbacks lower into a single zero-intermediate-allocation \code{for} loop. Two soundness gates prevent miscompilation: (i)~a static callback purity check (\code{isStaticallyPureExpr} in \code{transform.ts}) rejects callbacks with observable side effects so fusion never reorders effects across stages; and (ii)~a runtime \code{Array.isArray(xs)} guard falls back to the original method chain whenever \code{xs} is a custom class implementing \code{.map()}/\code{.filter()} (such as Effect's \code{Chunk}/\code{Option} or RxJS \code{Observable})---mechanized in \code{TsFusion.lean} and model-checked in \code{specs/ts\_pipeline\_fusion.spock}.
+  \item \textbf{Build-time \code{comptime(() => expr)} evaluation:} Reuses \code{@alloykit/core}'s \code{evaluateExpressionSlice} to evaluate pure build-time computations (lookup tables, precomputed regexes, static config maps) into JSON-safe static JavaScript literals with zero \code{eval} in the output bundle, pruning \code{import \{ comptime \} from "@alloykit/ts"} and any build-only helper declarations via \code{pruneDeadCode}.
+  \item \textbf{Pure curried factory specialization:} Partial applications of pure curried arrow functions such as \code{const make = (min) => (x) => x >= min; const isAdult = make(18);} specialize directly to \code{const isAdult = (x) => x >= 18;} with zero factory closure allocation.
+  \item \textbf{Static \code{Object.keys}/\code{values}/\code{entries} folding:} Calls over closed object literals (e.g., \code{Object.keys(\{ a: 1, b: 2 \})}) fold at bundle time into constant array literals (\code{["a", "b"]}).
+\end{enumerate}
+
+Running \code{@alloykit/ts} \emph{after} \code{@alloykit/effect}, \code{@alloykit/hono}, and user \code{adapters} allows plain-TS deforestation and \code{comptime} folding to optimize both handwritten TypeScript and code exposed by upstream library lowerings.
+
+% =============================================================================
+\section{Planned Extensions: Ecosystem Adapters and Seam-Level \code{Exit} Elision}
+\label{sec:future}
+% =============================================================================
+
+Two natural extensions fit cleanly onto \code{AlloyKitAdapter} without changing \code{@alloykit/core}:
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=3pt]
+  \item \textbf{Ecosystem Adapters (\code{@alloykit/drizzle} and Beyond, Planned):} Typed SQL query builders such as Drizzle construct immutable query AST chains (\code{db.select(\{ id: users.id \}).\allowbreak from(users).\allowbreak where(eq(users.id, param))}) and serialize SQL strings on every execution. Implementing \code{AlloyKitAdapter}, \code{@alloykit/drizzle} can use \code{@alloykit/core}'s \code{eval-slice.ts} to partially evaluate static query shapes with placeholder bind variables at bundle time into constant SQL templates (\code{"SELECT id FROM users WHERE id = ?1"}) bound directly to Cloudflare D1 or Postgres prepared statements, lowering vertically into \code{@alloykit/effect}'s async \code{tryPromise} ABI while pruning Drizzle's AST builder from hot read paths. The same \code{adapters?: AlloyKitAdapter[]} hook extends naturally to Zod, XState, tRPC, and JSX compilers.
+  \item \textbf{Cross-Pass \code{Exit} Envelope Elision (Planned):} As Figure~\ref{fig:fullstack-out} shows, sequential staging currently preserves the tiny \code{\{ \_tag: "Success", value \}} object returned by \code{\_\_ak\_runSyncExit} before \code{if (\_\_ak\_exitIsSuccess(exit)) return \_\_ak\_h\_json(exit.value, 200)}. A lightweight peephole pass matching \code{runSyncExit}/\code{runPromiseExit} immediately followed by \code{Exit.isSuccess} can hand the raw 3-channel value directly to \code{\_\_ak\_h\_json}, eliminating even that single short-lived wrapper object.
+\end{enumerate}
+
+% =============================================================================
+\section{Mechanized Proofs and Bounded Model Checking}
+\label{sec:formal}
+% =============================================================================
+
+Every adapter in AlloyKit ships with mechanized soundness theorems in Lean~4.36.0 (\code{formal/AlloyKit/}, 0~\code{sorry}, building cleanly via \code{lake build}) and finite-state counterexample models in Spock (\code{specs/}).
+
+\subsection{Lean~4.36.0 Mechanization: \code{HonoRouting.lean}, \code{TsFusion.lean}, and Six-Module Suite}
+
+\code{formal/AlloyKit/HonoRouting.lean} (147 lines, zero \code{sorry}) mechanizes the exact equivalence between Hono's registration-order linear route scan (\code{dispatchLinear}) and \code{@alloykit/hono}'s coalesced $O(1)$ \code{switch(\_\_ak\_path)} table deduplicated via \code{dedupFirst} (mirroring \code{seenPaths} in \code{codegen.ts}):
+
+\begin{theorem}[\code{static\_switch\_equiv\_linear}]
+For every HTTP method $m \in \{\kw{GET}, \kw{POST}, \kw{HEAD}\}$, request path $p$, and registration-ordered list of static \code{GET} routes $\text{routes}$,
+\[
+\mathsf{dispatchSwitch}(m, p, \mathsf{dedupFirst}([], \text{routes})) \;=\; \mathsf{dispatchLinear}(m, p, \text{routes}).
+\]
+\end{theorem}
+\noindent\emph{Proof structure.} Helper lemma \code{find\_dedupFirst} proves by induction on \code{routes} that whenever $p \notin \text{seen}$, finding the first entry matching $p$ in \code{dedupFirst seen routes} equals finding it in \code{routes}. Combined with \code{dispatchLinear\_eq\_find} and \code{dispatchLinear\_head\_eq\_get}, case analysis on $m$ discharges \code{GET}, \code{HEAD}, and \code{POST} with zero \code{sorry}.
+
+\begin{theorem}[\code{head\_preserves\_status\_strips\_body}]
+For every HTTP response $r = \langle \text{status}, \text{bodyLen} \rangle$,
+\[
+(\mathsf{stripHeadBody}(r)).\text{status} = r.\text{status} \;\land\; (\mathsf{stripHeadBody}(r)).\text{bodyLen} = 0.
+\]
+\end{theorem}
+
+Table~\ref{tab:lean-all} summarizes all six mechanized Lean~4.36.0 modules across AlloyKit's adapters (1{,}280 lines total, 0~\code{sorry}), including \code{TsFusion.lean} (106 lines), which proves exact deforestation equivalence for \code{map}/\code{filter}/\code{reduce}, \code{filter}/\code{map}, \code{map}/\code{filter}/\code{some}, and \code{map}/\code{filter}/\code{every}.
+
+\begin{table}[tbp]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}lr>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Lean~4.36.0 Module (\code{formal/AlloyKit/})} & \textbf{Lines} & \textbf{Mechanized Theorems (All 0 \code{sorry})} \\
+\midrule
+\code{EffectLowering.lean} & 412 & \code{compile\_sound}, \code{compile\_bisim}, \code{die\_bypasses\_catch}, \code{ensuring\_always\_runs} \\[2pt]
+\code{ScopedAndLayers.lean} & 304 & \code{scoped\_lowering\_sound}, \code{scoped\_lifo\_order}, \code{unacquired\_never\_released}, \code{provideMerge\_exposes\_both}, \code{provide\_hides\_dep}, \code{empty\_exposes\_none}, \code{dag\_memo\_at\_most\_once} \\[2pt]
+\code{CpsGeneratorErasure.lean} & 158 & \code{cps\_bisimulation}, \code{pure\_tail\_map\_fusion}, \code{join\_point\_early\_return\_sound} \\[2pt]
+\code{SchemaElision.lean} & 153 & \code{rejectsUndefined\_sound}, \code{key\_check\_elision\_sound}, \code{discriminated\_union\_hints\_sound} \\[2pt]
+\code{HonoRouting.lean} & 147 & \code{static\_switch\_equiv\_linear}, \code{head\_preserves\_status\_strips\_body} \\[2pt]
+\code{TsFusion.lean} & 106 & \code{map\_filter\_reduce\_fusion}, \code{filter\_map\_collect\_fusion}, \code{map\_filter\_some\_fusion}, \code{map\_filter\_every\_fusion} \\
+\midrule
+\textbf{Total} & \textbf{1,280} & \textbf{All 6 modules compiled cleanly via \code{lake build} (zero \code{sorry})} \\
+\bottomrule
+\end{tabularx}
+\caption{Complete Lean~4.36.0 mechanization suite covering Effect, Layers, Scopes, CPS, Schema~v4, Hono routing, and plain-TS pipeline fusion.}
+\label{tab:lean-all}
+\end{table}
+
+\subsection{Spock Model Checking: Middleware Onion, Pipeline Fusion, and Full 22-Model Suite}
+
+\code{specs/hono\_middleware\_onion.spock} (122 lines) models a three-layer HTTP request lifecycle (\code{OuterPre} $\to$ \code{InnerPre} [auth gate] $\to$ \code{RouteRun} $\to$ \code{InnerPost} $\to$ \code{OuterPost} $\to$ \code{Done}) across three request classes (\code{OkReq}, \code{AuthBlocked}, \code{RouteThrows}). Under \code{fixed} (\code{CATCH\_ERROR\_INSIDE\_ONION = true}), both invariants hold exhaustively: \code{auth\_short\_circuits\_route} guarantees blocked 401 requests never execute the route while still running outer post-hooks, and \code{error\_still\_runs\_outer\_post\_hooks} guarantees throwing routes set status~500 and still execute both inner and outer post-\code{next()} hooks. Under \code{uncaught\_onion\_reject\_bug} (\code{CATCH\_ERROR\_INSIDE\_ONION = false}), Spock immediately produces the counterexample trace where rejecting past outer middleware skips both post-\code{next()} hooks. Similarly, \code{specs/ts\_pipeline\_fusion.spock} (113 lines, 3 models: \code{fixed}, \code{missing\_is\_array\_bug}, \code{impure\_reorder\_bug}) verifies that custom \code{.map()} receivers and impure callbacks are never miscompiled.
+
+Across all nine specifications in \code{specs/}---covering channel unwinding, diamond memoization, heritage pruning, lexical LIFO finalizers, cross-file layer safety, CPS generator erasure, tagged-error yieldability, Hono middleware onion dispatch, and plain-TS pipeline fusion---all \textbf{22/22 Spock models} (9 \code{fixed} + 13 negative counterexample models) pass automatically.
+
+% =============================================================================
+\section{Empirical Evaluation on Cloudflare \code{workerd} V8}
+\label{sec:eval}
+% =============================================================================
+
+We evaluate AlloyKit's cross-library staging on real Cloudflare \code{workerd} (V8) across two complementary benchmarks: (1)~the full-stack three-library HTTP Worker (\code{bench/hono-workerd.ts}, \code{bench/results/hono-effect-workerd.json}) compiling Hono~v5.0.0 + Effect~v4.2.1 + Effect Schema~v4 + \code{ManagedRuntime}; and (2)~our two-library pure-JS Effect + Schema Worker (\code{bench/results/multi-runtime.json}) isolating JS-only execution cost without WebIDL \code{Request}/\code{Response} overhead.
+
+\subsection{Three-Library Fusion: Full-Stack HTTP Worker (\code{workerd} V8)}
+
+Table~\ref{tab:hono-bench} and Figure~\ref{fig:hono-charts} report all five core metrics for the full-stack Worker (Figure~\ref{fig:fullstack-src}) executing inside native Cloudflare \code{workerd} V8. The compiled bundle passes 100\% status, header, and body parity across all six endpoints while containing zero \code{eval} calls and zero surviving \code{hono} or \code{effect} runtime code.
+
+\begin{table}[tbp]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabularx}{\textwidth}{@{}Xrrr@{}}
+\toprule
+\textbf{Metric (\code{bench/results/hono-effect-workerd.json})} & \textbf{Native Hono+Effect} & \textbf{AlloyKit Fused} & \textbf{Improvement} \\
+\midrule
+Minified bundle (zero \code{eval}, \code{hono} \& \code{effect} stripped) & 385.08\,KB & 5.19\,KB & \textbf{74.2$\times$ smaller} \\
+Gzipped bundle & 129.84\,KB & 2.10\,KB & \textbf{61.8$\times$ smaller} \\
+OS RSS $\Delta$ per isolate (20-isolate \code{workerd} avg.) & 6,529\,KB & 10\,KB & \textbf{652.9$\times$ smaller} \\
+Cold isolate boot $\Delta$ per isolate (\code{workerd}) & 0.90\,ms & 0.10\,ms & \textbf{9.0$\times$ faster} \\
+\midrule
+End-to-end \code{GET /health} (static route) & 2,775.0\,ns & 2,612.5\,ns & \textbf{1.1$\times$ faster} \\
+End-to-end \code{GET /users/:id?q=hi} (1 param + query) & 4,133.3\,ns & 2,783.3\,ns & \textbf{1.5$\times$ faster} \\
+End-to-end \code{GET /orders/:tenant/items/:itemId} (2 params) & 3,050.0\,ns & 2,666.7\,ns & \textbf{1.1$\times$ faster} \\
+End-to-end \code{GET /nope} (404 Not Found) & 3,812.5\,ns & 2,525.0\,ns & \textbf{1.5$\times$ faster} \\
+End-to-end \code{POST /orders/:tenant} valid (JSON + Schema + Effect) & 17,600.0\,ns & 15,100.0\,ns & \textbf{1.2$\times$ faster} \\
+End-to-end \code{POST /orders/:tenant} reject (JSON + Schema reject) & 19,500.0\,ns & 14,700.0\,ns & \textbf{1.3$\times$ faster} \\
+\bottomrule
+\end{tabularx}
+\caption{Five-metric benchmark of three-library fusion (Hono~v5.0.0 $\bowtie$ Effect~v4.2.1 $\bowtie$ Schema~v4 $\bowtie$ \code{ManagedRuntime}) executing inside real Cloudflare \code{workerd} V8. Parity verified 100\% across all six endpoints.}
+\label{tab:hono-bench}
+\end{table}
+
+\begin{figure}[tbp]
+\centering
+\begin{subfigure}[t]{0.49\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar,
+  width=\linewidth,
+  height=5.6cm,
+  bar width=14pt,
+  ylabel={Reduction factor ($\times$, log scale)},
+  ylabel style={font=\scriptsize},
+  ymode=log,
+  log origin=infty,
+  ymin=1, ymax=2200,
+  xtick=data,
+  xticklabels={Bundle\\(Min), Bundle\\(Gzip), Isolate\\RSS $\Delta$, Cold\\Boot $\Delta$},
+  xticklabel style={font=\scriptsize,align=center},
+  yticklabel style={font=\scriptsize},
+  nodes near coords,
+  point meta=explicit symbolic,
+  nodes near coords style={font=\scriptsize},
+  ymajorgrids=true,
+  grid style={dashed,coderule}
+]
+\addplot[fill=emerald,draw=emerald] coordinates {
+  (1,74.2) [74.2$\times$]
+  (2,61.8) [61.8$\times$]
+  (3,652.9) [652.9$\times$]
+  (4,9.0) [9.0$\times$]
+};
+\end{axis}
+\end{tikzpicture}
+\caption{Bundle, isolate RSS, and cold-boot gains (\code{workerd}).}
+\label{fig:hono-footprint-chart}
+\end{subfigure}
+\hfill
+\begin{subfigure}[t]{0.49\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar,
+  width=\linewidth,
+  height=5.6cm,
+  bar width=7pt,
+  ylabel={End-to-end latency ($\mu\text{s}$, lower is better)},
+  ylabel style={font=\scriptsize},
+  xtick=data,
+  xticklabels={Static\\GET, Param\\GET, 2-Param\\GET, 404, POST\\Valid, POST\\Reject},
+  xticklabel style={font=\scriptsize,align=center},
+  yticklabel style={font=\scriptsize},
+  ymin=0, ymax=24,
+  legend style={at={(0.5,1.03)},anchor=south,legend columns=2,font=\scriptsize,draw=coderule},
+  ymajorgrids=true,
+  grid style={dashed,coderule}
+]
+\addplot[fill=slate,draw=slate] coordinates {(1,2.78) (2,4.13) (3,3.05) (4,3.81) (5,17.60) (6,19.50)};
+\addplot[fill=accent,draw=accent] coordinates {(1,2.61) (2,2.78) (3,2.67) (4,2.53) (5,15.10) (6,14.70)};
+\legend{Native Hono+Effect, AlloyKit Fused}
+\end{axis}
+\end{tikzpicture}
+\caption{End-to-end HTTP \code{app.fetch} latency in \code{workerd}.}
+\label{fig:hono-latency-chart}
+\end{subfigure}
+\caption{Three-library Hono $\bowtie$ Effect $\bowtie$ Schema fusion results on Cloudflare \code{workerd} V8 (\code{bench/results/hono-effect-workerd.json}).}
+\label{fig:hono-charts}
+\end{figure}
+
+\subsection{Amdahl's Law Analysis: Pure-JS Handlers vs.\ End-to-End WebIDL HTTP}
+
+Comparing Table~\ref{tab:hono-bench} with our two-library pure-JS handler baseline (Table~\ref{tab:two-lib-baseline}) reveals an illuminating systems insight governed directly by Amdahl's Law:
+
+\begin{table}[tbp]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabularx}{\textwidth}{@{}Xrrr@{}}
+\toprule
+\textbf{Pure-JS Handler Baseline (\code{bench/results/multi-runtime.json})} & \textbf{Native Effect~4.2} & \textbf{AlloyKit Fused} & \textbf{Improvement} \\
+\midrule
+Bundle size (minified / gzipped, zero \code{eval}) & 367.4 / 122.2\,KB & 5.67 / 1.57\,KB & \textbf{64.8$\times$ / 78.0$\times$} \\
+\code{workerd} V8 --- \code{ManagedRuntime} / \code{Effect.provide} & 3,641 / 10,902\,ns & 33.5 / 51.6\,ns & \textbf{108.7$\times$ / 211.3$\times$} \\
+\code{workerd} V8 --- Schema reject / Typed error & 14,778 / 16,246\,ns & 65.6 / 87.6\,ns & \textbf{225.3$\times$ / 185.5$\times$} \\
+\code{workerd} V8 --- Cold heap $\Delta$ / OS RSS $\Delta$ per isolate & 1,985 / 5,746\,KB & 19.5 / 16.0\,KB & \textbf{101.8$\times$ / 359.1$\times$} \\
+\code{workerd} V8 --- Cold isolate boot $\Delta$ & 27.41\,ms & 0.88\,ms & \textbf{31.1$\times$ faster} \\
+\bottomrule
+\end{tabularx}
+\caption{Two-library pure-JS handler baseline (Effect~v4 $\bowtie$ Schema~v4 without HTTP WebIDL \code{Request}/\code{Response} wrapping) on Cloudflare \code{workerd} V8.}
+\label{tab:two-lib-baseline}
+\end{table}
+
+\begin{itemize}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Where the 14.5\,$\mu$s floor comes from on \code{POST}:} Inside \code{bench/hono-workerd.ts}, every \code{POST /orders/:tenant} iteration constructs a fresh C++ WebIDL \code{new Request(...)}, streams and parses its JSON body via \code{await req.json()}, and allocates a C++ WebIDL \code{new Response(JSON.stringify(...))}. That unavoidable C++/V8 boundary accounts for $\approx 2.5\,\mu\text{s}$ on \code{GET} and $\approx 14.5\,\mu\text{s}$ on \code{POST}. Erasing both Hono and Effect removes $1.35\text{--}4.80\,\mu\text{s}$ of JavaScript routing, fiber, and schema overhead---yielding $1.1\times$--$1.5\times$ end-to-end HTTP speedup (matching the theoretical Amdahl ceiling!) while dropping the pure-JS handler cost itself by $108\times$--$225\times$.
+  \item \textbf{Why multi-tenant density wins overwhelmingly:} In edge isolate fleets hosting tens of thousands of Workers per server, the dominant operational bottleneck is memory footprint and cold startup. Erasing \emph{both} Hono and Effect simultaneously collapses per-isolate OS RSS by \textbf{652.9$\times$} ($6{,}529 \to 10\text{ KB}$), shrinks minified bundle size by \textbf{74.2$\times$} ($385.08 \to 5.19\text{ KB}$), and speeds up cold isolate boot by \textbf{9.0$\times$} ($0.90 \to 0.10\text{ ms}$). Notably, even leaving \emph{either} Hono or Effect unstripped would retain hundreds of kilobytes of V8 bytecode and heap metadata per isolate; full cross-library erasure is what unlocks the $652.9\times$ RSS collapse.
+\end{itemize}
+
+\subsection{Differential Oracle and Upstream Verification (6{,}223 Checks, 0 Regressions)}
+
+Correctness across all adapters and their composition is verified by \textbf{6{,}223 zero-regression checks} across four independent test corpora:
+\begin{itemize}[leftmargin=1.6em,itemsep=1.5pt]
+  \item \textbf{Local differential oracle \& fuzzing (16 suites, 1{,}471 assertions):} \code{test/hono-oracle.test.ts} verifies exact byte-for-byte status, headers, and body parity against native Hono~v5 across static routes, \code{HEAD} stripping, percent-encoded params, regex params, query/headers, redirects, 404/500, multi-layer middleware onion order, \code{c.set}/\code{c.get}/\code{c.var}, 401 short-circuit auth, \code{app.route} sub-apps, custom \code{notFound}/\code{onError}, and full three-library Hono $\bowtie$ Effect $\bowtie$ Schema stripping; \code{test/ts-oracle.test.ts} verifies \code{@alloykit/ts} array fusion (including custom \code{.map()} non-Array safety and impure callback preservation), \code{comptime}, curried factory specialization, and \code{Object.*} folding---alongside \code{oracle.test.ts}, \code{equivalence.test.ts}, and \code{fuzz.test.ts}.
+  \item \textbf{Upstream \code{honojs/hono@5.0.0} oracle (\code{scripts/hono-upstream-oracle.ts}, 19 suites, 619/619 tests):} Compiling 19 unmodified upstream Hono~v5 test suites (zero Effect imports)---\code{src/hono.test.ts} plus 18 official middleware suites (\code{cors}, \code{bearer-auth}, \code{basic-auth}, \code{powered-by}, \code{request-id}, \code{secure-headers}, \code{logger}, \code{timing}, \code{pretty-json}, \code{body-limit}, \code{combine}, \code{csrf}, \code{etag}, \code{ip-restriction}, \code{language}, \code{method-override}, \code{timeout}, and \code{trailing-slash})---compiles \textbf{202 real Hono apps AOT} with \textbf{619/619 passing and 0 regressions}.
+  \item \textbf{Upstream \code{Effect-TS/effect@4.2.1} (30 suites, 1{,}379 tests):} 100\% pass, 0 regressions.
+  \item \textbf{Unmodified third-party Effect~v4 libraries (2{,}754 tests):} \code{effect-machine} (1{,}955), \code{effetch} (744), and \code{effect-local} (55)---100\% pass, 0 regressions.
+\end{itemize}
+
+\paragraph{Soundness Bugs Caught and Fixed via the Upstream Hono~v5 Oracle.}
+Running \code{@alloykit/hono} against 19 real upstream Hono~v5 test suites surfaced three subtle semantic hazards that synthetic unit tests missed, all fixed and verified in commit \code{54e86b8}:
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Fixpoint escape propagation across \code{parentApp.route("/sub", subApp)}:} When a statically valid \code{subApp} is mounted into a \code{parentApp} that later falls back to native Hono (for instance, due to a dynamic route or unsupported option), native Hono's \code{parentApp.route} reads \code{subApp.routes.map(...)}. Compiling \code{subApp} into a lightweight \code{\_makeApp} object therefore broke native \code{parentApp}. \emph{Fix:} Propagate fallback transitively to fixpoint so any sub-app mounted into an escaping or unsupported parent also falls back to native Hono.
+  \item \textbf{Statement-position eager middleware factory hoisting:} Idiomatic Hono apps write \code{app.use("*", cors(\{ ... \}))} or \code{app.use(etag())}, expecting the factory call \code{cors(...)} to execute \emph{once at app registration time} rather than on every request, while respecting JavaScript temporal dead zone (TDZ) ordering when options reference local \code{const}s declared after \code{new Hono()}. \emph{Fix:} Hoist a mutable binding \code{let \_\_ak\_h0;} at the \code{app} declaration and emit \code{\_\_ak\_h0 = cors(\{ ... \});} at the exact original registration statement position, eliminating both per-request factory allocation and TDZ errors.
+  \item \textbf{Per-frame \code{Context} scoping and finalization semantics:} Upstream middleware suites exposed four subtle Hono \code{Context} invariants: (i)~outer middleware (\code{app.use("*")}) must not observe downstream route parameters (fixed via per-frame \code{c.\_params} scoping); (ii)~handlers destructuring \code{const \{ text, json \} = c} require bound \code{c.text}/\code{c.json}/\code{c.html} methods; (iii)~mutations to \code{c.res.headers.set(...)} before returning \code{c.text(...)} must preserve lazy placeholder headers; and (iv)~outer middleware returning a \code{Response} must respect \code{!c.finalized}, while middleware that neither calls \code{await next()} nor returns a \code{Response} must trigger Hono's 500 \code{Context is not finalized} error.
+\end{enumerate}
+
+% =============================================================================
+\section{Limitations and Related Work}
+\label{sec:related}
+% =============================================================================
+
+\subsection{Honest Scope Boundaries}
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Dynamic Hono topologies:} Apps that register routes inside loops or helper functions, pass \code{app} to external functions (caught by escape analysis), pass custom \code{new Hono(options)}, or use optional parameters (\code{:id?}) or mid-path wildcards fall back safely to native Hono.
+  \item \textbf{Middleware \code{Context} allocation:} Apps with \code{app.use(...)} still erase 100\% of Hono's router but allocate one lightweight \code{\_HonoCtx} per request to support \code{c.set}/\code{c.get}/\code{c.var} and post-\code{next()} \code{c.header} mutations; scalarizing pure read-only middleware is future work.
+  \item \textbf{Cross-file Hono sub-apps:} \code{app.route("/api", subApp)} currently inlines sub-apps declared in the same module; extending \code{module-graph.ts} from Effect layers to cross-file Hono routers is straightforward future work.
+  \item \textbf{Residual \code{Exit} box across sequential passes:} As noted in \S\ref{sec:future}, Pass~1 $\to$ Pass~2 currently emits a tiny \code{\_runSyncExit} wrapper when \code{Exit.isSuccess} sits in the Hono route handler; a cross-pass peephole will erase it.
+\end{enumerate}
+
+\subsection{Related Work}
+
+\begin{table}[tbp]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}lccc>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{System} & \shortstack{\textbf{Staging}\\\textbf{Time}} & \shortstack{\textbf{Zero}\\\textbf{\code{eval}}} & \shortstack{\textbf{Formal}\\\textbf{Proofs}} & \textbf{Composition Scope \& Key Contrast} \\
+\midrule
+LMS / Delite~\cite{rompf2010lms,sujeeth2014delite} & Runtime & No & No & Multi-DSL staging in Scala via explicit \code{Rep[T]} types; requires rewriting libraries in staged IR and generates code at runtime. \\[2pt]
+Graal / Truffle~\cite{wurthinger2013graal} & Runtime JIT & No & No & Partial evaluation of AST interpreters inside a custom JVM; requires a specialized runtime rather than standard \code{workerd} V8. \\[2pt]
+Prepack~\cite{prepack} / Closure~\cite{closure} & Build-time & Yes & No & Whole-program JS partial evaluation / minification without library capability lattices; cannot erase Effect fibers or Hono routers. \\[2pt]
+Svelte / Solid / Qwik~\cite{svelte} & Build-time & Yes & No & Single-framework UI compilers; do not formulate a multi-adapter algebra across independent backend libraries. \\[2pt]
+Hono \code{RegExpRouter}~\cite{hono} & Cold-boot & Yes & No & Compiles a unified route trie/regex at isolate startup; still ships full router + allocates \code{Context} per request. \\[2pt]
+\textbf{AlloyKit} & \textbf{Bundle-time} & \textbf{Yes} & \textbf{Lean~4 + Spock} & Multi-adapter TypeScript staging erasing unmodified Effect~v4, Schema~v4, and Hono~v5 simultaneously with zero \code{eval}. \\
+\bottomrule
+\end{tabularx}
+\caption{Comparison with multi-DSL staging frameworks, runtime partial evaluators, and JavaScript compilers.}
+\label{tab:related-staging}
+\end{table}
+
+Lightweight Modular Staging (LMS)~\cite{rompf2010lms} and Delite~\cite{sujeeth2014delite} pioneered multi-DSL composition by unifying DSLs over a shared graph IR using Scala's \code{Rep[T]} staging types, while Graal/Truffle~\cite{wurthinger2013graal} fuses interpreters via runtime partial evaluation inside a custom VM. AlloyKit brings multi-library staging to \emph{unmodified} production TypeScript targeting standard CSP-locked V8 isolates: library authors do not rewrite APIs around \code{Rep[T]}, and no custom VM is required. Compared to single-framework JS compilers (Svelte~\cite{svelte}, Solid, Qwik) and Hono's cold-boot \code{RegExpRouter}~\cite{hono}, AlloyKit's four-tuple adapter contract allows independent partial evaluators to share build-time slicing and fixpoint pruning, deleting entire library runtimes across seams.
+
+% =============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+% =============================================================================
+
+Erasing a single high-level library from a serverless TypeScript Worker leaves the remaining libraries' runtime dispatchers and seam allocations intact. AlloyKit demonstrates that a compact \code{AlloyKitAdapter} contract over a shared bundle-time substrate (\code{@alloykit/core}) enables vertical unboxed-ABI fusion (Effect~v4 $\bowtie$ Schema~v4), ordered sequential staging (\code{@alloykit/effect} $\to$ standalone \code{@alloykit/hono} $\to$ user \code{adapters}), and default-on plain-TypeScript deforestation and \code{comptime} staging (\code{@alloykit/ts}) without coupling adapters' internal IRs. Verified by six zero-\code{sorry} Lean~4.36.0 proof modules (1{,}280 lines), 22 Spock counterexample models, and 6{,}223 zero-regression oracle checks (including 619/619 upstream Hono~v5 tests with 202 apps compiled AOT), full three-library fusion on Cloudflare \code{workerd} V8 shrinks a production Hono + Effect + Schema Worker by $74.2\times$ in minified size ($385.08 \to 5.19\text{ KB}$), cuts OS RSS per isolate by $652.9\times$ ($6{,}529 \to 10\text{ KB}$), and speeds up cold isolate boot by $9.0\times$---all with zero \code{eval} and zero source changes.
+
+\begin{thebibliography}{99}
+\footnotesize
+\setlength{\itemsep}{0.5pt}
+\setlength{\parskip}{0pt}
+
+\bibitem{closure}
+Michael Bolin.
+\newblock \emph{Closure: The Definitive Guide}.
+\newblock O'Reilly Media, 2010.
+
+\bibitem{demoura2021lean4}
+Leonardo de Moura and Sebastian Ullrich.
+\newblock The Lean 4 theorem prover and programming language.
+\newblock In \emph{Proc.\ CADE-28}, LNCS 12699, pp.\ 625--635. Springer, 2021.
+
+\bibitem{effectts}
+Effect-TS Contributors.
+\newblock Effect: The missing standard library for TypeScript (v4.2.1).
+\newblock \url{https://effect.website}, 2026.
+
+\bibitem{futamura1971}
+Yoshihiko Futamura.
+\newblock Partial evaluation of computation process---An approach to a compiler-compiler.
+\newblock \emph{Higher-Order and Symbolic Computation}, 12(4):381--391, 1999. (Originally published 1971.)
+
+\bibitem{hono}
+Yusuke Wada and Hono Contributors.
+\newblock Hono: Fast, lightweight, web-standards router for edge runtimes (v5.0.0).
+\newblock \url{https://hono.dev}, 2026.
+
+\bibitem{jones1993pe}
+Neil D. Jones, Carsten K. Gomard, and Peter Sestoft.
+\newblock \emph{Partial Evaluation and Automatic Program Generation}.
+\newblock Prentice Hall, 1993.
+
+\bibitem{ostera2026effectlowering}
+Leandro Ostera.
+\newblock Capability-guided bundle-time lowering of algebraic effects in TypeScript.
+\newblock Technical Report, Cloudflare, December 2026.
+
+\bibitem{ostera2026zeroevalschema}
+Leandro Ostera.
+\newblock Zero-\code{eval} schema partial evaluation and yieldability-safe pruning for CSP-locked edge isolates.
+\newblock Technical Report, Cloudflare, December 2026.
+
+\bibitem{prepack}
+Facebook Open Source.
+\newblock Prepack: A partial evaluator for JavaScript.
+\newblock \url{https://prepack.io}, 2017.
+
+\bibitem{rompf2010lms}
+Tiark Rompf and Martin Odersky.
+\newblock Lightweight modular staging: A pragmatic approach to runtime code generation and compiled DSLs.
+\newblock In \emph{Proc.\ GPCE}, pp.\ 127--136. ACM, 2010.
+
+\bibitem{sujeeth2014delite}
+Arvind K. Sujeeth, Kevin J. Brown, HyoukJoong Lee, Tiark Rompf, Hassan Chafi, Martin Odersky, and Kunle Olukotun.
+\newblock Delite: A compiler architecture for performance-oriented embedded domain-specific languages.
+\newblock \emph{ACM Trans.\ Embed.\ Comput.\ Syst.}, 13(4s):134:1--134:25, 2014.
+
+\bibitem{svelte}
+Rich Harris and Svelte Contributors.
+\newblock Svelte: Cybernetically enhanced web apps.
+\newblock \url{https://svelte.dev}, 2024.
+
+\bibitem{wurthinger2013graal}
+Thomas W\"urthinger, Christian Wimmer, Andreas W\"o\ss, Lukas Stadler, Gilles Duboscq, Christian Humer, Gregor Richards, Doug Simon, and Mario Wolczko.
+\newblock One VM to rule them all.
+\newblock In \emph{Proc.\ Onward!}, pp.\ 187--204. ACM, 2013.
+
+\bibitem{xie2021evidence}
+Ningning Xie and Daan Leijen.
+\newblock Generalized evidence passing for effect handlers: Efficient compilation of effect handlers to C.
+\newblock \emph{Proc.\ ACM Program.\ Lang.\ (ICFP)}, 5(ICFP):71:1--71:30, 2021.
+
 \end{thebibliography}
 
 \end{document}

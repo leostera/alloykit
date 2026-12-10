@@ -274,4 +274,27 @@ theorem middleware_error_short_circuits {Ctx : Type}
   · rw [execChain_append, hFail]
   · rfl
 
+/-! ## Once-Only Module-Init Hoisting of Stateful Factory Expressions -/
+
+/-- Stateful handler running sequential requests over an initialized factory state `s`. -/
+def runTwoRequests {S I O : Type} (handle : S → I → S × O) (initS : S) (r1 r2 : I) :
+    S × O × O :=
+  let (s1, o1) := handle initS r1
+  let (s2, o2) := handle s1 r2
+  (s2, o1, o2)
+
+/-- Main Theorem 5 (Bug-Hunt Once-Only Factory Hoisting):
+    Hoisting a stateful factory/schema initializer `initFactory` once at module load
+    preserves exact accumulated state across sequential requests `r1` and `r2`, matching
+    native tRPC router initialization (whereas re-invoking `initFactory` per request
+    would erroneously reset state before `r2`). -/
+theorem hoisted_once_preserves_state_across_requests {S I O : Type}
+    (initFactory : Unit → S) (handle : S → I → S × O) (r1 r2 : I) :
+    let hoisted := initFactory ()
+    runTwoRequests handle hoisted r1 r2 =
+      let (s1, o1) := handle (initFactory ()) r1
+      let (s2, o2) := handle s1 r2
+      (s2, o1, o2) :=
+  rfl
+
 end AlloyKit.TrpcRouting

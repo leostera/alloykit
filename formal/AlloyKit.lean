@@ -2,6 +2,7 @@ import AlloyKit.EffectLowering
 import AlloyKit.ScopedAndLayers
 import AlloyKit.CpsGeneratorErasure
 import AlloyKit.SchemaElision
+import AlloyKit.SchemaMultiFrontend
 import AlloyKit.HonoRouting
 import AlloyKit.TsFusion
 import AlloyKit.TsSoundness

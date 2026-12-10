@@ -34,6 +34,7 @@
 \setcounter{topnumber}{3}
 \setcounter{totalnumber}{5}
 
+% Palette (matches Paper 1)
 \definecolor{ink}{HTML}{111827}
 \definecolor{slate}{HTML}{475569}
 \definecolor{accent}{HTML}{0F5C6E}
@@ -42,7 +43,9 @@
 \definecolor{amber}{HTML}{B45309}
 \definecolor{amberbg}{HTML}{FEF3C7}
 \definecolor{crimson}{HTML}{991B1B}
+\definecolor{crimsonbg}{HTML}{FEE2E2}
 \definecolor{emerald}{HTML}{065F46}
+\definecolor{emeraldbg}{HTML}{D1FAE5}
 \definecolor{codebg}{HTML}{F8FAFC}
 \definecolor{coderule}{HTML}{CBD5E1}
 \definecolor{codekw}{HTML}{0F5C6E}
@@ -50,6 +53,7 @@
 \definecolor{codecmt}{HTML}{64748B}
 \definecolor{codetype}{HTML}{1E3A5F}
 
+% Headers & Footers
 \pagestyle{fancy}
 \setlength{\headheight}{22pt}
 \fancyhf{}
@@ -59,6 +63,7 @@
 \renewcommand{\headrulewidth}{0.4pt}
 \renewcommand{\headrule}{\hbox to\headwidth{\color{coderule}\leaders\hrule height \headrulewidth\hfill}}
 
+% Section Styling
 \titleformat{\section}{\large\bfseries\color{ink}}{\thesection}{0.65em}{}[\vspace{2pt}{\color{coderule}\titlerule[0.5pt]}]
 \titleformat{\subsection}{\normalsize\bfseries\color{accent}}{\thesubsection}{0.55em}{}
 \titleformat{\subsubsection}{\normalsize\itshape\color{navy}}{\thesubsubsection}{0.5em}{}
@@ -68,6 +73,7 @@
 
 \captionsetup{font=small,labelfont={bf,color=ink},textfont={color=ink},skip=6pt}
 
+% Theorem Environments
 \theoremstyle{definition}
 \newtheorem{definition}{Definition}[section]
 \theoremstyle{plain}
@@ -77,6 +83,7 @@
 \theoremstyle{remark}
 \newtheorem{remark}[definition]{Remark}
 
+% Notation Macros
 \newcommand{\code}[1]{\texttt{#1}}
 \newcommand{\kw}[1]{\mathsf{#1}}
 \newcommand{\caps}[1]{\langle #1 \rangle}
@@ -91,9 +98,10 @@
   \end{array}%
 }
 
+% Code Listings
 \lstdefinelanguage{TSJS}{
-  morekeywords={import,export,from,const,let,var,function,return,if,else,switch,case,default,break,for,of,in,while,try,catch,finally,throw,new,class,extends,async,await,yield,typeof,instanceof,readonly,unknown,number,string,boolean,void,true,false,null,undefined},
-  morekeywords=[2]{Effect,Layer,Context,ManagedRuntime,Data,Match,Schema,Exit,Cause,Hono,Promise,Error,Object,Array,Number,Response,Request,URL},
+  morekeywords={import,export,from,const,let,var,function,return,if,else,switch,case,default,break,for,of,in,while,try,catch,finally,throw,new,class,extends,async,await,yield,typeof,instanceof,readonly,unknown,number,string,boolean,void,true,false,null,undefined,get},
+  morekeywords=[2]{Effect,Layer,Context,ManagedRuntime,Data,Match,Schema,Exit,Cause,Hono,Promise,Error,Object,Array,Number,RegExp,Response,Request,URL},
   sensitive=true,
   morecomment=[l]{//},
   morecomment=[s]{/*}{*/},
@@ -125,134 +133,396 @@
   upquote=true
 }
 
-
-\title{\Large\bfseries\color{ink} Zero-\code{eval} Schema Partial Evaluation and Yieldability-Safe Pruning for CSP-Locked Edge Isolates}
-\author{Leandro Ostera \\ \small Cloudflare \\ \small \texttt{leandro@ostera.io}}
-\date{\small AlloyKit Technical Report \#3 \quad---\quad \today}
-
 \begin{document}
-\maketitle
+
+% Custom Title Block (matches Paper 1)
+\begin{center}
+  {\LARGE\bfseries\color{ink} Zero-\code{eval} Schema Partial Evaluation and\\[4pt]
+  Yieldability-Safe Pruning for CSP-Locked Edge Isolates\par}
+  \vspace{12pt}
+  {\normalsize\bfseries\color{ink} Leandro Ostera}\\[3pt]
+  {\small\color{slate} Cloudflare \quad$\cdot$\quad \href{mailto:leandro@ostera.io}{\code{leandro@ostera.io}}}\\[5pt]
+  {\small\color{slate} December 2026}
+\end{center}
 \thispagestyle{plain}
 
-\begin{abstract}
-Runtime schema libraries such as Effect Schema v4, Zod, and Valibot represent validators as heap-allocated combinator ASTs interpreted on every request. Existing accelerators close the performance gap with runtime JIT code generation via \code{new Function} or \code{eval}---an approach strictly forbidden by Content Security Policy in Cloudflare Workers (\code{workerd}) and hardened serverless isolates. Meanwhile, ahead-of-time compilation alone fails to shrink bundle size or eliminate error-path overhead unless two orthogonal systems problems are solved alongside codegen: (i)~\emph{eager stack-trace capture} in V8, where constructing a standard \code{Error} subclass on every validation rejection dominates request latency by $18\text{--}31\times$; and (ii)~\emph{sound dead-code pruning} in TypeScript, where subtleties in TypeScript's AST (\code{ExpressionWithTypeArguments} heritage clauses) and Effect v4's yieldable errors (\code{yield* new MyError()}) silently break naive tree-shaking.
+% Clean, airy academic abstract (indented margins, hairline rules, breathing room)
+\vspace{6pt}
+\begin{quote}
+\small
+\setlength{\parskip}{6pt}
+\noindent\rule{\linewidth}{0.5pt}\\[4pt]
+\noindent{\bfseries\color{accent}\textsc{Abstract.}}\hspace{0.5em}%
+Declarative schema libraries such as Effect Schema~v4 represent validators as heap-allocated combinator trees interpreted on every request. Existing accelerators eliminate interpretation overhead via runtime code generation (\code{new Function} or \code{eval}), which Content Security Policy forbids in Cloudflare Workers (\code{workerd}) and hardened serverless isolates. Ahead-of-time compilation alone, however, leaves two orthogonal systems bottlenecks intact: eager V8 stack-trace capture on validation errors ($18\times$--$31\times$ slower than the happy path) and dead combinator retention caused by subtle TypeScript AST and Effect~v4 yieldability hazards.
 
-We present the zero-\code{eval} schema compiler, lazy-stack error ABI, and yieldability-safe pruner implemented in AlloyKit (\code{@alloykit/core} and \code{@alloykit/effect}). At bundle time, AlloyKit slices only the static schema declaration subgraph, evaluates it in an isolated build-time host, and compiles the live Effect Schema v4 AST into straight-line JavaScript featuring \code{rejectsUndefined} key-check elision, single-allocation monomorphic object literals, and discriminated-union \code{switch} dispatch with \code{ObjectEmitHints}. We mechanize the check-elision and union-dispatch equivalences in Lean~4.36.0 (\code{formal/AlloyKit/SchemaElision.lean}, zero \code{sorry}), model-check both the TypeScript heritage-clause and \code{Data.TaggedError} yieldability invariants in Spock (\code{specs/pruning\_heritage\_soundness.spock}, \code{specs/tagged\_error\_yieldability.spock}), and evaluate on Cloudflare \code{workerd} V8, Node V8, and Bun JSC. On \code{workerd}, schema rejection drops from \textbf{14,778\,ns} to \textbf{65.6\,ns} ($\mathbf{225.3\times}$), typed error construction drops from \textbf{16,246\,ns} to \textbf{87.6\,ns} ($\mathbf{185.5\times}$), and the Worker bundle shrinks from \textbf{367.4\,KB} to \textbf{5.67\,KB} minified (\textbf{1.57\,KB} gzipped, $78.0\times$) with zero \code{eval} and zero regressions across 4,133 upstream and third-party Effect v4 tests.
-\end{abstract}
+We present AlloyKit's zero-\code{eval} schema compiler, lazy-stack prototype-linked error ABI, and heritage-aware fixpoint pruner (\code{@alloykit/core} and \code{@alloykit/effect}). At bundle time, AlloyKit slices the closed declaration subgraph of each schema, evaluates it in an isolated build host, and lowers the live Effect Schema~v4 AST into straight-line JavaScript featuring \code{rejectsUndefined} key-check elision, validate-before-allocate monomorphic object literals, and discriminated-union \code{switch} dispatch with \code{ObjectEmitHints}. We mechanize the check-elision and union-dispatch equivalences in Lean~4.36.0 (\code{SchemaElision.lean}, zero \code{sorry}) and model-check both pruning hazards in Spock. On Cloudflare \code{workerd} V8, schema rejection drops from $14{,}778\text{ ns}$ to $65.6\text{ ns}$ ($225.3\times$), typed error construction drops to $87.6\text{ ns}$ ($185.5\times$), and gzipped bundle size shrinks $78.0\times$ ($122.2 \to 1.57\text{ KB}$) with zero \code{eval} and zero regressions across 5{,}537 tests.\\[2pt]
+\noindent\rule{\linewidth}{0.5pt}
+\end{quote}
 
+\vspace{6pt}
+
+% =============================================================================
 \section{Introduction}
-Edge serverless platforms such as Cloudflare Workers execute thousands of isolated V8 contexts per host under strict memory, cold-boot, and Content Security Policy (CSP) constraints. Dynamic code generation (\code{eval}, \code{new Function}) is disabled at the V8 isolate boundary, ruling out runtime JIT schema compilers such as Ajv~\cite{ajv} and TypeBox JIT. Developers who adopt expressive schema libraries like Effect Schema v4 therefore pay three compounding taxes on every isolate:
-\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
-  \item \textbf{Interpreter \& allocation overhead:} validating a modest discriminated union allocates intermediate AST walkers, parse-issue trees, and polymorphic object accumulators on every request ($14.8\,\mu\text{s}$ per rejection in \code{workerd}).
-  \item \textbf{Eager V8 stack-trace tax:} constructing a subclass of \code{Error} invokes V8's \code{Error.captureStackTrace}, walking the JavaScript stack frame chain even when the error is immediately mapped to an HTTP~400 JSON body and its \code{.stack} property is never read.
-  \item \textbf{Bundle \& cold-boot bloat:} unless the schema combinator declarations, tagged error helpers, and library imports are provably pruned after lowering, bundlers cannot tree-shake the runtime, leaving $>360\,\text{KB}$ of dead interpreter code and $27.4\,\text{ms}$ of cold-boot parse time in every isolate.
+\label{sec:intro}
+% =============================================================================
+
+Serverless edge platforms such as Cloudflare Workers (\code{workerd}) pack thousands of isolated V8 contexts onto each physical machine under tight memory, cold-boot, and Content Security Policy (CSP) invariants. At the V8 isolate boundary, dynamic code generation via \code{eval} and \code{new Function} is unconditionally disabled. This single security boundary immediately rules out the standard acceleration strategy used by high-throughput JavaScript validators such as Ajv~\cite{ajv} and TypeBox JIT~\cite{typebox}, which construct validator source strings at startup and compile them dynamically.
+
+Developers who adopt rich, composable schema libraries such as Effect Schema~v4~\cite{effectts}---combining runtime validation, TypeScript type inference, refinement predicates, and algebraic error channels---therefore incur three compounding systems taxes on every isolate:
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=3pt]
+  \item \textbf{Interpreter and allocation overhead.} Decoding a modest request payload with a discriminated union traverses a heap-allocated \code{RawAst} graph, allocates intermediate parser state, constructs polymorphic accumulator objects, and builds structured parse-issue trees on rejection. In \code{workerd} V8, rejecting a malformed payload costs $14{,}778\text{ ns}$ ($14.8\,\mu\text{s}$).
+  \item \textbf{Eager V8 stack-trace capture on handled errors.} In JavaScript engines, instantiating a standard \code{class extends Error} invokes V8's \code{Error.captureStackTrace} inside \code{super(message)}, walking and symbolizing live stack frames. When schemas reject malformed external requests or Effect handlers return typed domain errors (\code{Data.TaggedError}), the error is an expected control-flow value immediately mapped to an HTTP~400/404 response; its \code{.stack} property is almost never read, yet eager stack capture dominates rejection latency by $18\times$--$31\times$.
+  \item \textbf{Bundle and cold-boot bloat from unprunable combinators.} Lowering a \code{decodeUnknownEffect} call site alone does not remove \code{const OrderInput = Schema.Struct(...)} or \code{import \{ Schema \} from "effect"}. General-purpose bundlers conservatively retain top-level combinator calls because they cannot prove purity. Worse, naive AST tree-shakers break on two real-world TypeScript and Effect~v4 hazards: TypeScript's \code{ts.isTypeNode(\allowbreak ExpressionWithTypeArguments)} trap and Effect~v4's yieldable \code{Data.TaggedError} protocol.
 \end{enumerate}
 
-This report presents AlloyKit's end-to-end bundle-time solution to all three taxes, grounded directly in \code{schema-v4.ts}, \code{runtime.ts}, and \code{transform.ts} inside \code{@alloykit/effect}, alongside \code{eval-slice.ts} and \code{pruning.ts} in \code{@alloykit/core}:
+\subsection{Motivating Example: Before and After Partial Evaluation}
+
+Figure~\ref{fig:motivating-src} shows an idiomatic Effect Schema~v4 request validator taken directly from AlloyKit's Worker benchmark (\code{bench/effect-worker-app.ts}). It composes string and numeric refinements (\code{isMinLength}, \code{isGreaterThan}), nested structs, and a two-branch discriminated union keyed on \code{\_tag}, then decodes unknown payloads directly inside an \code{Effect.gen} handler.
+
+\begin{figure}[tbp]
+\begin{lstlisting}[title={Source TypeScript (\code{bench/effect-worker-app.ts}): Effect Schema~v4 with refinements and discriminated union.}]
+import { Data, Effect, Schema } from "effect";
+
+class LimitExceeded extends Data.TaggedError("LimitExceeded")<{
+  readonly amount: number;
+  readonly limit: number;
+}> {}
+
+const OrderInput = Schema.Struct({
+  sku: Schema.String.pipe(Schema.check(Schema.isMinLength(1))),
+  amount: Schema.Number.pipe(Schema.check(Schema.isGreaterThan(0))),
+  tier: Schema.Union([
+    Schema.Struct({ _tag: Schema.Literal("standard") }),
+    Schema.Struct({ _tag: Schema.Literal("priority"), rushFee: Schema.Number }),
+  ]),
+});
+
+const decodeOrder = (raw: unknown) => Schema.decodeUnknownEffect(OrderInput)(raw);
+\end{lstlisting}
+\caption{Idiomatic Effect Schema~v4 definition and call site. Developers write ordinary composable TypeScript values---not a restricted static DSL or comment-annotated interface.}
+\label{fig:motivating-src}
+\end{figure}
+
+Figure~\ref{fig:motivating-out} shows the exact JavaScript emitted at bundle time by \code{@alloykit/effect}'s \code{schema-v4.ts} and \code{pruning.ts}. Every trace of \code{Schema}, \code{OrderInput}, and \code{import ... from "effect"} is erased from the bundle. The emitted validator contains zero \code{eval} calls, elides every redundant \code{"k" in \_v} check via \code{rejectsUndefined}, dispatches the union in $O(1)$ via \code{switch (\_p2["\_tag"])} without re-checking \code{typeof \_p2} or \code{\_p2["\_tag"]}, allocates zero objects on any rejection path, constructs a single monomorphic object literal on success, and constructs lazy-stack \code{\_makeParseError} failures directly into Effect's zero-allocation 3-channel ABI.
+
+\begin{figure}[tbp]
+\begin{lstlisting}[title={Compiled bundle output emitted by \code{schema-v4.ts} + \code{pruning.ts} (zero \code{eval}, \code{effect} 100\% stripped).}]
+import { _schemaFail as __ak_schemaFail } from "@alloykit/effect/runtime";
+
+const decodeOrder = (raw) => (((_v) => {
+  if (typeof _v !== "object" || _v === null || Array.isArray(_v))
+    return __ak_schemaFail("$", "expected object");
+  let _p0 = _v["sku"];
+  if (typeof _p0 !== "string")
+    return __ak_schemaFail("$" + "." + "sku", "expected string");
+  if (_p0.length < 1)
+    return __ak_schemaFail("$" + "." + "sku", "expected length >= 1");
+  let _p1 = _v["amount"];
+  if (typeof _p1 !== "number")
+    return __ak_schemaFail("$" + "." + "amount", "expected number");
+  if (!(_p1 > 0))
+    return __ak_schemaFail("$" + "." + "amount", "expected > 0");
+  let _p2 = _v["tier"];
+  if (typeof _p2 !== "object" || _p2 === null || Array.isArray(_p2))
+    return __ak_schemaFail("$" + "." + "tier", "expected object");
+  switch (_p2["_tag"]) {
+    case "standard": {
+      _p2 = { ["_tag"]: "standard" };
+      break;
+    }
+    case "priority": {
+      let _p3 = _p2["rushFee"];
+      if (typeof _p3 !== "number")
+        return __ak_schemaFail("$" + "." + "tier" + "." + "rushFee", "expected number");
+      _p2 = { ["_tag"]: "priority", ["rushFee"]: _p3 };
+      break;
+    }
+    default:
+      return __ak_schemaFail("$" + "." + "tier" + "." + "_tag", "unexpected discriminator");
+  }
+  _v = { ["sku"]: _p0, ["amount"]: _p1, ["tier"]: _p2 };
+  return _v;
+}))(raw);
+\end{lstlisting}
+\caption{Exact static JavaScript emitted for \code{OrderInput}. Observe: (1) zero \code{"k" in \_v} checks because every field satisfies \code{rejectsUndefined}; (2) zero inner object or \code{\_tag} re-checks inside the \code{switch} cases via \code{ObjectEmitHints}; (3) validate-before-allocate monomorphic object literals; and (4) lazy-stack \code{\_\_ak\_schemaFail} returns.}
+\label{fig:motivating-out}
+\end{figure}
+
+\subsection{Contributions}
+
+Grounded directly in \code{@alloykit/core} (\code{eval-slice.ts}, \code{pruning.ts}) and \code{@alloykit/effect} (\code{schema-v4.ts}, \code{runtime.ts}, \code{transform.ts}), this paper makes four concrete contributions:
+
 \begin{itemize}[leftmargin=1.6em,itemsep=2pt]
-  \item \textbf{Build-time AST slicing and zero-\code{eval} compilation (\S\ref{sec:slicing}--\S\ref{sec:opt}):} extracting the minimal closed dependency slice of a schema expression, inspecting the live Effect Schema v4 AST at build time, and emitting straight-line JavaScript with \code{rejectsUndefined} key-check elision, monomorphic object literal construction, and discriminated-union \code{switch} lowering with \code{ObjectEmitHints}.
-  \item \textbf{Lazy-stack prototype-linked error ABI (\S\ref{sec:lazystack}):} deferring \code{new Error(msg).stack} behind a configurable prototype getter on \code{\_taggedError}, \code{\_ParseError}, and \code{\_unknownError}, preserving \code{instanceof Error} and exact stack access while eliminating the $18\text{--}31\times$ V8 capture penalty on handled errors.
-  \item \textbf{Heritage-aware and yieldability-safe dead-code pruning (\S\ref{sec:pruning}):} an iterative fixpoint pruner that fixes two real soundness bugs discovered on third-party Effect v4 libraries---TypeScript's \code{isTypeNode(ExpressionWithTypeArguments)} trap and Effect v4's yieldable \code{Data.TaggedError} protocol.
-  \item \textbf{Mechanized verification and multi-runtime evaluation (\S\ref{sec:formal}--\S\ref{sec:eval}):} zero-\code{sorry} Lean~4.36.0 proofs of check elision and union dispatch, Spock counterexample models of both pruning bugs, and 5-metric measurements across \code{workerd}, Node, and Bun.
+  \item \textbf{Closed-slice build-time partial evaluation (\S\ref{sec:slicing}):} A backwards AST reachability slicer with SHA-256 content-addressed caching that evaluates only the pure schema declaration subgraph inside the bundler host, compiles the live Effect Schema~v4 \code{RawAst} with zero \code{effect} compiler dependency (enforced via Semguard Datalog rules), and falls back safely on any build-time evaluation or encoding boundary.
+  \item \textbf{Mechanized schema AST lowering (\S\ref{sec:lowering}--\S\ref{sec:opts}):} A single-pass code generator parameterized over three calling conventions (\code{decodeUnknownEffect}, \code{decodeUnknownSync}, \code{Schema.is}) implementing \code{rejectsUndefined} property-check elision, validate-before-allocate monomorphic object literals, and discriminated-union \code{switch} lowering with \code{ObjectEmitHints}, mechanized with zero \code{sorry} in Lean~4.36.0 (\code{formal/AlloyKit/SchemaElision.lean}, \S\ref{sec:formal}).
+  \item \textbf{Lazy-stack prototype-linked error ABI (\S\ref{sec:lazystack}):} A zero-dependency error representation (\code{\_makeParseError}, \code{\_taggedError}, \code{\_unknownError}) that preserves \code{instanceof Error} and on-demand \code{.stack} traces while deferring V8's \code{Error.captureStackTrace}, cutting error-path latency by $18\times$--$31\times$.
+  \item \textbf{Heritage-aware, yieldability-safe fixpoint pruning and multi-runtime evaluation (\S\ref{sec:pruning}, \S\ref{sec:eval}):} An iterative fixpoint pruner resolving two subtle soundness bugs caught on upstream and third-party Effect~v4 libraries, model-checked in Spock (100\% non-vacuous counterexamples), and evaluated across Cloudflare \code{workerd} V8, Node~v26.14.0 V8, and Bun~1.4.5 JSC with 5{,}537 zero-regression differential checks.
 \end{itemize}
 
-\section{Build-Time Schema Slicing Without Runtime \code{eval}}
+% =============================================================================
+\section{Build-Time Dependency Slicing Without Runtime \code{eval}}
 \label{sec:slicing}
+% =============================================================================
 
-A key design constraint of AlloyKit is that developers keep writing ordinary, composable TypeScript schemas---splitting reusable sub-schemas across top-level \code{const} bindings, applying refinement pipes (\code{Schema.check(Schema.isMinLength(1))}), and assembling discriminated unions with \code{Schema.Union}---rather than restricting themselves to a static JSON-Schema dialect or TypeScript-type-only macro.
+A central usability goal of AlloyKit is that developers never leave standard TypeScript. Real codebases compose sub-schemas across top-level \code{const} declarations, share refinement helper constants, and assemble unions from previously defined structs. A syntactic pattern matcher over TypeScript ASTs would have to re-implement every combinator in Effect Schema~v4 (\code{Schema.Struct}, \code{Schema.Union}, \code{Schema.Literals}, \code{Schema.optionalKey}, \code{pipe}, \code{Schema.check}, etc.) and would silently diverge whenever Effect adds an alias.
 
-\begin{figure}[t]
+Instead, AlloyKit applies \emph{first-Futamura-style staging}~\cite{futamura1971} strictly inside the build process. Figure~\ref{fig:schema-pipeline} illustrates the five-stage pipeline: build-time evaluation executes exclusively inside the Vite, esbuild, or Bun plugin process on the minimal closed schema slice, while the emitted production bundle contains only static JavaScript functions.
+
+\begin{figure}[tbp]
 \centering
+\resizebox{\textwidth}{!}{%
 \begin{tikzpicture}[
-  node distance=6mm and 7mm,
-  box/.style={draw=coderule,fill=codebg,rounded corners=3pt,minimum height=10mm,align=center,font=\footnotesize,inner sep=5pt},
-  accentbox/.style={draw=accent,fill=accentlight,rounded corners=3pt,minimum height=10mm,align=center,font=\footnotesize\bfseries,inner sep=5pt},
-  arrow/.style={-{Stealth[length=2.4mm]},thick,color=navy}
+  node distance=5mm and 6mm,
+  box/.style={draw=coderule,fill=codebg,rounded corners=3pt,minimum height=12mm,minimum width=26mm,align=center,font=\footnotesize,inner sep=5pt},
+  accentbox/.style={draw=accent,fill=accentlight,rounded corners=3pt,minimum height=12mm,minimum width=28mm,align=center,font=\footnotesize\bfseries,inner sep=5pt},
+  host/.style={draw=navy,dashed,rounded corners=4pt,inner sep=7pt},
+  arrow/.style={-{Stealth[length=2.2mm]},thick,color=navy}
 ]
-  \node[box] (src) {TS Source\\\code{Schema.Struct(...)}};
-  \node[box,right=of src] (slice) {AST Slice\\(\code{eval-slice.ts})};
-  \node[accentbox,right=of slice] (ast) {Build-Time\\Live \code{schema.ast}};
-  \node[accentbox,right=of ast] (emit) {Zero-\code{eval} Codegen\\(\code{schema-v4.ts})};
-  \node[box,right=of emit] (prune) {Fixpoint Pruner\\(\code{pruning.ts})};
+  \node[box] (src) {TypeScript Module\\\code{Schema.Struct(...)}};
+  \node[box,right=of src] (slice) {AST Slicer\\\code{eval-slice.ts}};
+  \node[accentbox,right=of slice] (eval) {Isolated Build Host\\Live \code{schema.ast}};
+  \node[accentbox,right=of eval] (emit) {Zero-\code{eval} Codegen\\\code{schema-v4.ts}};
+  \node[box,right=of emit] (prune) {Fixpoint Pruner\\\code{pruning.ts}};
 
   \draw[arrow] (src) -- (slice);
-  \draw[arrow] (slice) -- (ast);
-  \draw[arrow] (ast) -- (emit);
+  \draw[arrow] (slice) -- (eval);
+  \draw[arrow] (eval) -- (emit);
   \draw[arrow] (emit) -- (prune);
-\end{tikzpicture}
-\caption{Zero-\code{eval} schema compilation pipeline. Build-time evaluation executes solely inside the bundler process on the closed pure declaration slice; the emitted Worker bundle contains only static JavaScript functions.}
+
+  \begin{scope}[on background layer]
+    \node[host,fit=(slice)(eval),label={[font=\scriptsize\bfseries\color{navy}]above:Build-Time Only (SHA-256 Cached; Never in Worker Bundle)}] {};
+  \end{scope}
+
+  \node[below=6mm of eval,font=\scriptsize\color{slate},align=center] (fb)
+    {\textit{Any build-time error or unsupported AST tag} $\implies$ \code{AlloyEffectUnsupportedError} $\implies$ \textit{graceful fallback to native Effect Schema}};
+  \draw[-{Stealth[length=2mm]},dashed,color=amber] (eval.south) -- (fb.north);
+  \draw[-{Stealth[length=2mm]},dashed,color=amber] (emit.south) -- (fb.north -| emit.south);
+\end{tikzpicture}%
+}
+\caption{Zero-\code{eval} schema partial-evaluation pipeline. Only the closed pure declaration slice is bundled and imported inside the build host; the production Worker receives static JavaScript and pruned imports.}
 \label{fig:schema-pipeline}
 \end{figure}
 
-Given a boundary call such as \code{Schema.decodeUnknownEffect}, \code{Schema.decodeUnknownSync}, or \code{Schema.is}, \code{packages/alloykit-core/src/eval-slice.ts} performs a backwards reachability traversal over top-level declarations in the module:
+\subsection{Backwards Reachability Slicing (\code{eval-slice.ts})}
+
+Given a schema argument expression $e_{\mathsf{sch}}$ at a boundary call site (\code{decodeUnknownEffect}, \code{decodeUnknownSync}, or \code{Schema.is}), \code{sliceExpressionSource} in \code{packages/alloykit-core/src/eval-slice.ts} computes the minimal self-contained TypeScript module exporting \code{\_\_alloy\_value}:
+
 \begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
-  \item Collect all free value identifiers referenced by the schema expression (explicitly visiting \code{ts.isExpressionWithTypeArguments(n).expression} before skipping type nodes).
-  \item Transitively include referenced non-effectful top-level \code{const} declarations and their required \code{effect} imports, aborting cleanly with \code{AlloyEffectUnsupportedError} if any dependency touches mutable state, unknown local parameters, or ambient I/O.
-  \item Bundle the isolated slice with \code{esbuild} at build time and dynamically import it inside the compiler process to obtain the concrete Effect Schema v4 \code{RawAst} tree (\code{schema.ast}).
-  \item Wrap both slice evaluation and AST compilation in a \code{try/catch} boundary that converts any build-time evaluation error (for instance, custom runtime refinements or missing peer bindings, encountered in upstream \code{HttpApiSchema.test.ts}) into a safe fallback to native Effect Schema.
+  \item \textbf{Top-level definition indexing (\code{indexTopLevelDefs}):} Scans module-level statements in source order, indexing every value binding introduced by non-type-only \code{import} declarations (default, namespace, and named bindings), \code{const}/\code{let}/\code{var} destructuring patterns (via \code{collectBindingNames}), \code{function}, \code{class}, and \code{enum} declarations.
+  \item \textbf{Heritage-aware free-identifier collection (\code{collectFreeIdentifiers}):} Starting from the worklist $Q = [e_{\mathsf{sch}}]$, collects all free value identifier references via \code{isValueIdentifierReference}. Crucially, when encountering \code{ts.isExpressionWithTypeArguments(n)}, the visitor traverses \code{n.expression} \emph{before} returning on \code{ts.isTypeNode(n)} (avoiding the heritage bug analyzed in \S\ref{sec:pruning}).
+  \item \textbf{Transitive closure and order preservation:} For each newly discovered identifier $x \in \mathsf{FV}(q)$, if $x$ maps to top-level statement $s_i$, statement index $i$ is added to the included set and $s_i$ is pushed onto $Q$. The included indices are sorted in original declaration order, leading \code{export} / \code{export default} modifiers are stripped so the slice remains locally scoped, and \code{export const \_\_alloy\_value = ($e_{\mathsf{sch}}$);} is appended.
 \end{enumerate}
 
-Crucially, \emph{no dynamic code generation ever enters the production bundle}: build-time evaluation happens once inside Vite, esbuild, or Bun's plugin hook, and the emitted module contains plain static JavaScript functions.
+\subsection{Content-Addressed Evaluation and Failure Isolation}
 
-\section{Schema AST Lowering and Micro-Optimizations}
-\label{sec:opt}
+\code{evaluateExpressionSlice} computes a 16-hex-character SHA-256 digest over $\code{resolveDir} \parallel \code{"\textbackslash 0"} \parallel \code{sliceCode}$ and consults an in-process memo table \code{evalCache}. On a cache miss, it invokes \code{esbuild.build} in memory (\code{stdin}, \code{bundle: true}, \code{format: "esm"}, \code{platform: "node"}, \code{write: false}), writes the self-contained slice to a PID-scoped temporary \code{.mjs} file, dynamically imports \code{mod.\_\_alloy\_value}, and removes the temporary file inside a \code{finally} block.
 
-\code{packages/alloykit-effect/src/schema-v4.ts} inspects the live Effect Schema v4 \code{RawAst} directly (with zero runtime import of \code{effect}, enforced by Semguard's \code{compiler-pure.dl} rule) and emits specialized validator functions for three calling conventions:
-\begin{itemize}[leftmargin=1.6em,itemsep=1pt]
-  \item \code{decodeUnknownEffect}: returns validated value \code{v} directly on success, or \code{\_fail(\_ParseError(path, msg))} on failure (zero allocation on the valid path, matching AlloyKit's 3-channel Effect ABI).
-  \item \code{decodeUnknownSync}: returns \code{v} on success, or throws \code{\_ParseError(path, msg)}.
-  \item \code{Schema.is}: returns raw boolean \code{true}/\code{false} without constructing any error or output object.
+Two safety properties govern build-time evaluation:
+\begin{invariant}[Build-Time Isolation and Graceful Fallback]
+\label{inv:build-isolation}
+First, build-time evaluation never executes inside the target Worker bundle; neither \code{eval}, \code{new Function}, nor \code{esbuild} appears in emitted code. Second, every call to \code{evaluateExpressionSlice} and \code{compileEffectV4Schema} inside \code{analyze.ts} is wrapped in a \code{try/catch} boundary that converts any build-time exception (such as a schema referencing ambient runtime bindings, unresolvable peer modules, or custom runtime refinements---observed in upstream \code{HttpApiSchema.test.ts}) into \code{AlloyEffectUnsupportedError}, leaving the original call site untouched under \code{onUnsupported: "fallback"}.
+\end{invariant}
+
+\subsection{Compiler Purity via Semguard Datalog Rules}
+
+To guarantee that the schema compiler itself cannot leak a runtime dependency on \code{effect} or bundler internals, AlloyKit enforces architectural boundaries using Semguard Datalog rules (\code{.semguard/rules/}):
+\begin{itemize}[leftmargin=1.6em,itemsep=2pt]
+  \item \code{compiler-pure.dl} forbids \code{packages/alloykit-effect/src/schema-v4.ts} (alongside \code{ir.ts} and \code{codegen.ts}) from importing \code{typescript}, \code{effect}, \code{effect/*}, \code{vite}, \code{esbuild}, \code{bun}, or \code{@alloykit/core}. Consequently, \code{schema-v4.ts} inspects the live \code{schema.ast} structurally through a plain TypeScript interface (\code{RawAst}).
+  \item \code{runtime-zero-deps.dl} forbids \code{packages/alloykit-effect/src/runtime.ts} from importing \emph{any} module whatsoever, ensuring the emitted Worker runtime has zero transitive dependencies.
 \end{itemize}
 
-Three targeted lowering optimizations account for the bulk of the runtime speedup on real payloads.
+% =============================================================================
+\section{Formal Schema AST Lowering and Calling Conventions}
+\label{sec:lowering}
+% =============================================================================
 
-\subsection{\code{rejectsUndefined} Property-Check Elision}
-In JavaScript, reading a missing property \code{o[k]} evaluates to \code{undefined}. Naive struct validators emit \code{if (!(k in o)) fail(); const v = o[k]; check(v);} for every required property---performing a prototype-chain \code{in} lookup before every field read. Yet for any schema \(S\) that provably rejects \code{undefined} (primitives \code{String}, \code{Number}, \code{Boolean}, non-\code{undefined} \code{Literal}, \code{Objects}, \code{Arrays}, and \code{Union}s where every branch rejects \code{undefined}), the \code{in} check is completely redundant: if \code{k} is absent from \code{o}, \code{o[k]} is \code{undefined}, which \code{check(o[k])} immediately rejects!
+Once build-time evaluation yields a live Effect Schema~v4 object carrying a structurally valid \code{schema.ast: RawAst}, \code{compileEffectV4Schema} in \code{packages/alloykit-effect/src/schema-v4.ts} compiles the AST in a single top-down pass into a standalone JavaScript arrow function \code{((\_v) => \{ ... return \_v; \})}.
+
+\subsection{Supported Effect Schema~v4 Core Grammar}
+
+AlloyKit's schema compiler targets the structural, side-effect-free fragment of Effect Schema~v4's \code{RawAst} representation:
+\begin{align*}
+S &::= \kw{String} \mid \kw{Number} \mid \kw{Boolean} \mid \kw{BigInt} \mid \kw{Null} \mid \kw{Undefined} \mid \kw{Void} \mid \kw{Unknown} \mid \kw{Any} \\
+  &\;\mid\; \kw{Literal}(c) \quad (c \in \mathsf{Str} \cup \mathsf{Num} \cup \mathsf{Bool}) \\
+  &\;\mid\; \kw{Arrays}(\text{elems}: \vec{S},\; \text{rest}: [S_{\text{elem}}]?) \qquad\text{(homogenous array or fixed-length tuple)} \\
+  &\;\mid\; \kw{Objects}(\text{props}: \overline{(k, S, \text{isOpt})}) \qquad\text{(string keys, no \code{indexSignatures})} \\
+  &\;\mid\; \kw{Union}(S_1, \dots, S_n) \qquad\text{(with optional check list } \vec{C} \text{ on any node)}
+\end{align*}
+
+Whenever a node carries a non-empty \code{ast.encoding} (a transformation pipeline such as \code{Schema.NumberFromString} or custom \code{decode}/\code{encode} codecs), non-empty \code{indexSignatures}, mixed tuple-plus-rest \code{Arrays}, \code{Symbol} property keys, an unrecognized \code{\_tag} (e.g., recursive \code{Suspend}), or an unrecognized refinement identifier, \code{emitNode} throws \code{AlloyEffectUnsupportedError}, triggering clean fallback to native Effect Schema~v4.
+
+\begin{table}[tbp]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}p{5.5cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Category} & \textbf{Effect Schema~v4 Check ID (\code{effect/schema/...})} & \textbf{Emitted Inline Guard (on local \code{v})} \\
+\midrule
+String length & \code{isMinLength}, \code{isMaxLength}, \code{isLength}, \code{isNonEmpty} & \code{v.length < n}, \code{> n}, \code{!== n}, \code{=== 0} \\[2pt]
+String content & \code{isStartsWith}, \code{isEndsWith}, \code{isIncludes}, \code{isTrimmed} & \code{!v.startsWith(s)}, \code{!v.endsWith(s)}, \code{!v.includes(s)}, \code{v.trim() !== v} \\[2pt]
+String regex & \code{isPattern}, \code{isUUID} & Static \code{RegExp} literal \code{!/src/flags.test(v)} (zero per-call alloc) \\[2pt]
+Numeric type & \code{isInt}, \code{isFinite} & \code{!Number.isSafeInteger(v)}, \code{!Number.isFinite(v)} \\[2pt]
+Numeric range & \code{isGreaterThan}, \code{isGreaterThanOrEqualTo}, \code{isLessThan}, \code{isLessThanOrEqualTo}, \code{isBetween}, \code{isMultipleOf} & Negated comparisons \code{!(v > min)} (also rejects \code{NaN}), \code{!(v >= min \&\& v <= max)}, \code{v \% d !== 0} \\
+\bottomrule
+\end{tabularx}
+\caption{All 18 Effect Schema~v4 refinement predicates compiled inline by \code{emitChecks} in \code{schema-v4.ts}. Note that negated comparisons such as \code{!(v > 0)} naturally reject \code{NaN} in IEEE~754 without an extra branch.}
+\label{tab:checks}
+\end{table}
+
+Table~\ref{tab:checks} catalogs all 18 Effect Schema~v4 refinement checks extracted from \code{chk.annotations.\allowbreak representation.id} and \code{payload}. Using negated IEEE~754 comparisons (\code{!(v > min)}) rather than \code{v <= min} is a subtle correctness detail: \code{NaN <= 0} evaluates to \code{false} (which would wrongly pass!), whereas \code{!(NaN > 0)} evaluates to \code{true} and rejects \code{NaN} identically to Effect Schema~v4.
+
+\subsection{Calling-Convention Parameterization (\code{CompiledSchemaHelpers})}
+
+Because AlloyKit compiles schemas both inside Effect handlers and at standalone synchronous or predicate call sites, \code{compileEffectV4Schema} abstracts over failure signaling via a two-method dictionary:
+\[
+\mathsf{CompiledSchemaHelpers} = \{\; \mathsf{failExpr}: (\text{pathExpr}, \text{msgLit}) \to \text{JS},\quad \mathsf{isFailExpr}: \text{var} \to \text{JS} \;\}
+\]
+This single abstraction yields three zero-overhead calling conventions from one code generator:
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Fused Effect ABI (\code{Schema.decodeUnknownEffect}):}
+    $\mathsf{failExpr}(p, m) = \code{\_\_ak\_schemaFail(}p, m\code{)}$ and $\mathsf{isFailExpr}(x) = \code{\_\_ak\_isFail(}x\code{)}$.
+    The compiled validator returns the decoded value \code{\_v} directly on the happy path (zero wrapper allocation) and returns \code{new \_Fail(\_makeParseError(p, m))} on rejection---plugging straight into \code{@alloykit/effect}'s 3-channel ABI without allocating an \code{Effect} node, a \code{try/catch} frame, or an \code{Exit} box.
+  \item \textbf{Synchronous Throwing ABI (\code{Schema.decodeUnknownSync}):}
+    $\mathsf{failExpr}(p, m) = \code{\_\_ak\_schemaThrow(}p, m\code{)}$, which throws \code{\_makeParseError(p, m)} directly, returning \code{\_v} unboxed on success.
+  \item \textbf{Boolean Type-Guard ABI (\code{Schema.is}):}
+    Emits a pure boolean validator returning \code{false} on any failure branch and \code{true} at the end, avoiding \emph{all} error-object and output-object allocations on both valid and invalid inputs.
+\end{enumerate}
+
+Let $\sem{S}^{\mathsf{mode}}_{v, p}$ denote the JavaScript statement sequence emitted by \code{emitNode} to validate local variable $v$ at JSON path expression $p$. Core primitive lowering follows:
+\begin{align*}
+\sem{\kw{String}}_{v,p} &= \code{if (typeof }v\code{ !== "string") return }\mathsf{failExpr}(p, \code{"expected string"});\; \sem{\vec{C}}_{v,p} \\
+\sem{\kw{Literal}(c)}_{v,p} &= \code{if (}v\code{ !== }\mathsf{lit}(c)\code{) return }\mathsf{failExpr}(p, \code{"expected "}+c); \\
+\sem{\kw{Arrays}([], [S_e])}_{v,p} &= \code{if (!Array.isArray(}v\code{)) return }\mathsf{failExpr}(p, \code{"expected array"});\; \sem{\vec{C}}_{v,p}; \\
+&\quad \code{for (let }i\code{ = 0; }i\code{ < }v\code{.length; }i\code{++) \{ let }e\code{ = }v[i]\code{; } \sem{S_e}_{e,\, p + \code{"["}+i+\code{"]"}} \code{ \}}
+\end{align*}
+
+% =============================================================================
+\section{Three Targeted Lowering Optimizations}
+\label{sec:opts}
+% =============================================================================
+
+Straight-line codegen eliminates interpreter dispatch, yet naive straight-line validators still leave substantial V8 overhead on the table: polymorphic \code{in} property probes, incremental hidden-class transitions during object construction, and $O(k)$ sequential union probing. \code{schema-v4.ts} applies three static optimizations that together account for the jump to $65.6\text{ ns}$ rejections and $33.5\text{ ns}$ end-to-end requests on \code{workerd} V8.
+
+\subsection{Optimization 1: \code{rejectsUndefined} Property-Check Elision}
+\label{sec:rejects-undef}
+
+In JavaScript, accessing a missing property \code{o[k]} evaluates to \code{undefined} without throwing. A naive struct validator therefore guards every required property with two operations:
+\begin{lstlisting}
+if (!("sku" in _v)) return __ak_schemaFail("$.sku", "missing required property");
+let _p0 = _v["sku"];
+if (typeof _p0 !== "string") return __ak_schemaFail("$.sku", "expected string");
+\end{lstlisting}
+The \code{"sku" in \_v} operator walks the prototype chain, introduces an extra branch per field, and prevents V8 from folding the lookup into a single monomorphic inline-cache load. Yet whenever the field's schema $S$ is guaranteed to reject \code{undefined}, the \code{in} check is provably redundant: if \code{"sku"} is absent from \code{\_v}, \code{\_v["sku"]} produces \code{undefined}, which \code{typeof \_p0 !== "string"} immediately rejects!
 
 \begin{definition}[Conservative \code{rejectsUndefined} Predicate]
-Defined structurally over core Schema v4 AST nodes (\code{schema-v4.ts}):
+\label{def:rejects-undef}
+Defined structurally over \code{RawAst} nodes in \code{packages/alloykit-effect/src/schema-v4.ts}:
 \[
 \mathsf{rejectsUndefined}(S) =
 \begin{cases}
-\mathsf{true} & S \in \{\kw{String}, \kw{Number}, \kw{Boolean}, \kw{Struct}, \kw{Array}\} \\
+\mathsf{true} & S \in \{\kw{String}, \kw{Number}, \kw{Boolean}, \kw{BigInt}, \kw{Null}, \\
+              & \phantom{S \in \{} \kw{Arrays}, \kw{Objects}\} \\
 \mathsf{true} & S = \kw{Literal}(c) \land c \neq \kw{undefined} \\
-\bigwedge_{i} \mathsf{rejectsUndefined}(S_i) & S = \kw{Union}(S_1, \dots, S_n) \\
-\mathsf{false} & \text{otherwise (e.g., } \kw{Undefined}, \kw{Unknown}, \kw{Any}\text{).}
+n > 0 \land \bigwedge_{i=1}^{n} \mathsf{rejectsUndefined}(S_i) & S = \kw{Union}(S_1, \dots, S_n) \\
+\mathsf{false} & \text{otherwise (}\kw{Undefined}, \kw{Void}, \kw{Unknown}, \kw{Any}\text{).}
 \end{cases}
 \]
 \end{definition}
 
-When \(\mathsf{rejectsUndefined}(S) = \mathsf{true}\), AlloyKit emits only \code{const f0 = o.id; if (typeof f0 !== "string") return ...}, avoiding both the polymorphic \code{in} operator and extra branches. Only fields whose schema admits \code{undefined} (such as \code{Schema.Unknown} or \code{Schema.UndefinedOr(...)}) emit the explicit \code{!("k" in o)} guard.
+When $\mathsf{rejectsUndefined}(S) = \mathsf{true}$, \code{emitNode} omits the \code{!(keyLit in v)} guard completely and emits only \code{let \_p = v[keyLit];} followed by $\sem{S}_{\_p, p}$. Conversely, for required properties whose schema admits \code{undefined} (such as \code{Schema.Unknown}, \code{Schema.Any}, or \code{Schema.Union([Schema.String, Schema.Undefined])}), $\mathsf{rejectsUndefined}(S) = \mathsf{false}$ and the explicit \code{!(keyLit in v)} guard is preserved so that \code{\{\}} (missing key) is still distinguished from \code{\{ x: undefined \}} (present key with value \code{undefined}). Section~\ref{sec:formal} presents our zero-\code{sorry} Lean~4 proof of this exact equivalence (\code{key\_check\_elision\_sound}).
 
-\subsection{Single-Allocation Monomorphic Object Literals}
-When decoding a \code{Schema.Struct} with no optional properties, naive validators allocate \code{const out = \{\};} and incrementally assign \code{out.a = v0; out.b = v1; ...}. On rejection paths this wastes a heap allocation; on success paths it walks V8's hidden-class (Map) transition tree step-by-step. AlloyKit instead validates every required field into flat local variables \code{f0, f1, ...} \emph{first}, and emits a single monomorphic object literal at the end:
-\begin{lstlisting}[caption={Monomorphic struct validation emitted by \code{schema-v4.ts} (zero allocation on rejection, single fixed-shape hidden class on success).}]
-const f0 = v.id;
-if (typeof f0 !== "string") return _fail(_ParseError("id", "expected string"));
-if (f0.length < 1) return _fail(_ParseError("id", "expected length >= 1"));
-const f1 = v.amount;
-if (typeof f1 !== "number" || Number.isNaN(f1)) return _fail(_ParseError("amount", "expected number"));
-if (!(f1 > 0)) return _fail(_ParseError("amount", "expected > 0"));
-return { id: f0, amount: f1 };
-\end{lstlisting}
+\subsection{Optimization 2: Validate-Before-Allocate Monomorphic Object Literals}
+\label{sec:monomorphic}
 
-\subsection{Discriminated-Union \code{switch} Dispatch with \code{ObjectEmitHints}}
-For \code{Schema.Union(B\_1, ..., B\_k)} where every branch \(B_i\) is a struct carrying a unique literal property \(d\) (such as \code{\_tag} or \code{kind}), sequential trial-and-error validation tests \(O(k)\) branches and repeatedly checks \code{typeof v === "object" \&\& v !== null \&\& !Array.isArray(v)} and \code{v[d] === lit\_i}. AlloyKit detects discriminated unions statically and emits:
-\begin{enumerate}[leftmargin=1.6em,itemsep=1pt]
-  \item A single outer guard: \code{if (typeof v !== "object" || v === null || Array.isArray(v)) return ...}
-  \item An \(O(1)\) JavaScript \code{switch (v[d])} table over the literal tags.
-  \item Branch emission parameterized by \code{ObjectEmitHints} (setting \code{skipObjectCheck: true} and \code{knownDisc}), which suppresses both the redundant inner object/\code{Array.isArray} test and the redundant discriminator comparison, copying the literal tag directly into the monomorphic return object.
+Effect Schema~v4 strips excess unknown properties by default when decoding \code{Schema.Struct}, returning a fresh object containing only the declared keys. Naive compiled validators allocate \code{const out = \{\};} up front and populate fields imperatively (\code{out["sku"] = \_p0; out["amount"] = \_p1; ...}). That pattern incurs two costs inside V8:
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Wasted rejection allocation:} If field~2 fails validation, \code{out} has already been allocated on the nursery heap and immediately becomes garbage.
+  \item \textbf{Hidden-class transition walk:} Incrementally assigning properties steps through intermediate V8 \code{Map} (hidden class) transitions $\mathsf{Map}_0 \to \mathsf{Map}_{\{\text{sku}\}} \to \mathsf{Map}_{\{\text{sku,amount}\}} \to \mathsf{Map}_{\{\text{sku,amount,tier}\}}$ rather than allocating directly with the final fixed shape.
 \end{enumerate}
 
-\section{Lazy-Stack Prototype-Linked Error ABI}
+Whenever an \code{Objects} node declares no optional properties (i.e., every field has \code{context?.isOptional} falsy), \code{schema-v4.ts} validates every required field into flat SSA-like local variables \code{\_p0, \_p1, ...} \emph{first}, and only after every field and refinement succeeds does it emit a single fixed-shape object literal:
+\[
+\code{\_v = \{ ["sku"]: \_p0, ["amount"]: \_p1, ["tier"]: \_p2 \};}
+\]
+Figure~\ref{fig:hidden-class} contrasts the two execution profiles. On every rejection path, AlloyKit performs \emph{zero} output-object allocation; on every success path, V8 allocates directly from a single pre-sized boilerplate \code{Map}. When a struct \emph{does} declare optional properties (\code{Schema.optionalKey}), \code{schema-v4.ts} cleanly falls back to the \code{const \_o = \{\}; if (key in \_v) \{ ... \}} builder so omitted optional keys are never materialized as \code{key: undefined}.
+
+\begin{figure}[tbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=4mm and 5mm,
+  bad/.style={draw=crimson,fill=crimsonbg,rounded corners=3pt,minimum height=8mm,align=center,font=\scriptsize,inner sep=4pt},
+  good/.style={draw=emerald,fill=emeraldbg,rounded corners=3pt,minimum height=8mm,align=center,font=\scriptsize,inner sep=4pt},
+  stage/.style={draw=coderule,fill=codebg,rounded corners=3pt,minimum height=8mm,align=center,font=\scriptsize,inner sep=4pt},
+  arrow/.style={-{Stealth[length=2mm]},thick,color=slate}
+]
+  % Row 1: Naive incremental builder
+  \node[font=\scriptsize\bfseries\color{crimson},anchor=east] (lbl1) at (0,0) {Naive Builder:};
+  \node[bad,right=3mm of lbl1] (n0) {Alloc \code{\{\}}\\\tiny $\mathsf{Map}_0$};
+  \node[stage,right=of n0] (n1) {Check \code{sku}\\Assign \code{out.sku}\\\tiny $\mathsf{Map}_1$};
+  \node[stage,right=of n1] (n2) {Check \code{amount}\\(if fail: \textbf{wasted alloc!})\\\tiny $\mathsf{Map}_2$};
+  \node[stage,right=of n2] (n3) {Check \code{tier}\\Assign \code{out.tier}\\\tiny $\mathsf{Map}_3$};
+  \draw[arrow] (n0) -- (n1);
+  \draw[arrow] (n1) -- (n2);
+  \draw[arrow] (n2) -- (n3);
+
+  % Row 2: AlloyKit validate-before-allocate
+  \node[font=\scriptsize\bfseries\color{emerald},anchor=east] (lbl2) at (0,-1.55) {AlloyKit Fast Path:};
+  \node[stage,right=3mm of lbl2] (g1) {Check \code{\_p0 = v.sku}\\\tiny (0 heap allocs)};
+  \node[stage,right=of g1] (g2) {Check \code{\_p1 = v.amount}\\\tiny (fail $\Rightarrow$ 0 allocs!)};
+  \node[stage,right=of g2] (g3) {Check \code{\_p2 = v.tier}\\\tiny (0 heap allocs)};
+  \node[good,right=of g3] (g4) {Single literal\\\code{\{sku:\_p0,amount:\_p1,tier:\_p2\}}\\\tiny Direct $\mathsf{Map}_3$};
+  \draw[arrow] (g1) -- (g2);
+  \draw[arrow] (g2) -- (g3);
+  \draw[arrow] (g3) -- (g4);
+\end{tikzpicture}%
+}
+\caption{Validate-before-allocate monomorphic object literal emission vs.\ naive incremental object accumulation. Rejections allocate zero output objects; successes allocate directly into the final V8 hidden class $\mathsf{Map}_3$.}
+\label{fig:hidden-class}
+\end{figure}
+
+\subsection{Optimization 3: Discriminated-Union \code{switch} Dispatch with \code{ObjectEmitHints}}
+\label{sec:disc-union}
+
+\code{Schema.Union} admits three distinct static shapes in \code{schema-v4.ts}, handled in descending order of specialization:
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Pure-literal unions (\code{types.every(isSimpleLiteral)}):} E.g., \code{Schema.Literals(["admin", "user", "guest"])}. Lowers to a single short-circuit guard \code{if (v !== "admin" \&\& v !== "user" \&\& v !== "guest") return fail(...);} with zero loop or closure overhead.
+  \item \textbf{Discriminated struct unions:} When every branch $B_i$ is an \code{Objects} node with zero \code{indexSignatures}, \code{schema-v4.ts} searches the first branch's properties for a discriminator key $d$ whose type in \emph{every} branch $B_i$ is a simple literal $c_i$ such that all $c_1, \dots, c_k$ are pairwise distinct. Upon finding $d$, AlloyKit emits:
+  \begin{itemize}[leftmargin=1.4em,itemsep=1pt]
+    \item One hoisted outer object guard: \code{if (typeof v !== "object" || v === null || Array.isArray(v)) return ...}
+    \item One $O(1)$ JavaScript \code{switch (v[d])} jump table over $c_1, \dots, c_k$, with a \code{default:} failure reporting path \code{p + "." + d}.
+    \item Per-branch codegen parameterized by:
+    \[
+      \mathsf{ObjectEmitHints} = \{\; \code{skipObjectCheck}: \mathsf{true},\quad \code{knownDisc}: \{ \code{key}: d,\; \code{literal}: c_i \} \;\}
+    \]
+    Inside each \code{case} arm, \code{skipObjectCheck} suppresses the redundant inner \code{typeof}/\code{null}/\code{Array.isArray} test, and \code{knownDisc} suppresses both the property read and literal check for $d$ (provided $d$ carries no extra refinement checks), emitting \code{[d]: c\_i} directly into the monomorphic object literal (visible in Figure~\ref{fig:motivating-out}).
+  \end{itemize}
+  \item \textbf{General union fallback:} When branches are heterogeneous or non-disjoint (e.g., unioning \code{Schema.String} with \code{Schema.Number}), each branch runs inside an isolated IIFE testing \code{!helpers.isFailExpr(\_t)}, preserving exact first-matching-branch semantics without leaking partial mutations across failed branches.
+\end{enumerate}
+
+% =============================================================================
+\section{The Lazy-Stack Prototype-Linked Error ABI}
 \label{sec:lazystack}
+% =============================================================================
 
-During early benchmarking of compiled Effect handlers in \code{workerd} V8, we observed a striking anomaly: valid requests completed in $\approx 50\,\text{ns}$, yet handled schema rejections and typed errors (\code{Data.TaggedError}) took $>1{,}500\,\text{ns}$---over $30\times$ slower than the happy path---even though no exception was ever thrown! Profiling traced 96\% of that latency to \code{super(message)} inside \code{class extends Error}, which eagerly invokes V8's \code{Error.captureStackTrace} to walk and symbolize the live call stack.
+During initial benchmarking of our compiled Effect Schema~v4 validators on Cloudflare \code{workerd} V8, we observed a dramatic performance cliff: valid requests completed in $\approx 35\text{--}55\text{ ns}$, yet handled schema rejections and typed domain errors (\code{Data.TaggedError}) took $1{,}500\text{--}2{,}000\text{ ns}$---more than $30\times$ slower than the happy path---even though \emph{zero JavaScript exceptions were ever thrown}.
 
-In Effect programs, typed errors and schema parse failures are \emph{expected control-flow values} returned on the \(\Fail\) channel and immediately matched via \code{catchTag} or serialized to HTTP~400/404 responses; their \code{.stack} property is almost never read. Yet JavaScript callers still expect \code{err instanceof Error}, \code{err.\_tag}, \code{err.name}, \code{err.message}, and a valid string if \code{err.stack} \emph{is} accessed.
+\subsection{Root Cause: Eager \code{Error.captureStackTrace}}
 
-AlloyKit resolves this in \code{packages/alloykit-effect/src/runtime.ts} by constructing error objects via \code{Object.create(Proto)} where \code{Proto = Object.create(Error.prototype, ...)} defines \code{stack} as a configurable lazy getter:
-\begin{lstlisting}[caption={Lazy-stack prototype-linked \code{\_ParseError} and \code{\_taggedError} in \code{runtime.ts}.}]
+In V8, every \code{class MyError extends Error} constructor executes \code{super(message)}, which synchronously calls the C++ runtime builtin \code{Error.captureStackTrace}. Walking and symbolizing the active JavaScript call stack costs $\approx 1.4\text{--}1.9\,\mu\text{s}$ per allocation in V8 even when the error object is returned as a plain value on Effect's $\Fail$ channel, matched via \code{Effect.catchTag} or \code{Exit.isFailure}, serialized to \code{\{ error: "SchemaError" \}}, and immediately discarded without ever reading \code{err.stack}.
+
+\subsection{Prototype-Linked Lazy \code{stack} Getter (\code{runtime.ts})}
+
+Standard JavaScript callers and Effect tests still rely on four behavioral guarantees for errors: (i)~\code{err instanceof Error === true}; (ii)~\code{err.\_tag}, \code{err.name}, and \code{err.message} match native Effect errors; (iii)~reading \code{err.stack} returns a valid stack-trace string; and (iv)~custom subclasses of \code{Data.TaggedError} preserve \code{err instanceof LimitExceeded === true}.
+
+\code{packages/alloykit-effect/src/runtime.ts} satisfies all four requirements with zero stack-capture cost on the hot path by bypassing \code{super(message)} entirely and linking error instances directly via \code{Object.create}:
+
+\begin{figure}[tbp]
+\begin{lstlisting}[title={Zero-dependency lazy-stack error constructors in \code{packages/alloykit-effect/src/runtime.ts}.}]
 const _ParseErrorProto = Object.create(Error.prototype, {
   name: { value: "SchemaError", enumerable: false, configurable: true },
   stack: {
@@ -261,105 +531,429 @@ const _ParseErrorProto = Object.create(Error.prototype, {
   },
 });
 
-export function _ParseError(path: string, message: string) {
+export function _makeParseError(path: string, message: string) {
   const err = Object.create(_ParseErrorProto);
   err._tag = "SchemaError";
   err.path = path;
-  err.message = path ? path + ": " + message : message;
+  err.message = path === "$" ? message : `${path}: ${message}`;
   return err;
 }
-\end{lstlisting}
-On \code{workerd} V8, this single representation cut typed-error and schema-reject latency by $18\text{--}31\times$ (down to \textbf{65.6\,ns} for schema rejection and \textbf{87.6\,ns} for typed errors) while keeping \code{err instanceof Error === true} and preserving on-demand \code{.stack} strings.
 
+export function _schemaFail(path: string, message: string): _Fail {
+  return new _Fail(_makeParseError(path, message));
+}
+
+export function _taggedError<Tag extends string>(tag: Tag) {
+  function Tagged(this: unknown, props?: Record<string, unknown>) {
+    const self = Object.create(new.target.prototype);
+    self._tag = tag;
+    self.name = tag;
+    self.message = props && typeof props.message === "string" ? props.message : "";
+    if (props) Object.assign(self, props);
+    return self;
+  }
+  Tagged.prototype = Object.create(Error.prototype, {
+    constructor: { value: Tagged, writable: true, configurable: true },
+    stack: {
+      get() { return new Error(this.message).stack; },
+      configurable: true,
+    },
+  });
+  return Tagged;
+}
+\end{lstlisting}
+\caption{Lazy-stack prototype-linked error ABI. All three error families (\code{\_makeParseError}, \code{\_taggedError}, and \code{\_unknownError}) share the same prototype-chain design, avoiding V8's \code{Error.captureStackTrace} unless \code{.stack} is explicitly accessed.}
+\label{fig:lazy-stack}
+\end{figure}
+
+Figure~\ref{fig:proto-chain} shows the resulting V8 prototype chain. Because \code{new.target.prototype} inherits from \code{Tagged.prototype} which inherits from \code{Error.prototype}, both \code{err instanceof LimitExceeded} and \code{err instanceof Error} evaluate to \code{true} in constant time. The \code{stack} accessor is marked \code{configurable: true}, allowing user code or test harnesses to overwrite \code{err.stack} if needed. The same pattern is used for \code{\_unknownError} (for \code{Effect.try} / \code{Effect.tryPromise} without custom catch handlers), additionally attaching Effect~v4's \code{"\textasciitilde effect/Cause/UnknownError"} brand property.
+
+\begin{figure}[tbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=14mm,
+  obj/.style={draw=navy,fill=codebg,rounded corners=3pt,align=left,font=\scriptsize\ttfamily,inner sep=5pt},
+  acc/.style={draw=accent,fill=accentlight,rounded corners=3pt,align=left,font=\scriptsize\ttfamily,inner sep=5pt},
+  arrow/.style={-{Stealth[length=2.2mm]},thick,color=navy}
+]
+  \node[obj] (inst) {\textbf{err = Object.create(new.target.prototype)}\\
+    \_tag: "LimitExceeded"\\
+    name: "LimitExceeded"\\
+    amount: 999, limit: 1000};
+  \node[obj,right=of inst] (sub) {\textbf{LimitExceeded.prototype}\\
+    constructor: LimitExceeded};
+  \node[acc,right=of sub] (tag) {\textbf{Tagged.prototype}\\
+    get stack() \{ return new Error(...).stack \}\\
+    configurable: true};
+  \node[obj,right=of tag] (errp) {\textbf{Error.prototype}\\
+    toString(), ...};
+
+  \draw[arrow] (inst) -- node[above=2pt,font=\scriptsize\color{slate}]{\code{[[Proto]]}} (sub);
+  \draw[arrow] (sub) -- node[above=2pt,font=\scriptsize\color{slate}]{\code{[[Proto]]}} (tag);
+  \draw[arrow] (tag) -- node[above=2pt,font=\scriptsize\color{slate}]{\code{[[Proto]]}} (errp);
+\end{tikzpicture}%
+}
+\caption{Prototype chain of a compiled \code{Data.TaggedError} instance. \code{instanceof LimitExceeded} and \code{instanceof Error} both succeed, while V8's stack walker is invoked only if \code{err.stack} is read.}
+\label{fig:proto-chain}
+\end{figure}
+
+In our \code{workerd} V8 ablation, switching from \code{class extends Error} to this prototype-linked representation cut schema rejection latency from $\approx 1{,}600\text{ ns}$ to \textbf{65.6\,ns} and typed error latency from $\approx 1{,}800\text{ ns}$ to \textbf{87.6\,ns}---an $18.0\times$--$31.6\times$ speedup on error paths alone.
+
+\begin{remark}[Honest Trade-Off: Deferred Stack Location]
+If a caller reads \code{err.stack} inside an outer catch block rather than at the error construction site, the lazy getter captures the stack at the \emph{read} site rather than the \emph{allocation} site. For production Workers returning HTTP~400/404 responses on typed failures this trade-off is invisible; for defects (\code{Effect.die} / uncaught throws), AlloyKit never wraps the thrown \code{Error}, preserving full native allocation-site stack traces.
+\end{remark}
+
+% =============================================================================
 \section{Heritage-Aware and Yieldability-Safe Dead-Code Pruning}
 \label{sec:pruning}
+% =============================================================================
 
-Lowering call sites alone does not shrink a bundle if the module still contains top-level \code{Schema.Struct(...)}, \code{Layer.succeed(...)}, or \code{import \{ Effect, Schema \} from "effect"} declarations. Bundlers conservatively retain module-level combinator calls because they cannot prove purity. \code{packages/alloykit-core/src/pruning.ts} therefore runs an iterative fixpoint pruner (up to 16 passes) that deletes unreferenced non-exported bindings from \code{ctx.prunableBindings} and strips unused value imports from \code{effect}, \code{effect/*}, and specialized cross-file modules.
+Compiling call sites into zero-\code{eval} validators does not by itself shrink bundles or cold-boot latency. A module still contains \code{const OrderInput = Schema.Struct(...)}, \code{const PolicyLive = Layer.succeed(...)}, and \code{import \{ Effect, Schema \} from "effect"}. Bundlers such as esbuild, Rollup/Rolldown, and Bun cannot delete \code{Schema.Struct(...)} because arbitrary function calls might have side effects, so they retain Effect Schema's entire combinator graph in the output bundle.
 
-Testing this pruner against real Effect v4 repositories uncovered two subtle soundness bugs that we subsequently formalized and closed:
+\subsection{Iterative Fixpoint Pruner (\code{pruning.ts})}
 
-\subsection{Bug 1: TypeScript's \code{ExpressionWithTypeArguments} Heritage Trap}
-In TypeScript's compiler API, \code{ts.isTypeNode(node)} returns \code{true} for \code{ts.ExpressionWithTypeArguments}---the AST node representing the \code{extends} clause of a class declaration such as:
-\begin{lstlisting}
-class NotFound extends Data.TaggedError("NotFound")<{ readonly id: string }> {}
-\end{lstlisting}
-A naive identifier collector that short-circuits on \code{if (ts.isTypeNode(n)) return;} skips \code{Data.TaggedError("NotFound")}, concludes that \code{Data} is unreferenced, and deletes \code{import \{ Data \} from "effect"}---causing a runtime \code{ReferenceError} whenever a fallback site keeps the class alive. Both \code{pruning.ts} and \code{eval-slice.ts} now explicitly visit \code{n.expression} whenever \code{ts.isExpressionWithTypeArguments(n)} holds, \emph{before} skipping type nodes.
-
-\subsection{Bug 2: Effect v4 \code{Data.TaggedError} Yieldability Escape}
-In Effect v4, \code{Data.TaggedError} subclasses implement \code{Symbol.iterator}, making error instances directly yieldable inside native \code{Effect.gen} bodies (e.g., \code{yield* new NotFound(...)}). Replacing a \code{Data.TaggedError} declaration with our lightweight \code{\_taggedError} factory removes \code{[Symbol.iterator]}. When we ran AlloyKit on the real open-source Effect v4 libraries \code{effetch} and \code{effect-machine}, modules with partial compilation crashed whenever a surviving native \code{Effect.gen} yielded an error class that had been lowered.
-
-We enforce a strict three-part soundness gate (\code{canLowerTaggedErrors} in \code{transform.ts}): a \code{Data.TaggedError} class is lowered \emph{only} when:
-\begin{enumerate}[leftmargin=1.6em,itemsep=1pt]
-  \item the class is non-exported and the module does not use structural \code{Equal.equals};
-  \item \code{fallbackCount === 0 \&\& compiledCount > 0}; and
-  \item a \emph{post-pruning} TypeScript AST pass confirms that zero live references to native \code{Effect} remain anywhere in the transformed module.
+\code{packages/alloykit-core/src/pruning.ts} implements \code{pruneDeadCode(source, fileName, \{ prunableModules, prunableBindings \})}, an iterative fixpoint loop (bounded at 16 passes) that converges when a pass produces zero edits:
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Dead pure declarations:} For every non-exported top-level \code{var}/\code{let}/\code{const}, \code{class}, or \code{function} statement whose declared binding names are \emph{all} members of \code{prunableBindings} (populated only with declarations statically proved pure by the adapter, such as \code{Schema.Struct}, \code{Layer.succeed}, and \code{Context.Service}), collect all value-position identifier references outside that statement. If none of the declared names are referenced, mark the statement dead.
+  \item \textbf{Unused library imports:} Collect all live value references excluding \code{deadStmts}. For each \code{import} declaration whose module specifier satisfies \code{prunableModules(spec)} (e.g., \code{"effect"}, \code{"effect/*"}, or a specialized relative service module), strip unreferenced value specifiers while preserving type-only specifiers (\code{el.isTypeOnly}), deleting the entire \code{import} statement once no value or type bindings remain.
 \end{enumerate}
 
+Iterating to fixpoint is essential because deleting \code{const OrderInput = Schema.Struct(\{ tier: TierSchema \})} makes \code{TierSchema} unreferenced on pass~2, which in turn makes \code{import \{ Schema \} from "effect"} unreferenced on pass~3.
+
+Testing this pruner against 30 upstream \code{Effect-TS/effect@4.2.1} suites and three unmodified third-party Effect~v4 repositories uncovered two subtle soundness bugs that we diagnosed, fixed, and model-checked in Spock.
+
+\subsection{Soundness Bug 1: TypeScript's \code{ExpressionWithTypeArguments} Heritage Trap}
+
+In TypeScript's compiler API, a class \code{extends} clause with generic type arguments---ubiquitous in Effect~v4---parses as an \code{ExpressionWithTypeArguments} node:
+\begin{lstlisting}
+class LimitExceeded extends Data.TaggedError("LimitExceeded")<{
+  readonly amount: number;
+  readonly limit: number;
+}> {}
+\end{lstlisting}
+Counterintuitively, \code{ts.isTypeNode(node)} returns \code{true} for \code{ts.ExpressionWithTypeArguments}! A standard TypeScript AST identifier collector that skips type annotations via \code{if (ts.isTypeNode(n)) return;} skips the entire \code{extends} clause, fails to see the runtime value reference to \code{Data}, and deletes \code{import \{ Data \} from "effect"}. Whenever a fallback site keeps the class alive, the resulting module crashes immediately with \code{ReferenceError: Data is not defined}.
+
+\paragraph{Fix.} Both \code{collectReferencedIdentifiers} in \code{pruning.ts} and \code{collectFreeIdentifiers} in \code{eval-slice.ts} explicitly check \code{ts.isExpressionWithTypeArguments(n)} \emph{before} \code{ts.isTypeNode(n)}, recursively visiting \code{n.expression} while still ignoring \code{n.typeArguments}.
+
+\subsection{Soundness Bug 2: Effect~v4 \code{Data.TaggedError} Yieldability Escape}
+
+In Effect~v4, classes constructed with \code{Data.TaggedError("Tag")} inherit a \code{[Symbol.iterator]} implementation from Effect's \code{YieldableError} prototype. This allows user code inside native \code{Effect.gen} generators to fail directly by yielding an error instance without calling \code{Effect.fail}:
+\begin{lstlisting}
+const program = Effect.gen(function* () {
+  if (bad) return yield* new LimitExceeded({ amount: 999, limit: 100 });
+});
+\end{lstlisting}
+Lowering \code{Data.TaggedError} to our lightweight \code{\_\_ak\_taggedError} factory (\S\ref{sec:lazystack}) strips \code{[Symbol.iterator]} to keep the error prototype tiny and dependency-free. When we ran \code{@alloykit/effect} across the real open-source Effect~v4 libraries \code{effetch} and \code{effect-machine}, partially compiled modules---where one helper compiled while another function stayed on native \code{Effect.gen}---crashed with \code{TypeError: object is not iterable} when native \code{Effect.gen} executed \code{yield* new MyError(...)}.
+
+\paragraph{Fix: Three-Part Post-Pruning Yieldability Gate.}
+\code{transform.ts} guards \code{Data.TaggedError} lowering with a strict three-condition gate (\code{canLowerTaggedErrors}):
+\begin{invariant}[Yieldability-Safe \code{TaggedError} Lowering]
+\label{inv:yieldability}
+A \code{class E extends Data.TaggedError(tag)<...>} declaration is rewritten to \code{extends \_\_ak\_taggedError(tag)} \emph{if and only if}:
+\begin{enumerate}[leftmargin=1.6em,itemsep=1pt]
+  \item \code{E} is non-exported (so external modules cannot yield instances of \code{E} inside native \code{Effect.gen}) and the module does not use structural \code{Equal.equals};
+  \item \code{fallbackCount === 0 \&\& compiledCount > 0} (no call site in the module fell back to native \code{Effect}); and
+  \item a \emph{post-pruning} TypeScript AST pass confirms that zero live value references to native \code{Effect} remain anywhere in the transformed module.
+\end{enumerate}
+\end{invariant}
+
+Checking condition~(3) \emph{after} fixpoint pruning handles modules that declare standalone exported \code{Effect} values or pass \code{Effect} values to third-party combinators even when every locally analyzed site succeeded: if any native \code{Effect} reference survives, \code{Data.TaggedError} remains untouched and 100\% yieldable.
+
+% =============================================================================
 \section{Mechanized Proofs and Bounded Model Checking}
 \label{sec:formal}
+% =============================================================================
 
-We verify the core optimizations and pruning guards using two complementary formal methods in the repository:
+We back both the schema lowering optimizations and the AST pruning guards with two complementary formal artifacts checked automatically in the repository.
 
-\subsection{Lean 4.36.0 Mechanization (\code{formal/AlloyKit/SchemaElision.lean})}
-All proofs check with zero \code{sorry} via \code{lake build}:
+\subsection{Lean~4.36.0 Mechanization (\code{formal/AlloyKit/SchemaElision.lean})}
+
+\code{formal/AlloyKit/SchemaElision.lean} (153 lines, zero \code{sorry}, building cleanly under \code{lake build} on Lean~4.36.0) formalizes the core JavaScript value domain (\code{Val}: \code{str}, \code{num}, \code{bool}, \code{null}, \code{undef}, \code{arr}, \code{obj}), the core Schema~v4 AST (\code{CoreSchema}), key lookup (\code{hasKey}, \code{lookupKey} returning \code{Val.undef} on missing keys---matching JavaScript semantics), reference field checking (\code{checkFieldRef}), and optimized field checking (\code{checkFieldOpt}) that elides \code{hasKey} whenever \code{rejectsUndefined s = true}. Three theorems are mechanized:
+
 \begin{theorem}[\code{rejectsUndefined\_sound}]
-For every core Schema AST \(s\), if \(\mathsf{rejectsUndefined}(s) = \mathsf{true}\), then \(\mathsf{checkRef}(s, \kw{undef}) = \mathsf{false}\).
+For every schema $s : \mathsf{CoreSchema}$,
+\[
+\mathsf{rejectsUndefined}(s) = \mathsf{true} \implies \mathsf{checkRef}(s, \kw{Val.undef}) = \mathsf{false}.
+\]
 \end{theorem}
+\noindent\emph{Proof structure.} By structural induction on \code{CoreSchema} (using mutual recursion over union branch lists \code{List CoreSchema}); primitive, struct, array, and non-undefined literal cases discharge directly by definition, while the \code{Union} case applies the list induction hypothesis to every branch via \code{Bool.and\_eq\_true}.
 
 \begin{theorem}[\code{key\_check\_elision\_sound}]
-For every object field map \(o\), property key \(k\), and schema \(s\), the optimized check \(\mathsf{checkFieldOpt}(o, k, s)\) (which omits \(\mathsf{hasKey}(o, k)\) whenever \(\mathsf{rejectsUndefined}(s) = \mathsf{true}\)) is identical to \(\mathsf{hasKey}(o, k) \land \mathsf{checkRef}(s, \mathsf{lookupKey}(o, k))\).
+For every object field map $o$, property key $k$, and schema $s$,
+\[
+\mathsf{checkFieldOpt}(o, k, s) = \mathsf{checkFieldRef}(o, k, s),
+\]
+where $\mathsf{checkFieldRef}(o, k, s) \triangleq \mathsf{hasKey}(o, k) \land \mathsf{checkRef}(s, \mathsf{lookupKey}(o, k))$ and $\mathsf{checkFieldOpt}$ omits $\mathsf{hasKey}(o, k)$ whenever $\mathsf{rejectsUndefined}(s) = \mathsf{true}$.
 \end{theorem}
+\noindent\emph{Proof structure.} Case split on $\mathsf{rejectsUndefined}(s)$ and $\mathsf{hasKey}(o, k)$. When $\mathsf{rejectsUndefined}(s) = \mathsf{false}$, both sides are definitionally identical. When $\mathsf{hasKey}(o, k) = \mathsf{true}$, $\mathsf{true} \land b = b$. When $\mathsf{hasKey}(o, k) = \mathsf{false}$, lemma \code{lookupKey\_of\_not\_hasKey} proves $\mathsf{lookupKey}(o, k) = \kw{Val.undef}$, and \code{rejectsUndefined\_sound} proves $\mathsf{checkRef}(s, \kw{Val.undef}) = \mathsf{false}$, so both sides evaluate to \code{false}.
 
 \begin{theorem}[\code{discriminated\_union\_hints\_sound}]
-If \(\mathsf{lookupKey}(o, d) = \kw{str}(t)\), then validating the full branch schema \(\kw{struct}((d, \kw{litStr}(t)) :: r)\) against \(\kw{obj}(o)\) is identical to validating only the remaining fields \(\mathsf{checkFieldsRef}(o, r)\), justifying \code{ObjectEmitHints}.
+For every object map $o$, discriminator key $d$, literal tag $t$, and remaining struct fields $r$, if $\mathsf{lookupKey}(o, d) = \kw{Val.str}(t)$ (established by the outer \code{switch (v[d])}), then
+\[
+\mathsf{checkRef}(\kw{struct}((d, \kw{litStr}(t)) :: r),\; \kw{Val.obj}(o)) = \mathsf{checkFieldsRef}(o, r).
+\]
 \end{theorem}
+\noindent\emph{Proof structure.} By lemma \code{hasKey\_of\_lookupKey\_str}, $\mathsf{lookupKey}(o, d) = \kw{Val.str}(t)$ implies $\mathsf{hasKey}(o, d) = \mathsf{true}$ (since missing keys yield \code{Val.undef} $\neq \kw{Val.str}(t)$). Unfolding \code{checkRef} on the head field $(d, \kw{litStr}(t))$ therefore reduces the outer object check and discriminator check identically to \code{true}, justifying both \code{skipObjectCheck: true} and \code{knownDisc} in \code{ObjectEmitHints}.
 
 \subsection{Spock Bounded Model Checking}
-Two Spock state-machine specifications verify the exact pruning invariants and reproduce both historical bugs as counterexample models (all 17 models in \code{specs/} pass in $0.07\,\text{s}$):
-\begin{itemize}[leftmargin=1.6em,itemsep=1pt]
-  \item \code{specs/pruning\_heritage\_soundness.spock}: verifies \code{never\_prune\_live\_heritage}, \code{never\_prune\_live\_fallback}, and \code{dead\_imports\_stripped} under \code{fixed}, and reproduces \code{heritage\_skip\_bug} when \code{VISIT\_HERITAGE\_EXPR = false}.
-  \item \code{specs/tagged\_error\_yieldability.spock}: verifies \code{no\_yield\_crash} and \code{lowers\_when\_fully\_erased\_private} under \code{fixed}, and reproduces \code{surviving\_native\_effect\_bug} when the post-pruning native-\code{Effect} check is disabled.
-\end{itemize}
 
+Two Spock finite-state specifications in \code{specs/} verify the exact pruning invariants and prove non-vacuity by reproducing both historical bugs as failing counterexample models (part of AlloyKit's 19/19 Spock model suite executing in $<0.1\text{ s}$):
+
+\begin{table}[tbp]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}p{4.3cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Specification} & \textbf{Models (Pass / Neg.)} & \textbf{Verified Invariants} & \textbf{Bug Reproduced on Negative Model} \\
+\midrule
+\code{pruning\_heritage\_soundness.spock} & \code{fixed}, \code{heritage\_skip\_bug} & \code{never\_prune\_live\_heritage}, \code{never\_prune\_live\_fallback}, \code{dead\_imports\_stripped} & Setting \code{VISIT\_HERITAGE\_EXPR = false} strips \code{Data} import used in \code{extends Data.TaggedError(...)} \\[3pt]
+\code{tagged\_error\_yieldability.spock} & \code{fixed}, \code{surviving\_native\_effect\_bug} & \code{no\_yield\_crash}, \code{lowers\_when\_fully\_erased\_private} & Disabling post-pruning native-\code{Effect} check lowers \code{Data.TaggedError} while native \code{Effect.gen} survives \\
+\bottomrule
+\end{tabularx}
+\caption{Spock finite-state verification of AlloyKit's pruning and yieldability invariants. Both negative models fail the exact safety invariant with minimal counterexample traces.}
+\label{tab:spock-schema}
+\end{table}
+
+% =============================================================================
 \section{Empirical Evaluation}
 \label{sec:eval}
+% =============================================================================
 
-We evaluate the full Worker application (\code{bench/effect-worker-app.ts}, exercising discriminated-union Effect Schema v4 decoding, string/number refinements, typed errors, and Effect Layers) across Cloudflare \code{workerd} V8, Node v26.14.0 V8, and Bun 1.4.5 JSC (\code{bench/results/multi-runtime.json}).
+We evaluate AlloyKit's zero-\code{eval} schema compiler, lazy-stack error ABI, and fixpoint pruner on the realistic Effect~4.2.1 Worker application (\code{bench/effect-worker-app.ts}) across three production JavaScript runtimes: Cloudflare \code{workerd} (V8), Node~v26.14.0 (V8), and Bun~1.4.5 (JavaScriptCore). All measurements come directly from \code{bench/results/multi-runtime.json}.
 
-\begin{table}[t]
+\subsection{Bundle Size, Latency, Memory, and Cold Boot}
+
+Table~\ref{tab:schema-eval} reports all five core engineering metrics across all three runtimes, and Figures~\ref{fig:schema-latency-chart}--\ref{fig:schema-footprint-chart} visualize the latency speedups and isolate footprint reductions.
+
+\begin{table}[tbp]
 \centering
-\caption{Zero-\code{eval} Schema, Error ABI, and Bundle Metrics across Runtimes (\code{bench/results/multi-runtime.json}).}
-\label{tab:schema-eval}
 \footnotesize
 \begin{tabular}{@{}lrrr@{}}
 \toprule
-\textbf{Metric} & \textbf{Native Effect v4.2.1} & \textbf{AlloyKit Compiled} & \textbf{Improvement} \\
+\textbf{Metric (\code{bench/results/multi-runtime.json})} & \textbf{Native Effect~4.2.1} & \textbf{AlloyKit Compiled} & \textbf{Improvement} \\
 \midrule
-Minified bundle (zero \code{eval}, \code{effect} stripped) & 367.4\,KB & 5.67\,KB & \textbf{64.8$\times$ smaller} \\
+Minified bundle (zero \code{eval}, \code{effect} 100\% stripped) & 367.4\,KB & 5.67\,KB & \textbf{64.8$\times$ smaller} \\
 Gzipped bundle & 122.2\,KB & 1.57\,KB & \textbf{78.0$\times$ smaller} \\
 \midrule
 \code{workerd} V8 --- Schema reject latency & 14,778.2\,ns & 65.6\,ns & \textbf{225.3$\times$ faster} \\
-\code{workerd} V8 --- Typed error latency & 16,245.7\,ns & 87.6\,ns & \textbf{185.5$\times$ faster} \\
+\code{workerd} V8 --- Typed error latency (\code{Data.TaggedError}) & 16,245.7\,ns & 87.6\,ns & \textbf{185.5$\times$ faster} \\
 \code{workerd} V8 --- Valid request (\code{ManagedRuntime}) & 3,641.3\,ns & 33.5\,ns & \textbf{108.7$\times$ faster} \\
-\code{workerd} V8 --- Cold heap $\Delta$ / RSS $\Delta$ per isolate & 1,985\,KB / 5,746\,KB & 19.5\,KB / 16.0\,KB & \textbf{101.8$\times$ / 359.1$\times$} \\
-\code{workerd} V8 --- Cold boot $\Delta$ per isolate & 27.41\,ms & 0.88\,ms & \textbf{31.1$\times$ faster} \\
+\code{workerd} V8 --- Valid request (\code{Effect.provide}) & 10,902.2\,ns & 51.6\,ns & \textbf{211.3$\times$ faster} \\
+\code{workerd} V8 --- Cold V8 heap $\Delta$ per isolate & 1,984.5\,KB & 19.5\,KB & \textbf{101.8$\times$ smaller} \\
+\code{workerd} V8 --- OS RSS $\Delta$ per isolate (20-iso avg.) & 5,746\,KB & 16\,KB & \textbf{359.1$\times$ smaller} \\
+\code{workerd} V8 --- Cold isolate boot $\Delta$ & 27.41\,ms & 0.88\,ms & \textbf{31.1$\times$ faster} \\
 \midrule
-Node v26.14.0 V8 --- Schema reject / Typed error & 12,897\,ns / 18,934\,ns & 100.2\,ns / 137.1\,ns & \textbf{128.7$\times$ / 138.1$\times$} \\
-Bun 1.4.5 JSC --- Schema reject / Typed error & 11,986\,ns / 13,244\,ns & 261.5\,ns / 539.3\,ns & \textbf{45.8$\times$ / 24.6$\times$} \\
+Node~v26.14.0 V8 --- Schema reject latency & 12,897.4\,ns & 100.2\,ns & \textbf{128.7$\times$ faster} \\
+Node~v26.14.0 V8 --- Typed error latency & 18,933.7\,ns & 137.1\,ns & \textbf{138.1$\times$ faster} \\
+Node~v26.14.0 V8 --- Valid (\code{ManagedRuntime} / \code{provide}) & 3,650 / 15,649\,ns & 67.1 / 111.3\,ns & \textbf{54.4$\times$ / 140.6$\times$} \\
+Node~v26.14.0 V8 --- Cold boot time & 28.1\,ms & 0.24\,ms & \textbf{117.1$\times$ faster} \\
+\midrule
+Bun~1.4.5 JSC --- Schema reject latency & 11,986.2\,ns & 261.5\,ns & \textbf{45.8$\times$ faster} \\
+Bun~1.4.5 JSC --- Typed error latency & 13,244.0\,ns & 539.3\,ns & \textbf{24.6$\times$ faster} \\
+Bun~1.4.5 JSC --- Valid (\code{ManagedRuntime} / \code{provide}) & 3,260 / 17,346\,ns & 159.8 / 237.3\,ns & \textbf{20.4$\times$ / 73.1$\times$} \\
+Bun~1.4.5 JSC --- Cold boot time & 28.6\,ms & 0.81\,ms & \textbf{35.3$\times$ faster} \\
 \bottomrule
 \end{tabular}
+\caption{Five-metric evaluation of zero-\code{eval} schema compilation, lazy-stack errors, and fixpoint pruning across Cloudflare \code{workerd} V8, Node~v26.14.0 V8, and Bun~1.4.5 JSC.}
+\label{tab:schema-eval}
 \end{table}
 
-\paragraph{Differential \& Real-Library Correctness.}
-Across 250 adversarial fuzz payloads (missing keys, \code{null}, \code{undefined}, \code{NaN}, arrays, wrong discriminators, boundary string/number refinements), compiled and native Effect Schema outputs match 100\%. Against 30 upstream \code{Effect-TS/effect@4.2.1} suites (including \code{Schema.test.ts}, \code{ToCodec.test.ts}, \code{HttpApiSchema.test.ts}), 1,379/1,379 tests pass with 0 regressions; across three third-party Effect v4 libraries (\code{effect-machine}, \code{effetch}, \code{effect-local}), 2,754/2,754 tests pass with 0 regressions.
+\begin{figure}[tbp]
+\centering
+\begin{subfigure}[t]{0.49\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar,
+  width=\linewidth,
+  height=5.6cm,
+  bar width=7.5pt,
+  ylabel={Speedup ($\times$, higher is better)},
+  ylabel style={font=\scriptsize},
+  xtick=data,
+  xticklabels={Schema\\Reject, Typed\\Error, Valid\\(MRT), Valid\\(Provide)},
+  xticklabel style={font=\scriptsize,align=center},
+  yticklabel style={font=\scriptsize},
+  ymin=0, ymax=290,
+  nodes near coords,
+  nodes near coords style={font=\tiny,rotate=90,anchor=west},
+  legend style={at={(0.5,1.03)},anchor=south,legend columns=3,font=\scriptsize,draw=coderule},
+  ymajorgrids=true,
+  grid style={dashed,coderule}
+]
+\addplot[fill=accent,draw=accent] coordinates {(1,225.3) (2,185.5) (3,108.7) (4,211.3)};
+\addplot[fill=navy,draw=navy] coordinates {(1,128.7) (2,138.1) (3,54.4) (4,140.6)};
+\addplot[fill=amber,draw=amber] coordinates {(1,45.8) (2,24.6) (3,20.4) (4,73.1)};
+\legend{\code{workerd} V8, Node V8, Bun JSC}
+\end{axis}
+\end{tikzpicture}
+\caption{Per-request latency speedups across runtimes.}
+\label{fig:schema-latency-chart}
+\end{subfigure}
+\hfill
+\begin{subfigure}[t]{0.49\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar,
+  width=\linewidth,
+  height=5.6cm,
+  bar width=14pt,
+  ylabel={Reduction factor ($\times$, higher is better)},
+  ylabel style={font=\scriptsize},
+  xtick=data,
+  xticklabels={Bundle\\(Min), Bundle\\(Gzip), Cold\\Heap $\Delta$, Isolate\\RSS $\Delta$, Cold\\Boot $\Delta$},
+  xticklabel style={font=\scriptsize,align=center},
+  yticklabel style={font=\scriptsize},
+  ymin=0, ymax=415,
+  nodes near coords,
+  nodes near coords style={font=\scriptsize},
+  ymajorgrids=true,
+  grid style={dashed,coderule}
+]
+\addplot[fill=emerald,draw=emerald] coordinates {(1,64.8) (2,78.0) (3,101.8) (4,359.1) (5,31.1)};
+\end{axis}
+\end{tikzpicture}
+\caption{Bundle, memory, and cold-boot gains (\code{workerd}).}
+\label{fig:schema-footprint-chart}
+\end{subfigure}
+\caption{Empirical impact of zero-\code{eval} schema compilation, lazy-stack error ABI, and fixpoint pruning (\code{bench/results/multi-runtime.json}).}
+\label{fig:schema-charts}
+\end{figure}
 
-\section{Related Work and Conclusion}
-Runtime JIT validators such as Ajv~\cite{ajv} and TypeBox JIT achieve high throughput by generating JS strings with \code{new Function}, which fails under Workers CSP and ships the compiler itself inside the bundle. TypeScript-type-driven transformers such as Typia~\cite{typia} compile static TS interfaces at build time but do not inspect runtime-composed Effect Schema v4 ASTs or fuse with algebraic effect channels. Prepack~\cite{prepack} attempted general-purpose JS partial evaluation without domain-specific capability boundaries, struggling with heap aliasing and error semantics. AlloyKit shows that scoping build-time evaluation strictly to closed pure schema slices---paired with mechanized check elision, lazy-stack errors, and yieldability-safe AST pruning---delivers $>200\times$ edge-isolate validation speedups and $78\times$ smaller bundles with zero \code{eval} and formal soundness guarantees.
+\subsection{Performance Analysis: V8 vs.\ JSC and Error-Path Symmetry}
 
-\begin{thebibliography}{9}
-\bibitem{ajv} E. Poberezkin. \emph{Ajv: Another JSON Schema Validator}. \url{https://ajv.js.org}, 2024.
-\bibitem{typia} J. Samchon. \emph{Typia: Super-fast Runtime Validator via TypeScript Compiler API}. \url{https://typia.io}, 2024.
-\bibitem{prepack} Facebook Open Source. \emph{Prepack: A Partial Evaluator for JavaScript}. \url{https://prepack.io}, 2017.
+Three empirical findings stand out from Table~\ref{tab:schema-eval}:
+\begin{itemize}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Error paths approach happy-path speed:} On \code{workerd} V8, schema rejection ($65.6\text{ ns}$) and typed errors ($87.6\text{ ns}$) now sit within $2.0\times$--$2.6\times$ of valid \code{ManagedRuntime} execution ($33.5\text{ ns}$). Before the lazy-stack prototype ABI, rejections lagged valid requests by $>30\times$.
+  \item \textbf{V8 rewards monomorphic codegen more strongly than JSC:} \code{workerd} V8 ($225.3\times$) and Node V8 ($128.7\times$) achieve higher speedups than Bun JSC ($45.8\times$). Profiling shows JSC's \code{Object.create(proto)} allocation for \code{\_makeParseError} and \code{\_taggedError} is proportionally slower relative to V8's fast-path boilerplate \code{Map} allocation ($261.5\text{ ns}$ vs.\ $65.6\text{ ns}$), while native JSC also executes Effect~v4 slightly faster than V8 on rejection ($11{,}986\text{ ns}$ vs.\ $14{,}778\text{ ns}$).
+  \item \textbf{Isolate memory density:} Because fixpoint pruning removes 100\% of \code{effect} and \code{Schema} combinators, OS RSS per \code{workerd} isolate drops $359.1\times$ ($5{,}746 \to 16\text{ KB}$) and cold V8 heap drops $101.8\times$ ($1{,}984.5 \to 19.5\text{ KB}$), directly multiplying multi-tenant Worker density per host.
+\end{itemize}
+
+\subsection{Differential Fuzzing and Upstream Oracle Verification}
+
+Correctness is verified across three independent layers with zero regressions:
+\begin{itemize}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Adversarial schema fuzzing (\code{test/equivalence.test.ts}):} 250 adversarial payloads---covering missing required keys, explicit \code{undefined}, \code{null}, \code{NaN}, \code{Infinity}, arrays passed where objects are expected, wrong discriminators, boundary string lengths, and negative/zero numeric refinements---produce 100\% matching outcomes between native Effect Schema~v4 and compiled output.
+  \item \textbf{Upstream \code{Effect-TS/effect@4.2.1} suites:} 1{,}379/1{,}379 tests pass across 30 upstream suites, including \code{Schema.test.ts}, \code{ToCodec.test.ts}, and \code{HttpApiSchema.test.ts} (which verified build-time slice fallback on schemas carrying runtime encodings).
+  \item \textbf{Unmodified third-party Effect~v4 libraries:} 2{,}754/2{,}754 tests pass across \code{effect-machine} (1{,}955), \code{effetch} (744), and \code{effect-local} (55), totaling 5{,}537 zero-regression checks alongside the 1{,}404 local Effect assertions.
+\end{itemize}
+
+% =============================================================================
+\section{Limitations and Related Work}
+\label{sec:related}
+% =============================================================================
+
+\subsection{Honest Scope Boundaries}
+
+AlloyKit's schema compiler intentionally prioritizes soundness over maximal syntactic coverage, falling back automatically to native Effect Schema~v4 on five unsupported constructs:
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Bidirectional encodings (\code{ast.encoding}):} Schemas that transform values during decoding (e.g., \code{Schema.NumberFromString}, \code{Schema.DateFromString}, or custom \code{decode}/\code{encode} codecs) fall back cleanly.
+  \item \textbf{Dynamic record schemas (\code{indexSignatures}) and mixed tuple-plus-rest arrays:} Currently rejected with \code{AlloyEffectUnsupportedError}; homogenous arrays and fixed-length tuples compile directly.
+  \item \textbf{Recursive schemas (\code{Schema.suspend}) and custom function filters:} Unrecognized \code{\_tag} values or non-standard check IDs fall back rather than risking unsoundness.
+  \item \textbf{Runtime-parameterized schemas:} Schemas constructed dynamically from request arguments cannot be sliced into a closed build-time module and remain on native Effect Schema.
+  \item \textbf{Error message structure:} Compiled \code{\_makeParseError} emits a compact \code{\{ \_tag: "SchemaError", path, message \}} object rather than Effect Schema's full nested \code{Issue} formatter tree; applications that inspect deep \code{Issue} AST nodes rather than \code{\_tag}/\code{message} should retain native decoding at those boundaries.
+\end{enumerate}
+
+\subsection{Comparison with Existing Systems}
+
+\begin{table}[tbp]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabularx}{\textwidth}{@{}lcccc>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{System} & \shortstack{\textbf{Zero}\\\textbf{\code{eval}}} & \shortstack{\textbf{Runtime}\\\textbf{Schemas}} & \shortstack{\textbf{Effect}\\\textbf{Fusion}} & \shortstack{\textbf{Formal}\\\textbf{Proofs}} & \textbf{Primary Mechanism \& Limitation} \\
+\midrule
+Ajv~\cite{ajv} & No & Yes & No & No & Runtime \code{new Function} JIT; blocked by Workers CSP; ships compiler in bundle. \\[2pt]
+TypeBox JIT~\cite{typebox} & No & Yes & No & No & Runtime \code{new Function} compilation; falls back to slow interpreter under CSP. \\[2pt]
+Typia~\cite{typia} & Yes & No (TS types) & No & No & TS compiler plugin reading static types; cannot compile runtime-composed Effect Schema~v4 ASTs or fuse with Effect channels. \\[2pt]
+Valibot~\cite{valibot} & Yes & Yes & No & No & Modular tree-shakable interpreter; still interprets combinator closures per request. \\[2pt]
+Prepack~\cite{prepack} & Yes & Partial & No & No & General-purpose JS partial evaluator; fragile on heap aliasing and V8 error semantics. \\[2pt]
+\textbf{AlloyKit} & \textbf{Yes} & \textbf{Yes} & \textbf{Yes} & \textbf{Lean~4 + Spock} & Closed-slice build-time staging + \code{rejectsUndefined} + lazy-stack ABI + yieldability-safe pruner. \\
+\bottomrule
+\end{tabularx}
+\caption{Mechanism-by-mechanism comparison against existing JavaScript/TypeScript schema validators and partial evaluators.}
+\label{tab:related-schema}
+\end{table}
+
+As Table~\ref{tab:related-schema} summarizes, Ajv~\cite{ajv} and TypeBox~\cite{typebox} rely on runtime \code{new Function} generation that fails under Workers CSP. Typia~\cite{typia} achieves zero-\code{eval} AOT speed by inspecting static TypeScript interfaces, but cannot compile runtime-composed Effect Schema~v4 combinators or lower directly into an algebraic effect calling convention. Valibot~\cite{valibot} shrinks bundles via modular combinators yet remains an interpreter at request time. General-purpose JavaScript partial evaluators like Prepack~\cite{prepack} and whole-program optimizers like Closure Compiler~\cite{closure} lack domain knowledge of Schema ASTs, Effect's 3-channel ABI, and \code{Data.TaggedError} yieldability. AlloyKit bridges this gap by confining build-time evaluation strictly to closed schema slices and pairing codegen with mechanized check elision, lazy-stack error prototypes, and yieldability-safe AST pruning.
+
+% =============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+% =============================================================================
+
+High-performance declarative validation in CSP-locked edge isolates requires solving three coupled systems problems simultaneously: eliminating runtime \code{eval} through closed-slice build-time partial evaluation, eliminating V8's $18\times$--$31\times$ eager stack-trace cliff through a lazy-stack prototype-linked error ABI, and eliminating dead combinator bloat through heritage-aware, yieldability-safe fixpoint pruning. Backed by zero-\code{sorry} Lean~4.36.0 proofs (\code{SchemaElision.lean}), Spock counterexample models, and 5{,}537 zero-regression differential checks, AlloyKit cuts Cloudflare \code{workerd} schema rejection latency by $225.3\times$ (to $65.6\text{ ns}$), typed errors by $185.5\times$ (to $87.6\text{ ns}$), and gzipped bundle size by $78.0\times$ (to $1.57\text{ KB}$)---without requiring developers to change a single line of Effect Schema~v4 code.
+
+\clearpage
+\begin{thebibliography}{99}
+\small
+\setlength{\itemsep}{1pt}
+\setlength{\parskip}{0pt}
+
+\bibitem{ajv}
+Evgeny Poberezkin.
+\newblock \emph{Ajv: Another JSON Schema Validator}.
+\newblock \url{https://ajv.js.org}, 2024.
+
+\bibitem{closure}
+Michael Bolin.
+\newblock \emph{Closure: The Definitive Guide}.
+\newblock O'Reilly Media, 2010.
+
+\bibitem{demoura2021lean4}
+Leonardo de Moura and Sebastian Ullrich.
+\newblock The Lean 4 theorem prover and programming language.
+\newblock In \emph{Proc.\ CADE-28}, LNCS 12699, pp.\ 625--635. Springer, 2021.
+
+\bibitem{effectts}
+Effect-TS Contributors.
+\newblock Effect: The missing standard library for TypeScript (v4.2.1).
+\newblock \url{https://effect.website}, 2026.
+
+\bibitem{futamura1971}
+Yoshihiko Futamura.
+\newblock Partial evaluation of computation process---An approach to a compiler-compiler.
+\newblock \emph{Higher-Order and Symbolic Computation}, 12(4):381--391, 1999. (Originally published 1971.)
+
+\bibitem{jones1993pe}
+Neil D. Jones, Carsten K. Gomard, and Peter Sestoft.
+\newblock \emph{Partial Evaluation and Automatic Program Generation}.
+\newblock Prentice Hall, 1993.
+
+\bibitem{ostera2026effectlowering}
+Leandro Ostera.
+\newblock Capability-guided bundle-time lowering of algebraic effects in TypeScript.
+\newblock Technical Report, Cloudflare, December 2026.
+
+\bibitem{prepack}
+Facebook Open Source.
+\newblock Prepack: A partial evaluator for JavaScript.
+\newblock \url{https://prepack.io}, 2017.
+
+\bibitem{rompf2010lms}
+Tiark Rompf and Martin Odersky.
+\newblock Lightweight modular staging: A pragmatic approach to runtime code generation and compiled DSLs.
+\newblock In \emph{Proc.\ GPCE}, pp.\ 127--136. ACM, 2010.
+
+\bibitem{typebox}
+Sinclair.
+\newblock \emph{TypeBox: JSON Schema Type Builder with Static Type Resolution for TypeScript}.
+\newblock \url{https://github.com/sinclairzx81/typebox}, 2024.
+
+\bibitem{typia}
+Jeongho Nam (Samchon).
+\newblock \emph{Typia: Super-fast Runtime Validator via TypeScript Compiler API}.
+\newblock \url{https://typia.io}, 2024.
+
+\bibitem{valibot}
+Fabian Hiller.
+\newblock \emph{Valibot: The Modular and Type Safe Schema Library for Structural Data}.
+\newblock \url{https://valibot.dev}, 2024.
+
 \end{thebibliography}
 
 \end{document}

@@ -1,0 +1,85 @@
+export interface ResearchPaper {
+  readonly id: string;
+  readonly title: string;
+  readonly date: string;
+  readonly author: string;
+  readonly company: string;
+  readonly description: string;
+  readonly pdfUrl: string;
+  readonly bibtex: string;
+}
+
+export const RESEARCH_PAPERS: readonly ResearchPaper[] = [
+  {
+    id: "alloykit-technical-report",
+    title: "AlloyKit: Capability-Guided Bundle-Time Staging for TypeScript",
+    date: "December 2026",
+    author: "Leandro Ostera",
+    company: "Cloudflare",
+    description:
+      "The unified AlloyKit technical report presenting the shared compiler kernel (@alloykit/core), default plain-TypeScript optimizer (@alloykit/ts), and six composable library staging adapters (@alloykit/effect, @alloykit/schema for Zod/Valibot/ArkType/Yup, @alloykit/hono, @alloykit/drizzle, @alloykit/xstate, and @alloykit/trpc) across Vite, esbuild, and Bun — anchored by 11 zero-sorry Lean 4.36.0 modules (2,971 LOC, 0 axiom), 52 Spock specs (173/173 models), and 6,890 zero-regression differential checks (validated on real-world KeystoneDB & mcpfs-server Workers).",
+    pdfUrl: "/papers/alloykit-technical-report.pdf",
+    bibtex: `@techreport{ostera2026alloykit,
+  title       = {AlloyKit: Capability-Guided Bundle-Time Staging for TypeScript},
+  author      = {Ostera, Leandro},
+  institution = {Cloudflare},
+  year        = {2026},
+  month       = dec,
+  url         = {https://alloykit.leostera.dev/papers/alloykit-technical-report.pdf}
+}`,
+  },
+  {
+    id: "capability-guided-effect-lowering",
+    title: "Capability-Guided Bundle-Time Lowering of Algebraic Effects in TypeScript",
+    date: "December 2026",
+    author: "Leandro Ostera",
+    company: "Cloudflare",
+    description:
+      "Presents capability-guided bundle-time lowering in @alloykit/effect, a zero-eval compiler for unmodified Effect v4 programs. Using static inference over a five-component capability semilattice, fiber-free handlers lower to a zero-allocation three-channel ABI, lazy-stack errors, diamond-memoized Layer records, lexical LIFO scopes, and build-time Schema v4 validators — cutting workerd gzipped bundle size by 78.0× (1.57 KB), OS RSS by 359.1× (16 KB), and latency down to 33.5 ns (up to 225.3× faster).",
+    pdfUrl: "/papers/capability-guided-effect-lowering.pdf",
+    bibtex: `@techreport{ostera2026effectlowering,
+  title       = {Capability-Guided Bundle-Time Lowering of Algebraic Effects in TypeScript},
+  author      = {Ostera, Leandro},
+  institution = {Cloudflare},
+  year        = {2026},
+  month       = dec,
+  url         = {https://alloykit.leostera.dev/papers/capability-guided-effect-lowering.pdf}
+}`,
+  },
+  {
+    id: "zero-eval-schema-partial-evaluation",
+    title: "Zero-eval Schema Partial Evaluation and Yieldability-Safe Pruning for CSP-Locked Edge Isolates",
+    date: "December 2026",
+    author: "Leandro Ostera",
+    company: "Cloudflare",
+    description:
+      "Details AlloyKit's build-time schema slicer, zero-eval Effect Schema v4 compiler, lazy-stack prototype-linked error ABI, and heritage-aware fixpoint pruner. Static rejectsUndefined check elision, single-allocation monomorphic object literals, and discriminated-union switch dispatch cut Cloudflare workerd schema rejection latency by 225.3× (65.6 ns) and typed error construction by 185.5× (87.6 ns), mechanized in Lean 4 (SchemaElision.lean, 0 sorry) and model-checked in Spock.",
+    pdfUrl: "/papers/zero-eval-schema-partial-evaluation.pdf",
+    bibtex: `@techreport{ostera2026zeroevalschema,
+  title       = {Zero-eval Schema Partial Evaluation and Yieldability-Safe Pruning for CSP-Locked Edge Isolates},
+  author      = {Ostera, Leandro},
+  institution = {Cloudflare},
+  year        = {2026},
+  month       = dec,
+  url         = {https://alloykit.leostera.dev/papers/zero-eval-schema-partial-evaluation.pdf}
+}`,
+  },
+  {
+    id: "cross-library-bundle-time-staging",
+    title: "Cross-Library Bundle-Time Staging in TypeScript: Composing Effect, Schema, and HTTP-Router Partial Evaluators",
+    date: "December 2026",
+    author: "Leandro Ostera",
+    company: "Cloudflare",
+    description:
+      "Formulates AlloyKit's multi-adapter bundle-time staging architecture (@alloykit/core + library adapters) and evaluates full Hono ⋈ Effect ⋈ Schema cross-library fusion (@alloykit/hono + @alloykit/effect). Erases both hono@5.0.0 and effect@4.2.1 into a single flat Worker fetch handler — shrinking minified bundles by 74.2× (385.08 KB to 5.19 KB) and isolate OS RSS by 652.9× (6,529 KB to 10 KB), verified across 619/619 upstream Hono tests and 5 Lean 4 proof modules (0 sorry).",
+    pdfUrl: "/papers/cross-library-bundle-time-staging.pdf",
+    bibtex: `@techreport{ostera2026crosslibrarystaging,
+  title       = {Cross-Library Bundle-Time Staging in TypeScript: Composing Effect, Schema, and HTTP-Router Partial Evaluators},
+  author      = {Ostera, Leandro},
+  institution = {Cloudflare},
+  year        = {2026},
+  month       = dec,
+  url         = {https://alloykit.leostera.dev/papers/cross-library-bundle-time-staging.pdf}
+}`,
+  },
+];

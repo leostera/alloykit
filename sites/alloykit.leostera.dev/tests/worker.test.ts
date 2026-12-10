@@ -1,0 +1,186 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import rawBench from "../../../bench/results/multi-runtime.json";
+import {
+  BENCH_META,
+  BUNDLE_METRICS,
+  BUNDLER_META,
+  BUNDLER_ORDER,
+  formatInstallCommand,
+  formatRatio,
+  formatValue,
+
+  RUNTIME_BENCHMARKS,
+  RUNTIME_ORDER,
+} from "../src/benchmarks.ts";
+import { HERO_CHART_TABS } from "../src/HeroBenchChart.tsx";
+import {
+  BLINK_MS,
+  IDLE_MOVE_DURATION_MS,
+  INITIAL_SPIN,
+  MAX_OMEGA,
+  OUTER_RADIUS,
+  SETTLED_MS,
+  STILL,
+  blink,
+  entrance,
+  sampleIdleMove,
+  stepSpinPhysics,
+  triangleVertices,
+} from "../src/knot.ts";
+import { RESEARCH_PAPERS } from "../src/research.ts";
+import app, { onboarding } from "../src/worker.ts";
+
+describe("alloykit.leostera.dev worker", () => {
+  test("serves /llms.txt with onboarding instructions and cache headers", async () => {
+    const res = await app.request("https://alloykit.leostera.dev/llms.txt", undefined, {
+      ASSETS: { fetch: async () => new Response("asset", { status: 200 }) },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    const body = await res.text();
+    expect(body).toBe(onboarding);
+    expect(body).toContain("bun add -D @alloykit/vite");
+    expect(body).toContain("https://alloykit.leostera.dev/research");
+    expect(body).toContain("https://alloykit.leostera.dev/paper.pdf");
+    expect(body).toContain(formatValue(BUNDLE_METRICS[1]!.compiled, "kb"));
+  });
+
+  test("falls through to ASSETS for / and /paper.pdf", async () => {
+    const seen: string[] = [];
+    const env = {
+      ASSETS: {
+        fetch: async (req: Request) => {
+          seen.push(new URL(req.url).pathname);
+          return new Response("ok", { status: 200 });
+        },
+      },
+    };
+    const root = await app.request("https://alloykit.leostera.dev/", undefined, env);
+    const pdf = await app.request("https://alloykit.leostera.dev/paper.pdf", undefined, env);
+    expect(root.status).toBe(200);
+    expect(pdf.status).toBe(200);
+    expect(seen).toEqual(["/", "/paper.pdf"]);
+  });
+
+  test("ships all research PDFs and alloykit.svg under public/", () => {
+    const pub = resolve(import.meta.dir, "../public");
+    expect(existsSync(resolve(pub, "paper.pdf"))).toBe(true);
+    expect(existsSync(resolve(pub, "alloykit.svg"))).toBe(true);
+    for (const paper of RESEARCH_PAPERS) {
+      const rel = paper.pdfUrl.replace(/^\//, "");
+      expect(existsSync(resolve(pub, rel))).toBe(true);
+    }
+  });
+
+  test("benchmark dataset stays synced with bench/results/multi-runtime.json", () => {
+    expect(BENCH_META.effectVersion).toBe(rawBench.effectVersion);
+    expect(BENCH_META.hasEval).toBe(false);
+    expect(BENCH_META.effectStripped).toBe(true);
+    expect(RUNTIME_ORDER).toEqual([
+      "workerd",
+      "hono",
+      "schema",
+      "drizzle",
+      "xstate",
+      "trpc",
+      "ts",
+      "node",
+      "bun",
+    ]);
+
+    // Bundle metrics derive directly from raw JSON bytes
+    expect(BUNDLE_METRICS[0]!.native).toBeCloseTo(rawBench.bundle.nativeMinBytes / 1024, 5);
+    expect(BUNDLE_METRICS[0]!.compiled).toBeCloseTo(rawBench.bundle.compiledMinBytes / 1024, 5);
+    expect(BUNDLE_METRICS[0]!.ratio).toBe(rawBench.bundle.minRatio);
+    expect(BUNDLE_METRICS[1]!.native).toBeCloseTo(rawBench.bundle.nativeGzBytes / 1024, 5);
+    expect(BUNDLE_METRICS[1]!.compiled).toBeCloseTo(rawBench.bundle.compiledGzBytes / 1024, 5);
+    expect(BUNDLE_METRICS[1]!.ratio).toBe(rawBench.bundle.gzRatio);
+
+    for (const id of RUNTIME_ORDER) {
+      const rt = RUNTIME_BENCHMARKS[id];
+      for (const row of [...rt.memory, ...rt.latency]) {
+        expect(row.native).toBeGreaterThan(0);
+        expect(row.compiled).toBeGreaterThan(0);
+        expect(row.compiled).toBeLessThan(row.native);
+        expect(row.ratio).toBeGreaterThan(1);
+        expect(formatValue(row.native, row.unit)).toMatch(/(KB|ms|ns|µs)$/);
+        expect(formatValue(row.compiled, row.unit)).toMatch(/(KB|ms|ns|µs)$/);
+        expect(formatRatio(row.ratio, row.verb)).toContain(row.verb);
+      }
+    }
+
+    expect(RESEARCH_PAPERS).toHaveLength(4);
+    for (const paper of RESEARCH_PAPERS) {
+      expect(paper.pdfUrl).toMatch(/^\/papers\/.*\.pdf$/);
+      expect(paper.bibtex).toContain("@techreport");
+    }
+
+    expect(HERO_CHART_TABS).toHaveLength(4);
+    const expectedIds = [...HERO_CHART_TABS[0]!.rows.map((r) => r.id)].sort();
+    for (const tab of HERO_CHART_TABS) {
+      expect([...tab.rows.map((r) => r.id)].sort()).toEqual(expectedIds);
+      for (let i = 1; i < tab.rows.length; i++) {
+        expect(tab.rows[i - 1]!.withoutAlloy).toBeLessThanOrEqual(tab.rows[i]!.withoutAlloy);
+      }
+      expect(tab.ticks.length).toBeGreaterThanOrEqual(4);
+      for (const row of tab.rows) {
+        expect(row.withAlloy).toBeGreaterThan(0);
+        expect(row.withAlloy).toBeLessThan(row.withoutAlloy);
+        expect(row.ratio).toBeGreaterThan(1);
+        expect(row.withoutAlloy).toBeLessThan(tab.axisMax);
+      }
+    }
+
+    for (const bundler of BUNDLER_ORDER) {
+      expect(formatInstallCommand(bundler)).toBe(`bun add -D ${BUNDLER_META[bundler].pkg}`);
+    }
+  });
+
+  test("Color triangle mark ramps up speed while hovering and coasts down slowly on leave", () => {
+    const verts = triangleVertices(OUTER_RADIUS, 0);
+    expect(verts).toHaveLength(3);
+    expect(verts[0][0]).toBeCloseTo(48, 5);
+    expect(verts[0][1]).toBeLessThan(verts[1][1]);
+
+    expect(entrance(0).eyeOpen).toBe(0);
+    expect(entrance(SETTLED_MS)).toEqual(STILL);
+
+    // Ramp up progressively while hovering (1s -> brisk, 3s -> circle-blur turbine speed)
+    let st = INITIAL_SPIN;
+    for (let i = 0; i < 60; i++) st = stepSpinPhysics(st, 1 / 60, true);
+    const omega1s = st.omega;
+    expect(omega1s).toBeGreaterThan(35);
+    expect(omega1s).toBeLessThan(MAX_OMEGA);
+
+    for (let i = 0; i < 120; i++) st = stepSpinPhysics(st, 1 / 60, true);
+    expect(st.omega).toBeGreaterThan(80);
+    expect(st.swirl).toBeGreaterThan(0.95);
+
+    // After hover ends, coasts down slowly (still spinning fast after 1s, settles cleanly by 10s)
+    const peakOmega = st.omega;
+    for (let i = 0; i < 60; i++) st = stepSpinPhysics(st, 1 / 60, false);
+    expect(st.omega).toBeLessThan(peakOmega);
+    expect(st.omega).toBeGreaterThan(30);
+
+    for (let i = 0; i < 600; i++) st = stepSpinPhysics(st, 1 / 60, false);
+    expect(st.omega).toBe(0);
+    expect(st.swirl).toBeLessThan(0.01);
+
+    expect(blink(0)).toBe(0);
+    expect(blink(BLINK_MS / 2)).toBeCloseTo(1, 5);
+    expect(blink(BLINK_MS)).toBeCloseTo(0, 5);
+
+    // Idle twirl rocks smoothly and settles to 0; idle spin completes a full 2π revolution
+    const twirlMid = sampleIdleMove("twirl", IDLE_MOVE_DURATION_MS.twirl * 0.2, 1);
+    const twirlEnd = sampleIdleMove("twirl", IDLE_MOVE_DURATION_MS.twirl, 1);
+    expect(Math.abs(twirlMid.angleDelta)).toBeGreaterThan(0.1);
+    expect(twirlEnd.angleDelta).toBe(0);
+
+    const spinHalf = sampleIdleMove("spin", IDLE_MOVE_DURATION_MS.spin * 0.5, 1);
+    expect(spinHalf.angleDelta).toBeCloseTo(Math.PI, 4);
+    expect(spinHalf.happyBoost).toBeGreaterThan(0.5);
+  });
+});

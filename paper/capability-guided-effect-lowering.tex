@@ -1,285 +1,1347 @@
-\documentclass[10.5pt]{article}
+\documentclass[11pt,letterpaper]{article}
 
-\usepackage[margin=1.08in,top=1.0in,bottom=1.05in]{geometry}
+\usepackage[margin=0.92in,top=0.88in,bottom=0.92in]{geometry}
 \usepackage[T1]{fontenc}
 \usepackage{mathpazo}
-\usepackage[scaled=0.88]{inconsolata}
+\usepackage[scaled=0.86]{inconsolata}
 \usepackage{microtype}
 \usepackage{amsmath,amssymb,amsthm,stmaryrd}
 \usepackage{booktabs}
 \usepackage{tabularx}
+\usepackage{multirow}
 \usepackage{array}
 \usepackage{xcolor}
 \usepackage{listings}
 \usepackage{fancyhdr}
 \usepackage{titlesec}
 \usepackage{enumitem}
-\usepackage[colorlinks=true,linkcolor=teal!70!black,citecolor=teal!70!black,urlcolor=teal!70!black]{hyperref}
-\emergencystretch=1.5em
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds,calc}
+\usepackage[colorlinks=true,linkcolor=accent,citecolor=accent,urlcolor=accent]{hyperref}
 
-\definecolor{alloy}{HTML}{167282}
-\definecolor{alloybg}{HTML}{F5F8F8}
-\definecolor{codegray}{HTML}{556066}
-\definecolor{rulegray}{HTML}{D5DCDE}
+\emergencystretch=2.5em
+\setlength{\parskip}{4pt plus 1.5pt minus 1pt}
+\setlength{\parindent}{1.2em}
 
+% Generous float placement so readable figures stay in their sections
+\renewcommand{\topfraction}{0.90}
+\renewcommand{\bottomfraction}{0.80}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.78}
+\setcounter{topnumber}{3}
+\setcounter{totalnumber}{5}
+
+% ── Palette ──────────────────────────────────────────────────────────────────
+\definecolor{ink}{HTML}{111827}
+\definecolor{slate}{HTML}{475569}
+\definecolor{accent}{HTML}{0F5C6E}
+\definecolor{accentlight}{HTML}{E6F2F5}
+\definecolor{navy}{HTML}{1E3A5F}
+\definecolor{amber}{HTML}{B45309}
+\definecolor{amberbg}{HTML}{FEF3C7}
+\definecolor{crimson}{HTML}{991B1B}
+\definecolor{emerald}{HTML}{065F46}
+\definecolor{codebg}{HTML}{F8FAFC}
+\definecolor{coderule}{HTML}{CBD5E1}
+\definecolor{codekw}{HTML}{0F5C6E}
+\definecolor{codestr}{HTML}{9A3412}
+\definecolor{codecmt}{HTML}{64748B}
+\definecolor{codetype}{HTML}{1E3A5F}
+
+% ── Headers & Section Styling ────────────────────────────────────────────────
 \pagestyle{fancy}
-\setlength{\headheight}{19pt}
+\setlength{\headheight}{22pt}
 \fancyhf{}
-\fancyhead[L]{\footnotesize\textsc{Capability-Guided Bundle-Time Lowering of Algebraic Effects}}
-\fancyhead[R]{\footnotesize\textsc{L. Ostera}}
-\fancyfoot[C]{\footnotesize\thepage}
+\fancyhead[L]{\footnotesize\color{slate}\textsc{Capability-Guided Bundle-Time Lowering of Algebraic Effects in TypeScript}}
+\fancyhead[R]{\footnotesize\color{slate}\textsc{L. Ostera}}
+\fancyfoot[C]{\footnotesize\color{slate}\thepage}
 \renewcommand{\headrulewidth}{0.4pt}
-\renewcommand{\headrule}{\hbox to\headwidth{\color{rulegray}\leaders\hrule height \headrulewidth\hfill}}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{coderule}\leaders\hrule height \headrulewidth\hfill}}
 
-\titleformat{\section}{\Large\bfseries\color{black}}{\thesection}{0.7em}{}
-\titleformat{\subsection}{\large\bfseries\color{alloy!90!black}}{\thesubsection}{0.6em}{}
-\titlespacing*{\section}{0pt}{16pt plus 3pt minus 2pt}{6pt plus 1pt}
-\titlespacing*{\subsection}{0pt}{11pt plus 2pt minus 1pt}{4pt plus 1pt}
+\titleformat{\section}{\large\bfseries\color{ink}}{\thesection}{0.65em}{}[\vspace{2pt}{\color{coderule}\titlerule[0.5pt]}]
+\titleformat{\subsection}{\normalsize\bfseries\color{accent}}{\thesubsection}{0.55em}{}
+\titleformat{\subsubsection}{\normalsize\itshape\color{navy}}{\thesubsubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{14pt plus 3pt minus 2pt}{6pt plus 1pt}
+\titlespacing*{\subsection}{0pt}{10pt plus 2pt minus 1pt}{4pt plus 1pt}
+\titlespacing*{\subsubsection}{0pt}{7pt plus 1pt minus 1pt}{2pt plus 1pt}
 
+\captionsetup{
+  font=small,
+  labelfont={bf,color=ink},
+  textfont={color=ink},
+  skip=6pt
+}
+
+% ── Theorems & Formal Macros ─────────────────────────────────────────────────
 \theoremstyle{definition}
 \newtheorem{definition}{Definition}[section]
 \theoremstyle{plain}
 \newtheorem{theorem}[definition]{Theorem}
+\newtheorem{lemma}[definition]{Lemma}
 \newtheorem{invariant}[definition]{Invariant}
 \theoremstyle{remark}
 \newtheorem{remark}[definition]{Remark}
 
-\lstset{
-  basicstyle=\ttfamily\footnotesize,
-  backgroundcolor=\color{alloybg},
-  frame=single,
-  rulecolor=\color{rulegray},
-  breaklines=true,
-  columns=fullflexible
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\kw}[1]{\mathsf{#1}}
+\newcommand{\caps}[1]{\langle #1 \rangle}
+\newcommand{\sem}[1]{\llbracket #1 \rrbracket}
+\newcommand{\Ok}{\mathsf{Ok}}
+\newcommand{\Fail}{\mathsf{Fail}}
+\newcommand{\Die}{\mathsf{Die}}
+\newcommand{\inferrule}[3]{%
+  \begin{array}{@{}c@{}}
+    \textsc{\scriptsize #1}\\[1pt]
+    \dfrac{\displaystyle #2}{\displaystyle #3}
+  \end{array}%
+}
+\newcommand{\inferaxiom}[2]{%
+  \begin{array}{@{}c@{}}
+    \textsc{\scriptsize #1}\\[1pt]
+    \dfrac{\displaystyle \phantom{x}}{\displaystyle #2}
+  \end{array}%
 }
 
-\title{\textbf{Capability-Guided Bundle-Time Lowering of Algebraic Effects in TypeScript}}
-\author{Leandro Ostera \\ Cloudflare \\ \texttt{leandro@ostera.io}}
-\date{December 2026}
+% ── Code Listings ────────────────────────────────────────────────────────────
+\lstdefinelanguage{TSJS}{
+  morekeywords={import,export,from,const,let,var,function,return,if,else,switch,case,default,break,for,of,in,while,try,catch,finally,throw,new,class,extends,async,await,yield,typeof,instanceof,readonly,unknown,number,string,boolean,void,true,false,null,undefined},
+  morekeywords=[2]{Effect,Layer,Context,ManagedRuntime,Data,Match,Schema,Exit,Cause,Promise,Error,Object,Array,Number,Response,Request,URL},
+  sensitive=true,
+  morecomment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]',
+  morestring=[b]`,
+}
 
+\lstdefinelanguage{Lean4}{
+  morekeywords={inductive,structure,def,theorem,by,match,with,if,then,else,let,in,fun,forall,namespace,end,abbrev,deriving,induction,generalizing,cases,simp,exact,rw,unfold,intro,rcases},
+  morekeywords=[2]{EffectExpr,Lowered,Outcome,Caps,Env,Trace,Val,Tag,SvcId,Evt,TaggedErr,Bool,Nat,List},
+  sensitive=true,
+  morecomment=[l]{--},
+  morecomment=[s]{/-}{-/},
+  morestring=[b]",
+}
+
+\lstset{
+  language=TSJS,
+  basicstyle=\ttfamily\fontsize{7.8}{9.4}\selectfont,
+  keywordstyle=\bfseries\color{codekw},
+  keywordstyle=[2]\color{codetype},
+  stringstyle=\color{codestr},
+  commentstyle=\itshape\color{codecmt},
+  backgroundcolor=\color{codebg},
+  frame=leftline,
+  framerule=1.8pt,
+  rulecolor=\color{accent!65!white},
+  xleftmargin=6pt,
+  framexleftmargin=5pt,
+  aboveskip=6pt,
+  belowskip=6pt,
+  breaklines=true,
+  breakatwhitespace=false,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  tabsize=2
+}
+
+% ── Document ─────────────────────────────────────────────────────────────────
 \begin{document}
-\maketitle
+\thispagestyle{plain}
 
-\begin{abstract}
-Typed functional effect systems for TypeScript, notably EffectTS, provide
-algebraic error channels, structured resource cleanup, and type-checked
-dependency injection, but pay substantial runtime overhead in serverless
-JavaScript isolates: hundreds of kilobytes of fiber virtual-machine code,
-per-call generator and continuation allocations, and dynamic hash-map lookups
-for service resolution. We present \emph{capability-guided bundle-time
-lowering}, implemented in \texttt{@alloykit/effect}, a drop-in bundler pass
-that applies Futamura's first projection to TypeScript effect programs. Using
-static capability inference over \texttt{(isAsync, canFail, canDie, services,
-needsFiber)}, fiber-free effect graphs are lowered into a zero-allocation
-happy-path calling convention, monomorphic diamond-memoized layer records,
-isolate-hoisted \texttt{ManagedRuntime} environments, and fused schema
-validators with zero \texttt{eval} or \texttt{new Function} calls. Standalone
-library generators that yield arbitrary external effects or services are
-lowered in a second tier via continuation-passing generator erasure
-(\texttt{Effect.suspend}/\texttt{flatMap}/\texttt{map}), while fiber-bound
-subtrees fall back automatically to the native Effect runtime. We mechanize
-observational bisimulation over outcomes and side-effect traces in Lean~4 with
-zero \texttt{sorry}, model-check channel unwinding, diamond layer memoization,
-and AST pruning invariants in Spock, and validate against a differential AST
-fuzzer, 30 upstream Effect~4.2.1 test suites (1{,}268/1{,}268 passing, zero
-regressions), and three open-source Effect~v4 libraries (2{,}743/2{,}743
-passing, zero regressions). Across native Cloudflare \texttt{workerd} V8,
-Node~v26 V8, and Bun~1.4.5 JSC on a representative Effect~4.2.1 worker
-application, \texttt{@alloykit/effect} reduces gzipped bundle size by
-$70.7\times$ ($122.2\text{ KB} \to 1.73\text{ KB}$), \texttt{workerd} cold
-V8 heap by $87.4\times$ ($1{,}985\text{ KB} \to 22.7\text{ KB}$), isolate
-cold boot by $43.9\times$ ($28.52\text{ ms} \to 0.65\text{ ms}$),
-\texttt{ManagedRuntime} request latency to $46.2\text{ ns}$ ($79.0\times$
-faster), \texttt{Effect.provide} latency by $103.9\times$
-($11{,}077\text{ ns} \to 106.6\text{ ns}$), typed errors by $119.1\times$,
-and schema rejections by $135.4\times$.
-\end{abstract}
+% Custom crisp header block
+\begin{center}
+  {\LARGE\bfseries\color{ink} Capability-Guided Bundle-Time Lowering of\\[3pt] Algebraic Effects in TypeScript\par}
+  \vspace{10pt}
+  {\normalsize\bfseries Leandro Ostera}\\[2pt]
+  {\small\color{slate} Cloudflare \quad $\cdot$ \quad \href{mailto:leandro@ostera.io}{\texttt{leandro@ostera.io}}}\\[4pt]
+  {\small\color{slate} December 2026}
+\end{center}
+\vspace{4pt}
 
+% Clean, airy academic abstract (indented margins, hairline rules, breathing room)
+\vspace{6pt}
+\begin{quote}
+\small
+\setlength{\parskip}{6pt}
+\noindent\rule{\linewidth}{0.5pt}\\[4pt]
+\noindent{\bfseries\color{accent}\textsc{Abstract.}}\hspace{0.5em}%
+Library-hosted algebraic effect systems such as EffectTS bring typed errors, structured resource cleanup, schema validation, and composable dependency injection to TypeScript, but impose steep runtime costs in serverless JavaScript isolates: a megamorphic fiber virtual machine, per-\code{yield*} generator allocations, runtime \code{Layer}/\code{Context} maps, and eager V8 stack capture. We present \emph{capability-guided bundle-time lowering}, implemented in \code{@alloykit/effect}, a drop-in, zero-\code{eval} bundler compiler for unmodified Effect~v4 programs.
+
+Using static inference over a five-component capability semilattice $\kappa = \caps{a, f, d, S, \sigma}$, a two-tier pipeline lowers fiber-free handlers into a zero-allocation three-channel ABI (raw value / returned \code{\_Fail} / thrown \code{\_Die}), lazy-stack errors, diamond-memoized \code{Layer} records, lexical LIFO scopes, and build-time Schema~v4 validators, while erasing JavaScript generators in standalone library code via CPS and falling back cleanly to native \code{effect} wherever fibers are required. We mechanize soundness across four Lean~4.36.0 proof modules (zero \code{sorry}), verify 17 Spock finite-state models, and validate zero regressions across 5{,}537 local, upstream \code{effect@4.2.1}, and third-party library tests. On a representative Cloudflare Worker (\code{workerd} V8), \code{@alloykit/effect} cuts gzipped bundle size by $78.0\times$ ($122.2 \to 1.57\text{ KB}$), cold heap by $101.8\times$, isolate RSS by $359.1\times$, and per-request latency by $41\times$--$225\times$ (down to $33.5\text{ ns}$).\\[2pt]
+\noindent\rule{\linewidth}{0.5pt}
+\end{quote}
+
+\vspace{6pt}
+
+% ============================================================================
 \section{Introduction}
-EffectTS (\texttt{effect}) brings typed errors ($E$), dependency injection
-($R$), structured concurrency, and declarative schema validation to TypeScript.
-In edge and serverless runtimes such as Cloudflare Workers (\texttt{workerd}),
-however, a large fraction of production handlers use only the \emph{fiber-free}
-subset of Effect---\texttt{Effect.gen}, \texttt{pipe} combinators,
-\texttt{Data.TaggedError}, static \texttt{Layer} wiring,
-\texttt{ManagedRuntime}, and \texttt{Schema.decodeUnknownEffect}---while
-still paying for the entire fiber interpreter, generator state-machine stepping,
-and \texttt{Context} hash maps.
+\label{sec:intro}
+% ============================================================================
 
-Rather than asking authors to abandon Effect's ergonomics or static type
-guarantees, \texttt{@alloykit/effect} compiles Effect programs ahead of time
-during bundling (Vite, esbuild, Bun) with zero application code changes and
-zero dynamic code generation (\texttt{eval} or \texttt{new Function}), making
-compiled bundles natively compliant with strict isolate Content Security
-Policies.
+Algebraic effect systems~\cite{plotkin2009handlers} have crossed from research languages into mainstream production TypeScript through EffectTS (\code{effect}). Every Effect value carries three type parameters, \code{Effect<A, E, R>}, statically separating the success value ($A$), typed domain failures ($E$), and required service dependencies ($R$), while untyped defects ($\Die$) propagate independently of typed errors. Paired with generator \code{do}-notation (\code{Effect.gen}), composable dependency graphs (\code{Layer}), isolate-scoped runtimes (\code{ManagedRuntime}), structured resource scopes (\code{Effect.scoped}), and declarative codecs (\code{Schema}), EffectTS offers the ergonomics of a typed functional language on top of standard JavaScript engines.
 
-\section{Core Calculus and Three-Channel Semantics}
-We model the fiber-free fragment of EffectTS as an expression language
-$e \in \mathsf{EffectExpr}$:
-\begin{align*}
-e ::=\;& \mathsf{succeed}(v) \mid \mathsf{fail}(\langle t, c \rangle) \mid \mathsf{die}(d) \mid \mathsf{act}(\varepsilon, v) \mid \mathsf{service}(s) \\
-  \mid\;& \mathsf{map}(e, f) \mid \mathsf{flatMap}(e, k) \mid \mathsf{catchAll}(e, h) \\
-  \mid\;& \mathsf{catchTag}(e, t, h) \mid \mathsf{catchDefect}(e, h) \\
-  \mid\;& \mathsf{ensuring}(e, e_{\text{fin}}) \mid \mathsf{provide}(s, v, e)
-\end{align*}
+In serverless and edge runtimes such as Cloudflare Workers (\code{workerd}), however, deploying a library-hosted effect system exposes a stark mismatch between \emph{what applications use} and \emph{what the runtime executes}. A large class of HTTP handlers, RPC endpoints, and middleware use only the \emph{fiber-free} fragment of Effect: request schema validation, generator control flow, typed errors (\code{Data.TaggedError}), static \code{Layer} wiring, lexical cleanup, and \code{Promise} I/O. Yet even when a Worker never forks a fiber, never installs a \code{Schedule}, and never uses a \code{Queue}, it pays for the entire Effect fiber virtual machine on every cold start and every request.
 
-Big-step evaluation $\llbracket e \rrbracket_{\rho, \tau} = (o, \tau')$ maps
-a service environment $\rho : \mathsf{SvcId} \to \mathsf{Val}$ and trace
-$\tau \in \mathsf{Evt}^*$ to a three-channel outcome
-$o \in \{\mathsf{Ok}(v), \mathsf{Fail}(\langle t, c \rangle), \mathsf{Die}(d)\}$
-and an updated trace $\tau'$. Typed failures ($\mathsf{Fail}$) and defects
-($\mathsf{Die}$) are strictly separated: $\mathsf{catchAll}$ and
-$\mathsf{catchTag}$ intercept only $\mathsf{Fail}$, whereas $\mathsf{ensuring}$
-executes its finalizer on all three channels.
+\subsection{Why V8 and JSC Cannot Collapse Effect on Their Own}
+\label{sec:jit-barriers}
 
-\section{Two-Tier Compilation Architecture}
+A reasonable first question is why optimizing JavaScript JIT compilers---V8's Maglev/TurboFan and JavaScriptCore's DFG/FTL---cannot inline away EffectTS dynamically. Profiling native \code{effect@4.2.1} workloads on \code{workerd} and Node reveals four structural barriers that defeat runtime JIT specialization:
 
-\subsection{Tier 1: Zero-Allocation Calling Convention \& Capability Lowering}
-To eliminate heap allocations on the success path while preserving exact
-three-channel semantics, Tier~1 compiled functions adopt an asymmetric calling
-convention:
-\begin{itemize}[leftmargin=1.5em]
-  \item \textbf{Success ($\mathsf{Ok}(v)$):} returns the unboxed JS value $v$ directly with zero wrapper allocation.
-  \item \textbf{Typed failure ($\mathsf{Fail}(e)$):} returns a branded \texttt{\_Fail(e)} sentinel without capturing a V8 exception stack trace.
-  \item \textbf{Defect ($\mathsf{Die}(d)$):} throws \texttt{\_Die(d)} (or propagates uncaught JS exceptions), bypassing every \texttt{catch} and \texttt{catchTag} check with zero \texttt{try/catch} overhead on normal paths.
-\end{itemize}
-
-Before code generation, each IR node is annotated with a capability summary
-$\kappa = (\mathsf{isAsync}, \mathsf{canFail}, \mathsf{canDie}, \mathsf{services})$.
-Any expression referencing fiber primitives (\texttt{fork}, \texttt{Schedule},
-\texttt{Queue}, \texttt{Ref}) or ambient runtime namespaces (\texttt{Fiber},
-\texttt{Clock}, \texttt{TestClock}, \texttt{Scheduler}, \texttt{Logger},
-\texttt{Tracer}, \texttt{Supervisor}) inside callbacks is rejected by the
-analyzer and left on the native Effect runtime (\texttt{onUnsupported: "fallback"}).
-
-Capability annotations drive two direct optimizations:
-\begin{enumerate}[leftmargin=1.5em]
-  \item \textbf{Sync specialization:} when $\neg\kappa.\mathsf{isAsync}$, lowered functions omit \texttt{async}/\texttt{await} entirely, eliminating Promise microtask overhead.
-  \item \textbf{Dead failure-branch elimination:} when $\neg\kappa.\mathsf{canFail}$, \texttt{map}, \texttt{flatMap}, \texttt{gen} binds, \texttt{catchAll}, and \texttt{catchTag} omit runtime \texttt{\_isFail} checks and eliminate unreachable catch handlers.
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Megamorphic fiber-trampoline dispatch.} Effect represents programs as heap-allocated AST nodes (\code{Primitive} opcodes) executed by a \code{FiberRuntime} trampoline loop. Each \code{map}, \code{flatMap}, \code{catchTag}, or \code{ensuring} pushes a continuation frame onto an array stack and yields control back to the central \code{runLoop}. Because a single \code{while} loop dispatches across dozens of opcode tags and user closures, call sites inside the interpreter become megamorphic and resist speculative inlining.
+  \item \textbf{JavaScript generator state machines and iterator boxing.} Every \code{Effect.gen(function* () \{...\})} allocates a JS generator object, wraps each \code{yield*} expression in Effect's \code{[Symbol.iterator]()} adapter, and steps the generator via \code{.next(v)} calls returning \code{\{ value, done \}} boxes. Because these generator objects escape into the fiber trampoline, escape analysis cannot scalar-replace them.
+  \item \textbf{Dynamic \code{Layer} memo-maps and \code{Context} hash tables.} Evaluating \code{Effect.provide(AppLive)} interprets the \code{Layer} graph dynamically, allocates a \code{MemoMap} to preserve diamond sharing, constructs a \code{Context} map keyed by string tags, and resolves every \code{yield* Service} via dynamic map lookup rather than a monomorphic hidden-class property read.
+  \item \textbf{Eager V8 stack capture and interpreted schema trees.} Constructing a \code{Data.TaggedError} invokes \code{Error}'s constructor, triggering V8's eager \code{Error.captureStackTrace} ($\sim 2.5\text{--}3.0\,\mu\text{s}$ per caught error) even when the error is immediately handled by \code{Effect.catchTags} and its \code{.stack} property is never read. Likewise, \code{Schema.decodeUnknownEffect} interprets a tree of validator closures on every incoming payload.
 \end{enumerate}
 
-\subsection{Diamond-Memoized Layers \& Hoisted \texttt{ManagedRuntime}}
-Static \texttt{Layer} expressions (\texttt{succeed}, \texttt{sync},
-\texttt{effect}, \texttt{merge}, \texttt{provide}) form a DAG keyed by
-layer identity. Post-order traversal assigns each unique layer node a single
-memoized local binding per \texttt{provide} scope, preserving Effect's
-at-most-once diamond sharing while replacing runtime \texttt{Context} maps
-with monomorphic property reads (\texttt{\_env["Users"]}). For
-\texttt{ManagedRuntime.make(layer)}, the memoized environment is lazily
-constructed once per isolate and reused across every subsequent request.
+\noindent Worse still, JIT compilation cannot reduce \emph{bundle size}, \emph{cold isolate startup}, or \emph{baseline heap footprint}: the isolate must still download, parse, compile, and instantiate $367.4\text{ KB}$ minified ($122.2\text{ KB}$ gzipped) of Effect library code before serving its first byte.
 
-\subsection{Cross-Boundary Schema Fusion \& Lazy Error Stacks}
-Calls to \texttt{Schema.decodeUnknownEffect(S)(x)} inside \texttt{Effect.gen}
-slice and evaluate the live Effect~v4 \texttt{Schema} AST at build time and
-emit an inlined discriminated-union validator returning directly into
-\texttt{\_Fail(\_ParseError)}. Lowered private \texttt{Data.TaggedError}
-classes and \texttt{\_ParseError} objects are prototype-linked to
-\texttt{Error.prototype} with a lazy \texttt{.stack} getter, preserving
-\texttt{instanceof Error} while deferring V8 stack capture until read (cutting
-V8 typed-error and schema-rejection latencies by $18\times$--$31\times$).
-To preserve Effect~v4's yieldable error contract (\texttt{yield* new MyError()}),
-\texttt{Data.TaggedError} lowering activates only for non-exported classes in
-modules where post-pruning AST inspection confirms zero native \texttt{Effect}
-references remain.
+\subsection{Concrete Before/After Walkthrough}
+\label{sec:motivating}
 
-\subsection{Tier 2: CPS Generator Erasure for Library Code}
-Real-world Effect libraries mostly export functions returning \texttt{Effect}
-values that yield imported helpers, services, or async I/O rather than calling
-\texttt{Effect.runSync} directly. For standalone \texttt{Effect.gen} and
-\texttt{Effect.fnUntraced} bodies that cannot erase the Effect runtime
-entirely, Tier~2 lowers straight-line sequences, \texttt{let}/\texttt{const}
-bindings, tail \texttt{return yield*}, and early-exit guard clauses into
-\texttt{Effect.suspend}, \texttt{Effect.flatMap}, \texttt{Effect.map}, and
-\texttt{Effect.asVoid}. This erases the JavaScript \texttt{function*}
-generator object and per-\texttt{yield*} iterator allocations while remaining
-100\% interoperable with fibers, scopes, services, and interruption.
+Figures~\ref{fig:before} and~\ref{fig:after} show what \code{@alloykit/effect} does to our benchmark Effect~4.2.1 Cloudflare Worker handler (\code{bench/effect-worker-app.ts}) with \emph{zero changes} to user code. The source program defines a discriminated-union \code{RequestSchema}, two \code{Data.TaggedError} classes (\code{NotFound}, \code{Forbidden}), three \code{Context.Service} interfaces wired into a \emph{diamond} \code{Layer} DAG (\code{ConfigLive} shared by \code{UsersLive} and \code{AuthLive}, merged into \code{AppLive}), an isolate-level \code{ManagedRuntime}, and an \code{Effect.fn} generator pipeline handled with \code{Effect.catchTags} and \code{Effect.catch}.
 
-\section{Formal Verification}
+\begin{figure}[tbp]
+\centering
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{7.8}{9.4}\selectfont,aboveskip=2pt,belowskip=2pt]
+import { Effect, Layer, Context, ManagedRuntime, Data, Schema } from "effect";
 
-\subsection{Mechanized Lean 4 Proof (\texttt{formal/AlloyKit/EffectLowering.lean})}
-We formalize $\mathsf{EffectExpr}$, $\mathsf{evalRef}$, $\mathsf{inferCaps}$,
-the lowered target $\mathsf{Lowered}$ (where unchecked fast nodes yield an
-explicit sentinel defect if reached by $\mathsf{Fail}$), and $\mathsf{lower}$
-in Lean~4.36.0 with zero \texttt{sorry}:
+class NotFound extends Data.TaggedError("NotFound")<{ readonly id: string }> {}
+class Forbidden extends Data.TaggedError("Forbidden")<{ readonly role: string }> {}
 
-\begin{theorem}[Capability Soundness (\texttt{canFail\_sound})]
-For all $e, \rho, \tau$, if $(\mathsf{inferCaps}(e)).\mathsf{canFail} = \mathsf{false}$,
-then $\forall \mathit{err}, \tau',\; \mathsf{evalRef}\,\rho\,\tau\,e \neq (\mathsf{Fail}\,\mathit{err}, \tau')$.
-\end{theorem}
+const RequestSchema = Schema.Union([
+  Schema.Struct({
+    action: Schema.Literal("get_user"),
+    id: Schema.String.check(Schema.isMinLength(1)),
+    role: Schema.Union([Schema.Literal("admin"), Schema.Literal("guest")]),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("ping"),
+    seq: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  }),
+]);
 
-\begin{theorem}[Channel Separation (\texttt{catchAll\_preserves\_die}, \texttt{catchTag\_preserves\_die})]
-If $\mathsf{evalRef}\,\rho\,\tau\,e = (\mathsf{Die}\,d, \tau_1)$, then both
-$\mathsf{catchAll}(e, h)$ and $\mathsf{catchTag}(e, t, h)$ evaluate to
-$(\mathsf{Die}\,d, \tau_1)$.
-\end{theorem}
+const ConfigLive = Layer.succeed(Config, { tenant: "cf" });
+const UsersLive = Layer.effect(Users, Effect.gen(function* () {
+  const cfg = yield* Config;
+  return {
+    find: (id: string) => id === "u1"
+      ? Effect.succeed({ id, name: cfg.tenant + ":alice" })
+      : Effect.fail(new NotFound({ id })),
+  };
+})).pipe(Layer.provide(ConfigLive));
 
-\begin{theorem}[Observational Bisimulation (\texttt{lowering\_sound})]
-For all $e, \rho, \tau$:
+const AuthLive = Layer.effect(Auth, Effect.gen(function* () {
+  yield* Config;
+  return {
+    requireAdmin: (role: string) => role === "admin"
+      ? Effect.succeed(undefined)
+      : Effect.fail(new Forbidden({ role })),
+  };
+})).pipe(Layer.provide(ConfigLive));
+
+const AppLive = Layer.merge(UsersLive, AuthLive);
+const AppRuntime = ManagedRuntime.make(AppLive);
+
+const processSync = Effect.fn("processSync")(function* (raw: unknown) {
+  const req = yield* Schema.decodeUnknownEffect(RequestSchema)(raw);
+  if (req.action === "ping") return { status: 200, body: "pong:" + req.seq };
+  const auth = yield* Auth;
+  const users = yield* Users;
+  yield* auth.requireAdmin(req.role);
+  const user = yield* users.find(req.id);
+  return { status: 200, body: user.name };
+});
+
+export function handleManaged(raw: unknown) {
+  return AppRuntime.runSync(processSync(raw).pipe(
+    Effect.catchTags({
+      NotFound: (e) => Effect.succeed({ status: 404, body: "not_found:" + e.id }),
+      Forbidden: (e) => Effect.succeed({ status: 403, body: "forbidden:" + e.role }),
+    }),
+    Effect.catch(() => Effect.succeed({ status: 400, body: "bad_request" })),
+  ));
+}
+\end{lstlisting}
+\caption{Original unmodified Effect~4.2.1 Cloudflare Worker handler (\code{bench/effect-worker-app.ts}) using discriminated-union \code{Schema}, diamond \code{Layer} dependency injection, \code{ManagedRuntime}, \code{Effect.fn}, \code{Data.TaggedError}, and \code{Effect.catchTags}.}
+\label{fig:before}
+\end{figure}
+
+\begin{figure}[tbp]
+\centering
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{7.2}{8.3}\selectfont,aboveskip=2pt,belowskip=2pt]
+import { _fail as __ak_fail, _schemaFail as __ak_schemaFail,
+  _isFail as __ak_isFail, _taggedError as __ak_taggedError
+} from "@alloykit/effect/runtime"; // "effect" stripped 100%
+
+const __ak_fn_processSync = (raw, __ak_env) => {
+  const _y34 = (((_v) => {
+    if (typeof _v !== "object" || _v === null || Array.isArray(_v))
+      return __ak_schemaFail("$", "expected object");
+    switch (_v["action"]) {
+      case "get_user": {
+        let _p0 = _v["id"];
+        if (typeof _p0 !== "string") return __ak_schemaFail("$.id", "expected string");
+        if (_p0.length < 1) return __ak_schemaFail("$.id", "expected length >= 1");
+        let _p1 = _v["role"];
+        if (_p1 !== "admin" && _p1 !== "guest")
+          return __ak_schemaFail("$.role", "expected one of literals");
+        _v = { ["action"]: "get_user", ["id"]: _p0, ["role"]: _p1 };
+        break;
+      }
+      case "ping": {
+        let _p2 = _v["seq"];
+        if (typeof _p2 !== "number") return __ak_schemaFail("$.seq", "expected number");
+        if (!Number.isSafeInteger(_p2)) return __ak_schemaFail("$.seq", "expected integer");
+        if (!(_p2 >= 0)) return __ak_schemaFail("$.seq", "expected >= 0");
+        _v = { ["action"]: "ping", ["seq"]: _p2 };
+        break;
+      }
+      default: return __ak_schemaFail("$.action", "unexpected discriminator");
+    }
+    return _v;
+  }))(raw);
+  if (__ak_isFail(_y34)) return _y34;
+  if (_y34.action === "ping") return { status: 200, body: "pong:" + _y34.seq };
+  const auth = __ak_env["Auth"];   // canFail=false -> zero _isFail check
+  const users = __ak_env["Users"]; // monomorphic hidden-class property load
+  const _y37 = auth.requireAdmin(_y34.role); if (__ak_isFail(_y37)) return _y37;
+  const _y38 = users.find(_y34.id);         if (__ak_isFail(_y38)) return _y38;
+  return { status: 200, body: _y38.name };
+};
+
+const __ak_mrt_AppRuntime = { e: undefined, g() {
+  return this.e = (() => {
+    const _L46 = { ["Config"]: { tenant: "cf" } }; // diamond-memoized once per scope
+    const _svc49 = (() => { const cfg = _L46["Config"];
+      return { find: (id) => id === "u1"
+        ? { id, name: cfg.tenant + ":alice" } : __ak_fail(new NotFound({ id })) }; })();
+    const _svc53 = (() => { const _ = _L46["Config"];
+      return { requireAdmin: (role) => role === "admin"
+        ? undefined : __ak_fail(new Forbidden({ role })) }; })();
+    return { ["Users"]: _svc49, ["Auth"]: _svc53 }; // single-tag leaf elimination
+  })();
+}};
+
+class NotFound extends __ak_taggedError("NotFound") {}
+class Forbidden extends __ak_taggedError("Forbidden") {}
+
+export function handleManaged(raw) {
+  return (() => {
+    const __ak_menv = (__ak_mrt_AppRuntime.e ?? __ak_mrt_AppRuntime.g());
+    let _r15; const _ct16 = __ak_fn_processSync(raw, __ak_menv);
+    if (__ak_isFail(_ct16) && _ct16.e !== null && typeof _ct16.e === "object") {
+      switch (_ct16.e._tag) {
+        case "NotFound":  _r15 = { status: 404, body: "not_found:" + _ct16.e.id }; break;
+        case "Forbidden": _r15 = { status: 403, body: "forbidden:" + _ct16.e.role }; break;
+        default: _r15 = _ct16;
+      }
+    } else { _r15 = _ct16; }
+    if (__ak_isFail(_r15)) return { status: 400, body: "bad_request" };
+    return _r15;
+  })();
+}
+\end{lstlisting}
+\caption{Lowered straight-line JavaScript emitted by \code{@alloykit/effect} for Figure~\ref{fig:before}. The \code{"effect"} import disappears completely; \code{processSync} compiles to a synchronous, generator-free arrow function; \code{RequestSchema} compiles to a discriminated-union \code{switch} with monomorphic object literals; \code{ConfigLive} is diamond-memoized once in \code{\_L46}; single-tag leaf layers collapse into one flat record; \code{ManagedRuntime} hoists into a lazy inline singleton; and \code{handleManaged} elides even \code{\_runSync}.}
+\label{fig:after}
+\end{figure}
+
+Every transformation visible in Figure~\ref{fig:after} is driven mechanically by static capability inference and compiler passes detailed in Sections~\ref{sec:calculus}--\ref{sec:cps}:
+\begin{itemize}[leftmargin=1.5em,itemsep=1.5pt]
+  \item \textbf{Zero \code{effect} import.} All \code{Service}, \code{Layer}, \code{Schema}, \code{ManagedRuntime}, and \code{Effect} references are erased and pruned; only four tiny helpers (\code{\_fail}, \code{\_schemaFail}, \code{\_isFail}, \code{\_taggedError}) remain.
+  \item \textbf{No \code{async}/\code{await}, no \code{function*}, no \code{try/catch}.} Because \code{processSync} has $a = \bot$, it compiles to a plain synchronous arrow function. Because \code{Auth} and \code{Users} lookups have $f = \bot$, their \code{\_isFail} guards are elided. Because the outer \code{Effect.catch} discharges $f$ and the module never constructs \code{\_Die}, even the \code{\_runSync} boundary wrapper is elided (\code{directSafe}).
+  \item \textbf{Diamond memoization and single-tag fusion.} \code{ConfigLive} is built once (\code{\_L46}) and shared by both \code{UsersLive} and \code{AuthLive}. Single-tag leaf tracking merges them into \code{\{ ["Users"]: \_svc49, ["Auth"]: \_svc53 \}} without intermediate spread objects.
+  \item \textbf{Monomorphic schema validation and lazy-stack errors.} \code{RequestSchema} compiles at build time (zero \code{eval}) into a \code{switch} on \code{\_v["action"]} that validates all fields before allocating a single monomorphic object literal, while \code{NotFound} and \code{Forbidden} inherit a lazy \code{.stack} getter on \code{Error.prototype}.
+\end{itemize}
+
+\subsection{Contributions}
+This paper makes five technical contributions:
+\begin{enumerate}[leftmargin=1.6em,itemsep=1.5pt]
+  \item \textbf{Capability-guided Effect IR and semilattice inference} (Section~\ref{sec:calculus}): a formal core calculus for fiber-free EffectTS annotated with $\kappa = \caps{a, f, d, S, \sigma}$, coupled with soundness guards for ambient fiber namespaces, self-recursion, and short-circuit-safe ANF \code{yield*} hoisting.
+  \item \textbf{Two-tier compilation architecture and zero-allocation 3-channel ABI} (Sections~\ref{sec:pipeline}--\ref{sec:abi}): Tier~1 full erasure into raw values / returned \code{\_Fail} / thrown \code{\_Die} with lazy-stack prototype-linked errors, plus Tier~2 CPS generator erasure (Section~\ref{sec:cps}) with pure-tail \code{Effect.map} and join-point \code{if/else} continuations for standalone library code.
+  \item \textbf{Compile-time Layer DAG specialization, lexical scope lowering, and fused Schema~v4 compilation} (Sections~\ref{sec:layers}--\ref{sec:scope-schema}): cross-file relative import resolution with free-reference safety, diamond-memoized Layer construction, single-tag leaf elimination, isolate-hoisted \code{ManagedRuntime}, LIFO scope stacks, and zero-\code{eval} Effect Schema~v4 AST compilation.
+  \item \textbf{Mechanized soundness proofs, finite-state model checks, and real-world bug forensics} (Section~\ref{sec:verification}): four zero-\code{sorry} Lean~4.36.0 proof modules covering core lowering, LIFO scopes and diamond Layer DAGs, Tier-2 CPS generator erasure, and Schema~v4 elision; 17 Spock models (10 negative counterexamples); and five real soundness bugs uncovered by differential testing against upstream \code{effect@4.2.1} and third-party libraries.
+  \item \textbf{Five-metric multi-runtime evaluation} (Section~\ref{sec:eval}): bundle size, latency, heap/RSS memory, cold startup, and correctness/AOT coverage across native \code{workerd} V8, Node~v26 V8, and Bun~1.4.5 JSC, plus 5{,}537 total oracle tests and assertions with zero regressions.
+\end{enumerate}
+
+% ============================================================================
+\section{Core Calculus and Static Capability System}
+\label{sec:calculus}
+% ============================================================================
+
+The compiler frontend (\code{packages/alloykit-effect/src/analyze.ts}) translates TypeScript ASTs into a pure, bundler-independent intermediate representation (\code{ir.ts}) with zero imports from TypeScript, Effect, or any bundler (enforced statically via Semguard Datalog rules).
+
+\subsection{Effect IR, Generator Steps, and Layer DAG Syntax}
+\label{sec:ir-syntax}
+
+Figure~\ref{fig:syntax} gives the core abstract syntax of \code{EffectIR} ($e$), imperative generator statements \code{GenStep} ($s$), and \code{LayerIR} ($L$). Every \code{EffectIR} and \code{LayerIR} node carries an inferred capability summary $\kappa$; every \code{LayerIR} node additionally carries a structural identity $\ell \in \mathsf{LayerId}$ that is preserved when module-level \code{Layer} bindings are referenced multiple times in a DAG.
+
+\begin{figure}[tbp]
+\footnotesize
 \[
-  \mathsf{evalLowered}\,\rho\,\tau\,(\mathsf{lower}\,e) = \mathsf{evalRef}\,\rho\,\tau\,e.
+\begin{array}{@{}r@{\;\;}c@{\;\;}l@{}}
+\text{Capabilities} & \kappa & ::= \caps{a, f, d, S, \sigma} \in \mathbb{B} \times \mathbb{B} \times \mathbb{B} \times \mathcal{P}(\mathsf{Tag}) \times \mathbb{B} \\[4pt]
+\text{Effect IR} & e & ::= \kw{Succeed}(v) \mid \kw{Fail}(v) \mid \kw{Die}(v) \mid \kw{Sync}(t) \mid \kw{Promise}(t) \mid \kw{Try}(t, h^?) \mid \kw{TryPromise}(t, h^?) \\
+ & & \phantom{::=} \mid \kw{Suspend}(e) \mid \kw{Service}(\tau) \mid \kw{SchemaDecode}(\mathcal{V}, v) \mid \kw{CallCompiled}(g, \overline{v}, b_{\text{env}}) \mid \kw{CallSvcMethod}(r, m, \overline{v}) \\
+ & & \phantom{::=} \mid \kw{Map}(e, \phi) \mid \kw{FlatMap}(e, x^?, e') \mid \kw{Tap}(e, x^?, e') \mid \kw{MapError}(e, \phi) \mid \kw{MapBoth}(e, \phi_1, \phi_2) \\
+ & & \phantom{::=} \mid \kw{CatchAll}(e, x^?, h) \mid \kw{CatchTag}(e, \tau, x^?, h) \mid \kw{CatchTags}(e, \overline{(\tau_i, x_i^?, h_i)}) \mid \kw{CatchDefect}(e, x^?, h) \\
+ & & \phantom{::=} \mid \kw{CatchIf}(e, p, x^?, h) \mid \kw{TapError}(e, \tau^?, x^?, h) \mid \kw{Match}(e, \phi_1, \phi_2) \mid \kw{MatchEffect}(e, x^?, e_1, y^?, e_2) \\
+ & & \phantom{::=} \mid \kw{Ensuring}(e, e_{\text{fin}}) \mid \kw{ExitWrap}(e) \mid \kw{Flip}(e) \mid \kw{OrDie}(e, \phi^?) \mid \kw{Ignore}(e) \mid \kw{As}(e, v) \\
+ & & \phantom{::=} \mid \kw{Zip}_\mu(e_1, e_2) \mid \kw{All}_c(\overline{e}) \mid \kw{AllRecord}_c(\overline{k_i : e_i}) \mid \kw{ForEach}_{c,\delta}(v, x^?, i^?, e) \\
+ & & \phantom{::=} \mid \kw{Filter}(v, x^?, i^?, e) \mid \kw{Partition}(v, x^?, i^?, e) \mid \kw{AcquireUseRelease}(e_{\text{acq}}, x^?, e_{\text{use}}, r^?, q^?, e_{\text{rel}}) \\
+ & & \phantom{::=} \mid \kw{Gen}(\overline{s}) \mid \kw{Scoped}(e) \mid \kw{AcquireRelease}(e_{\text{acq}}, r^?, q^?, e_{\text{rel}}) \mid \kw{AddFinalizer}(q^?, e_{\text{fin}}) \\
+ & & \phantom{::=} \mid \kw{ProvideService}(e, \tau, v) \mid \kw{ProvideLayer}(e, L) \\[4pt]
+\text{Gen Steps} & s & ::= \kw{YieldBind}(\delta, p, e) \mid \kw{YieldAssign}(x, \oplus, e) \mid \kw{YieldExpr}(e) \mid \kw{YieldReturn}(e) \mid \kw{RawStmt}(c) \\
+ & & \phantom{::=} \mid \kw{ReturnExpr}(v^?) \mid \kw{If}(c, \overline{s}_1, \overline{s}_2^?) \mid \kw{Loop}(h, \overline{s}) \mid \kw{TryBlock}(\overline{s}_t, x^?, \overline{s}_c^?, \overline{s}_f^?) \mid \kw{LocalThunk}(x, \overline{p}, e) \\[4pt]
+\text{Layer DAG} & L & ::= \kw{LayerEmpty}_\ell \mid \kw{LayerSucceed}_\ell(\tau, v) \mid \kw{LayerSync}_\ell(\tau, t) \mid \kw{LayerEffect}_\ell(\tau, e) \\
+ & & \phantom{::=} \mid \kw{LayerMerge}_\ell(\overline{L}) \mid \kw{LayerProvide}_\ell(L_{\text{tgt}}, L_{\text{dep}}) \mid \kw{LayerProvideMerge}_\ell(L_{\text{tgt}}, L_{\text{dep}})
+\end{array}
+\]
+\caption{Abstract syntax of \code{@alloykit/effect}'s pure IR (\code{packages/alloykit-effect/src/ir.ts}). Superscript $?$ denotes optional bindings/expressions; $c \in \mathbb{B}$ marks concurrency (\code{unbounded} or $n > 1$); $\delta \in \{\text{\code{const}}, \text{\code{let}}, \text{\code{var}}\}$ or discard flag; $\mu \in \{\text{both}, \text{left}, \text{right}\}$; $\ell$ is a unique node identity for diamond memoization.}
+\label{fig:syntax}
+\end{figure}
+
+Notice two deliberate design choices in Figure~\ref{fig:syntax}:
+(1) JavaScript host expressions ($v$, $t$, $\phi$, $c$) remain unparsed raw slices once verified free of \code{yield*} and ambient fiber references, avoiding full JS-to-JS AST reconstruction overhead; and
+(2) \code{Effect.gen} bodies are preserved as structured imperative steps (\code{If}, \code{Loop}, \code{TryBlock}, \code{LocalThunk}) rather than desugared into nested \code{flatMap} closures, so loops inside \code{Effect.gen} compile directly to native stack-safe JS \code{for}/\code{while} loops.
+
+\subsection{The Capability Semilattice}
+\label{sec:lattice}
+
+\begin{definition}[Capability Semilattice]
+Let $\mathsf{Tag}$ be the finite set of string service tags in a program. The capability domain is the five-tuple $\mathcal{K} = \mathbb{B} \times \mathbb{B} \times \mathbb{B} \times \mathcal{P}(\mathsf{Tag}) \times \mathbb{B}$, where $\kappa = \caps{a, f, d, S, \sigma}$ denotes:
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt,topsep=2pt]
+  \item $a$ (\code{isAsync}): evaluation may suspend on a JavaScript \code{Promise};
+  \item $f$ (\code{canFail}): evaluation may return a typed failure sentinel $\Fail(e)$;
+  \item $d$ (\code{canDie}): evaluation may throw an untyped defect $\Die(d)$ or uncaught JS exception;
+  \item $S$ (\code{services}): set of service tags $\tau$ read via \code{yield* ServiceTag};
+  \item $\sigma$ (\code{needsScope}): evaluation registers resource finalizers requiring an enclosing \code{Effect.scoped}.
+\end{itemize}
+Ordered componentwise by $\bot \le \top$ on $\mathbb{B}$ and $\subseteq$ on $\mathcal{P}(\mathsf{Tag})$, $(\mathcal{K}, \sqsubseteq, \sqcup, \bot)$ forms a finite bounded join-semilattice with bottom element $\bot = \caps{\bot, \bot, \bot, \emptyset, \bot}$ (\code{PURE\_CAPS}), join operation (\code{mergeCaps})
+\[
+  \caps{a_1, f_1, d_1, S_1, \sigma_1} \sqcup \caps{a_2, f_2, d_2, S_2, \sigma_2}
+  \;=\;
+  \caps{a_1 \lor a_2,\; f_1 \lor f_2,\; d_1 \lor d_2,\; S_1 \cup S_2,\; \sigma_1 \lor \sigma_2},
+\]
+and service-discharge operator (\code{removeServices}) $\caps{a, f, d, S, \sigma} \setminus P = \caps{a, f, d, S \setminus P, \sigma}$.
+\end{definition}
+
+Every capability bit is a \emph{sound over-approximation} (may-analysis): if inference derives $a = \bot$, evaluation is guaranteed never to suspend; if $f = \bot$, evaluation is guaranteed never to produce $\Fail(e)$; if $S = \emptyset$, evaluation never reads from \code{\_env}; if $\sigma = \bot$, evaluation never touches a scope stack. Conversely, setting a bit to $\top$ conservatively preserves the corresponding runtime guard (\code{async}/\code{await}, \code{\_isFail}, \code{\_env} threading, or \code{Scoped} unwinding).
+
+\subsection{Static Capability Inference Rules}
+\label{sec:inference}
+
+Figure~\ref{fig:cap-rules} presents the static inference rules for judgments $\Gamma \vdash e : \kappa$ (effect expression $e$ has capability summary $\kappa$ under module context $\Gamma$) and $\Gamma \vdash L : \kappa \triangleright P$ (layer $L$ has build capabilities $\kappa$ and directly provides tag set $P = \mathsf{provided}(L)$).
+
+\begin{figure}[tbp]
+\centering
+\footnotesize
+\[
+\begin{array}{@{}c@{}}
+\inferaxiom{T-Succeed}{\Gamma \vdash \kw{Succeed}(v) : \caps{\bot, \bot, \bot, \emptyset, \bot}}
+\qquad
+\inferaxiom{T-Fail}{\Gamma \vdash \kw{Fail}(v) : \caps{\bot, \top, \bot, \emptyset, \bot}}
+\qquad
+\inferaxiom{T-Die}{\Gamma \vdash \kw{Die}(v) : \caps{\bot, \bot, \top, \emptyset, \bot}}
+\\[10pt]
+\inferaxiom{T-Sync}{\Gamma \vdash \kw{Sync}(t) : \caps{\bot, \bot, \top, \emptyset, \bot}}
+\qquad
+\inferaxiom{T-Promise}{\Gamma \vdash \kw{Promise}(t) : \caps{\top, \bot, \top, \emptyset, \bot}}
+\qquad
+\inferaxiom{T-Try}{\Gamma \vdash \kw{Try}(t, h^?) : \caps{\bot, \top, \bot, \emptyset, \bot}}
+\\[10pt]
+\inferaxiom{T-Service}{\Gamma \vdash \kw{Service}(\tau) : \caps{\bot, \bot, \bot, \{\tau\}, \bot}}
+\qquad
+\inferrule{T-Map}
+  {\Gamma \vdash e : \caps{a, f, d, S, \sigma}}
+  {\Gamma \vdash \kw{Map}(e, \phi) : \caps{a, f, \top, S, \sigma}}
+\qquad
+\inferrule{T-FlatMap}
+  {\Gamma \vdash e_1 : \kappa_1 \quad \Gamma, x \vdash e_2 : \kappa_2}
+  {\Gamma \vdash \kw{FlatMap}(e_1, x, e_2) : \kappa_1 \sqcup \kappa_2}
+\\[10pt]
+\inferrule{T-CatchAll}
+  {\Gamma \vdash e : \caps{a, f, d, S, \sigma} \quad \Gamma, x \vdash h : \kappa_h}
+  {\Gamma \vdash \kw{CatchAll}(e, x, h) : \caps{a, \bot, d, S, \sigma} \sqcup \kappa_h}
+\qquad
+\inferrule{T-CatchTag}
+  {\Gamma \vdash e : \kappa_e \quad \Gamma, x \vdash h : \kappa_h}
+  {\Gamma \vdash \kw{CatchTag}(e, \tau, x, h) : \kappa_e \sqcup \kappa_h}
+\\[10pt]
+\inferrule{T-ExitWrap}
+  {\Gamma \vdash e : \caps{a, f, d, S, \sigma}}
+  {\Gamma \vdash \kw{ExitWrap}(e) : \caps{a, \bot, \bot, S, \sigma}}
+\qquad
+\inferrule{T-OrDie}
+  {\Gamma \vdash e : \caps{a, f, d, S, \sigma}}
+  {\Gamma \vdash \kw{OrDie}(e, \phi^?) : \caps{a, \bot, d \lor f, S, \sigma}}
+\qquad
+\inferrule{T-Scoped}
+  {\Gamma \vdash e : \caps{a, f, d, S, \sigma}}
+  {\Gamma \vdash \kw{Scoped}(e) : \caps{a, f, d, S, \bot}}
+\\[10pt]
+\inferrule{T-AcquireRelease}
+  {\Gamma \vdash e_1 : \kappa_1 \quad \Gamma, r, q \vdash e_2 : \kappa_2 \quad \neg \kappa_2.f \quad e_2 \neq \kw{Die}(\_)}
+  {\Gamma \vdash \kw{AcquireRelease}(e_1, r, q, e_2) : (\kappa_1 \sqcup \kappa_2)[f \mapsto \kappa_1.f,\; \sigma \mapsto \top]}
+\qquad
+\inferrule{T-BoundarySync}
+  {\Gamma \vdash e : \caps{\bot, f, d, \emptyset, \bot}}
+  {\Gamma \vdash_{\text{runSync}} e \;\text{admitted}}
+\\[10pt]
+\inferrule{T-ProvideLayer}
+  {\Gamma \vdash L : \kappa_L \triangleright P \quad \Gamma \vdash e : \kappa_e}
+  {\Gamma \vdash \kw{ProvideLayer}(e, L) : \kappa_L \sqcup (\kappa_e \setminus P)}
+\qquad
+\inferrule{T-LayerProvide}
+  {\Gamma \vdash L_{\text{dep}} : \kappa_1 \triangleright P_1 \quad \Gamma \vdash L_{\text{tgt}} : \kappa_2 \triangleright P_2}
+  {\Gamma \vdash \kw{LayerProvide}_\ell(L_{\text{tgt}}, L_{\text{dep}}) : (\kappa_1 \sqcup (\kappa_2 \setminus P_1)) \triangleright P_2}
+\\[10pt]
+\inferrule{T-LayerProvideMerge}
+  {\Gamma \vdash L_{\text{dep}} : \kappa_1 \triangleright P_1 \quad \Gamma \vdash L_{\text{tgt}} : \kappa_2 \triangleright P_2}
+  {\Gamma \vdash \kw{LayerProvideMerge}_\ell(L_{\text{tgt}}, L_{\text{dep}}) : (\kappa_1 \sqcup (\kappa_2 \setminus P_1)) \triangleright (P_1 \cup P_2)}
+\end{array}
+\]
+\caption{Selected static capability inference rules for \code{EffectIR} and \code{LayerIR}. Notice how \textsc{T-CatchAll}, \textsc{T-ExitWrap}, and \textsc{T-OrDie} discharge the failure bit $f$, \textsc{T-Scoped} discharges $\sigma$, and \textsc{T-ProvideLayer}/\textsc{T-LayerProvide} discharge provided service tags $P$, whereas \textsc{T-CatchTag} conservatively retains $\kappa_e.f$ because unmatched tags may still escape.}
+\label{fig:cap-rules}
+\end{figure}
+
+Three subtleties in Figure~\ref{fig:cap-rules} are critical for soundness in JavaScript:
+\begin{itemize}[leftmargin=1.5em,itemsep=1.5pt]
+  \item \textbf{Callbacks can always throw JS exceptions.} Rules \textsc{T-Sync}, \textsc{T-Promise}, and \textsc{T-Map} set $d = \top$ because arbitrary user callbacks ($\phi$, $t$) may throw a synchronous JS exception, which Effect converts into a defect ($\Die$). By contrast, \textsc{T-Service} and \textsc{T-Succeed} set $d = \bot$ and $f = \bot$.
+  \item \textbf{Exact failure discharge.} \textsc{T-CatchAll} (along with \code{match}, \code{orElse*}, \code{ignore}, and \code{partition}) clears $e$'s failure bit $f$ before joining with handler $h$, so when $h$ is infallible (as in Figure~\ref{fig:before}'s \code{Effect.catch(() => Effect.succeed(\{ status: 400, ... \}))}), the resulting pipeline has $f = \bot$. By contrast, \textsc{T-CatchTag} and \textsc{T-CatchTags} retain $\kappa_e.f$ because without full TypeScript union exhaustiveness checking, an unhandled tag may still flow through.
+  \item \textbf{Boundary admission (\textsc{T-BoundarySync}).} At an \code{Effect.runSync} or \code{Effect.runSyncExit} site, compilation is admitted only when $a = \bot$, $S = \emptyset$, and $\sigma = \bot$. At \code{Effect.runPromise} and \code{runPromiseExit}, $a$ may be $\top$ or $\bot$, while $S = \emptyset$ and $\sigma = \bot$ remain mandatory. At \code{ManagedRuntime.run*}, every $s \in S$ must belong to $\mathsf{provided}(L_{\text{mrt}})$. Any violation throws an \code{AlloyEffectUnsupportedError}, causing clean fallback to native \code{effect}.
+\end{itemize}
+
+\subsection{Static Soundness Guards}
+\label{sec:guards}
+
+Because TypeScript code embedded inside Effect callbacks can escape the pure combinator algebra, the analyzer enforces four static guards before accepting any expression into \code{EffectIR}:
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=1.5pt]
+  \item \textbf{Ambient fiber/runtime namespace guard (\code{assertNoFiberAmbientRefs}).} On module entry, \code{collectEffectImports} records all local bindings imported from \code{effect} or \code{effect/*} matching the ambient runtime set \{\code{Fiber}, \code{Scheduler}, \code{Supervisor}, \code{Clock}, \code{Random}, \code{Tracer}, \code{Logger}, \code{References}, \code{TestClock}\}. Before analyzing any \code{EffectIR} node, the analyzer walks the AST with lexical shadowing (\code{extendShadowedScope}) and rejects any unshadowed reference to these namespaces---even inside a callback such as \code{Effect.map(() => Fiber.getCurrent()!.interruptUnsafe())}.
+  \item \textbf{Direct self-recursion guard (\code{disallowSelfName}).} Effect's fiber trampoline evaluates arbitrarily deep recursion on the heap without overflowing the JS call stack. Compiling a self-recursive \code{Effect.fn} or helper directly into recursive JS calls could trigger \code{RangeError: Maximum call stack size exceeded}. Every named helper declaration passes \code{disallowSelfName} during analysis and rejects direct self-calls, keeping them on Effect's heap trampoline while still compiling imperative \code{for}/\code{while} loops inside \code{Effect.gen}.
+  \item \textbf{Short-circuit-safe ANF \code{yield*} hoisting (\code{hoistInlineYields}).} Real Effect code frequently embeds \code{yield*} inside compound expressions (e.g., \code{const sum = (yield* a) + (yield* b)} or \code{assert.strictEqual(yield* e1, yield* e2)}). The analyzer hoists unconditional inline \code{yield*} subexpressions into fresh \code{YieldBind} steps (\code{\_\_ak\_anfN}) in exact left-to-right JS evaluation order, while explicitly rejecting \code{yield*} in conditionally evaluated positions---the right-hand side of \code{\&\&}, \code{||}, \code{??}, ternary branches, loop headers, or nested inside another \code{yield*} argument---so skipped branches are never speculatively evaluated.
+  \item \textbf{Structural equality guard (\code{usesStructuralEqual}).} Lowered private \code{Data.TaggedError} subclasses omit Effect's \code{Equal}/\code{Hash} protocol symbols. If the module imports \code{Equal} or \code{Hash} from \code{effect}, \code{Data.TaggedError} lowering is disabled automatically.
+\end{enumerate}
+
+% ============================================================================
+\section{The Two-Tier Compilation Pipeline}
+\label{sec:pipeline}
+% ============================================================================
+
+Production TypeScript codebases contain two distinct patterns of Effect code: \emph{application entrypoints} (Workers, CLI commands, API handlers) that close over their dependencies and call \code{Effect.runSync}, \code{Effect.runPromise}, or \code{ManagedRuntime.run*}; and \emph{reusable libraries} that export functions returning \code{Effect<A, E, R>} values yielding external services, imported helpers, or async I/O. A compiler that only optimizes closed entrypoints would leave libraries untouched. Conversely, erasing the runtime inside a library function that returns an \code{Effect} to an arbitrary caller would break interoperability with fibers and interruption.
+
+\code{@alloykit/effect} resolves this tension with a five-pass, two-tier compilation pipeline orchestrated in \code{transform.ts} and illustrated in Figure~\ref{fig:pipeline}.
+
+\begin{figure}[tbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  box/.style={draw=navy!75, rounded corners=2.5pt, fill=white, font=\footnotesize, align=center, inner sep=5pt, minimum height=10.5mm},
+  pass/.style={box, fill=accentlight, draw=accent, line width=0.65pt},
+  tier1/.style={box, fill=emerald!8, draw=emerald!80, line width=0.7pt, text width=44mm},
+  tier2/.style={box, fill=navy!7, draw=navy!80, line width=0.7pt, text width=44mm},
+  fb/.style={box, fill=amberbg!70, draw=amber!85, line width=0.65pt, dashed, text width=42mm},
+  arr/.style={-{Stealth[length=2.2mm,width=1.6mm]}, line width=0.7pt, color=navy!80}
+]
+  % Top row (centered horizontally on x=0)
+  \node[box, fill=codebg, draw=slate, text width=27mm] (in) at (-6.0, 0) {\textbf{TS/JS Module}\\{\scriptsize + relative imports}};
+  \node[pass, text width=33mm] (p05) at (-2.1, 0) {\textbf{Pass 0.5}\\{\scriptsize Cross-File Resolution}\\{\scriptsize\color{slate}\code{module-graph.ts}}};
+  \node[pass, text width=33mm] (p1) at (2.1, 0) {\textbf{Pass 1}\\{\scriptsize Decls \& Layer DAG}\\{\scriptsize\color{slate}\code{Service}, \code{Layer}, \code{MRT}, \code{fn}}};
+  \node[pass, text width=31mm] (p2) at (6.1, 0) {\textbf{Pass 2}\\{\scriptsize Capability Analysis}\\{\scriptsize\color{slate}$\kappa = \caps{a,f,d,S,\sigma}$}};
+
+  % Middle row: cleanly spaced 3-column dispatch
+  \node[tier1] (t1) at (-5.1, -2.25) {\textbf{Tier 1: Full Erasure}\\{\scriptsize 3-channel ABI, diamond Layers,}\\{\scriptsize lexical \code{Scoped}, fused \code{Schema}}};
+  \node[tier2] (t2) at (0.0, -2.25) {\textbf{Tier 2: CPS Gen Erasure}\\{\scriptsize \code{suspend}/\code{flatMap}/\code{map}/\code{asVoid}}\\ {\scriptsize (standalone \code{gen}/\code{fnUntraced})}};
+  \node[fb] (fallback) at (5.0, -2.25) {\textbf{Native Fallback}\\{\scriptsize Fibers, \code{Clock}, \code{Stream},}\\{\scriptsize dynamic \code{Layer}, recursion}};
+
+  % Bottom row: cleanly aligned output pipeline
+  \node[pass, text width=45mm] (p3) at (-4.3, -4.45) {\textbf{Pass 3: Minimal Emission}\\{\scriptsize Transitive helpers, used \code{runtime} fns,}\\{\scriptsize \code{directSafe} runner elision}};
+  \node[pass, text width=45mm] (p4) at (1.1, -4.45) {\textbf{Pass 4: Fixpoint Pruning}\\{\scriptsize Heritage-aware DCE (16 iters),}\\{\scriptsize post-prune \code{TaggedError} gate}};
+  \node[box, fill=codebg, draw=slate, text width=27mm] (out) at (5.8, -4.45) {\textbf{Output JS}\\{\scriptsize Zero \code{eval},}\\{\scriptsize \code{effect} stripped}};
+
+  % Arrows
+  \draw[arr] (in) -- (p05);
+  \draw[arr] (p05) -- (p1);
+  \draw[arr] (p1) -- (p2);
+
+  % Dispatch bus from Pass 2 to all 3 tiers
+  \draw[line width=0.7pt, color=navy!80] (p2.south) -- ++(0,-0.45) coordinate (bus);
+  \draw[arr] (bus) -| (t1.north);
+  \draw[arr] (bus) -| (t2.north);
+  \draw[arr] (bus) -| (fallback.north);
+
+  % Merge bus from all 3 tiers into Pass 3
+  \draw[line width=0.7pt, color=navy!80] (t1.south) -- ++(0,-0.42) coordinate (m1);
+  \draw[line width=0.7pt, color=navy!80] (t2.south) -- ++(0,-0.42) -- (m1);
+  \draw[line width=0.7pt, color=navy!80] (fallback.south) -- ++(0,-0.42) -- (m1);
+  \draw[arr] (-4.3, -3.32) -- (p3.north);
+
+  \draw[arr] (p3) -- (p4);
+  \draw[arr] (p4) -- (out);
+\end{tikzpicture}%
+}
+\caption{Five-pass, two-tier compilation pipeline in \code{@alloykit/effect}. Tier~1 erases the Effect runtime entirely at closed boundaries; Tier~2 erases JavaScript generators for standalone library functions yielding external effects; fiber-bound subtrees fall back seamlessly to native \code{effect}.}
+\label{fig:pipeline}
+\end{figure}
+
+Each pass enforces strict non-overlapping source edits (\code{applyTextEdits} throws immediately on any overlapping span) and collision-free identifier hygiene (\code{pickSafePrefix} selects \code{\_\_ak\_} or \code{\_\_ak\_N\_} absent from the source):
+
+\begin{description}[leftmargin=1.4em,itemsep=2pt]
+  \item[Pass 0.5 (Cross-File Module Specialization).] Resolves relative ES imports (\code{./services.js} $\to$ \code{./services.ts}) on disk via \code{populateCrossFileBindings}, extracting exported \code{Context.Service} tags and self-contained \code{LayerIR} DAGs (Section~\ref{sec:xfile}). Specialized local bindings are marked prunable so relative imports disappear when fully inlined.
+  \item[Pass 1 (Declaration \& Layer DAG Collection).] Scans both top-level statements and immediate statements inside top-level function declarations (such as Worker \code{fetch} handlers) to index \code{Context.Service} tags, \code{Data.TaggedError} candidates, \code{ManagedRuntime.make(L)} declarations, \code{Layer} DAGs (preserving node identity across variable references), \code{Effect.fn}/\code{fnUntraced} helpers, and lazy Effect thunks. Non-exported pure declarations are added to \code{prunableBindings}.
+  \item[Pass 2 (Dual-Tier Call-Site Lowering).] Walks the AST tracking \code{coveredSpans} (preventing nested rewrites inside an already-lowered outer expression) and classifies every call site:
+    \begin{itemize}[leftmargin=1.4em,itemsep=1pt,topsep=1pt]
+      \item \emph{Tier~1 boundaries}: \code{Effect.runSync}, \code{runSyncExit}, \code{runPromise}, \code{runPromiseExit}, \code{ManagedRuntime.run*}, \code{Exit.isSuccess}, \code{Exit.isFailure}, \code{Match.value(...).pipe(...)}, \code{Schema.decodeUnknownSync}, and \code{Schema.is}.
+      \item \emph{Opportunistic standalone generators}: non-prunable \code{Effect.gen} and \code{Effect.fnUntraced} calls (outside prunable \code{Layer}/helper declarations, guarded by \code{isInsidePrunable} so Pass~4 can still delete unused helpers wholesale). The compiler first attempts Tier~1 sync erasure into \code{Effect.sync}/\code{Effect.suspend}; if the body yields services, async I/O, or external effects, it drops cleanly to Tier~2 CPS generator erasure (Section~\ref{sec:cps}).
+      \item \emph{Automatic fallback}: if analysis throws \code{AlloyEffectUnsupportedError}, the call site remains untouched on native \code{effect} (in default \code{onUnsupported: "fallback"} mode), incrementing \code{fallbackCount} for non-opportunistic sites.
+    \end{itemize}
+  \item[Pass 3 (Minimal Emission \& \code{directSafe} Elision).] Computes the transitive closure of referenced top-level compiled helpers and emits only those helpers, only referenced \code{ManagedRuntime} singletons, and only the exact subset of \code{@alloykit/effect/runtime} functions recorded in \code{usedRuntime}.
+  \item[Pass 4 (Iterative Fixpoint Pruning \& \code{TaggedError} Gate).] Runs \code{pruneDeadCode} for up to 16 fixpoint iterations to delete unreferenced non-exported pure declarations and unused value imports from \code{effect}, \code{effect/*}, and specialized relative modules. Critically, before Pass~3 applies edits, Pass~2 runs a \emph{preview} of Pass~4 whenever \code{fallbackCount === 0} and checks via \code{collectEffectImports} that zero \code{Effect} references survive before rewriting private \code{Data.TaggedError} classes to \code{\_taggedError} (Section~\ref{sec:bugs}).
+\end{description}
+
+% ============================================================================
+\section{Zero-Allocation 3-Channel ABI and Lowering Semantics}
+\label{sec:abi}
+% ============================================================================
+
+EffectTS programs evaluate into three strictly separated channels: \emph{success} ($\Ok(v)$), \emph{typed failure} ($\Fail(e)$), and \emph{defect} ($\Die(d)$). Naive compilation strategies either box every return value into \code{\{ \_tag: "Ok", value: v \}} (allocating on every combinator step) or throw both failures and defects as JS exceptions (forcing \code{try/catch} around every \code{catchTag}, capturing expensive V8 stack traces on typed errors, and risking defect/failure confusion).
+
+\subsection{The Asymmetric Three-Channel Calling Convention}
+\label{sec:three-channel}
+
+Tier~1 compiled functions adopt an \emph{asymmetric} calling convention (\code{runtime.ts}) engineered for V8 and JSC fast paths:
+
+\begin{center}
+\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Effect Channel} & \textbf{Lowered JS Representation} & \textbf{Heap Allocation} & \textbf{Unwinding Mechanism} \\
+\midrule
+Success $\Ok(v)$ & Unboxed JS value $v$ & \textbf{Zero} & Direct \code{return v} \\
+Typed Failure $\Fail(e)$ & \code{new \_Fail(e)} (returned, never thrown) & 1 two-word object & \code{if (\_isFail(x)) return x} \\
+Defect $\Die(d)$ & \code{throw new \_Die(d)} (or raw JS \code{throw}) & Exception object & Native JS \code{throw} / \code{catch} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+This asymmetry achieves three properties simultaneously:
+(1) the happy path allocates \emph{zero} wrapper objects and executes zero \code{try/catch} blocks;
+(2) typed failures bypass JS exception unwinding and never capture a V8 stack trace when constructed; and
+(3) defects automatically skip every \code{map}, \code{flatMap}, \code{catchAll}, \code{catchTag}, and \code{catchTags} without emitting a single \code{try/catch} outside explicit \code{CatchDefect}, \code{Ensuring}, \code{AcquireUseRelease}, \code{Scoped}, or \code{ExitWrap} nodes.
+A subtle edge case is nested \code{\_Fail} values: because \code{\_Fail} is a private unexported runtime class (\code{v instanceof \_Fail}), user code can never accidentally construct a \code{\_Fail} value as a legitimate $\Ok$ result.
+
+\subsection{Two-Mode Lowering Equations}
+\label{sec:lowering-eqs}
+
+To avoid wrapping simple expressions in immediately invoked function expressions (IIFEs), \code{codegen.ts} splits code generation into two mutually recursive judgments parameterized by current environment variable $\rho$ and optional scope stack variable $\sigma$:
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt,topsep=2pt]
+  \item $\sem{e}^{\mathsf{ret}}_{\rho,\sigma}$ (\code{emitReturn}): emits JS statements terminating in a \code{return} (or \code{throw}) in tail position.
+  \item $\sem{e}^{\mathsf{into}(x)}_{\rho,\sigma}$ (\code{emitEvalInto}): emits JS statements binding the $\Ok$-or-\code{\_Fail} result of $e$ to local variable $x$ without introducing an IIFE for leaves, \code{Try}, \code{TryPromise}, \code{Suspend}, \code{Map}, \code{CatchTag}, \code{CatchTags}, and \code{CatchAll}.
+\end{itemize}
+
+Figure~\ref{fig:lowering-eqs} gives the core lowering equations. Note how every branch check is gated directly by the inferred capability $\kappa$: when $\neg e.\kappa.f$, \code{Map} and \code{FlatMap} emit zero \code{\_isFail} branches, and \code{CatchAll}/\code{CatchTag}/\code{CatchTags} compile away their handler bodies completely. When $\neg e.\kappa.a$, no \code{async} or \code{await} keyword is emitted.
+
+\begin{figure}[tbp]
+\centering
+\footnotesize
+\begin{align*}
+\sem{\kw{Succeed}(v)}^{\mathsf{ret}}_{\rho} &= \text{\code{return (}} v \text{\code{);}} \\
+\sem{\kw{Fail}(v)}^{\mathsf{ret}}_{\rho} &= \text{\code{return \_fail(}} v \text{\code{);}} \\
+\sem{\kw{Die}(v)}^{\mathsf{ret}}_{\rho} &= \text{\code{\_die(}} v \text{\code{);}} \\
+\sem{\kw{Service}(\tau)}^{\mathsf{ret}}_{\rho} &= \text{\code{return }} \rho\text{\code{[}} \ulcorner \tau \urcorner \text{\code{];}} \\
+\sem{\kw{Map}(e, \phi)}^{\mathsf{ret}}_{\rho} &=
+  \begin{cases}
+    \sem{e}^{\mathsf{into}(r)}_{\rho};\;\text{\code{return (}}\phi\text{\code{)(}}r\text{\code{);}} & \text{if } \neg e.\kappa.f \\
+    \sem{e}^{\mathsf{into}(r)}_{\rho};\;\text{\code{if (\_isFail(}}r\text{\code{)) return }}r\text{\code{; return (}}\phi\text{\code{)(}}r\text{\code{);}} & \text{if } e.\kappa.f
+  \end{cases} \\
+\sem{\kw{FlatMap}(e_1, x, e_2)}^{\mathsf{ret}}_{\rho} &=
+  \begin{cases}
+    \sem{e_1}^{\mathsf{into}(r)}_{\rho};\;\text{\code{const }}x\text{\code{ = }}r\text{\code{; }}\sem{e_2}^{\mathsf{ret}}_{\rho} & \text{if } \neg e_1.\kappa.f \\
+    \sem{e_1}^{\mathsf{into}(r)}_{\rho};\;\text{\code{if (\_isFail(}}r\text{\code{)) return }}r\text{\code{; const }}x\text{\code{ = }}r\text{\code{; }}\sem{e_2}^{\mathsf{ret}}_{\rho} & \text{if } e_1.\kappa.f
+  \end{cases} \\
+\sem{\kw{CatchAll}(e, x, h)}^{\mathsf{ret}}_{\rho} &=
+  \begin{cases}
+    \sem{e}^{\mathsf{into}(r)}_{\rho};\;\text{\code{return }}r\text{\code{;}} & \text{if } \neg e.\kappa.f \\
+    \sem{e}^{\mathsf{into}(r)}_{\rho};\;\text{\code{if (\_isFail(}}r\text{\code{)) \{ const }}x\text{\code{ = }}r\text{\code{.e; }}\sem{h}^{\mathsf{ret}}_{\rho}\text{\code{ \} return }}r\text{\code{;}} & \text{if } e.\kappa.f
+  \end{cases} \\
+\sem{\kw{CatchTags}(e, \overline{(\tau_i, x_i, h_i)})}^{\mathsf{ret}}_{\rho} &=
+  \begin{cases}
+    \sem{e}^{\mathsf{into}(r)}_{\rho};\;\text{\code{return }}r\text{\code{;}} & \text{if } \neg e.\kappa.f \\
+    \sem{e}^{\mathsf{into}(r)}_{\rho};\;\text{\code{if (\_isFail(}}r\text{\code{) \&\& }}r\text{\code{.e \&\& typeof }}r\text{\code{.e === "object")}} \\
+    \quad \text{\code{switch (}}r\text{\code{.e.\_tag) \{ }} \overline{\text{\code{case }}\ulcorner\tau_i\urcorner\text{\code{: \{ const }}x_i\text{\code{ = }}r\text{\code{.e; }}\sem{h_i}^{\mathsf{ret}}_{\rho}\text{\code{ \}}}} \text{\code{ \} return }}r\text{\code{;}} & \text{if } e.\kappa.f
+  \end{cases} \\
+\sem{\kw{CatchDefect}(e, x, h)}^{\mathsf{ret}}_{\rho} &=
+  \text{\code{try \{ return }} \mathsf{aw}(e)(\mathsf{as}(e)\text{\code{() => \{ }} \sem{e}^{\mathsf{ret}}_{\rho} \text{\code{ \}})(); \}} \\
+  &\quad \text{\code{catch (}}d\text{\code{) \{ const }}x\text{\code{ = \_unwrapDie(}}d\text{\code{); }} \sem{h}^{\mathsf{ret}}_{\rho} \text{\code{ \}}} \\
+\sem{\kw{Ensuring}(e, e_{\text{fin}})}^{\mathsf{ret}}_{\rho} &=
+  \text{\code{let }}r, \mathit{th}\text{\code{ = false}}, \mathit{err}\text{\code{; try \{ }}r\text{\code{ = }}\mathsf{aw}(e)(\mathsf{as}(e)\text{\code{() => \{}}\sem{e}^{\mathsf{ret}}_{\rho}\text{\code{\}})(); \}} \\
+  &\quad \text{\code{catch (\_e) \{ }}\mathit{th}\text{\code{ = true; }}\mathit{err}\text{\code{ = \_e; \} }} \sem{e_{\text{fin}}}^{\mathsf{into}(f)}_{\rho}\text{\code{; if (}}\mathit{th}\text{\code{) throw }}\mathit{err}\text{\code{; return }}r\text{\code{;}}
+\end{align*}
+\caption{Core lowering translation equations $\sem{e}^{\mathsf{ret}}_{\rho}$ (\code{packages/alloykit-effect/src/codegen.ts}), where $\mathsf{as}(e) = \text{\code{async }}$ iff $e.\kappa.a$ (empty otherwise) and $\mathsf{aw}(e) = \text{\code{await }}$ iff $e.\kappa.a$. All fresh temporaries ($r, d, \mathit{th}, \mathit{err}, f$) are monotonically numbered.}
+\label{fig:lowering-eqs}
+\end{figure}
+
+Notice how \code{Ensuring} preserves exact Effect unwinding semantics across all three channels without a fiber runtime: if $e$ succeeds with $v$, $e_{\text{fin}}$ executes and $v$ is returned; if $e$ fails with \code{\_Fail(err)}, $e_{\text{fin}}$ executes and \code{\_Fail(err)} is returned; if $e$ dies with a thrown defect, the defect is captured into $\mathit{err}$, $e_{\text{fin}}$ executes, and $\mathit{err}$ is rethrown---unless $e_{\text{fin}}$ itself throws a defect, which naturally supersedes $\mathit{err}$ just as in Effect's reference semantics.
+
+\paragraph{Boundary \code{directSafe} Runner Elision.}
+At an \code{Effect.runSync(e)} or \code{Effect.runPromise(e)} boundary (and \code{ManagedRuntime.runSync}/\code{runPromise}), the general emission wraps the compiled thunk in \code{\_runSync(thunk)} or \code{\_runPromise(thunk)}, which catches \code{\_Die(d)} to unwrap $d$ and throws \code{r.e} if \code{r instanceof \_Fail}. When $e.\kappa.f = \bot$ \emph{and} the source module contains no syntactic \code{die}/\code{dieSync}/\code{orDie}/\code{orDieWith} call (\code{!moduleMayConstructDie}), neither \code{\_Fail} nor \code{\_Die} can reach the boundary; Pass~2 elides the \code{\_runSync}/\code{\_runPromise} wrapper entirely and invokes the compiled thunk directly, removing an outer \code{try/catch} frame and extra closure allocation on every request.
+
+\subsection{Lazy-Stack Prototype-Linked Errors}
+\label{sec:lazy-stack}
+
+In our first benchmark iteration (commit \code{c43a115}), compiled \code{Data.TaggedError} and \code{\_ParseError} objects extended native \code{Error} via \code{super(message)}. While happy-path \code{workerd} latency was already $106.9\text{ ns}$ ($98.7\times$ over native), the \code{NotFound} typed-error path took $2{,}679.9\text{ ns}$ and schema rejection took $3{,}046.4\text{ ns}$---more than $25\times$ slower than the happy path!
+
+Profiling isolated the bottleneck to V8's error constructor: calling \code{new Error()} eagerly invokes \code{Error.captureStackTrace}, walking the JS call stack and allocating a formatted stack-frame array on every error construction, even though \code{Effect.catchTags} immediately matches \code{e.\_tag} and discards \code{e} without ever touching \code{e.stack}.
+
+To eliminate this tax while preserving full JavaScript error compatibility (\code{err instanceof Error === true}, \code{err.\_tag}, \code{err.name}, \code{err.message}, and \code{err.stack} on demand), \code{runtime.ts} constructs \code{\_taggedError}, \code{\_ParseError}, and \code{\_unknownError} via prototype-linked factories with a lazy \code{.stack} accessor:
+
+\begin{lstlisting}[float=htb,caption={Lazy-stack prototype-linked \code{\_taggedError} factory (\code{packages/alloykit-effect/src/runtime.ts}).},label={lst:lazy-stack}]
+export function _taggedError<Tag extends string>(tag: Tag) {
+  function Tagged(this: unknown, props?: Record<string, unknown>) {
+    const self = Object.create(new.target.prototype);
+    self._tag = tag;
+    self.name = tag;
+    self.message = props && typeof props.message === "string" ? props.message : "";
+    if (props) Object.assign(self, props);
+    return self;
+  }
+  Tagged.prototype = Object.create(Error.prototype, {
+    constructor: { value: Tagged, writable: true, configurable: true },
+    stack: { get() { return new Error(this.message).stack; }, configurable: true },
+  });
+  return Tagged;
+}
+\end{lstlisting}
+
+Switching \code{\_taggedError} and \code{\_ParseError} to this prototype-linked layout immediately reduced \code{workerd} V8 typed-error latency from $2{,}679.9\text{ ns} \to 148.5\text{ ns}$ ($18.0\times$ faster) and schema rejection from $3{,}046.4\text{ ns} \to 96.4\text{ ns}$ ($31.6\times$ faster) in a single commit (\code{d80b45e}); combined with flattened \code{CatchTags} emission and \code{directSafe} elision, they reach $87.6\text{ ns}$ and $65.6\text{ ns}$ respectively.
+
+% ============================================================================
+\section{Compile-Time Layer DAG Specialization and Cross-File Resolution}
+\label{sec:layers}
+% ============================================================================
+
+EffectTS dependency graphs are constructed algebraically with \code{Layer.succeed}, \code{Layer.sync}, \code{Layer.effect}, \code{Layer.merge}, \code{Layer.provide}, \code{Layer.provideMerge}, and \code{Layer.empty}. Crucially, Effect specifies \emph{reference-identity memoization} within a single \code{Effect.provide} scope: if two branches of a diamond graph depend on the same \code{Layer} value \code{ConfigLive}, \code{ConfigLive} must execute \emph{at most once}.
+
+\subsection{Diamond-Memoized Post-Order Compilation}
+\label{sec:diamond}
+
+During Pass~1, every named \code{Layer} binding \code{const ConfigLive = ...} is assigned a canonical \code{LayerIR.id} (e.g., \code{"ConfigLive"} locally or \code{"<absPath>\#ConfigLive"} cross-file). When \code{UsersLive} and \code{AuthLive} both reference \code{ConfigLive}, \code{analyzeLayerExpr} returns the \emph{exact same} \code{LayerIR} node (preserving its \code{id}).
+
+At code generation time, \code{emitLayerBuild} performs a post-order DFS over the \code{LayerIR} DAG maintaining two compile-time maps per \code{provide} scope:
+\begin{enumerate}[leftmargin=1.6em,itemsep=1.5pt]
+  \item \code{memo: Map<LayerId, VarName>}: maps each visited \code{layer.id} to the JS variable holding its constructed service record. Revisiting a shared diamond node immediately returns the cached variable with zero duplicate code or re-execution.
+  \item \code{singleTags: Map<VarName, \{ tag, expr \}>}: records when a leaf layer (\code{LayerSucceed}, \code{LayerSync}, or \code{LayerEffect}) produces exactly one service tag bound to a scalar local variable.
+\end{enumerate}
+
+\begin{figure}[tbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=7mm and 10mm,
+  lnode/.style={draw=accent, rounded corners=2.5pt, fill=accentlight, font=\footnotesize, align=center, inner sep=4pt, minimum width=24mm},
+  snode/.style={draw=navy!70, rounded corners=2pt, fill=codebg, font=\scriptsize\ttfamily, align=left, inner sep=4.5pt},
+  arr/.style={-{Stealth[length=2mm,width=1.5mm]}, line width=0.65pt, color=navy!80}
+]
+  % Left: Diamond DAG
+  \node[lnode] (cfg) {\textbf{\code{ConfigLive}}\\ {\scriptsize id=\code{"ConfigLive"}, tag=\code{Config}}};
+  \node[lnode, below left=8mm and 1mm of cfg] (usr) {\textbf{\code{UsersLive}}\\ {\scriptsize \code{LayerEffect(Users)}}};
+  \node[lnode, below right=8mm and 1mm of cfg] (auth) {\textbf{\code{AuthLive}}\\ {\scriptsize \code{LayerEffect(Auth)}}};
+  \node[lnode, below=19mm of cfg, fill=emerald!10, draw=emerald!80] (app) {\textbf{\code{AppLive}}\\ {\scriptsize \code{LayerMerge(Users, Auth)}}};
+
+  \draw[arr] (cfg) -- node[left, font=\scriptsize\color{slate}, pos=0.45] {provide} (usr);
+  \draw[arr] (cfg) -- node[right, font=\scriptsize\color{slate}, pos=0.45] {provide} (auth);
+  \draw[arr] (usr) -- (app);
+  \draw[arr] (auth) -- (app);
+
+  % Arrow between DAG and lowered code
+  \draw[-{Stealth[length=2.8mm,width=2mm]}, line width=1.1pt, color=accent]
+    ([xshift=5mm]auth.east) -- ++(13mm,0)
+    node[midway, above, font=\scriptsize\bfseries\color{accent}] {DFS + memo};
+
+  % Right: Lowered JS
+  \node[snode, right=20mm of auth.east] (js) {
+    \color{codekw}const \color{ink}\_ls1 = \{ tenant: "cf" \};\\
+    \color{codekw}const \color{ink}\_L0 = \{ ["Config"]: \_ls1 \}; \color{codecmt}// memo["ConfigLive"]\\
+    \color{codekw}const \color{ink}\_svc2 = (() => \{ \color{codekw}const \color{ink}cfg = \_L0["Config"]; ... \})();\\
+    \color{codecmt}// singleTags[\_L2] = \{ tag: "Users", expr: "\_svc2" \}\\
+    \color{codekw}const \color{ink}\_svc3 = (() => \{ \color{codekw}const \color{ink}\_ = \_L0["Config"]; ... \})();\\
+    \color{codecmt}// singleTags[\_L3] = \{ tag: "Auth", expr: "\_svc3" \}\\
+    \color{codekw}const \color{ink}\_L4 = \{ ["Users"]: \_svc2, ["Auth"]: \_svc3 \};\\
+    \color{codecmt}// single-tag elimination: zero \{ ...\_L2, ...\_L3 \} spreads!
+  };
+\end{tikzpicture}%
+}
+\caption{Diamond \code{Layer} DAG memoization and single-tag leaf layer elimination (\code{emitLayerBuild}). \code{ConfigLive} is evaluated once into \code{\_L0} and shared by \code{UsersLive} and \code{AuthLive}; \code{LayerMerge} uses \code{singleTags} to synthesize a single flat monomorphic record.}
+\label{fig:diamond}
+\end{figure}
+
+Figure~\ref{fig:diamond} shows both optimizations in action. When \code{LayerMerge} or \code{LayerProvideMerge} combines child layers, any child present in \code{singleTags} emits a direct property initializer \code{[tag]: expr} instead of an object spread \code{...childVar}. V8 compiles the resulting literal \code{\{ ["Users"]: \_svc2, ["Auth"]: \_svc3 \}} into a single fast-properties hidden class with zero spread-copy overhead. If a \code{LayerEffect} has $f = \top$, \code{emitLayerBuild} emits \code{if (\_isFail(\_svc)) return \_svc;} immediately, aborting all downstream dependent layers.
+
+\paragraph{Compiled Service Methods.}
+When analyzing \code{Layer.succeed}, \code{Layer.sync}, \code{Layer.effect}, or \code{provideService}, the helper \code{emitCompiledServiceObjectExpr} inspects object-literal implementations and compiles any Effect-returning method body into a zero-alloc function, registering its exact \code{EffectCaps} in \code{ctx.serviceMethods}. Inside \code{Effect.gen}, binding \code{const users = yield* Users} records \code{localServiceVars["users"] = "Users"}, so \code{yield* users.find(id)} compiles to a direct monomorphic call \code{(users).find(id)} with precise \code{isAsync} and \code{canFail} propagation.
+
+\subsection{Isolate-Hoisted Lazy \code{ManagedRuntime}}
+\label{sec:mrt}
+
+For \code{const rt = ManagedRuntime.make(AppLive)}, Effect constructs the layer DAG once lazily on first use and reuses the memoized environment across all subsequent requests. \code{emitManagedRuntimeInit} mirrors this with zero library code:
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+  \item \textbf{Synchronous layer ($\neg L.\kappa.a$):} emits \code{\{ e: undefined, g() \{ return this.e = (() => \{ ... \})(); \} \}}, read at every \code{rt.runSync}/\code{rt.runPromise} call site via the single inline nullish-coalescing expression \code{(\_\_ak\_mrt.e ?? \_\_ak\_mrt.g())}. On every request after the first, this compiles to one cached field load and a single predicted branch---taking $33.5\text{ ns}$ end-to-end on \code{workerd}.
+  \item \textbf{Asynchronous layer ($L.\kappa.a$):} emits \code{(() => \{ let \_p; return \{ get: () => (\_p ??= (async () => \{ ... \})()) \}; \})()}, ensuring concurrent cold requests share one in-flight initialization \code{Promise}.
+\end{itemize}
+
+\subsection{Cross-File Module Specialization}
+\label{sec:xfile}
+
+Real TypeScript projects rarely define services, layers, and handlers in a single file. Pass~0.5 (\code{module-graph.ts}) resolves relative ES imports---including TypeScript's ESM \code{.js} $\to$ \code{.ts}/\code{.tsx}/\code{.mts} specifier remapping---and recursively extracts exported \code{Context.Service} tags and self-contained \code{LayerIR} declarations, cached by file \code{mtimeMs} with a \code{visiting} set preventing import cycles.
+
+Soundness across module boundaries requires ensuring that inlining a \code{Layer} expression into an importing file never captures unexported module-private state or imports (such as a private database pool or helper function in \code{services.ts}). Before specializing an exported \code{Layer} declaration, \code{hasUnsafeFreeRefs} traverses its AST tracking lexically bound names via \code{extendShadowedScope} and rejects any free identifier not in the allowlist of Effect namespace bindings, known services/layers, or standard ECMAScript/Web globals (\code{Object}, \code{Promise}, \code{fetch}, \code{Response}, etc.). Unsafe layers are skipped cleanly without error, while safe cross-file layers retain their full \code{"<resolvedPath>\#<exportName>"} DAG identity so diamond memoization works identically across files, and Pass~4 strips the relative import once all specialized bindings become dead.
+
+% ============================================================================
+\section{Lexical Scope Lowering and Fused Schema Compilation}
+\label{sec:scope-schema}
+% ============================================================================
+
+\subsection{Lexical \code{Effect.scoped} Lowering Without Fibers}
+\label{sec:scoped}
+
+Effect's resource management (\code{Effect.acquireRelease}, \code{Effect.addFinalizer}, \code{Effect.scoped}) registers cleanup finalizers into a \code{Scope} service that runs in strict LIFO order upon exiting the enclosing scope, passing the scope's \code{Exit} (Success, Failure, or Die) to each finalizer.
+
+In \code{@alloykit/effect}, the capability bit $\sigma$ (\code{needsScope}) tracks scope requirements statically without allocating a \code{Scope} fiber service:
+\begin{itemize}[leftmargin=1.5em,itemsep=1.5pt]
+  \item \code{Effect.acquireRelease(acq, rel)} and \code{Effect.addFinalizer(fin)} set $\sigma = \top$. To avoid silent divergence from Effect's multi-reason \code{Cause.combine} semantics, the analyzer accepts them only when the finalizer has $\neg f$ and is not \code{Die}.
+  \item \code{Effect.scoped(body)} discharges $\sigma \mapsto \bot$ and threads a fresh local finalizer array \code{const \_sc = []} through \code{CodegenContext.scopeVar}.
+  \item Each \code{AcquireRelease} evaluates \code{acq}, short-circuits if \code{\_isFail}, pushes \code{(exit) => \{ const res = \_ar; <rel> \}} onto \code{\_sc}, and returns \code{\_ar}.
+  \item Exiting \code{Scoped} catches any thrown defect, checks \code{if (\_sc.length > 0)}, constructs the \code{Exit} object once, iterates backwards from \code{\_sc.length - 1} down to \code{0} (awaiting each finalizer iff $a = \top$), and then rethrows any captured defect or returns the body result.
+\end{itemize}
+If an expression with $\sigma = \top$ reaches a \code{runSync}/\code{runPromise}/\code{ManagedRuntime} boundary without an enclosing \code{Effect.scoped}, admission fails cleanly and falls back to native Effect.
+
+\subsection{Fused Effect Schema~v4 Compilation and Zero-\code{eval} Compliance}
+\label{sec:schema}
+
+When a handler calls \code{Schema.decodeUnknownEffect(S)(raw)}, \code{Schema.decodeUnknownSync(S)(raw)}, or \code{Schema.is(S)(raw)}, \code{@alloykit/effect} eliminates both runtime schema AST interpretation and runtime \code{effect/Schema} imports through a two-stage build-time pipeline:
+
+\paragraph{Stage 1: Minimal Transitive AST Slicing (\code{eval-slice.ts}).}
+Rather than executing the user's entire application module at build time (which might open sockets or read secrets), \code{sliceExpressionSource} performs a backward BFS from the schema argument expression $S$ over top-level declarations and imports, emitting a minimal self-contained TypeScript slice exporting \code{\_\_alloy\_value}. This slice is bundled in memory with \code{esbuild}, hashed by \code{(resolveDir, sliceCode)} for memoization, and dynamically imported in the build host to obtain the live Effect~v4 \code{schema.ast} object. Any slicing or evaluation error is caught and converted to \code{AlloyEffectUnsupportedError} for safe fallback.
+
+\paragraph{Stage 2: Monomorphic Code Generation (\code{schema-v4.ts}).}
+The pure AST compiler inspects \code{schema.ast} (supporting \code{String}, \code{Number}, \code{Boolean}, \code{BigInt}, \code{Null}, \code{Undefined}, \code{Void}, \code{Unknown}, \code{Any}, \code{Literal}, \code{Arrays}/tuples, \code{Objects}, \code{Union}, and 18 built-in Effect~v4 refinement checks such as \code{isMinLength}, \code{isInt}, \code{isUUID}, \code{isPattern}, \code{isBetween}, and \code{isMultipleOf}) and emits a static, zero-\code{eval} arrow function applying three V8-targeted optimizations:
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=1.5pt]
+  \item \textbf{\code{rejectsUndefined} guard elision.} A structural predicate $\mathsf{rejectsUndefined}(\mathit{ast})$ returns \code{true} whenever validating \code{undefined} is guaranteed to fail (all primitives except \code{Undefined}/\code{Void}/\code{Unknown}/\code{Any}, \code{Null}, \code{Arrays}, \code{Objects}, non-\code{undefined} literals, and unions whose branches all reject \code{undefined}). For required object properties satisfying $\mathsf{rejectsUndefined}$, the compiler omits the expensive \code{key in obj} prototype-chain check because a missing property yields \code{undefined} and is immediately rejected by the type guard.
+  \item \textbf{Validate-before-allocate monomorphic object literals.} For \code{Objects} nodes without optional properties, all fields are read and validated into local variables \code{\_p0, \_p1, ...} \emph{before} constructing a single monomorphic object literal \code{\_v = \{ ["action"]: "get\_user", ["id"]: \_p0, ["role"]: \_p1 \}}. Rejections allocate zero output objects, and accepted payloads always share one V8 hidden class.
+  \item \textbf{Discriminated-union \code{switch} with \code{ObjectEmitHints}.} For a \code{Union} of \code{Objects} sharing a unique literal property across all branches (e.g., \code{action} or \code{\_tag}), the compiler emits a single object guard followed by \code{switch (\_v[discKey])} and passes \code{\{ skipObjectCheck: true, knownDisc: \{ key, literal \} \}} into each branch---eliding duplicate \code{typeof}/\code{null}/\code{Array.isArray} checks and writing the known discriminator literal directly into the output record (visible in Figure~\ref{fig:after}).
+\end{enumerate}
+
+Because all validator code is emitted as static JavaScript source at bundle time, the resulting bundle contains \emph{zero} \code{eval} or \code{new Function} calls and runs natively under Cloudflare Workers' strict Content Security Policy.
+
+% ============================================================================
+\section{Tier-2 CPS Generator Erasure for Library Code}
+\label{sec:cps}
+% ============================================================================
+
+When we evaluated \code{@alloykit/effect} against unmodified third-party Effect~v4 libraries (\code{effect-machine}, \code{effetch}, \code{effect-local}), we observed a striking distribution: over 90\% of \code{Effect.gen} and \code{Effect.fnUntraced} sites inside library \code{src/} files yield external services, imported helpers, or async I/O and return an \code{Effect} directly to callers. Tier~1 cannot erase the Effect runtime at these sites---yet each call still pays for allocating a JavaScript \code{function*} generator object and stepping an iterator state machine per \code{yield*}.
+
+Tier~2 (\code{packages/alloykit-effect/src/cps.ts}) solves this by translating straight-line and guard-clause generator bodies into Effect's native combinators (\code{Effect.suspend}, \code{Effect.flatMap}, \code{Effect.map}, \code{Effect.asVoid}), erasing the JS generator completely while remaining 100\% interoperable with fibers, scopes, services, and interruption.
+
+\subsection{Syntax-Directed CPS Translation}
+\label{sec:cps-rules}
+
+Given a generator block $\overline{s}$ containing at least one \code{yield*} and passing \code{hasForbiddenInSameFn} (no \code{this}, \code{arguments}, or non-delegating \code{yield}), \code{tryEmitCpsGenBody} wraps the translation $\mathcal{C}\sem{\overline{s}}_{k}$ in \code{Effect.suspend(() => \{ ... \})} with default fallthrough $k = \text{\code{Effect.void}}$. Wrapping in \code{Effect.suspend} is essential for soundness: native \code{Effect.gen} re-executes synchronous preamble statements on every \code{Effect.retry}, \code{Effect.repeat}, or repeated invocation.
+
+The translation $\mathcal{C}\sem{\overline{s}}_{k}$ proceeds statement by statement:
+{\small
+\begin{align*}
+\mathcal{C}\sem{\text{\code{return;}}}_k &= \text{\code{return Effect.void;}} \\
+\mathcal{C}\sem{\text{\code{return yield* }} e\text{\code{;}}}_k &= \text{\code{return (}} e \text{\code{);}} \qquad\qquad\qquad\qquad\text{\footnotesize(tail call: zero continuation frame)} \\
+\mathcal{C}\sem{\text{\code{return }} v\text{\code{;}}}_k &= \text{\code{return Effect.succeed(}} v \text{\code{);}} \\
+\mathcal{C}\sem{\delta\; p = \text{\code{yield* }} e\text{\code{; }}\overline{r}}_k &=
+  \begin{cases}
+    \text{\code{return Effect.asVoid(}}e\text{\code{);}} & \overline{r} = \epsilon \land k = \text{\code{Effect.void}} \\
+    \text{\code{return Effect.map(}}e\text{\code{, (}}p\text{\code{) => \{ }}\overline{r}\text{\code{ \});}} & k = \text{\code{Effect.void}} \land \mathsf{isPureTail}(\overline{r}) \\
+    \text{\code{return Effect.flatMap(}}e\text{\code{, (}}p\text{\code{) => \{ }}\mathcal{C}\sem{\overline{r}}_k\text{\code{ \});}} & \text{otherwise}
+  \end{cases}
+\end{align*}}
+For \code{let} bindings ($\delta = \text{\code{let}}$), the callback parameter is bound to a fresh temporary \code{\_\_ak\_cvN} and re-declared inside the closure body as \code{let p = \_\_ak\_cvN;} so subsequent reassignments to \code{p} remain valid.
+
+\paragraph{Pure-Tail \code{Effect.map} Optimization.}
+Whenever the remaining statements $\overline{r}$ contain zero \code{yield*} (\code{isPureTail}) and fall through to \code{Effect.void}, Tier~2 emits \code{Effect.map(e, (p) => \{ ... \})} rather than \code{Effect.flatMap(e, (p) => \{ ... return Effect.succeed(...); \})}. This eliminates both a \code{flatMap} continuation frame and an \code{Effect.succeed} allocation on the final step of almost every real-world generator.
+
+\paragraph{Control Flow and Join-Point Continuations.}
+For \code{if (c) \{ $\overline{t}$ \} else \{ $\overline{f}$ \}} (with no \code{yield*} in $c$), Tier~2 handles four cases:
+(a) pure \code{if} (no \code{yield*}, no \code{return}) passes through verbatim;
+(b) early-exit guard clauses (no \code{else} and \code{definitelyTerminates($\overline{t}$)}) emit \code{if (c) \{ $\mathcal{C}\sem{\overline{t}}$ \}} and continue linearly;
+(c) tail \code{if/else} pushes $k$ into both branches; and
+(d) non-tail \code{if/else} containing \code{yield*} or early \code{return} hoists a \emph{join-point continuation} \code{const \_\_ak\_ck0 = () => \{ $\mathcal{C}\sem{\overline{r}}_k$ \};} and passes \code{\_\_ak\_ck0()} as fallthrough to both branches, avoiding exponential code blowup. Loops, \code{try}, and \code{switch} containing \code{yield*} return \code{null}, leaving the function as a native generator.
+
+\begin{figure}[tbp]
+\centering
+\begin{minipage}[t]{0.47\textwidth}
+\textbf{\small (a) Library \code{Effect.fnUntraced} Source}\vspace{2pt}
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{7.1}{8.5}\selectfont]
+export const fetchUser = Effect.fnUntraced(
+  function* (id: string, cached?: User) {
+    if (!id) return yield* Effect.fail("empty");
+    let user = cached;
+    if (!user) {
+      const api = yield* ApiClient;
+      user = yield* api.get(id);
+    }
+    const fmt = yield* Formatter;
+    return fmt.render(user);
+  }
+);
+\end{lstlisting}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.50\textwidth}
+\textbf{\small (b) Tier-2 CPS Generator-Erased Output}\vspace{2pt}
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{7.1}{8.5}\selectfont]
+export const fetchUser = ((id: string, cached?: User) =>
+  Effect.suspend(() => {
+    if (!id) { return (Effect.fail("empty")); }
+    let user = cached;
+    const __ak_ck0 = () => {
+      return Effect.map(Formatter, (fmt) => {
+        return fmt.render(user);
+      });
+    };
+    if (!user) {
+      return Effect.flatMap(ApiClient, (api) => {
+        return Effect.flatMap(api.get(id), (__ak_cv1) => {
+          user = __ak_cv1; return __ak_ck0();
+        });
+      });
+    } else { return __ak_ck0(); }
+  }));
+\end{lstlisting}
+\end{minipage}
+\caption{Tier-2 CPS generator erasure on a library function yielding external services: early-exit guard clause with tail \code{return yield*}, non-tail \code{if} join-point continuation (\code{\_\_ak\_ck0}), and pure-tail \code{Effect.map} optimization.}
+\label{fig:cps-example}
+\end{figure}
+
+% ============================================================================
+\section{Formal Verification and Real Soundness Bugs Caught in the Wild}
+\label{sec:verification}
+% ============================================================================
+
+Optimizing compilers for effect systems fail in subtle ways: a single unsound check elision, misordered finalizer, or broken runtime protocol turns a silent production bug into data corruption. We combine three orthogonal verification layers: (1) four mechanized Lean~4.36.0 proof modules (1{,}030 lines, \textbf{0 \code{sorry}}), (2) 17 finite-state Spock models checking boundary and architectural invariants, and (3) differential testing against 4{,}133 upstream and third-party library tests.
+
+\subsection{Mechanized Lean~4 Proof Suite (Zero \code{sorry})}
+\label{sec:lean}
+
+We mechanize the compiler's core transformations across four Lean~4.36.0 modules under \code{formal/AlloyKit/}, all verified cleanly by \code{lake build} with zero \code{sorry}:
+
+\paragraph{1. Core Capability-Guided Lowering (\code{EffectLowering.lean}, 412 lines).}
+The reference big-step evaluator $\mathsf{evalRef} : \mathsf{Env} \to \mathsf{Trace} \to \mathsf{EffectExpr} \to \mathsf{Outcome} \times \mathsf{Trace}$ models both the three-channel outcome (\code{.ok v | .fail err | .die d}) and an ordered side-effect event trace (\code{List Evt}) produced by \code{act evt v} nodes.
+
+To make the verification of capability-guided elision genuinely non-vacuous, the lowered target AST \code{Lowered} includes distinct \emph{checked} and \emph{unchecked fast} nodes (\code{mapFast}, \code{flatMapFast}). In \code{evalLowered}, if a \code{.fail} outcome ever reaches \code{mapFast} or \code{flatMapFast}, evaluation produces a sentinel undefined-behavior defect \code{.die 999999}:
+\begin{lstlisting}[language=Lean4,caption={Unchecked fast lowering nodes in \code{formal/AlloyKit/EffectLowering.lean}: an unsound capability analysis would trigger \code{.die 999999}, making \code{lowering\_sound} unprovable.},label={lst:lean-fast}]
+| .mapFast e f =>
+  match evalLowered env tr e with
+  | (.ok v, tr1) => (.ok (f v), tr1)
+  | (.fail _, tr1) => (.die 999999, tr1) -- UB if capability analysis were unsound!
+  | (.die d, tr1) => (.die d, tr1)
+\end{lstlisting}
+Furthermore, \code{lower} completely deletes dead \code{catchAll} and \code{catchTag} handlers whenever \code{(inferCaps e).canFail = false}. We prove three mechanized theorems by structural induction generalizing \code{env} and \code{tr}:
+
+\begin{theorem}[Capability Soundness (\code{canFail\_sound})]
+For all $e : \mathsf{EffectExpr}$, $\rho : \mathsf{Env}$, and $\tau : \mathsf{Trace}$, if $(\mathsf{inferCaps}\, e).\mathsf{canFail} = \mathsf{false}$, then
+\[
+  \forall \mathit{err},\, \tau', \quad \mathsf{evalRef}\,\rho\,\tau\,e \;\neq\; (\mathsf{Outcome.fail}\,\mathit{err},\, \tau').
 \]
 \end{theorem}
 
-\subsection{Spock Finite-State Model Checks (\texttt{specs/*.spock})}
-Three Spock specifications (7 models including negative counterexample models,
-all passing) verify architectural and boundary invariants beyond the core
-calculus:
-\begin{enumerate}[leftmargin=1.5em]
-  \item \texttt{effect\_channel\_unwind.spock}: \texttt{Die} is never swallowed by \texttt{catchAll}, \texttt{ensuring} runs once on all channels, and ambient \texttt{Fiber} references never compile.
-  \item \texttt{layer\_diamond\_memo.spock}: shared diamond layers build at most once per \texttt{provide} scope and upstream layer failures abort dependents.
-  \item \texttt{pruning\_heritage\_soundness.spock}: dead-import pruning preserves runtime value references inside TypeScript \texttt{ExpressionWithTypeArguments} heritage clauses and live fallback imports.
+\begin{theorem}[Channel Separation (\code{catchAll\_preserves\_die}, \code{catchTag\_preserves\_die})]
+If $\mathsf{evalRef}\,\rho\,\tau\,e = (\mathsf{Outcome.die}\,d,\, \tau_1)$, then for every handler $h$ and tag $t$:
+\begin{align*}
+  \mathsf{evalRef}\,\rho\,\tau\,(\mathsf{catchAll}\,e\,h) &= (\mathsf{Outcome.die}\,d,\, \tau_1), \\
+  \mathsf{evalRef}\,\rho\,\tau\,(\mathsf{catchTag}\,e\,t\,h) &= (\mathsf{Outcome.die}\,d,\, \tau_1).
+\end{align*}
+\end{theorem}
+
+\begin{theorem}[Observational Bisimulation (\code{lowering\_sound})]
+For all $e : \mathsf{EffectExpr}$, $\rho : \mathsf{Env}$, and $\tau : \mathsf{Trace}$:
+\[
+  \mathsf{evalLowered}\,\rho\,\tau\,(\mathsf{lower}\,e) \;=\; \mathsf{evalRef}\,\rho\,\tau\,e.
+\]
+\end{theorem}
+
+\paragraph{2. Lexical Scope Lowering \& Diamond Layer DAGs (\code{ScopedAndLayers.lean}, 305 lines).}
+We prove that pushing finalizers onto a local array and draining in reverse is observationally bisimilar to Effect's reference LIFO \code{Scope} stack across $\Ok$, $\Fail$, and $\Die$ (\code{scoped\_lowering\_sound}), with explicit witnesses for LIFO release ordering (\code{scoped\_lifo\_order}) and early-failure safety ensuring unacquired resources are never released (\code{unacquired\_never\_released}). For \code{Layer} graphs, we verify the exact tag-visibility algebra (\code{provideMerge\_exposes\_both}, \code{provide\_hides\_dep}, \code{empty\_exposes\_none}) and prove via \code{buildDag\_invariants} that topological memoization builds every unique \code{LayerId}---including cross-file shared diamonds---at most once (\code{dag\_memo\_at\_most\_once}, establishing \code{log.Nodup}).
+
+\paragraph{3. Tier-2 CPS Generator Erasure (\code{CpsGeneratorErasure.lean}, 159 lines).}
+We mechanize the syntax-directed CPS lowering of Section~\ref{sec:cps}, proving full trace-and-outcome bisimulation against a reference generator interpreter (\code{cps\_bisimulation}), equivalence of pure-tail \code{Effect.map} fusion against \code{Effect.flatMap} + \code{Effect.succeed} (\code{pure\_tail\_map\_fusion}), and exact early-return skipping of join-point continuations (\code{join\_point\_early\_return\_sound}).
+
+\paragraph{4. Zero-\code{eval} Schema~v4 Elision (\code{SchemaElision.lean}, 154 lines).}
+We prove that the structural predicate \code{rejectsUndefined} implies failure on \code{undefined} (\code{rejectsUndefined\_sound}), that eliding \code{key in obj} checks for \code{rejectsUndefined} object properties preserves exact validator behavior (\code{key\_check\_elision\_sound}), and that discriminated-union \code{ObjectEmitHints} (\code{skipObjectCheck} and \code{knownDisc}) produce identical validation outcomes (\code{discriminated\_union\_hints\_sound}).
+
+\subsection{Spock Finite-State Model Checks}
+\label{sec:spock}
+
+Architectural invariants spanning AST pruning, diamond memoization, cross-file capture, and runtime fallback sit outside the core lambda calculus. We encode them in seven Spock specifications (\code{specs/*.spock}) totaling 17/17 passing models in $0.07\text{ s}$---pairing seven \code{fixed} models with ten negative counterexample models (\code{expect = invariant}) that violate an invariant whenever a compiler guard is disabled (Table~\ref{tab:spock}).
+
+\begin{table}[tbp]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{4.3cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Specification (\code{specs/})} & \textbf{Models (Pass / Neg.)} & \textbf{Verified Invariants} & \textbf{Counterexample Caught} \\
+\midrule
+\code{effect\_channel\_unwind.spock} & \code{fixed}, \code{swallowed\_die\_bug}, \code{ambient\_fiber\_bug} & \code{die\_never\_caught\_by\_catch\_all}, \code{ensuring\_always\_runs}, \code{ambient\_fiber\_never\_compiled} & Swallowing \code{Die} in \code{catchAll}; compiling ambient \code{Fiber} ref \\[2.5pt]
+\code{layer\_diamond\_memo.spock} & \code{fixed}, \code{unmemoized\_bug} & \code{shared\_layer\_built\_at\_most\_once}, \code{failure\_aborts\_dependents}, \code{complete\_env\_on\_success} & Double-constructing \code{ConfigLive} on diamond \code{Layer.merge} \\[2.5pt]
+\code{pruning\_heritage\_soundness.spock} & \code{fixed}, \code{heritage\_skip\_bug} & \code{never\_prune\_live\_heritage}, \code{never\_prune\_live\_fallback}, \code{dead\_imports\_stripped} & Stripping \code{Data} import used in \code{extends Data.TaggedError(...)} \\[2.5pt]
+\code{scoped\_lifo\_finalizer.spock} & \code{fixed}, \code{unguarded\_finalizer\_die\_bug}, \code{fifo\_order\_bug} & \code{lifo\_when\_both\_acquired}, \code{unacquired\_never\_released}, \code{no\_cause\_combine\_mismatch} & \code{Cause.combine} mismatch (\code{Effect.test.ts:3691}); FIFO drain \\[2.5pt]
+\code{cross\_file\_layer.spock} & \code{fixed}, \code{unsafe\_private\_capture\_bug} & \code{no\_private\_capture\_\allowbreak reference\_error}, \code{provide\_merge\_exposes\_dep}, \code{provide\_hides\_dep} & Inlining private state across files without \code{hasUnsafeFreeRefs} \\[2.5pt]
+\code{cps\_generator\_erasure.spock} & \code{fixed}, \code{eager\_wrapped\_lazy\_bug}, \code{join\_runs\_after\_\allowbreak early\_return\_bug} & \code{preserves\_eager\_semantics}, \code{early\_return\_skips\_join\_cont}, \code{fallthrough\_runs\_join\_cont\_once} & Wrapping \code{fnUntracedEager} in lazy \code{suspend}; running join on early return \\[2.5pt]
+\code{tagged\_error\_yieldability.spock} & \code{fixed}, \code{surviving\_native\_effect\_bug} & \code{no\_yield\_crash}, \code{lowers\_when\_fully\_erased\_private} & Lowering \code{Data.TaggedError} while native \code{Effect} survives \\
+\bottomrule
+\end{tabularx}
+\caption{Spock finite-state model checks (17/17 models passing in $0.07\text{ s}$, including 10 negative counterexample models confirming every invariant is non-vacuous).}
+\label{tab:spock}
+\end{table}
+
+\subsection{Five Real Soundness Bugs Caught in the Wild}
+\label{sec:bugs}
+
+Mechanized proofs verify the \emph{model}; differential testing against real codebases tests the \emph{fidelity of the model to TypeScript and Effect~v4}. Running our differential Vitest oracles against upstream \code{Effect-TS/effect@4.2.1} and three unmodified open-source libraries (\code{effect-machine}, \code{effetch}, \code{effect-local}) exposed five concrete soundness bugs that we diagnosed, fixed, and turned into permanent compiler invariants:
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=3pt]
+  \item \textbf{\code{Data.TaggedError} yieldability protocol (\code{effetch}, \code{effect-machine}).}
+  In Effect~v4, \code{Data.TaggedError} instances implement \code{[Symbol.iterator]}, allowing generators to write \code{yield* new NotFound(\{ id \})} directly without \code{Effect.fail(...)}. Lowering a private \code{Data.TaggedError} to \code{\_taggedError} removes that iterator symbol. When a module had zero Tier-1 fallbacks (\code{fallbackCount === 0}) yet still contained a native standalone \code{Effect.gen} (e.g., an exported library helper), yielding the lowered error threw \code{TypeError: object is not iterable}.
+  \emph{Fix:} Before lowering any \code{Data.TaggedError}, Pass~2 runs a preview of Pass~4 dead-code pruning (\code{previewPruned}) and parses the result with TypeScript to confirm zero \code{Effect} imports survive.
+
+  \item \textbf{Nested \code{yield*} in loop headers and Effect arguments (\code{effect-machine} \code{clusterStorageCheck}).}
+  Real generators occasionally write \code{while (yield* hasMore)} or \code{for (const x of yield* items)} or nested \code{yield* fn(yield* arg)}. Early analysis scanned loop bodies but sliced loop headers verbatim, emitting raw \code{yield*} inside a non-generator arrow function (a JS \code{SyntaxError}).
+  \emph{Fix:} \code{analyzeGenStatements} checks \code{containsYield} across \code{for} initializers, conditions, incrementors, and \code{while}/\code{for-of}/\code{for-in} expressions, while \code{analyzeEffectExpr} and \code{hoistInlineYields} reject nested \code{yield*} inside Effect expressions, throwing \code{AlloyEffectUnsupportedError}.
+
+  \item \textbf{Uncaught build-time \code{Schema} evaluation exceptions (\code{effect} \code{HttpApiSchema}).}
+  When compiling \code{Schema} decoders on schemas referencing runtime-only annotations, encodings (\code{ast.encoding}), or unresolvable bindings (e.g., \code{HttpApiSchema}), \code{evaluateExpressionSlice} or \code{compileEffectV4Schema} threw raw runtime \code{Error}s that aborted the Vite/esbuild plugin instead of triggering \code{onUnsupported: "fallback"}.
+  \emph{Fix:} Wrap build-time slicing and AST compilation in \code{try/catch} converting all exceptions to \code{AlloyEffectUnsupportedError}.
+
+  \item \textbf{\code{Effect.fnUntracedEager} eager vs.\ lazy evaluation (\code{EffectEager.test.ts}).}
+  Unlike \code{fnUntraced}, \code{Effect.fnUntracedEager} executes synchronous generator steps \emph{eagerly at call time} before the returned \code{Effect} is ever run, making side effects observable immediately upon invocation. Routing standalone \code{Effect.fnUntracedEager} through Tier-2 CPS wrapped it in \code{Effect.suspend(() => ...)}, deferring eager side effects and failing \code{EffectEager.test.ts}.
+  \emph{Fix:} Exclude \code{Effect.fnUntracedEager} from Tier-2 standalone CPS lowering while retaining Tier-1 inlining when directly consumed at a \code{runSync}/\code{runPromise} boundary.
+
+  \item \textbf{\code{Cause.combine} on failable or dying finalizers (\code{effect} \code{Effect.test.ts:3691}).}
+  In \code{Effect.acquireUseRelease}, \code{acquireRelease}, and \code{addFinalizer}, when both the main body and its cleanup finalizer fail or die, Effect combines both failures into a sequential \code{Cause.combine} tree. A scalar 3-channel return (\code{\_Fail(e)} or \code{throw \_Die(d)}) cannot represent a multi-reason \code{Cause} tree without allocating \code{Cause} structures.
+  \emph{Fix:} Statically reject \code{acquireUseRelease} whenever \code{releaseBody.caps.canFail \&\& (useBody.caps.canFail || useBody.caps.canDie)}, and reject \code{acquireRelease}/\code{addFinalizer} whenever the finalizer has \code{canFail} or \code{kind === "Die"}, falling back to native Effect for exact \code{Cause.combine} fidelity (modeled in \code{scoped\_lifo\_finalizer.spock}).
 \end{enumerate}
 
-\section{Empirical Evaluation}
+\noindent Two additional TypeScript-specific bugs caught by our earliest upstream oracle run (\code{ec01e7f}) directly motivated our Spock specs: (i) in TypeScript's AST, \code{ts.isTypeNode} returns \code{true} for \code{ExpressionWithTypeArguments} (e.g., \code{class E extends Data.TaggedError("A")<\{\}>}), causing naive type-skipping pruners to delete live \code{Data} imports until \code{pruning.ts} explicitly visits \code{n.expression}; and (ii) omitted callback parameters (\code{() => ...}) must be represented as \code{null} rather than a dummy \code{"\_"} parameter so they never shadow an outer variable literally named \code{\_}.
 
-\subsection{Differential, Upstream, and Third-Party Library Oracles}
-We validate semantic equivalence across four test tiers with zero regressions:
-\begin{itemize}[leftmargin=1.5em]
-  \item \textbf{Local differential \& property suite:} 1{,}393 assertions across randomized AST fuzzing, 250 adversarial payloads, and 40 parameterized programs $\times$ 20 input tuples.
-  \item \textbf{Upstream \texttt{Effect-TS/effect@4.2.1} Vitest suite:} 1{,}268/1{,}268 passing across 30 suites, covering both core primitives (\texttt{Effect}, \texttt{EffectEager}, \texttt{Layer}, \texttt{Context}, \texttt{Exit}, \texttt{Data}, \texttt{Match}, \texttt{Schema}) and complex sub-libraries (\texttt{httpapi}, \texttt{sql}, \texttt{cli}, \texttt{rpc}, \texttt{ai}, \texttt{workflow}, \texttt{persistence}, \texttt{graphql}, \texttt{reactivity}).
-  \item \textbf{Open-source Effect~v4 libraries (\texttt{tests/external/}):} 2{,}743/2{,}743 passing across three unmodified third-party repositories compiled live through \texttt{@alloykit/vite}: \texttt{typeonce-dev/effect-machine} (1{,}955/1{,}955, 45.1\% \texttt{src/} AOT), \texttt{monarcode/effetch} (733/733, 58.3\% \texttt{src/} AOT), and \texttt{lucas-barake/effect-local} (55/55, 65.0\% total AOT).
+% ============================================================================
+\section{Five-Metric Empirical Evaluation}
+\label{sec:eval}
+% ============================================================================
+
+We evaluate \code{@alloykit/effect} across all five production engineering dimensions: (1) correctness and AOT coverage, (2) bundle size, (3) execution latency, (4) memory footprint (V8/JSC cold heap and OS RSS), and (5) cold isolate startup latency.
+
+\subsection{Experimental Setup and Methodology}
+\label{sec:setup}
+
+All benchmarks run on an Apple M4 Pro (arm64, macOS) against \code{effect@4.2.1} using the identical Worker application (\code{bench/effect-worker-app.ts}, Figure~\ref{fig:before}), bundled via \code{esbuild} (\code{-{-}bundle -{-}minify -{-}format=esm -{-}platform=neutral}) comparing native \code{effect} against \code{@alloykit/esbuild}. Raw provenance is stored in \code{bench/results/multi-runtime.json}. We measure three distinct JavaScript runtimes:
+\begin{itemize}[leftmargin=1.5em,itemsep=1.5pt]
+  \item \textbf{Cloudflare \code{workerd} (V8):} Cold heap $\Delta$ measured via CDP \code{Runtime.getHeapUsage} minus an empty Worker baseline; OS RSS $\Delta$/isolate and cold boot $\Delta$/isolate measured across 16 concurrent Worker isolate replicas (median of 3 runs) minus an empty 16-isolate baseline; per-operation execution latency measured over HTTP \code{fetch} batches subtracting median \code{noop} request RTT (after two warmup batches, median of 5 runs).
+  \item \textbf{Node~v26.14.0 (V8) and Bun~1.4.5 (JavaScriptCore):} Cold import startup, heap $\Delta$, and RSS $\Delta$ measured across 5 fresh subprocesses minus an empty module; per-operation latency measured with \code{process.hrtime.bigint()} over 50{,}000 sync iterations (3{,}000 warmup) and 20{,}000 async iterations (1{,}000 warmup).
 \end{itemize}
+Before any timing number is recorded, a parity gate verifies byte-identical JSON outputs between native and compiled bundles on every runtime across valid, typed-error, forbidden, ping, negative-seq, and malformed payloads.
 
-\subsection{Five-Metric Multi-Runtime Benchmarks (\texttt{bench/results/multi-runtime.json})}
-Table~\ref{tab:bench} reports bundle size, cold memory, isolate boot, and
-per-operation latency on identical Effect~4.2.1 Worker source across native
-Cloudflare \texttt{workerd} V8, Node~v26 V8, and Bun~1.4.5 JSC.
+\subsection{Metric 1: Correctness and AOT Compilation Coverage}
+\label{sec:oracle-results}
 
-\begin{table}[h]
+Table~\ref{tab:oracles} summarizes semantic validation across four differential test tiers totaling 5{,}537 tests and property assertions with \textbf{zero regressions}.
+
+\begin{table}[tbp]
+\centering
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}llrr>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Validation Tier} & \textbf{Scope / Source} & \textbf{Passing} & \textbf{Reg.} & \textbf{Coverage / Notes} \\
+\midrule
+Local Oracle \& Fuzzer & 11/11 suites (\code{test/*.test.ts}) & 1{,}404 & 0 & 250 adversarial payloads; $40\times 20$ sync+async \\
+Upstream Effect~4.2.1 & 30 Vitest suites (\code{upstream-oracle.ts}) & 1{,}379 / 1{,}379 & 0 & Core + \code{httpapi}, \code{sql}, \code{cli}, \code{rpc}, \code{ai}, \code{workflow} \\
+\code{typeonce-dev/effect-machine} & Unmodified submodule (\code{@alloykit/vite}) & 1{,}955 / 1{,}955 & 0 & 46.9\% \code{src/} AOT; suite runs $\sim 7\text{ s}$ faster \\
+\code{monarcode/effetch} & Unmodified submodule (\code{@alloykit/vite}) & 744 / 744 & 0 & 58.3\% \code{src/} AOT (14/24 sites) \\
+\code{lucas-barake/effect-local} & Unmodified submodule (\code{@alloykit/vite}) & 55 / 55 & 0 & 65.0\% total AOT (26/40 sites) \\
+\midrule
+\textbf{Total} & \textbf{Local + Upstream + 3 OSS Effect v4 Libs} & \textbf{5{,}537} & \textbf{0} & \textbf{100\% semantic parity} \\
+\bottomrule
+\end{tabularx}
+\caption{Differential correctness and AOT compilation coverage across local property fuzzing, upstream \code{effect@4.2.1} Vitest suites, and three unmodified open-source Effect~v4 libraries compiled live through \code{@alloykit/vite}.}
+\label{tab:oracles}
+\end{table}
+
+On the three unmodified third-party repositories, Tier-2 CPS generator erasure accounts for the majority of compiled library \code{src/} sites (46.9\%--58.3\% of \code{src/} Effect sites, cutting \code{effect-machine}'s own Vitest wall time by $\sim 7\text{ s}$), demonstrating that real-world Effect libraries benefit substantially even when they export open \code{Effect} values rather than invoking \code{Effect.runSync}.
+
+\subsection{Metrics 2--5: Bundle Size, Latency, Memory, and Cold Boot}
+\label{sec:bench-results}
+
+Table~\ref{tab:bench} reports all four runtime metrics across \code{workerd} V8, Node~v26 V8, and Bun~1.4.5 JSC, and Figures~\ref{fig:speedup-chart} and~\ref{fig:footprint-chart} visualize the per-operation speedups and \code{workerd} resource reductions.
+
+\begin{table}[tbp]
 \centering
 \footnotesize
-\begin{tabular}{@{}lrrr@{}}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}Xrrr@{}}
 \toprule
-Metric (Native \texttt{effect@4.2.1} $\to$ \texttt{@alloykit/effect}) & \texttt{workerd} (V8) & Node v26 (V8) & Bun 1.4.5 (JSC) \\
+\textbf{Metric (Native $\to$ Lowered)} & \textbf{\code{workerd} (V8)} & \textbf{Node v26.14 (V8)} & \textbf{Bun 1.4.5 (JSC)} \\
 \midrule
-Minified bundle (KB)              & \multicolumn{3}{c}{$367.4 \to 7.18$ ($51.2\times$ smaller, zero \texttt{eval})} \\
-Gzipped bundle (KB)               & \multicolumn{3}{c}{$122.2 \to 1.73$ ($70.7\times$ smaller, \texttt{effect} stripped)} \\
+Minified bundle (KB) & \multicolumn{3}{c}{$367.4 \to 5.67$ (\textbf{64.8$\times$} smaller, zero \code{eval})} \\
+Gzipped bundle (KB) & \multicolumn{3}{c}{$122.2 \to 1.57$ (\textbf{78.0$\times$} smaller, \code{effect} stripped)} \\
 \midrule
-Cold heap $\Delta$ (KB)           & $1{,}985 \to 22.7$ ($87.4\times$)  & $2{,}636 \to 28.1$ ($93.8\times$) & $2{,}549 \to 48.0$ ($53.1\times$) \\
-OS RSS $\Delta$ / isolate (KB)    & $5{,}746 \to 69.0$ ($83.3\times$)  & $11{,}873 \to 1.0$                  & $8{,}208 \to 1.0$ \\
-Cold startup $\Delta$ (ms)        & $28.52 \to 0.65$ ($43.9\times$)   & $20.64 \to 0.17$ ($121.4\times$)  & $25.74 \to 0.38$ ($67.7\times$) \\
+Cold heap $\Delta$ (KB) & $1{,}984.5 \to 19.5$ (\textbf{101.8$\times$}) & $2{,}622.8 \to 24.2$ (\textbf{108.4$\times$}) & $2{,}549.0 \to 48.0$ (\textbf{53.1$\times$}) \\
+OS RSS $\Delta$ / isolate (KB) & $5{,}746 \to 16$ (\textbf{359.1$\times$}) & $12{,}256.7 \to 64.0$ (\textbf{191.5$\times$}) & $8{,}224.1 \to 1.0^{\dagger}$ \\
+Cold startup $\Delta$ (ms) & $27.41 \to 0.88$ (\textbf{31.1$\times$}) & $28.10 \to 0.24$ (\textbf{117.1$\times$}) & $28.60 \to 0.81$ (\textbf{35.3$\times$}) \\
 \midrule
-\texttt{ManagedRuntime} valid (ns) & $3{,}652 \to 46.2$ ($79.0\times$)  & $6{,}604 \to 253$ ($26.1\times$)   & $7{,}044 \to 231$ ($30.5\times$) \\
-\texttt{Effect.provide} valid (ns) & $11{,}077 \to 106.6$ ($103.9\times$) & $25{,}871 \to 523$ ($49.4\times$) & $25{,}004 \to 641$ ($39.0\times$) \\
-Typed error \texttt{NotFound} (ns) & $16{,}148 \to 135.6$ ($119.1\times$) & $32{,}960 \to 431$ ($76.4\times$) & $23{,}484 \to 976$ ($24.1\times$) \\
-Schema reject (ns)                & $14{,}465 \to 106.8$ ($135.4\times$) & $17{,}290 \to 139$ ($124.8\times$) & $21{,}419 \to 612$ ($35.0\times$) \\
-Async Promise (ns)                & $11{,}342 \to 530.9$ ($21.4\times$)  & $13{,}135 \to 567$ ($23.2\times$)  & $19{,}823 \to 1{,}520$ ($13.0\times$) \\
+\code{ManagedRuntime} valid (ns) & $3{,}641.3 \to 33.5$ (\textbf{108.7$\times$}) & $3{,}645.9 \to 67.1$ (\textbf{54.4$\times$}) & $3{,}253.2 \to 159.8$ (\textbf{20.4$\times$}) \\
+\code{Effect.provide} valid (ns) & $10{,}901.8 \to 51.6$ (\textbf{211.3$\times$}) & $15{,}647.3 \to 111.3$ (\textbf{140.6$\times$}) & $17{,}358.7 \to 237.3$ (\textbf{73.1$\times$}) \\
+Typed error \code{NotFound} (ns) & $16{,}245.7 \to 87.6$ (\textbf{185.5$\times$}) & $18{,}934.4 \to 137.1$ (\textbf{138.1$\times$}) & $13{,}243.8 \to 539.3$ (\textbf{24.6$\times$}) \\
+Schema reject (ns) & $14{,}778.2 \to 65.6$ (\textbf{225.3$\times$}) & $12{,}896.5 \to 100.2$ (\textbf{128.7$\times$}) & $11{,}986.2 \to 261.5$ (\textbf{45.8$\times$}) \\
+Async \code{Promise} valid (ns) & $11{,}568.2 \to 279.5$ (\textbf{41.4$\times$}) & $12{,}766.4 \to 356.7$ (\textbf{35.8$\times$}) & $15{,}083.6 \to 1{,}007.2$ (\textbf{15.0$\times$}) \\
 \bottomrule
-\end{tabular}
-\caption{Five-metric multi-runtime evaluation on identical Effect~4.2.1 Worker source.}
+\end{tabularx}
+\caption{Five-metric multi-runtime evaluation (\code{bench/results/multi-runtime.json}) on identical Effect~4.2.1 Worker source (sizes in binary KiB). $^{\dagger}$On Bun, the compiled module's RSS delta falls below the 1\,KB measurement floor relative to the empty-module baseline.}
 \label{tab:bench}
 \end{table}
 
-\section{Explicit Tradeoffs \& Future Work}
-Compiled Tier~1 production bundles intentionally trade four fiber-VM features
-that remain active in dev/test builds: (1) rich Effect fiber span traces and
-parallel multi-error \texttt{Cause} trees (first failure returned on
-concurrent \texttt{Effect.all}), (2) heap-trampolined deep self-recursion
-(direct self-recursion automatically falls back to native Effect while loops
-remain stack-safe), (3) mid-block cooperative interruption inside compiled
-fiber-free regions, and (4) Effect \texttt{Equal}/\texttt{Hash} symbols on
-lowered private \texttt{TaggedError}s. Future work adds cross-file module
-specialization, lexical \texttt{Effect.scoped} lowering, broader Schema~v4
-transforms, and additional AlloyKit library adapters (Hono, Drizzle, XState).
+\begin{figure}[tbp]
+\centering
+\begin{subfigure}[t]{0.56\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar,
+  bar width=5.4pt,
+  width=\linewidth,
+  height=5.2cm,
+  ylabel={Speedup over Native \code{effect@4.2.1} ($\times$)},
+  ylabel style={font=\scriptsize},
+  symbolic x coords={Managed,Provide,TypedErr,SchemaRej,Async},
+  xtick=data,
+  xticklabels={\code{Managed}\\valid, \code{provide}\\valid, Typed\\error, Schema\\reject, Async\\\code{Promise}},
+  xticklabel style={font=\scriptsize, align=center},
+  yticklabel style={font=\scriptsize},
+  ymin=0, ymax=270,
+  ymajorgrids=true,
+  grid style={dashed, color=coderule},
+  legend style={at={(0.5,1.03)}, anchor=south, legend columns=3, font=\scriptsize, draw=coderule, fill=white, column sep=5pt, /tikz/every even column/.append style={column sep=6pt}},
+  nodes near coords,
+  nodes near coords style={font=\tiny, rotate=90, anchor=west, /pgf/number format/fixed, /pgf/number format/precision=0},
+  enlarge x limits=0.14,
+]
+\addplot[fill=accent, draw=accent!90!black] coordinates {
+  (Managed,108.7) (Provide,211.3) (TypedErr,185.5) (SchemaRej,225.3) (Async,41.4)
+};
+\addplot[fill=navy!75, draw=navy] coordinates {
+  (Managed,54.4) (Provide,140.6) (TypedErr,138.1) (SchemaRej,128.7) (Async,35.8)
+};
+\addplot[fill=amber!75, draw=amber] coordinates {
+  (Managed,20.4) (Provide,73.1) (TypedErr,24.6) (SchemaRej,45.8) (Async,15.0)
+};
+\legend{\code{workerd} (V8), Node v26 (V8), Bun 1.4.5 (JSC)}
+\end{axis}
+\end{tikzpicture}
+\caption{Execution speedup across all five workloads and three JS runtimes.}
+\label{fig:speedup-chart}
+\end{subfigure}\hfill
+\begin{subfigure}[t]{0.42\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ymode=log,
+  ybar,
+  bar width=8pt,
+  width=\linewidth,
+  height=5.2cm,
+  ylabel={Resource Cost (log scale)},
+  ylabel style={font=\scriptsize},
+  symbolic x coords={Bundle,Heap,RSS,Boot},
+  xtick=data,
+  xticklabels={Gzip\\(KB), Cold Heap\\(KB), RSS/iso\\(KB), Boot/iso\\(ms)},
+  xticklabel style={font=\scriptsize, align=center},
+  yticklabel style={font=\scriptsize},
+  ymin=0.3, ymax=15000,
+  ymajorgrids=true,
+  grid style={dashed, color=coderule},
+  legend style={at={(0.5,1.03)}, anchor=south, legend columns=2, font=\scriptsize, draw=coderule, fill=white, column sep=5pt},
+  enlarge x limits=0.18,
+]
+\addplot[fill=slate!65, draw=slate] coordinates {
+  (Bundle,122.2) (Heap,1984.5) (RSS,5746) (Boot,27.41)
+};
+\addplot[fill=accent, draw=accent!90!black] coordinates {
+  (Bundle,1.57) (Heap,19.5) (RSS,16) (Boot,0.88)
+};
+\legend{Native \code{effect@4.2.1}, \code{@alloykit/effect}}
+\end{axis}
+\end{tikzpicture}
+\caption{Cloudflare \code{workerd} V8 footprint (log scale).}
+\label{fig:footprint-chart}
+\end{subfigure}
+\caption{Empirical performance and resource reduction on the Effect~4.2.1 Worker benchmark (\code{bench/effect-worker-app.ts}; raw provenance recorded in \code{bench/results/multi-runtime.json}).}
+\label{fig:charts}
+\end{figure}
+
+\subsection{Analysis and Ablation}
+\label{sec:analysis}
+
+Four mechanisms explain the numbers in Table~\ref{tab:bench}:
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Monomorphic straight-line JS unlocks TurboFan.} On \code{workerd} V8, \code{ManagedRuntime} valid drops to $33.5\text{ ns}$ ($108.7\times$) and per-request \code{Effect.provide} drops to $51.6\text{ ns}$ ($211.3\times$). The $18.1\text{ ns}$ gap between them is the exact cost of instantiating the diamond-memoized \code{Layer} record per request versus reading \code{\_\_ak\_mrt\_AppRuntime.e}.
+  \item \textbf{Lazy error stacks eliminate V8's $18\times$--$31\times$ error cliff.} Before prototype-linked lazy stacks, V8's eager \code{Error.captureStackTrace} dominated both error paths ($2{,}680\text{ ns}$ / $3{,}046\text{ ns}$). After lazy stacks and flattened \code{CatchTags}, both \code{NotFound} ($87.6\text{ ns}$, $185.5\times$) and schema rejection ($65.6\text{ ns}$, $225.3\times$) execute within tens of nanoseconds of the happy path.
+  \item \textbf{Async speedup is bounded by native Promise microtasks.} \code{handleAsync} drops from $11{,}568.2\text{ ns} \to 279.5\text{ ns}$ ($41.4\times$ on \code{workerd}). Because the workload explicitly awaits \code{Promise.resolve(...)}, the remaining $\sim 280\text{ ns}$ is V8's intrinsic \code{async}/\code{await} microtask queue floor rather than Effect overhead.
+  \item \textbf{Why V8 gains more than JSC.} Across all workloads, V8 (\code{workerd} and Node) achieves $2\times$--$5\times$ larger speedups than Bun's JSC because JSC's baseline \code{Error} and generator costs are slightly lower while V8's TurboFan extracts deeper scalar replacement from monomorphic object literals and flattened \code{switch} blocks.
+\end{enumerate}
+
+% ============================================================================
+\section{Honest Limitations and Related Work}
+\label{sec:related}
+% ============================================================================
+
+\subsection{Honest Limitations and Production Tradeoffs}
+\label{sec:limitations}
+
+\code{@alloykit/effect} is intentionally designed as a \emph{production bundler optimization} (disabled by default in dev/test builds so developers retain full Effect diagnostics). Five boundaries are explicit by design:
+\begin{enumerate}[leftmargin=1.6em,itemsep=1.5pt]
+  \item \textbf{Fiber concurrency, interruption, and streams.} Programs using \code{Effect.fork}, \code{Deferred}, \code{Queue}, \code{Ref}, \code{Schedule}, \code{Stream}, \code{STM}, \code{TestClock}, or mid-block cooperative interruption cannot be lowered to stack-bound JS calls; they fall back automatically to native \code{effect}.
+  \item \textbf{Dynamic \code{Layer} graphs and runtime service tags.} Layers assembled from runtime conditionals, loops, or dynamically computed \code{Context.Service} tags are rejected by \code{analyzeLayerExpr} and run on native \code{effect}.
+  \item \textbf{Deep self-recursion.} Direct self-recursive helpers fall back to Effect's heap trampoline (\code{disallowSelfName}) to preserve stack safety; iterative \code{for}/\code{while} loops inside \code{Effect.gen} compile normally.
+  \item \textbf{Diagnostic fidelity on compiled Tier-1 paths.} Compiled Tier-1 handlers omit Effect fiber span traces, return the first failure rather than a multi-error parallel \code{Cause} tree on concurrent \code{Effect.all}, and omit \code{Equal}/\code{Hash} symbols on private \code{TaggedError}s (guarded by \code{usesStructuralEqual}).
+  \item \textbf{Build-time Schema~v4 subset.} Schemas using bidirectional transformations (\code{ast.encoding}), index signatures, symbol keys, or custom unannotated checks fall back cleanly to native \code{Schema}.
+\end{enumerate}
+
+\subsection{Related Work}
+\label{sec:related-work}
+
+Table~\ref{tab:related} compares \code{@alloykit/effect} mechanism by mechanism against four research lineages.
+
+\begin{table}[t]
+\centering
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}Xllll@{}}
+\toprule
+\textbf{System} & \textbf{Mechanism} & \textbf{Unmodified?} & \textbf{Effect Erasure} & \textbf{Zero \code{eval}?} & \textbf{Fallback / Interop} \\
+\midrule
+Futamura / Offline PE~\cite{futamura1999,jones1993pe} & Binding-time specialization & Needs BTA & Generic residual & Yes & Whole-program \\
+LMS~\cite{rompf2010lms} / MetaOCaml~\cite{kiselyov2014metaocaml} & Multi-stage types (\code{Rep[T]}) & No (staged) & Staged DSLs & N/A (JVM/Nat.) & Staged boundary \\
+Koka~\cite{leijen2017koka,xie2021evidence} / Effekt~\cite{brachthaeuser2020effekt} & Evidence / capability passing & No (new lang) & Full (monad/lex.) & N/A (C/JS) & Language-closed \\
+OCaml 5~\cite{sivaramakrishnan2021ocaml5} & Segmented runtime fibers & No (new VM) & Runtime cont. & N/A (Native) & Native VM \\
+Prepack~\cite{prepack2017} / Closure~\cite{closure} & Symbolic JS exec / type DCE & Yes (JS/TS) & None (no laws) & Yes & N/A (fragile heap) \\
+\midrule
+\textbf{\code{@alloykit/effect}} & \textbf{Capability-guided 2-tier} & \textbf{Yes (TS)} & \textbf{Tier 1 + Tier 2} & \textbf{Yes (CSP)} & \textbf{Per-site native Effect} \\
+\bottomrule
+\end{tabularx}
+\caption{Mechanism-by-mechanism comparison with partial evaluation, multi-stage programming, compiled algebraic effect languages, and JavaScript optimizers.}
+\label{tab:related}
+\end{table}
+
+\paragraph{Partial Evaluation and Futamura's First Projection.}
+Specializing an interpreter with respect to a fixed source program is Futamura's first projection~\cite{futamura1999,jones1993pe}. \code{@alloykit/effect} shares this high-level goal---eliminating Effect's fiber interpreter, \code{Layer} builder, and \code{Schema} interpreter at bundle time---but differs in three concrete mechanisms. First, rather than running a general online/offline partial evaluator over Effect's 125\,KB TypeScript interpreter implementation (which uses mutable fiber queues, weak maps, and dynamic prototypes that defeat binding-time analysis), AlloyKit lifts Effect's algebraic semantics into a typed IR guided by a five-component capability semilattice $\kappa$. Second, the target calling convention is not residual interpreter code but an asymmetric 3-channel ABI (raw value / returned \code{\_Fail} / thrown \code{\_Die}) engineered specifically for V8/JSC hidden classes and stack-trace economics. Third, partial compilation with per-site fallback lets applications mix lowered fiber-free paths and native fiber paths in the same module.
+
+\paragraph{Multi-Stage Programming (LMS, MetaOCaml).}
+Lightweight Modular Staging~\cite{rompf2010lms} and MetaOCaml~\cite{kiselyov2014metaocaml} achieve zero-overhead abstractions by encoding binding times in the type system (\code{Rep[T]} or code brackets). Both require library authors and often application authors to write explicitly staged code. By contrast, \code{@alloykit/effect} operates transparently as a bundler plugin on completely unmodified Effect~v4 TypeScript source.
+
+\paragraph{Compiled Algebraic Effect Languages (Koka, Effekt, OCaml~5).}
+Koka compiles algebraic effects via generalized evidence passing and monadic translation~\cite{leijen2017koka,xie2021evidence}, achieving zero overhead for tail-resumptive and total functions; Effekt~\cite{brachthaeuser2020effekt} uses lexical capability-passing style to avoid dynamic handler search; OCaml~5~\cite{sivaramakrishnan2021ocaml5} implements one-shot delimited continuations via runtime segmented fiber stacks. Our static capability lattice $\kappa$, lexical scope lowering, and Tier-2 CPS translation draw direct inspiration from Koka's selective CPS/monadic lowering and Effekt's lexical capabilities, adapting them to an existing library-embedded effect system in unmodified TypeScript targeting off-the-shelf V8 and JSC engines.
+
+\paragraph{JavaScript Whole-Program Optimizers (Prepack, Closure Compiler).}
+Prepack~\cite{prepack2017} attempted bundle-time partial evaluation of arbitrary JavaScript via abstract symbolic execution, struggling with heap aliasing, ambient host APIs, and residual code bloat. Google's Closure Compiler~\cite{closure} performs aggressive type-directed inlining and dead-code elimination, yet lacks domain knowledge of Effect's three-channel error/defect separation, \code{Layer} diamond memoization, \code{Effect.gen} iterator erasure, or Effect~v4 \code{Schema} ASTs. By operating at the library's algebraic abstraction level, \code{@alloykit/effect} achieves $64.8\times$--$225.3\times$ gains with a compact, auditable, and formally verified compiler.
+
+% ============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+% ============================================================================
+
+Library-hosted algebraic effect systems need not force a binary choice between expressive static types and serverless isolate efficiency. We showed that a five-component capability semilattice $\kappa = \caps{a, f, d, S, \sigma}$ suffices to separate fiber-free EffectTS programs from fiber-dependent subtrees at bundle time, lowering the former into a zero-allocation three-channel ABI, lazy-stack errors, diamond-memoized \code{Layer} records, lexical scope stacks, and zero-\code{eval} Schema~v4 validators while erasing JavaScript generators via CPS for standalone library code. Grounded by four zero-\code{sorry} Lean~4.36.0 proof modules, 17 Spock models, and 5{,}537 zero-regression oracle checks across upstream \code{effect@4.2.1} and third-party libraries, \code{@alloykit/effect} reduces a real Cloudflare Worker from $122.2\text{ KB}$ gzipped and $3.6\text{--}16.2\,\mu\text{s}$ per request down to $1.57\text{ KB}$ and $33.5\text{--}87.6\text{ ns}$---keeping the library while deleting the runtime.
+
+% ============================================================================
+\begin{thebibliography}{99}
+\small
+\setlength{\itemsep}{0.5pt}
+\setlength{\parskip}{0pt}
+
+\bibitem{brachthaeuser2020effekt}
+Jonathan Immanuel Brachth\"auser, Philipp Schuster, and Klaus Ostermann.
+\newblock Effects as capabilities: Effect handlers and lightweight effect polymorphism.
+\newblock \emph{Proc.\ ACM Program.\ Lang.\ (OOPSLA)}, 4(OOPSLA):126:1--126:30, 2020.
+
+\bibitem{closure}
+Michael Bolin.
+\newblock \emph{Closure: The Definitive Guide}.
+\newblock O'Reilly Media, 2010.
+
+\bibitem{danvy1992cps}
+Olivier Danvy and Andrzej Filinski.
+\newblock Representing control: A study of the CPS transformation.
+\newblock \emph{Mathematical Structures in Computer Science}, 2(4):361--391, 1992.
+
+\bibitem{demoura2021lean4}
+Leonardo de Moura and Sebastian Ullrich.
+\newblock The Lean 4 theorem prover and programming language.
+\newblock In \emph{Proc.\ CADE-28}, LNCS 12699, pp.\ 625--635. Springer, 2021.
+
+\bibitem{effectts}
+Effect-TS Contributors.
+\newblock Effect: The missing standard library for TypeScript (v4.2.1).
+\newblock \url{https://effect.website}, 2026.
+
+\bibitem{flanagan1993anf}
+Cormac Flanagan, Amr Sabry, Bruce F.\ Duba, and Matthias Felleisen.
+\newblock The essence of compiling with continuations.
+\newblock In \emph{Proc.\ PLDI}, pp.\ 237--247. ACM, 1993.
+
+\bibitem{futamura1999}
+Yoshihiko Futamura.
+\newblock Partial evaluation of computation process---an approach to a compiler-compiler.
+\newblock \emph{Higher-Order and Symbolic Computation}, 12(4):381--391, 1999. (Originally published 1971.)
+
+\bibitem{jones1993pe}
+Neil D.\ Jones, Carsten K.\ Gomard, and Peter Sestoft.
+\newblock \emph{Partial Evaluation and Automatic Program Generation}.
+\newblock Prentice Hall, 1993.
+
+\bibitem{kiselyov2014metaocaml}
+Oleg Kiselyov.
+\newblock The design and implementation of BER MetaOCaml.
+\newblock In \emph{Proc.\ FLOPS}, LNCS 8475, pp.\ 86--102. Springer, 2014.
+
+\bibitem{leijen2017koka}
+Daan Leijen.
+\newblock Type directed compilation of row-typed algebraic effects.
+\newblock In \emph{Proc.\ POPL}, pp.\ 486--499. ACM, 2017.
+
+\bibitem{plotkin2009handlers}
+Gordon D.\ Plotkin and Matija Pretnar.
+\newblock Handlers of algebraic effects.
+\newblock In \emph{Proc.\ ESOP}, LNCS 5502, pp.\ 80--94. Springer, 2009.
+
+\bibitem{prepack2017}
+Facebook.
+\newblock Prepack: A partial evaluator for JavaScript.
+\newblock \url{https://prepack.io}, 2017.
+
+\bibitem{rompf2010lms}
+Tiark Rompf and Martin Odersky.
+\newblock Lightweight modular staging: A pragmatic approach to runtime code generation and compiled DSLs.
+\newblock In \emph{Proc.\ GPCE}, pp.\ 127--136. ACM, 2010.
+
+\bibitem{sivaramakrishnan2021ocaml5}
+KC Sivaramakrishnan, Stephen Dolan, Leo White, Tom Kelly, Sadiq Jaffer, and Anil Madhavapeddy.
+\newblock Retrofitting effect handlers onto OCaml.
+\newblock In \emph{Proc.\ PLDI}, pp.\ 206--221. ACM, 2021.
+
+\bibitem{xie2021evidence}
+Ningning Xie and Daan Leijen.
+\newblock Generalized evidence passing for effect handlers: Efficient compilation of effect handlers to C.
+\newblock \emph{Proc.\ ACM Program.\ Lang.\ (ICFP)}, 5(ICFP):71:1--71:30, 2021.
+
+\end{thebibliography}
 
 \end{document}

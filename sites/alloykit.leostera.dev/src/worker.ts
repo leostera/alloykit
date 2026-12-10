@@ -1,0 +1,137 @@
+import { Hono } from "hono";
+import {
+  BENCH_META,
+  BUNDLE_METRICS,
+  formatRatio,
+  formatValue,
+  RUNTIME_BENCHMARKS,
+} from "./benchmarks.ts";
+
+const wd = RUNTIME_BENCHMARKS.workerd;
+const hono = RUNTIME_BENCHMARKS.hono;
+const drizzle = RUNTIME_BENCHMARKS.drizzle;
+const xstate = RUNTIME_BENCHMARKS.xstate;
+const trpc = RUNTIME_BENCHMARKS.trpc;
+const workerdLines = [...BUNDLE_METRICS, ...wd.memory, ...wd.latency].map(
+  (m) =>
+    `- ${m.label}: ${formatValue(m.native, m.unit)} -> ${formatValue(m.compiled, m.unit)} (${formatRatio(m.ratio, m.verb)})`,
+);
+const honoLines = [...hono.bundle, ...hono.memory, ...hono.latency.slice(0, 3)].map(
+  (m) =>
+    `- ${m.label}: ${formatValue(m.native, m.unit)} -> ${formatValue(m.compiled, m.unit)} (${formatRatio(m.ratio, m.verb)})`,
+);
+const drizzleLines = [...drizzle.bundle, ...drizzle.memory, ...drizzle.latency.slice(0, 3)].map(
+  (m) =>
+    `- ${m.label}: ${formatValue(m.native, m.unit)} -> ${formatValue(m.compiled, m.unit)} (${formatRatio(m.ratio, m.verb)})`,
+);
+const xstateLines = [...xstate.bundle, ...xstate.memory, ...xstate.latency].map(
+  (m) =>
+    `- ${m.label}: ${formatValue(m.native, m.unit)} -> ${formatValue(m.compiled, m.unit)} (${formatRatio(m.ratio, m.verb)})`,
+);
+const trpcLines = [...trpc.bundle, ...trpc.memory, ...trpc.latency.slice(0, 3)].map(
+  (m) =>
+    `- ${m.label}: ${formatValue(m.native, m.unit)} -> ${formatValue(m.compiled, m.unit)} (${formatRatio(m.ratio, m.verb)})`,
+);
+
+export const onboarding = [
+  "# AlloyKit — Keep the library. Delete the runtime.",
+  "",
+  "AlloyKit is a bundle-time optimizing compiler for TypeScript and its libraries,",
+  "shipping 7 composable built-in adapters in one pipeline: @alloykit/effect,",
+  "@alloykit/schema (Zod/Valibot/ArkType/Yup), @alloykit/drizzle, @alloykit/xstate,",
+  "@alloykit/trpc, @alloykit/hono, and default-on @alloykit/ts — plus custom",
+  "adapters?: AlloyKitAdapter[] — zero eval, Cloudflare Workers CSP-safe.",
+  "",
+  "- Zero changes to your application code.",
+  "- Plain TS optimization (@alloykit/ts: up to 125.9x faster on workerd with zero frameworks)",
+  "  is ON by default; toggle any built-in adapter individually ({ effect, schema, drizzle, xstate, trpc, hono, ts }).",
+  "- Production builds only by default (dev and tests keep native diagnostics).",
+  "- Zero eval or new Function — safe under strict Cloudflare Workers CSP.",
+  "- Verified across 6,890 zero-regression checks (58/58 local suites / 2,138 assertions + upstream Effect & Hono),",
+  "  11/11 Lean 4.36.0 proof modules (2,971 LOC, 0 sorry, 0 axiom), 52 Spock specs (173/173 models),",
+  "  real-world Cloudflare Workers (KeystoneDB & mcpfs-server 163/163 passing), and 0 Semguard errors.",
+  "",
+  "## 1. Install",
+  "",
+  "Pick the plugin for your bundler:",
+  "",
+  "```sh",
+  "bun add -D @alloykit/vite",
+  "# or: @alloykit/esbuild, @alloykit/bun",
+  "```",
+  "",
+  "## 2. Add 1 line to your bundler config",
+  "",
+  "### Vite (including Cloudflare Workers with @cloudflare/vite-plugin)",
+  "",
+  "```ts",
+  'import { defineConfig } from "vite";',
+  'import { alloykit } from "@alloykit/vite";',
+  "",
+  "export default defineConfig({",
+  "  plugins: [alloykit()],",
+  "});",
+  "```",
+  "",
+  "### esbuild",
+  "",
+  "```ts",
+  'import { alloykitEsbuild } from "@alloykit/esbuild";',
+  "",
+  "await esbuild.build({",
+  '  entryPoints: ["src/index.ts"],',
+  "  bundle: true,",
+  "  plugins: [alloykitEsbuild()],",
+  "});",
+  "```",
+  "",
+  "### Bun.build",
+  "",
+  "```ts",
+  'import { alloykitBun } from "@alloykit/bun";',
+  "",
+  "await Bun.build({",
+  '  entrypoints: ["src/index.ts"],',
+  "  plugins: [alloykitBun()],",
+  "});",
+  "```",
+  "",
+  `## 3. Verified workerd (V8) impact on effect@${BENCH_META.effectVersion}`,
+  "",
+  ...workerdLines,
+  "",
+  `## 4. Verified workerd (V8) impact on hono@${BENCH_META.honoVersion} + effect@${BENCH_META.effectVersion}`,
+  "",
+  ...honoLines,
+  "",
+  `## 5. Verified workerd (V8) impact on drizzle-orm@${BENCH_META.drizzleVersion}`,
+  "",
+  ...drizzleLines,
+  "",
+  `## 6. Verified workerd (V8) impact on xstate@${BENCH_META.xstateVersion}`,
+  "",
+  ...xstateLines,
+  "",
+  `## 7. Verified workerd (V8) impact on @trpc/server@${BENCH_META.trpcVersion}`,
+  "",
+  ...trpcLines,
+  "",
+  "## 8. Technical papers & repository",
+  "",
+  "- Research: https://alloykit.leostera.dev/research",
+  "- Paper: https://alloykit.leostera.dev/paper.pdf",
+  "- Repository: https://github.com/leostera/alloykit",
+  "",
+].join("\n");
+
+const app = new Hono<{ Bindings: { ASSETS: { fetch: typeof fetch } } }>();
+
+app.get("/llms.txt", (c) => {
+  c.header("Cache-Control", "public, max-age=300");
+  c.header("X-Content-Type-Options", "nosniff");
+  return c.text(onboarding);
+});
+
+app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
+
+export default app;

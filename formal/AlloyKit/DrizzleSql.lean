@@ -462,4 +462,21 @@ theorem static_projection_equiv (proj : List (Ident × (Val → Val))) (row : Li
     hydrateMonomorphic proj row = mapResultRowDynamic proj row 0 := by
   simpa using hydrate_eq_mapResultRow_drop proj row 0
 
+/-! ## Outer-Join (`LEFT JOIN`) All-Null Table Collapse -/
+
+/-- Outer-join table hydration over nullable SQL columns (`Option Val`, where `none`
+    is SQL `NULL`): if every projected column of a joined table is `none`, collapse the
+    whole joined table record to `none` (`null` in JS); otherwise hydrate the record. -/
+def hydrateOuterTable (cols : List (Ident × Option Val)) :
+    Option (List (Ident × Option Val)) :=
+  if cols.all (fun p => p.2.isNone) then none else some cols
+
+/-- Theorem 5 (Bug-Hunt Outer-Join Null Collapse):
+    An outer-joined table collapses to `none` iff every projected column in that table
+    slice is SQL `NULL` (`none`). -/
+theorem left_join_all_null_collapses (cols : List (Ident × Option Val)) :
+    hydrateOuterTable cols = none ↔ cols.all (fun p => p.2.isNone) = true := by
+  unfold hydrateOuterTable
+  cases h : cols.all (fun p => p.2.isNone) <;> simp
+
 end AlloyKit.DrizzleSql
