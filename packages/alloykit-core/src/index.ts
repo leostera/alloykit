@@ -7,7 +7,7 @@ export {
   isValueIdentifierReference,
   type ImportBinding,
 } from "./scope.js";
-export { evaluateExpressionSlice, sliceExpressionSource } from "./eval-slice.js";
+export { evaluateExpressionSlice, evaluateExpressionSlices, sliceExpressionSource, type BatchedSliceOutcome } from "./eval-slice.js";
 export { pruneDeadCode, type PruneOptions } from "./pruning.js";
 export {
   runAlloyKitAdapters,

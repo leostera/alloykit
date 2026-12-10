@@ -134,6 +134,124 @@ export async function evaluateExpressionSlice(
     return evalCache.get(hash);
   }
 
+  const mod = await buildAndImportSlice(sliceCode, resolveDir, hash, nodePaths);
+  const val = mod.__alloy_value;
+  evalCache.set(hash, val);
+  return val;
+}
+
+export type BatchedSliceOutcome =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly error: unknown };
+
+/**
+ * Evaluate multiple expressions from the SAME SourceFile in ONE batched esbuild + import() pass!
+ * Preserves per-expression error isolation: if the batched bundle fails to compile (e.g. one
+ * expression references an unresolvable import), falls back cleanly to per-expression evaluation.
+ */
+export async function evaluateExpressionSlices(
+  sf: ts.SourceFile,
+  source: string,
+  filePath: string,
+  targetExprs: ReadonlyArray<ts.Expression>,
+  nodePaths?: ReadonlyArray<string>,
+): Promise<ReadonlyArray<BatchedSliceOutcome>> {
+  if (targetExprs.length === 0) return [];
+  if (targetExprs.length === 1) {
+    try {
+      const value = await evaluateExpressionSlice(sf, source, filePath, targetExprs[0]!, nodePaths);
+      return [{ ok: true, value }];
+    } catch (error) {
+      return [{ ok: false, error }];
+    }
+  }
+
+  const resolveDir = dirname(filePath);
+  const results: Array<BatchedSliceOutcome | undefined> = new Array(targetExprs.length);
+  const missing: Array<{ readonly index: number; readonly expr: ts.Expression; readonly hash: string }> = [];
+
+  for (let i = 0; i < targetExprs.length; i++) {
+    const expr = targetExprs[i]!;
+    const singleCode = sliceExpressionSource(sf, source, expr);
+    const h = createHash("sha256").update(resolveDir).update("\0").update(singleCode).digest("hex").slice(0, 16);
+    if (evalCache.has(h)) {
+      results[i] = { ok: true, value: evalCache.get(h) };
+    } else {
+      missing.push({ index: i, expr, hash: h });
+    }
+  }
+
+  if (missing.length === 0) {
+    return results as BatchedSliceOutcome[];
+  }
+
+  // Build ONE union slice for all uncached expressions in this file!
+  const defs = indexTopLevelDefs(sf);
+  const includedIndices = new Set<number>();
+  const queue: Array<ts.Node> = missing.map((m) => m.expr);
+  const visitedNames = new Set<string>();
+
+  while (queue.length > 0) {
+    const cur = queue.pop()!;
+    const refs = new Set<string>();
+    collectFreeIdentifiers(cur, refs);
+    for (const ref of refs) {
+      if (visitedNames.has(ref)) continue;
+      visitedNames.add(ref);
+      const def = defs.get(ref);
+      if (def && !includedIndices.has(def.index)) {
+        includedIndices.add(def.index);
+        queue.push(def.stmt);
+      }
+    }
+  }
+
+  const ordered = [...includedIndices].sort((a, b) => a - b);
+  const parts: string[] = [];
+  for (const idx of ordered) {
+    const stmt = sf.statements[idx]!;
+    let text = source.slice(stmt.getStart(sf), stmt.getEnd());
+    text = text.replace(/^export\s+(?:default\s+)?/, "");
+    parts.push(text);
+  }
+  const itemExprs = missing.map((m) => {
+    const exprText = source.slice(m.expr.getStart(sf), m.expr.getEnd());
+    return `(() => { try { return { ok: true, value: (${exprText}) }; } catch (error) { return { ok: false, error }; } })()`;
+  });
+  parts.push(`export const __alloy_values = [${itemExprs.join(",\n")}];`);
+  const batchCode = parts.join("\n");
+  const batchHash = createHash("sha256").update(resolveDir).update("\0batch\0").update(batchCode).digest("hex").slice(0, 16);
+
+  try {
+    const mod = await buildAndImportSlice(batchCode, resolveDir, batchHash, nodePaths);
+    const vals = mod.__alloy_values as ReadonlyArray<BatchedSliceOutcome>;
+    for (let j = 0; j < missing.length; j++) {
+      const m = missing[j]!;
+      const outcome = vals[j] ?? { ok: false, error: new Error("Missing batched slice outcome") };
+      if (outcome.ok) evalCache.set(m.hash, outcome.value);
+      results[m.index] = outcome;
+    }
+    return results as BatchedSliceOutcome[];
+  } catch {
+    // Isolate failing expression(s) by falling back to individual evaluation
+    for (const m of missing) {
+      try {
+        const value = await evaluateExpressionSlice(sf, source, filePath, m.expr, nodePaths);
+        results[m.index] = { ok: true, value };
+      } catch (error) {
+        results[m.index] = { ok: false, error };
+      }
+    }
+    return results as BatchedSliceOutcome[];
+  }
+}
+
+async function buildAndImportSlice(
+  sliceCode: string,
+  resolveDir: string,
+  hash: string,
+  nodePaths?: ReadonlyArray<string>,
+): Promise<Record<string, unknown>> {
   const esbuild = await import("esbuild");
   const built = await esbuild.build({
     stdin: {
@@ -187,10 +305,7 @@ export async function evaluateExpressionSlice(
   const tmpFile = join(tmpdir(), `alloykit-slice-${hash}-${process.pid}.mjs`);
   await writeFile(tmpFile, output.text, "utf8");
   try {
-    const mod: Record<string, unknown> = await import(pathToFileURL(tmpFile).href);
-    const val = mod.__alloy_value;
-    evalCache.set(hash, val);
-    return val;
+    return (await import(pathToFileURL(tmpFile).href)) as Record<string, unknown>;
   } finally {
     await rm(tmpFile, { force: true }).catch(() => {});
   }
