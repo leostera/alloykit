@@ -3,3 +3,9 @@ dist/
 *.tsbuildinfo
 .DS_Store
 .cache/
+formal/.lake/
+*.aux
+*.log
+*.out
+*.toc
+docs/papers/**/*.pdf

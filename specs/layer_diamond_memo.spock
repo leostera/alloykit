@@ -1,0 +1,116 @@
+// Soundness of diamond Layer DAG memoization in @alloykit/effect.
+//
+// Models: AppLive = Layer.merge(ALive.provide(ConfigLive), BLive.provide(ConfigLive))
+// where ConfigLive may either succeed or fail.
+//
+// Invariants:
+//   1. shared_layer_built_at_most_once: ConfigLive is constructed <= 1 time per provide scope.
+//   2. failure_aborts_dependents: if ConfigLive fails, neither ALive nor BLive constructs.
+//   3. complete_env_on_success: if ConfigLive succeeds and Done is reached, both A and B built once.
+//
+// Code: packages/alloykit-effect/src/codegen.ts (emitLayerBuild).
+
+const MEMOIZE_DAG: Bool;
+
+type Phase = | Start | BuildLeft | BuildRight | Done
+
+struct State {
+    config_fails: Bool,
+    phase: Phase,
+    config_built: Bool,
+    config_builds: Int,
+    a_builds: Int,
+    b_builds: Int,
+    aborted: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any fails: Bool {
+            State {
+                config_fails: fails,
+                phase: Start,
+                config_built: false,
+                config_builds: 0,
+                a_builds: 0,
+                b_builds: 0,
+                aborted: false,
+            }
+        }
+    }
+
+    action build_left(self) -> State {
+        require self.phase == Start;
+        let need_cfg = !MEMOIZE_DAG || !self.config_built;
+        let next_cfg_builds = if need_cfg { self.config_builds + 1 } else { self.config_builds };
+        if self.config_fails {
+            Self {
+                ..self,
+                phase: Done,
+                config_builds: next_cfg_builds,
+                aborted: true,
+            }
+        } else {
+            Self {
+                ..self,
+                phase: BuildRight,
+                config_built: true,
+                config_builds: next_cfg_builds,
+                a_builds: self.a_builds + 1,
+            }
+        }
+    }
+
+    action build_right(self) -> State {
+        require self.phase == BuildRight;
+        let need_cfg = !MEMOIZE_DAG || !self.config_built;
+        let next_cfg_builds = if need_cfg { self.config_builds + 1 } else { self.config_builds };
+        Self {
+            ..self,
+            phase: Done,
+            config_built: true,
+            config_builds: next_cfg_builds,
+            b_builds: self.b_builds + 1,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.build_left(),
+            self.build_right(),
+        }
+    }
+
+    fn shared_layer_built_at_most_once(self) -> Bool {
+        self.config_builds <= 1
+    }
+
+    fn failure_aborts_dependents(self) -> Bool {
+        !self.aborted || (self.a_builds == 0 && self.b_builds == 0)
+    }
+
+    fn complete_env_on_success(self) -> Bool {
+        !(self.phase == Done && !self.config_fails) || (self.config_builds == 1 && self.a_builds == 1 && self.b_builds == 1)
+    }
+}
+
+model fixed {
+    const MEMOIZE_DAG = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::shared_layer_built_at_most_once,
+        State::failure_aborts_dependents,
+        State::complete_env_on_success,
+    ];
+    deadlock = false;
+}
+
+model unmemoized_bug {
+    const MEMOIZE_DAG = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::shared_layer_built_at_most_once];
+    deadlock = false;
+    expect = invariant;
+}

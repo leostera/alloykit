@@ -1,0 +1,92 @@
+// Soundness of dead-import pruning in the presence of TypeScript
+// ExpressionWithTypeArguments heritage clauses (`class E extends Data.TaggedError("A")<{}>`)
+// and partial fallback call sites.
+//
+// In TypeScript's AST, `ts.isTypeNode(ExpressionWithTypeArguments)` is TRUE,
+// even though its `.expression` is a live runtime value reference.
+//
+// Invariant: `Data` is NEVER pruned from imports while any live heritage clause
+// references `Data`, and `Effect` is NEVER pruned while any fallback site exists.
+//
+// Code: packages/alloykit-core/src/pruning.ts (collectReferencedIdentifiers).
+
+const VISIT_HERITAGE_EXPR: Bool;
+const KEEP_FALLBACK_REFS: Bool;
+
+type Phase = | Start | Pruned
+
+struct State {
+    has_live_heritage_data: Bool,
+    has_fallback_effect: Bool,
+    phase: Phase,
+    data_import_kept: Bool,
+    effect_import_kept: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any h: Bool {
+            any f: Bool {
+                State {
+                    has_live_heritage_data: h,
+                    has_fallback_effect: f,
+                    phase: Start,
+                    data_import_kept: true,
+                    effect_import_kept: true,
+                }
+            }
+        }
+    }
+
+    action prune(self) -> State {
+        require self.phase == Start;
+        let sees_data = self.has_live_heritage_data && VISIT_HERITAGE_EXPR;
+        let sees_effect = self.has_fallback_effect && KEEP_FALLBACK_REFS;
+        Self {
+            ..self,
+            phase: Pruned,
+            data_import_kept: sees_data,
+            effect_import_kept: sees_effect,
+        }
+    }
+
+    action next(self) -> State {
+        self.prune()
+    }
+
+    fn never_prune_live_heritage(self) -> Bool {
+        !(self.phase == Pruned && self.has_live_heritage_data) || self.data_import_kept
+    }
+
+    fn never_prune_live_fallback(self) -> Bool {
+        !(self.phase == Pruned && self.has_fallback_effect) || self.effect_import_kept
+    }
+
+    fn dead_imports_stripped(self) -> Bool {
+        !(self.phase == Pruned && !self.has_live_heritage_data && !self.has_fallback_effect)
+            || (!self.data_import_kept && !self.effect_import_kept)
+    }
+}
+
+model fixed {
+    const VISIT_HERITAGE_EXPR = true;
+    const KEEP_FALLBACK_REFS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_prune_live_heritage,
+        State::never_prune_live_fallback,
+        State::dead_imports_stripped,
+    ];
+    deadlock = false;
+}
+
+model heritage_skip_bug {
+    const VISIT_HERITAGE_EXPR = false;
+    const KEEP_FALLBACK_REFS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_prune_live_heritage];
+    deadlock = false;
+    expect = invariant;
+}

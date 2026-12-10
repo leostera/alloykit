@@ -1,0 +1,144 @@
+// Soundness of Effect channel separation (Ok | Fail(Tag) | Die), ensuring
+// finalizer unwinding, and ambient Fiber escape rejection.
+//
+// Models running a body that yields one of {Ok, FailA, FailB, Die, AmbientFiber}
+// wrapped in `catchTag("A", ...)`, `catchAll(...)`, and `ensuring(fin)`.
+//
+// Invariants:
+//   1. die_never_caught_by_catch_all: a Die outcome is NEVER swallowed by catchTag or catchAll.
+//   2. ensuring_always_runs: once the pipeline finishes on compiled paths, the finalizer
+//      executed exactly once (on Ok, Fail, AND Die).
+//   3. ambient_fiber_never_compiled: any body referencing ambient Fiber/Clock/Scheduler
+//      MUST fall back to native Effect rather than compiling.
+//
+// Code: packages/alloykit-effect/src/analyze.ts (assertNoFiberAmbientRefs),
+//       packages/alloykit-effect/src/codegen.ts (CatchAll, CatchTag, Ensuring).
+
+const SEPARATE_DIE_CHANNEL: Bool;
+const CHECK_AMBIENT_FIBER: Bool;
+const RUN_FIN_ON_DIE: Bool;
+
+type BodyKind = | BodyOk | BodyFailA | BodyFailB | BodyDie | BodyAmbientFiber
+type Phase = | Start | Analyzed | AfterBody | AfterCatchTag | AfterCatchAll | Done
+type Channel = | None | Ok | FailA | FailB | Die | Fallback
+
+struct State {
+    body: BodyKind,
+    phase: Phase,
+    chan: Channel,
+    fin_runs: Int,
+    compiled: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any b: BodyKind {
+            State {
+                body: b,
+                phase: Start,
+                chan: None,
+                fin_runs: 0,
+                compiled: false,
+            }
+        }
+    }
+
+    action analyze(self) -> State {
+        require self.phase == Start;
+        if self.body == BodyAmbientFiber && CHECK_AMBIENT_FIBER {
+            Self { ..self, phase: Done, chan: Fallback, compiled: false }
+        } else {
+            Self { ..self, phase: Analyzed, compiled: true }
+        }
+    }
+
+    action run_body(self) -> State {
+        require self.phase == Analyzed;
+        let c = if self.body == BodyOk { Ok }
+            else if self.body == BodyFailA { FailA }
+            else if self.body == BodyFailB { FailB }
+            else { Die };
+        Self { ..self, phase: AfterBody, chan: c }
+    }
+
+    action apply_catch_tag_a(self) -> State {
+        require self.phase == AfterBody;
+        let next_c = if self.chan == FailA { Ok } else { self.chan };
+        Self { ..self, phase: AfterCatchTag, chan: next_c }
+    }
+
+    action apply_catch_all(self) -> State {
+        require self.phase == AfterCatchTag;
+        let catches = if SEPARATE_DIE_CHANNEL {
+            self.chan == FailA || self.chan == FailB
+        } else {
+            self.chan == FailA || self.chan == FailB || self.chan == Die
+        };
+        let next_c = if catches { Ok } else { self.chan };
+        Self { ..self, phase: AfterCatchAll, chan: next_c }
+    }
+
+    action apply_ensuring(self) -> State {
+        require self.phase == AfterCatchAll;
+        let runs = if self.chan == Die && !RUN_FIN_ON_DIE { 0 } else { 1 };
+        Self { ..self, phase: Done, fin_runs: self.fin_runs + runs }
+    }
+
+    action next(self) -> State {
+        any {
+            self.analyze(),
+            self.run_body(),
+            self.apply_catch_tag_a(),
+            self.apply_catch_all(),
+            self.apply_ensuring(),
+        }
+    }
+
+    fn die_never_caught_by_catch_all(self) -> Bool {
+        !(self.phase == Done && self.body == BodyDie) || self.chan == Die
+    }
+
+    fn ensuring_always_runs(self) -> Bool {
+        !(self.phase == Done && self.compiled) || self.fin_runs == 1
+    }
+
+    fn ambient_fiber_never_compiled(self) -> Bool {
+        !(self.phase == Done && self.body == BodyAmbientFiber) || !self.compiled
+    }
+}
+
+model fixed {
+    const SEPARATE_DIE_CHANNEL = true;
+    const CHECK_AMBIENT_FIBER = true;
+    const RUN_FIN_ON_DIE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::die_never_caught_by_catch_all,
+        State::ensuring_always_runs,
+        State::ambient_fiber_never_compiled,
+    ];
+    deadlock = false;
+}
+
+model swallowed_die_bug {
+    const SEPARATE_DIE_CHANNEL = false;
+    const CHECK_AMBIENT_FIBER = true;
+    const RUN_FIN_ON_DIE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::die_never_caught_by_catch_all];
+    deadlock = false;
+    expect = invariant;
+}
+
+model ambient_fiber_bug {
+    const SEPARATE_DIE_CHANNEL = true;
+    const CHECK_AMBIENT_FIBER = false;
+    const RUN_FIN_ON_DIE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::ambient_fiber_never_compiled];
+    deadlock = false;
+    expect = invariant;
+}

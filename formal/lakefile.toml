@@ -1,0 +1,6 @@
+name = "AlloyKit"
+version = "0.1.0"
+defaultTargets = ["AlloyKit"]
+
+[[lean_lib]]
+name = "AlloyKit"

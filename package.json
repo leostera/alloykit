@@ -14,7 +14,8 @@
     "formal": "cd formal && lake build",
     "test": "bun test test/",
     "bench:workerd": "bun bench/workerd.ts",
-    "test:upstream": "bun scripts/upstream-oracle.ts"
+    "test:upstream": "bun scripts/upstream-oracle.ts",
+    "paper:001": "cd docs/papers/001-capability-guided-effect-lowering && tectonic main.tex"
   },
   "devDependencies": {
     "@alloykit/bun": "workspace:*",
