@@ -116,7 +116,7 @@ interface CandidateCallSite {
   readonly argExpr: ts.Expression | null;
   readonly kind: "macro_compile" | "macro_json" | "macro_stringify" | "auto";
   readonly autoStyle?: ParserResultStyle;
-  readonly autoMethod?: "parse" | "safeParse" | "is" | "apply";
+  readonly autoMethod?: "parse" | "safeParse" | "is" | "apply" | "standardValidate";
   readonly extractVariant: "default" | "allows" | "cast";
   readonly label: string;
 }
@@ -829,6 +829,37 @@ function collectCallSites(
             }
           }
 
+          // Standard Schema v1: schema["~standard"].validate(x) (Zod, Valibot, ArkType, Yup!)
+          if (
+            method === "validate" &&
+            node.arguments.length === 1 &&
+            ts.isElementAccessExpression(recv) &&
+            ts.isStringLiteral(recv.argumentExpression) &&
+            recv.argumentExpression.text === "~standard"
+          ) {
+            const schemaExpr = recv.expression;
+            const anySchemaLib =
+              (zodSeeds.size > 0 && referencesAnyIdentifier(schemaExpr, zodBindings.allNames)) ||
+              (valibotSeeds.size > 0 && referencesAnyIdentifier(schemaExpr, valibotBindings.allNames)) ||
+              (arkSeeds.size > 0 && referencesAnyIdentifier(schemaExpr, arkBindings.allNames)) ||
+              (yupSeeds.size > 0 && referencesAnyIdentifier(schemaExpr, yupBindings.allNames));
+            if (anySchemaLib && !referencesAnyShadowedIdentifier(schemaExpr, shadowed)) {
+              sites.push({
+                callNode: node,
+                schemaExpr,
+                argExpr: node.arguments[0]!,
+                kind: "auto",
+                autoStyle: "alloy",
+                autoMethod: "standardValidate",
+                extractVariant: "default",
+                label: "standard.validate",
+              });
+              skipSubtree.add(recv);
+              visit(node.arguments[0]!, shadowed);
+              return;
+            }
+          }
+
           // Zod: schema.parse(x), schema.safeParse(x)
           if (
             (method === "parse" || method === "safeParse") &&
@@ -1101,6 +1132,12 @@ export async function transformSchemaSource(
           start: site.callNode.getStart(sf),
           end: site.argExpr!.getStart(sf),
           replacement: `${parserVar}.${site.autoMethod}(`,
+        });
+      } else if (site.autoMethod === "standardValidate") {
+        edits.push({
+          start: site.callNode.expression.getStart(sf),
+          end: site.callNode.expression.getEnd(),
+          replacement: `${parserVar}["~standard"].validate`,
         });
       } else {
         // schema.parse(arg) / Schema(arg) / schema.validateSync(arg) -> replace callee only!

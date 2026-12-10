@@ -1084,4 +1084,67 @@ describe("@alloykit/schema differential oracle", () => {
       await pair.cleanup();
     }
   });
+
+  test("Standard Schema v1 (~standard): compile(S) exposes ~standard & auto-mode S['~standard'].validate(x) strips Zod & Valibot 100%", async () => {
+    const src = `
+      import { z } from "zod";
+      import * as v from "valibot";
+      import { compile, type StandardSchemaV1 } from "@alloykit/schema";
+
+      const TeamZod = z.object({
+        name: z.string().min(1),
+        users: z.array(z.object({ email: z.string().min(3), age: z.number().int() })),
+      });
+      const TeamValibot = v.object({
+        name: v.pipe(v.string(), v.minLength(1)),
+        users: v.array(v.object({ email: v.pipe(v.string(), v.minLength(3)), age: v.pipe(v.number(), v.integer()) })),
+      });
+
+      const compiledZod = compile(TeamZod);
+      const compiledValibot = compile(TeamValibot);
+
+      // Generic downstream Standard Schema v1 consumer (e.g. sValidator / TanStack Form / tRPC)
+      function runStandard<O>(schema: StandardSchemaV1<unknown, O>, input: unknown) {
+        const std = schema["~standard"];
+        if (std.version !== 1) throw new Error("bad version");
+        return std.validate(input);
+      }
+
+      export function viaCompiledZod(x: unknown) { return runStandard(compiledZod, x); }
+      export function viaCompiledValibot(x: unknown) { return runStandard(compiledValibot, x); }
+      export function autoZodStd(x: unknown) { return TeamZod["~standard"].validate(x); }
+      export function autoValibotStd(x: unknown) { return TeamValibot["~standard"].validate(x); }
+    `;
+
+    const pair = await buildPair(src);
+    try {
+      assertZeroEval(pair.compiledCode);
+      // Both Zod and Valibot stripped 100% even through Standard Schema v1!
+      expect(pair.compiledCode).not.toContain("ZodObject");
+      expect(pair.compiledCode).not.toContain("safeParseAsync");
+
+      const ok = { name: "core", users: [{ email: "a@b.io", age: 30 }] };
+      const badNested = { name: "core", users: [{ email: "x", age: 30 }] };
+      const badRoot = "not-an-object";
+
+      for (const fn of ["viaCompiledZod", "viaCompiledValibot", "autoZodStd", "autoValibotStd"] as const) {
+        const resOk = pair.compiledMod[fn]!(ok) as { value?: unknown; issues?: unknown };
+        expect(resOk.issues).toBeUndefined();
+        expect(resOk.value).toEqual(ok);
+
+        const resBad = pair.compiledMod[fn]!(badNested) as { value?: unknown; issues?: Array<{ message: string; path?: unknown[] }> };
+        expect(resBad.value).toBeUndefined();
+        expect(Array.isArray(resBad.issues)).toBe(true);
+        expect(resBad.issues!.length).toBeGreaterThan(0);
+        expect(resBad.issues![0]!.path).toEqual(["users", 0, "email"]);
+
+        const resRoot = pair.compiledMod[fn]!(badRoot) as { value?: unknown; issues?: Array<{ message: string; path?: unknown[] }> };
+        expect(resRoot.value).toBeUndefined();
+        expect(resRoot.issues!.length).toBeGreaterThan(0);
+        expect(resRoot.issues![0]!.path).toBeUndefined();
+      }
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

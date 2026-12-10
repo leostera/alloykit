@@ -17,7 +17,27 @@ export type ParseErr = {
 
 export type ParseResult<T> = ParseOk<T> | ParseErr;
 
-export interface CompiledParser<T> {
+export interface StandardSchemaV1Issue {
+  readonly message: string;
+  readonly path?: ReadonlyArray<PropertyKey | { readonly key: PropertyKey }>;
+}
+
+export type StandardSchemaV1Result<Output> =
+  | { readonly value: Output; readonly issues?: undefined }
+  | { readonly issues: ReadonlyArray<StandardSchemaV1Issue> };
+
+export interface StandardSchemaV1Props<Input = unknown, Output = Input> {
+  readonly version: 1;
+  readonly vendor: string;
+  readonly validate: (value: unknown) => StandardSchemaV1Result<Output>;
+  readonly types?: { readonly input: Input; readonly output: Output } | undefined;
+}
+
+export interface StandardSchemaV1<Input = unknown, Output = Input> {
+  readonly "~standard": StandardSchemaV1Props<Input, Output>;
+}
+
+export interface CompiledParser<T> extends StandardSchemaV1<unknown, T> {
   parse(input: unknown): T;
   safeParse(input: unknown): ParseResult<T>;
   is(input: unknown): input is T;
@@ -183,8 +203,63 @@ export function _fp(message: string, segment: string): typeof _ERR {
 
 type RawFn = (v: unknown) => unknown;
 
+/** Parse internal path string (`.users[0].name` / `["a.b"]`) into Standard Schema v1 path segments. */
+function _parseStdPath(raw: string): ReadonlyArray<string | number> | undefined {
+  if (!raw) return undefined;
+  const out: Array<string | number> = [];
+  let i = 0;
+  const n = raw.length;
+  while (i < n) {
+    const ch = raw[i];
+    if (ch === ".") {
+      i++;
+      const start = i;
+      while (i < n && raw[i] !== "." && raw[i] !== "[") i++;
+      if (i > start) out.push(raw.slice(start, i));
+    } else if (ch === "[") {
+      i++;
+      if (raw[i] === '"') {
+        let j = i + 1;
+        while (j < n && raw[j] !== '"') {
+          if (raw[j] === "\\") j++;
+          j++;
+        }
+        const rawStr = raw.slice(i, j + 1);
+        try { out.push(JSON.parse(rawStr) as string); } catch { out.push(rawStr.slice(1, -1)); }
+        i = j + 2; // skip closing '"' and ']'
+      } else {
+        const start = i;
+        while (i < n && raw[i] !== "]") i++;
+        const seg = raw.slice(start, i);
+        const num = Number(seg);
+        out.push(seg !== "" && Number.isInteger(num) ? num : seg);
+        i++; // skip ']'
+      }
+    } else {
+      i++;
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function _makeStandard<T = unknown>(fn: RawFn): StandardSchemaV1Props<unknown, T> {
+  return {
+    version: 1,
+    vendor: "alloykit",
+    validate(v: unknown): StandardSchemaV1Result<T> {
+      const r = fn(v);
+      if (r === _ERR) {
+        const path = _parseStdPath(_errPath);
+        return { issues: [path ? { message: _errMsg, path } : { message: _errMsg }] };
+      }
+      return { value: r as T };
+    },
+  };
+}
+
 export function _wrapParser(fn: RawFn) {
   return {
+    "~standard": _makeStandard(fn),
     parse(v: unknown) {
       const r = fn(v);
       if (r === _ERR) throw new AlloySchemaError("$" + _errPath, _errMsg);
@@ -204,6 +279,7 @@ export function _wrapParser(fn: RawFn) {
 
 export function _wrapZod(fn: RawFn) {
   return {
+    "~standard": _makeStandard(fn),
     parse(v: unknown) {
       const r = fn(v);
       if (r === _ERR) throw new AlloySchemaError("$" + _errPath, _errMsg);
@@ -223,6 +299,7 @@ export function _wrapZod(fn: RawFn) {
 
 export function _wrapValibot(fn: RawFn) {
   return {
+    "~standard": _makeStandard(fn),
     parse(v: unknown) {
       const r = fn(v);
       if (r === _ERR) throw new AlloySchemaError("$" + _errPath, _errMsg);
@@ -242,6 +319,7 @@ export function _wrapValibot(fn: RawFn) {
 
 export function _wrapArktype(fn: RawFn) {
   return {
+    "~standard": _makeStandard(fn),
     parse(v: unknown) {
       const r = fn(v);
       if (r === _ERR) throw new AlloySchemaError("$" + _errPath, _errMsg);
@@ -265,6 +343,7 @@ export function _wrapArktype(fn: RawFn) {
 
 export function _wrapYup(fn: RawFn) {
   return {
+    "~standard": _makeStandard(fn),
     parse(v: unknown) {
       const r = fn(v);
       if (r === _ERR) throw new AlloySchemaError("$" + _errPath, _errMsg);
@@ -797,10 +876,36 @@ export function _yupCoerceDate(v: unknown): unknown {
  * transform, delegates directly to the runtime schema object (Zod, ArkType, or Yup).
  * In production builds with `schemaAdapter`, replaced AOT with zero-eval standalone JS.
  */
+function _attachStandard<T>(
+  schema: unknown,
+  parser: {
+    parse(input: unknown): T;
+    safeParse(input: unknown): ParseResult<T>;
+    is(input: unknown): input is T;
+  },
+): CompiledParser<T> {
+  const existingStd =
+    (typeof schema === "object" || typeof schema === "function") && schema !== null
+      ? (Reflect.get(schema, "~standard") as StandardSchemaV1Props<unknown, T> | undefined)
+      : undefined;
+  const std: StandardSchemaV1Props<unknown, T> =
+    existingStd && existingStd.version === 1 && typeof existingStd.validate === "function"
+      ? existingStd
+      : {
+          version: 1,
+          vendor: "alloykit",
+          validate(value: unknown): StandardSchemaV1Result<T> {
+            const r = parser.safeParse(value);
+            return r.ok ? { value: r.value } : { issues: [{ message: r.message }] };
+          },
+        };
+  return { "~standard": std, ...parser };
+}
+
 export function compile<T = unknown>(schema: unknown): CompiledParser<T> {
   if (typeof schema === "function" && "assert" in schema && typeof Reflect.get(schema, "assert") === "function") {
     const assertFn = Reflect.get(schema, "assert") as (v: unknown) => T;
-    return {
+    return _attachStandard<T>(schema, {
       parse(input: unknown): T {
         return assertFn.call(schema, input);
       },
@@ -824,13 +929,13 @@ export function compile<T = unknown>(schema: unknown): CompiledParser<T> {
           return false;
         }
       },
-    };
+    });
   }
   if (typeof schema === "object" && schema !== null) {
     const parseFn = Reflect.get(schema, "parse");
     const safeParseFn = Reflect.get(schema, "safeParse");
     if (typeof parseFn === "function" && typeof safeParseFn === "function") {
-      return {
+      return _attachStandard<T>(schema, {
         parse: (input: unknown): T => Reflect.apply(parseFn, schema, [input]) as T,
         safeParse(input: unknown): ParseResult<T> {
           const res = Reflect.apply(safeParseFn, schema, [input]) as {
@@ -845,12 +950,12 @@ export function compile<T = unknown>(schema: unknown): CompiledParser<T> {
           const res = Reflect.apply(safeParseFn, schema, [input]) as { success: boolean };
           return res.success;
         },
-      };
+      });
     }
     const validateSyncFn = Reflect.get(schema, "validateSync");
     const isValidSyncFn = Reflect.get(schema, "isValidSync");
     if (typeof validateSyncFn === "function" && typeof isValidSyncFn === "function") {
-      return {
+      return _attachStandard<T>(schema, {
         parse: (input: unknown): T => Reflect.apply(validateSyncFn, schema, [input]) as T,
         safeParse(input: unknown): ParseResult<T> {
           try {
@@ -867,7 +972,7 @@ export function compile<T = unknown>(schema: unknown): CompiledParser<T> {
         is(input: unknown): input is T {
           return Boolean(Reflect.apply(isValidSyncFn, schema, [input]));
         },
-      };
+      });
     }
     const valibotRun = Reflect.get(schema, "~run");
     if (Reflect.get(schema, "kind") === "schema" && typeof valibotRun === "function") {
@@ -877,7 +982,7 @@ export function compile<T = unknown>(schema: unknown): CompiledParser<T> {
           value: T;
           issues?: ReadonlyArray<{ message?: string }>;
         };
-      return {
+      return _attachStandard<T>(schema, {
         parse(input: unknown): T {
           const ds = runValibot(input);
           if (ds.issues && ds.issues.length > 0) {
@@ -901,10 +1006,34 @@ export function compile<T = unknown>(schema: unknown): CompiledParser<T> {
           const ds = runValibot(input);
           return !ds.issues || ds.issues.length === 0;
         },
+      });
+    }
+    const stdProp = Reflect.get(schema, "~standard") as StandardSchemaV1Props<unknown, T> | undefined;
+    if (stdProp && stdProp.version === 1 && typeof stdProp.validate === "function") {
+      return {
+        "~standard": stdProp,
+        parse(input: unknown): T {
+          const r = stdProp.validate(input);
+          if (r.issues && r.issues.length > 0) {
+            throw new AlloySchemaError("$", r.issues[0]?.message ?? "validation failed");
+          }
+          return (r as { value: T }).value;
+        },
+        safeParse(input: unknown): ParseResult<T> {
+          const r = stdProp.validate(input);
+          if (r.issues && r.issues.length > 0) {
+            return { ok: false, path: "$", message: r.issues[0]?.message ?? "validation failed", cause: r.issues };
+          }
+          return { ok: true, value: (r as { value: T }).value };
+        },
+        is(input: unknown): input is T {
+          const r = stdProp.validate(input);
+          return !r.issues || r.issues.length === 0;
+        },
       };
     }
   }
-  throw new AlloySchemaError("$", "compile() fallback requires a Zod, Valibot, ArkType, or Yup schema object");
+  throw new AlloySchemaError("$", "compile() fallback requires a Zod, Valibot, ArkType, Yup, or Standard Schema v1 object");
 }
 
 /** Dev/fallback `compileJson(schema)` macro: JSON.parse + compile(schema). */
