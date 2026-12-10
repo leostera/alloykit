@@ -1204,19 +1204,33 @@ function tryScalarizeDestructuring(
 
     // A1: RHS is an object literal
     if (ts.isObjectLiteralExpression(init)) {
-      const propExprs = new Map<string, ts.Expression>();
-      for (const p of init.properties) {
+      const propExprs = new Map<string, { readonly node: ts.Expression; readonly order: number }>();
+      let anyImpureRhs = false;
+      for (let idx = 0; idx < init.properties.length; idx++) {
+        const p = init.properties[idx]!;
+        let k: string;
+        let vNode: ts.Expression;
         if (ts.isPropertyAssignment(p)) {
           if (!ts.isIdentifier(p.name) && !ts.isStringLiteral(p.name) && !ts.isNumericLiteral(p.name)) return null;
-          propExprs.set(p.name.text, p.initializer);
+          k = p.name.text;
+          vNode = p.initializer;
         } else if (ts.isShorthandPropertyAssignment(p)) {
-          propExprs.set(p.name.text, p.name);
+          k = p.name.text;
+          vNode = p.name;
         } else {
           return null; // Spread/getter -> bail
         }
+        if (k === "__proto__") return null;
+        // Duplicate key soundness: never drop a side-effecting overwritten property!
+        const prev = propExprs.get(k);
+        if (prev && !isStaticallyPureExpr(prev.node)) return null;
+        if (!isStaticallyPureExpr(vNode)) anyImpureRhs = true;
+        propExprs.set(k, { node: vNode, order: idx });
       }
       const usedKeys = new Set<string>();
       const outDecls: string[] = [];
+      let lastRhsOrder = -1;
+      let sawImpureDefault = false;
       for (const el of decl.name.elements) {
         const key = el.propertyName
           ? (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName) || ts.isNumericLiteral(el.propertyName)
@@ -1226,22 +1240,37 @@ function tryScalarizeDestructuring(
         if (key === null) return null;
         usedKeys.add(key);
         const bindName = (el.name as ts.Identifier).text;
-        const valNode = propExprs.get(key);
-        if (!valNode) {
+        const entry = propExprs.get(key);
+        if (!entry) {
+          // Prototype key soundness: missing key on Object.prototype (e.g. toString/valueOf) is NOT undefined!
+          if (key in Object.prototype) return null;
+          if (el.initializer && !isStaticallyPureExpr(el.initializer)) {
+            if (anyImpureRhs) return null;
+            sawImpureDefault = true;
+          }
           outDecls.push(`${bindName} = ${el.initializer ? source.slice(el.initializer.getStart(sf), el.initializer.getEnd()) : "undefined"}`);
         } else {
-          const valSrc = source.slice(valNode.getStart(sf), valNode.getEnd());
+          // Evaluation order soundness: if RHS has side effects, binding order MUST match RHS order!
+          if (anyImpureRhs && entry.order <= lastRhsOrder) return null;
+          // Impure default soundness: an impure default on an earlier binding must never run before a later impure RHS!
+          if (sawImpureDefault && !isStaticallyPureExpr(entry.node)) return null;
+          lastRhsOrder = entry.order;
+          const valSrc = source.slice(entry.node.getStart(sf), entry.node.getEnd());
           if (!el.initializer) {
             outDecls.push(`${bindName} = ${valSrc}`);
           } else {
+            if (!isStaticallyPureExpr(el.initializer)) {
+              if (anyImpureRhs) return null;
+              sawImpureDefault = true;
+            }
             const defSrc = source.slice(el.initializer.getStart(sf), el.initializer.getEnd());
             outDecls.push(`${bindName} = ((__ak_dv) => __ak_dv === undefined ? (${defSrc}) : __ak_dv)(${valSrc})`);
           }
         }
       }
       // Dropped properties MUST be statically pure so dropping them never loses side effects!
-      for (const [k, vNode] of propExprs) {
-        if (!usedKeys.has(k) && !isStaticallyPureExpr(vNode)) return null;
+      for (const [k, entry] of propExprs) {
+        if (!usedKeys.has(k) && !isStaticallyPureExpr(entry.node)) return null;
       }
       return `${kw} ${outDecls.join(", ")};`;
     }
@@ -1260,7 +1289,10 @@ function tryScalarizeDestructuring(
           if (key === null) return null;
           const bindName = (el.name as ts.Identifier).text;
           const val = cv.props.get(key);
-          if (!val || (val.kind === "prim" && val.value === undefined)) {
+          if (!val) {
+            if (key in Object.prototype) return null;
+            outDecls.push(`${bindName} = ${el.initializer ? source.slice(el.initializer.getStart(sf), el.initializer.getEnd()) : "undefined"}`);
+          } else if (val.kind === "prim" && val.value === undefined) {
             outDecls.push(`${bindName} = ${el.initializer ? source.slice(el.initializer.getStart(sf), el.initializer.getEnd()) : "undefined"}`);
           } else if (val.kind === "prim") {
             outDecls.push(`${bindName} = ${staticConstToLiteral(val)}`);
@@ -1277,6 +1309,7 @@ function tryScalarizeDestructuring(
   if (ts.isArrayBindingPattern(decl.name) && ts.isArrayLiteralExpression(init)) {
     if (decl.name.elements.length === 0) return null;
     if (init.elements.some((el) => ts.isSpreadElement(el) || ts.isOmittedExpression(el))) return null;
+    const anyImpureRhs = init.elements.some((el) => !isStaticallyPureExpr(el));
     const outDecls: string[] = [];
     const usedIndices = new Set<number>();
     for (let i = 0; i < decl.name.elements.length; i++) {
@@ -1287,12 +1320,15 @@ function tryScalarizeDestructuring(
       const bindName = el.name.text;
       const valNode = init.elements[i];
       if (!valNode) {
+        if (anyImpureRhs && el.initializer && !isStaticallyPureExpr(el.initializer)) return null;
         outDecls.push(`${bindName} = ${el.initializer ? source.slice(el.initializer.getStart(sf), el.initializer.getEnd()) : "undefined"}`);
       } else {
         const valSrc = source.slice(valNode.getStart(sf), valNode.getEnd());
         if (!el.initializer) {
           outDecls.push(`${bindName} = ${valSrc}`);
         } else {
+          // Impure default on earlier element must not run before later impure RHS elements!
+          if (anyImpureRhs && !isStaticallyPureExpr(el.initializer)) return null;
           const defSrc = source.slice(el.initializer.getStart(sf), el.initializer.getEnd());
           outDecls.push(`${bindName} = ((__ak_dv) => __ak_dv === undefined ? (${defSrc}) : __ak_dv)(${valSrc})`);
         }
@@ -2215,7 +2251,39 @@ async function runTsPass(
     ts.forEachChild(node, (child) => visit(child, nextShadow, nextConsts));
   };
 
-  visit(sf, new Set(), constEnv);
+  // Seed initial `shadowed` with any top-level declarations/imports that shadow JS/Web global builtins
+  // (e.g. `const URL = ...`, `import { URL } from "node:url"`, `const Uint8Array = ...`, `const JSON = ...`)
+  const TOP_LEVEL_BUILTINS = new Set([
+    "URL", "JSON", "Math", "TextEncoder", "Uint8Array", "Set", "Map", "Object", "Array",
+    "Number", "String", "Boolean", "RegExp", "parseInt", "parseFloat",
+    "encodeURIComponent", "decodeURIComponent", "btoa", "atob", "Infinity", "NaN", "undefined",
+  ]);
+  const topLevelShadowedBuiltins = new Set<string>();
+  const collectTopNames = (b: ts.BindingName): void => {
+    if (ts.isIdentifier(b)) { if (TOP_LEVEL_BUILTINS.has(b.text)) topLevelShadowedBuiltins.add(b.text); }
+    else for (const el of b.elements) if (ts.isBindingElement(el)) collectTopNames(el.name);
+  };
+  for (const stmt of sf.statements) {
+    if (ts.isVariableStatement(stmt)) {
+      for (const d of stmt.declarationList.declarations) collectTopNames(d.name);
+    } else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) {
+      if (TOP_LEVEL_BUILTINS.has(stmt.name.text)) topLevelShadowedBuiltins.add(stmt.name.text);
+    } else if (ts.isImportDeclaration(stmt) && stmt.importClause && !stmt.importClause.isTypeOnly) {
+      if (stmt.importClause.name && TOP_LEVEL_BUILTINS.has(stmt.importClause.name.text)) {
+        topLevelShadowedBuiltins.add(stmt.importClause.name.text);
+      }
+      const nb = stmt.importClause.namedBindings;
+      if (nb && ts.isNamespaceImport(nb) && TOP_LEVEL_BUILTINS.has(nb.name.text)) {
+        topLevelShadowedBuiltins.add(nb.name.text);
+      } else if (nb && ts.isNamedImports(nb)) {
+        for (const el of nb.elements) {
+          if (!el.isTypeOnly && TOP_LEVEL_BUILTINS.has(el.name.text)) topLevelShadowedBuiltins.add(el.name.text);
+        }
+      }
+    }
+  }
+
+  visit(sf, topLevelShadowedBuiltins, constEnv);
 
   // Evaluate explicit comptime(() => ...) calls at build time via @alloykit/core
   for (const c of comptimeCalls) {

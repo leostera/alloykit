@@ -538,6 +538,27 @@ export function handle(method: string, id: string) {
       export function joinMaybeSep(xs: number[], sep?: string): string {
         return xs.map((x) => x * 2).join(sep);
       }
+
+      // 10. Formal Audit #2: Destructuring soundness (eval order, dup key side effect, proto key, default order)
+      export function destructureAudit() {
+        let x = 2;
+        const { a, b } = { b: x++, a: x * 10 };
+        let dupSide = 0;
+        const { k } = { k: ++dupSide, k: 42 } as any;
+        const { toString } = {};
+        const log: string[] = [];
+        const { p = (log.push("defP"), 1), q } = {
+          p: (log.push("rhsP"), undefined),
+          q: (log.push("rhsQ"), 2),
+        };
+        return { a, b, dupSide, k, hasToString: typeof toString === "function", p, q, log };
+      }
+
+      // 11. Formal Audit #2: Top-level global builtin shadowing (const JSON = ...) MUST NOT be bypassed!
+      const JSON = { stringify: (v: unknown) => "custom:" + String((v as any).n) };
+      export function topLevelShadowedBuiltin(): string {
+        return JSON.stringify({ n: 7 });
+      }
     `;
 
     const pair = await buildTsPair(src);
@@ -554,6 +575,8 @@ export function handle(method: string, id: string) {
       expect(pair.compiledMod.fromEntriesProto(protoArg)).toEqual({ hasOwnProto: true, pollutedProp: null });
       expect(pair.compiledMod.joinMaybeSep([1, 2, 3], undefined)).toBe("2,4,6");
       expect(pair.compiledMod.joinMaybeSep([1, 2, 3], "-")).toBe("2-4-6");
+      expect(pair.compiledMod.destructureAudit()).toEqual(pair.nativeMod.destructureAudit());
+      expect(pair.compiledMod.topLevelShadowedBuiltin()).toBe("custom:7");
     } finally {
       await pair.cleanup();
     }
