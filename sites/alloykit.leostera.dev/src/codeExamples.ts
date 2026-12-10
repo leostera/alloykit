@@ -372,17 +372,17 @@ export const ARCHITECTURE_TABS: readonly ArchitectureTab[] = [
     points: [
       "Sparse-hole, Array.isArray, CBV single-eval, prototype-safe lookup, and escape/mutation guards preserve exact JS semantics.",
       "Plug custom DSL or library compilers directly into adapters?: AlloyKitAdapter[] on Vite, esbuild, and Bun.",
-      "Mechanized across 11/11 Lean 4.36.0 proof modules (3,081 LOC, 0 sorry, 0 axiom) and 53 Spock specs (178/178 models), battle-tested on 2,850+ real Cloudflare Workflows workerd tests (22 Vite 8 Workers, 24/24 Valibot sites lowered) plus KeystoneDB & mcpfs-server (163/163).",
+      "Mechanized across 11/11 Lean 4.36.0 proof modules (3,695 LOC, 92 theorems + 11 non-vacuity witnesses, 0 sorry, 0 axiom) and 54 dual-semantics Spock specs (191/191 obs_equiv models), battle-tested on 2,850+ real Cloudflare Workflows workerd tests (22 Vite 8 Workers), KeystoneDB Worker (2.26× faster writes, -15.5% gzip, 427 ms Vite build), and mcpfs-server (163/163).",
     ],
-    traceTitle: "verification oracle · main (6,926 checks)",
+    traceTitle: "verification oracle · main (6,970 checks)",
     traceLines: [
       { kind: "dim", text: "formal & upstream equivalence suite · 11 packages" },
       { kind: "pass", text: "  pass  Effect-TS/effect@4.2.1 + 3 repos     4,133 / 4,133" },
       { kind: "pass", text: "  pass  honojs/hono@5.0.0 (19 suites, AOT)     619 / 619" },
-      { kind: "pass", text: "  pass  Local oracle + fuzz (60/60 suites)   2,174 / 2,174" },
+      { kind: "pass", text: "  pass  Local oracle + fuzz (61/61 suites)   2,218 / 2,218" },
       { kind: "pass", text: "  pass  CF Workflows (22 Vite 8 Workers)     2,850+ / 0 regr." },
-      { kind: "pass", text: "  pass  Lean 4.36.0 (0 sorry) & Spock        11/11 · 178/178" },
-      { kind: "accent", text: "total   6,926 core checks · 2,850+ CF Workflows · 0 semguard errors" },
+      { kind: "pass", text: "  pass  Lean 4.36.0 (0 sorry) & Spock        11/11 · 191/191" },
+      { kind: "accent", text: "total   6,970 core checks · 2,850+ CF Workflows · 0 semguard errors" },
     ],
   },
 ];

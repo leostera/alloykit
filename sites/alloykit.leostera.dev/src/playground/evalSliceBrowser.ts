@@ -173,3 +173,26 @@ export async function evaluateExpressionSlice(
   evalCache.set(sliceCode, val);
   return val;
 }
+
+export type BatchedSliceOutcome =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly error: unknown };
+
+export async function evaluateExpressionSlices(
+  sf: ts.SourceFile,
+  source: string,
+  filePath: string,
+  targetExprs: ReadonlyArray<ts.Expression>,
+  _nodePaths?: ReadonlyArray<string>,
+): Promise<ReadonlyArray<BatchedSliceOutcome>> {
+  const outcomes: BatchedSliceOutcome[] = [];
+  for (const expr of targetExprs) {
+    try {
+      const value = await evaluateExpressionSlice(sf, source, filePath, expr);
+      outcomes.push({ ok: true, value });
+    } catch (error) {
+      outcomes.push({ ok: false, error });
+    }
+  }
+  return outcomes;
+}
