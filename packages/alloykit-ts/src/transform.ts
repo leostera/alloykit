@@ -23,7 +23,7 @@
  *      + pure curried factory specialization
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import ts from "typescript";
 import {
   applyTextEdits,
@@ -809,6 +809,73 @@ function collectFreeVars(node: ts.Node, bound: ReadonlySet<string>): Set<string>
 /**
  * Collect top-level non-exported pure curried factories AND pure small inlineable helpers.
  */
+const exportedHelpersCache = new Map<string, { readonly mtimeMs: number; readonly size: number; readonly map: Map<string, PureInlineHelper> }>();
+
+function loadExportedPureHelpersCached(resolved: string): Map<string, PureInlineHelper> {
+  let mtimeMs = -1;
+  let size = -1;
+  try {
+    const st = statSync(resolved);
+    mtimeMs = st.mtimeMs;
+    size = st.size;
+    const cached = exportedHelpersCache.get(resolved);
+    if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+      return cached.map;
+    }
+  } catch {
+    return new Map();
+  }
+  const extHelpers = new Map<string, PureInlineHelper>();
+  let extSrc: string;
+  try {
+    extSrc = readFileSync(resolved, "utf8");
+  } catch {
+    return extHelpers;
+  }
+  const extSf = ts.createSourceFile(resolved, extSrc, ts.ScriptTarget.Latest, true);
+  const registerExported = (expName: string, fn: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration) => {
+    if (fn.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return;
+    if (fn.asteriskToken) return;
+    const params: string[] = [];
+    for (const p of fn.parameters) {
+      if (p.dotDotDotToken || p.initializer || !ts.isIdentifier(p.name)) return;
+      params.push(p.name.text);
+    }
+    const bodyExpr = extractSingleReturnBody(fn);
+    if (!bodyExpr || !isStaticallyPureExpr(bodyExpr)) return;
+    if (bodyExpr.getEnd() - bodyExpr.getStart(extSf) > 180) return;
+    const freeVars = collectFreeVars(bodyExpr, new Set(params));
+    for (const fv of freeVars) {
+      if (!ALLOWED_CLOSED_GLOBALS.has(fv)) return;
+    }
+    extHelpers.set(expName, {
+      name: expName,
+      params,
+      bodyExpr,
+      bodySource: extSrc,
+      bodySf: extSf,
+      paramUses: countParamUses(bodyExpr, params),
+      freeVars,
+    });
+  };
+  for (const estmt of extSf.statements) {
+    if (!isExportedStatement(estmt)) continue;
+    if (ts.isFunctionDeclaration(estmt) && estmt.name) {
+      registerExported(estmt.name.text, estmt);
+    } else if (ts.isVariableStatement(estmt) && (estmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
+      for (const d of estmt.declarationList.declarations) {
+        if (!ts.isIdentifier(d.name) || !d.initializer) continue;
+        const init = unwrapParens(d.initializer);
+        if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+          registerExported(d.name.text, init);
+        }
+      }
+    }
+  }
+  if (mtimeMs >= 0) exportedHelpersCache.set(resolved, { mtimeMs, size, map: extHelpers });
+  return extHelpers;
+}
+
 function collectPureHelpers(sf: ts.SourceFile, source: string, filePath?: string): {
   readonly factories: Map<string, PureCurriedFactory>;
   readonly inlinables: Map<string, PureInlineHelper>;
@@ -892,53 +959,7 @@ function collectPureHelpers(sf: ts.SourceFile, source: string, filePath?: string
       if (!clause || clause.isTypeOnly || !clause.namedBindings || !ts.isNamedImports(clause.namedBindings)) continue;
       const resolved = resolveRelativeTsModule(filePath, stmt.moduleSpecifier.text);
       if (!resolved) continue;
-      let extSrc: string;
-      try {
-        extSrc = readFileSync(resolved, "utf8");
-      } catch {
-        continue;
-      }
-      const extSf = ts.createSourceFile(resolved, extSrc, ts.ScriptTarget.Latest, true);
-      const extHelpers = new Map<string, PureInlineHelper>();
-      const registerExported = (expName: string, fn: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration) => {
-        if (fn.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return;
-        if (fn.asteriskToken) return;
-        const params: string[] = [];
-        for (const p of fn.parameters) {
-          if (p.dotDotDotToken || p.initializer || !ts.isIdentifier(p.name)) return;
-          params.push(p.name.text);
-        }
-        const bodyExpr = extractSingleReturnBody(fn);
-        if (!bodyExpr || !isStaticallyPureExpr(bodyExpr)) return;
-        if (bodyExpr.getEnd() - bodyExpr.getStart(extSf) > 180) return;
-        const freeVars = collectFreeVars(bodyExpr, new Set(params));
-        for (const fv of freeVars) {
-          if (!ALLOWED_CLOSED_GLOBALS.has(fv)) return; // Reject module-private captures!
-        }
-        extHelpers.set(expName, {
-          name: expName,
-          params,
-          bodyExpr,
-          bodySource: extSrc,
-          bodySf: extSf,
-          paramUses: countParamUses(bodyExpr, params),
-          freeVars,
-        });
-      };
-      for (const estmt of extSf.statements) {
-        if (!isExportedStatement(estmt)) continue;
-        if (ts.isFunctionDeclaration(estmt) && estmt.name) {
-          registerExported(estmt.name.text, estmt);
-        } else if (ts.isVariableStatement(estmt) && (estmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
-          for (const d of estmt.declarationList.declarations) {
-            if (!ts.isIdentifier(d.name) || !d.initializer) continue;
-            const init = unwrapParens(d.initializer);
-            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
-              registerExported(d.name.text, init);
-            }
-          }
-        }
-      }
+      const extHelpers = loadExportedPureHelpersCached(resolved);
       let anyImported = false;
       for (const el of clause.namedBindings.elements) {
         if (el.isTypeOnly) continue;
@@ -951,6 +972,29 @@ function collectPureHelpers(sf: ts.SourceFile, source: string, filePath?: string
       if (anyImported) importedHelperModules.add(stmt.moduleSpecifier.text);
     }
   }
+
+  // Code-size budget for pure function inlining (prevents Workers bundle bloat!):
+  //   - Single call site (callCount === 1): inline up to 180 chars (zero net code growth; dead decl pruned!)
+  //   - Multi call site (callCount >= 2): inline ONLY tiny helpers (bodyLen <= 64 AND bodyLen * callCount <= 280)
+  if (inlinables.size > 0) {
+    const callCounts = new Map<string, number>();
+    const countCalls = (n: ts.Node): void => {
+      if (ts.isTypeNode(n)) return;
+      if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && inlinables.has(n.expression.text)) {
+        callCounts.set(n.expression.text, (callCounts.get(n.expression.text) ?? 0) + 1);
+      }
+      ts.forEachChild(n, countCalls);
+    };
+    countCalls(sf);
+    for (const [name, h] of [...inlinables]) {
+      const count = callCounts.get(name) ?? 0;
+      const bodyLen = h.bodyExpr.getEnd() - h.bodyExpr.getStart(h.bodySf);
+      if (count >= 2 && (bodyLen > 64 || bodyLen * count > 280)) {
+        inlinables.delete(name);
+      }
+    }
+  }
+
   return { factories, inlinables, importedHelperModules };
 }
 
@@ -1463,7 +1507,7 @@ async function runTsPass(
         }
       }
       const foldedRead = evalStaticExpr(node, localConsts, shadowed);
-      if (foldedRead && foldedRead.kind === "prim") {
+      if (foldedRead && foldedRead.kind === "prim" && !(typeof foldedRead.value === "string" && foldedRead.value.length > 128)) {
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: staticConstToLiteral(foldedRead) });
         sites++;
         options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:constFold" });
@@ -1700,8 +1744,8 @@ async function runTsPass(
       !(ts.isBinaryExpression(node.parent) && node.parent.left === node && isAssignmentOp(node.parent.operatorToken.kind))
     ) {
       const folded = evalStaticExpr(node, localConsts, shadowed);
-      if (folded && folded.kind === "prim") {
-        // Only fold if it actually simplifies (not a plain literal)
+      if (folded && folded.kind === "prim" && !(typeof folded.value === "string" && folded.value.length > 128)) {
+        // Only fold if it actually simplifies (not a plain literal) and avoids duplicating large strings (CSS/HTML/SVG!)
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: staticConstToLiteral(folded) });
         sites++;
         options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:constFold" });
@@ -1717,7 +1761,7 @@ async function runTsPass(
       for (const sp of node.templateSpans) {
         const v = evalStaticExpr(sp.expression, localConsts, shadowed);
         const litRaw = sp.literal.rawText ?? sp.literal.text;
-        if (v && v.kind === "prim") {
+        if (v && v.kind === "prim" && !(typeof v.value === "string" && v.value.length > 128)) {
           anyFolded = true;
           const escaped = String(v.value).replace(/\\/g, "\\\\").replace(/`/g, "\\`").replace(/\$\{/g, "\\${");
           acc += escaped + litRaw;

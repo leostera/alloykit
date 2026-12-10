@@ -23,6 +23,18 @@ export interface AlloyKitViteOptions extends EffectTransformOptions {
   readonly drizzleRuntimeModule?: string;
   readonly xstateRuntimeModule?: string;
   readonly trpcRuntimeModule?: string;
+  /** Enable built-in @alloykit/effect adapter (default: true). */
+  readonly effect?: boolean;
+  /** Enable built-in @alloykit/schema adapter (default: true). */
+  readonly schema?: boolean;
+  /** Enable built-in @alloykit/drizzle adapter (default: true). */
+  readonly drizzle?: boolean;
+  /** Enable built-in @alloykit/xstate adapter (default: true). */
+  readonly xstate?: boolean;
+  /** Enable built-in @alloykit/trpc adapter (default: true). */
+  readonly trpc?: boolean;
+  /** Enable built-in @alloykit/hono adapter (default: true). */
+  readonly hono?: boolean;
   /** General-purpose TypeScript optimizations (default: true). */
   readonly ts?: boolean;
   /** Additional custom AlloyKit adapters to run in the pipeline. */
@@ -31,6 +43,15 @@ export interface AlloyKitViteOptions extends EffectTransformOptions {
 
 export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
   const include = options.include ?? /\.[cm]?[jt]sx?$/;
+  const enabledBuiltins = new Set<string>();
+  if (options.effect !== false) enabledBuiltins.add("effect");
+  if (options.schema !== false) enabledBuiltins.add("schema");
+  if (options.drizzle !== false) enabledBuiltins.add("drizzle");
+  if (options.xstate !== false) enabledBuiltins.add("xstate");
+  if (options.trpc !== false) enabledBuiltins.add("trpc");
+  if (options.hono !== false) enabledBuiltins.add("hono");
+  if (options.ts !== false) enabledBuiltins.add("ts");
+  const customAdapters = (options.adapters ?? []).filter((a) => !enabledBuiltins.has(a.name));
 
   return {
     name: "alloykit",
@@ -50,41 +71,53 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
         ...(options.onDiagnostic ? { onDiagnostic: options.onDiagnostic } : {}),
       };
 
-      const effRes = await transformEffectSource(current, cleanId, options);
-      if (effRes) { current = effRes.code; changed = true; }
+      if (options.effect !== false) {
+        const effRes = await transformEffectSource(current, cleanId, options);
+        if (effRes) { current = effRes.code; changed = true; }
+      }
 
-      const schemaRes = await transformSchemaSource(current, cleanId, {
-        ...baseOpts,
-        ...(options.schemaRuntimeModule ? { runtimeModule: options.schemaRuntimeModule } : {}),
-      });
-      if (schemaRes) { current = schemaRes.code; changed = true; }
+      if (options.schema !== false) {
+        const schemaRes = await transformSchemaSource(current, cleanId, {
+          ...baseOpts,
+          ...(options.schemaRuntimeModule ? { runtimeModule: options.schemaRuntimeModule } : {}),
+        });
+        if (schemaRes) { current = schemaRes.code; changed = true; }
+      }
 
-      const drizzleRes = transformDrizzleSource(current, cleanId, {
-        ...baseOpts,
-        ...(options.drizzleRuntimeModule ? { runtimeModule: options.drizzleRuntimeModule } : {}),
-      });
-      if (drizzleRes) { current = drizzleRes.code; changed = true; }
+      if (options.drizzle !== false) {
+        const drizzleRes = transformDrizzleSource(current, cleanId, {
+          ...baseOpts,
+          ...(options.drizzleRuntimeModule ? { runtimeModule: options.drizzleRuntimeModule } : {}),
+        });
+        if (drizzleRes) { current = drizzleRes.code; changed = true; }
+      }
 
-      const xstateRes = transformXStateSource(current, cleanId, {
-        ...baseOpts,
-        ...(options.xstateRuntimeModule ? { runtimeModule: options.xstateRuntimeModule } : {}),
-      });
-      if (xstateRes) { current = xstateRes.code; changed = true; }
+      if (options.xstate !== false) {
+        const xstateRes = transformXStateSource(current, cleanId, {
+          ...baseOpts,
+          ...(options.xstateRuntimeModule ? { runtimeModule: options.xstateRuntimeModule } : {}),
+        });
+        if (xstateRes) { current = xstateRes.code; changed = true; }
+      }
 
-      const trpcRes = transformTrpcSource(current, cleanId, {
-        ...baseOpts,
-        ...(options.trpcRuntimeModule ? { runtimeModule: options.trpcRuntimeModule } : {}),
-      });
-      if (trpcRes) { current = trpcRes.code; changed = true; }
+      if (options.trpc !== false) {
+        const trpcRes = transformTrpcSource(current, cleanId, {
+          ...baseOpts,
+          ...(options.trpcRuntimeModule ? { runtimeModule: options.trpcRuntimeModule } : {}),
+        });
+        if (trpcRes) { current = trpcRes.code; changed = true; }
+      }
 
-      const honoRes = transformHonoSource(current, cleanId, {
-        ...baseOpts,
-        ...(options.honoRuntimeModule ? { runtimeModule: options.honoRuntimeModule } : {}),
-      });
-      if (honoRes) { current = honoRes.code; changed = true; }
+      if (options.hono !== false) {
+        const honoRes = transformHonoSource(current, cleanId, {
+          ...baseOpts,
+          ...(options.honoRuntimeModule ? { runtimeModule: options.honoRuntimeModule } : {}),
+        });
+        if (honoRes) { current = honoRes.code; changed = true; }
+      }
 
-      if (options.adapters && options.adapters.length > 0) {
-        const customRes = await runAlloyKitAdapters(current, cleanId, options.adapters, {
+      if (customAdapters.length > 0) {
+        const customRes = await runAlloyKitAdapters(current, cleanId, customAdapters, {
           ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
         });
         if (customRes !== null) { current = customRes; changed = true; }

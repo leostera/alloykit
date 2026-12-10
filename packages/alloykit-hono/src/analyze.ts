@@ -3,7 +3,7 @@
  */
 
 import ts from "typescript";
-import { applyTextEdits, extendShadowedScope, isValueIdentifierReference, type TextEdit } from "@alloykit/core";
+import { applyTextEdits, extendShadowedScope, isExportedStatement, isValueIdentifierReference, type TextEdit } from "@alloykit/core";
 import {
   AlloyHonoUnsupportedError,
   joinHonoPaths,
@@ -434,29 +434,35 @@ export function analyzeHonoModule(
   const results: AnalyzedHonoApp[] = [];
   let appCounter = 0;
 
-  const analyzeStmtList = (stmts: ts.NodeArray<ts.Statement>, isTopLevel: boolean): void => {
-    const localApps = analyzeScopeStatements(stmts, isTopLevel, sf, source, imports, rt, () => appCounter++);
+  const analyzeStmtList = (
+    stmts: ts.NodeArray<ts.Statement>,
+    isTopLevel: boolean,
+    inExportedFn: boolean,
+  ): void => {
+    const localApps = analyzeScopeStatements(stmts, isTopLevel, inExportedFn, sf, source, imports, rt, () => appCounter++);
     for (const a of localApps) results.push(a);
 
-    const visitBlocks = (n: ts.Node): void => {
+    const visitBlocks = (n: ts.Node, expFn: boolean): void => {
       if (ts.isBlock(n)) {
-        analyzeStmtList(n.statements, false);
+        analyzeStmtList(n.statements, false, expFn);
         return;
       }
-      ts.forEachChild(n, visitBlocks);
+      ts.forEachChild(n, (c) => visitBlocks(c, expFn));
     };
     for (const stmt of stmts) {
-      ts.forEachChild(stmt, visitBlocks);
+      const stmtIsExported = isTopLevel && isExportedStatement(stmt);
+      ts.forEachChild(stmt, (c) => visitBlocks(c, stmtIsExported));
     }
   };
 
-  analyzeStmtList(sf.statements, true);
+  analyzeStmtList(sf.statements, true, false);
   return results;
 }
 
 function analyzeScopeStatements(
   stmts: ts.NodeArray<ts.Statement>,
   isTopLevel: boolean,
+  inExportedFn: boolean,
   sf: ts.SourceFile,
   source: string,
   imports: HonoImportInfo,
@@ -743,7 +749,10 @@ function analyzeScopeStatements(
         continue;
       }
       if (ts.isExportDeclaration(stmt)) continue;
-      if (!isTopLevel && ts.isReturnStatement(stmt) && stmt.expression && ts.isIdentifier(unwrapParens(stmt.expression))) {
+      // Returning a Hono app from an EXPORTED factory function (e.g. `export function createApiRoutes() { const app = new Hono(); ... return app; }`)
+      // escapes to external callers that may pass it to real Hono's `parent.route(prefix, subApp)` (which reads `subApp.routes.map(...)`).
+      // Only allow `return app;` inside non-exported local helpers!
+      if (!isTopLevel && !inExportedFn && ts.isReturnStatement(stmt) && stmt.expression && ts.isIdentifier(unwrapParens(stmt.expression))) {
         continue;
       }
 
@@ -766,6 +775,32 @@ function analyzeScopeStatements(
         ts.forEachChild(n, checkEscape);
       };
       checkEscape(stmt);
+    }
+  }
+
+  // Sub-router parent-context guard: if an app reads c.get(...) / c.var without ANY local c.set(...)
+  // across its routes/middlewares, it is a mounted sub-router expecting a parent Hono app's middleware context.
+  for (const app of apps.values()) {
+    if (app.unsupportedReason || app.mountedIntoParent) continue;
+    let readsCtxVar = false;
+    let writesCtxVar = false;
+    for (const e of app.entries) {
+      for (const h of e.handlers) {
+        if (/\.\s*(?:get\s*\(|var\b)/.test(h.rawFnSource)) readsCtxVar = true;
+        if (/\.\s*set\s*\(/.test(h.rawFnSource)) writesCtxVar = true;
+      }
+    }
+    if (readsCtxVar && !writesCtxVar && app.entries.length > 0) {
+      // Only bail if this app is exported or returned (standalone tests sometimes test c.get('missing') === undefined)
+      const isExportedDecl = isExportedStatement(app.declStmt);
+      const isExportedElsewhere = stmts.some(
+        (s) =>
+          (ts.isExportAssignment(s) && !s.isExportEquals && ts.isIdentifier(unwrapParens(s.expression)) && unwrapParens(s.expression).getText(sf) === app.varName) ||
+          ts.isExportDeclaration(s),
+      );
+      if (inExportedFn || isExportedDecl || isExportedElsewhere) {
+        app.unsupportedReason = `Hono sub-router ${app.varName} reads parent context vars without local c.set()`;
+      }
     }
   }
 

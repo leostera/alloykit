@@ -1,0 +1,73 @@
+// Soundness of @alloykit/hono cross-file sub-router escape analysis:
+//   When a file exports a Hono factory (`export function createApiRoutes() { const app = new Hono(); ... return app; }`)
+//   or reads parent context variables (`c.get(...)`) without local `c.set(...)`, an external real Hono
+//   parent may mount it via `parent.route(prefix, subApp)` which reads `subApp.routes.map(...)`.
+//   Compiling such an escaping sub-router into `_makeApp` crashes real Hono at runtime!
+//
+// Code: packages/alloykit-hono/src/analyze.ts (analyzeScopeStatements)
+
+const CHECK_EXPORTED_FN_RETURN: Bool;
+const CHECK_PARENT_CTX_READ: Bool;
+
+type AppShape = | StandaloneWorker | ExportedSubRouterFactory | ParentCtxSubRouter
+type Phase = | Start | Done
+
+struct State {
+    shape: AppShape,
+    phase: Phase,
+    runtime_route_crash: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any s: AppShape {
+            State { shape: s, phase: Start, runtime_route_crash: false }
+        }
+    }
+
+    action analyze(self) -> State {
+        require self.phase == Start;
+        let compile_exported_fn = self.shape == ExportedSubRouterFactory && !CHECK_EXPORTED_FN_RETURN;
+        let compile_parent_ctx = self.shape == ParentCtxSubRouter && !CHECK_PARENT_CTX_READ;
+        Self {
+            ..self,
+            phase: Done,
+            runtime_route_crash: compile_exported_fn || compile_parent_ctx,
+        }
+    }
+
+    action next(self) -> State { self.analyze() }
+
+    fn never_break_parent_hono_route_mount(self) -> Bool {
+        !self.runtime_route_crash
+    }
+}
+
+model fixed {
+    const CHECK_EXPORTED_FN_RETURN = true;
+    const CHECK_PARENT_CTX_READ = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_break_parent_hono_route_mount];
+    deadlock = false;
+}
+
+model exported_factory_escape_bug {
+    const CHECK_EXPORTED_FN_RETURN = false;
+    const CHECK_PARENT_CTX_READ = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_break_parent_hono_route_mount];
+    deadlock = false;
+    expect = invariant;
+}
+
+model parent_ctx_subrouter_bug {
+    const CHECK_EXPORTED_FN_RETURN = true;
+    const CHECK_PARENT_CTX_READ = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_break_parent_hono_route_mount];
+    deadlock = false;
+    expect = invariant;
+}

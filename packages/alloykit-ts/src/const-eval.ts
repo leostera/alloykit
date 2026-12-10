@@ -9,7 +9,7 @@
  * marks the binding dynamic so its properties are NEVER spuriously constant-folded!
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import ts from "typescript";
 import { extendShadowedScope, isValueIdentifierReference } from "@alloykit/core";
@@ -618,7 +618,22 @@ export function resolveRelativeTsModule(fromFile: string, specifier: string): st
  * Strict soundness: only exported primitive `const`s (always immutable in JS) or
  * `as const` literals that are never mutated in the defining module are returned.
  */
+const exportedConstsCache = new Map<string, { readonly mtimeMs: number; readonly size: number; readonly map: Map<string, StaticConstValue> }>();
+
 function collectExportedConstsFromFile(filePath: string): Map<string, StaticConstValue> {
+  let mtimeMs = -1;
+  let size = -1;
+  try {
+    const st = statSync(filePath);
+    mtimeMs = st.mtimeMs;
+    size = st.size;
+    const cached = exportedConstsCache.get(filePath);
+    if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+      return cached.map;
+    }
+  } catch {
+    return new Map();
+  }
   const out = new Map<string, StaticConstValue>();
   let src: string;
   try {
@@ -646,6 +661,7 @@ function collectExportedConstsFromFile(filePath: string): Map<string, StaticCons
       }
     }
   }
+  if (mtimeMs >= 0) exportedConstsCache.set(filePath, { mtimeMs, size, map: out });
   return out;
 }
 

@@ -1,0 +1,64 @@
+// Bounded code-growth invariant for @alloykit/ts pure function inlining:
+//   - Single-call helpers (call_count == 1) produce zero net code bloat (original decl is pruned).
+//   - Multi-call helpers (call_count >= 2) MUST obey both per-body (<= 64) and total
+//     expanded budget (body_len * call_count <= 280) to prevent Workers bundle bloat.
+//
+// Code: packages/alloykit-ts/src/transform.ts (collectPureHelpers)
+
+const ENFORCE_MULTI_CALL_BUDGET: Bool;
+
+type BodyClass = | Tiny40 | Medium150
+type CallClass = | One | Eight
+type Phase = | Start | Done
+
+struct State {
+    body: BodyClass,
+    calls: CallClass,
+    phase: Phase,
+    bloated_bundle: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any b: BodyClass {
+            any c: CallClass {
+                State { body: b, calls: c, phase: Start, bloated_bundle: false }
+            }
+        }
+    }
+
+    action decide_inline(self) -> State {
+        require self.phase == Start;
+        let is_multi_heavy = self.calls == Eight && self.body == Medium150;
+        let is_multi_tiny_excess = self.calls == Eight && self.body == Tiny40; // 40 * 8 = 320 > 280
+        let allowed = !ENFORCE_MULTI_CALL_BUDGET || self.calls == One;
+        Self {
+            ..self,
+            phase: Done,
+            bloated_bundle: allowed && (is_multi_heavy || is_multi_tiny_excess),
+        }
+    }
+
+    action next(self) -> State { self.decide_inline() }
+
+    fn bundle_growth_bounded(self) -> Bool {
+        !self.bloated_bundle
+    }
+}
+
+model fixed {
+    const ENFORCE_MULTI_CALL_BUDGET = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::bundle_growth_bounded];
+    deadlock = false;
+}
+
+model unbounded_multi_inline_bug {
+    const ENFORCE_MULTI_CALL_BUDGET = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::bundle_growth_bounded];
+    deadlock = false;
+    expect = invariant;
+}

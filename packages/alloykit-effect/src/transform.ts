@@ -119,6 +119,14 @@ export async function transformEffectSource(
   filePath: string,
   options: EffectTransformOptions = {},
 ): Promise<TransformResult | null> {
+  if (
+    !source.includes("effect") &&
+    !source.includes("@effect/") &&
+    !source.includes("@alloykit/effect")
+  ) {
+    return null;
+  }
+
   const onUnsupported: UnsupportedBehavior = options.onUnsupported ?? "fallback";
   const runtimeSpecifier = options.runtimeSpecifier ?? "@alloykit/effect/runtime";
 

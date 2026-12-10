@@ -29,6 +29,12 @@ export interface AlloyKitEsbuildOptions extends EffectTransformOptions {
   readonly xstateRuntimeModule?: string;
   /** Override @alloykit/trpc/runtime import path. */
   readonly trpcRuntimeModule?: string;
+  readonly effect?: boolean;
+  readonly schema?: boolean;
+  readonly drizzle?: boolean;
+  readonly xstate?: boolean;
+  readonly trpc?: boolean;
+  readonly hono?: boolean;
   /** General-purpose TypeScript optimizations (default: true). */
   readonly ts?: boolean;
   /** Additional custom AlloyKit adapters to run in the pipeline. */
@@ -37,6 +43,15 @@ export interface AlloyKitEsbuildOptions extends EffectTransformOptions {
 
 export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
   const filter = options.filter ?? /\.[cm]?[jt]sx?$/;
+  const enabledBuiltins = new Set<string>();
+  if (options.effect !== false) enabledBuiltins.add("effect");
+  if (options.schema !== false) enabledBuiltins.add("schema");
+  if (options.drizzle !== false) enabledBuiltins.add("drizzle");
+  if (options.xstate !== false) enabledBuiltins.add("xstate");
+  if (options.trpc !== false) enabledBuiltins.add("trpc");
+  if (options.hono !== false) enabledBuiltins.add("hono");
+  if (options.ts !== false) enabledBuiltins.add("ts");
+  const customAdapters = (options.adapters ?? []).filter((a) => !enabledBuiltins.has(a.name));
 
   return {
     name: "alloykit",
@@ -52,47 +67,59 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
         };
 
         // 1. Effect v4 + Effect Schema v4
-        const effRes = await transformEffectSource(current, args.path, options);
-        if (effRes) { current = effRes.code; changed = true; }
+        if (options.effect !== false) {
+          const effRes = await transformEffectSource(current, args.path, options);
+          if (effRes) { current = effRes.code; changed = true; }
+        }
 
         // 2. Standalone Schema (Zod / Valibot / ArkType / Yup)
-        const schemaRes = await transformSchemaSource(current, args.path, {
-          ...baseOpts,
-          ...(options.schemaRuntimeModule ? { runtimeModule: options.schemaRuntimeModule } : {}),
-        });
-        if (schemaRes) { current = schemaRes.code; changed = true; }
+        if (options.schema !== false) {
+          const schemaRes = await transformSchemaSource(current, args.path, {
+            ...baseOpts,
+            ...(options.schemaRuntimeModule ? { runtimeModule: options.schemaRuntimeModule } : {}),
+          });
+          if (schemaRes) { current = schemaRes.code; changed = true; }
+        }
 
         // 3. Drizzle ORM (SQLite/D1 & Postgres)
-        const drizzleRes = transformDrizzleSource(current, args.path, {
-          ...baseOpts,
-          ...(options.drizzleRuntimeModule ? { runtimeModule: options.drizzleRuntimeModule } : {}),
-        });
-        if (drizzleRes) { current = drizzleRes.code; changed = true; }
+        if (options.drizzle !== false) {
+          const drizzleRes = transformDrizzleSource(current, args.path, {
+            ...baseOpts,
+            ...(options.drizzleRuntimeModule ? { runtimeModule: options.drizzleRuntimeModule } : {}),
+          });
+          if (drizzleRes) { current = drizzleRes.code; changed = true; }
+        }
 
         // 4. XState v5 statecharts -> flat FSM
-        const xstateRes = transformXStateSource(current, args.path, {
-          ...baseOpts,
-          ...(options.xstateRuntimeModule ? { runtimeModule: options.xstateRuntimeModule } : {}),
-        });
-        if (xstateRes) { current = xstateRes.code; changed = true; }
+        if (options.xstate !== false) {
+          const xstateRes = transformXStateSource(current, args.path, {
+            ...baseOpts,
+            ...(options.xstateRuntimeModule ? { runtimeModule: options.xstateRuntimeModule } : {}),
+          });
+          if (xstateRes) { current = xstateRes.code; changed = true; }
+        }
 
         // 5. tRPC v11 routers & middleware
-        const trpcRes = transformTrpcSource(current, args.path, {
-          ...baseOpts,
-          ...(options.trpcRuntimeModule ? { runtimeModule: options.trpcRuntimeModule } : {}),
-        });
-        if (trpcRes) { current = trpcRes.code; changed = true; }
+        if (options.trpc !== false) {
+          const trpcRes = transformTrpcSource(current, args.path, {
+            ...baseOpts,
+            ...(options.trpcRuntimeModule ? { runtimeModule: options.trpcRuntimeModule } : {}),
+          });
+          if (trpcRes) { current = trpcRes.code; changed = true; }
+        }
 
         // 6. Hono v5 routing & middleware
-        const honoRes = transformHonoSource(current, args.path, {
-          ...baseOpts,
-          ...(options.honoRuntimeModule ? { runtimeModule: options.honoRuntimeModule } : {}),
-        });
-        if (honoRes) { current = honoRes.code; changed = true; }
+        if (options.hono !== false) {
+          const honoRes = transformHonoSource(current, args.path, {
+            ...baseOpts,
+            ...(options.honoRuntimeModule ? { runtimeModule: options.honoRuntimeModule } : {}),
+          });
+          if (honoRes) { current = honoRes.code; changed = true; }
+        }
 
-        // 7. User-supplied custom adapters
-        if (options.adapters && options.adapters.length > 0) {
-          const customRes = await runAlloyKitAdapters(current, args.path, options.adapters, {
+        // 7. User-supplied custom adapters (deduped against enabled built-ins)
+        if (customAdapters.length > 0) {
+          const customRes = await runAlloyKitAdapters(current, args.path, customAdapters, {
             ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
           });
           if (customRes !== null) { current = customRes; changed = true; }
