@@ -764,4 +764,168 @@ export function process(nums: number[]) {
       await pair.cleanup();
     }
   });
+
+  test("Wave 6 (Oxc/Rolldown/SWC/Bun AOT) + standalone @alloykit/comptime: opt-chain, IIFE, JSON.parse literals, #private/rest stripping, join/concat/switch, dead-writer let, & fuel-bounded corecursive quicksort", async () => {
+    const bigPayloadEntries = Array.from({ length: 40 }, (_, i) => `k${i}: "value-number-${i}-padding-for-v8-json-parse"`).join(", ");
+    const src = `
+      import { comptime } from "@alloykit/comptime";
+
+      // 1. Standalone @alloykit/comptime
+      function buildAlphabet() {
+        return Array.from({ length: 5 }, (_, i) => String.fromCharCode(65 + i)).join("");
+      }
+      export const ALPHA = comptime(() => buildAlphabet());
+
+      // 2. Oxc: Optional-chain folding (known obj + pure nullish + sound maybe-null guard)
+      const STATIC_CFG = { port: 8080, host: "edge" };
+      const STATIC_NULL = null;
+      export function optChains(maybe: { a?: number } | null) {
+        return {
+          port: STATIC_CFG?.port,
+          nope: STATIC_NULL?.foo?.bar,
+          dyn: maybe?.a,
+        };
+      }
+
+      // 3. Oxc: IIFE parameter specialization & CBV guard
+      let iifeSide = 0;
+      function bumpIife() { iifeSide++; return 10; }
+      export function iifeTests() {
+        const folded = ((x: number, y: number) => x * 10 + y)(4, 2);
+        const zeroArg = (() => 99)();
+        const impure = ((a: number) => a + a)(bumpIife());
+        return { folded, zeroArg, impure, iifeSide };
+      }
+
+      // 4. SWC / Bun AOT: Large static pure literal >= 1KB -> JSON.parse(...)
+      export function getBigConfig() {
+        return { ${bigPayloadEntries} };
+      }
+
+      // 5. Oxc + SWC: Dead #private class members + unused ...rest param (preserving fn.length)
+      export class Counter {
+        #live = 1;
+        #deadField = 999;
+        #deadMethod() { return "DEAD_PRIVATE_SENTINEL"; }
+        inc(delta: number, ...unusedRest: unknown[]) {
+          this.#live += delta;
+          return this.#live;
+        }
+      }
+
+      // 6. Oxc: Partial array .join(), static .concat(), and switch case merging
+      export function joinAndConcat(mid: string) {
+        return {
+          joined: ["api", "v2", mid, "items", "list"].join("/"),
+          fullJoin: ["x", "y", "z"].join("-"),
+          concatted: [1, 2].concat([3, 4], 5),
+        };
+      }
+
+      export function switchMerged(code: number): string {
+        switch (code) {
+          case 200:
+            return "ok";
+          case 201:
+            return "ok";
+          case 204:
+            return "ok";
+          default:
+            return "other";
+        }
+      }
+
+      // 7. Rolldown: Dead-writer let promotion vs. live-writer preservation
+      let deadFlag = false;
+      function neverCalledEnable() { deadFlag = true; }
+      let liveFlag = false;
+      export function enableLive() { liveFlag = true; }
+      export function checkFlags() {
+        const a = deadFlag ? "DEAD_BRANCH_SENTINEL" : "fast-path";
+        const b = liveFlag ? "live-on" : "live-off";
+        return { a, b };
+      }
+
+      // 8. Bun AOT-inspired: Fuel-bounded pure evaluator (folds corecursive generator quicksort + fib, aborts cleanly on infinite loop!)
+      function* quicksort<T>(
+        [pivot, ...rest]: readonly T[],
+        cmp: (a: T, b: T) => number = (a, b) => (a < b ? -1 : a > b ? 1 : 0),
+      ): Generator<T> {
+        if (pivot === undefined) return;
+        yield* quicksort(rest.filter((x) => cmp(x, pivot) <= 0), cmp);
+        yield pivot;
+        yield* quicksort(rest.filter((x) => cmp(x, pivot) > 0), cmp);
+      }
+
+      function fib(n: number): number {
+        return n <= 1 ? n : fib(n - 1) + fib(n - 2);
+      }
+
+      function boundedLoop(limit: number): number {
+        let i = 0;
+        while (i < limit) i++;
+        return i;
+      }
+
+      export function fuelResults() {
+        return {
+          sorted: [...quicksort([9, 3, 7, 1, 8, 2, 5, 4, 6])],
+          top3: quicksort([9, 3, 7, 1, 8, 2, 5, 4, 6]).take(3).toArray(),
+          fib10: fib(10),
+          // Exceeds 4096 fuel steps -> cleanly falls back to native runtime!
+          bigLoop: boundedLoop(6000),
+        };
+      }
+    `;
+
+    const pair = await buildTsPair(src);
+    try {
+      // Verify optimizations fired & dead code/imports pruned
+      expect(pair.compiledCode).not.toContain("@alloykit/comptime");
+      expect(pair.compiledCode).not.toContain("buildAlphabet");
+      expect(pair.compiledCode).toContain('"ABCDE"');
+      expect(pair.compiledCode).toContain("JSON.parse(");
+      expect(pair.compiledCode).not.toContain("DEAD_PRIVATE_SENTINEL");
+      expect(pair.compiledCode).not.toContain("unusedRest");
+      expect(pair.compiledCode).toContain('"api/v2"');
+      expect(pair.compiledCode).toContain('"items/list"');
+      expect(pair.compiledCode).toContain('"x-y-z"');
+      expect(pair.compiledCode).not.toContain("DEAD_BRANCH_SENTINEL");
+      // Corecursive generator quicksort & fib(10) folded AND dead generator pruned!
+      expect(pair.compiledCode).not.toContain("function* quicksort");
+      expect(pair.compiledCode).toContain("[1, 2, 3, 4, 5, 6, 7, 8, 9]");
+      expect(pair.compiledCode).toContain("55");
+
+      // Differential behavioral parity across every case!
+      expect(pair.compiledMod.ALPHA).toBe("ABCDE");
+      expect(pair.compiledMod.optChains(null)).toEqual(pair.nativeMod.optChains(null));
+      expect(pair.compiledMod.optChains({ a: 7 })).toEqual(pair.nativeMod.optChains({ a: 7 }));
+      expect(pair.compiledMod.iifeTests()).toEqual(pair.nativeMod.iifeTests());
+      expect(pair.compiledMod.getBigConfig()).toEqual(pair.nativeMod.getBigConfig());
+      // Fresh object on repeated JSON.parse calls (no shared aliasing!)
+      const c1 = pair.compiledMod.getBigConfig();
+      const c2 = pair.compiledMod.getBigConfig();
+      c1.k0 = "mutated";
+      expect(c2.k0).not.toBe("mutated");
+
+      const nc = new pair.nativeMod.Counter();
+      const cc = new pair.compiledMod.Counter();
+      expect(cc.inc.length).toBe(nc.inc.length); // fn.length preserved!
+      expect(cc.inc(5, "extra")).toBe(nc.inc(5, "extra"));
+
+      expect(pair.compiledMod.joinAndConcat("u42")).toEqual(pair.nativeMod.joinAndConcat("u42"));
+      for (const code of [200, 201, 204, 404]) {
+        expect(pair.compiledMod.switchMerged(code)).toBe(pair.nativeMod.switchMerged(code));
+      }
+
+      expect(pair.compiledMod.checkFlags()).toEqual(pair.nativeMod.checkFlags());
+      pair.nativeMod.enableLive();
+      pair.compiledMod.enableLive();
+      expect(pair.compiledMod.checkFlags()).toEqual(pair.nativeMod.checkFlags());
+
+      expect(pair.compiledMod.fuelResults()).toEqual(pair.nativeMod.fuelResults());
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

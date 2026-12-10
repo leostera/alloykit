@@ -1,0 +1,142 @@
+// Dual-semantics executable soundness model of @alloykit/ts Wave 6 passes
+// (optional-chain folding, IIFE CBV specialization, JSON.parse large-literal
+// lowering, dead-writer let promotion, and unused ...rest parameter stripping).
+//
+// Models concrete native JS execution vs. compiled Wave 6 transforms across
+// normal and adversarial cases, asserting observational equivalence (obs_equiv).
+//
+// Code: packages/alloykit-ts/src/{wave6,const-eval,transform}.ts
+
+const GUARD_OPT_CHAIN_NULLISH: Bool;
+const GUARD_IIFE_IMPURE_ARG: Bool;
+const GUARD_JSON_PROTO_NEG_ZERO: Bool;
+const GUARD_LIVE_WRITER_LET: Bool;
+
+type CaseKind =
+    | OptChainOnNull
+    | OptChainOnMaybeNull
+    | IifeImpureArgDup
+    | LargeJsonWithProto
+    | DeadWriterLet
+    | LiveWriterLet
+    | UnusedRestParam
+
+type Phase = | Start | Done
+
+struct State {
+    kind: CaseKind,
+    phase: Phase,
+    nat_val: -1..10,
+    opt_val: -1..10,
+    nat_effects: 0..5,
+    opt_effects: 0..5,
+    opt_fired: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any k: CaseKind {
+            State {
+                kind: k,
+                phase: Start,
+                nat_val: 0,
+                opt_val: 0,
+                nat_effects: 0,
+                opt_effects: 0,
+                opt_fired: false,
+            }
+        }
+    }
+
+    action run(self) -> State {
+        require self.phase == Start;
+        // Concrete native JS semantics:
+        let nv = match self.kind {
+            OptChainOnNull => 0,
+            OptChainOnMaybeNull => 0,
+            IifeImpureArgDup => 2,
+            LargeJsonWithProto => 7,
+            DeadWriterLet => 1,
+            LiveWriterLet => 2,
+            UnusedRestParam => 1,
+        };
+        let ne = match self.kind {
+            IifeImpureArgDup => 1,
+            LiveWriterLet => 1,
+            _ => 0,
+        };
+
+        // Concrete compiled Wave 6 semantics:
+        let ov = match self.kind {
+            OptChainOnNull => 0,
+            OptChainOnMaybeNull => if GUARD_OPT_CHAIN_NULLISH { 0 } else { -1 },
+            IifeImpureArgDup => if GUARD_IIFE_IMPURE_ARG { 2 } else { 3 },
+            LargeJsonWithProto => if GUARD_JSON_PROTO_NEG_ZERO { 7 } else { -1 },
+            DeadWriterLet => 1,
+            LiveWriterLet => if GUARD_LIVE_WRITER_LET { 2 } else { 1 },
+            UnusedRestParam => 1,
+        };
+        let oe = match self.kind {
+            IifeImpureArgDup => if GUARD_IIFE_IMPURE_ARG { 1 } else { 2 },
+            LiveWriterLet => 1,
+            _ => 0,
+        };
+
+        Self {
+            ..self,
+            phase: Done,
+            nat_val: nv,
+            opt_val: ov,
+            nat_effects: ne,
+            opt_effects: oe,
+            opt_fired: true,
+        }
+    }
+
+    action next(self) -> State {
+        self.run()
+    }
+
+    fn is_done(self) -> Bool {
+        self.phase == Done
+    }
+
+    fn obs_equiv(self) -> Bool {
+        self.nat_val == self.opt_val && self.nat_effects == self.opt_effects
+    }
+}
+
+model fixed {
+    const GUARD_OPT_CHAIN_NULLISH = true;
+    const GUARD_IIFE_IMPURE_ARG = true;
+    const GUARD_JSON_PROTO_NEG_ZERO = true;
+    const GUARD_LIVE_WRITER_LET = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+}
+
+model strip_maybe_null_opt_chain_bug {
+    ..fixed;
+    const GUARD_OPT_CHAIN_NULLISH = false;
+    expect = invariant;
+}
+
+model dup_iife_impure_arg_bug {
+    ..fixed;
+    const GUARD_IIFE_IMPURE_ARG = false;
+    expect = invariant;
+}
+
+model json_parse_proto_neg_zero_bug {
+    ..fixed;
+    const GUARD_JSON_PROTO_NEG_ZERO = false;
+    expect = invariant;
+}
+
+model promote_live_writer_let_bug {
+    ..fixed;
+    const GUARD_LIVE_WRITER_LET = false;
+    expect = invariant;
+}

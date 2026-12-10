@@ -21,6 +21,7 @@
     "LICENSE"
   ],
   "dependencies": {
+    "@alloykit/comptime": "workspace:*",
     "@alloykit/core": "workspace:*",
     "typescript": "^5.5.0"
   },

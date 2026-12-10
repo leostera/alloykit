@@ -1,0 +1,111 @@
+// Dual-semantics soundness model of @alloykit/ts fuel-bounded pure evaluator
+// (packages/alloykit-ts/src/fuel-eval.ts):
+//
+// Models concrete execution of pure recursive/generator calls, fuel exhaustion
+// on unbounded loops, impure global reads/writes, and caller mutation of folded
+// literal arrays/objects — verifying guaranteed termination + obs_equiv.
+
+const ENFORCE_FUEL_LIMIT: Bool;
+const REJECT_IMPURE_GLOBAL: Bool;
+const EMIT_FRESH_LITERAL: Bool;
+
+type ProgKind = | PureGenSort | UnboundedLoop | ReadsMutableGlobal | MutatedResultTwice
+type Phase = | Eval1 | Eval2 | Done
+
+struct State {
+    prog: ProgKind,
+    phase: Phase,
+    nat_out: -1..10,
+    opt_out: -1..10,
+    build_hung: Bool,
+    shared_cell: 0..5,
+}
+
+impl State {
+    action init() -> State {
+        any p: ProgKind {
+            State {
+                prog: p,
+                phase: Eval1,
+                nat_out: 0,
+                opt_out: 0,
+                build_hung: false,
+                shared_cell: 1,
+            }
+        }
+    }
+
+    action step1(self) -> State {
+        require self.phase == Eval1;
+        match self.prog {
+            PureGenSort => Self { ..self, phase: Done, nat_out: 9, opt_out: 9 },
+            UnboundedLoop => if ENFORCE_FUEL_LIMIT {
+                // Fuel aborts compile-time eval cleanly; falls back to native runtime
+                Self { ..self, phase: Done, nat_out: 5, opt_out: 5, build_hung: false }
+            } else {
+                Self { ..self, phase: Done, nat_out: 5, opt_out: -1, build_hung: true }
+            },
+            ReadsMutableGlobal => if REJECT_IMPURE_GLOBAL {
+                Self { ..self, phase: Done, nat_out: 4, opt_out: 4 }
+            } else {
+                // Folded stale value 1 instead of runtime-mutated 4
+                Self { ..self, phase: Done, nat_out: 4, opt_out: 1 }
+            },
+            MutatedResultTwice => {
+                // First caller mutates its own copy: shared_cell becomes 2 if aliased!
+                let next_cell = if EMIT_FRESH_LITERAL { 1 } else { 2 };
+                Self { ..self, phase: Eval2, nat_out: 1, opt_out: 1, shared_cell: next_cell }
+            },
+        }
+    }
+
+    action step2(self) -> State {
+        require self.phase == Eval2;
+        // Second caller expects a fresh [1], NOT mutated [2]!
+        Self { ..self, phase: Done, nat_out: 1, opt_out: self.shared_cell }
+    }
+
+    action next(self) -> State {
+        if self.phase == Eval1 {
+            self.step1()
+        } else {
+            self.step2()
+        }
+    }
+
+    fn is_done(self) -> Bool {
+        self.phase == Done
+    }
+
+    fn obs_equiv(self) -> Bool {
+        !self.build_hung && self.nat_out == self.opt_out
+    }
+}
+
+model fixed {
+    const ENFORCE_FUEL_LIMIT = true;
+    const REJECT_IMPURE_GLOBAL = true;
+    const EMIT_FRESH_LITERAL = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+}
+
+model missing_fuel_limit_bug {
+    ..fixed;
+    const ENFORCE_FUEL_LIMIT = false;
+    expect = invariant;
+}
+
+model fold_mutable_global_bug {
+    ..fixed;
+    const REJECT_IMPURE_GLOBAL = false;
+    expect = invariant;
+}
+
+model shared_folded_literal_aliasing_bug {
+    ..fixed;
+    const EMIT_FRESH_LITERAL = false;
+    expect = invariant;
+}

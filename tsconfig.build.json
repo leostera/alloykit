@@ -2,6 +2,9 @@
   "files": [],
   "references": [
     {
+      "path": "packages/alloykit-comptime"
+    },
+    {
       "path": "packages/alloykit-core"
     },
     {

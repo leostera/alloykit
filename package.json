@@ -26,6 +26,7 @@
   },
   "devDependencies": {
     "@alloykit/bun": "workspace:*",
+    "@alloykit/comptime": "workspace:*",
     "@alloykit/core": "workspace:*",
     "@alloykit/effect": "workspace:*",
     "@alloykit/drizzle": "workspace:*",

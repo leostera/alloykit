@@ -798,7 +798,94 @@ export function collectImmutableConsts(
     }
   }
 
+  // Pass 3 (Rolldown promote_deferred_write_constants):
+  // Promote non-exported top-level `let x = <staticPrim>` to immutable const when
+  // EVERY write to x occurs strictly inside unreachable (zero-ref, non-exported) functions.
+  promoteDeadWriterLets(sf, env);
+
   return { env, importedModules };
+}
+
+function promoteDeadWriterLets(sf: ts.SourceFile, env: Map<string, StaticConstValue>): void {
+  const letCands = new Map<string, StaticConstValue>();
+  const topFnNodes = new Map<string, ts.Statement>();
+  const exportedNames = new Set<string>();
+
+  for (const stmt of sf.statements) {
+    if (ts.isExportDeclaration(stmt) && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+      for (const el of stmt.exportClause.elements) {
+        exportedNames.add((el.propertyName ?? el.name).text);
+      }
+      continue;
+    }
+    if (ts.isExportAssignment(stmt) && ts.isIdentifier(stmt.expression)) {
+      exportedNames.add(stmt.expression.text);
+      continue;
+    }
+    const isExp = ts.canHaveModifiers(stmt) && Boolean(ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
+    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body && !isExp) {
+      topFnNodes.set(stmt.name.text, stmt);
+    } else if (ts.isVariableStatement(stmt) && !isExp) {
+      const isLet = (stmt.declarationList.flags & ts.NodeFlags.Let) !== 0;
+      const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+        if (isLet && !env.has(decl.name.text)) {
+          const v = evalStaticExpr(decl.initializer, env, new Set());
+          if (v && v.kind === "prim") letCands.set(decl.name.text, v);
+        } else if (isConst && (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))) {
+          topFnNodes.set(decl.name.text, stmt);
+        }
+      }
+    }
+  }
+  for (const name of exportedNames) {
+    letCands.delete(name);
+    topFnNodes.delete(name);
+  }
+  if (letCands.size === 0) return;
+
+  const referencedFns = new Set<string>();
+  const scanFnRefs = (n: ts.Node, sh: ReadonlySet<string>): void => {
+    if (ts.isTypeNode(n)) return;
+    const nextSh = ts.isFunctionLike(n) || ts.isBlock(n) ? extendShadowedScope(n, sh) : sh;
+    if (ts.isIdentifier(n) && isValueIdentifierReference(n) && !sh.has(n.text) && topFnNodes.has(n.text)) {
+      referencedFns.add(n.text);
+    }
+    ts.forEachChild(n, (c) => scanFnRefs(c, nextSh));
+  };
+  scanFnRefs(sf, new Set());
+
+  const deadFnStmts = new Set<ts.Statement>();
+  for (const [fnName, fnStmt] of topFnNodes) {
+    if (!referencedFns.has(fnName)) deadFnStmts.add(fnStmt);
+  }
+
+  const disqualified = new Set<string>();
+  const scanWrites = (n: ts.Node, sh: ReadonlySet<string>, inDeadFn: boolean): void => {
+    if (ts.isTypeNode(n)) return;
+    const nextDead = inDeadFn || (ts.isStatement(n) && deadFnStmts.has(n));
+    const nextSh = ts.isFunctionLike(n) || ts.isBlock(n) ? extendShadowedScope(n, sh) : sh;
+
+    if (ts.isIdentifier(n) && !sh.has(n.text) && letCands.has(n.text) && isValueIdentifierReference(n)) {
+      const p = n.parent;
+      const isWrite =
+        (ts.isBinaryExpression(p) && p.left === n && isAssignmentOp(p.operatorToken.kind)) ||
+        (ts.isPrefixUnaryExpression(p) && (p.operator === ts.SyntaxKind.PlusPlusToken || p.operator === ts.SyntaxKind.MinusMinusToken)) ||
+        ts.isPostfixUnaryExpression(p);
+      if (isWrite && !nextDead) {
+        disqualified.add(n.text);
+      }
+    }
+    ts.forEachChild(n, (c) => scanWrites(c, nextSh, nextDead));
+  };
+  scanWrites(sf, new Set(), false);
+
+  for (const [name, val] of letCands) {
+    if (!disqualified.has(name)) {
+      env.set(name, val);
+    }
+  }
 }
 
 function evalStaticUrl(

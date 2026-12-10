@@ -6,6 +6,7 @@
       "name": "alloykit-monorepo",
       "devDependencies": {
         "@alloykit/bun": "workspace:*",
+        "@alloykit/comptime": "workspace:*",
         "@alloykit/core": "workspace:*",
         "@alloykit/drizzle": "workspace:*",
         "@alloykit/effect": "workspace:*",
@@ -29,7 +30,7 @@
     },
     "packages/alloykit-bun": {
       "name": "@alloykit/bun",
-      "version": "0.0.1",
+      "version": "0.1.0",
       "dependencies": {
         "@alloykit/core": "workspace:*",
         "@alloykit/drizzle": "workspace:*",
@@ -41,30 +42,37 @@
         "@alloykit/xstate": "workspace:*",
       },
     },
+    "packages/alloykit-comptime": {
+      "name": "@alloykit/comptime",
+      "version": "0.1.0",
+    },
     "packages/alloykit-core": {
       "name": "@alloykit/core",
-      "version": "0.0.1",
+      "version": "0.1.0",
       "dependencies": {
-        "typescript": "^5.9.3",
+        "esbuild": ">=0.20.0 <1.0.0",
+        "typescript": "^5.5.0",
       },
     },
     "packages/alloykit-drizzle": {
       "name": "@alloykit/drizzle",
-      "version": "0.0.1",
+      "version": "0.1.0",
       "dependencies": {
         "@alloykit/core": "workspace:*",
+        "typescript": "^5.5.0",
       },
     },
     "packages/alloykit-effect": {
       "name": "@alloykit/effect",
-      "version": "0.0.1",
+      "version": "0.1.0",
       "dependencies": {
         "@alloykit/core": "workspace:*",
+        "typescript": "^5.5.0",
       },
     },
     "packages/alloykit-esbuild": {
       "name": "@alloykit/esbuild",
-      "version": "0.0.1",
+      "version": "0.1.0",
       "dependencies": {
         "@alloykit/core": "workspace:*",
         "@alloykit/drizzle": "workspace:*",
@@ -74,39 +82,47 @@
         "@alloykit/trpc": "workspace:*",
         "@alloykit/ts": "workspace:*",
         "@alloykit/xstate": "workspace:*",
+      },
+      "peerDependencies": {
+        "esbuild": ">=0.20.0",
       },
     },
     "packages/alloykit-hono": {
       "name": "@alloykit/hono",
-      "version": "0.0.1",
+      "version": "0.1.0",
       "dependencies": {
         "@alloykit/core": "workspace:*",
+        "typescript": "^5.5.0",
       },
     },
     "packages/alloykit-schema": {
       "name": "@alloykit/schema",
-      "version": "0.0.1",
+      "version": "0.1.0",
       "dependencies": {
         "@alloykit/core": "workspace:*",
+        "typescript": "^5.5.0",
       },
     },
     "packages/alloykit-trpc": {
       "name": "@alloykit/trpc",
-      "version": "0.0.1",
+      "version": "0.1.0",
       "dependencies": {
         "@alloykit/core": "workspace:*",
+        "typescript": "^5.5.0",
       },
     },
     "packages/alloykit-ts": {
       "name": "@alloykit/ts",
-      "version": "0.0.1",
+      "version": "0.1.0",
       "dependencies": {
+        "@alloykit/comptime": "workspace:*",
         "@alloykit/core": "workspace:*",
+        "typescript": "^5.5.0",
       },
     },
     "packages/alloykit-vite": {
       "name": "@alloykit/vite",
-      "version": "0.0.1",
+      "version": "0.1.0",
       "dependencies": {
         "@alloykit/core": "workspace:*",
         "@alloykit/drizzle": "workspace:*",
@@ -117,17 +133,23 @@
         "@alloykit/ts": "workspace:*",
         "@alloykit/xstate": "workspace:*",
       },
+      "peerDependencies": {
+        "vite": ">=5.0.0",
+      },
     },
     "packages/alloykit-xstate": {
       "name": "@alloykit/xstate",
-      "version": "0.0.1",
+      "version": "0.1.0",
       "dependencies": {
         "@alloykit/core": "workspace:*",
+        "typescript": "^5.5.0",
       },
     },
   },
   "packages": {
     "@alloykit/bun": ["@alloykit/bun@workspace:packages/alloykit-bun"],
+
+    "@alloykit/comptime": ["@alloykit/comptime@workspace:packages/alloykit-comptime"],
 
     "@alloykit/core": ["@alloykit/core@workspace:packages/alloykit-core"],
 

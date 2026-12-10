@@ -396,7 +396,7 @@ describe("@alloykit/hono differential oracle", () => {
       expect(compiledCode).not.toContain("@hono/standard-validator");
       expect(compiledCode).not.toContain("@hono/zod-validator");
 
-      const mod = (await import(pathToFileURL(compiledOut).href)) as { default: HonoApp };
+      const mod = (await import(pathToFileURL(compiledOut).href)) as { default: { fetch: (r: Request) => Promise<Response> | Response } };
       const app = mod.default;
 
       // 1. Valid JSON -> transformed via ~standard + returned via c.req.valid("json")
@@ -495,7 +495,7 @@ describe("@alloykit/hono differential oracle", () => {
       expect(honoCode).not.toContain("@hono/zod-validator");
       expect(honoCode).not.toContain("@hono/standard-validator");
 
-      const hApp = ((await import(pathToFileURL(honoOut).href)) as { default: HonoApp }).default;
+      const hApp = ((await import(pathToFileURL(honoOut).href)) as { default: { fetch: (r: Request) => Promise<Response> | Response } }).default;
       const hr1 = await hApp.fetch(new Request("http://localhost/users", {
         method: "POST",
         headers: { "content-type": "application/json" },

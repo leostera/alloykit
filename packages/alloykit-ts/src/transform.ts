@@ -48,6 +48,17 @@ import {
   type PipelineStage,
   type PipelineTerminal,
 } from "./ir.js";
+import { collectFuelPureFunctions, tryFuelEvaluateExpr } from "./fuel-eval.js";
+import {
+  collectDeadPrivateMemberEdits,
+  collectSwitchMergeEdits,
+  tryFoldArrayConcat,
+  tryFoldOptionalChain,
+  tryFoldPartialArrayJoin,
+  tryInlineIife,
+  tryLowerLargeJsonLiteral,
+  tryStripUnusedRestParam,
+} from "./wave6.js";
 import {
   collectImmutableConsts,
   evalStaticExpr,
@@ -1375,12 +1386,12 @@ async function runTsPass(
 ): Promise<{ readonly code: string; readonly sites: number } | null> {
   const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true);
 
-  // Detect `import { comptime } from "@alloykit/ts"`
+  // Detect `import { comptime } from "@alloykit/comptime"` or `"@alloykit/ts"`
   const comptimeNames = new Set<string>();
   const prunableBindings = new Set<string>();
   for (const stmt of sf.statements) {
     if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
-    if (stmt.moduleSpecifier.text !== "@alloykit/ts") continue;
+    if (stmt.moduleSpecifier.text !== "@alloykit/comptime" && stmt.moduleSpecifier.text !== "@alloykit/ts") continue;
     const clause = stmt.importClause;
     if (!clause || clause.isTypeOnly || !clause.namedBindings || !ts.isNamedImports(clause.namedBindings)) continue;
     for (const el of clause.namedBindings.elements) {
@@ -1392,6 +1403,7 @@ async function runTsPass(
 
   const { env: constEnv, importedModules: constImportedModules } = collectImmutableConsts(sf, filePath);
   const { factories, inlinables, importedHelperModules } = collectPureHelpers(sf, source, filePath);
+  const fuelFns = collectFuelPureFunctions(sf);
 
   const edits: TextEdit[] = [];
   const hoistedDecls: string[] = [];
@@ -1497,6 +1509,57 @@ async function runTsPass(
           options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:shortCircuitAlgebra" });
           return;
         }
+      }
+    }
+
+    // Wave 6 Pass 1 (Oxc chain.rs): Optional-chain folding
+    if (
+      (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isCallExpression(node)) &&
+      node.questionDotToken
+    ) {
+      const foldedChain = tryFoldOptionalChain(node, sf, source, localConsts, shadowed);
+      if (foldedChain !== null) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: foldedChain });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:optChainFold" });
+        return;
+      }
+    }
+
+    // Wave 6 Pass 4a (Oxc): Dead #private class member removal
+    if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+      const deadPrivEdits = collectDeadPrivateMemberEdits(node, localConsts, shadowed);
+      if (deadPrivEdits.length > 0) {
+        for (const e of deadPrivEdits) edits.push(e);
+        sites += deadPrivEdits.length;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:deadPrivateMember" });
+        return;
+      }
+    }
+
+    // Wave 6 Pass 4b (SWC): Strip unused trailing ...rest parameter
+    if (
+      ts.isFunctionDeclaration(node) ||
+      ts.isFunctionExpression(node) ||
+      ts.isArrowFunction(node) ||
+      ts.isMethodDeclaration(node)
+    ) {
+      const restEdit = tryStripUnusedRestParam(node, sf, source);
+      if (restEdit) {
+        edits.push(restEdit);
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:unusedRestParam" });
+      }
+    }
+
+    // Wave 6 Pass 5c (Oxc): Merge identical consecutive terminated switch case bodies
+    if (ts.isSwitchStatement(node)) {
+      const swMergeEdits = collectSwitchMergeEdits(node, sf, source);
+      if (swMergeEdits.length > 0) {
+        for (const e of swMergeEdits) edits.push(e);
+        sites += swMergeEdits.length;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:switchMergeCases" });
+        return;
       }
     }
 
@@ -1716,6 +1779,29 @@ async function runTsPass(
       }
     }
 
+    // Wave 6 Pass 7 (Bun AOT-inspired): Fuel-bounded pure evaluation of [...gen(staticArgs)]
+    if (ts.isArrayLiteralExpression(node) && node.elements.length === 1 && ts.isSpreadElement(node.elements[0]!)) {
+      const fuelHit = tryFuelEvaluateExpr(node, fuelFns, localConsts, shadowed);
+      if (fuelHit !== null) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: fuelHit.literal });
+        prunableBindings.add(fuelHit.fnName);
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:fuelPureEval" });
+        return;
+      }
+    }
+
+    // Wave 6 Pass 3 (SWC / Bun AOT): Large pure static literal (>= 1 KB) -> JSON.parse(...)
+    if (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)) {
+      const jsonParseRepl = tryLowerLargeJsonLiteral(node, shadowed);
+      if (jsonParseRepl !== null) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: jsonParseRepl });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:jsonParseLiteral" });
+        return;
+      }
+    }
+
     // 4b. Static array spread scalarization: `[...STATIC_ARR, x]` (flat primitive arrays only!)
     if (ts.isArrayLiteralExpression(node) && node.elements.some((el) => ts.isSpreadElement(el))) {
       let hasStaticSpread = false;
@@ -1825,6 +1911,41 @@ async function runTsPass(
     }
 
     if (ts.isCallExpression(node)) {
+      // Wave 6 Pass 2 (Oxc inline.rs): IIFE parameter specialization & unwrapping
+      const iifeRepl = tryInlineIife(node, sf, source, localConsts, shadowed);
+      if (iifeRepl !== null) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: iifeRepl });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:iifeInline" });
+        return;
+      }
+
+      // Wave 6 Pass 5a/5b (Oxc replace_known_methods.rs): Partial array .join() & static .concat()
+      const joinRepl = tryFoldPartialArrayJoin(node, sf, source, localConsts, shadowed);
+      if (joinRepl !== null) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: joinRepl });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:partialJoinFold" });
+        return;
+      }
+      const concatRepl = tryFoldArrayConcat(node, sf, source, localConsts, shadowed);
+      if (concatRepl !== null) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: concatRepl });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:concatFold" });
+        return;
+      }
+
+      // Wave 6 Pass 7 (Bun AOT-inspired): Fuel-bounded pure evaluation of static local calls & iterator chains
+      const fuelCallHit = tryFuelEvaluateExpr(node, fuelFns, localConsts, shadowed);
+      if (fuelCallHit !== null) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: fuelCallHit.literal });
+        prunableBindings.add(fuelCallHit.fnName);
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:fuelPureEval" });
+        return;
+      }
+
       // 7. Explicit comptime(() => expr)
       if (
         ts.isIdentifier(node.expression) &&
@@ -2334,7 +2455,7 @@ async function runTsPass(
 
   if (comptimeNames.size > 0 || prunableBindings.size > 0 || constImportedModules.size > 0 || importedHelperModules.size > 0) {
     transformed = pruneDeadCode(transformed, filePath, {
-      prunableModules: (spec) => spec === "@alloykit/ts" || constImportedModules.has(spec) || importedHelperModules.has(spec),
+      prunableModules: (spec) => spec === "@alloykit/comptime" || spec === "@alloykit/ts" || constImportedModules.has(spec) || importedHelperModules.has(spec),
       prunableBindings,
     });
   }
