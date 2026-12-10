@@ -94,6 +94,17 @@ export function tryEliminateSelfTailCall(
       return;
     }
 
+    // Audit #5 F4: `var` declarations inside TCO body would persist across while (true) iterations
+    // instead of resetting to `undefined` on each recursive frame!
+    if (
+      !insideNestedFn &&
+      ts.isVariableDeclarationList(n) &&
+      (n.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0
+    ) {
+      unsafe = true;
+      return;
+    }
+
     // Reject any nested closure capturing a mutated TCO parameter!
     if (insideNestedFn && ts.isIdentifier(n) && paramSet.has(n.text) && !sh.has(n.text) && isValueIdentifierReference(n)) {
       unsafe = true;
@@ -360,6 +371,7 @@ export function tryFlattenReturnIife(
   retStmt: ts.ReturnStatement,
   sf: ts.SourceFile,
   source: string,
+  uid = 0,
 ): string | null {
   if (!retStmt.expression) return null;
   const call = unwrapParens(retStmt.expression);
@@ -379,11 +391,18 @@ export function tryFlattenReturnIife(
     params.push(p.name.text);
   }
 
-  // Ensure body has no `this`, `super`, `arguments`, `eval`, or `var` declarations (which hoist out of `{ ... }`!)
+  // Reject duplicate parameter names
+  if (new Set(params).size !== params.length) return null;
+
+  // Ensure body has no `this`, `super`, `arguments`, `eval`, `var` (incl. for-var!), or `function` decls
+  // which could hoist out of `{ ... }` (Audit #5 F3)!
   let unsafe = false;
   const check = (n: ts.Node): void => {
     if (unsafe) return;
-    if (n !== callee && ts.isFunctionLike(n)) return;
+    if (n !== callee && ts.isFunctionLike(n)) {
+      if (ts.isFunctionDeclaration(n)) unsafe = true;
+      return;
+    }
     if (
       n.kind === ts.SyntaxKind.ThisKeyword ||
       n.kind === ts.SyntaxKind.SuperKeyword ||
@@ -397,8 +416,8 @@ export function tryFlattenReturnIife(
       return;
     }
     if (
-      ts.isVariableStatement(n) &&
-      (n.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0
+      ts.isVariableDeclarationList(n) &&
+      (n.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0
     ) {
       unsafe = true;
       return;
@@ -408,14 +427,25 @@ export function tryFlattenReturnIife(
   check(callee.body);
   if (unsafe) return null;
 
-  // Bind args into `const p0 = arg0;` inside a fresh lexical block `{ ... }`
-  // Always append trailing `return;` unless the last statement already terminates unconditionally
-  // so `if (c) return ((x) => { if (x) return 1; })(v); return 99;` never falls through!
-  const bindings = params.map((p, i) => `const ${p} = ${source.slice(call.arguments[i]!.getStart(sf), call.arguments[i]!.getEnd())};`).join(" ");
+  // Audit #5 F1 + F2:
+  //   1) Evaluate all arguments into fresh parallel temps FIRST so self-shadowing `((x) => ...)(x * 2)`
+  //      never hits TDZ and swaps `((a, b) => ...)(b, a)` evaluate in strict parallel!
+  //   2) Bind parameters with `let` (NOT `const`!) so parameter reassignments `x = x + 1` work identically!
+  //   3) Append trailing `return;` unless the last statement already terminates unconditionally.
   const innerBody = source.slice(callee.body.getStart(sf) + 1, callee.body.getEnd() - 1);
   const lastStmt = callee.body.statements[callee.body.statements.length - 1];
   const endsWithReturn = Boolean(lastStmt && (ts.isReturnStatement(lastStmt) || ts.isThrowStatement(lastStmt)));
-  return endsWithReturn ? `{ ${bindings}${innerBody} }` : `{ ${bindings}${innerBody} return; }`;
+  const tailRet = endsWithReturn ? "" : " return;";
+  if (params.length === 0) {
+    return `{ ${innerBody}${tailRet} }`;
+  }
+  // Nested block separates outer-scope arg evaluation from inner-scope `let` bindings
+  // so `const __ak_fl = x * 2;` reads the OUTER `x` without hitting inner `let x` TDZ!
+  const tmpDecls = params
+    .map((_, i) => `__ak_fl${uid}_${i} = ${source.slice(call.arguments[i]!.getStart(sf), call.arguments[i]!.getEnd())}`)
+    .join(", ");
+  const paramDecls = params.map((p, i) => `${p} = __ak_fl${uid}_${i}`).join(", ");
+  return `{ const ${tmpDecls}; { let ${paramDecls};${innerBody}${tailRet} } }`;
 }
 
 /**

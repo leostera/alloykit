@@ -1282,4 +1282,80 @@ export function process(nums: number[]) {
       await pair.cleanup();
     }
   });
+
+  test("Formal Audit #5 regressions (all 11 live repros + F9 overlapping-edit crash across flambda-rescript.ts & flambda-phase2.ts)", async () => {
+    const src = `
+      // F1: return-IIFE param reassignment (must bind with let, not const!)
+      export function f1(n: number) { return ((x: number) => { x = x + 1; return x; })(n); }
+      // F2a: return-IIFE self-shadowing TDZ
+      export function f2a(x: number) { return ((x: number) => { const y = x + 1; return y; })(x * 2); }
+      // F2b: return-IIFE multi-param swap
+      export function f2b(a: number, b: number) { return ((a: number, b: number) => { const r = a * 10 + b; return r; })(b, a); }
+      // F3: return-IIFE hoisted for-var must not clobber outer var
+      export function f3(k: number) {
+        var y = 99;
+        if (k > 0) {
+          const g = () => y;
+          return ((x: number) => { for (var y of [1, 2]) {} return g() + x - x; })(k);
+        }
+        return y;
+      }
+      // F4: TCO body with var declaration must reset per call (must NOT lower to while loop!)
+      export function f4(n: number): number {
+        var seen: number | undefined;
+        if (n === 0) return seen ?? 99;
+        seen = n;
+        return f4(n - 1);
+      }
+      // F6a/b/c: property _tag mutation via alias, bracket, and getter
+      function mutateTag(o: any) { o._tag = "Err"; }
+      export function f6a(x: any) { if (x._tag === "Ok") { mutateTag(x); return x._tag === "Ok"; } return false; }
+      export function f6b(x: any) { if (x._tag === "Ok") { x["_tag"] = "Err"; return x._tag === "Ok"; } return false; }
+      export function f6c() {
+        let n = 0;
+        const x = { get _tag() { return ++n === 1 ? "Ok" : "Err"; } };
+        if (x._tag === "Ok") return x._tag === "Ok";
+        return false;
+      }
+      // F7b: inner block const shadowing must drop outer flow fact
+      export function f7b(x: any) {
+        if (Array.isArray(x)) {
+          { const x: any = 42; return Array.isArray(x); }
+        }
+        return false;
+      }
+      // F8: destructuring assignment & for-of mutation must invalidate flow narrowing
+      export function f8a(x: any) { if (typeof x === "string") { [x] = [123]; return typeof x === "string"; } return false; }
+      export function f8b(x: any) { if (typeof x === "string") { for (x of [123]) {} return typeof x === "string"; } return false; }
+      // F9-CRASH: option-bag unbox + fuel-eval must NOT crash with Overlapping TextEdits!
+      function f9CrashHelper({ a = 1, b = 2 }: { a?: number; b?: number }) { return a + b; }
+      export const f9CrashOut = f9CrashHelper({});
+      // F9b: nested option-bag calls must NOT miscompile!
+      function f9NestedHelper({ a, b }: { a: number; b: number }) { return a * 10 + b; }
+      export const f9NestedOut = f9NestedHelper({ a: f9NestedHelper({ a: 1, b: 2 }), b: 3 });
+      // F9a: inherited Object.prototype keys like { toString } must NOT unbox to undefined!
+      function f9ProtoHelper({ toString, a }: any) { return [typeof toString, a]; }
+      export function f9ProtoRun(v: number) { return f9ProtoHelper({ a: v }); }
+    `;
+
+    const pair = await buildTsPair(src);
+    try {
+      expect(pair.compiledMod.f1(5)).toBe(6);
+      expect(pair.compiledMod.f2a(5)).toBe(11);
+      expect(pair.compiledMod.f2b(1, 2)).toBe(21);
+      expect(pair.compiledMod.f3(1)).toBe(99);
+      expect(pair.compiledMod.f4(3)).toBe(99);
+      expect(pair.compiledMod.f6a({ _tag: "Ok" })).toBe(false);
+      expect(pair.compiledMod.f6b({ _tag: "Ok" })).toBe(false);
+      expect(pair.compiledMod.f6c()).toBe(false);
+      expect(pair.compiledMod.f7b([1, 2])).toBe(false);
+      expect(pair.compiledMod.f8a("hi")).toBe(false);
+      expect(pair.compiledMod.f8b("hi")).toBe(false);
+      expect(pair.compiledMod.f9CrashOut).toBe(3);
+      expect(pair.compiledMod.f9NestedOut).toBe(123);
+      expect(pair.compiledMod.f9ProtoRun(7)).toEqual(["function", 7]);
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

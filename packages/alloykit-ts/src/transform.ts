@@ -45,7 +45,7 @@ import {
 } from "./flambda-rescript.js";
 import {
   collectMutatedIdentifiers,
-  collectOptionBagUnboxEdits,
+  collectOptionBagUnboxPlan,
   extractConditionFacts,
   getPresetBudgets,
   tryFlowNarrowExpr,
@@ -1462,13 +1462,12 @@ async function runTsPass(
     options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:uncurry" });
   }
 
-  // Phase 2 Pass B (Flambda unbox_closures): Option-bag worker-wrapper unboxing
-  const unboxEdits = collectOptionBagUnboxEdits(sf, source, constEnv);
-  for (const e of unboxEdits) {
-    if (coveredSpans.some((sp) => !(e.end <= sp.start || e.start >= sp.end))) continue;
-    edits.push(e);
-    coveredSpans.push({ start: e.start, end: e.end });
-    sites++;
+  // Phase 2 Pass B (Flambda unbox_closures): Option-bag worker-wrapper unboxing (all-or-nothing per candidate!)
+  const unboxPlan = collectOptionBagUnboxPlan(sf, source, constEnv, coveredSpans);
+  if (unboxPlan.edits.length > 0) {
+    for (const e of unboxPlan.edits) edits.push(e);
+    for (const sp of unboxPlan.coveredSpans) coveredSpans.push(sp);
+    sites += unboxPlan.edits.length;
     options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:unboxOptions" });
   }
 
@@ -1483,6 +1482,16 @@ async function runTsPass(
     const nodeStart = node.getStart(sf);
     const nodeEnd = node.getEnd();
     if (coveredSpans.some((sp) => nodeStart >= sp.start && nodeEnd <= sp.end)) return;
+    // If an ancestor expression contains an already-scheduled inner edit (e.g. unboxed call),
+    // skip whole-node rewrites on this ancestor and recurse into its children safely!
+    if (
+      ts.isExpression(node) &&
+      coveredSpans.some((sp) => sp.start >= nodeStart && sp.end <= nodeEnd)
+    ) {
+      const nextInFn = inFunction || ts.isFunctionLike(node);
+      ts.forEachChild(node, (child) => visit(child, shadowed, localConsts, nextInFn, flowEnv));
+      return;
+    }
 
     // Phase 1 Pass A (ReScript js_pass_tailcall_inline): Self-tail-call elimination -> while (true)
     if (ts.isFunctionDeclaration(node) && node.name && node.body) {
@@ -1497,7 +1506,7 @@ async function runTsPass(
 
     // Phase 1 Pass C (ReScript js_pass_flatten): Statement-level return-IIFE flattening (zero wrapper closure!)
     if (ts.isReturnStatement(node) && inFunction) {
-      const flatRepl = tryFlattenReturnIife(node, sf, source);
+      const flatRepl = tryFlattenReturnIife(node, sf, source, uid++);
       if (flatRepl !== null) {
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: flatRepl });
         sites++;
@@ -1516,17 +1525,16 @@ async function runTsPass(
         return;
       }
       const blockShadow = new Set(extendShadowedScope(node, shadowed));
+      const blockLocalNames = extendShadowedScope(node, new Set());
       const blockConsts = new Map(localConsts);
-      // Remove any shadowed outer const names first
-      for (const stmt of node.statements) {
-        if (ts.isVariableStatement(stmt)) {
-          for (const d of stmt.declarationList.declarations) {
-            if (ts.isIdentifier(d.name)) blockConsts.delete(d.name.text);
-          }
-        }
+      // Audit #5 F7b: delete ANY binding declared in this block from blockConsts AND blockFlow!
+      const blockFlow = new Map(flowEnv);
+      for (const name of blockLocalNames) {
+        blockConsts.delete(name);
+        blockFlow.delete(name);
       }
       for (const stmt of node.statements) {
-        visit(stmt, blockShadow, blockConsts, inFunction, flowEnv);
+        visit(stmt, blockShadow, blockConsts, inFunction, blockFlow);
         if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
           for (const d of stmt.declarationList.declarations) {
             if (ts.isIdentifier(d.name) && d.initializer) {

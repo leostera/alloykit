@@ -1,13 +1,14 @@
 /**
  * Phase 2 OCaml Flambda-inspired compiler passes for @alloykit/ts:
- *   1. Flow-sensitive shape & tag narrowing (`Simple_value_approx`):
- *      tracks proven `Array.isArray(x)`, `typeof x === "..."`, `x != null`,
- *      and `x._tag === "..."` facts across `if`/`?:` branches (only for
- *      non-mutated bindings!) to elide redundant guards & checks.
+ *   1. Flow-sensitive identity & type narrowing (`Simple_value_approx`):
+ *      tracks proven `Array.isArray(x)`, `typeof x === "..."`, and `x != null`
+ *      facts across `if` branches (strictly for unmutated, unshadowed bindings;
+ *      no object-property narrowing so getters & aliased field mutations are 100% safe!).
  *   2. Worker-wrapper option-bag unboxing (`unbox_closures`):
- *      specializes private local `function f({ a, b, c = 1 })` called strictly
- *      with inline object literals into flat positional params `function f(a, b, c = 1)`,
- *      eliminating ephemeral option-bag allocations (preserving property eval order!).
+ *      specializes private local `function f({ a, b, c = 1 }: Opts)` called strictly
+ *      with non-nested inline object literals into flat positional params `function f(a, b, c = 1)`,
+ *      eliminating ephemeral option-bag allocations (preserving property eval order &
+ *      Object.prototype keys, atomic all-or-nothing per candidate!).
  *   3. Benefit-vs-size cost model wired to `OptimizePreset` (`"size" | "balanced" | "speed"`).
  */
 
@@ -51,13 +52,18 @@ export function getPresetBudgets(preset: OptimizePreset = "balanced"): PresetBud
   };
 }
 
+/**
+ * Identity-level flow facts that CANNOT be invalidated by property getters or aliased
+ * field mutations as long as the binding itself is not reassigned:
+ *   - `isArray`: `Array.isArray(x)` is immutable for the lifetime of an object ref
+ *   - `typeofTag`: `typeof x` is immutable for any JS value
+ *   - `nonNull` / `nullish`: `x == null` is immutable for any JS value
+ */
 export interface FlowFact {
   readonly isArray?: boolean;
   readonly typeofTag?: string;
   readonly nonNull?: boolean;
   readonly nullish?: boolean;
-  /** Known static string property value, e.g. `x._tag === "Ok"` -> `propTag: { prop: "_tag", value: "Ok" }`. */
-  readonly propTag?: { readonly prop: string; readonly value: string };
 }
 
 export type FlowEnv = ReadonlyMap<string, FlowFact>;
@@ -68,25 +74,56 @@ function unwrapParens(e: ts.Expression): ts.Expression {
   return cur;
 }
 
-/** Collect all identifier names mutated anywhere inside `subtree` (so we never unsoundly narrow mutated `let`s!). */
+/**
+ * Collect ALL identifier names mutated anywhere inside `subtree`, including:
+ *   - Direct assignment `x = ...`, compound `x += ...`
+ *   - Destructuring assignment `[x] = ...`, `({ x } = ...)`, `[...x] = ...`, defaults `[x = 1] = ...`
+ *   - Prefix/postfix `++x`, `x--`
+ *   - Non-declaring `for (x of ...)` / `for (x in ...)` (and destructuring `for ([x] of ...)`)
+ */
 export function collectMutatedIdentifiers(subtree: ts.Node): Set<string> {
   const mutated = new Set<string>();
+
+  const collectLhs = (expr: ts.Expression): void => {
+    const u = unwrapParens(expr);
+    if (ts.isIdentifier(u)) {
+      mutated.add(u.text);
+      return;
+    }
+    if (ts.isArrayLiteralExpression(u)) {
+      for (const el of u.elements) collectLhs(el);
+      return;
+    }
+    if (ts.isObjectLiteralExpression(u)) {
+      for (const prop of u.properties) {
+        if (ts.isShorthandPropertyAssignment(prop)) mutated.add(prop.name.text);
+        else if (ts.isPropertyAssignment(prop)) collectLhs(prop.initializer);
+        else if (ts.isSpreadAssignment(prop)) collectLhs(prop.expression);
+      }
+      return;
+    }
+    if (ts.isSpreadElement(u)) {
+      collectLhs(u.expression);
+      return;
+    }
+    if (ts.isBinaryExpression(u) && u.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      collectLhs(u.left);
+      return;
+    }
+  };
+
   const walk = (n: ts.Node): void => {
     if (ts.isBinaryExpression(n) && isAssignmentOp(n.operatorToken.kind)) {
-      if (ts.isIdentifier(n.left)) mutated.add(n.left.text);
-      else if (ts.isPropertyAccessExpression(n.left) && ts.isIdentifier(n.left.expression)) {
-        mutated.add(n.left.expression.text);
-      }
+      collectLhs(n.left);
     } else if (
       ts.isPrefixUnaryExpression(n) &&
-      (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken) &&
-      ts.isIdentifier(n.operand)
+      (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)
     ) {
-      mutated.add(n.operand.text);
-    } else if (ts.isPostfixUnaryExpression(n) && ts.isIdentifier(n.operand)) {
-      mutated.add(n.operand.text);
-    } else if (ts.isDeleteExpression(n) && ts.isPropertyAccessExpression(n.expression) && ts.isIdentifier(n.expression.expression)) {
-      mutated.add(n.expression.expression.text);
+      collectLhs(n.operand);
+    } else if (ts.isPostfixUnaryExpression(n)) {
+      collectLhs(n.operand);
+    } else if ((ts.isForOfStatement(n) || ts.isForInStatement(n)) && !ts.isVariableDeclarationList(n.initializer)) {
+      collectLhs(n.initializer);
     }
     ts.forEachChild(n, walk);
   };
@@ -100,7 +137,7 @@ function mergeFact(env: Map<string, FlowFact>, name: string, patch: FlowFact): v
 }
 
 /**
- * Extract flow-sensitive facts proven true in the `then` branch (and `else` branch)
+ * Extract identity-sound flow facts proven true in the `then` (and `else`) branch
  * of a condition expression `cond`, ignoring any identifier in `mutatedInBranch`.
  */
 export function extractConditionFacts(
@@ -112,7 +149,13 @@ export function extractConditionFacts(
   const thenFacts = new Map<string, FlowFact>();
   const elseFacts = new Map<string, FlowFact>();
 
-  const analyze = (raw: ts.Expression, intoThen: Map<string, FlowFact>, intoElse: Map<string, FlowFact>, mutThen: ReadonlySet<string>, mutElse: ReadonlySet<string>): void => {
+  const analyze = (
+    raw: ts.Expression,
+    intoThen: Map<string, FlowFact>,
+    intoElse: Map<string, FlowFact>,
+    mutThen: ReadonlySet<string>,
+    mutElse: ReadonlySet<string>,
+  ): void => {
     const e = unwrapParens(raw);
 
     // Negation `!inner`: swap then/else!
@@ -177,21 +220,20 @@ export function extractConditionFacts(
         return;
       }
 
-      // `x != null` / `x == null` / `x !== null` / `x === null` / `x === undefined`
-      const matchNullishCmp = (a: ts.Expression, b: ts.Expression): { name: string; loose: boolean; isNull: boolean } | null => {
+      // `x != null` / `x == null` / `x === null` / `x === undefined`
+      const matchNullishCmp = (a: ts.Expression, b: ts.Expression): { name: string; loose: boolean } | null => {
         if (!ts.isIdentifier(a)) return null;
         if (b.kind === ts.SyntaxKind.NullKeyword) {
-          return { name: a.text, loose: op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken, isNull: true };
+          return { name: a.text, loose: op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken };
         }
         if (ts.isIdentifier(b) && b.text === "undefined" && !shadowed.has("undefined")) {
-          return { name: a.text, loose: op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken, isNull: false };
+          return { name: a.text, loose: op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken };
         }
         return null;
       };
       const nc = matchNullishCmp(l, r) ?? matchNullishCmp(r, l);
       if (nc) {
         if (nc.loose) {
-          // `x != null` -> then: nonNull, else: nullish
           if (isNeq) {
             if (!mutThen.has(nc.name)) mergeFact(intoThen, nc.name, { nonNull: true });
             if (!mutElse.has(nc.name)) mergeFact(intoElse, nc.name, { nullish: true });
@@ -200,28 +242,9 @@ export function extractConditionFacts(
             if (!mutElse.has(nc.name)) mergeFact(intoElse, nc.name, { nonNull: true });
           }
         } else if (isEq) {
-          // Strict `x === null` or `x === undefined`: then is definitely nullish!
           if (!mutThen.has(nc.name)) mergeFact(intoThen, nc.name, { nullish: true });
         }
         return;
-      }
-
-      // Discriminated tag check: `x._tag === "Ok"` or `x.kind === "User"`
-      if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken) {
-        const matchTag = (a: ts.Expression, b: ts.Expression): { name: string; prop: string; value: string } | null => {
-          if (ts.isPropertyAccessExpression(a) && !a.questionDotToken && ts.isIdentifier(unwrapParens(a.expression)) && ts.isStringLiteral(b)) {
-            return { name: (unwrapParens(a.expression) as ts.Identifier).text, prop: a.name.text, value: b.text };
-          }
-          return null;
-        };
-        const tg = matchTag(l, r) ?? matchTag(r, l);
-        if (tg) {
-          if (op === ts.SyntaxKind.EqualsEqualsEqualsToken) {
-            if (!mutThen.has(tg.name)) mergeFact(intoThen, tg.name, { nonNull: true, propTag: { prop: tg.prop, value: tg.value } });
-          } else {
-            if (!mutElse.has(tg.name)) mergeFact(intoElse, tg.name, { nonNull: true, propTag: { prop: tg.prop, value: tg.value } });
-          }
-        }
       }
     }
   };
@@ -231,12 +254,11 @@ export function extractConditionFacts(
 }
 
 /**
- * Narrow an expression using flow-sensitive `FlowEnv`:
+ * Narrow an expression using identity-sound `FlowEnv`:
  *   - `Array.isArray(x)` -> `true` (when `x` proven `isArray`)
  *   - `typeof x === "string"` -> `true` / `false` (when `x` proven `typeofTag`)
  *   - `x?.prop` -> `x.prop` (when `x` proven `nonNull`), or `undefined` (when `nullish`)
  *   - `x ?? fallback` -> `x` (when `x` proven `nonNull`), or `fallback` (when `nullish`)
- *   - `x._tag === "Ok"` -> `true` / `false` (when `x` proven `propTag`)
  */
 export function tryFlowNarrowExpr(
   node: ts.Expression,
@@ -298,7 +320,7 @@ export function tryFlowNarrowExpr(
     if (fact?.nullish) return `(${source.slice(node.right.getStart(sf), node.right.getEnd())})`;
   }
 
-  // 4. `typeof x === "t"` / `typeof x !== "t"` / `x._tag === "Ok"`
+  // 4. `typeof x === "t"` / `typeof x !== "t"`
   if (
     ts.isBinaryExpression(node) &&
     (node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
@@ -320,36 +342,35 @@ export function tryFlowNarrowExpr(
     };
     const tofRes = checkTof(l, r) ?? checkTof(r, l);
     if (tofRes !== null) return tofRes;
-
-    const checkTag = (a: ts.Expression, b: ts.Expression): string | null => {
-      if (ts.isPropertyAccessExpression(a) && !a.questionDotToken && ts.isIdentifier(unwrapParens(a.expression)) && ts.isStringLiteral(b)) {
-        const name = (unwrapParens(a.expression) as ts.Identifier).text;
-        const pt = flowEnv.get(name)?.propTag;
-        if (pt && pt.prop === a.name.text) {
-          return String(isEq ? pt.value === b.text : pt.value !== b.text);
-        }
-      }
-      return null;
-    };
-    const tagRes = checkTag(l, r) ?? checkTag(r, l);
-    if (tagRes !== null) return tagRes;
   }
 
   return null;
+}
+
+export interface OptionBagUnboxPlan {
+  readonly edits: ReadonlyArray<TextEdit>;
+  /** Full spans (decl param + full CallExpression) that MUST NOT be overlapped by later visitor passes! */
+  readonly coveredSpans: ReadonlyArray<{ readonly start: number; readonly end: number }>;
 }
 
 /**
  * Pass 2 (Flambda Worker-Wrapper `unbox_closures`):
  * Unbox non-exported top-level functions taking a single object-destructuring
  * options bag (`function f({ a, b, c = 1 }: Opts) { ... }`) when EVERY call site
- * passes an inline object literal with safe evaluation order — eliminating
+ * passes a non-nested inline object literal with safe evaluation order — eliminating
  * ephemeral `{ a, b }` allocations per call!
+ *
+ * Soundness guards (Audit #5):
+ *   - F9a: Disqualifies inherited `Object.prototype` property names (e.g. `toString`, `valueOf`)
+ *   - F9b: Disqualifies nested calls (e.g. `f({ a: f({ a: 1, b: 2 }), b: 3 })`)
+ *   - F9-CRASH: Marks FULL `CallExpression` spans as covered & emits all-or-nothing per candidate!
  */
-export function collectOptionBagUnboxEdits(
+export function collectOptionBagUnboxPlan(
   sf: ts.SourceFile,
   source: string,
   constEnv: ReadonlyMap<string, StaticConstValue>,
-): TextEdit[] {
+  existingCoveredSpans: ReadonlyArray<{ readonly start: number; readonly end: number }>,
+): OptionBagUnboxPlan {
   interface UnboxParam {
     readonly propKey: string;
     readonly localName: string;
@@ -388,7 +409,7 @@ export function collectOptionBagUnboxEdits(
     const p = stmt.parameters[0]!;
     if (p.dotDotDotToken || p.initializer || !ts.isObjectBindingPattern(p.name) || p.name.elements.length === 0) continue;
 
-    // Ensure every element is a simple prop -> identifier binding (no rest, no nested destructuring)
+    // Ensure every element is a simple prop -> identifier binding (no rest, no nested destructuring, no Object.prototype keys!)
     const fields: UnboxParam[] = [];
     const keySet = new Set<string>();
     let ok = true;
@@ -400,7 +421,8 @@ export function collectOptionBagUnboxEdits(
       let propKey: string | null = null;
       if (!el.propertyName) propKey = el.name.text;
       else if (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName)) propKey = el.propertyName.text;
-      if (!propKey || propKey === "__proto__" || keySet.has(propKey)) {
+      // Audit #5 F9a: Reject inherited Object.prototype keys like `toString`, `valueOf`, `constructor`!
+      if (!propKey || propKey === "__proto__" || propKey in Object.prototype || keySet.has(propKey)) {
         ok = false;
         break;
       }
@@ -431,7 +453,7 @@ export function collectOptionBagUnboxEdits(
 
   for (const name of exportedNames) cands.delete(name);
   for (const [name, cnt] of declCounts) if (cnt > 1) cands.delete(name);
-  if (cands.size === 0) return [];
+  if (cands.size === 0) return { edits: [], coveredSpans: [] };
 
   const isPurePropExpr = (expr: ts.Expression, sh: ReadonlySet<string>): boolean => {
     const u = unwrapParens(expr);
@@ -445,7 +467,7 @@ export function collectOptionBagUnboxEdits(
     ) {
       return true;
     }
-    if (ts.isIdentifier(u)) return true; // reading a local variable has no side effect (except TDZ, safe for non-mutated order)
+    if (ts.isIdentifier(u)) return true;
     const ev = evalStaticExpr(u, constEnv, sh);
     return ev !== null && ev.kind === "prim";
   };
@@ -466,14 +488,13 @@ export function collectOptionBagUnboxEdits(
           if (!ts.isObjectLiteralExpression(arg0)) {
             cand.disqualified = true;
           } else {
-            const propMap = new Map<string, { readonly src: string; readonly expr: ts.Expression; readonly idx: number }>();
+            const propMap = new Map<string, { readonly src: string; readonly expr: ts.Expression }>();
             const fieldIdx = new Map(cand.fields.map((f, i) => [f.propKey, i]));
             let validCall = true;
             let lastFieldOrder = -1;
             let outOfOrder = false;
 
-            for (let pi = 0; pi < arg0.properties.length; pi++) {
-              const prop = arg0.properties[pi]!;
+            for (const prop of arg0.properties) {
               let k: string | null = null;
               let valExpr: ts.Expression | null = null;
               if (ts.isPropertyAssignment(prop)) {
@@ -489,7 +510,6 @@ export function collectOptionBagUnboxEdits(
               }
               const fi = fieldIdx.get(k);
               if (fi === undefined) {
-                // Unknown extra key — reject if impure (could have side effect!)
                 if (!isPurePropExpr(valExpr, nextSh)) {
                   validCall = false;
                   break;
@@ -498,10 +518,9 @@ export function collectOptionBagUnboxEdits(
               }
               if (fi < lastFieldOrder) outOfOrder = true;
               lastFieldOrder = fi;
-              propMap.set(k, { src: source.slice(valExpr.getStart(sf), valExpr.getEnd()), expr: valExpr, idx: pi });
+              propMap.set(k, { src: source.slice(valExpr.getStart(sf), valExpr.getEnd()), expr: valExpr });
             }
 
-            // If keys were out of parameter declaration order, require all expressions pure so eval order is preserved!
             if (validCall && outOfOrder) {
               for (const entry of propMap.values()) {
                 if (!isPurePropExpr(entry.expr, nextSh)) {
@@ -526,24 +545,55 @@ export function collectOptionBagUnboxEdits(
   };
   scan(sf, new Set());
 
+  // Audit #5 F9b & F9-CRASH:
+  //   1) Disqualify any candidate whose call overlaps another candidate's call (nested calls!)
+  //   2) Disqualify any candidate whose spans overlap `existingCoveredSpans` (all-or-nothing atomicity!)
+  const allSpans: Array<{ readonly cand: UnboxCandidate; readonly start: number; readonly end: number }> = [];
+  for (const cand of cands.values()) {
+    if (cand.disqualified || cand.calls.length === 0) continue;
+    allSpans.push({ cand, start: cand.paramObj.getStart(sf), end: cand.paramObj.getEnd() });
+    for (const c of cand.calls) {
+      allSpans.push({ cand, start: c.call.getStart(sf), end: c.call.getEnd() });
+    }
+  }
+  const overlaps = (a: { start: number; end: number }, b: { start: number; end: number }): boolean =>
+    !(a.end <= b.start || a.start >= b.end);
+
+  for (let i = 0; i < allSpans.length; i++) {
+    const a = allSpans[i]!;
+    if (existingCoveredSpans.some((ex) => overlaps(a, ex))) {
+      a.cand.disqualified = true;
+      continue;
+    }
+    for (let j = i + 1; j < allSpans.length; j++) {
+      const b = allSpans[j]!;
+      if (overlaps(a, b)) {
+        a.cand.disqualified = true;
+        b.cand.disqualified = true;
+      }
+    }
+  }
+
   const edits: TextEdit[] = [];
+  const coveredSpans: Array<{ readonly start: number; readonly end: number }> = [];
   for (const cand of cands.values()) {
     if (cand.disqualified || cand.calls.length === 0) continue;
     const newParams = cand.fields
       .map((f) => (f.defaultSrc !== null ? `${f.localName} = ${f.defaultSrc}` : f.localName))
       .join(", ");
-    edits.push({
-      start: cand.paramObj.getStart(sf),
-      end: cand.paramObj.getEnd(),
-      replacement: newParams,
-    });
+    const pStart = cand.paramObj.getStart(sf);
+    const pEnd = cand.paramObj.getEnd();
+    edits.push({ start: pStart, end: pEnd, replacement: newParams });
+    coveredSpans.push({ start: pStart, end: pEnd });
     for (const c of cand.calls) {
       edits.push({
         start: c.call.arguments[0]!.getStart(sf),
         end: c.call.arguments[0]!.getEnd(),
         replacement: c.orderedArgs.join(", "),
       });
+      // Cover the FULL CallExpression span so visit() (fuel-eval/ts:inline) never emits an overlapping edit!
+      coveredSpans.push({ start: c.call.getStart(sf), end: c.call.getEnd() });
     }
   }
-  return edits;
+  return { edits, coveredSpans };
 }
