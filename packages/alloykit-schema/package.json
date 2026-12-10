@@ -1,7 +1,7 @@
 {
   "name": "@alloykit/schema",
-  "version": "0.0.1",
-  "description": "Zero-eval AOT schema compiler adapter for AlloyKit supporting Zod (v3/v4), Valibot, ArkType, and Yup",
+  "version": "0.1.0",
+  "description": "Zero-eval AOT schema compiler for Zod v3/v4, Valibot v1, ArkType v2/v3, and Yup v1.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -16,9 +16,40 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
   "dependencies": {
-    "@alloykit/core": "workspace:*"
+    "@alloykit/core": "workspace:*",
+    "typescript": "^5.5.0"
+  },
+  "license": "MIT",
+  "author": "Leandro Ostera <leandro@ostera.io>",
+  "homepage": "https://alloykit.leostera.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/alloykit.git",
+    "directory": "packages/alloykit-schema"
+  },
+  "bugs": {
+    "url": "https://github.com/leostera/alloykit/issues"
+  },
+  "keywords": [
+    "alloykit",
+    "zod",
+    "valibot",
+    "arktype",
+    "yup",
+    "schema",
+    "validator",
+    "aot"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

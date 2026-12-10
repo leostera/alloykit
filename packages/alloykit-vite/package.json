@@ -1,7 +1,7 @@
 {
   "name": "@alloykit/vite",
-  "version": "0.0.1",
-  "description": "Vite plugin for AlloyKit",
+  "version": "0.1.0",
+  "description": "Drop-in Vite plugin for AlloyKit — keep the library, delete the runtime.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -12,7 +12,9 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
   "dependencies": {
     "@alloykit/core": "workspace:*",
@@ -23,5 +25,35 @@
     "@alloykit/trpc": "workspace:*",
     "@alloykit/ts": "workspace:*",
     "@alloykit/xstate": "workspace:*"
+  },
+  "license": "MIT",
+  "author": "Leandro Ostera <leandro@ostera.io>",
+  "homepage": "https://alloykit.leostera.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/alloykit.git",
+    "directory": "packages/alloykit-vite"
+  },
+  "bugs": {
+    "url": "https://github.com/leostera/alloykit/issues"
+  },
+  "keywords": [
+    "alloykit",
+    "vite",
+    "vite-plugin",
+    "typescript",
+    "compiler",
+    "aot",
+    "cloudflare-workers"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "vite": ">=5.0.0"
   }
 }

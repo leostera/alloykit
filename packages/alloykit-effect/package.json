@@ -1,7 +1,7 @@
 {
   "name": "@alloykit/effect",
-  "version": "0.0.1",
-  "description": "Bundle-time AOT compiler for EffectTS: lowers Effect.gen, pipe, Layer DI, Data.TaggedError, and Match to zero-overhead JS",
+  "version": "0.1.0",
+  "description": "Bundle-time partial evaluator for Effect v4 and Effect Schema v4 — erases the fiber runtime on static paths.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -16,9 +16,38 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
   "dependencies": {
-    "@alloykit/core": "workspace:*"
+    "@alloykit/core": "workspace:*",
+    "typescript": "^5.5.0"
+  },
+  "license": "MIT",
+  "author": "Leandro Ostera <leandro@ostera.io>",
+  "homepage": "https://alloykit.leostera.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/alloykit.git",
+    "directory": "packages/alloykit-effect"
+  },
+  "bugs": {
+    "url": "https://github.com/leostera/alloykit/issues"
+  },
+  "keywords": [
+    "alloykit",
+    "effect",
+    "effect-ts",
+    "compiler",
+    "aot",
+    "cloudflare-workers"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

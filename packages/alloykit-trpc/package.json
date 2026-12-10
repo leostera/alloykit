@@ -1,7 +1,7 @@
 {
   "name": "@alloykit/trpc",
-  "version": "0.0.1",
-  "description": "Bundle-time staged compiler for @trpc/server v11: lowers static routers, procedures, middleware chains, and fetchRequestHandler/createCallerFactory into a flat O(1) switch handler",
+  "version": "0.1.0",
+  "description": "Bundle-time router compiler for @trpc/server v11 — flattens routers and middleware into O(1) switch dispatch.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -16,9 +16,38 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
   "dependencies": {
-    "@alloykit/core": "workspace:*"
+    "@alloykit/core": "workspace:*",
+    "typescript": "^5.5.0"
+  },
+  "license": "MIT",
+  "author": "Leandro Ostera <leandro@ostera.io>",
+  "homepage": "https://alloykit.leostera.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/alloykit.git",
+    "directory": "packages/alloykit-trpc"
+  },
+  "bugs": {
+    "url": "https://github.com/leostera/alloykit/issues"
+  },
+  "keywords": [
+    "alloykit",
+    "trpc",
+    "router",
+    "rpc",
+    "compiler",
+    "aot"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

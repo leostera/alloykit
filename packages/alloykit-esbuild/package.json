@@ -1,7 +1,7 @@
 {
   "name": "@alloykit/esbuild",
-  "version": "0.0.1",
-  "description": "esbuild plugin for AlloyKit",
+  "version": "0.1.0",
+  "description": "Drop-in esbuild plugin for AlloyKit — keep the library, delete the runtime.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -12,7 +12,9 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
   "dependencies": {
     "@alloykit/core": "workspace:*",
@@ -23,5 +25,34 @@
     "@alloykit/trpc": "workspace:*",
     "@alloykit/ts": "workspace:*",
     "@alloykit/xstate": "workspace:*"
+  },
+  "license": "MIT",
+  "author": "Leandro Ostera <leandro@ostera.io>",
+  "homepage": "https://alloykit.leostera.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/alloykit.git",
+    "directory": "packages/alloykit-esbuild"
+  },
+  "bugs": {
+    "url": "https://github.com/leostera/alloykit/issues"
+  },
+  "keywords": [
+    "alloykit",
+    "esbuild",
+    "esbuild-plugin",
+    "typescript",
+    "compiler",
+    "aot"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "esbuild": ">=0.20.0"
   }
 }

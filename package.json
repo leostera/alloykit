@@ -19,7 +19,9 @@
     "setup:external": "git submodule update --init --recommend-shallow && (cd tests/external/effetch && pnpm install --frozen-lockfile) && (cd tests/external/effect-local && pnpm install --frozen-lockfile) && (cd tests/external/effect-machine && pnpm install --frozen-lockfile)",
     "test:external": "bun scripts/external-oracle.ts",
     "paper": "cd paper && tectonic capability-guided-effect-lowering.tex",
-    "bench:multi": "bun bench/multi-runtime.ts"
+    "bench:multi": "bun bench/multi-runtime.ts",
+    "release:dry-run": "bun scripts/release.ts --dry-run",
+    "release": "bun scripts/release.ts"
   },
   "devDependencies": {
     "@alloykit/bun": "workspace:*",

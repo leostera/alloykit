@@ -1,7 +1,7 @@
 {
   "name": "@alloykit/hono",
-  "version": "0.0.1",
-  "description": "Bundle-time AOT compiler for Hono: lowers static routes, params, middleware, and Context to a zero-overhead fetch handler",
+  "version": "0.1.0",
+  "description": "Bundle-time router and context compiler for Hono v4/v5 — compiles routes and middleware to straight-line Fetch handlers.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -16,9 +16,38 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
   "dependencies": {
-    "@alloykit/core": "workspace:*"
+    "@alloykit/core": "workspace:*",
+    "typescript": "^5.5.0"
+  },
+  "license": "MIT",
+  "author": "Leandro Ostera <leandro@ostera.io>",
+  "homepage": "https://alloykit.leostera.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/alloykit.git",
+    "directory": "packages/alloykit-hono"
+  },
+  "bugs": {
+    "url": "https://github.com/leostera/alloykit/issues"
+  },
+  "keywords": [
+    "alloykit",
+    "hono",
+    "router",
+    "cloudflare-workers",
+    "edge",
+    "aot"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

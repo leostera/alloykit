@@ -1,7 +1,7 @@
 {
   "name": "@alloykit/drizzle",
-  "version": "0.0.1",
-  "description": "Bundle-time partial evaluator for Drizzle ORM (SQLite/D1 & Postgres): compiles static query chains to constant parameterized SQL, direct driver calls, and monomorphic row hydration",
+  "version": "0.1.0",
+  "description": "Bundle-time SQL compiler for Drizzle ORM (SQLite, Cloudflare D1, bun:sqlite, Postgres).",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -16,9 +16,40 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
   "dependencies": {
-    "@alloykit/core": "workspace:*"
+    "@alloykit/core": "workspace:*",
+    "typescript": "^5.5.0"
+  },
+  "license": "MIT",
+  "author": "Leandro Ostera <leandro@ostera.io>",
+  "homepage": "https://alloykit.leostera.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/alloykit.git",
+    "directory": "packages/alloykit-drizzle"
+  },
+  "bugs": {
+    "url": "https://github.com/leostera/alloykit/issues"
+  },
+  "keywords": [
+    "alloykit",
+    "drizzle",
+    "drizzle-orm",
+    "sqlite",
+    "d1",
+    "postgres",
+    "sql",
+    "aot"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

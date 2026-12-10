@@ -1,7 +1,7 @@
 {
   "name": "@alloykit/xstate",
-  "version": "0.0.1",
-  "description": "Bundle-time AOT statechart-to-flat-FSM compiler for XState v5: lowers static machines to zero-allocation integer-tagged switch transition functions",
+  "version": "0.1.0",
+  "description": "Bundle-time statechart compiler for XState v5 — lowers hierarchical machines to flat integer switch FSMs.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -16,9 +16,38 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
   "dependencies": {
-    "@alloykit/core": "workspace:*"
+    "@alloykit/core": "workspace:*",
+    "typescript": "^5.5.0"
+  },
+  "license": "MIT",
+  "author": "Leandro Ostera <leandro@ostera.io>",
+  "homepage": "https://alloykit.leostera.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/alloykit.git",
+    "directory": "packages/alloykit-xstate"
+  },
+  "bugs": {
+    "url": "https://github.com/leostera/alloykit/issues"
+  },
+  "keywords": [
+    "alloykit",
+    "xstate",
+    "fsm",
+    "statechart",
+    "compiler",
+    "aot"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

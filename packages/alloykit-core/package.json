@@ -1,7 +1,7 @@
 {
   "name": "@alloykit/core",
-  "version": "0.0.1",
-  "description": "Shared AST transform, symbolic evaluation, and codegen core for AlloyKit",
+  "version": "0.1.0",
+  "description": "Core AST slicing, scope analysis, dead-code pruning, and AlloyKitAdapter contract for AlloyKit.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -12,9 +12,37 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
   "dependencies": {
-    "typescript": "^5.9.3"
+    "esbuild": ">=0.20.0 <1.0.0",
+    "typescript": "^5.5.0"
+  },
+  "license": "MIT",
+  "author": "Leandro Ostera <leandro@ostera.io>",
+  "homepage": "https://alloykit.leostera.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/alloykit.git",
+    "directory": "packages/alloykit-core"
+  },
+  "bugs": {
+    "url": "https://github.com/leostera/alloykit/issues"
+  },
+  "keywords": [
+    "alloykit",
+    "typescript",
+    "compiler",
+    "partial-evaluation",
+    "aot"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

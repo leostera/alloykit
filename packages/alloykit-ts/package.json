@@ -1,7 +1,7 @@
 {
   "name": "@alloykit/ts",
-  "version": "0.0.1",
-  "description": "Default general-purpose TypeScript bundle-time optimizer for AlloyKit: comptime staging, pure array pipeline fusion, curried factory specialization, and static object folding",
+  "version": "0.1.0",
+  "description": "Default plain-TypeScript partial evaluator and optimizer for AlloyKit (comptime, deforestation, const lattice, inlining).",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -16,9 +16,38 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
   "dependencies": {
-    "@alloykit/core": "workspace:*"
+    "@alloykit/core": "workspace:*",
+    "typescript": "^5.5.0"
+  },
+  "license": "MIT",
+  "author": "Leandro Ostera <leandro@ostera.io>",
+  "homepage": "https://alloykit.leostera.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/alloykit.git",
+    "directory": "packages/alloykit-ts"
+  },
+  "bugs": {
+    "url": "https://github.com/leostera/alloykit/issues"
+  },
+  "keywords": [
+    "alloykit",
+    "typescript",
+    "optimizer",
+    "comptime",
+    "deforestation",
+    "aot"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }
