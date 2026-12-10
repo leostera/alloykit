@@ -16,6 +16,7 @@
   ],
   "dependencies": {
     "@alloykit/core": "workspace:*",
-    "@alloykit/effect": "workspace:*"
+    "@alloykit/effect": "workspace:*",
+    "@alloykit/hono": "workspace:*"
   }
 }

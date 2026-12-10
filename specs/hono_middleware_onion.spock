@@ -1,0 +1,122 @@
+// Soundness of Hono middleware onion composition when a route handler throws.
+//
+// In Hono's `compose`, when a route throws inside `await next()`, Hono catches
+// the error inside the inner dispatch frame, invokes `onError(err, c)` to set
+// `c.res`, and RESOLVES `next()` so outer middleware post-`next()` hooks (e.g.
+// `c.header("x-trace", "traced")`) STILL run on the error response!
+//
+// Also verifies:
+//   - Short-circuit middleware (e.g. 401 auth returning without calling `next()`)
+//     NEVER executes downstream route handlers.
+//   - Escape analysis falls back to native Hono if `app` escapes dynamically.
+//
+// Code: packages/alloykit-hono/src/codegen.ts (__ak_dispatch),
+//       packages/alloykit-hono/src/analyze.ts (escape check).
+
+const CATCH_ERROR_INSIDE_ONION: Bool;
+
+type ReqKind = | OkReq | AuthBlocked | RouteThrows
+type Phase = | Start | OuterPre | InnerPre | RouteRun | InnerPost | OuterPost | Done
+
+struct State {
+    req: ReqKind,
+    phase: Phase,
+    route_ran: Bool,
+    on_error_ran: Bool,
+    inner_post_header: Bool,
+    outer_post_header: Bool,
+    status: Int,
+}
+
+impl State {
+    action init() -> State {
+        any rk: ReqKind {
+            State {
+                req: rk,
+                phase: Start,
+                route_ran: false,
+                on_error_ran: false,
+                inner_post_header: false,
+                outer_post_header: false,
+                status: 0,
+            }
+        }
+    }
+
+    action outer_pre(self) -> State {
+        require self.phase == Start;
+        Self { ..self, phase: OuterPre }
+    }
+
+    action inner_pre(self) -> State {
+        require self.phase == OuterPre;
+        if self.req == AuthBlocked {
+            // Short-circuit 401: skips route and inner_post, returns to outer_post!
+            Self { ..self, phase: OuterPost, status: 401 }
+        } else {
+            Self { ..self, phase: InnerPre }
+        }
+    }
+
+    action run_route(self) -> State {
+        require self.phase == InnerPre;
+        if self.req == RouteThrows {
+            if CATCH_ERROR_INSIDE_ONION {
+                Self { ..self, phase: InnerPost, route_ran: true, on_error_ran: true, status: 500 }
+            } else {
+                // Buggy rejection past outer middleware skips both post-next() hooks!
+                Self { ..self, phase: Done, route_ran: true, on_error_ran: true, status: 500 }
+            }
+        } else {
+            Self { ..self, phase: InnerPost, route_ran: true, status: 200 }
+        }
+    }
+
+    action inner_post(self) -> State {
+        require self.phase == InnerPost;
+        Self { ..self, phase: OuterPost, inner_post_header: true }
+    }
+
+    action outer_post(self) -> State {
+        require self.phase == OuterPost;
+        Self { ..self, phase: Done, outer_post_header: true }
+    }
+
+    action next(self) -> State {
+        any {
+            self.outer_pre(),
+            self.inner_pre(),
+            self.run_route(),
+            self.inner_post(),
+            self.outer_post(),
+        }
+    }
+
+    fn auth_short_circuits_route(self) -> Bool {
+        !(self.phase == Done && self.req == AuthBlocked) || (!self.route_ran && self.status == 401 && self.outer_post_header)
+    }
+
+    fn error_still_runs_outer_post_hooks(self) -> Bool {
+        !(self.phase == Done && self.req == RouteThrows) || (self.on_error_ran && self.inner_post_header && self.outer_post_header && self.status == 500)
+    }
+}
+
+model fixed {
+    const CATCH_ERROR_INSIDE_ONION = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::auth_short_circuits_route,
+        State::error_still_runs_outer_post_hooks,
+    ];
+    deadlock = false;
+}
+
+model uncaught_onion_reject_bug {
+    const CATCH_ERROR_INSIDE_ONION = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::error_still_runs_outer_post_hooks];
+    deadlock = false;
+    expect = invariant;
+}

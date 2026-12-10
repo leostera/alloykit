@@ -9,12 +9,14 @@
         "@alloykit/core": "workspace:*",
         "@alloykit/effect": "workspace:*",
         "@alloykit/esbuild": "workspace:*",
+        "@alloykit/hono": "workspace:*",
         "@alloykit/vite": "workspace:*",
         "@effect/vitest": "4.2.1",
         "@types/bun": "^1.3.11",
         "effect": "^4.2.1",
         "esbuild": "^0.27.7",
         "fast-check": "^4.6.0",
+        "hono": "^5.0.0",
         "typescript": "^5.9.3",
         "vite": "^8.4.2",
         "vitest": "^5.1.2",
@@ -26,6 +28,7 @@
       "dependencies": {
         "@alloykit/core": "workspace:*",
         "@alloykit/effect": "workspace:*",
+        "@alloykit/hono": "workspace:*",
       },
     },
     "packages/alloykit-core": {
@@ -48,6 +51,14 @@
       "dependencies": {
         "@alloykit/core": "workspace:*",
         "@alloykit/effect": "workspace:*",
+        "@alloykit/hono": "workspace:*",
+      },
+    },
+    "packages/alloykit-hono": {
+      "name": "@alloykit/hono",
+      "version": "0.0.1",
+      "dependencies": {
+        "@alloykit/core": "workspace:*",
       },
     },
     "packages/alloykit-vite": {
@@ -56,6 +67,7 @@
       "dependencies": {
         "@alloykit/core": "workspace:*",
         "@alloykit/effect": "workspace:*",
+        "@alloykit/hono": "workspace:*",
       },
     },
   },
@@ -67,6 +79,8 @@
     "@alloykit/effect": ["@alloykit/effect@workspace:packages/alloykit-effect"],
 
     "@alloykit/esbuild": ["@alloykit/esbuild@workspace:packages/alloykit-esbuild"],
+
+    "@alloykit/hono": ["@alloykit/hono@workspace:packages/alloykit-hono"],
 
     "@alloykit/vite": ["@alloykit/vite@workspace:packages/alloykit-vite"],
 
@@ -203,6 +217,8 @@
     "fdir": ["fdir@6.5.0", "", { "peerDependencies": { "picomatch": "^3 || ^4" }, "optionalPeers": ["picomatch"] }, "sha512-tIbYtZbucOs0BRGqPJkshJUYdL+SDH7dVM8gjy+ERp3WAUjLEFJE+02kanyHtwjWOnwrKYBiwAmM0p4kLJAnXg=="],
 
     "fsevents": ["fsevents@2.3.3", "", { "os": "darwin", "hasInstallScript": true }, "sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw=="],
+
+    "hono": ["hono@5.0.0", "", {}, "sha512-+EP4+PFiq78pifh+iQKBQFkavoP37i+ZAPaV1cVdU+fpBRe25Sp1M2pwZb01Ixt5d3GL5Hndtv9V9pGHgw7hxw=="],
 
     "lightningcss": ["lightningcss@1.33.0", "", { "dependencies": { "detect-libc": "^2.0.3" }, "optionalDependencies": { "lightningcss-android-arm64": "1.33.0", "lightningcss-darwin-arm64": "1.33.0", "lightningcss-darwin-x64": "1.33.0", "lightningcss-freebsd-x64": "1.33.0", "lightningcss-linux-arm-gnueabihf": "1.33.0", "lightningcss-linux-arm64-gnu": "1.33.0", "lightningcss-linux-arm64-musl": "1.33.0", "lightningcss-linux-x64-gnu": "1.33.0", "lightningcss-linux-x64-musl": "1.33.0", "lightningcss-win32-arm64-msvc": "1.33.0", "lightningcss-win32-x64-msvc": "1.33.0" } }, "sha512-WkUDrojuJs0xkgGf2udWxa3yGBRxPtxUkB79i6aCZLRgc7PM8fZe9TosfPDcvEpQZbuFASnHYmRLBLUbmLOIIA=="],
 

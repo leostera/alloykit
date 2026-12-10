@@ -1,0 +1,58 @@
+{
+  "benchmark": "Hono v5.0.0 + Effect v4.2.1 + Schema v4 + ManagedRuntime -> AlloyKit (@alloykit/hono + @alloykit/effect)",
+  "runtime": "Cloudflare workerd (V8)",
+  "parityVerified": true,
+  "zeroEval": true,
+  "honoStripped": true,
+  "effectStripped": true,
+  "bundle": {
+    "nativeMinKb": 385.08,
+    "compiledMinKb": 5.19,
+    "minRatio": 74.2,
+    "nativeGzKb": 129.84,
+    "compiledGzKb": 2.1,
+    "gzRatio": 61.8
+  },
+  "latencyNs": {
+    "staticGetNs": {
+      "native": 2775,
+      "compiled": 2612.5,
+      "speedup": 1.1
+    },
+    "paramGetNs": {
+      "native": 4133.3,
+      "compiled": 2783.3,
+      "speedup": 1.5
+    },
+    "twoParamGetNs": {
+      "native": 3050,
+      "compiled": 2666.7,
+      "speedup": 1.1
+    },
+    "notFoundNs": {
+      "native": 3812.5,
+      "compiled": 2525,
+      "speedup": 1.5
+    },
+    "fusedPostValidNs": {
+      "native": 17600,
+      "compiled": 15100,
+      "speedup": 1.2
+    },
+    "fusedPostRejectNs": {
+      "native": 19500,
+      "compiled": 14700,
+      "speedup": 1.3
+    }
+  },
+  "isolateMemoryAndBoot": {
+    "rssDeltaPerIsoKb": {
+      "native": 6529,
+      "compiled": 10
+    },
+    "coldBootDeltaPerIsoMs": {
+      "native": 0.9,
+      "compiled": 0.1
+    }
+  }
+}

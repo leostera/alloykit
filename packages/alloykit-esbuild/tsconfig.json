@@ -13,6 +13,9 @@
     },
     {
       "path": "../alloykit-effect"
+    },
+    {
+      "path": "../alloykit-hono"
     }
   ]
 }

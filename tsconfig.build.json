@@ -8,6 +8,9 @@
       "path": "packages/alloykit-effect"
     },
     {
+      "path": "packages/alloykit-hono"
+    },
+    {
       "path": "packages/alloykit-esbuild"
     },
     {
