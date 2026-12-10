@@ -69,6 +69,9 @@ const VALIBOT_SPECIFIERS = new Set(["valibot"]);
 const ARKTYPE_SPECIFIERS = new Set(["arktype"]);
 const YUP_SPECIFIERS = new Set(["yup"]);
 const MACRO_SPECIFIERS = new Set(["@alloykit/schema"]);
+const JSON_SCHEMA_SPECIFIERS = new Set(["@valibot/to-json-schema", "zod-to-json-schema"]);
+const HONO_STANDARD_VALIDATOR_SPEC = "@hono/standard-validator";
+const HONO_ZOD_VALIDATOR_SPEC = "@hono/zod-validator";
 
 export function isSchemaLibrarySpecifier(spec: string): boolean {
   return (
@@ -77,7 +80,8 @@ export function isSchemaLibrarySpecifier(spec: string): boolean {
     VALIBOT_SPECIFIERS.has(spec) ||
     ARKTYPE_SPECIFIERS.has(spec) ||
     YUP_SPECIFIERS.has(spec) ||
-    MACRO_SPECIFIERS.has(spec)
+    MACRO_SPECIFIERS.has(spec) ||
+    JSON_SCHEMA_SPECIFIERS.has(spec)
   );
 }
 
@@ -114,9 +118,16 @@ interface CandidateCallSite {
   readonly callNode: ts.CallExpression;
   readonly schemaExpr: ts.Expression;
   readonly argExpr: ts.Expression | null;
-  readonly kind: "macro_compile" | "macro_json" | "macro_stringify" | "auto";
+  readonly kind:
+    | "macro_compile"
+    | "macro_json"
+    | "macro_stringify"
+    | "auto"
+    | "schema_arg"
+    | "json_schema_fold";
   readonly autoStyle?: ParserResultStyle;
   readonly autoMethod?: "parse" | "safeParse" | "is" | "apply" | "standardValidate";
+  readonly requireFrontend?: SchemaFrontendId;
   readonly extractVariant: "default" | "allows" | "cast";
   readonly label: string;
 }
@@ -289,6 +300,39 @@ function collectLibraryDerivedBindings(
   return { allNames, prunableNames, schemaConstNames };
 }
 
+function isExplicitMacroCall(expr: ts.Expression, macroNames: ReadonlySet<string>): boolean {
+  const inner = unwrapParens(expr);
+  return (
+    ts.isCallExpression(inner) &&
+    ts.isIdentifier(inner.expression) &&
+    macroNames.has(inner.expression.text)
+  );
+}
+
+function isPureJsonTree(val: unknown, seen: Set<object>): boolean {
+  if (val === null || typeof val === "string" || typeof val === "boolean") return true;
+  if (typeof val === "number") return Number.isFinite(val);
+  if (typeof val !== "object") return false;
+  if (seen.has(val)) return false;
+  seen.add(val);
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length; i++) {
+      if (!(i in val) || !isPureJsonTree(val[i], seen)) return false;
+    }
+    seen.delete(val);
+    return true;
+  }
+  const proto: unknown = Object.getPrototypeOf(val);
+  if (proto !== Object.prototype && proto !== null) return false;
+  for (const key of Object.keys(val)) {
+    const propVal = (val as Record<string, unknown>)[key];
+    if (propVal === undefined) continue;
+    if (!isPureJsonTree(propVal, seen)) return false;
+  }
+  seen.delete(val);
+  return true;
+}
+
 function isValidationExecutionExpr(expr: ts.Expression, macroNames: ReadonlySet<string>): boolean {
   if (!ts.isCallExpression(expr)) return false;
   if (ts.isIdentifier(expr.expression) && macroNames.has(expr.expression.text)) return true;
@@ -306,7 +350,15 @@ function isValidationExecutionExpr(expr: ts.Expression, macroNames: ReadonlySet<
       m === "isValidSync" ||
       m === "isValid" ||
       m === "cast" ||
-      m === "is"
+      m === "is" ||
+      m === "toJSONSchema" ||
+      m === "toJsonSchema" ||
+      m === "zodToJsonSchema" ||
+      m === "input" ||
+      m === "output" ||
+      m === "query" ||
+      m === "mutation" ||
+      m === "router"
     ) {
       return true;
     }
@@ -663,11 +715,20 @@ function collectCallSites(
 
   const macroMap = new Map<string, "compile" | "compileJson" | "compileStringify">();
   const zodSeeds = new Set<string>();
+  const zodNamespaces = new Set<string>();
+  const zodToJsonSchemaNamed = new Set<string>();
   const valibotNamespaces = new Set<string>();
   const valibotNamedFns = new Map<string, "parse" | "safeParse" | "is">();
   const valibotSeeds = new Set<string>();
   const arkSeeds = new Set<string>();
   const yupSeeds = new Set<string>();
+  const jsonSchemaNamedFns = new Set<string>();
+  const jsonSchemaNamespaces = new Set<string>();
+  const sValidatorFns = new Set<string>();
+  const sValidatorNamespaces = new Set<string>();
+  const zValidatorFns = new Set<string>();
+  const zValidatorNamespaces = new Set<string>();
+  let hasTrpcServer = false;
 
   for (const imp of imports.values()) {
     if (MACRO_SPECIFIERS.has(imp.moduleSpecifier)) {
@@ -676,6 +737,11 @@ function collectCallSites(
       }
     } else if (ZOD_SPECIFIERS.has(imp.moduleSpecifier) || imp.moduleSpecifier.startsWith("zod/")) {
       zodSeeds.add(imp.localName);
+      if (imp.importedName === "*" || imp.importedName === "z" || imp.importedName === "default") {
+        zodNamespaces.add(imp.localName);
+      } else if (imp.importedName === "toJSONSchema") {
+        zodToJsonSchemaNamed.add(imp.localName);
+      }
     } else if (VALIBOT_SPECIFIERS.has(imp.moduleSpecifier)) {
       valibotSeeds.add(imp.localName);
       if (imp.importedName === "*") {
@@ -687,14 +753,43 @@ function collectCallSites(
       arkSeeds.add(imp.localName);
     } else if (YUP_SPECIFIERS.has(imp.moduleSpecifier)) {
       yupSeeds.add(imp.localName);
+    } else if (imp.moduleSpecifier === "@valibot/to-json-schema") {
+      if (imp.importedName === "*") jsonSchemaNamespaces.add(imp.localName);
+      else if (imp.importedName === "toJsonSchema") jsonSchemaNamedFns.add(imp.localName);
+    } else if (imp.moduleSpecifier === "zod-to-json-schema") {
+      if (imp.importedName === "*") jsonSchemaNamespaces.add(imp.localName);
+      else if (imp.importedName === "zodToJsonSchema" || imp.importedName === "default") {
+        jsonSchemaNamedFns.add(imp.localName);
+      }
+    } else if (imp.moduleSpecifier === HONO_STANDARD_VALIDATOR_SPEC) {
+      if (imp.importedName === "*") sValidatorNamespaces.add(imp.localName);
+      else if (imp.importedName === "sValidator") sValidatorFns.add(imp.localName);
+    } else if (imp.moduleSpecifier === HONO_ZOD_VALIDATOR_SPEC) {
+      if (imp.importedName === "*") zValidatorNamespaces.add(imp.localName);
+      else if (imp.importedName === "zValidator") zValidatorFns.add(imp.localName);
+    } else if (imp.moduleSpecifier === "@trpc/server" || imp.moduleSpecifier.startsWith("@trpc/server/")) {
+      hasTrpcServer = true;
     }
   }
 
+  const execStopNames = new Set<string>([
+    ...macroMap.keys(),
+    ...zodToJsonSchemaNamed,
+    ...jsonSchemaNamedFns,
+    ...sValidatorFns,
+    ...zValidatorFns,
+  ]);
   const macroNames = new Set<string>(macroMap.keys());
-  const zodBindings = collectLibraryDerivedBindings(sf, zodSeeds, macroNames);
-  const valibotBindings = collectLibraryDerivedBindings(sf, valibotSeeds, macroNames);
-  const arkBindings = collectLibraryDerivedBindings(sf, arkSeeds, macroNames);
-  const yupBindings = collectLibraryDerivedBindings(sf, yupSeeds, macroNames);
+  const zodBindings = collectLibraryDerivedBindings(sf, zodSeeds, execStopNames);
+  const valibotBindings = collectLibraryDerivedBindings(sf, valibotSeeds, execStopNames);
+  const arkBindings = collectLibraryDerivedBindings(sf, arkSeeds, execStopNames);
+  const yupBindings = collectLibraryDerivedBindings(sf, yupSeeds, execStopNames);
+  const allSchemaNames = new Set<string>([
+    ...zodBindings.allNames,
+    ...valibotBindings.allNames,
+    ...arkBindings.allNames,
+    ...yupBindings.allNames,
+  ]);
 
   // Track ArkType schema consts (not `type`/`scope` imports or function wrappers!)
   const arkSchemaConsts = new Set<string>(arkBindings.schemaConstNames);
@@ -775,6 +870,62 @@ function collectCallSites(
             }
           }
 
+          // 2b. Build-time JSON Schema folding: toJSONSchema(S), toJsonSchema(S), zodToJsonSchema(S)
+          if (
+            !node.questionDotToken &&
+            (zodToJsonSchemaNamed.has(node.expression.text) || jsonSchemaNamedFns.has(node.expression.text)) &&
+            (node.arguments.length === 1 || node.arguments.length === 2) &&
+            !referencesAnyShadowedIdentifier(node, shadowed)
+          ) {
+            sites.push({
+              callNode: node,
+              schemaExpr: node,
+              argExpr: null,
+              kind: "json_schema_fold",
+              extractVariant: "default",
+              label: `jsonSchema:${node.expression.text}`,
+            });
+            return;
+          }
+
+          // 2c. Hono validator bridges: sValidator("json", S, ...) and zValidator("json", S, ...)
+          if (
+            !node.questionDotToken &&
+            node.arguments.length >= 2 &&
+            ts.isStringLiteralLike(node.arguments[0]!)
+          ) {
+            const isSVal = sValidatorFns.has(node.expression.text);
+            const isZVal = zValidatorFns.has(node.expression.text);
+            if (isSVal || isZVal) {
+              const schemaExpr = node.arguments[1]!;
+              const matchesLib = isZVal
+                ? zodSeeds.size > 0 && referencesAnyIdentifier(schemaExpr, zodBindings.allNames)
+                : referencesAnyIdentifier(schemaExpr, allSchemaNames);
+              if (
+                matchesLib &&
+                !referencesAnyShadowedIdentifier(schemaExpr, shadowed) &&
+                !isFunctionOrClassInit(schemaExpr) &&
+                !isExplicitMacroCall(schemaExpr, macroNames)
+              ) {
+                sites.push({
+                  callNode: node,
+                  schemaExpr,
+                  argExpr: null,
+                  kind: "schema_arg",
+                  autoStyle: isZVal ? "zod" : "alloy",
+                  ...(isZVal ? { requireFrontend: "zod" as const } : {}),
+                  extractVariant: "default",
+                  label: isZVal ? "hono.zValidator" : "hono.sValidator",
+                });
+                skipSubtree.add(schemaExpr);
+                for (let ai = 2; ai < node.arguments.length; ai++) {
+                  visit(node.arguments[ai]!, shadowed);
+                }
+                return;
+              }
+            }
+          }
+
           // 3. ArkType direct call: Schema(x)
           if (arkSchemaConsts.has(node.expression.text) && node.arguments.length === 1) {
             const schemaExpr = node.expression;
@@ -798,6 +949,124 @@ function collectCallSites(
         if (ts.isPropertyAccessExpression(node.expression)) {
           const recv = node.expression.expression;
           const method = node.expression.name.text;
+
+          // 4a. Build-time JSON Schema folding: z.toJSONSchema(S, opts?), ns.toJsonSchema(S), ns.zodToJsonSchema(S)
+          if (
+            !node.questionDotToken &&
+            !node.expression.questionDotToken &&
+            ts.isIdentifier(recv) &&
+            !shadowed.has(recv.text) &&
+            (node.arguments.length === 1 || node.arguments.length === 2) &&
+            ((zodNamespaces.has(recv.text) && method === "toJSONSchema") ||
+              (jsonSchemaNamespaces.has(recv.text) && (method === "toJsonSchema" || method === "zodToJsonSchema"))) &&
+            !referencesAnyShadowedIdentifier(node, shadowed)
+          ) {
+            sites.push({
+              callNode: node,
+              schemaExpr: node,
+              argExpr: null,
+              kind: "json_schema_fold",
+              extractVariant: "default",
+              label: `jsonSchema:${recv.text}.${method}`,
+            });
+            return;
+          }
+
+          // 4b. Standard JSON Schema v1: S["~standard"].jsonSchema.input(opts) / .output(opts)
+          if (
+            !node.questionDotToken &&
+            !node.expression.questionDotToken &&
+            (method === "input" || method === "output") &&
+            (node.arguments.length === 0 || node.arguments.length === 1) &&
+            ts.isPropertyAccessExpression(recv) &&
+            recv.name.text === "jsonSchema" &&
+            ts.isElementAccessExpression(recv.expression) &&
+            ts.isStringLiteral(recv.expression.argumentExpression) &&
+            recv.expression.argumentExpression.text === "~standard" &&
+            referencesAnyIdentifier(recv.expression.expression, allSchemaNames) &&
+            !referencesAnyShadowedIdentifier(node, shadowed)
+          ) {
+            sites.push({
+              callNode: node,
+              schemaExpr: node,
+              argExpr: null,
+              kind: "json_schema_fold",
+              extractVariant: "default",
+              label: `standard.jsonSchema.${method}`,
+            });
+            return;
+          }
+
+          // 4c. Namespace Hono validator bridges: sv.sValidator("json", S, ...) / zv.zValidator("json", S, ...)
+          if (
+            !node.questionDotToken &&
+            !node.expression.questionDotToken &&
+            ts.isIdentifier(recv) &&
+            !shadowed.has(recv.text) &&
+            node.arguments.length >= 2 &&
+            ts.isStringLiteralLike(node.arguments[0]!)
+          ) {
+            const isSVal = sValidatorNamespaces.has(recv.text) && method === "sValidator";
+            const isZVal = zValidatorNamespaces.has(recv.text) && method === "zValidator";
+            if (isSVal || isZVal) {
+              const schemaExpr = node.arguments[1]!;
+              const matchesLib = isZVal
+                ? zodSeeds.size > 0 && referencesAnyIdentifier(schemaExpr, zodBindings.allNames)
+                : referencesAnyIdentifier(schemaExpr, allSchemaNames);
+              if (
+                matchesLib &&
+                !referencesAnyShadowedIdentifier(schemaExpr, shadowed) &&
+                !isFunctionOrClassInit(schemaExpr) &&
+                !isExplicitMacroCall(schemaExpr, macroNames)
+              ) {
+                sites.push({
+                  callNode: node,
+                  schemaExpr,
+                  argExpr: null,
+                  kind: "schema_arg",
+                  autoStyle: isZVal ? "zod" : "alloy",
+                  ...(isZVal ? { requireFrontend: "zod" as const } : {}),
+                  extractVariant: "default",
+                  label: isZVal ? "hono.zValidator" : "hono.sValidator",
+                });
+                skipSubtree.add(schemaExpr);
+                for (let ai = 2; ai < node.arguments.length; ai++) {
+                  visit(node.arguments[ai]!, shadowed);
+                }
+                return;
+              }
+            }
+          }
+
+          // 4d. tRPC .input(S) / .output(S) auto-compilation (works with @alloykit/trpc AND native @trpc/server!)
+          if (
+            hasTrpcServer &&
+            !node.questionDotToken &&
+            !node.expression.questionDotToken &&
+            (method === "input" || method === "output") &&
+            node.arguments.length === 1
+          ) {
+            const schemaExpr = node.arguments[0]!;
+            if (
+              referencesAnyIdentifier(schemaExpr, allSchemaNames) &&
+              !referencesAnyShadowedIdentifier(schemaExpr, shadowed) &&
+              !isFunctionOrClassInit(schemaExpr) &&
+              !isExplicitMacroCall(schemaExpr, macroNames)
+            ) {
+              sites.push({
+                callNode: node,
+                schemaExpr,
+                argExpr: null,
+                kind: "schema_arg",
+                extractVariant: "default",
+                label: `trpc.${method}`,
+              });
+              skipSubtree.add(schemaExpr);
+              // Still visit receiver so chained `t.procedure.input(In).output(Out)` compiles both!
+              visit(recv, shadowed);
+              return;
+            }
+          }
 
           // Valibot namespace: v.parse(schema, x), v.safeParse(schema, x), v.is(schema, x)
           if (
@@ -955,7 +1224,8 @@ export async function transformSchemaSource(
     !source.includes("valibot") &&
     !source.includes("arktype") &&
     !source.includes("yup") &&
-    !source.includes("@alloykit/schema")
+    !source.includes("@alloykit/schema") &&
+    !source.includes("to-json-schema")
   ) {
     return null;
   }
@@ -1058,11 +1328,85 @@ export async function transformSchemaSource(
   let compiledSites = 0;
   let fallbackSites = 0;
   let schemaCounter = 0;
+  const jsonStringConsts = new Map<string, string>();
 
   for (const site of sites) {
     const schemaSrc = source.slice(site.schemaExpr.getStart(sf), site.schemaExpr.getEnd());
-    const style: ParserResultStyle = site.kind === "auto" ? (site.autoStyle ?? "alloy") : "alloy";
-    const cacheKey = `${site.kind}\0${style}\0${site.extractVariant}\0${schemaSrc}`;
+
+    // Bridge #3: Build-time static JSON Schema folding (fresh mutable object per call, zero aliasing!)
+    if (site.kind === "json_schema_fold") {
+      try {
+        const outcome = evalOutcomes.get(schemaSrc);
+        if (!outcome || !outcome.ok) {
+          throw outcome && !outcome.ok
+            ? outcome.error
+            : new AlloySchemaCompileError("$", `missing evaluated JSON Schema slice for ${schemaSrc}`);
+        }
+        const val = outcome.value;
+        if (typeof val !== "object" || val === null || Array.isArray(val) || !isPureJsonTree(val, new Set())) {
+          throw new AlloySchemaCompileError("$", "JSON Schema fold result is not a pure JSON object");
+        }
+        const jsonStr = JSON.stringify(val);
+        if (typeof jsonStr !== "string" || jsonStr.length === 0) {
+          throw new AlloySchemaCompileError("$", "JSON Schema fold failed to serialize");
+        }
+        const safeAsObjectLiteral =
+          jsonStr.length <= 2048 &&
+          !jsonStr.includes('"__proto__":') &&
+          !jsonStr.includes("\u2028") &&
+          !jsonStr.includes("\u2029");
+        let replacement: string;
+        if (safeAsObjectLiteral) {
+          // Fresh object literal evaluated on every call -> zero mutation aliasing!
+          replacement = `(${jsonStr})`;
+        } else {
+          // Hoist immutable JSON string once; parse fresh mutable object on every call!
+          let strVar = jsonStringConsts.get(jsonStr);
+          if (strVar === undefined) {
+            strVar = `${basePrefix}J${jsonStringConsts.size}`;
+            jsonStringConsts.set(jsonStr, strVar);
+            helperDecls.push(`const ${strVar} = ${JSON.stringify(jsonStr)};`);
+          }
+          replacement = `JSON.parse(${strVar})`;
+        }
+        edits.push({
+          start: site.callNode.getStart(sf),
+          end: site.callNode.getEnd(),
+          replacement,
+        });
+        compiledSites++;
+        options.onDiagnostic?.({
+          adapter: "schema",
+          filePath,
+          kind: "compiled",
+          site: site.label,
+        });
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        if (onUnsupported === "error") {
+          throw err instanceof AlloySchemaCompileError
+            ? err
+            : new AlloySchemaCompileError("$", reason);
+        }
+        if (onUnsupported === "warn") {
+          console.warn(`[alloykit/schema] fallback at ${filePath} (${site.label}): ${reason}`);
+        }
+        fallbackSites++;
+        options.onDiagnostic?.({
+          adapter: "schema",
+          filePath,
+          kind: "fallback",
+          site: site.label,
+          reason,
+        });
+      }
+      continue;
+    }
+
+    const isAutoLike = site.kind === "auto" || site.kind === "schema_arg";
+    const styleKey: string =
+      site.kind === "auto" || site.kind === "schema_arg" ? (site.autoStyle ?? "auto_fe") : "alloy";
+    const cacheKey = `${site.kind === "schema_arg" ? "auto" : site.kind}\0${styleKey}\0${site.extractVariant}\0${schemaSrc}`;
 
     let parserVar = compiledCache.get(cacheKey);
     if (parserVar === undefined) {
@@ -1075,12 +1419,22 @@ export async function transformSchemaSource(
         }
         const liveSchema = outcome.value;
         const { frontend, ir } = extractAnySchemaIR(liveSchema, site.extractVariant);
-        if (site.kind === "auto" && site.autoStyle && site.autoStyle !== "alloy" && frontend !== site.autoStyle) {
+        if (
+          (site.kind === "auto" && site.autoStyle && site.autoStyle !== "alloy" && frontend !== site.autoStyle) ||
+          (site.requireFrontend && frontend !== site.requireFrontend)
+        ) {
+          const expected = site.requireFrontend ?? site.autoStyle;
           throw new AlloySchemaCompileError(
             "$",
-            `schema frontend mismatch: expected ${site.autoStyle}, got ${frontend}`,
+            `schema frontend mismatch: expected ${expected}, got ${frontend}`,
           );
         }
+        const resolvedStyle: ParserResultStyle =
+          site.kind === "schema_arg"
+            ? (site.autoStyle ?? frontend)
+            : site.kind === "auto"
+              ? (site.autoStyle ?? "alloy")
+              : "alloy";
         const id = schemaCounter++;
         const localPrefix = `${basePrefix}s${id}_`;
         const emitted =
@@ -1090,7 +1444,7 @@ export async function transformSchemaSource(
                 prefix: localPrefix,
                 rtPrefix,
                 kind: site.kind === "macro_json" ? "json" : "parser",
-                resultStyle: style,
+                resultStyle: resolvedStyle,
                 sharedRegistry,
               });
 
@@ -1105,7 +1459,7 @@ export async function transformSchemaSource(
         compiledCache.set(cacheKey, parserVar);
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
-        if (site.kind !== "auto" || onUnsupported === "error") {
+        if (!isAutoLike || onUnsupported === "error") {
           throw err instanceof AlloySchemaCompileError
             ? err
             : new AlloySchemaCompileError("$", reason);
@@ -1147,6 +1501,13 @@ export async function transformSchemaSource(
           replacement: `${parserVar}.${site.autoMethod}`,
         });
       }
+    } else if (site.kind === "schema_arg") {
+      // Ecosystem consumer (tRPC .input/.output, Hono sValidator/zValidator) -> replace ONLY the schema argument!
+      edits.push({
+        start: site.schemaExpr.getStart(sf),
+        end: site.schemaExpr.getEnd(),
+        replacement: parserVar,
+      });
     } else {
       edits.push({
         start: site.callNode.getStart(sf),

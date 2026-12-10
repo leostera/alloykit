@@ -285,11 +285,21 @@ export function _wrapZod(fn: RawFn) {
       if (r === _ERR) throw new AlloySchemaError("$" + _errPath, _errMsg);
       return r;
     },
+    parseAsync(v: unknown) {
+      try {
+        return Promise.resolve(this.parse(v));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    },
     safeParse(v: unknown) {
       const r = fn(v);
       return r === _ERR
         ? { success: false as const, error: _safeError("$" + _errPath, _errMsg) }
         : { success: true as const, data: r };
+    },
+    safeParseAsync(v: unknown) {
+      return Promise.resolve(this.safeParse(v));
     },
     is(v: unknown): boolean {
       return fn(v) !== _ERR;

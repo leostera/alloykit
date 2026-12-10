@@ -1,0 +1,125 @@
+// Dual-semantics soundness of @alloykit/hono validator middleware fusion
+// (`sValidator` / `zValidator` / `vValidator` + `c.req.valid(target)`):
+//
+// Models BOTH concrete native Hono + validator middleware execution (`nat_*`)
+// and AlloyKit's lowered `_validate(target, schema, style, hook?)` (`opt_*`)
+// across malformed JSON, invalid schema payload, valid payload, and custom hook
+// overrides — asserting observational equivalence (`obs_equiv`)!
+//
+// Code: packages/alloykit-hono/src/{analyze,runtime,transform}.ts
+
+const CHECK_MALFORMED_JSON: Bool;
+const RUN_CUSTOM_HOOK: Bool;
+const STORE_VALIDATED_DATA: Bool;
+
+type ReqKind = | MalformedJson | InvalidSchema | ValidPayload | CustomHookOverride
+type Phase = | Start | Done
+
+struct State {
+    req: ReqKind,
+    phase: Phase,
+    nat_status: 0..501,
+    opt_status: 0..501,
+    nat_data: 0..4,
+    opt_data: 0..4,
+    compiled_fired: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any r: ReqKind {
+            State {
+                req: r,
+                phase: Start,
+                nat_status: 0,
+                opt_status: 0,
+                nat_data: 0,
+                opt_data: 0,
+                compiled_fired: false,
+            }
+        }
+    }
+
+    action dispatch(self) -> State {
+        require self.phase == Start;
+        // Concrete native Hono + @hono/*-validator semantics:
+        let ns = if self.req == MalformedJson { 400 }
+            else if self.req == InvalidSchema { 400 }
+            else if self.req == CustomHookOverride { 422 }
+            else { 200 };
+        let nd = if self.req == ValidPayload { 3 } else { 0 };
+
+        // Concrete compiled _validate(target, schema, style, hook?) semantics:
+        let os = if self.req == MalformedJson {
+                if CHECK_MALFORMED_JSON { 400 } else { 500 }
+            } else if self.req == InvalidSchema {
+                400
+            } else if self.req == CustomHookOverride {
+                if RUN_CUSTOM_HOOK { 422 } else { 400 }
+            } else {
+                200
+            };
+        let od = if self.req == ValidPayload {
+                if STORE_VALIDATED_DATA { 3 } else { 0 }
+            } else { 0 };
+
+        Self {
+            ..self,
+            phase: Done,
+            nat_status: ns,
+            opt_status: os,
+            nat_data: nd,
+            opt_data: od,
+            compiled_fired: true,
+        }
+    }
+
+    action next(self) -> State { self.dispatch() }
+
+    fn obs_equiv(self) -> Bool {
+        self.nat_status == self.opt_status && self.nat_data == self.opt_data
+    }
+}
+
+model fixed {
+    const CHECK_MALFORMED_JSON = true;
+    const RUN_CUSTOM_HOOK = true;
+    const STORE_VALIDATED_DATA = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
+    deadlock = false;
+}
+
+model missing_json_400_bug {
+    const CHECK_MALFORMED_JSON = false;
+    const RUN_CUSTOM_HOOK = true;
+    const STORE_VALIDATED_DATA = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
+    deadlock = false;
+    expect = invariant;
+}
+
+model drop_custom_hook_bug {
+    const CHECK_MALFORMED_JSON = true;
+    const RUN_CUSTOM_HOOK = false;
+    const STORE_VALIDATED_DATA = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
+    deadlock = false;
+    expect = invariant;
+}
+
+model forget_add_validated_data_bug {
+    const CHECK_MALFORMED_JSON = true;
+    const RUN_CUSTOM_HOOK = true;
+    const STORE_VALIDATED_DATA = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
+    deadlock = false;
+    expect = invariant;
+}

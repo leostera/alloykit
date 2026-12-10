@@ -4,7 +4,7 @@
 
 import ts from "typescript";
 import { applyTextEdits, pruneDeadCode, type TextEdit } from "@alloykit/core";
-import { analyzeHonoModule, collectHonoImports, isHonoModuleSpecifier } from "./analyze.js";
+import { analyzeHonoModule, collectHonoImports, HONO_VALIDATOR_MODULES, isHonoModuleSpecifier } from "./analyze.js";
 import { emitHonoFetch, type HonoRuntimeRefs } from "./codegen.js";
 import { AlloyHonoUnsupportedError } from "./ir.js";
 
@@ -40,6 +40,7 @@ const RUNTIME_REF_MAP: HonoRuntimeRefs = {
   head: "__ak_h_head",
   HonoCtx: "__ak_h_Ctx",
   makeApp: "__ak_h_makeApp",
+  validate: "__ak_h_validate",
 };
 
 const RUNTIME_EXPORT_NAME: Record<keyof HonoRuntimeRefs, string> = {
@@ -57,6 +58,7 @@ const RUNTIME_EXPORT_NAME: Record<keyof HonoRuntimeRefs, string> = {
   head: "_head",
   HonoCtx: "_HonoCtx",
   makeApp: "_makeApp",
+  validate: "_validate",
 };
 
 export function transformHonoSource(
@@ -178,9 +180,9 @@ export function transformHonoSource(
   const importLine = `import { ${specifiers} } from ${JSON.stringify(runtimeMod)};\n`;
   transformed = `${importLine}${transformed}\n\n${helperDecls.join("\n\n")}\n`;
 
-  // Prune dead `import { Hono } from "hono"` and any inlined private sub-apps!
+  // Prune dead `import { Hono } from "hono"`, lowered `@hono/*-validator` imports, and inlined private sub-apps!
   transformed = pruneDeadCode(transformed, filePath, {
-    prunableModules: matchSpec,
+    prunableModules: (spec) => matchSpec(spec) || HONO_VALIDATOR_MODULES.has(spec),
     prunableBindings,
   });
 

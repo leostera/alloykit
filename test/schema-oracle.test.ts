@@ -1045,7 +1045,8 @@ describe("@alloykit/schema differential oracle", () => {
     const pair = await buildPair(src, { onUnsupported: "error" });
     try {
       assertZeroEval(pair.compiledCode);
-      expect(pair.compiledCode).not.toContain("safeParseAsync");
+      expect(pair.compiledCode).not.toContain("_zod");
+      expect(pair.compiledCode).not.toContain("$ZodError");
       expect(pair.compiledCode).not.toContain("ValiError");
 
       // Verify shared recursive sub-schemas were emitted ONCE (not duplicated per outer schema!)
@@ -1145,6 +1146,231 @@ describe("@alloykit/schema differential oracle", () => {
       }
     } finally {
       await pair.cleanup();
+    }
+  });
+
+  test("Bridge #3: Static JSON Schema folding (z.toJSONSchema + Standard JSON Schema v1) has exact parity, fresh-object mutation safety, clean fallback, and 100% Zod stripping", async () => {
+    const bigFields = Array.from(
+      { length: 45 },
+      (_, i) => `field_${i}: z.string().min(1).max(64).describe("Description for field ${i}")`,
+    ).join(",\n        ");
+    const src = `
+      import { z } from "zod";
+
+      const SmallUser = z.strictObject({
+        id: z.string().min(1),
+        email: z.email(),
+        role: z.enum(["admin", "member"]).default("member"),
+      });
+
+      const BigSchema = z.object({
+        ${bigFields}
+      });
+
+      export function getSmallJsonSchema() {
+        return z.toJSONSchema(SmallUser);
+      }
+
+      export function getDraft7JsonSchema() {
+        return z.toJSONSchema(SmallUser, { target: "draft-07" });
+      }
+
+      export function getStdInputJsonSchema() {
+        return SmallUser["~standard"].jsonSchema.input({ target: "draft-2020-12" });
+      }
+
+      export function getBigJsonSchema() {
+        return z.toJSONSchema(BigSchema);
+      }
+    `;
+
+    const pair = await buildPair(src, { onUnsupported: "error" });
+    try {
+      assertZeroEval(pair.compiledCode);
+      // 100% Zod stripped!
+      expect(pair.compiledCode).not.toContain("_zod");
+      expect(pair.compiledCode).not.toContain("$ZodError");
+      expect(pair.compiledCode).not.toContain("toJSONSchema");
+      // BigSchema (> 2 KB) uses hoisted JSON string + JSON.parse(...) for fresh mutable allocation!
+      expect(pair.compiledCode).toContain("JSON.parse(");
+
+      // Exact bit-for-bit parity vs native Zod v4!
+      expect(pair.compiledMod.getSmallJsonSchema!()).toEqual(pair.nativeMod.getSmallJsonSchema!());
+      expect(pair.compiledMod.getDraft7JsonSchema!()).toEqual(pair.nativeMod.getDraft7JsonSchema!());
+      expect(pair.compiledMod.getStdInputJsonSchema!()).toEqual(pair.nativeMod.getStdInputJsonSchema!());
+      expect(pair.compiledMod.getBigJsonSchema!()).toEqual(pair.nativeMod.getBigJsonSchema!());
+
+      // Mutation-aliasing soundness: mutating one returned schema MUST NOT affect subsequent calls!
+      const s1 = pair.compiledMod.getSmallJsonSchema!() as Record<string, any>;
+      s1.title = "MUTATED_SMALL";
+      s1.properties.id.minLength = 999;
+      const s2 = pair.compiledMod.getSmallJsonSchema!() as Record<string, any>;
+      expect(s2.title).toBeUndefined();
+      expect(s2.properties.id.minLength).toBe(1);
+
+      const b1 = pair.compiledMod.getBigJsonSchema!() as Record<string, any>;
+      b1.title = "MUTATED_BIG";
+      b1.properties.field_0.maxLength = 1;
+      const b2 = pair.compiledMod.getBigJsonSchema!() as Record<string, any>;
+      expect(b2.title).toBeUndefined();
+      expect(b2.properties.field_0.maxLength).toBe(64);
+    } finally {
+      await pair.cleanup();
+    }
+
+    // Dynamic opts / unrepresentable schema (z.date()) MUST fall back cleanly!
+    const fallbackSrc = `
+      import { z } from "zod";
+      const S = z.object({ a: z.string() });
+      const Unrep = z.object({ d: z.date() });
+      export function getStatic() { return z.toJSONSchema(S); }
+      export function getDynamic(target: "draft-07" | "draft-2020-12") { return z.toJSONSchema(S, { target }); }
+      export function getUnrep() { try { return z.toJSONSchema(Unrep); } catch { return "threw"; } }
+    `;
+    const fbPair = await buildPair(fallbackSrc, { onUnsupported: "fallback" });
+    try {
+      expect(fbPair.compiledMod.getStatic!()).toEqual(fbPair.nativeMod.getStatic!());
+      expect(fbPair.compiledMod.getDynamic!("draft-07")).toEqual(fbPair.nativeMod.getDynamic!("draft-07"));
+      expect(fbPair.compiledMod.getUnrep!()).toBe("threw");
+    } finally {
+      await fbPair.cleanup();
+    }
+  });
+
+  test("Bridge #2: tRPC .input/.output and Hono sValidator/zValidator auto-compile schema args with ~standard + safeParseAsync parity and 100% library stripping", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "alloykit-bridge2-"));
+    try {
+      // Minimal faithful shims matching native @trpc/server v11, @hono/standard-validator, and @hono/zod-validator!
+      const trpcShim = join(dir, "trpc-shim.mjs");
+      const sValShim = join(dir, "sval-shim.mjs");
+      const zValShim = join(dir, "zval-shim.mjs");
+      await Promise.all([
+        writeFile(
+          trpcShim,
+          `export const initTRPC = {
+            create() {
+              const makeProc = (inSchema, outSchema) => ({
+                input(s) { return makeProc(s, outSchema); },
+                output(s) { return makeProc(inSchema, s); },
+                query(fn) {
+                  return async (raw) => {
+                    let parsed = raw;
+                    if (inSchema) {
+                      if (typeof inSchema === "function") parsed = inSchema(raw);
+                      else if (inSchema["~standard"]) {
+                        const r = await inSchema["~standard"].validate(raw);
+                        if (r.issues) throw new Error(r.issues[0].message);
+                        parsed = r.value;
+                      } else parsed = inSchema.parse(raw);
+                    }
+                    const out = await fn({ input: parsed });
+                    if (outSchema && outSchema["~standard"]) {
+                      const r = await outSchema["~standard"].validate(out);
+                      if (r.issues) throw new Error(r.issues[0].message);
+                      return r.value;
+                    }
+                    return out;
+                  };
+                },
+              });
+              return { procedure: makeProc(null, null) };
+            },
+          };`,
+        ),
+        writeFile(
+          sValShim,
+          `export function sValidator(target, schema) {
+            return async (val) => {
+              const r = await schema["~standard"].validate(val);
+              return r.issues ? { ok: false, target, message: r.issues[0].message } : { ok: true, target, data: r.value };
+            };
+          }`,
+        ),
+        writeFile(
+          zValShim,
+          `export function zValidator(target, schema) {
+            return async (val) => {
+              const r = await schema.safeParseAsync(val);
+              return r.success ? { ok: true, target, data: r.data } : { ok: false, target };
+            };
+          }`,
+        ),
+      ]);
+
+      const src = `
+        import { initTRPC } from "@trpc/server";
+        import { sValidator } from "@hono/standard-validator";
+        import { zValidator } from "@hono/zod-validator";
+        import { z } from "zod";
+        import * as v from "valibot";
+
+        const t = initTRPC.create();
+        const CreateUserIn = z.strictObject({ name: z.string().trim().min(1), age: z.number().int().min(0) });
+        const CreateUserOut = v.object({ ok: v.boolean(), label: v.string() });
+        const QuerySchema = v.object({ q: v.pipe(v.string(), v.minLength(1)) });
+        const BodyZod = z.object({ count: z.number().int().min(1) });
+
+        export const createUser = t.procedure
+          .input(CreateUserIn)
+          .output(CreateUserOut)
+          .query(({ input }: any) => ({ ok: true, label: input.name + ":" + input.age }));
+
+        export const customFnProc = t.procedure
+          .input((raw: unknown) => ({ custom: raw }))
+          .query(({ input }: any) => input);
+
+        export const honoStd = sValidator("query", QuerySchema);
+        export const honoZod = zValidator("json", BodyZod);
+      `;
+
+      const entry = join(dir, "app.ts");
+      await writeFile(entry, src);
+      const diagnostics: AlloyKitDiagnostic[] = [];
+      const alias = {
+        "@alloykit/schema": SCHEMA_INDEX,
+        "@alloykit/schema/runtime": SCHEMA_RUNTIME,
+        "@trpc/server": trpcShim,
+        "@hono/standard-validator": sValShim,
+        "@hono/zod-validator": zValShim,
+      };
+      const [nativeRes, compiledRes] = await Promise.all([
+        esbuild.build({ entryPoints: [entry], bundle: true, format: "esm", platform: "neutral", mainFields: ["module", "main"], nodePaths: NODE_PATHS, alias, write: false }),
+        esbuild.build({ entryPoints: [entry], bundle: true, format: "esm", platform: "neutral", mainFields: ["module", "main"], nodePaths: NODE_PATHS, alias, plugins: [makeSchemaEsbuildPlugin("error", diagnostics)], write: false }),
+      ]);
+
+      const compiledCode = compiledRes.outputFiles![0]!.text;
+      assertZeroEval(compiledCode);
+      // Both Zod AND Valibot are 100% stripped from the bundle!
+      expect(compiledCode).not.toContain("_zod");
+      expect(compiledCode).not.toContain("ValiError");
+      expect(diagnostics.filter((d) => d.kind === "compiled").length).toBe(4);
+      expect(diagnostics.filter((d) => d.kind === "fallback").length).toBe(0);
+
+      const nOut = join(dir, "native.mjs");
+      const cOut = join(dir, "compiled.mjs");
+      await Promise.all([writeFile(nOut, nativeRes.outputFiles![0]!.text), writeFile(cOut, compiledCode)]);
+      const nativeMod = (await import(pathToFileURL(nOut).href)) as Record<string, (...a: unknown[]) => Promise<unknown>>;
+      const compiledMod = (await import(pathToFileURL(cOut).href)) as Record<string, (...a: unknown[]) => Promise<unknown>>;
+
+      // tRPC chained .input(Zod).output(Valibot) parity!
+      expect(await compiledMod.createUser!({ name: "  Ada  ", age: 30 })).toEqual(
+        await nativeMod.createUser!({ name: "  Ada  ", age: 30 }),
+      );
+      let cErr = false;
+      try { await compiledMod.createUser!({ name: "", age: -1 }); } catch { cErr = true; }
+      expect(cErr).toBe(true);
+      // Custom function validator in .input((raw) => ...) stays untouched!
+      expect(await compiledMod.customFnProc!("hi")).toEqual({ custom: "hi" });
+
+      // Hono sValidator("query", Valibot) via ~standard.validate!
+      expect(await compiledMod.honoStd!({ q: "alloy" })).toEqual(await nativeMod.honoStd!({ q: "alloy" }));
+      expect(((await compiledMod.honoStd!({ q: "" })) as { ok: boolean }).ok).toBe(false);
+
+      // Hono zValidator("json", Zod) via safeParseAsync!
+      expect(await compiledMod.honoZod!({ count: 5 })).toEqual(await nativeMod.honoZod!({ count: 5 }));
+      expect(((await compiledMod.honoZod!({ count: 0 })) as { ok: boolean }).ok).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

@@ -1,0 +1,191 @@
+// Dual-semantics executable model of @alloykit/schema Ecosystem Bridges #2 & #3:
+//   - Bridge #2: Auto-compiling schema arguments in tRPC (.input/.output) and
+//     Hono (sValidator via ~standard.validate, zValidator via safeParseAsync).
+//   - Bridge #3: Build-time static JSON Schema folding (z.toJSONSchema, toJsonSchema,
+//     zodToJsonSchema, S["~standard"].jsonSchema.input/output) with fresh mutable
+//     object allocation per call (zero mutation aliasing).
+//
+// Models BOTH a concrete Native Runtime and a concrete Compiled Runtime executing
+// the same trace of calls + caller mutations, asserting strict observational
+// equivalence (obs_equiv) at every step.
+//
+// Code: packages/alloykit-schema/src/runtime.ts (_wrapZod.safeParseAsync, ~standard),
+//       packages/alloykit-schema/src/transform.ts (schema_arg, json_schema_fold).
+
+const FRESH_OBJECT_PER_CALL: Bool;
+const EXPOSE_SAFE_PARSE_ASYNC: Bool;
+const EXPOSE_STANDARD_V1: Bool;
+const FALLBACK_ON_DYNAMIC: Bool;
+
+type TitleVal = | Orig | Mutated
+type Consumer = | TrpcStandard | HonoZValidator | HonoSValidator | TrpcDynamicFn
+type Payload = | Valid | Invalid
+type Outcome = | Pending | Ok | Err | Crash
+type Step = | Init | Call1Mutate | Call2Read | RunConsumer | Done
+
+struct State {
+    consumer: Consumer,
+    payload: Payload,
+    step: Step,
+    // Concrete native runtime state
+    nat_slot1: TitleVal,
+    nat_slot2: TitleVal,
+    nat_read2: TitleVal,
+    nat_outcome: Outcome,
+    // Concrete compiled runtime state
+    cmp_shared_const: TitleVal,
+    cmp_slot1: TitleVal,
+    cmp_slot2: TitleVal,
+    cmp_read2: TitleVal,
+    cmp_outcome: Outcome,
+}
+
+impl State {
+    action init() -> State {
+        any c: Consumer {
+            any p: Payload {
+                State {
+                    consumer: c,
+                    payload: p,
+                    step: Init,
+                    nat_slot1: Orig,
+                    nat_slot2: Orig,
+                    nat_read2: Orig,
+                    nat_outcome: Pending,
+                    cmp_shared_const: Orig,
+                    cmp_slot1: Orig,
+                    cmp_slot2: Orig,
+                    cmp_read2: Orig,
+                    cmp_outcome: Pending,
+                }
+            }
+        }
+    }
+
+    // Caller mutates the first returned JSON Schema object's title in place.
+    action call1_and_mutate(self) -> State {
+        require self.step == Init;
+        Self {
+            ..self,
+            step: Call1Mutate,
+            nat_slot1: Mutated,
+            cmp_slot1: Mutated,
+            cmp_shared_const: if FRESH_OBJECT_PER_CALL { self.cmp_shared_const } else { Mutated },
+        }
+    }
+
+    // Second call must observe the unmutated original title (zero aliasing).
+    action call2_read(self) -> State {
+        require self.step == Call1Mutate;
+        let cmp_val = if FRESH_OBJECT_PER_CALL { self.cmp_slot2 } else { self.cmp_shared_const };
+        Self {
+            ..self,
+            step: Call2Read,
+            nat_read2: self.nat_slot2,
+            cmp_read2: cmp_val,
+        }
+    }
+
+    // Execute the downstream consumer (~standard.validate, safeParseAsync, or dynamic closure).
+    action run_consumer(self) -> State {
+        require self.step == Call2Read;
+        let nat_out = if self.payload == Valid { Ok } else { Err };
+
+        let cmp_out =
+            if self.consumer == HonoZValidator {
+                if !EXPOSE_SAFE_PARSE_ASYNC { Crash }
+                else if self.payload == Valid { Ok }
+                else { Err }
+            } else if self.consumer == HonoSValidator || self.consumer == TrpcStandard {
+                if !EXPOSE_STANDARD_V1 { Crash }
+                else if self.payload == Valid { Ok }
+                else { Err }
+            } else {
+                // TrpcDynamicFn: custom closure validator that MUST fall back cleanly
+                if !FALLBACK_ON_DYNAMIC { Ok }
+                else if self.payload == Valid { Ok }
+                else { Err }
+            };
+
+        Self {
+            ..self,
+            step: Done,
+            nat_outcome: nat_out,
+            cmp_outcome: cmp_out,
+        }
+    }
+
+    action next(self) -> State {
+        if self.step == Init {
+            self.call1_and_mutate()
+        } else if self.step == Call1Mutate {
+            self.call2_read()
+        } else {
+            self.run_consumer()
+        }
+    }
+
+    // Observational equivalence between Native and Compiled runtimes across all steps
+    fn obs_equiv(self) -> Bool {
+        self.nat_read2 == self.cmp_read2 && self.nat_outcome == self.cmp_outcome
+    }
+}
+
+model fixed {
+    const FRESH_OBJECT_PER_CALL = true;
+    const EXPOSE_SAFE_PARSE_ASYNC = true;
+    const EXPOSE_STANDARD_V1 = true;
+    const FALLBACK_ON_DYNAMIC = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
+    deadlock = false;
+}
+
+model shared_json_schema_const_bug {
+    const FRESH_OBJECT_PER_CALL = false;
+    const EXPOSE_SAFE_PARSE_ASYNC = true;
+    const EXPOSE_STANDARD_V1 = true;
+    const FALLBACK_ON_DYNAMIC = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
+    deadlock = false;
+    expect = invariant;
+}
+
+model missing_safe_parse_async_bug {
+    const FRESH_OBJECT_PER_CALL = true;
+    const EXPOSE_SAFE_PARSE_ASYNC = false;
+    const EXPOSE_STANDARD_V1 = true;
+    const FALLBACK_ON_DYNAMIC = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
+    deadlock = false;
+    expect = invariant;
+}
+
+model missing_standard_v1_bug {
+    const FRESH_OBJECT_PER_CALL = true;
+    const EXPOSE_SAFE_PARSE_ASYNC = true;
+    const EXPOSE_STANDARD_V1 = false;
+    const FALLBACK_ON_DYNAMIC = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
+    deadlock = false;
+    expect = invariant;
+}
+
+model rewrite_dynamic_consumer_schema_bug {
+    const FRESH_OBJECT_PER_CALL = true;
+    const EXPOSE_SAFE_PARSE_ASYNC = true;
+    const EXPOSE_STANDARD_V1 = true;
+    const FALLBACK_ON_DYNAMIC = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::obs_equiv];
+    deadlock = false;
+    expect = invariant;
+}

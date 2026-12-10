@@ -46,9 +46,19 @@ function getStringLiteral(node: ts.Expression | undefined): string | null {
   return null;
 }
 
+export const HONO_VALIDATOR_MODULES = new Map<string, { readonly fnName: string; readonly style: "standard" | "zod" | "valibot" }>([
+  ["@hono/standard-validator", { fnName: "sValidator", style: "standard" }],
+  ["@hono/zod-validator", { fnName: "zValidator", style: "zod" }],
+  ["@hono/valibot-validator", { fnName: "vValidator", style: "valibot" }],
+]);
+
+const VALIDATOR_TARGETS = new Set(["json", "query", "param", "header", "form"]);
+
 export interface HonoImportInfo {
   /** Local identifier names bound to Hono class constructor. */
   readonly honoClassNames: Set<string>;
+  /** Local identifier names bound to @hono/*-validator helpers -> style. */
+  readonly validatorHelpers: Map<string, "standard" | "zod" | "valibot">;
 }
 
 export function collectHonoImports(
@@ -56,22 +66,69 @@ export function collectHonoImports(
   isHonoSpec: (spec: string) => boolean = isHonoModuleSpecifier,
 ): HonoImportInfo {
   const honoClassNames = new Set<string>();
+  const validatorHelpers = new Map<string, "standard" | "zod" | "valibot">();
   for (const stmt of sf.statements) {
     if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
-    if (!isHonoSpec(stmt.moduleSpecifier.text)) continue;
+    const spec = stmt.moduleSpecifier.text;
     const clause = stmt.importClause;
     if (!clause || clause.isTypeOnly) continue;
-    if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+    if (isHonoSpec(spec)) {
+      if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+        for (const el of clause.namedBindings.elements) {
+          if (el.isTypeOnly) continue;
+          const orig = el.propertyName ? el.propertyName.text : el.name.text;
+          if (orig === "Hono" || orig === "HonoBase") {
+            honoClassNames.add(el.name.text);
+          }
+        }
+      }
+      continue;
+    }
+    const vSpec = HONO_VALIDATOR_MODULES.get(spec);
+    if (vSpec && clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
       for (const el of clause.namedBindings.elements) {
         if (el.isTypeOnly) continue;
         const orig = el.propertyName ? el.propertyName.text : el.name.text;
-        if (orig === "Hono" || orig === "HonoBase") {
-          honoClassNames.add(el.name.text);
+        if (orig === vSpec.fnName) {
+          validatorHelpers.set(el.name.text, vSpec.style);
         }
       }
     }
   }
-  return { honoClassNames };
+  return { honoClassNames, validatorHelpers };
+}
+
+function tryLowerValidatorHandler(
+  expr: ts.Expression,
+  sf: ts.SourceFile,
+  source: string,
+  imports: HonoImportInfo,
+  rt: HonoRuntimeRefs,
+  extraUsedRuntime: Set<keyof HonoRuntimeRefs>,
+): CompiledHandlerIR | null {
+  if (imports.validatorHelpers.size === 0) return null;
+  const u = unwrapParens(expr);
+  if (!ts.isCallExpression(u) || !ts.isIdentifier(u.expression)) return null;
+  const style = imports.validatorHelpers.get(u.expression.text);
+  if (!style) return null;
+  if (u.arguments.length < 2 || u.arguments.length > 3) return null;
+  const target = getStringLiteral(u.arguments[0]);
+  if (!target || !VALIDATOR_TARGETS.has(target)) return null;
+  const schemaSrc = source.slice(u.arguments[1]!.getStart(sf), u.arguments[1]!.getEnd());
+  const hookSrc = u.arguments[2] ? source.slice(u.arguments[2].getStart(sf), u.arguments[2].getEnd()) : null;
+  extraUsedRuntime.add("validate");
+  const callSrc = hookSrc
+    ? `${rt.validate}(${JSON.stringify(target)}, ${schemaSrc}, ${JSON.stringify(style)}, ${hookSrc})`
+    : `${rt.validate}(${JSON.stringify(target)}, ${schemaSrc}, ${JSON.stringify(style)})`;
+  return {
+    rawFnSource: callSrc,
+    scalarIsAsync: false,
+    scalarUsesQuery: false,
+    scalarUsesEnv: false,
+    scalarUsesExecCtx: false,
+    needsFullCtx: true,
+    usesNext: true,
+  };
 }
 
 /**
@@ -537,13 +594,25 @@ function analyzeScopeStatements(
         return;
       }
       const parsed = parseHonoPath(rawPath);
-      const handlers = handlerArgs.map((h) => {
-        const srcText = source.slice(h.getStart(sf), h.getEnd());
-        if (/\.parseBody\s*\(|\.valid\s*\(|\.addValidatedData\s*\(/.test(srcText)) {
-          throw new AlloyHonoUnsupportedError("Handler uses parseBody/valid (falls back to native Hono)");
+      let hasLoweredValidator = false;
+      const loweredHandlers: CompiledHandlerIR[] = [];
+      for (const h of handlerArgs) {
+        const vLowered = tryLowerValidatorHandler(h, sf, source, imports, rt, app.usedRuntime);
+        if (vLowered) {
+          hasLoweredValidator = true;
+          loweredHandlers.push(vLowered);
+          continue;
         }
-        return analyzeHandler(h, sf, source, rt, app.usedRuntime);
-      });
+        const srcText = source.slice(h.getStart(sf), h.getEnd());
+        if (/\.parseBody\s*\(|\.addValidatedData\s*\(/.test(srcText)) {
+          throw new AlloyHonoUnsupportedError("Handler uses parseBody/addValidatedData (falls back to native Hono)");
+        }
+        if (!hasLoweredValidator && /\.valid\s*\(/.test(srcText)) {
+          throw new AlloyHonoUnsupportedError("Handler uses c.req.valid() without lowered validator (falls back to native Hono)");
+        }
+        loweredHandlers.push(analyzeHandler(h, sf, source, rt, app.usedRuntime));
+      }
+      const handlers = loweredHandlers;
       app.entries.push({ kind: "route", methods: [mappedMethod], path: parsed, handlers, stmtIdx });
       return;
     }

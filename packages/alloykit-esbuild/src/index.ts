@@ -61,6 +61,8 @@ export interface AlloyKitEsbuildOptions extends EffectTransformOptions {
   readonly hono?: boolean;
   /** General-purpose TypeScript optimizations (default: true). */
   readonly ts?: boolean;
+  /** Extra module resolution paths forwarded to build-time schema evaluation. */
+  readonly nodePaths?: ReadonlyArray<string>;
   /** Additional custom AlloyKit adapters to run in the pipeline. */
   readonly adapters?: ReadonlyArray<AlloyKitAdapter>;
 }
@@ -103,9 +105,11 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
 
         // 2. Standalone Schema (Zod / Valibot / ArkType / Yup)
         if (options.schema !== false) {
+          const nodePaths = options.nodePaths ?? build.initialOptions.nodePaths;
           const schemaRes = await transformSchemaSource(current, args.path, {
             ...baseOpts,
             ...(options.schemaRuntimeModule ? { runtimeModule: options.schemaRuntimeModule } : {}),
+            ...(nodePaths ? { nodePaths } : {}),
           });
           if (schemaRes) { current = schemaRes.code; changed = true; }
         }

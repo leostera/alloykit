@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -318,6 +318,258 @@ describe("@alloykit/hono differential oracle", () => {
       expect(pair.compiledCode.length).toBeLessThan(pair.nativeCode.length / 20);
     } finally {
       await pair.cleanup();
+    }
+  });
+
+  test("Validator middleware fusion: sValidator / zValidator / vValidator + c.req.valid() + custom hook strips hono & @hono/*-validator 100%", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "alloykit-hono-val-"));
+    try {
+      const src = `
+        import { Hono } from "hono";
+        import { sValidator } from "@hono/standard-validator";
+        import { zValidator } from "@hono/zod-validator";
+
+        const BodyStd = {
+          "~standard": {
+            version: 1 as const,
+            vendor: "test",
+            validate(v: unknown) {
+              if (typeof v !== "object" || v === null) return { issues: [{ message: "expected object" }] };
+              const o = v as Record<string, unknown>;
+              if (typeof o.name !== "string" || o.name.length < 1) return { issues: [{ message: "bad name", path: ["name"] }] };
+              return { value: { name: o.name.toUpperCase() } };
+            },
+          },
+        };
+
+        const QueryStd = {
+          "~standard": {
+            version: 1 as const,
+            vendor: "test",
+            validate(v: unknown) {
+              const o = v as Record<string, string>;
+              if (!o.q) return { issues: [{ message: "missing q" }] };
+              return { value: { q: o.q } };
+            },
+          },
+        };
+
+        const app = new Hono();
+        app.post("/users", sValidator("json", BodyStd), (c) => {
+          const data = c.req.valid("json");
+          return c.json({ created: data.name }, 201);
+        });
+        app.post(
+          "/hooked",
+          zValidator("json", BodyStd, (res, c) => {
+            if (!res.success) return c.json({ custom: true }, 422);
+          }),
+          (c) => c.json({ ok: c.req.valid("json") }),
+        );
+        app.get("/search", sValidator("query", QueryStd), (c) => {
+          return c.json({ query: c.req.valid("query").q });
+        });
+        export default app;
+      `;
+
+      const entry = join(dir, "app.ts");
+      await writeFile(entry, src, "utf8");
+      const compiledOut = join(dir, "compiled.mjs");
+
+      await esbuild.build({
+        entryPoints: [entry],
+        bundle: true,
+        format: "esm",
+        platform: "neutral",
+        outfile: compiledOut,
+        nodePaths: [join(process.cwd(), "node_modules")],
+        plugins: [
+          alloykitEsbuild({
+            honoRuntimeModule: resolve(process.cwd(), "packages/alloykit-hono/dist/runtime.js"),
+            ts: false,
+          }),
+        ],
+      });
+
+      const compiledCode = await readFile(compiledOut, "utf8");
+      assertHonoStrippedAndSafe(compiledCode);
+      expect(compiledCode).not.toContain("@hono/standard-validator");
+      expect(compiledCode).not.toContain("@hono/zod-validator");
+
+      const mod = (await import(pathToFileURL(compiledOut).href)) as { default: HonoApp };
+      const app = mod.default;
+
+      // 1. Valid JSON -> transformed via ~standard + returned via c.req.valid("json")
+      const r1 = await app.fetch(new Request("http://localhost/users", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "ada" }),
+      }));
+      expect(r1.status).toBe(201);
+      expect(await r1.json()).toEqual({ created: "ADA" });
+
+      // 2. Invalid schema payload -> 400
+      const r2 = await app.fetch(new Request("http://localhost/users", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "" }),
+      }));
+      expect(r2.status).toBe(400);
+
+      // 3. Malformed JSON -> 400
+      const r3 = await app.fetch(new Request("http://localhost/users", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{bad json",
+      }));
+      expect(r3.status).toBe(400);
+
+      // 4. Custom hook -> 422 override
+      const r4 = await app.fetch(new Request("http://localhost/hooked", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "" }),
+      }));
+      expect(r4.status).toBe(422);
+      expect(await r4.json()).toEqual({ custom: true });
+
+      // 5. Query target -> c.req.valid("query")
+      const r5 = await app.fetch(new Request("http://localhost/search?q=alloy"));
+      expect(r5.status).toBe(200);
+      expect(await r5.json()).toEqual({ query: "alloy" });
+
+      const r6 = await app.fetch(new Request("http://localhost/search"));
+      expect(r6.status).toBe(400);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("3-Way Fusion: Hono ⋈ zValidator/sValidator ⋈ Zod v4 AND tRPC ⋈ Zod v4 strip ALL runtimes 100%", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "alloykit-3way-fusion-"));
+    try {
+      const schemaNodeModules = join(process.cwd(), ".cache/upstream/schema/node_modules");
+      const trpcNodeModules = join(process.cwd(), ".cache/upstream/trpc/node_modules");
+
+      // 1) Hono + zValidator + sValidator + Zod v4
+      const honoSrc = `
+        import { Hono } from "hono";
+        import { z } from "zod";
+        import { zValidator } from "@hono/zod-validator";
+        import { sValidator } from "@hono/standard-validator";
+
+        const CreateUser = z.object({ name: z.string().min(2), age: z.number().int().min(18) });
+        const SearchQuery = z.object({ q: z.string().min(1) });
+
+        const app = new Hono();
+        app.post("/users", zValidator("json", CreateUser), (c) => {
+          const u = c.req.valid("json");
+          return c.json({ ok: true, name: u.name, age: u.age }, 201);
+        });
+        app.get("/find", sValidator("query", SearchQuery), (c) => {
+          return c.json({ found: c.req.valid("query").q });
+        });
+        export default app;
+      `;
+      const honoEntry = join(dir, "hono-zod.ts");
+      const honoOut = join(dir, "hono-zod.mjs");
+      await writeFile(honoEntry, honoSrc, "utf8");
+      await esbuild.build({
+        entryPoints: [honoEntry],
+        bundle: true,
+        format: "esm",
+        platform: "neutral",
+        outfile: honoOut,
+        nodePaths: [schemaNodeModules, join(process.cwd(), "node_modules")],
+        plugins: [
+          alloykitEsbuild({
+            honoRuntimeModule: resolve(process.cwd(), "packages/alloykit-hono/dist/runtime.js"),
+            schemaRuntimeModule: resolve(process.cwd(), "packages/alloykit-schema/dist/runtime.js"),
+            nodePaths: [schemaNodeModules, join(process.cwd(), "node_modules")],
+          }),
+        ],
+      });
+      const honoCode = await readFile(honoOut, "utf8");
+      assertHonoStrippedAndSafe(honoCode);
+      expect(honoCode).not.toContain("ZodObject");
+      expect(honoCode).not.toContain("@hono/zod-validator");
+      expect(honoCode).not.toContain("@hono/standard-validator");
+
+      const hApp = ((await import(pathToFileURL(honoOut).href)) as { default: HonoApp }).default;
+      const hr1 = await hApp.fetch(new Request("http://localhost/users", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "Ada", age: 36 }),
+      }));
+      expect(hr1.status).toBe(201);
+      expect(await hr1.json()).toEqual({ ok: true, name: "Ada", age: 36 });
+      const hr2 = await hApp.fetch(new Request("http://localhost/users", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "A", age: 12 }),
+      }));
+      expect(hr2.status).toBe(400);
+      const hr3 = await hApp.fetch(new Request("http://localhost/find?q=ts"));
+      expect(hr3.status).toBe(200);
+      expect(await hr3.json()).toEqual({ found: "ts" });
+
+      // 2) tRPC v11 + Zod v4 (.input + .output) -> BOTH @trpc/server AND zod stripped 100%!
+      const trpcSrc = `
+        import { initTRPC } from "@trpc/server";
+        import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
+        import { z } from "zod";
+
+        const t = initTRPC.create();
+        const GreetIn = z.object({ name: z.string().min(1) });
+        const GreetOut = z.object({ greeting: z.string() });
+
+        const appRouter = t.router({
+          greet: t.procedure
+            .input(GreetIn)
+            .output(GreetOut)
+            .query(({ input }) => ({ greeting: "Hello " + input.name })),
+        });
+
+        export function handle(req: Request) {
+          return fetchRequestHandler({
+            endpoint: "/trpc",
+            req,
+            router: appRouter,
+            createContext: () => ({}),
+          });
+        }
+      `;
+      const trpcEntry = join(dir, "trpc-zod.ts");
+      const trpcOut = join(dir, "trpc-zod.mjs");
+      await writeFile(trpcEntry, trpcSrc, "utf8");
+      await esbuild.build({
+        entryPoints: [trpcEntry],
+        bundle: true,
+        format: "esm",
+        platform: "neutral",
+        outfile: trpcOut,
+        nodePaths: [schemaNodeModules, trpcNodeModules, join(process.cwd(), "node_modules")],
+        plugins: [
+          alloykitEsbuild({
+            trpcRuntimeModule: resolve(process.cwd(), "packages/alloykit-trpc/dist/runtime.js"),
+            schemaRuntimeModule: resolve(process.cwd(), "packages/alloykit-schema/dist/runtime.js"),
+            nodePaths: [schemaNodeModules, trpcNodeModules, join(process.cwd(), "node_modules")],
+          }),
+        ],
+      });
+      const trpcCode = await readFile(trpcOut, "utf8");
+      expect(trpcCode).not.toContain("ZodObject");
+      expect(trpcCode).not.toContain("initTRPC");
+      expect(trpcCode).not.toContain("new Function");
+
+      const tMod = (await import(pathToFileURL(trpcOut).href)) as { handle: (r: Request) => Promise<Response> };
+      const tr1 = await tMod.handle(new Request("http://localhost/trpc/greet?input=" + encodeURIComponent(JSON.stringify({ name: "Leo" }))));
+      expect(tr1.status).toBe(200);
+      expect(await tr1.json()).toEqual({ result: { data: { greeting: "Hello Leo" } } });
+      const tr2 = await tMod.handle(new Request("http://localhost/trpc/greet?input=" + encodeURIComponent(JSON.stringify({ name: "" }))));
+      expect(tr2.status).toBe(400);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

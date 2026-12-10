@@ -21,6 +21,7 @@ export interface HonoRuntimeRefs {
   readonly head: string;
   readonly HonoCtx: string;
   readonly makeApp: string;
+  readonly validate: string;
 }
 
 export interface EmitHonoResult {

@@ -244,6 +244,8 @@ export class _HonoCtx {
     blob: () => Promise<Blob>;
     formData: () => Promise<FormData>;
     parseBody: () => Promise<Record<string, unknown>>;
+    valid: (target: string) => unknown;
+    addValidatedData: (target: string, data: unknown) => void;
   };
   readonly env: unknown;
   readonly executionCtx: unknown;
@@ -253,6 +255,7 @@ export class _HonoCtx {
   private _res: Response | undefined = undefined;
   private _finalized = false;
   private _vars: Map<string, unknown> | null = null;
+  private _valid: Record<string, unknown> | null = null;
   private _notFoundFn: ((c: _HonoCtx) => Response | Promise<Response>) | undefined;
   private _renderer: (content: string, ...args: unknown[]) => Response | Promise<Response>;
   _params: Record<string, string>;
@@ -306,6 +309,11 @@ export class _HonoCtx {
           return out;
         }
         return {};
+      },
+      valid: (target: string) => (self._valid ? self._valid[target] : undefined),
+      addValidatedData: (target: string, data: unknown) => {
+        if (!self._valid) self._valid = Object.create(null) as Record<string, unknown>;
+        self._valid[target] = data;
       },
     };
     this.var = new Proxy(
@@ -496,6 +504,79 @@ export interface CompiledHonoApp {
 }
 
 /** Wrap a compiled fetch handler with Hono-compatible `.fetch` and `.request`. */
+/**
+ * Zero-dependency inline validator middleware replacing @hono/standard-validator,
+ * @hono/zod-validator, and @hono/valibot-validator. Accepts any Standard Schema v1
+ * (~standard) object (including @alloykit/schema compiled parsers) or safeParse schema.
+ */
+export function _validate(
+  target: "json" | "query" | "param" | "header" | "form",
+  schema: unknown,
+  style: "standard" | "zod" | "valibot",
+  hook?: (result: Record<string, unknown>, c: _HonoCtx) => unknown,
+): (c: _HonoCtx, next: () => Promise<void>) => Promise<Response | void> {
+  return async (c: _HonoCtx, next: () => Promise<void>) => {
+    let raw: unknown;
+    if (target === "json") {
+      try {
+        raw = await c.req.json();
+      } catch {
+        return c.text("Malformed JSON in request body", 400);
+      }
+    } else if (target === "query") {
+      raw = c.req.query();
+    } else if (target === "param") {
+      raw = c.req.param();
+    } else if (target === "header") {
+      raw = c.req.header();
+    } else {
+      raw = await c.req.parseBody();
+    }
+
+    let result: Record<string, unknown>;
+    const std =
+      (typeof schema === "object" || typeof schema === "function") && schema !== null
+        ? (Reflect.get(schema, "~standard") as { version?: number; validate?: (v: unknown) => unknown } | undefined)
+        : undefined;
+
+    if (std && std.version === 1 && typeof std.validate === "function") {
+      const out = (await std.validate(raw)) as { value?: unknown; issues?: ReadonlyArray<unknown> };
+      if (out && out.issues) {
+        result =
+          style === "zod"
+            ? { success: false, error: { issues: out.issues }, data: raw, target }
+            : style === "valibot"
+              ? { typed: false, success: false, output: raw, issues: out.issues, target }
+              : { success: false, error: out.issues, data: raw, target };
+      } else {
+        const val = out ? out.value : undefined;
+        result =
+          style === "valibot"
+            ? { typed: true, success: true, output: val, issues: undefined, data: val, target }
+            : { success: true, data: val, target };
+      }
+    } else if (typeof schema === "object" && schema !== null && typeof Reflect.get(schema, "safeParse") === "function") {
+      const sp = Reflect.apply(Reflect.get(schema, "safeParse") as (...a: unknown[]) => unknown, schema, [raw]) as Record<string, unknown>;
+      result = { ...sp, target };
+    } else {
+      throw new Error("Unsupported validator schema in @alloykit/hono");
+    }
+
+    if (hook) {
+      const hr = await hook(result, c);
+      if (hr instanceof Response) return hr;
+    }
+
+    if (!result.success) {
+      return c.json(result, 400);
+    }
+
+    const validData = "data" in result ? result.data : result.output;
+    c.req.addValidatedData(target, validData);
+    await next();
+  };
+}
+
 export function _makeApp(
   fetchFn: (req: Request, env?: unknown, executionCtx?: unknown) => Response | Promise<Response>,
 ): CompiledHonoApp {
