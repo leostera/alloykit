@@ -67,6 +67,22 @@ export function makeRequestMeta(id: string) {
     ...DEFAULTS,
   };
 }
+
+export function healthJson() {
+  return JSON.stringify({ ok: true, host: CONFIG.host, version: CONFIG.version });
+}
+
+export function statusLookup(code: number) {
+  return new Map([[200, "OK"], [201, "Created"], [400, "Bad Request"], [404, "Not Found"], [500, "Error"]]).get(code);
+}
+
+export function roleScore(role: string) {
+  return ({ admin: 100, editor: 50, member: 20, guest: 5 } as Record<string, number>)[role];
+}
+
+export function sumReduce(nums: number[]) {
+  return nums.reduce((acc, x) => acc + x, 0);
+}
 `;
 
 function bench(name: string, fn: () => unknown, iters = 200_000): number {
@@ -116,6 +132,7 @@ async function main() {
   const nMod = await import(pathToFileURL(nOut).href);
   const cMod = await import(pathToFileURL(cOut).href);
 
+  const nums50 = Array.from({ length: 50 }, (_, i) => i + 1);
   const items = Array.from({ length: 50 }, (_, i) => ({
     id: `item-${i}`,
     price: (i % 15) + 1,
@@ -129,6 +146,10 @@ async function main() {
     ["buildMapById (50 items, new Map(filter->map))", bench("n", () => nMod.buildMapById(items), 50_000), bench("c", () => cMod.buildMapById(items), 50_000)],
     ["guardRequest (includes + Set.has + RegExp + dead-if)", bench("n", () => nMod.guardRequest("POST", "gb", "editor", "order-42"), 300_000), bench("c", () => cMod.guardRequest("POST", "gb", "editor", "order-42"), 300_000)],
     ["makeRequestMeta (template fold + spread scalarize)", bench("n", () => nMod.makeRequestMeta("ord_99"), 400_000), bench("c", () => cMod.makeRequestMeta("ord_99"), 400_000)],
+    ["healthJson (static JSON.stringify folding)", bench("n", () => nMod.healthJson(), 300_000), bench("c", () => cMod.healthJson(), 300_000)],
+    ["statusLookup (static new Map().get unrolling)", bench("n", () => nMod.statusLookup(404), 200_000), bench("c", () => cMod.statusLookup(404), 200_000)],
+    ["roleScore (static inline lookup obj hoisting)", bench("n", () => nMod.roleScore("member"), 300_000), bench("c", () => cMod.roleScore("member"), 300_000)],
+    ["sumReduce (50 items, single-stage .reduce)", bench("n", () => nMod.sumReduce(nums50), 200_000), bench("c", () => cMod.sumReduce(nums50), 200_000)],
   ];
 
   console.log("\n=== @alloykit/ts Plain-TypeScript Benchmark (zero Effect, zero Hono) ===");

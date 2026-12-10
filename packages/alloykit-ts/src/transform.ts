@@ -38,6 +38,7 @@ import {
   AlloyTsUnsupportedError,
   emitFusedPipeline,
   emitStaticIncludesUnroll,
+  emitStaticMapGetUnroll,
   serializeComptimeValue,
   type ArrayPipelineIR,
   type PipelineStage,
@@ -46,6 +47,7 @@ import {
 import {
   collectImmutableConsts,
   evalStaticExpr,
+  isFlatPrimitiveContainer,
   staticConstToLiteral,
   type StaticConstValue,
 } from "./const-eval.js";
@@ -207,6 +209,15 @@ function isStaticallyPureExpr(node: ts.Node): boolean {
       if (ts.isIdentifier(recv) && recv.text === "Number" && PURE_NUMBER_METHODS.has(m)) return true;
       if (PURE_STRING_OR_ARRAY_METHODS.has(m) && isStaticallyPureExpr(recv)) return true;
       return false;
+    }
+    // Pure primitive casts: Number(x), String(x), Boolean(x)
+    if (
+      ts.isIdentifier(node.expression) &&
+      (node.expression.text === "Number" || node.expression.text === "String" || node.expression.text === "Boolean") &&
+      node.arguments.length === 1 &&
+      isStaticallyPureExpr(node.arguments[0]!)
+    ) {
+      return true;
     }
     // Pure single-expression IIFE: ((p1, p2) => pureBody)(pureArg1, pureArg2)
     const callee = unwrapParens(node.expression);
@@ -497,10 +508,13 @@ function matchArrayPipeline(
     return null;
   }
 
+  if (ts.isIdentifier(unwrapParens(cur)) && (unwrapParens(cur) as ts.Identifier).text.startsWith("__ak_a")) {
+    return null;
+  }
   const recvStart = cur.getStart(sf);
   const recvEnd = cur.getEnd();
   const receiverExpr = source.slice(recvStart, recvEnd);
-  const receiverIsKnownArray = ts.isArrayLiteralExpression(unwrapParens(cur));
+  const receiverIsKnownArray = isGuaranteedArrayExpr(cur);
   const callEnd = call.getEnd();
   const coreFallback = `__AK_RECV__${source.slice(recvEnd, callEnd)}`;
   const originalExpr = outerWrapExpr ? `${outerWrapExpr.prefix}${coreFallback}${outerWrapExpr.suffix}` : coreFallback;
@@ -598,6 +612,7 @@ interface PureCurriedFactory {
   readonly name: string;
   readonly outerParams: ReadonlyArray<string>;
   readonly innerFn: ts.ArrowFunction | ts.FunctionExpression;
+  readonly freeVars: ReadonlySet<string>;
 }
 
 interface PureInlineHelper {
@@ -605,6 +620,22 @@ interface PureInlineHelper {
   readonly params: ReadonlyArray<string>;
   readonly bodyExpr: ts.Expression;
   readonly paramUses: ReadonlyMap<string, number>;
+  readonly freeVars: ReadonlySet<string>;
+}
+
+function collectFreeVars(node: ts.Node, bound: ReadonlySet<string>): Set<string> {
+  const free = new Set<string>();
+  const walk = (n: ts.Node, localBound: ReadonlySet<string>): void => {
+    if (ts.isTypeNode(n)) return;
+    const next = ts.isFunctionLike(n) || ts.isBlock(n) ? extendShadowedScope(n, localBound) : localBound;
+    if (ts.isIdentifier(n) && isValueIdentifierReference(n) && !localBound.has(n.text)) {
+      free.add(n.text);
+      return;
+    }
+    ts.forEachChild(n, (c) => walk(c, next));
+  };
+  walk(node, bound);
+  return free;
 }
 
 /**
@@ -632,7 +663,8 @@ function collectPureHelpers(sf: ts.SourceFile, source: string): {
       if (ts.isArrowFunction(body) || ts.isFunctionExpression(body)) {
         const innerShadow = extendShadowedScope(body, new Set());
         if (!params.some((p) => innerShadow.has(p))) {
-          factories.set(name, { name, outerParams: params, innerFn: body });
+          const freeVars = collectFreeVars(body, new Set([...params, ...innerShadow]));
+          factories.set(name, { name, outerParams: params, innerFn: body, freeVars });
           return;
         }
       }
@@ -661,6 +693,7 @@ function collectPureHelpers(sf: ts.SourceFile, source: string): {
       params,
       bodyExpr,
       paramUses: countParamUses(bodyExpr, params),
+      freeVars: collectFreeVars(bodyExpr, new Set(params)),
     });
   };
 
@@ -680,6 +713,314 @@ function collectPureHelpers(sf: ts.SourceFile, source: string): {
   }
   void source;
   return { factories, inlinables };
+}
+
+/** Syntactically guaranteed to return a real JS Array (safe to omit Array.isArray guard & fallback!). */
+function isGuaranteedArrayExpr(expr: ts.Expression): boolean {
+  const u = unwrapParens(expr);
+  if (ts.isArrayLiteralExpression(u)) return true;
+  if (ts.isCallExpression(u) && ts.isPropertyAccessExpression(u.expression)) {
+    const recv = u.expression.expression;
+    const m = u.expression.name.text;
+    if (ts.isIdentifier(recv) && recv.text === "Object" && (m === "keys" || m === "values" || m === "entries")) {
+      return true;
+    }
+    if (ts.isIdentifier(recv) && recv.text === "Array" && (m === "from" || m === "of")) {
+      return true;
+    }
+    if (m === "split" && u.arguments.length >= 1) return true;
+  }
+  return false;
+}
+
+/** Syntactically guaranteed to produce a boolean value. */
+function isGuaranteedBooleanExpr(expr: ts.Expression): boolean {
+  const u = unwrapParens(expr);
+  if (u.kind === ts.SyntaxKind.TrueKeyword || u.kind === ts.SyntaxKind.FalseKeyword) return true;
+  if (ts.isPrefixUnaryExpression(u) && u.operator === ts.SyntaxKind.ExclamationToken) return true;
+  if (ts.isBinaryExpression(u)) {
+    switch (u.operatorToken.kind) {
+      case ts.SyntaxKind.EqualsEqualsEqualsToken:
+      case ts.SyntaxKind.ExclamationEqualsEqualsToken:
+      case ts.SyntaxKind.EqualsEqualsToken:
+      case ts.SyntaxKind.ExclamationEqualsToken:
+      case ts.SyntaxKind.LessThanToken:
+      case ts.SyntaxKind.LessThanEqualsToken:
+      case ts.SyntaxKind.GreaterThanToken:
+      case ts.SyntaxKind.GreaterThanEqualsToken:
+      case ts.SyntaxKind.InKeyword:
+      case ts.SyntaxKind.InstanceOfKeyword:
+        return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Extract static primitive-key / primitive-value pairs from `new Map([[k, v], ...])`.
+ * Returns null if any value is non-primitive (prevents cross-call object aliasing!).
+ */
+function extractStaticPrimitiveMapEntries(
+  arg: ts.Expression,
+  constEnv: ReadonlyMap<string, StaticConstValue>,
+  shadowed: ReadonlySet<string>,
+): Array<readonly [string, string]> | null {
+  const u = unwrapParens(arg);
+  if (!ts.isArrayLiteralExpression(u)) return null;
+  const out: Array<readonly [string, string]> = [];
+  for (const el of u.elements) {
+    if (ts.isSpreadElement(el) || ts.isOmittedExpression(el)) return null;
+    const pair = unwrapParens(el);
+    if (!ts.isArrayLiteralExpression(pair) || pair.elements.length !== 2) return null;
+    const kNode = pair.elements[0]!;
+    const vNode = pair.elements[1]!;
+    if (ts.isSpreadElement(kNode) || ts.isSpreadElement(vNode) || ts.isOmittedExpression(kNode) || ts.isOmittedExpression(vNode)) {
+      return null;
+    }
+    const kv = evalStaticExpr(kNode, constEnv, shadowed);
+    const vv = evalStaticExpr(vNode, constEnv, shadowed);
+    if (!kv || kv.kind !== "prim" || !vv || vv.kind !== "prim") return null;
+    out.push([staticConstToLiteral(kv), staticConstToLiteral(vv)]);
+  }
+  return out;
+}
+
+/**
+ * Check if a static object literal has ONLY primitive values (safe to hoist for indexed lookup
+ * `({ a: 1, b: 2 })[k]` with ZERO cross-call object aliasing!).
+ */
+function extractStaticPrimitiveObject(
+  expr: ts.Expression,
+  constEnv: ReadonlyMap<string, StaticConstValue>,
+  shadowed: ReadonlySet<string>,
+): string | null {
+  let u = expr;
+  while (ts.isParenthesizedExpression(u) || ts.isAsExpression(u) || ts.isSatisfiesExpression(u)) {
+    u = u.expression;
+  }
+  if (!ts.isObjectLiteralExpression(u) || u.properties.length < 2) return null;
+  const v = evalStaticExpr(u, constEnv, shadowed);
+  if (!v || v.kind !== "obj") return null;
+  for (const val of v.props.values()) {
+    if (val.kind !== "prim") return null;
+  }
+  return staticConstToLiteral(v);
+}
+
+/**
+ * Collapse a static `switch (constDiscriminant)` when ALL cases are static constants
+ * and dead cases contain no hoisted `var`/`function` declarations.
+ */
+function tryCollapseStaticSwitch(
+  node: ts.SwitchStatement,
+  sf: ts.SourceFile,
+  source: string,
+  constEnv: ReadonlyMap<string, StaticConstValue>,
+  shadowed: ReadonlySet<string>,
+): string | null {
+  const disc = evalStaticExpr(node.expression, constEnv, shadowed);
+  if (!disc || disc.kind !== "prim") return null;
+
+  const clauses = node.caseBlock.clauses;
+  let matchIdx = -1;
+  let defaultIdx = -1;
+
+  for (let i = 0; i < clauses.length; i++) {
+    const cl = clauses[i]!;
+    if (ts.isDefaultClause(cl)) {
+      defaultIdx = i;
+    } else {
+      const cv = evalStaticExpr(cl.expression, constEnv, shadowed);
+      if (!cv || cv.kind !== "prim") return null; // Dynamic case -> bail soundly!
+      if (matchIdx === -1 && cv.value === disc.value) {
+        matchIdx = i;
+      }
+    }
+  }
+
+  const targetIdx = matchIdx !== -1 ? matchIdx : defaultIdx;
+
+  // Verify no dead clause contains hoisted var/function declarations
+  const liveIndices = new Set<number>();
+  const collectedStmts: string[] = [];
+  if (targetIdx !== -1) {
+    outer: for (let i = targetIdx; i < clauses.length; i++) {
+      liveIndices.add(i);
+      const stmts = clauses[i]!.statements;
+      for (const st of stmts) {
+        if (ts.isBreakStatement(st)) {
+          if (st.label) return null; // Labeled break -> bail soundly
+          break outer;
+        }
+        // Bail if a nested statement contains a break targeting this switch
+        if (containsUnlabeledSwitchBreak(st)) return null;
+        collectedStmts.push(source.slice(st.getStart(sf), st.getEnd()));
+        if (ts.isReturnStatement(st) || ts.isThrowStatement(st)) break outer;
+      }
+    }
+  }
+
+  for (let i = 0; i < clauses.length; i++) {
+    if (liveIndices.has(i)) continue;
+    for (const st of clauses[i]!.statements) {
+      if (containsHoistedDecl(st)) return null;
+    }
+  }
+
+  return collectedStmts.length === 0 ? "" : `{ ${collectedStmts.join(" ")} }`;
+}
+
+function containsUnlabeledSwitchBreak(node: ts.Node): boolean {
+  let found = false;
+  const walk = (n: ts.Node): void => {
+    if (found) return;
+    if (ts.isFunctionLike(n) || ts.isSwitchStatement(n) || ts.isIterationStatement(n, false)) return;
+    if (ts.isBreakStatement(n) && !n.label) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  ts.forEachChild(node, walk);
+  return found;
+}
+
+/**
+ * Scalarize pure destructuring declarations:
+ *   `const { a, b = 10 } = { a: expr1, c: pureExpr }` -> `const a = expr1, b = 10;`
+ *   `const [x, y] = [e1, e2]` -> `const x = e1, y = e2;`
+ *   `const { host, version } = STATIC_CFG` -> `const host = "api...", version = 2;`
+ */
+function tryScalarizeDestructuring(
+  stmt: ts.VariableStatement,
+  sf: ts.SourceFile,
+  source: string,
+  constEnv: ReadonlyMap<string, StaticConstValue>,
+  shadowed: ReadonlySet<string>,
+): string | null {
+  if (isExportedStatement(stmt)) return null;
+  if (stmt.declarationList.declarations.length !== 1) return null;
+  const decl = stmt.declarationList.declarations[0]!;
+  if (!decl.initializer) return null;
+  const kw =
+    (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0
+      ? "const"
+      : (stmt.declarationList.flags & ts.NodeFlags.Let) !== 0
+        ? "let"
+        : null;
+  if (!kw) return null;
+
+  const init = unwrapParens(decl.initializer);
+
+  // Case A: Object destructuring `const { a, b: alias = 10 } = ...`
+  if (ts.isObjectBindingPattern(decl.name)) {
+    if (decl.name.elements.length === 0) return null;
+    if (decl.name.elements.some((el) => el.dotDotDotToken || !ts.isIdentifier(el.name))) return null;
+
+    // A1: RHS is an object literal
+    if (ts.isObjectLiteralExpression(init)) {
+      const propExprs = new Map<string, ts.Expression>();
+      for (const p of init.properties) {
+        if (ts.isPropertyAssignment(p)) {
+          if (!ts.isIdentifier(p.name) && !ts.isStringLiteral(p.name) && !ts.isNumericLiteral(p.name)) return null;
+          propExprs.set(p.name.text, p.initializer);
+        } else if (ts.isShorthandPropertyAssignment(p)) {
+          propExprs.set(p.name.text, p.name);
+        } else {
+          return null; // Spread/getter -> bail
+        }
+      }
+      const usedKeys = new Set<string>();
+      const outDecls: string[] = [];
+      for (const el of decl.name.elements) {
+        const key = el.propertyName
+          ? (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName) || ts.isNumericLiteral(el.propertyName)
+              ? el.propertyName.text
+              : null)
+          : (el.name as ts.Identifier).text;
+        if (key === null) return null;
+        usedKeys.add(key);
+        const bindName = (el.name as ts.Identifier).text;
+        const valNode = propExprs.get(key);
+        if (!valNode) {
+          outDecls.push(`${bindName} = ${el.initializer ? source.slice(el.initializer.getStart(sf), el.initializer.getEnd()) : "undefined"}`);
+        } else {
+          const valSrc = source.slice(valNode.getStart(sf), valNode.getEnd());
+          if (!el.initializer) {
+            outDecls.push(`${bindName} = ${valSrc}`);
+          } else {
+            const defSrc = source.slice(el.initializer.getStart(sf), el.initializer.getEnd());
+            outDecls.push(`${bindName} = ((__ak_dv) => __ak_dv === undefined ? (${defSrc}) : __ak_dv)(${valSrc})`);
+          }
+        }
+      }
+      // Dropped properties MUST be statically pure so dropping them never loses side effects!
+      for (const [k, vNode] of propExprs) {
+        if (!usedKeys.has(k) && !isStaticallyPureExpr(vNode)) return null;
+      }
+      return `${kw} ${outDecls.join(", ")};`;
+    }
+
+    // A2: RHS is an immutable static const object (e.g. `const { host, version } = CFG;`)
+    if (ts.isIdentifier(init) && !shadowed.has(init.text)) {
+      const cv = constEnv.get(init.text);
+      if (cv && cv.kind === "obj") {
+        const outDecls: string[] = [];
+        for (const el of decl.name.elements) {
+          const key = el.propertyName
+            ? (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName) || ts.isNumericLiteral(el.propertyName)
+                ? el.propertyName.text
+                : null)
+            : (el.name as ts.Identifier).text;
+          if (key === null) return null;
+          const bindName = (el.name as ts.Identifier).text;
+          const val = cv.props.get(key);
+          if (!val || (val.kind === "prim" && val.value === undefined)) {
+            outDecls.push(`${bindName} = ${el.initializer ? source.slice(el.initializer.getStart(sf), el.initializer.getEnd()) : "undefined"}`);
+          } else if (val.kind === "prim") {
+            outDecls.push(`${bindName} = ${staticConstToLiteral(val)}`);
+          } else {
+            return null; // Don't duplicate non-primitive sub-object
+          }
+        }
+        return `${kw} ${outDecls.join(", ")};`;
+      }
+    }
+  }
+
+  // Case B: Array destructuring `const [x, y = 5] = [e1, e2]`
+  if (ts.isArrayBindingPattern(decl.name) && ts.isArrayLiteralExpression(init)) {
+    if (decl.name.elements.length === 0) return null;
+    if (init.elements.some((el) => ts.isSpreadElement(el) || ts.isOmittedExpression(el))) return null;
+    const outDecls: string[] = [];
+    const usedIndices = new Set<number>();
+    for (let i = 0; i < decl.name.elements.length; i++) {
+      const el = decl.name.elements[i]!;
+      if (ts.isOmittedExpression(el)) continue;
+      if (el.dotDotDotToken || !ts.isIdentifier(el.name)) return null;
+      usedIndices.add(i);
+      const bindName = el.name.text;
+      const valNode = init.elements[i];
+      if (!valNode) {
+        outDecls.push(`${bindName} = ${el.initializer ? source.slice(el.initializer.getStart(sf), el.initializer.getEnd()) : "undefined"}`);
+      } else {
+        const valSrc = source.slice(valNode.getStart(sf), valNode.getEnd());
+        if (!el.initializer) {
+          outDecls.push(`${bindName} = ${valSrc}`);
+        } else {
+          const defSrc = source.slice(el.initializer.getStart(sf), el.initializer.getEnd());
+          outDecls.push(`${bindName} = ((__ak_dv) => __ak_dv === undefined ? (${defSrc}) : __ak_dv)(${valSrc})`);
+        }
+      }
+    }
+    if (outDecls.length === 0) return null;
+    for (let i = 0; i < init.elements.length; i++) {
+      if (!usedIndices.has(i) && !isStaticallyPureExpr(init.elements[i]!)) return null;
+    }
+    return `${kw} ${outDecls.join(", ")};`;
+  }
+
+  return null;
 }
 
 /** Check whether a statement/block contains hoisted `var` or `function` declarations. */
@@ -737,12 +1078,134 @@ async function runTsPass(
   let uid = passIndex * 1000;
   let sites = 0;
 
-  const visit = (node: ts.Node, shadowed: ReadonlySet<string>): void => {
+  const visit = (
+    node: ts.Node,
+    shadowed: ReadonlySet<string>,
+    localConsts: ReadonlyMap<string, StaticConstValue>,
+  ): void => {
     if (ts.isTypeNode(node)) return;
+
+    // Block-level lexical immutable primitive `const` propagation!
+    if (ts.isBlock(node)) {
+      const blockShadow = extendShadowedScope(node, shadowed);
+      const blockConsts = new Map(localConsts);
+      // Remove any shadowed outer const names first
+      for (const stmt of node.statements) {
+        if (ts.isVariableStatement(stmt)) {
+          for (const d of stmt.declarationList.declarations) {
+            if (ts.isIdentifier(d.name)) blockConsts.delete(d.name.text);
+          }
+        }
+      }
+      for (const stmt of node.statements) {
+        visit(stmt, blockShadow, blockConsts);
+        if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
+          for (const d of stmt.declarationList.declarations) {
+            if (ts.isIdentifier(d.name) && d.initializer) {
+              const v = evalStaticExpr(d.initializer, blockConsts, blockShadow);
+              if (v && v.kind === "prim") {
+                blockConsts.set(d.name.text, v);
+              }
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    // 0a. Destructuring scalarization: `const { a, b } = { a: e1, b: e2 }` / `const [x, y] = [e1, e2]` / `const { host } = CFG`
+    if (ts.isVariableStatement(node)) {
+      const scalarized = tryScalarizeDestructuring(node, sf, source, localConsts, shadowed);
+      if (scalarized !== null) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: scalarized });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:destructureScalarize" });
+        return;
+      }
+    }
+
+    // 0b. Static `switch (constExpr)` collapsing
+    if (ts.isSwitchStatement(node)) {
+      const collapsed = tryCollapseStaticSwitch(node, sf, source, localConsts, shadowed);
+      if (collapsed !== null) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: collapsed });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:staticSwitch" });
+        return;
+      }
+    }
+
+    // 0c. Boolean & nullish algebra simplification (`!!bool`, `true && x`, `false || x`, `null ?? x`, `c ? true : false`)
+    if (
+      ts.isPrefixUnaryExpression(node) &&
+      node.operator === ts.SyntaxKind.ExclamationToken &&
+      ts.isPrefixUnaryExpression(unwrapParens(node.operand)) &&
+      (unwrapParens(node.operand) as ts.PrefixUnaryExpression).operator === ts.SyntaxKind.ExclamationToken
+    ) {
+      const inner = unwrapParens((unwrapParens(node.operand) as ts.PrefixUnaryExpression).operand);
+      if (isGuaranteedBooleanExpr(inner)) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `(${source.slice(inner.getStart(sf), inner.getEnd())})` });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:boolAlgebra" });
+        return;
+      }
+    }
+
+    if (ts.isBinaryExpression(node)) {
+      const op = node.operatorToken.kind;
+      if (
+        op === ts.SyntaxKind.AmpersandAmpersandToken ||
+        op === ts.SyntaxKind.BarBarToken ||
+        op === ts.SyntaxKind.QuestionQuestionToken
+      ) {
+        const lv = evalStaticExpr(node.left, localConsts, shadowed);
+        if (lv && lv.kind === "prim") {
+          let repl: string | null = null;
+          if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+            repl = lv.value ? `(${source.slice(node.right.getStart(sf), node.right.getEnd())})` : staticConstToLiteral(lv);
+          } else if (op === ts.SyntaxKind.BarBarToken) {
+            repl = lv.value ? staticConstToLiteral(lv) : `(${source.slice(node.right.getStart(sf), node.right.getEnd())})`;
+          } else {
+            repl =
+              lv.value !== null && lv.value !== undefined
+                ? staticConstToLiteral(lv)
+                : `(${source.slice(node.right.getStart(sf), node.right.getEnd())})`;
+          }
+          edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: repl });
+          sites++;
+          options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:shortCircuitAlgebra" });
+          return;
+        }
+      }
+    }
+
+    // 0d. Static inline lookup object hoisting: `({ a: 1, b: 2 })[k]` -> hoisted module-level table!
+    if (
+      ts.isElementAccessExpression(node) &&
+      !(ts.isBinaryExpression(node.parent) && node.parent.left === node && node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken)
+    ) {
+      const foldedRead = evalStaticExpr(node, localConsts, shadowed);
+      if (foldedRead && foldedRead.kind === "prim") {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: staticConstToLiteral(foldedRead) });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:constFold" });
+        return;
+      }
+      const primObjLit = extractStaticPrimitiveObject(node.expression, localConsts, shadowed);
+      if (primObjLit !== null) {
+        const tblVar = `__ak_tbl${uid++}`;
+        hoistedDecls.push(`const ${tblVar} = ${primObjLit};`);
+        const keySrc = source.slice(node.argumentExpression.getStart(sf), node.argumentExpression.getEnd());
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `${tblVar}[${keySrc}]` });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:hoistLookupObj" });
+        return;
+      }
+    }
 
     // 1. Dead `if (staticConst)` branch elimination (guarded against var/function hoisting!)
     if (ts.isIfStatement(node)) {
-      const condVal = evalStaticExpr(node.expression, constEnv, shadowed);
+      const condVal = evalStaticExpr(node.expression, localConsts, shadowed);
       if (condVal && condVal.kind === "prim") {
         const live = condVal.value ? node.thenStatement : node.elseStatement;
         const dead = condVal.value ? node.elseStatement : node.thenStatement;
@@ -756,8 +1219,8 @@ async function runTsPass(
       }
     }
 
-    // 2. `for (const x of arr.filter(p).map(f)) { body }` loop fusion!
-    if (ts.isForOfStatement(node) && !node.awaitModifier) {
+    // 2. `for (const x of arr.filter(p).map(f)) { body }` loop fusion (never wrap labelled loops!)
+    if (ts.isForOfStatement(node) && !node.awaitModifier && !ts.isLabeledStatement(node.parent)) {
       const init = node.initializer;
       const expr = unwrapParens(node.expression);
       if (
@@ -807,9 +1270,9 @@ async function runTsPass(
       }
     }
 
-    // 3. Static ternary `staticConst ? a : b` elimination
+    // 3. Static ternary `staticConst ? a : b` elimination & boolean ternary simplification
     if (ts.isConditionalExpression(node)) {
-      const condVal = evalStaticExpr(node.condition, constEnv, shadowed);
+      const condVal = evalStaticExpr(node.condition, localConsts, shadowed);
       if (condVal && condVal.kind === "prim") {
         const live = condVal.value ? node.whenTrue : node.whenFalse;
         edits.push({
@@ -819,6 +1282,20 @@ async function runTsPass(
         });
         sites++;
         options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:deadTernary" });
+        return;
+      }
+      const wt = unwrapParens(node.whenTrue);
+      const wf = unwrapParens(node.whenFalse);
+      if (wt.kind === ts.SyntaxKind.TrueKeyword && wf.kind === ts.SyntaxKind.FalseKeyword && isGuaranteedBooleanExpr(node.condition)) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `(${source.slice(node.condition.getStart(sf), node.condition.getEnd())})` });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:boolTernary" });
+        return;
+      }
+      if (wt.kind === ts.SyntaxKind.FalseKeyword && wf.kind === ts.SyntaxKind.TrueKeyword) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `(!(${source.slice(node.condition.getStart(sf), node.condition.getEnd())}))` });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:boolTernary" });
         return;
       }
     }
@@ -851,8 +1328,8 @@ async function runTsPass(
 
       // `new RegExp("^[a-z]+$", "i")` -> /^[a-z]+$/i (stateless validated literal!)
       if (ctor === "RegExp" && (args.length === 1 || args.length === 2)) {
-        const pat = evalStaticExpr(args[0]!, constEnv, shadowed);
-        const flg = args.length === 2 ? evalStaticExpr(args[1]!, constEnv, shadowed) : { kind: "prim" as const, value: "" };
+        const pat = evalStaticExpr(args[0]!, localConsts, shadowed);
+        const flg = args.length === 2 ? evalStaticExpr(args[1]!, localConsts, shadowed) : { kind: "prim" as const, value: "" };
         if (pat && pat.kind === "prim" && typeof pat.value === "string" && flg && flg.kind === "prim" && typeof flg.value === "string") {
           try {
             const compiled = new RegExp(pat.value, flg.value);
@@ -874,8 +1351,8 @@ async function runTsPass(
       let allOk = true;
       for (const p of node.properties) {
         if (ts.isSpreadAssignment(p)) {
-          const sp = evalStaticExpr(p.expression, constEnv, shadowed);
-          if (sp && sp.kind === "obj") {
+          const sp = evalStaticExpr(p.expression, localConsts, shadowed);
+          if (sp && sp.kind === "obj" && isFlatPrimitiveContainer(sp)) {
             hasStaticSpread = true;
             for (const [k, v] of sp.props) {
               expanded.push(`${JSON.stringify(k)}: ${staticConstToLiteral(v)}`);
@@ -905,7 +1382,7 @@ async function runTsPass(
       !(ts.isCallExpression(node.parent) && node.parent.expression === node) &&
       !(ts.isBinaryExpression(node.parent) && node.parent.left === node && node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken)
     ) {
-      const folded = evalStaticExpr(node, constEnv, shadowed);
+      const folded = evalStaticExpr(node, localConsts, shadowed);
       if (folded && folded.kind === "prim") {
         // Only fold if it actually simplifies (not a plain literal)
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: staticConstToLiteral(folded) });
@@ -921,7 +1398,7 @@ async function runTsPass(
       let acc = node.head.rawText ?? node.head.text;
       const parts: string[] = [];
       for (const sp of node.templateSpans) {
-        const v = evalStaticExpr(sp.expression, constEnv, shadowed);
+        const v = evalStaticExpr(sp.expression, localConsts, shadowed);
         const litRaw = sp.literal.rawText ?? sp.literal.text;
         if (v && v.kind === "prim") {
           anyFolded = true;
@@ -943,6 +1420,12 @@ async function runTsPass(
 
     const nextShadow =
       ts.isFunctionLike(node) || ts.isBlock(node) ? extendShadowedScope(node, shadowed) : shadowed;
+    let nextConsts = localConsts;
+    if (ts.isFunctionLike(node)) {
+      const fnConsts = new Map(localConsts);
+      for (const s of extendShadowedScope(node, new Set())) fnConsts.delete(s);
+      nextConsts = fnConsts;
+    }
 
     if (ts.isCallExpression(node)) {
       // 7. Explicit comptime(() => expr)
@@ -987,8 +1470,52 @@ async function runTsPass(
         const recv = unwrapParens(node.expression.expression);
         let staticItems: string[] | null = null;
 
+        // 9a. Static `new Map([[k, v], ...]).get(key)` & `.has(key)` (primitive values only!)
+        if (
+          (method === "get" || method === "has") &&
+          ts.isNewExpression(recv) &&
+          ts.isIdentifier(recv.expression) &&
+          recv.expression.text === "Map" &&
+          !shadowed.has("Map") &&
+          recv.arguments?.length === 1
+        ) {
+          const mapEntries = extractStaticPrimitiveMapEntries(recv.arguments[0]!, localConsts, shadowed);
+          if (mapEntries) {
+            const targetArg = node.arguments[0]!;
+            const targetSrc = source.slice(targetArg.getStart(sf), targetArg.getEnd());
+            const id = uid++;
+            if (method === "has") {
+              const keys = mapEntries.map(([k]) => k);
+              if (keys.length <= 8) {
+                edits.push({
+                  start: node.getStart(sf),
+                  end: node.getEnd(),
+                  replacement: emitStaticIncludesUnroll(keys, targetSrc, ts.isIdentifier(unwrapParens(targetArg)), id),
+                });
+              } else {
+                const setVar = `__ak_set${id}`;
+                hoistedDecls.push(`const ${setVar} = new Set([${keys.join(", ")}]);`);
+                edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `${setVar}.has(${targetSrc})` });
+              }
+            } else if (mapEntries.length <= 8) {
+              edits.push({
+                start: node.getStart(sf),
+                end: node.getEnd(),
+                replacement: emitStaticMapGetUnroll(mapEntries, targetSrc, ts.isIdentifier(unwrapParens(targetArg)), id),
+              });
+            } else {
+              const mapVar = `__ak_map${id}`;
+              hoistedDecls.push(`const ${mapVar} = new Map([${mapEntries.map(([k, v]) => `[${k}, ${v}]`).join(", ")}]);`);
+              edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `${mapVar}.get(${targetSrc})` });
+            }
+            sites++;
+            options.onDiagnostic?.({ filePath, kind: "compiled", site: `ts:staticMap${method}` });
+            return;
+          }
+        }
+
         if (method === "includes") {
-          staticItems = extractStaticPrimitiveList(recv, constEnv, shadowed);
+          staticItems = extractStaticPrimitiveList(recv, localConsts, shadowed);
         } else if (
           method === "has" &&
           ts.isNewExpression(recv) &&
@@ -997,7 +1524,7 @@ async function runTsPass(
           !shadowed.has("Set") &&
           recv.arguments?.length === 1
         ) {
-          staticItems = extractStaticPrimitiveList(recv.arguments[0]!, constEnv, shadowed);
+          staticItems = extractStaticPrimitiveList(recv.arguments[0]!, localConsts, shadowed);
         }
 
         if (staticItems) {
@@ -1023,8 +1550,19 @@ async function runTsPass(
         }
       }
 
-      // 10. Multi-stage pure array pipeline fusion (.map/.filter/.flatMap/.reduce/.some/.every/.find/.findIndex/.join)
-      const pipeIr = matchArrayPipeline(node, sf, source, 2);
+      // 9b. Static JSON.stringify(constObj) / Math.*(constArgs) / static String ops / static array.join()
+      const staticCallVal = evalStaticExpr(node, localConsts, shadowed);
+      if (staticCallVal && (staticCallVal.kind === "prim" || staticCallVal.kind === "arr")) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: staticConstToLiteral(staticCallVal) });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:staticCallFold" });
+        return;
+      }
+
+      // 10. Pure array pipeline fusion (>= 2 stages, OR single-stage .reduce() which is ~4.2x faster!)
+      const isSingleReduce =
+        ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "reduce";
+      const pipeIr = matchArrayPipeline(node, sf, source, isSingleReduce ? 1 : 2);
       if (pipeIr) {
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
         sites++;
@@ -1034,7 +1572,7 @@ async function runTsPass(
 
       // 11. Static Object.keys/values/entries(...) folding
       if (!shadowed.has("Object")) {
-        const objFold = matchStaticObjectFold(node, sf, source, constEnv, shadowed);
+        const objFold = matchStaticObjectFold(node, sf, source, localConsts, shadowed);
         if (objFold !== null) {
           edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: objFold });
           sites++;
@@ -1050,7 +1588,8 @@ async function runTsPass(
         factories.has(node.expression.text)
       ) {
         const f = factories.get(node.expression.text)!;
-        if (node.arguments.length === f.outerParams.length && node.arguments.every((a) => isSimpleLiteralExpr(a))) {
+        const hygieneOk = ![...f.freeVars].some((fv) => shadowed.has(fv));
+        if (hygieneOk && node.arguments.length === f.outerParams.length && node.arguments.every((a) => isSimpleLiteralExpr(a))) {
           const map = new Map<string, string>();
           for (let i = 0; i < f.outerParams.length; i++) {
             const a = node.arguments[i]!;
@@ -1072,28 +1611,41 @@ async function runTsPass(
         inlinables.has(node.expression.text)
       ) {
         const h = inlinables.get(node.expression.text)!;
-        if (node.arguments.length === h.params.length && !node.arguments.some((a) => ts.isSpreadElement(a))) {
+        const hygieneOk = ![...h.freeVars].some((fv) => shadowed.has(fv));
+        if (hygieneOk && node.arguments.length === h.params.length && !node.arguments.some((a) => ts.isSpreadElement(a))) {
           const map = new Map<string, string>();
           const tempParams: string[] = [];
           const tempArgs: string[] = [];
           const sideEffectPre: string[] = [];
           const id = uid++;
 
+          // If ANY argument is impure, bind ALL non-literal args eagerly left-to-right
+          // (prevents short-circuit drop AND argument evaluation reordering under CBV!).
+          const anyImpureArg = node.arguments.some((a) => !isStaticallyPureExpr(a));
+
           for (let i = 0; i < h.params.length; i++) {
             const pName = h.params[i]!;
             const arg = node.arguments[i]!;
-            const foldedArg = evalStaticExpr(arg, constEnv, shadowed);
+            const foldedArg = evalStaticExpr(arg, localConsts, shadowed);
             const argSrc = foldedArg && foldedArg.kind === "prim"
               ? staticConstToLiteral(foldedArg)
               : source.slice(arg.getStart(sf), arg.getEnd());
             const uses = h.paramUses.get(pName) ?? 0;
 
             if (uses === 0) {
-              if (!foldedArg && !isStaticallyPureExpr(arg)) sideEffectPre.push(`(${argSrc})`);
-            } else if (uses === 1 || (foldedArg && foldedArg.kind === "prim") || isSimpleIdentOrLiteral(arg)) {
+              if (anyImpureArg && !foldedArg && !isSimpleLiteralExpr(arg)) {
+                const tmp = `__ak_p${id}_${i}`;
+                tempParams.push(tmp);
+                tempArgs.push(argSrc);
+              }
+            } else if (
+              (foldedArg && foldedArg.kind === "prim") ||
+              isSimpleLiteralExpr(arg) ||
+              (!anyImpureArg && (uses === 1 || isSimpleIdentOrLiteral(arg)))
+            ) {
               map.set(pName, `(${argSrc})`);
             } else {
-              // Argument is non-trivial & referenced > 1 time -> bind strictly once (CBV soundness!)
+              // Non-trivial or impure arg -> bind strictly once left-to-right (CBV soundness!)
               const tmp = `__ak_p${id}_${i}`;
               tempParams.push(tmp);
               tempArgs.push(argSrc);
@@ -1119,10 +1671,10 @@ async function runTsPass(
       }
     }
 
-    ts.forEachChild(node, (child) => visit(child, nextShadow));
+    ts.forEachChild(node, (child) => visit(child, nextShadow, nextConsts));
   };
 
-  visit(sf, new Set());
+  visit(sf, new Set(), constEnv);
 
   // Evaluate explicit comptime(() => ...) calls at build time via @alloykit/core
   for (const c of comptimeCalls) {

@@ -61,10 +61,7 @@ export function evalStaticExpr(
     if (u.text === "undefined" && !shadowed.has("undefined")) {
       return { kind: "prim", value: undefined };
     }
-    if (!shadowed.has(u.text)) {
-      return env.get(u.text) ?? null;
-    }
-    return null;
+    return env.get(u.text) ?? null;
   }
 
   if (ts.isPrefixUnaryExpression(u)) {
@@ -181,7 +178,122 @@ export function evalStaticExpr(
     return evalStaticExpr(cond.value ? u.whenTrue : u.whenFalse, env, shadowed);
   }
 
+  // Static Math.* / String.* / JSON.stringify(...) folding!
+  if (ts.isCallExpression(u) && ts.isPropertyAccessExpression(u.expression)) {
+    const recv = u.expression.expression;
+    const method = u.expression.name.text;
+
+    // Math.<fn>(constArgs...)
+    if (ts.isIdentifier(recv) && recv.text === "Math" && !shadowed.has("Math")) {
+      const nums: number[] = [];
+      let allNums = true;
+      for (const a of u.arguments) {
+        const av = evalStaticExpr(a, env, shadowed);
+        if (!av || av.kind !== "prim" || typeof av.value !== "number") {
+          allNums = false;
+          break;
+        }
+        nums.push(av.value);
+      }
+      if (allNums) {
+        switch (method) {
+          case "abs": if (nums.length === 1) return { kind: "prim", value: Math.abs(nums[0]!) }; break;
+          case "floor": if (nums.length === 1) return { kind: "prim", value: Math.floor(nums[0]!) }; break;
+          case "ceil": if (nums.length === 1) return { kind: "prim", value: Math.ceil(nums[0]!) }; break;
+          case "round": if (nums.length === 1) return { kind: "prim", value: Math.round(nums[0]!) }; break;
+          case "trunc": if (nums.length === 1) return { kind: "prim", value: Math.trunc(nums[0]!) }; break;
+          case "sign": if (nums.length === 1) return { kind: "prim", value: Math.sign(nums[0]!) }; break;
+          case "sqrt": if (nums.length === 1) return { kind: "prim", value: Math.sqrt(nums[0]!) }; break;
+          case "pow": if (nums.length === 2) return { kind: "prim", value: Math.pow(nums[0]!, nums[1]!) }; break;
+          case "min": return { kind: "prim", value: Math.min(...nums) };
+          case "max": return { kind: "prim", value: Math.max(...nums) };
+          case "imul": if (nums.length === 2) return { kind: "prim", value: Math.imul(nums[0]!, nums[1]!) }; break;
+        }
+      }
+    }
+
+    // JSON.stringify(staticConst)
+    if (
+      ts.isIdentifier(recv) &&
+      recv.text === "JSON" &&
+      !shadowed.has("JSON") &&
+      method === "stringify" &&
+      u.arguments.length === 1
+    ) {
+      const arg = evalStaticExpr(u.arguments[0]!, env, shadowed);
+      if (arg) {
+        const res = JSON.stringify(staticConstToPlainJs(arg));
+        return { kind: "prim", value: res };
+      }
+    }
+
+    // Pure static String methods: "a,b".split(","), " hi ".trim(), "abc".toUpperCase(), etc.
+    const recvVal = evalStaticExpr(recv, env, shadowed);
+    if (recvVal && recvVal.kind === "prim" && typeof recvVal.value === "string") {
+      const s = recvVal.value;
+      const evalArgs = u.arguments.map((a) => evalStaticExpr(a, env, shadowed));
+      if (evalArgs.every((a) => a && a.kind === "prim")) {
+        const ps = evalArgs.map((a) => (a as { readonly kind: "prim"; readonly value: string | number | boolean | null | undefined }).value);
+        switch (method) {
+          case "trim": if (ps.length === 0) return { kind: "prim", value: s.trim() }; break;
+          case "trimStart": if (ps.length === 0) return { kind: "prim", value: s.trimStart() }; break;
+          case "trimEnd": if (ps.length === 0) return { kind: "prim", value: s.trimEnd() }; break;
+          case "toLowerCase": if (ps.length === 0) return { kind: "prim", value: s.toLowerCase() }; break;
+          case "toUpperCase": if (ps.length === 0) return { kind: "prim", value: s.toUpperCase() }; break;
+          case "startsWith":
+            if (ps.length === 1 && typeof ps[0] === "string") return { kind: "prim", value: s.startsWith(ps[0]) };
+            break;
+          case "endsWith":
+            if (ps.length === 1 && typeof ps[0] === "string") return { kind: "prim", value: s.endsWith(ps[0]) };
+            break;
+          case "includes":
+            if (ps.length === 1 && typeof ps[0] === "string") return { kind: "prim", value: s.includes(ps[0]) };
+            break;
+          case "indexOf":
+            if (ps.length === 1 && typeof ps[0] === "string") return { kind: "prim", value: s.indexOf(ps[0]) };
+            break;
+          case "slice":
+            if (ps.length === 1 && typeof ps[0] === "number") return { kind: "prim", value: s.slice(ps[0]) };
+            if (ps.length === 2 && typeof ps[0] === "number" && typeof ps[1] === "number") return { kind: "prim", value: s.slice(ps[0], ps[1]) };
+            break;
+          case "repeat":
+            if (ps.length === 1 && typeof ps[0] === "number" && ps[0] >= 0 && ps[0] <= 64 && Number.isInteger(ps[0])) {
+              return { kind: "prim", value: s.repeat(ps[0]) };
+            }
+            break;
+          case "split":
+            if (ps.length === 1 && typeof ps[0] === "string") {
+              return { kind: "arr", items: s.split(ps[0]).map((part) => ({ kind: "prim" as const, value: part })) };
+            }
+            break;
+        }
+      }
+    }
+
+    // Static array .join(sep) on static primitive array: ["a", "b"].join(",") -> "a,b"
+    if (recvVal && recvVal.kind === "arr" && method === "join" && u.arguments.length <= 1) {
+      if (recvVal.items.every((it) => it.kind === "prim")) {
+        const sepVal = u.arguments.length === 1 ? evalStaticExpr(u.arguments[0]!, env, shadowed) : { kind: "prim" as const, value: "," };
+        if (sepVal && sepVal.kind === "prim") {
+          const joined = recvVal.items
+            .map((it) => (it as { readonly kind: "prim"; readonly value: unknown }).value)
+            .join(sepVal.value === undefined ? "," : String(sepVal.value));
+          return { kind: "prim", value: joined };
+        }
+      }
+    }
+  }
+
   if (ts.isPropertyAccessExpression(u)) {
+    if (ts.isIdentifier(u.expression) && u.expression.text === "Math" && !shadowed.has("Math")) {
+      switch (u.name.text) {
+        case "PI": return { kind: "prim", value: Math.PI };
+        case "E": return { kind: "prim", value: Math.E };
+        case "LN2": return { kind: "prim", value: Math.LN2 };
+        case "LN10": return { kind: "prim", value: Math.LN10 };
+        case "SQRT2": return { kind: "prim", value: Math.SQRT2 };
+      }
+    }
     const base = evalStaticExpr(u.expression, env, shadowed);
     if (!base) return null;
     const key = u.name.text;
@@ -286,10 +398,15 @@ function isReadOnlyContainerUse(id: ts.Identifier): boolean {
       if (ARRAY_MUTATORS.has(m)) return false;
       return m === "includes" || m === "indexOf";
     }
-    // Nested property read: obj.a.b — allow only if gp is itself not mutated/escaped
+    // Nested property read: obj.a.b — allow only if gp is not mutated/escaped AND not an array mutator
     if (ts.isPropertyAccessExpression(gp) && gp.expression === parent) {
       return !isMutatedOrEscapedAccess(gp);
     }
+    return true;
+  }
+
+  // Destructuring read: `const { version } = ENV` (read-only on primitive properties)
+  if (ts.isVariableDeclaration(parent) && parent.initializer === id && ts.isObjectBindingPattern(parent.name)) {
     return true;
   }
 
@@ -325,8 +442,21 @@ function isMutatedOrEscapedAccess(node: ts.Expression): boolean {
   if (ts.isPrefixUnaryExpression(p) && (p.operator === ts.SyntaxKind.PlusPlusToken || p.operator === ts.SyntaxKind.MinusMinusToken)) return true;
   if (ts.isPostfixUnaryExpression(p)) return true;
   if (ts.isDeleteExpression(p)) return true;
+  if (ts.isCallExpression(p) && p.expression === node && ts.isPropertyAccessExpression(node) && ARRAY_MUTATORS.has(node.name.text)) {
+    return true;
+  }
   if (ts.isPropertyAccessExpression(p) && p.expression === node) return isMutatedOrEscapedAccess(p);
   return false;
+}
+
+/** Check whether a StaticConstValue contains ONLY primitive fields/elements (no nested mutable sub-objects!). */
+export function isFlatPrimitiveContainer(v: StaticConstValue): boolean {
+  if (v.kind === "prim") return true;
+  if (v.kind === "arr") return v.items.every((it) => it.kind === "prim");
+  for (const val of v.props.values()) {
+    if (val.kind !== "prim") return false;
+  }
+  return true;
 }
 
 function isAssignmentOp(kind: ts.SyntaxKind): boolean {
@@ -342,7 +472,11 @@ function isAssignmentOp(kind: ts.SyntaxKind): boolean {
     kind === ts.SyntaxKind.CaretEqualsToken ||
     kind === ts.SyntaxKind.QuestionQuestionEqualsToken ||
     kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken ||
-    kind === ts.SyntaxKind.BarBarEqualsToken
+    kind === ts.SyntaxKind.BarBarEqualsToken ||
+    kind === ts.SyntaxKind.LessThanLessThanEqualsToken ||
+    kind === ts.SyntaxKind.GreaterThanGreaterThanEqualsToken ||
+    kind === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken ||
+    kind === ts.SyntaxKind.AsteriskAsteriskEqualsToken
   );
 }
 
@@ -493,12 +627,21 @@ export function collectImmutableConsts(
   for (const [name, c] of candidates) {
     if (c.val.kind === "prim") {
       env.set(name, c.val);
-    } else if (!escapedContainers.has(name)) {
+    } else if (!escapedContainers.has(name) && isFlatPrimitiveContainer(c.val)) {
       env.set(name, c.val);
     }
   }
 
   return { env, importedModules };
+}
+
+/** Convert a StaticConstValue into a plain JS value (for compile-time JSON.stringify). */
+export function staticConstToPlainJs(v: StaticConstValue): unknown {
+  if (v.kind === "prim") return v.value;
+  if (v.kind === "arr") return v.items.map((it) => staticConstToPlainJs(it));
+  const out: Record<string, unknown> = {};
+  for (const [k, val] of v.props) out[k] = staticConstToPlainJs(val);
+  return out;
 }
 
 /** Convert a StaticConstValue to a static JS literal string. */

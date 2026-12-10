@@ -1,0 +1,74 @@
+// Soundness of @alloykit/ts static `switch (constExpr)` collapsing:
+//   Collapsing a static switch to the matching case is ONLY sound when:
+//     1. Every case label before/in the switch is a pure compile-time constant
+//        (a dynamic case expression could match earlier or have side effects!).
+//     2. Eliminated dead cases contain no hoisted `var`/`function` declarations.
+//
+// Code: packages/alloykit-ts/src/transform.ts (static switch collapsing)
+
+const REQUIRE_ALL_STATIC_CASES: Bool;
+const CHECK_HOISTED_DECLS: Bool;
+
+type SwitchKind = | AllStaticClean | HasDynamicCase | DeadCaseHasVar
+type Phase = | Start | Done
+
+struct State {
+    kind: SwitchKind,
+    phase: Phase,
+    unsound_collapse: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any k: SwitchKind {
+            State { kind: k, phase: Start, unsound_collapse: false }
+        }
+    }
+
+    action collapse(self) -> State {
+        require self.phase == Start;
+        let static_ok = self.kind != HasDynamicCase || !REQUIRE_ALL_STATIC_CASES;
+        let hoist_ok = self.kind != DeadCaseHasVar || !CHECK_HOISTED_DECLS;
+        let do_collapse = static_ok && hoist_ok;
+        Self {
+            ..self,
+            phase: Done,
+            unsound_collapse: do_collapse && self.kind != AllStaticClean,
+        }
+    }
+
+    action next(self) -> State { self.collapse() }
+
+    fn never_unsoundly_collapse_switch(self) -> Bool {
+        !self.unsound_collapse
+    }
+}
+
+model fixed {
+    const REQUIRE_ALL_STATIC_CASES = true;
+    const CHECK_HOISTED_DECLS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_unsoundly_collapse_switch];
+    deadlock = false;
+}
+
+model dynamic_case_bug {
+    const REQUIRE_ALL_STATIC_CASES = false;
+    const CHECK_HOISTED_DECLS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_unsoundly_collapse_switch];
+    deadlock = false;
+    expect = invariant;
+}
+
+model hoisted_var_bug {
+    const REQUIRE_ALL_STATIC_CASES = true;
+    const CHECK_HOISTED_DECLS = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_unsoundly_collapse_switch];
+    deadlock = false;
+    expect = invariant;
+}

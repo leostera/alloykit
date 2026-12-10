@@ -242,7 +242,7 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number): string {
     `for (let ${idxVar} = 0; ${idxVar} < ${lenVar}; ${idxVar}++) {`,
     `const ${valVar} = ${arrVar}[${idxVar}];`,
     ...(ir.terminal.kind === "join" && !hasFilterOrFlatMap
-      ? [] // join on dense map includes undefined as empty string
+      ? [`if (${valVar} === undefined && !(${idxVar} in ${arrVar})) { if (${firstVar}) { ${firstVar} = false; } else { ${outVar} += __ak_sep${id}; } continue; }`]
       : [`if (${valVar} === undefined && !(${idxVar} in ${arrVar})) continue;`]),
     ...innerLoop,
     `}`,
@@ -282,6 +282,32 @@ export function emitStaticIncludesUnroll(
  * Serialize a pure JS value produced by build-time `comptime(() => ...)` evaluation
  * or constant folding into a zero-`eval` static JS literal expression.
  */
+/**
+ * Emit a zero-allocation unrolled lookup for small static primitive-valued
+ * `new Map([[k1, v1], [k2, v2]]).get(key)` (last key wins, SameValueZero for NaN).
+ */
+export function emitStaticMapGetUnroll(
+  entries: ReadonlyArray<readonly [string, string]>,
+  keyExpr: string,
+  keyIsSimpleIdent: boolean,
+  id: number,
+): string {
+  // Deduplicate keeping LAST entry per key (matches JS Map constructor semantics!)
+  const dedup = new Map<string, string>();
+  for (const [k, v] of entries) dedup.set(k, v);
+  if (dedup.size === 0) {
+    return keyIsSimpleIdent ? "undefined" : `((${keyExpr}), undefined)`;
+  }
+  const kv = keyIsSimpleIdent ? keyExpr : `__ak_k${id}`;
+  let expr = "undefined";
+  const pairs = [...dedup.entries()].reverse();
+  for (const [kLit, vLit] of pairs) {
+    const cmp = kLit === "NaN" ? `Number.isNaN(${kv})` : `${kv} === ${kLit}`;
+    expr = `${cmp} ? ${vLit} : ${expr}`;
+  }
+  return keyIsSimpleIdent ? `(${expr})` : `(((${kv}) => (${expr}))(${keyExpr}))`;
+}
+
 export function serializeComptimeValue(value: unknown, seen: Set<object> = new Set()): string {
   if (value === null) return "null";
   if (value === undefined) return "undefined";

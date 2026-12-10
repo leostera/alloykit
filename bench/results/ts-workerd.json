@@ -1,0 +1,58 @@
+{
+  "runtime": "workerd-v8",
+  "timestamp": "2026-12-10T05:19:58.464Z",
+  "zeroEval": true,
+  "bundle": {
+    "nativeMinBytes": 1921,
+    "compiledMinBytes": 2041,
+    "nativeGzBytes": 1039,
+    "compiledGzBytes": 948
+  },
+  "ops": {
+    "pipelineScore": {
+      "nativeNs": 10733.3,
+      "compiledNs": 191.7,
+      "speedup": 56
+    },
+    "indexById": {
+      "nativeNs": 30050,
+      "compiledNs": 8650,
+      "speedup": 3.47
+    },
+    "buildMapById": {
+      "nativeNs": 10775,
+      "compiledNs": 7125,
+      "speedup": 1.51
+    },
+    "guardRequest": {
+      "nativeNs": 1051.7,
+      "compiledNs": 278.3,
+      "speedup": 3.78
+    },
+    "makeRequestMeta": {
+      "nativeNs": 348.3,
+      "compiledNs": 26.7,
+      "speedup": 13.06
+    },
+    "healthJson": {
+      "nativeNs": 475,
+      "compiledNs": 150,
+      "speedup": 3.17
+    },
+    "statusLookup": {
+      "nativeNs": 1230,
+      "compiledNs": 20,
+      "speedup": 61.5
+    },
+    "roleScore": {
+      "nativeNs": 21.7,
+      "compiledNs": 16.7,
+      "speedup": 1.3
+    },
+    "sumReduce": {
+      "nativeNs": 804,
+      "compiledNs": 124,
+      "speedup": 6.48
+    }
+  }
+}

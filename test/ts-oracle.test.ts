@@ -365,4 +365,177 @@ export function handle(method: string, id: string) {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("Wave 3: static JSON.stringify, Math/String folding, Map/Object lookup hoisting (non-aliasing safe!), switch collapse, destructuring, local consts, single-stage reduce", async () => {
+    const src = `
+      const ENV = { mode: "prod", version: 3 };
+
+      export function healthPayload() {
+        return JSON.stringify({ status: "ok", version: ENV.version, tags: "a,b,c".split(",") });
+      }
+
+      export function mathAndStrings() {
+        const BASE = 16;
+        const LIMIT = Math.pow(2, BASE) - 1;
+        return {
+          limit: LIMIT,
+          clean: "  AlloyKit  ".trim().toLowerCase(),
+          joined: ["x", "y", "z"].join("-"),
+          flag: !!(LIMIT > 100) ? true : false,
+          fallback: null ?? "ok",
+        };
+      }
+
+      export function statusLabel(code: number): string | undefined {
+        // Duplicate key 200 -> last wins ("OK")!
+        return new Map([[200, "OLD"], [200, "OK"], [404, "Not Found"], [500, "Error"]]).get(code);
+      }
+
+      export function rolePriority(role: string): number | undefined {
+        return ({ admin: 100, editor: 50, viewer: 10 } as Record<string, number>)[role];
+      }
+
+      // Adversarial aliasing guard: mutable values inside Map / lookup object MUST NOT be hoisted & shared!
+      export function freshBuckets(k: string): number[] {
+        const arr = (({ a: [], b: [] }) as Record<string, number[]>)[k]!;
+        arr.push(1);
+        return arr;
+      }
+
+      export function selectMode(): string {
+        switch (ENV.mode) {
+          case "dev":
+            return "DEAD_DEV_SWITCH_CASE";
+          case "prod":
+            return "production";
+          default:
+            return "other";
+        }
+      }
+
+      export function destructureDemo(x: number) {
+        const { a, b = 10 } = { a: x * 2, dropped: 999 };
+        const [first, second] = [a + 1, b + 2];
+        const { version } = ENV;
+        return { a, b, first, second, version };
+      }
+
+      export function sumSingleReduce(nums: number[]): number {
+        return nums.reduce((acc, n) => acc + n, 0);
+      }
+
+      export function splitSum(csv: string): number {
+        return csv.split(",").map((s) => Number(s)).reduce((a, b) => a + b, 0);
+      }
+    `;
+
+    const pair = await buildTsPair(src);
+    try {
+      expect(pair.compiledCode).not.toContain("JSON.stringify");
+      expect(pair.compiledCode).not.toContain("DEAD_DEV_SWITCH_CASE");
+      expect(pair.compiledCode).not.toContain("new Map(");
+      expect(pair.compiledCode).toContain("__ak_tbl");
+      expect(pair.compiledCode).toContain("65535");
+      // Guaranteed-Array receiver csv.split(",") skips Array.isArray guard!
+      expect(pair.compiledCode).not.toMatch(/!Array\.isArray\([^)]*\)\s*return[^;]*\.split/);
+
+      expect(pair.compiledMod.healthPayload()).toEqual(pair.nativeMod.healthPayload());
+      expect(pair.compiledMod.mathAndStrings()).toEqual(pair.nativeMod.mathAndStrings());
+      expect(pair.compiledMod.statusLabel(200)).toBe("OK");
+      expect(pair.compiledMod.statusLabel(404)).toBe("Not Found");
+      expect(pair.compiledMod.statusLabel(418)).toBeUndefined();
+      expect(pair.compiledMod.rolePriority("editor")).toBe(50);
+      expect(pair.compiledMod.rolePriority("ghost")).toBeUndefined();
+      // Soundness: freshBuckets must return a FRESH [1] array on every call (no cross-call aliasing!)
+      expect(pair.compiledMod.freshBuckets("a")).toEqual([1]);
+      expect(pair.compiledMod.freshBuckets("a")).toEqual([1]);
+      expect(pair.compiledMod.selectMode()).toBe("production");
+      expect(pair.compiledMod.destructureDemo(7)).toEqual(pair.nativeMod.destructureDemo(7));
+      expect(pair.compiledMod.sumSingleReduce([1, 2, 3, 4, 5])).toBe(15);
+      expect(pair.compiledMod.splitSum("10,20,30")).toBe(60);
+    } finally {
+      await pair.cleanup();
+    }
+  });
+
+  test("Formal-audit adversarial soundness suite (all 7 Spock counterexamples from alloykit:papers)", async () => {
+    const src = `
+      // 1. Shift-assign mutation (<<=) MUST NOT fold LHS!
+      const BITS = { mask: 1 };
+      export function shiftMut(): number {
+        BITS.mask <<= 3;
+        return BITS.mask;
+      }
+
+      // 2. Nested sub-object mutation/alias MUST NOT fold stale value!
+      const NESTED = { inner: { x: 1 } };
+      export function nestedMut(): number {
+        const ref = NESTED.inner;
+        ref.x = 77;
+        return NESTED.inner.x;
+      }
+
+      // 3. Shallow spread identity: { ...OBJ } with nested object MUST preserve reference identity!
+      const SHARED = { meta: { tag: "v1" } };
+      export function shallowIdentity(): boolean {
+        const a = { ...SHARED, id: 1 };
+        const b = { ...SHARED, id: 2 };
+        return a.meta === b.meta;
+      }
+
+      // 4. CBV short-circuit drop & arg reordering!
+      function pickLeft(cond: boolean, fallback: number): number {
+        return cond ? 0 : fallback;
+      }
+      function revSub(a: number, b: number): number {
+        return b - a;
+      }
+      export function cbvEdgeCases() {
+        let count = 0;
+        const r1 = pickLeft(true, ++count);
+        let x = 2;
+        const r2 = revSub(x++, x * 10);
+        return { r1, count, r2 };
+      }
+
+      // 5. Lexical hygiene: shadowing free var K MUST NOT be captured by inlined addK!
+      const K = 10;
+      const addK = (n: number) => n + K;
+      export function lexicalHygiene(): number {
+        const K = 999;
+        return addK(5) + (K - 999);
+      }
+
+      // 6. Sparse array .map(f).join(sep) MUST NOT invoke f(undefined) on hole AND must preserve empty slot!
+      export function sparseMapJoin(): string {
+        const arr: string[] = [];
+        arr[0] = "a";
+        arr[2] = "b";
+        return arr.map((s) => s.toUpperCase()).join(",");
+      }
+
+      // 7. Labelled for..of with continue outer MUST NOT wrap in block and break label!
+      export function labelledForOf(nums: number[]): number {
+        let sum = 0;
+        outer: for (const n of nums.filter((x) => x > 0)) {
+          if (n === 3) continue outer;
+          sum += n;
+        }
+        return sum;
+      }
+    `;
+
+    const pair = await buildTsPair(src);
+    try {
+      expect(pair.compiledMod.shiftMut()).toBe(pair.nativeMod.shiftMut());
+      expect(pair.compiledMod.nestedMut()).toBe(pair.nativeMod.nestedMut());
+      expect(pair.compiledMod.shallowIdentity()).toBe(true);
+      expect(pair.compiledMod.cbvEdgeCases()).toEqual(pair.nativeMod.cbvEdgeCases());
+      expect(pair.compiledMod.lexicalHygiene()).toBe(15);
+      expect(pair.compiledMod.sparseMapJoin()).toBe("A,,B");
+      expect(pair.compiledMod.labelledForOf([-1, 1, 2, 3, 4])).toBe(7);
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

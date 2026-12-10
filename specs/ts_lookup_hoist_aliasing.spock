@@ -1,0 +1,58 @@
+// Soundness of @alloykit/ts lookup-table hoisting (`new Map([[k, v]]).get(k)` & `({ k: v })[k]`):
+//   Hoisting a literal Map/Object lookup out of a function to module scope is ONLY sound
+//   when all values are immutable primitives. If a value is a mutable object/array (e.g.
+//   `({ a: [] })[k]`), hoisting would alias the same mutable object across calls!
+//
+// Code: packages/alloykit-ts/src/transform.ts (lookup hoisting & unrolling)
+
+const REQUIRE_PRIMITIVE_VALUES: Bool;
+
+type ValueKind = | PrimitiveVal | MutableObjectVal
+type Phase = | Start | Done
+
+struct State {
+    val_kind: ValueKind,
+    phase: Phase,
+    aliased_across_calls: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any v: ValueKind {
+            State { val_kind: v, phase: Start, aliased_across_calls: false }
+        }
+    }
+
+    action hoist(self) -> State {
+        require self.phase == Start;
+        let allow = self.val_kind == PrimitiveVal || !REQUIRE_PRIMITIVE_VALUES;
+        Self {
+            ..self,
+            phase: Done,
+            aliased_across_calls: allow && self.val_kind == MutableObjectVal,
+        }
+    }
+
+    action next(self) -> State { self.hoist() }
+
+    fn never_alias_mutable_lookup_values(self) -> Bool {
+        !self.aliased_across_calls
+    }
+}
+
+model fixed {
+    const REQUIRE_PRIMITIVE_VALUES = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_alias_mutable_lookup_values];
+    deadlock = false;
+}
+
+model hoist_mutable_bug {
+    const REQUIRE_PRIMITIVE_VALUES = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_alias_mutable_lookup_values];
+    deadlock = false;
+    expect = invariant;
+}
