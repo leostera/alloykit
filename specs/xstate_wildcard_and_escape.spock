@@ -1,0 +1,179 @@
+// Soundness of @alloykit/xstate wildcard `"*"` precedence & fallback escape guards.
+//
+// Proves:
+//   1. Bottom-up per-level event resolution: when a child state defines wildcard "*"
+//      and its parent defines specific event `FOO`, event `FOO` MUST select `child:*`
+//      (matching XState v5.33.5 SCXML resolution), NOT `parent:FOO`.
+//   2. Unsupported / dynamic patterns (`Parallel`, `Invoke`, `AfterTimer`,
+//      `ProvideEscape`, `ActorArgSelf`) MUST trigger graceful fallback rather than
+//      miscompiling with missing semantics.
+//
+// Code: packages/alloykit-xstate/src/ir.ts (eventCases per-ancestor specific-then-"*"),
+//       packages/alloykit-xstate/src/analyze.ts (UNSUPPORTED_STATE_PROPS,
+//       UNSUPPORTED_MACHINE_METHODS, UNSUPPORTED_DESTRUCTURED_ACTOR_KEYS).
+
+const PER_LEVEL_WILDCARD: Bool;
+const GUARD_UNSUPPORTED_FEATURES: Bool;
+const GUARD_PROVIDE_ESCAPE: Bool;
+const GUARD_ACTOR_SELF_ARG: Bool;
+
+type Pattern =
+    | StaticClean
+    | ChildWildcardVsParentSpecific
+    | ParallelRegion
+    | InvokeOrAfter
+    | ProvideEscape
+    | ActorArgSelf
+
+type Phase = | Start | Done
+
+struct State {
+    pat: Pattern,
+    phase: Phase,
+    compiled: Bool,
+    selected_child_wildcard: Bool,
+    wildcard_precedence_bug: Bool,
+    miscompiled_unsupported: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any p: Pattern {
+            State {
+                pat: p,
+                phase: Start,
+                compiled: false,
+                selected_child_wildcard: false,
+                wildcard_precedence_bug: false,
+                miscompiled_unsupported: false,
+            }
+        }
+    }
+
+    action handle_static_clean(self) -> State {
+        require self.phase == Start && self.pat == StaticClean;
+        Self { ..self, phase: Done, compiled: true }
+    }
+
+    action handle_child_wildcard(self) -> State {
+        require self.phase == Start && self.pat == ChildWildcardVsParentSpecific;
+        if PER_LEVEL_WILDCARD {
+            Self { ..self, phase: Done, compiled: true, selected_child_wildcard: true }
+        } else {
+            Self { ..self, phase: Done, compiled: true, selected_child_wildcard: false, wildcard_precedence_bug: true }
+        }
+    }
+
+    action handle_unsupported_feature(self) -> State {
+        require self.phase == Start && (self.pat == ParallelRegion || self.pat == InvokeOrAfter);
+        if GUARD_UNSUPPORTED_FEATURES {
+            Self { ..self, phase: Done, compiled: false }
+        } else {
+            Self { ..self, phase: Done, compiled: true, miscompiled_unsupported: true }
+        }
+    }
+
+    action handle_provide_escape(self) -> State {
+        require self.phase == Start && self.pat == ProvideEscape;
+        if GUARD_PROVIDE_ESCAPE {
+            Self { ..self, phase: Done, compiled: false }
+        } else {
+            Self { ..self, phase: Done, compiled: true, miscompiled_unsupported: true }
+        }
+    }
+
+    action handle_actor_self_arg(self) -> State {
+        require self.phase == Start && self.pat == ActorArgSelf;
+        if GUARD_ACTOR_SELF_ARG {
+            Self { ..self, phase: Done, compiled: false }
+        } else {
+            Self { ..self, phase: Done, compiled: true, miscompiled_unsupported: true }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.handle_static_clean(),
+            self.handle_child_wildcard(),
+            self.handle_unsupported_feature(),
+            self.handle_provide_escape(),
+            self.handle_actor_self_arg(),
+        }
+    }
+
+    fn wildcard_precedence_sound(self) -> Bool {
+        !self.wildcard_precedence_bug
+            && (!(self.phase == Done && self.pat == ChildWildcardVsParentSpecific) || self.selected_child_wildcard)
+    }
+
+    fn never_miscompile_dynamic_xstate(self) -> Bool {
+        !self.miscompiled_unsupported
+    }
+
+    fn compiles_static_machines(self) -> Bool {
+        !(self.phase == Done && self.pat == StaticClean) || self.compiled
+    }
+}
+
+model fixed {
+    const PER_LEVEL_WILDCARD = true;
+    const GUARD_UNSUPPORTED_FEATURES = true;
+    const GUARD_PROVIDE_ESCAPE = true;
+    const GUARD_ACTOR_SELF_ARG = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::wildcard_precedence_sound,
+        State::never_miscompile_dynamic_xstate,
+        State::compiles_static_machines,
+    ];
+    deadlock = false;
+}
+
+model global_specific_before_wildcard_bug {
+    const PER_LEVEL_WILDCARD = false;
+    const GUARD_UNSUPPORTED_FEATURES = true;
+    const GUARD_PROVIDE_ESCAPE = true;
+    const GUARD_ACTOR_SELF_ARG = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::wildcard_precedence_sound];
+    deadlock = false;
+    expect = invariant;
+}
+
+model missing_parallel_invoke_guard_bug {
+    const PER_LEVEL_WILDCARD = true;
+    const GUARD_UNSUPPORTED_FEATURES = false;
+    const GUARD_PROVIDE_ESCAPE = true;
+    const GUARD_ACTOR_SELF_ARG = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_miscompile_dynamic_xstate];
+    deadlock = false;
+    expect = invariant;
+}
+
+model missing_provide_escape_bug {
+    const PER_LEVEL_WILDCARD = true;
+    const GUARD_UNSUPPORTED_FEATURES = true;
+    const GUARD_PROVIDE_ESCAPE = false;
+    const GUARD_ACTOR_SELF_ARG = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_miscompile_dynamic_xstate];
+    deadlock = false;
+    expect = invariant;
+}
+
+model missing_actor_self_guard_bug {
+    const PER_LEVEL_WILDCARD = true;
+    const GUARD_UNSUPPORTED_FEATURES = true;
+    const GUARD_PROVIDE_ESCAPE = true;
+    const GUARD_ACTOR_SELF_ARG = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_miscompile_dynamic_xstate];
+    deadlock = false;
+    expect = invariant;
+}

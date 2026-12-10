@@ -1,0 +1,42 @@
+{
+  "benchmark": "XState v5.33.5 -> @alloykit/xstate (flat integer-tagged FSM)",
+  "runtime": "Cloudflare workerd (V8)",
+  "parityVerified": true,
+  "zeroEval": true,
+  "xstateStripped": true,
+  "bundle": {
+    "nativeMinKb": 51.59,
+    "compiledMinKb": 5.57,
+    "minRatio": 9.3,
+    "nativeGzKb": 16.65,
+    "compiledGzKb": 1.94,
+    "gzRatio": 8.6
+  },
+  "latencyNs": {
+    "flatTransitionNs": {
+      "native": 9375,
+      "compiled": 33.1,
+      "speedup": 283.2
+    },
+    "guardedAssignNs": {
+      "native": 9461.5,
+      "compiled": 91.8,
+      "speedup": 103.1
+    },
+    "hierarchicalCycleNs": {
+      "native": 68500,
+      "compiled": 212.2,
+      "speedup": 322.8
+    }
+  },
+  "isolateMemoryAndBoot": {
+    "rssDeltaPerIsoKb": {
+      "native": 1054,
+      "compiled": 22
+    },
+    "coldBootDeltaPerIsoMs": {
+      "native": 0.7,
+      "compiled": 0.25
+    }
+  }
+}

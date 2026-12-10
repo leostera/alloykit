@@ -1,0 +1,178 @@
+// Soundness & SQL injection safety model for @alloykit/drizzle:
+//   1. Runtime parameter values (including adversarial SQL injection payloads)
+//      MUST NEVER be interpolated into the constant SQL string — they are ALWAYS
+//      passed solely through bound parameter slots (? / $1..$n).
+//   2. Dynamic SQL patterns (sql`` template fragments, dynamic-length inArray,
+//      runtime-conditional query builders) MUST gracefully fall back to native
+//      Drizzle rather than miscompiling.
+//   3. Escape-aware db elimination: if any query on `db` falls back (or `db`
+//      escapes), `const db = drizzle(__ak_client)` MUST remain alive so fallback
+//      queries never reference an eliminated binding.
+//
+// Code: packages/alloykit-drizzle/src/analyze.ts (parseWhereExpr, escape analysis),
+//       packages/alloykit-drizzle/src/ir.ts (compileQueryToSql),
+//       packages/alloykit-drizzle/src/transform.ts (canEliminateDrizzleCall).
+
+const PARAMETERIZE_VALUES: Bool;
+const REJECT_DYNAMIC_PATTERNS: Bool;
+const CHECK_DB_ESCAPE_BEFORE_ELIM: Bool;
+
+type QueryKind =
+    | StaticParam
+    | StaticInArray
+    | DynamicSqlFragment
+    | DynamicCondBuilder
+    | DynamicInArray
+
+type UserInput = | Benign | SqlInjectionPayload
+type Phase = | Start | Analyzed | Done
+
+struct State {
+    qkind: QueryKind,
+    input: UserInput,
+    phase: Phase,
+    compiled: Bool,
+    fell_back: Bool,
+    sql_constant: Bool,
+    db_eliminated: Bool,
+    user_input_in_sql: Bool,
+    miscompiled_dynamic: Bool,
+    dangling_db_ref: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any qk: QueryKind {
+            any inp: UserInput {
+                State {
+                    qkind: qk,
+                    input: inp,
+                    phase: Start,
+                    compiled: false,
+                    fell_back: false,
+                    sql_constant: false,
+                    db_eliminated: false,
+                    user_input_in_sql: false,
+                    miscompiled_dynamic: false,
+                    dangling_db_ref: false,
+                }
+            }
+        }
+    }
+
+    action analyze_and_compile(self) -> State {
+        require self.phase == Start;
+        let is_static = self.qkind == StaticParam || self.qkind == StaticInArray;
+        let can_compile = is_static || !REJECT_DYNAMIC_PATTERNS;
+        if can_compile {
+            let injected = !PARAMETERIZE_VALUES && self.input == SqlInjectionPayload;
+            Self {
+                ..self,
+                phase: Analyzed,
+                compiled: true,
+                fell_back: false,
+                sql_constant: PARAMETERIZE_VALUES,
+                db_eliminated: true,
+                user_input_in_sql: injected,
+                miscompiled_dynamic: !is_static,
+            }
+        } else {
+            let elim = !CHECK_DB_ESCAPE_BEFORE_ELIM;
+            Self {
+                ..self,
+                phase: Analyzed,
+                compiled: false,
+                fell_back: true,
+                sql_constant: false,
+                db_eliminated: elim,
+                user_input_in_sql: false,
+                miscompiled_dynamic: false,
+            }
+        }
+    }
+
+    action execute(self) -> State {
+        require self.phase == Analyzed;
+        let dangling = self.fell_back && self.db_eliminated;
+        Self {
+            ..self,
+            phase: Done,
+            dangling_db_ref: dangling,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.analyze_and_compile(),
+            self.execute(),
+        }
+    }
+
+    fn never_sql_injection(self) -> Bool {
+        !self.user_input_in_sql
+    }
+
+    fn dynamic_always_falls_back(self) -> Bool {
+        let is_dynamic = self.qkind == DynamicSqlFragment
+            || self.qkind == DynamicCondBuilder
+            || self.qkind == DynamicInArray;
+        !(self.phase == Done && is_dynamic) || (self.fell_back && !self.compiled && !self.miscompiled_dynamic)
+    }
+
+    fn static_compiles_constant_sql(self) -> Bool {
+        let is_static = self.qkind == StaticParam || self.qkind == StaticInArray;
+        !(self.phase == Done && is_static) || (self.compiled && self.sql_constant && !self.fell_back)
+    }
+
+    fn never_dangling_db_on_fallback(self) -> Bool {
+        !self.dangling_db_ref
+    }
+}
+
+model fixed {
+    const PARAMETERIZE_VALUES = true;
+    const REJECT_DYNAMIC_PATTERNS = true;
+    const CHECK_DB_ESCAPE_BEFORE_ELIM = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_sql_injection,
+        State::dynamic_always_falls_back,
+        State::static_compiles_constant_sql,
+        State::never_dangling_db_on_fallback,
+    ];
+    deadlock = false;
+}
+
+model interpolation_sql_injection_bug {
+    const PARAMETERIZE_VALUES = false;
+    const REJECT_DYNAMIC_PATTERNS = true;
+    const CHECK_DB_ESCAPE_BEFORE_ELIM = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_sql_injection];
+    deadlock = false;
+    expect = invariant;
+}
+
+model missing_dynamic_fallback_bug {
+    const PARAMETERIZE_VALUES = true;
+    const REJECT_DYNAMIC_PATTERNS = false;
+    const CHECK_DB_ESCAPE_BEFORE_ELIM = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::dynamic_always_falls_back];
+    deadlock = false;
+    expect = invariant;
+}
+
+model unsafe_db_elimination_bug {
+    const PARAMETERIZE_VALUES = true;
+    const REJECT_DYNAMIC_PATTERNS = true;
+    const CHECK_DB_ESCAPE_BEFORE_ELIM = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_dangling_db_on_fallback];
+    deadlock = false;
+    expect = invariant;
+}

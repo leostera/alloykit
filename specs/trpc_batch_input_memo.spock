@@ -1,0 +1,190 @@
+// Soundness of concurrent ?batch=1 lazy input memoization & HTTP Multi-Status (207) aggregation.
+//
+// In @alloykit/trpc's _handleFetch (packages/alloykit-trpc/src/runtime.ts):
+//   1. Concurrent batch calls share a single in-flight Promise (`parsedBodyPromise`)
+//      when lazily reading `await req.text()` + `JSON.parse`.
+//      Setting a boolean `loaded = true` BEFORE awaiting `req.text()` introduces
+//      an async race where Call 1 observes `undefined` while Call 0 is suspended!
+//   2. Batch HTTP status code follows tRPC v11 exact semantics:
+//      - All calls succeed (200, 200) -> 200
+//      - All calls fail with the SAME status (401, 401) -> 401
+//      - Mixed success + error (200, 401) OR distinct errors (401, 404) -> 207
+//
+// Code: packages/alloykit-trpc/src/runtime.ts (_handleFetch, loadParsedContainer).
+
+const SHARE_INFLIGHT_PROMISE: Bool;
+const USE_MULTI_STATUS_207: Bool;
+
+type BodyState = | Unread | Reading | Parsed
+type CallState = | Idle | WaitingBody | GotValid | GotUndefined | Done
+type BatchKind = | BothOk | OkAnd401 | Both401 | Err401And404
+
+struct State {
+    kind: BatchKind,
+    body: BodyState,
+    body_reads: Int,
+    c0: CallState,
+    c1: CallState,
+    s0: Int,
+    s1: Int,
+    final_status: Int,
+    responded: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any k: BatchKind {
+            State {
+                kind: k,
+                body: Unread,
+                body_reads: 0,
+                c0: Idle,
+                c1: Idle,
+                s0: 0,
+                s1: 0,
+                final_status: 0,
+                responded: false,
+            }
+        }
+    }
+
+    action c0_request_input(self) -> State {
+        require self.c0 == Idle;
+        if self.body == Unread {
+            Self { ..self, body: Reading, body_reads: self.body_reads + 1, c0: WaitingBody }
+        } else if self.body == Reading {
+            if SHARE_INFLIGHT_PROMISE {
+                Self { ..self, c0: WaitingBody }
+            } else {
+                Self { ..self, c0: GotUndefined }
+            }
+        } else {
+            Self { ..self, c0: GotValid }
+        }
+    }
+
+    action c1_request_input(self) -> State {
+        require self.c1 == Idle;
+        if self.body == Unread {
+            Self { ..self, body: Reading, body_reads: self.body_reads + 1, c1: WaitingBody }
+        } else if self.body == Reading {
+            if SHARE_INFLIGHT_PROMISE {
+                Self { ..self, c1: WaitingBody }
+            } else {
+                // Buggy boolean flag race: sees loaded==true before await req.text() resolves!
+                Self { ..self, c1: GotUndefined }
+            }
+        } else {
+            Self { ..self, c1: GotValid }
+        }
+    }
+
+    action finish_body_read(self) -> State {
+        require self.body == Reading;
+        Self {
+            ..self,
+            body: Parsed,
+            c0: if self.c0 == WaitingBody { GotValid } else { self.c0 },
+            c1: if self.c1 == WaitingBody { GotValid } else { self.c1 },
+        }
+    }
+
+    action c0_finish(self) -> State {
+        require self.c0 == GotValid || self.c0 == GotUndefined;
+        let status = if self.c0 == GotUndefined {
+            400
+        } else if self.kind == BothOk || self.kind == OkAnd401 {
+            200
+        } else {
+            401
+        };
+        Self { ..self, c0: Done, s0: status }
+    }
+
+    action c1_finish(self) -> State {
+        require self.c1 == GotValid || self.c1 == GotUndefined;
+        let status = if self.c1 == GotUndefined {
+            400
+        } else if self.kind == BothOk {
+            200
+        } else if self.kind == OkAnd401 || self.kind == Both401 {
+            401
+        } else {
+            404
+        };
+        Self { ..self, c1: Done, s1: status }
+    }
+
+    action respond(self) -> State {
+        require !self.responded && self.c0 == Done && self.c1 == Done;
+        let agg = if !USE_MULTI_STATUS_207 {
+            200
+        } else if self.s0 == self.s1 {
+            self.s0
+        } else {
+            207
+        };
+        Self { ..self, final_status: agg, responded: true }
+    }
+
+    action next(self) -> State {
+        any {
+            self.c0_request_input(),
+            self.c1_request_input(),
+            self.finish_body_read(),
+            self.c0_finish(),
+            self.c1_finish(),
+            self.respond(),
+        }
+    }
+
+    fn body_read_at_most_once(self) -> Bool {
+        self.body_reads <= 1
+    }
+
+    fn both_calls_receive_valid_input(self) -> Bool {
+        self.c0 != GotUndefined && self.c1 != GotUndefined
+    }
+
+    fn batch_http_status_exact(self) -> Bool {
+        !self.responded || (
+            (self.kind == BothOk && self.final_status == 200) ||
+            (self.kind == OkAnd401 && self.final_status == 207) ||
+            (self.kind == Both401 && self.final_status == 401) ||
+            (self.kind == Err401And404 && self.final_status == 207)
+        )
+    }
+}
+
+model fixed {
+    const SHARE_INFLIGHT_PROMISE = true;
+    const USE_MULTI_STATUS_207 = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::body_read_at_most_once,
+        State::both_calls_receive_valid_input,
+        State::batch_http_status_exact,
+    ];
+    deadlock = false;
+}
+
+model buggy_boolean_flag_race {
+    const SHARE_INFLIGHT_PROMISE = false;
+    const USE_MULTI_STATUS_207 = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::both_calls_receive_valid_input];
+    deadlock = false;
+    expect = invariant;
+}
+
+model buggy_always_200_batch {
+    const SHARE_INFLIGHT_PROMISE = true;
+    const USE_MULTI_STATUS_207 = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::batch_http_status_exact];
+    deadlock = false;
+    expect = invariant;
+}

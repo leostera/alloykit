@@ -1,0 +1,161 @@
+// Soundness of rejectsUndefined key-check elision and monomorphic object literal emission.
+//
+// Invariants:
+//   1. Key-check elision (`k in v` omitted) is ONLY sound when the field schema
+//      provably rejects `undefined` AND `k` is not an Object.prototype key
+//      (otherwise `v.toString` resolves to inherited `Function`, or missing key
+//      collides with explicit `undefined`).
+//   2. Monomorphic literal emission (`return { k0: _f0, k1: _f1 }`) validates ALL
+//      fields BEFORE allocating the output object (zero allocation on invalid input)
+//      and is ONLY enabled when no property has optional output (otherwise omitted
+//      optional keys leak as `{ opt: undefined }`).
+//
+// Code: packages/alloykit-schema/src/ir.ts (rejectsUndefined),
+//       packages/alloykit-schema/src/codegen.ts (emitStandardObjectBody).
+
+const GUARD_REJECTS_UNDEF: Bool;
+const GUARD_PROTO_KEYS: Bool;
+const VALIDATE_BEFORE_ALLOC: Bool;
+const GUARD_OPTIONAL_OUTPUT: Bool;
+
+type FieldKind = | ReqRejectsUndef | ReqAcceptsUndef | ReqProtoKey | OptOutput
+type InputKind = | ValidPresent | MissingKey | BadValue
+type Phase = | Start | Done
+
+struct State {
+    field: FieldKind,
+    input: InputKind,
+    phase: Phase,
+    allocated_on_error: Bool,
+    accepted_missing_required: Bool,
+    leaked_optional_undef: Bool,
+    elided_safe_key_check: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any f: FieldKind {
+            any inp: InputKind {
+                State {
+                    field: f,
+                    input: inp,
+                    phase: Start,
+                    allocated_on_error: false,
+                    accepted_missing_required: false,
+                    leaked_optional_undef: false,
+                    elided_safe_key_check: false,
+                }
+            }
+        }
+    }
+
+    action run(self) -> State {
+        require self.phase == Start;
+        let can_elide =
+            self.field == ReqRejectsUndef
+            || (self.field == ReqAcceptsUndef && !GUARD_REJECTS_UNDEF)
+            || (self.field == ReqProtoKey && !GUARD_PROTO_KEYS);
+        let use_mono =
+            self.field != OptOutput || !GUARD_OPTIONAL_OUTPUT;
+
+        let accepted_missing =
+            self.input == MissingKey && can_elide && (self.field == ReqAcceptsUndef || self.field == ReqProtoKey);
+        let failed =
+            self.input == BadValue || (self.input == MissingKey && self.field != OptOutput && !accepted_missing);
+        let alloc_on_err = failed && !VALIDATE_BEFORE_ALLOC;
+        let leaked_opt = self.field == OptOutput && self.input == MissingKey && use_mono;
+
+        Self {
+            ..self,
+            phase: Done,
+            allocated_on_error: alloc_on_err,
+            accepted_missing_required: accepted_missing,
+            leaked_optional_undef: leaked_opt,
+            elided_safe_key_check: self.field == ReqRejectsUndef && can_elide,
+        }
+    }
+
+    action next(self) -> State {
+        self.run()
+    }
+
+    fn never_accept_missing_required(self) -> Bool {
+        !self.accepted_missing_required
+    }
+
+    fn zero_alloc_on_invalid(self) -> Bool {
+        !self.allocated_on_error
+    }
+
+    fn never_leak_omitted_optional(self) -> Bool {
+        !self.leaked_optional_undef
+    }
+
+    fn elides_safe_required_key_check(self) -> Bool {
+        !(self.phase == Done && self.field == ReqRejectsUndef) || self.elided_safe_key_check
+    }
+}
+
+model fixed {
+    const GUARD_REJECTS_UNDEF = true;
+    const GUARD_PROTO_KEYS = true;
+    const VALIDATE_BEFORE_ALLOC = true;
+    const GUARD_OPTIONAL_OUTPUT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_accept_missing_required,
+        State::zero_alloc_on_invalid,
+        State::never_leak_omitted_optional,
+        State::elides_safe_required_key_check,
+    ];
+    deadlock = false;
+}
+
+model elide_on_undef_accepting_bug {
+    const GUARD_REJECTS_UNDEF = false;
+    const GUARD_PROTO_KEYS = true;
+    const VALIDATE_BEFORE_ALLOC = true;
+    const GUARD_OPTIONAL_OUTPUT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_accept_missing_required];
+    deadlock = false;
+    expect = invariant;
+}
+
+model elide_on_proto_key_bug {
+    const GUARD_REJECTS_UNDEF = true;
+    const GUARD_PROTO_KEYS = false;
+    const VALIDATE_BEFORE_ALLOC = true;
+    const GUARD_OPTIONAL_OUTPUT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_accept_missing_required];
+    deadlock = false;
+    expect = invariant;
+}
+
+model alloc_before_validate_bug {
+    const GUARD_REJECTS_UNDEF = true;
+    const GUARD_PROTO_KEYS = true;
+    const VALIDATE_BEFORE_ALLOC = false;
+    const GUARD_OPTIONAL_OUTPUT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::zero_alloc_on_invalid];
+    deadlock = false;
+    expect = invariant;
+}
+
+model monomorphic_on_optional_bug {
+    const GUARD_REJECTS_UNDEF = true;
+    const GUARD_PROTO_KEYS = true;
+    const VALIDATE_BEFORE_ALLOC = true;
+    const GUARD_OPTIONAL_OUTPUT = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_leak_omitted_optional];
+    deadlock = false;
+    expect = invariant;
+}

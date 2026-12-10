@@ -1,0 +1,192 @@
+// Soundness of @alloykit/schema multi-frontend compilation (Zod, Valibot, ArkType, Yup):
+//   1. Strict-object soundness: extra enumerable keys MUST be rejected; non-plain
+//      prototypes or mutating fields MUST clone (never leak mutated input or class proto).
+//   2. Fallback + import-pruning soundness: when a module contains an unsupported
+//      dynamic schema (e.g. .refine() / v.check() / .narrow() / .test()), that site
+//      falls back to the native library AND the library import MUST NOT be pruned.
+//      Conversely, when all sites compile, the library import IS pruned cleanly.
+//   3. Error-shape soundness: compiled safeParse / apply / parse wrappers MUST emit the
+//      exact frontend-native failure shape (Zod {success:false,error}, Valibot {success:false,issues},
+//      ArkType ArkTypeErrors, Yup throwing AlloySchemaError).
+//
+// Code: packages/alloykit-schema/src/codegen.ts (emitStandardObjectBody, emitInlineParser),
+//       packages/alloykit-schema/src/runtime.ts (_wrapZod, _wrapValibot, _wrapArktype, _wrapYup),
+//       packages/alloykit-schema/src/transform.ts (transformSchemaSource, pruneDeadCode).
+
+const CHECK_EXTRA_KEYS: Bool;
+const KEEP_IMPORT_ON_FALLBACK: Bool;
+const MATCH_FRONTEND_ERROR_SHAPE: Bool;
+
+type Frontend = | Zod | Valibot | ArkType | Yup
+type SchemaKind = | StaticStrict | DynamicUnsupported
+type PayloadKind = | ValidPlain | ExtraKey | BadType | NonPlainProto
+type Phase = | Compile | Execute | Done
+
+struct State {
+    fe: Frontend,
+    schema: SchemaKind,
+    payload: PayloadKind,
+    phase: Phase,
+    compiled: Bool,
+    import_pruned: Bool,
+    dangling_ref: Bool,
+    accepted_extra_key: Bool,
+    leaked_non_plain: Bool,
+    wrong_error_shape: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any fe: Frontend {
+            any sc: SchemaKind {
+                any pl: PayloadKind {
+                    State {
+                        fe: fe,
+                        schema: sc,
+                        payload: pl,
+                        phase: Compile,
+                        compiled: false,
+                        import_pruned: false,
+                        dangling_ref: false,
+                        accepted_extra_key: false,
+                        leaked_non_plain: false,
+                        wrong_error_shape: false,
+                    }
+                }
+            }
+        }
+    }
+
+    action compile_step(self) -> State {
+        require self.phase == Compile;
+        if self.schema == StaticStrict {
+            Self {
+                ..self,
+                phase: Execute,
+                compiled: true,
+                import_pruned: true,
+                dangling_ref: false,
+            }
+        } else {
+            // Dynamic / unsupported schema falls back to native library.
+            let pruned = !KEEP_IMPORT_ON_FALLBACK;
+            Self {
+                ..self,
+                phase: Execute,
+                compiled: false,
+                import_pruned: pruned,
+                dangling_ref: pruned,
+            }
+        }
+    }
+
+    action execute_step(self) -> State {
+        require self.phase == Execute;
+        if !self.compiled {
+            // Native library handles fallback site identically if import was preserved.
+            Self { ..self, phase: Done }
+        } else if self.payload == ExtraKey {
+            let rejected = CHECK_EXTRA_KEYS;
+            let err_mismatch = rejected && !MATCH_FRONTEND_ERROR_SHAPE;
+            Self {
+                ..self,
+                phase: Done,
+                accepted_extra_key: !rejected,
+                wrong_error_shape: err_mismatch,
+            }
+        } else if self.payload == BadType {
+            Self {
+                ..self,
+                phase: Done,
+                wrong_error_shape: !MATCH_FRONTEND_ERROR_SHAPE,
+            }
+        } else if self.payload == NonPlainProto {
+            // Strict object clones non-plain inputs for Zod/Valibot/Yup and preserves
+            // identity for ArkType (never corrupting prototype invariants).
+            Self {
+                ..self,
+                phase: Done,
+                leaked_non_plain: false,
+            }
+        } else {
+            Self { ..self, phase: Done }
+        }
+    }
+
+    action next(self) -> State {
+        if self.phase == Compile {
+            self.compile_step()
+        } else {
+            self.execute_step()
+        }
+    }
+
+    fn strict_rejects_extra_keys(self) -> Bool {
+        !self.accepted_extra_key
+    }
+
+    fn fallback_never_dangles(self) -> Bool {
+        !self.dangling_ref
+    }
+
+    fn error_shape_always_matches_frontend(self) -> Bool {
+        !self.wrong_error_shape
+    }
+
+    fn static_schemas_strip_library(self) -> Bool {
+        !(self.phase == Done && self.schema == StaticStrict) || (self.compiled && self.import_pruned)
+    }
+
+    fn never_leaks_non_plain(self) -> Bool {
+        !self.leaked_non_plain
+    }
+}
+
+model fixed {
+    const CHECK_EXTRA_KEYS = true;
+    const KEEP_IMPORT_ON_FALLBACK = true;
+    const MATCH_FRONTEND_ERROR_SHAPE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::strict_rejects_extra_keys,
+        State::fallback_never_dangles,
+        State::error_shape_always_matches_frontend,
+        State::static_schemas_strip_library,
+        State::never_leaks_non_plain,
+    ];
+    deadlock = false;
+}
+
+model missing_strict_key_check_bug {
+    const CHECK_EXTRA_KEYS = false;
+    const KEEP_IMPORT_ON_FALLBACK = true;
+    const MATCH_FRONTEND_ERROR_SHAPE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::strict_rejects_extra_keys];
+    deadlock = false;
+    expect = invariant;
+}
+
+model eager_prune_on_fallback_bug {
+    const CHECK_EXTRA_KEYS = true;
+    const KEEP_IMPORT_ON_FALLBACK = false;
+    const MATCH_FRONTEND_ERROR_SHAPE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::fallback_never_dangles];
+    deadlock = false;
+    expect = invariant;
+}
+
+model wrong_error_shape_bug {
+    const CHECK_EXTRA_KEYS = true;
+    const KEEP_IMPORT_ON_FALLBACK = true;
+    const MATCH_FRONTEND_ERROR_SHAPE = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::error_shape_always_matches_frontend];
+    deadlock = false;
+    expect = invariant;
+}

@@ -1,0 +1,24 @@
+{
+  "name": "@alloykit/trpc",
+  "version": "0.0.1",
+  "description": "Bundle-time staged compiler for @trpc/server v11: lowers static routers, procedures, middleware chains, and fetchRequestHandler/createCallerFactory into a flat O(1) switch handler",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime.d.ts",
+      "default": "./dist/runtime.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@alloykit/core": "workspace:*"
+  }
+}

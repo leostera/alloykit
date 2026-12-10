@@ -1,0 +1,24 @@
+{
+  "name": "@alloykit/xstate",
+  "version": "0.0.1",
+  "description": "Bundle-time AOT statechart-to-flat-FSM compiler for XState v5: lowers static machines to zero-allocation integer-tagged switch transition functions",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime.d.ts",
+      "default": "./dist/runtime.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@alloykit/core": "workspace:*"
+  }
+}

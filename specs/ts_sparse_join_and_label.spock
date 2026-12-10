@@ -1,0 +1,109 @@
+// Soundness of @alloykit/ts sparse-array `.map(f).join(sep)` and labelled `for..of` fusion.
+//
+// Models two real soundness bugs caught by formal audit of `ir.ts` & `transform.ts`:
+//   1. `sparse_map_join_hole_bug`: omitting the hole guard on `.map(f).join(sep)` invokes
+//      `f(undefined)` on holes (`["a", , "b"].map(x => x.toUpperCase()).join(",")` throws
+//      TypeError instead of returning `"A,,B"`). Fix: on a hole, emit the join separator
+//      slot and `continue` WITHOUT invoking `f`!
+//   2. `labelled_for_of_break_bug`: replacing `outer: for (const x of xs.filter(...))` with
+//      a block `{ const __ak_fa = xs; for (...) { continue outer; } }` turns `outer:` into
+//      a block label, causing a JS SyntaxError on `continue outer`!
+
+const GUARD_SPARSE_MAP_JOIN_HOLE: Bool;
+const REJECT_LABELLED_FOR_OF: Bool;
+
+type CaseKind =
+    | DenseMapJoin
+    | SparseMapJoin
+    | UnlabelledForOf
+    | LabelledForOf
+
+type Phase = | Start | Done
+
+struct State {
+    kind: CaseKind,
+    phase: Phase,
+    invoked_map_on_hole: Bool,
+    preserved_empty_join_slot: Bool,
+    illegal_label_syntax_err: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any k: CaseKind {
+            State {
+                kind: k,
+                phase: Start,
+                invoked_map_on_hole: false,
+                preserved_empty_join_slot: true,
+                illegal_label_syntax_err: false,
+            }
+        }
+    }
+
+    action lower(self) -> State {
+        require self.phase == Start;
+        if self.kind == DenseMapJoin || self.kind == UnlabelledForOf {
+            Self { ..self, phase: Done }
+        } else if self.kind == SparseMapJoin {
+            if GUARD_SPARSE_MAP_JOIN_HOLE {
+                // Emits separator slot and skips `map` callback on sparse hole!
+                Self { ..self, phase: Done, invoked_map_on_hole: false, preserved_empty_join_slot: true }
+            } else {
+                // Bug: invokes `f(undefined)` on hole -> NaN or TypeError!
+                Self { ..self, phase: Done, invoked_map_on_hole: true, preserved_empty_join_slot: false }
+            }
+        } else {
+            // LabelledForOf
+            if REJECT_LABELLED_FOR_OF {
+                Self { ..self, phase: Done, illegal_label_syntax_err: false }
+            } else {
+                Self { ..self, phase: Done, illegal_label_syntax_err: true }
+            }
+        }
+    }
+
+    action next(self) -> State {
+        self.lower()
+    }
+
+    fn never_invoke_map_on_sparse_hole(self) -> Bool {
+        !self.invoked_map_on_hole && self.preserved_empty_join_slot
+    }
+
+    fn never_break_labelled_for_of(self) -> Bool {
+        !self.illegal_label_syntax_err
+    }
+}
+
+model fixed {
+    const GUARD_SPARSE_MAP_JOIN_HOLE = true;
+    const REJECT_LABELLED_FOR_OF = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_invoke_map_on_sparse_hole,
+        State::never_break_labelled_for_of,
+    ];
+    deadlock = false;
+}
+
+model sparse_map_join_hole_bug {
+    const GUARD_SPARSE_MAP_JOIN_HOLE = false;
+    const REJECT_LABELLED_FOR_OF = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_invoke_map_on_sparse_hole];
+    deadlock = false;
+    expect = invariant;
+}
+
+model labelled_for_of_break_bug {
+    const GUARD_SPARSE_MAP_JOIN_HOLE = true;
+    const REJECT_LABELLED_FOR_OF = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_break_labelled_for_of];
+    deadlock = false;
+    expect = invariant;
+}

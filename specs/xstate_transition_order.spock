@@ -1,0 +1,219 @@
+// Soundness of @alloykit/xstate transition lowering:
+//   1. Strict SCXML / XState v5 action order: exit -> transition actions -> entry.
+//   2. XState v5 in-order `assign`: side effects before `assign` see old context,
+//      side effects after `assign` and `entry` actions see updated context.
+//   3. Guard short-circuiting & child-over-parent priority: guards evaluate in
+//      declaration order (child before parent), stopping immediately on the first
+//      enabled branch so trailing guards are never evaluated.
+//
+// Code: packages/alloykit-xstate/src/ir.ts (lowerMachineToFlatFsm),
+//       packages/alloykit-xstate/src/codegen.ts (emitBranchList, emitTransitionBody).
+
+const EXIT_BEFORE_ENTRY: Bool;
+const SHORT_CIRCUIT_GUARDS: Bool;
+const IN_ORDER_ASSIGN: Bool;
+
+type GuardCase = | ChildG1Pass | ChildG2Pass | ParentFallback
+type Phase = | Start | EvalG1 | EvalG2 | EvalParent | DoExit | DoTransBefore | DoAssign | DoTransAfter | DoEntry | Done
+
+struct State {
+    gcase: GuardCase,
+    phase: Phase,
+    g1_checked: Bool,
+    g2_checked: Bool,
+    parent_checked: Bool,
+    selected: Int, // 0 = none, 1 = child1, 2 = child2, 3 = parent
+    ctx: Int,
+    exit_ran: Bool,
+    entry_ran: Bool,
+    exit_before_entry_violated: Bool,
+    before_saw: Int,
+    after_saw: Int,
+    entry_saw: Int,
+}
+
+impl State {
+    action init() -> State {
+        any gc: GuardCase {
+            State {
+                gcase: gc,
+                phase: Start,
+                g1_checked: false,
+                g2_checked: false,
+                parent_checked: false,
+                selected: 0,
+                ctx: 0,
+                exit_ran: false,
+                entry_ran: false,
+                exit_before_entry_violated: false,
+                before_saw: -1,
+                after_saw: -1,
+                entry_saw: -1,
+            }
+        }
+    }
+
+    action start_eval(self) -> State {
+        require self.phase == Start;
+        Self { ..self, phase: EvalG1 }
+    }
+
+    action eval_g1(self) -> State {
+        require self.phase == EvalG1;
+        if self.gcase == ChildG1Pass {
+            if SHORT_CIRCUIT_GUARDS {
+                Self { ..self, g1_checked: true, selected: 1, phase: DoExit }
+            } else {
+                // Buggy non-short-circuiting evaluator keeps checking G2!
+                Self { ..self, g1_checked: true, selected: 1, phase: EvalG2 }
+            }
+        } else {
+            Self { ..self, g1_checked: true, phase: EvalG2 }
+        }
+    }
+
+    action eval_g2(self) -> State {
+        require self.phase == EvalG2;
+        if self.gcase == ChildG2Pass {
+            if SHORT_CIRCUIT_GUARDS {
+                Self { ..self, g2_checked: true, selected: 2, phase: DoExit }
+            } else {
+                Self { ..self, g2_checked: true, selected: 2, phase: EvalParent }
+            }
+        } else {
+            if self.selected != 0 {
+                // Already selected G1 in non-short-circuit bug mode
+                Self { ..self, g2_checked: true, phase: EvalParent }
+            } else {
+                Self { ..self, g2_checked: true, phase: EvalParent }
+            }
+        }
+    }
+
+    action eval_parent(self) -> State {
+        require self.phase == EvalParent;
+        let next_sel = if self.selected != 0 { self.selected } else { 3 };
+        Self { ..self, parent_checked: true, selected: next_sel, phase: DoExit }
+    }
+
+    action run_exit(self) -> State {
+        require self.phase == DoExit;
+        if EXIT_BEFORE_ENTRY {
+            Self { ..self, exit_ran: true, phase: DoTransBefore }
+        } else {
+            // Buggy emitter runs entry BEFORE exit!
+            Self {
+                ..self,
+                entry_ran: true,
+                entry_saw: self.ctx,
+                exit_before_entry_violated: true,
+                phase: DoTransBefore,
+            }
+        }
+    }
+
+    action run_trans_before(self) -> State {
+        require self.phase == DoTransBefore;
+        if IN_ORDER_ASSIGN {
+            Self { ..self, before_saw: self.ctx, phase: DoAssign }
+        } else {
+            // XState v4-style assign-hoisting bug: mutates ctx BEFORE earlier actions!
+            Self { ..self, ctx: self.ctx + 1, before_saw: self.ctx + 1, phase: DoTransAfter }
+        }
+    }
+
+    action run_assign(self) -> State {
+        require self.phase == DoAssign;
+        Self { ..self, ctx: self.ctx + 1, phase: DoTransAfter }
+    }
+
+    action run_trans_after(self) -> State {
+        require self.phase == DoTransAfter;
+        Self { ..self, after_saw: self.ctx, phase: DoEntry }
+    }
+
+    action run_entry(self) -> State {
+        require self.phase == DoEntry;
+        if EXIT_BEFORE_ENTRY {
+            Self { ..self, entry_ran: true, entry_saw: self.ctx, phase: Done }
+        } else {
+            Self { ..self, exit_ran: true, phase: Done }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.start_eval(),
+            self.eval_g1(),
+            self.eval_g2(),
+            self.eval_parent(),
+            self.run_exit(),
+            self.run_trans_before(),
+            self.run_assign(),
+            self.run_trans_after(),
+            self.run_entry(),
+        }
+    }
+
+    fn exit_precedes_entry(self) -> Bool {
+        !self.exit_before_entry_violated && (!(self.phase == Done) || (self.exit_ran && self.entry_ran))
+    }
+
+    fn guard_short_circuits_cleanly(self) -> Bool {
+        let g1_ok = !(self.phase == Done && self.gcase == ChildG1Pass) || (self.selected == 1 && self.g1_checked && !self.g2_checked && !self.parent_checked);
+        let g2_ok = !(self.phase == Done && self.gcase == ChildG2Pass) || (self.selected == 2 && self.g1_checked && self.g2_checked && !self.parent_checked);
+        let p_ok = !(self.phase == Done && self.gcase == ParentFallback) || (self.selected == 3 && self.g1_checked && self.g2_checked && self.parent_checked);
+        g1_ok && g2_ok && p_ok
+    }
+
+    fn assign_visibility_in_order(self) -> Bool {
+        !(self.phase == Done) || (self.before_saw == 0 && self.after_saw == 1 && self.entry_saw == 1)
+    }
+}
+
+model fixed {
+    const EXIT_BEFORE_ENTRY = true;
+    const SHORT_CIRCUIT_GUARDS = true;
+    const IN_ORDER_ASSIGN = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::exit_precedes_entry,
+        State::guard_short_circuits_cleanly,
+        State::assign_visibility_in_order,
+    ];
+    deadlock = false;
+}
+
+model reordered_entry_before_exit_bug {
+    const EXIT_BEFORE_ENTRY = false;
+    const SHORT_CIRCUIT_GUARDS = true;
+    const IN_ORDER_ASSIGN = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::exit_precedes_entry];
+    deadlock = false;
+    expect = invariant;
+}
+
+model guard_no_short_circuit_bug {
+    const EXIT_BEFORE_ENTRY = true;
+    const SHORT_CIRCUIT_GUARDS = false;
+    const IN_ORDER_ASSIGN = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::guard_short_circuits_cleanly];
+    deadlock = false;
+    expect = invariant;
+}
+
+model assign_hoist_v4_bug {
+    const EXIT_BEFORE_ENTRY = true;
+    const SHORT_CIRCUIT_GUARDS = true;
+    const IN_ORDER_ASSIGN = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::assign_visibility_in_order];
+    deadlock = false;
+    expect = invariant;
+}

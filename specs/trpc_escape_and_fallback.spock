@@ -1,0 +1,145 @@
+// Soundness of @alloykit/trpc static analysis, escape analysis, TRPCError rewriting,
+// and graceful onUnsupported: "fallback" guards.
+//
+// Verifies:
+//   1. Unsupported dynamic/streaming patterns (subscriptions/SSE, custom superjson
+//      transformer, computed/spread router keys) MUST fall back cleanly rather than
+//      silently miscompiling.
+//   2. Type-only exports (`export type AppRouter = typeof appRouter`) are NOT runtime
+//      escapes and safely allow 100% @trpc/server stripping + TRPCError rewriting.
+//   3. Runtime router escapes (exported value or external dynamic reference) MUST NOT
+//      prune the router or rewrite TRPCError away from native @trpc/server, preserving
+//      external `instanceof TRPCError` and `appRouter._def` contracts.
+//
+// Code: packages/alloykit-trpc/src/analyze.ts (analyzeTrpcModule, checkEscapes),
+//       packages/alloykit-trpc/src/transform.ts (transformTrpcSource).
+
+const GUARD_UNSUPPORTED_FEATURES: Bool;
+const GUARD_RUNTIME_ESCAPE: Bool;
+
+type ModuleShape =
+    | PureStatic
+    | TypeOnlyExport
+    | RuntimeExportedRouter
+    | ExternalDynamicEscape
+    | HasSubscription
+    | CustomTransformer
+    | DynamicRouterKey
+
+type Phase = | Start | Analyzed | Emitted
+
+struct State {
+    shape: ModuleShape,
+    phase: Phase,
+    compiled_consumers: Bool,
+    stripped_trpc: Bool,
+    rewrote_trpc_error: Bool,
+    fell_back: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any s: ModuleShape {
+            State {
+                shape: s,
+                phase: Start,
+                compiled_consumers: false,
+                stripped_trpc: false,
+                rewrote_trpc_error: false,
+                fell_back: false,
+            }
+        }
+    }
+
+    action analyze(self) -> State {
+        require self.phase == Start;
+        let is_unsupported =
+            self.shape == HasSubscription ||
+            self.shape == CustomTransformer ||
+            self.shape == DynamicRouterKey;
+        if is_unsupported && GUARD_UNSUPPORTED_FEATURES {
+            Self { ..self, phase: Analyzed, fell_back: true }
+        } else {
+            Self { ..self, phase: Analyzed, compiled_consumers: true }
+        }
+    }
+
+    action emit(self) -> State {
+        require self.phase == Analyzed;
+        if self.fell_back {
+            Self { ..self, phase: Emitted }
+        } else {
+            let has_runtime_escape =
+                self.shape == RuntimeExportedRouter ||
+                self.shape == ExternalDynamicEscape;
+            let can_strip = if GUARD_RUNTIME_ESCAPE { !has_runtime_escape } else { true };
+            Self {
+                ..self,
+                phase: Emitted,
+                stripped_trpc: can_strip,
+                rewrote_trpc_error: can_strip,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.analyze(),
+            self.emit(),
+        }
+    }
+
+    fn unsupported_never_miscompiled(self) -> Bool {
+        let is_unsupported =
+            self.shape == HasSubscription ||
+            self.shape == CustomTransformer ||
+            self.shape == DynamicRouterKey;
+        !(self.phase == Emitted && is_unsupported) || (self.fell_back && !self.compiled_consumers && !self.stripped_trpc)
+    }
+
+    fn type_only_export_still_strips_trpc(self) -> Bool {
+        !(self.phase == Emitted && (self.shape == PureStatic || self.shape == TypeOnlyExport))
+            || (self.compiled_consumers && self.stripped_trpc && self.rewrote_trpc_error)
+    }
+
+    fn escape_preserves_native_contract(self) -> Bool {
+        let has_runtime_escape =
+            self.shape == RuntimeExportedRouter ||
+            self.shape == ExternalDynamicEscape;
+        !(self.phase == Emitted && has_runtime_escape)
+            || (!self.stripped_trpc && !self.rewrote_trpc_error)
+    }
+}
+
+model fixed {
+    const GUARD_UNSUPPORTED_FEATURES = true;
+    const GUARD_RUNTIME_ESCAPE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::unsupported_never_miscompiled,
+        State::type_only_export_still_strips_trpc,
+        State::escape_preserves_native_contract,
+    ];
+    deadlock = false;
+}
+
+model buggy_compile_unsupported {
+    const GUARD_UNSUPPORTED_FEATURES = false;
+    const GUARD_RUNTIME_ESCAPE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::unsupported_never_miscompiled];
+    deadlock = false;
+    expect = invariant;
+}
+
+model buggy_strip_on_runtime_escape {
+    const GUARD_UNSUPPORTED_FEATURES = true;
+    const GUARD_RUNTIME_ESCAPE = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::escape_preserves_native_contract];
+    deadlock = false;
+    expect = invariant;
+}

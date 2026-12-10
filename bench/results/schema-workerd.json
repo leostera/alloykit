@@ -1,0 +1,179 @@
+{
+  "benchmark": "@alloykit/schema (Zod v4, Valibot v1, ArkType v2, Yup v1)",
+  "runtime": "Cloudflare workerd (V8)",
+  "timestamp": "2026-12-10T05:25:28.833Z",
+  "results": [
+    {
+      "frontend": "Zod v4",
+      "zeroEval": true,
+      "libraryStripped": true,
+      "bundle": {
+        "nativeMinKb": 443.67,
+        "compiledMinKb": 2.88,
+        "nativeGzKb": 92.03,
+        "compiledGzKb": 1.16,
+        "gzReductionPct": 98.7
+      },
+      "verify": {
+        "native": {
+          "ok": true,
+          "valid": true,
+          "invalid": false
+        },
+        "compiled": {
+          "ok": true,
+          "valid": true,
+          "invalid": false
+        }
+      },
+      "latencyNsPerOp": {
+        "native": {
+          "ok": true,
+          "validNs": 2090,
+          "invalidNs": 4460
+        },
+        "compiled": {
+          "ok": true,
+          "validNs": 120,
+          "invalidNs": 130
+        }
+      },
+      "isolateFootprint": {
+        "emptyRssKb": 59296,
+        "nativeRssDeltaPerIsoKb": 7248,
+        "compiledRssDeltaPerIsoKb": 21.6,
+        "nativeBootMs": 6.7,
+        "compiledBootMs": 0.4
+      }
+    },
+    {
+      "frontend": "Valibot v1",
+      "zeroEval": true,
+      "libraryStripped": true,
+      "bundle": {
+        "nativeMinKb": 6.68,
+        "compiledMinKb": 3,
+        "nativeGzKb": 2.18,
+        "compiledGzKb": 1.17,
+        "gzReductionPct": 46.3
+      },
+      "verify": {
+        "native": {
+          "ok": true,
+          "valid": true,
+          "invalid": false
+        },
+        "compiled": {
+          "ok": true,
+          "valid": true,
+          "invalid": false
+        }
+      },
+      "latencyNsPerOp": {
+        "native": {
+          "ok": true,
+          "validNs": 3000,
+          "invalidNs": 3250
+        },
+        "compiled": {
+          "ok": true,
+          "validNs": 150,
+          "invalidNs": 60
+        }
+      },
+      "isolateFootprint": {
+        "emptyRssKb": 59296,
+        "nativeRssDeltaPerIsoKb": 44,
+        "compiledRssDeltaPerIsoKb": 0.8,
+        "nativeBootMs": 0.5,
+        "compiledBootMs": 0.4
+      }
+    },
+    {
+      "frontend": "ArkType v2",
+      "zeroEval": true,
+      "libraryStripped": true,
+      "bundle": {
+        "nativeMinKb": 152.82,
+        "compiledMinKb": 3.47,
+        "nativeGzKb": 47.33,
+        "compiledGzKb": 1.25,
+        "gzReductionPct": 97.4
+      },
+      "verify": {
+        "native": {
+          "ok": true,
+          "valid": true,
+          "invalid": false
+        },
+        "compiled": {
+          "ok": true,
+          "valid": true,
+          "invalid": false
+        }
+      },
+      "latencyNsPerOp": {
+        "native": {
+          "ok": true,
+          "validNs": 2650,
+          "invalidNs": 700
+        },
+        "compiled": {
+          "ok": true,
+          "validNs": 260,
+          "invalidNs": 380
+        }
+      },
+      "isolateFootprint": {
+        "emptyRssKb": 59296,
+        "nativeRssDeltaPerIsoKb": 9008,
+        "compiledRssDeltaPerIsoKb": 11.2,
+        "nativeBootMs": 0.3,
+        "compiledBootMs": 0.75
+      }
+    },
+    {
+      "frontend": "Yup v1",
+      "zeroEval": true,
+      "libraryStripped": true,
+      "bundle": {
+        "nativeMinKb": 41.36,
+        "compiledMinKb": 2.19,
+        "nativeGzKb": 13.31,
+        "compiledGzKb": 0.9,
+        "gzReductionPct": 93.2
+      },
+      "verify": {
+        "native": {
+          "ok": true,
+          "valid": true,
+          "invalid": false
+        },
+        "compiled": {
+          "ok": true,
+          "valid": true,
+          "invalid": false
+        }
+      },
+      "latencyNsPerOp": {
+        "native": {
+          "ok": true,
+          "validNs": 13690,
+          "invalidNs": 11350
+        },
+        "compiled": {
+          "ok": true,
+          "validNs": 240,
+          "invalidNs": 150
+        }
+      },
+      "isolateFootprint": {
+        "emptyRssKb": 59296,
+        "nativeRssDeltaPerIsoKb": 508.8,
+        "compiledRssDeltaPerIsoKb": 12,
+        "nativeBootMs": 0.8,
+        "compiledBootMs": 0.15
+      }
+    }
+  ]
+}

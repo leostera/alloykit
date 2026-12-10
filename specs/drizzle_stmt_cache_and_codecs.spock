@@ -1,0 +1,135 @@
+// Soundness of @alloykit/drizzle runtime statement caching & null-preserving column codecs:
+//   1. Statement cache isolation: `bun:sqlite` prepared statements MUST be cached in a
+//      WeakMap keyed by Database instance (`_stmtCache.get(db).get(sql)`). A flat global
+//      `Map<sql, Stmt>` would return DB1's prepared statement when DB2 runs the same SQL,
+//      causing cross-database leakage or closed-handle failures.
+//   2. Cache reuse: repeated execution of the same SQL on the same DB instance hits the cache.
+//   3. Null-preserving codecs: encoding/decoding `null` on `sqlite_boolean`, `sqlite_timestamp`,
+//      `sqlite_timestamp_ms`, and `json` columns MUST return `null` (never coerce to `0`,
+//      `false`, `Date(0)`, or `"null"`).
+//
+// Code: packages/alloykit-drizzle/src/runtime.ts (_stmtCache, _prepBun, _encBool/_decBool,
+//       _encTs/_decTs, _encJson/_decJson).
+
+const KEY_CACHE_BY_DB_INSTANCE: Bool;
+const PRESERVE_NULL_IN_CODECS: Bool;
+
+type DbId = | DbA | DbB
+type ValueKind = | NullVal | NonNullVal
+type Phase = | Start | FirstPrepared | SecondExecuted | Done
+
+struct State {
+    second_db: DbId,
+    val_kind: ValueKind,
+    phase: Phase,
+    cached_owner: DbId,
+    cache_hit: Bool,
+    cross_db_stmt_leak: Bool,
+    null_corrupted: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any db2: DbId {
+            any vk: ValueKind {
+                State {
+                    second_db: db2,
+                    val_kind: vk,
+                    phase: Start,
+                    cached_owner: DbA,
+                    cache_hit: false,
+                    cross_db_stmt_leak: false,
+                    null_corrupted: false,
+                }
+            }
+        }
+    }
+
+    action prepare_first_on_db_a(self) -> State {
+        require self.phase == Start;
+        Self { ..self, phase: FirstPrepared, cached_owner: DbA }
+    }
+
+    action execute_second(self) -> State {
+        require self.phase == FirstPrepared;
+        if KEY_CACHE_BY_DB_INSTANCE {
+            let hit = self.second_db == self.cached_owner;
+            Self {
+                ..self,
+                phase: SecondExecuted,
+                cache_hit: hit,
+                cross_db_stmt_leak: false,
+            }
+        } else {
+            Self {
+                ..self,
+                phase: SecondExecuted,
+                cache_hit: true,
+                cross_db_stmt_leak: self.second_db != self.cached_owner,
+            }
+        }
+    }
+
+    action roundtrip_codec(self) -> State {
+        require self.phase == SecondExecuted;
+        let corrupted = self.val_kind == NullVal && !PRESERVE_NULL_IN_CODECS;
+        Self {
+            ..self,
+            phase: Done,
+            null_corrupted: corrupted,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.prepare_first_on_db_a(),
+            self.execute_second(),
+            self.roundtrip_codec(),
+        }
+    }
+
+    fn no_cross_db_statement_leak(self) -> Bool {
+        !self.cross_db_stmt_leak
+    }
+
+    fn same_db_reuses_prepared_stmt(self) -> Bool {
+        !(self.phase == Done && self.second_db == DbA) || self.cache_hit
+    }
+
+    fn null_values_never_corrupted(self) -> Bool {
+        !self.null_corrupted
+    }
+}
+
+model fixed {
+    const KEY_CACHE_BY_DB_INSTANCE = true;
+    const PRESERVE_NULL_IN_CODECS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_cross_db_statement_leak,
+        State::same_db_reuses_prepared_stmt,
+        State::null_values_never_corrupted,
+    ];
+    deadlock = false;
+}
+
+model global_sql_cache_cross_db_bug {
+    const KEY_CACHE_BY_DB_INSTANCE = false;
+    const PRESERVE_NULL_IN_CODECS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_cross_db_statement_leak];
+    deadlock = false;
+    expect = invariant;
+}
+
+model null_coercion_codec_bug {
+    const KEY_CACHE_BY_DB_INSTANCE = true;
+    const PRESERVE_NULL_IN_CODECS = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::null_values_never_corrupted];
+    deadlock = false;
+    expect = invariant;
+}

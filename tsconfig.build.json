@@ -11,7 +11,19 @@
       "path": "packages/alloykit-hono"
     },
     {
+      "path": "packages/alloykit-drizzle"
+    },
+    {
+      "path": "packages/alloykit-schema"
+    },
+    {
+      "path": "packages/alloykit-trpc"
+    },
+    {
       "path": "packages/alloykit-ts"
+    },
+    {
+      "path": "packages/alloykit-xstate"
     },
     {
       "path": "packages/alloykit-esbuild"

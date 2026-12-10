@@ -1,0 +1,119 @@
+// Soundness of JOIN column qualification & D1 positional vs object row hydration:
+//   1. When a SELECT includes one or more JOINs (`innerJoin`/`leftJoin`/`rightJoin`/`fullJoin`),
+//      projected columns MUST be table-qualified (`"users"."id", "posts"."id"`); unqualified
+//      `"id"` raises SQLite/Postgres `ambiguous column name` errors.
+//   2. On Cloudflare D1, when `.raw()` is supported by the binding, `_d1All`/`_d1Get` MUST use
+//      positional array hydration (`r[0], r[1]`) rather than object `.all()`/`first()` hydration
+//      (`r["id"]`), preventing silent column-name overwrite on JOINs sharing column names.
+//   3. On minimal D1 bindings lacking `.raw()`, single-table queries cleanly fall back to
+//      object hydration via `.all().results` / `.first()`.
+//
+// Code: packages/alloykit-drizzle/src/ir.ts (compileProjectionCols, isTableQualified),
+//       packages/alloykit-drizzle/src/runtime.ts (_d1All, _d1Get).
+
+const QUALIFY_JOIN_COLUMNS: Bool;
+const PREFER_D1_RAW_POSITIONAL: Bool;
+
+type QueryShape = | SingleTable | JoinedSharedColName
+type D1Capability = | FullD1WithRaw | MinimalD1ObjOnly
+type Phase = | Start | SqlBuilt | Hydrated
+
+struct State {
+    shape: QueryShape,
+    cap: D1Capability,
+    phase: Phase,
+    sql_ambiguous_error: Bool,
+    used_positional: Bool,
+    col_collision_corrupted: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any s: QueryShape {
+            any c: D1Capability {
+                State {
+                    shape: s,
+                    cap: c,
+                    phase: Start,
+                    sql_ambiguous_error: false,
+                    used_positional: false,
+                    col_collision_corrupted: false,
+                }
+            }
+        }
+    }
+
+    action build_sql(self) -> State {
+        require self.phase == Start;
+        let ambiguous = self.shape == JoinedSharedColName && !QUALIFY_JOIN_COLUMNS;
+        Self {
+            ..self,
+            phase: SqlBuilt,
+            sql_ambiguous_error: ambiguous,
+        }
+    }
+
+    action hydrate_d1(self) -> State {
+        require self.phase == SqlBuilt;
+        let use_pos = self.cap == FullD1WithRaw && PREFER_D1_RAW_POSITIONAL;
+        let collision = self.shape == JoinedSharedColName && self.cap == FullD1WithRaw && !use_pos;
+        Self {
+            ..self,
+            phase: Hydrated,
+            used_positional: use_pos,
+            col_collision_corrupted: collision,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.build_sql(),
+            self.hydrate_d1(),
+        }
+    }
+
+    fn no_ambiguous_join_sql(self) -> Bool {
+        !self.sql_ambiguous_error
+    }
+
+    fn no_d1_join_column_collision(self) -> Bool {
+        !self.col_collision_corrupted
+    }
+
+    fn minimal_d1_uses_object_mode(self) -> Bool {
+        !(self.phase == Hydrated && self.cap == MinimalD1ObjOnly) || !self.used_positional
+    }
+}
+
+model fixed {
+    const QUALIFY_JOIN_COLUMNS = true;
+    const PREFER_D1_RAW_POSITIONAL = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_ambiguous_join_sql,
+        State::no_d1_join_column_collision,
+        State::minimal_d1_uses_object_mode,
+    ];
+    deadlock = false;
+}
+
+model unqualified_join_ambiguous_sql_bug {
+    const QUALIFY_JOIN_COLUMNS = false;
+    const PREFER_D1_RAW_POSITIONAL = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_ambiguous_join_sql];
+    deadlock = false;
+    expect = invariant;
+}
+
+model object_mode_join_collision_bug {
+    const QUALIFY_JOIN_COLUMNS = true;
+    const PREFER_D1_RAW_POSITIONAL = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_d1_join_column_collision];
+    deadlock = false;
+    expect = invariant;
+}

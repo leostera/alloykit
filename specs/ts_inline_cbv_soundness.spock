@@ -1,0 +1,115 @@
+// Soundness of @alloykit/ts small-function inlining (`ts:inline`).
+//
+// Models three real call-by-value & lexical-hygiene bugs caught by formal audit of
+// `packages/alloykit-ts/src/transform.ts`:
+//   1. `cbv_short_circuit_drop_bug`: substituting a single-use impure arg (`++count`)
+//      into a conditional/short-circuit branch (`cond ? 0 : fallback`) drops the side effect!
+//   2. `cbv_arg_reorder_bug`: substituting single-use impure args into a body that reads
+//      parameters out of order (`(a, b) => b - a` called with `sub(x++, x * 10)`) inverts
+//      JavaScript's left-to-right argument evaluation order!
+//   3. `free_var_capture_bug`: inlining `const addK = (x) => x + K` into a scope that
+//      shadows `K` (`const K = 999; addK(5)`) captures the inner `K` instead of outer `K`!
+
+const BIND_IMPURE_ARGS_EAGERLY: Bool;
+const CHECK_FREE_VAR_SHADOWING: Bool;
+
+type CallKind =
+    | PureDirect
+    | ImpureInShortCircuit
+    | ImpureOutOfOrder
+    | ShadowedFreeVar
+
+type Phase = | Start | Done
+
+struct State {
+    call: CallKind,
+    phase: Phase,
+    inlined_safely: Bool,
+    cbv_violated: Bool,
+    hygiene_captured: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any c: CallKind {
+            State {
+                call: c,
+                phase: Start,
+                inlined_safely: false,
+                cbv_violated: false,
+                hygiene_captured: false,
+            }
+        }
+    }
+
+    action inline_call(self) -> State {
+        require self.phase == Start;
+        if self.call == PureDirect {
+            Self { ..self, phase: Done, inlined_safely: true }
+        } else if self.call == ShadowedFreeVar {
+            if CHECK_FREE_VAR_SHADOWING {
+                // Skip inlining (or alpha-rename); never capture inner binding!
+                Self { ..self, phase: Done, inlined_safely: false }
+            } else {
+                Self { ..self, phase: Done, inlined_safely: false, hygiene_captured: true }
+            }
+        } else {
+            // ImpureInShortCircuit or ImpureOutOfOrder
+            if BIND_IMPURE_ARGS_EAGERLY {
+                // Bind all impure/non-simple args left-to-right in an outer IIFE first!
+                Self { ..self, phase: Done, inlined_safely: true }
+            } else {
+                Self { ..self, phase: Done, inlined_safely: false, cbv_violated: true }
+            }
+        }
+    }
+
+    action next(self) -> State {
+        self.inline_call()
+    }
+
+    fn preserves_cbv_semantics(self) -> Bool {
+        !self.cbv_violated
+    }
+
+    fn preserves_lexical_hygiene(self) -> Bool {
+        !self.hygiene_captured
+    }
+
+    fn inlines_pure_calls(self) -> Bool {
+        !(self.phase == Done && self.call == PureDirect) || self.inlined_safely
+    }
+}
+
+model fixed {
+    const BIND_IMPURE_ARGS_EAGERLY = true;
+    const CHECK_FREE_VAR_SHADOWING = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::preserves_cbv_semantics,
+        State::preserves_lexical_hygiene,
+        State::inlines_pure_calls,
+    ];
+    deadlock = false;
+}
+
+model cbv_violation_bug {
+    const BIND_IMPURE_ARGS_EAGERLY = false;
+    const CHECK_FREE_VAR_SHADOWING = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_cbv_semantics];
+    deadlock = false;
+    expect = invariant;
+}
+
+model free_var_capture_bug {
+    const BIND_IMPURE_ARGS_EAGERLY = true;
+    const CHECK_FREE_VAR_SHADOWING = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_lexical_hygiene];
+    deadlock = false;
+    expect = invariant;
+}

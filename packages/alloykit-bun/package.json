@@ -16,8 +16,12 @@
   ],
   "dependencies": {
     "@alloykit/core": "workspace:*",
+    "@alloykit/drizzle": "workspace:*",
     "@alloykit/effect": "workspace:*",
     "@alloykit/hono": "workspace:*",
-    "@alloykit/ts": "workspace:*"
+    "@alloykit/schema": "workspace:*",
+    "@alloykit/trpc": "workspace:*",
+    "@alloykit/ts": "workspace:*",
+    "@alloykit/xstate": "workspace:*"
   }
 }

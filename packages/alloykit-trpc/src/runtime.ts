@@ -1,0 +1,674 @@
+/**
+ * Zero-dependency production runtime for @alloykit/trpc.
+ * Ships inside compiled Worker bundles. Must have ZERO imports and ZERO eval/Function.
+ */
+
+export type TrpcErrorCode =
+  | "PARSE_ERROR"
+  | "BAD_REQUEST"
+  | "INTERNAL_SERVER_ERROR"
+  | "NOT_IMPLEMENTED"
+  | "BAD_GATEWAY"
+  | "SERVICE_UNAVAILABLE"
+  | "GATEWAY_TIMEOUT"
+  | "UNAUTHORIZED"
+  | "PAYMENT_REQUIRED"
+  | "FORBIDDEN"
+  | "NOT_FOUND"
+  | "METHOD_NOT_SUPPORTED"
+  | "TIMEOUT"
+  | "CONFLICT"
+  | "PRECONDITION_FAILED"
+  | "PAYLOAD_TOO_LARGE"
+  | "UNSUPPORTED_MEDIA_TYPE"
+  | "UNPROCESSABLE_CONTENT"
+  | "PRECONDITION_REQUIRED"
+  | "TOO_MANY_REQUESTS"
+  | "CLIENT_CLOSED_REQUEST";
+
+export const _ERROR_CODES: Readonly<Record<string, number>> = {
+  PARSE_ERROR: -32700,
+  BAD_REQUEST: -32600,
+  INTERNAL_SERVER_ERROR: -32603,
+  NOT_IMPLEMENTED: -32603,
+  BAD_GATEWAY: -32603,
+  SERVICE_UNAVAILABLE: -32603,
+  GATEWAY_TIMEOUT: -32603,
+  UNAUTHORIZED: -32001,
+  PAYMENT_REQUIRED: -32002,
+  FORBIDDEN: -32003,
+  NOT_FOUND: -32004,
+  METHOD_NOT_SUPPORTED: -32005,
+  TIMEOUT: -32008,
+  CONFLICT: -32009,
+  PRECONDITION_FAILED: -32012,
+  PAYLOAD_TOO_LARGE: -32013,
+  UNSUPPORTED_MEDIA_TYPE: -32015,
+  UNPROCESSABLE_CONTENT: -32022,
+  PRECONDITION_REQUIRED: -32028,
+  TOO_MANY_REQUESTS: -32029,
+  CLIENT_CLOSED_REQUEST: -32099,
+};
+
+export const _HTTP_STATUS: Readonly<Record<string, number>> = {
+  PARSE_ERROR: 400,
+  BAD_REQUEST: 400,
+  INTERNAL_SERVER_ERROR: 500,
+  NOT_IMPLEMENTED: 501,
+  BAD_GATEWAY: 502,
+  SERVICE_UNAVAILABLE: 503,
+  GATEWAY_TIMEOUT: 504,
+  UNAUTHORIZED: 401,
+  PAYMENT_REQUIRED: 402,
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+  METHOD_NOT_SUPPORTED: 405,
+  TIMEOUT: 408,
+  CONFLICT: 409,
+  PRECONDITION_FAILED: 412,
+  PAYLOAD_TOO_LARGE: 413,
+  UNSUPPORTED_MEDIA_TYPE: 415,
+  UNPROCESSABLE_CONTENT: 422,
+  PRECONDITION_REQUIRED: 428,
+  TOO_MANY_REQUESTS: 429,
+  CLIENT_CLOSED_REQUEST: 499,
+};
+
+export interface TRPCErrorInit {
+  readonly code: TrpcErrorCode | string;
+  readonly message?: string;
+  readonly cause?: unknown;
+}
+
+export class _TRPCError extends Error {
+  readonly code: string;
+  override readonly cause?: unknown;
+  _allow?: string;
+
+  constructor(opts: TRPCErrorInit) {
+    const msg =
+      opts.message ??
+      (opts.cause instanceof Error ? opts.cause.message : undefined) ??
+      opts.code;
+    super(msg);
+    this.name = "TRPCError";
+    this.code = opts.code;
+    if (opts.cause !== undefined) {
+      this.cause = opts.cause;
+    }
+  }
+}
+
+export function _toTRPCError(err: unknown): _TRPCError {
+  if (err instanceof _TRPCError) return err;
+  if (
+    err !== null &&
+    typeof err === "object" &&
+    (err as { name?: unknown }).name === "TRPCError" &&
+    typeof (err as { code?: unknown }).code === "string"
+  ) {
+    const e = err as { code: string; message?: string; cause?: unknown; stack?: string; _allow?: string };
+    const wrapped = new _TRPCError({
+      code: e.code,
+      ...(e.message !== undefined ? { message: e.message } : {}),
+      ...(e.cause !== undefined ? { cause: e.cause } : {}),
+    });
+    if (typeof e.stack === "string") wrapped.stack = e.stack;
+    if (typeof e._allow === "string") wrapped._allow = e._allow;
+    return wrapped;
+  }
+  if (err instanceof Error) {
+    const wrapped = new _TRPCError({
+      code: "INTERNAL_SERVER_ERROR",
+      message: err.message,
+      cause: err,
+    });
+    if (typeof err.stack === "string") wrapped.stack = err.stack;
+    return wrapped;
+  }
+  return new _TRPCError({
+    code: "INTERNAL_SERVER_ERROR",
+    message: typeof err === "string" ? err : "Unknown error",
+    cause: err,
+  });
+}
+
+export function _methodError(method: string, procKind: "query" | "mutation", path: string): _TRPCError {
+  const err = new _TRPCError({
+    code: "METHOD_NOT_SUPPORTED",
+    message: `Unsupported ${method}-request to ${procKind} procedure at path "${path}"`,
+  });
+  err._allow = procKind === "query" ? "GET" : "POST";
+  return err;
+}
+
+export function _notFoundError(path: string): _TRPCError {
+  return new _TRPCError({
+    code: "NOT_FOUND",
+    message: `No procedure found on path "${path}"`,
+  });
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  if (v === null || typeof v !== "object") return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+async function runSchema(schema: unknown, raw: unknown): Promise<unknown> {
+  if (typeof schema === "function") {
+    return await (schema as (v: unknown) => unknown)(raw);
+  }
+  if (schema !== null && typeof schema === "object") {
+    const obj = schema as Record<string, unknown>;
+    const std = obj["~standard"];
+    if (std !== null && typeof std === "object" && typeof (std as { validate?: unknown }).validate === "function") {
+      const res = await (std as { validate: (v: unknown) => unknown }).validate(raw);
+      if (res !== null && typeof res === "object" && "issues" in res && (res as { issues?: unknown }).issues) {
+        const issues = (res as { issues: unknown }).issues;
+        throw new Error(typeof issues === "string" ? issues : JSON.stringify(issues, null, 2));
+      }
+      return (res as { value: unknown }).value;
+    }
+    if (typeof obj.parseAsync === "function") {
+      return await (obj.parseAsync as (v: unknown) => unknown)(raw);
+    }
+    if (typeof obj.parse === "function") {
+      return (obj.parse as (v: unknown) => unknown)(raw);
+    }
+    if (typeof obj.validateSync === "function") {
+      return (obj.validateSync as (v: unknown) => unknown)(raw);
+    }
+    if (typeof obj.create === "function") {
+      return (obj.create as (v: unknown) => unknown)(raw);
+    }
+    if (typeof obj.assert === "function") {
+      (obj.assert as (v: unknown) => unknown)(raw);
+      return raw;
+    }
+  }
+  throw new Error("Unsupported schema parser");
+}
+
+export async function _parseInput(
+  schema: unknown,
+  raw: unknown,
+  prevInput?: unknown,
+): Promise<unknown> {
+  let parsed: unknown;
+  try {
+    parsed = await runSchema(schema, raw);
+  } catch (err) {
+    if (err instanceof _TRPCError) throw err;
+    throw new _TRPCError({
+      code: "BAD_REQUEST",
+      message: err instanceof Error ? err.message : String(err),
+      cause: err,
+    });
+  }
+  if (prevInput !== undefined && isPlainObject(prevInput) && isPlainObject(parsed)) {
+    return Object.assign({}, prevInput, parsed);
+  }
+  return parsed;
+}
+
+export async function _parseOutput(schema: unknown, value: unknown): Promise<unknown> {
+  try {
+    return await runSchema(schema, value);
+  } catch (err) {
+    if (err instanceof _TRPCError) throw err;
+    throw new _TRPCError({
+      code: "INTERNAL_SERVER_ERROR",
+      message: "Output validation failed",
+      cause: err,
+    });
+  }
+}
+
+const _MARKER = "middlewareMarker";
+
+export interface MiddlewareResult {
+  readonly ok: boolean;
+  readonly data?: unknown;
+  readonly error?: _TRPCError;
+  readonly marker: string;
+}
+
+export type RuntimeStage =
+  | readonly ["m", (opts: Record<string, unknown>) => unknown]
+  | readonly ["i", unknown]
+  | readonly ["o", unknown];
+
+export async function _runStages(
+  stages: ReadonlyArray<RuntimeStage>,
+  resolver: (opts: { ctx: unknown; input: unknown; path: string; type: "query" | "mutation" }) => unknown,
+  initCtx: unknown,
+  getRawInput: () => Promise<unknown>,
+  path: string,
+  type: "query" | "mutation",
+): Promise<unknown> {
+  let rawPromise: Promise<unknown> | null = null;
+  const memoGetRawInput = (): Promise<unknown> => {
+    if (!rawPromise) {
+      rawPromise = Promise.resolve().then(() => getRawInput());
+    }
+    return rawPromise;
+  };
+
+  async function callAt(
+    idx: number,
+    ctx: unknown,
+    input: unknown,
+    hasInput: boolean,
+  ): Promise<MiddlewareResult> {
+    if (idx >= stages.length) {
+      try {
+        const data = await resolver({ ctx, input, path, type });
+        return { ok: true, data, marker: _MARKER };
+      } catch (err) {
+        return { ok: false, error: _toTRPCError(err), marker: _MARKER };
+      }
+    }
+
+    const stage = stages[idx]!;
+    const tag = stage[0];
+
+    if (tag === "i") {
+      try {
+        const raw = await memoGetRawInput();
+        const nextInput = await _parseInput(stage[1], raw, hasInput ? input : undefined);
+        return await callAt(idx + 1, ctx, nextInput, true);
+      } catch (err) {
+        return { ok: false, error: _toTRPCError(err), marker: _MARKER };
+      }
+    }
+
+    if (tag === "o") {
+      const res = await callAt(idx + 1, ctx, input, hasInput);
+      if (!res.ok) return res;
+      try {
+        const out = await _parseOutput(stage[1], res.data);
+        return { ok: true, data: out, marker: _MARKER };
+      } catch (err) {
+        return { ok: false, error: _toTRPCError(err), marker: _MARKER };
+      }
+    }
+
+    const mw = stage[1];
+    try {
+      const result = await mw({
+        ctx,
+        type,
+        path,
+        input,
+        getRawInput: memoGetRawInput,
+        meta: undefined,
+        next: (nextOpts?: { ctx?: unknown; input?: unknown }) => {
+          let nextCtx = ctx;
+          if (nextOpts && "ctx" in nextOpts && nextOpts.ctx !== undefined) {
+            if (isPlainObject(ctx) && isPlainObject(nextOpts.ctx)) {
+              nextCtx = Object.assign({}, ctx, nextOpts.ctx);
+            } else {
+              nextCtx = nextOpts.ctx;
+            }
+          }
+          const nextInput = nextOpts && "input" in nextOpts ? nextOpts.input : input;
+          const nextHasInput = hasInput || Boolean(nextOpts && "input" in nextOpts);
+          return callAt(idx + 1, nextCtx, nextInput, nextHasInput);
+        },
+      });
+
+      if (result !== null && typeof result === "object" && "ok" in result) {
+        return result as MiddlewareResult;
+      }
+      return { ok: true, data: result, marker: _MARKER };
+    } catch (err) {
+      return { ok: false, error: _toTRPCError(err), marker: _MARKER };
+    }
+  }
+
+  const finalRes = await callAt(0, initCtx, undefined, false);
+  if (!finalRes.ok) {
+    throw finalRes.error ?? new _TRPCError({ code: "INTERNAL_SERVER_ERROR" });
+  }
+  return finalRes.data;
+}
+
+export type TrpcDispatchFn = (
+  path: string,
+  ctx: unknown,
+  getRawInput: () => Promise<unknown>,
+  method: string | null,
+) => Promise<unknown>;
+
+export interface FetchHandlerOptions {
+  readonly endpoint: string;
+  readonly req: Request;
+  readonly createContext?: (opts: {
+    req: Request;
+    resHeaders: Headers;
+    info: {
+      isBatchCall: boolean;
+      calls: ReadonlyArray<string>;
+      accept: string;
+      type: "query" | "mutation" | "unknown";
+      connectionParams: null;
+      signal: AbortSignal;
+      url: URL;
+    };
+  }) => unknown | Promise<unknown>;
+  readonly onError?: (opts: {
+    error: _TRPCError;
+    type: string;
+    path: string | undefined;
+    input: unknown;
+    ctx: unknown;
+    req: Request;
+  }) => void;
+  readonly batching?: { readonly enabled?: boolean };
+}
+
+function resolveIsDev(isDevMode: boolean | "env"): boolean {
+  if (typeof isDevMode === "boolean") return isDevMode;
+  const p = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
+  return p?.env?.NODE_ENV !== "production";
+}
+
+function formatJsonRpcError(
+  err: _TRPCError,
+  path: string | undefined,
+  isDev: boolean,
+): {
+  readonly httpStatus: number;
+  readonly payload: {
+    readonly error: {
+      readonly message: string;
+      readonly code: number;
+      readonly data: Record<string, unknown>;
+    };
+  };
+} {
+  const httpStatus = _HTTP_STATUS[err.code] ?? 500;
+  const jsonRpcCode = _ERROR_CODES[err.code] ?? -32603;
+  const data: Record<string, unknown> = {
+    code: err.code,
+    httpStatus,
+  };
+  if (isDev && typeof err.stack === "string") {
+    data.stack = err.stack;
+  }
+  if (path !== undefined) {
+    data.path = path;
+  }
+  return {
+    httpStatus,
+    payload: {
+      error: {
+        message: err.message,
+        code: jsonRpcCode,
+        data,
+      },
+    },
+  };
+}
+
+function extractProcedurePath(pathname: string, endpoint: string): string {
+  const cleanEndpoint = endpoint.endsWith("/") ? endpoint.slice(0, -1) : endpoint;
+  let rest = pathname;
+  if (cleanEndpoint.length > 0 && rest.startsWith(cleanEndpoint)) {
+    rest = rest.slice(cleanEndpoint.length);
+  }
+  if (rest.startsWith("/")) {
+    rest = rest.slice(1);
+  }
+  return rest;
+}
+
+function buildJsonResponse(body: unknown, status: number, resHeaders: Headers | null, allow?: string): Response {
+  if (resHeaders === null && !allow) {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: {
+        "content-type": "application/json",
+        vary: "trpc-accept, accept",
+      },
+    });
+  }
+  const headers = resHeaders ?? new Headers();
+  if (!headers.has("content-type")) {
+    headers.set("content-type", "application/json");
+  }
+  if (!headers.has("vary")) {
+    headers.set("vary", "trpc-accept, accept");
+  }
+  if (allow && !headers.has("allow")) {
+    headers.set("allow", allow);
+  }
+  return new Response(JSON.stringify(body), { status, headers });
+}
+
+function fastParseUrl(rawUrl: string): { readonly pathname: string; readonly query: string } {
+  const protoEnd = rawUrl.indexOf("://");
+  const pathStart = protoEnd === -1 ? 0 : rawUrl.indexOf("/", protoEnd + 3);
+  if (pathStart === -1) return { pathname: "/", query: "" };
+  const qIdx = rawUrl.indexOf("?", pathStart);
+  if (qIdx === -1) return { pathname: rawUrl.slice(pathStart), query: "" };
+  return { pathname: rawUrl.slice(pathStart, qIdx), query: rawUrl.slice(qIdx + 1) };
+}
+
+function getQueryParam(query: string, key: string): string | null {
+  if (query.length === 0) return null;
+  const prefix = key + "=";
+  let start = 0;
+  while (start <= query.length) {
+    let end = query.indexOf("&", start);
+    if (end === -1) end = query.length;
+    const seg = query.slice(start, end);
+    if (seg.startsWith(prefix)) {
+      const raw = seg.slice(prefix.length);
+      return raw.includes("%") || raw.includes("+")
+        ? decodeURIComponent(raw.replace(/\+/g, " "))
+        : raw;
+    }
+    start = end + 1;
+  }
+  return null;
+}
+
+export async function _handleFetch(
+  opts: FetchHandlerOptions,
+  dispatch: TrpcDispatchFn,
+  isDevMode: boolean | "env",
+): Promise<Response> {
+  const req = opts.req;
+  const method = req.method.toUpperCase();
+  if (method === "HEAD") {
+    return new Response(null, { status: 204 });
+  }
+  const { pathname, query } = fastParseUrl(req.url);
+  const rawPath = extractProcedurePath(pathname, opts.endpoint);
+  const isBatch = query.length > 0 && getQueryParam(query, "batch") === "1";
+  const isDev = resolveIsDev(isDevMode);
+
+  if (isBatch && opts.batching?.enabled === false) {
+    const err = new _TRPCError({
+      code: "BAD_REQUEST",
+      message: "Batching is not enabled on the server",
+    });
+    const formatted = formatJsonRpcError(err, undefined, isDev);
+    return buildJsonResponse(formatted.payload, formatted.httpStatus, null);
+  }
+
+  // Non-GET/HEAD requests require a JSON content-type header (matches @trpc/server v11)
+  if (method !== "GET") {
+    const ct = req.headers.get("content-type");
+    if (!ct) {
+      const err = new _TRPCError({
+        code: "UNSUPPORTED_MEDIA_TYPE",
+        message: "Missing content-type header",
+      });
+      const formatted = formatJsonRpcError(err, undefined, isDev);
+      return buildJsonResponse(formatted.payload, formatted.httpStatus, null);
+    }
+    const lowerCt = ct.toLowerCase();
+    if (!lowerCt.includes("application/json")) {
+      const err = new _TRPCError({
+        code: "UNSUPPORTED_MEDIA_TYPE",
+        message: `Unsupported content-type "${ct}"`,
+      });
+      const formatted = formatJsonRpcError(err, undefined, isDev);
+      return buildJsonResponse(formatted.payload, formatted.httpStatus, null);
+    }
+  }
+
+  const paths = isBatch ? rawPath.split(",") : [rawPath];
+
+  let resHeaders: Headers | null = null;
+  let ctx: unknown = {};
+  if (opts.createContext) {
+    resHeaders = new Headers();
+    let cachedUrl: URL | null = null;
+    try {
+      ctx = await opts.createContext({
+        req,
+        resHeaders,
+        info: {
+          isBatchCall: isBatch,
+          calls: paths,
+          accept: "application/jsonl",
+          type: method === "GET" ? "query" : method === "POST" ? "mutation" : "unknown",
+          connectionParams: null,
+          signal: req.signal,
+          get url() {
+            if (!cachedUrl) cachedUrl = new URL(req.url);
+            return cachedUrl;
+          },
+        },
+      });
+    } catch (err) {
+      const tErr = _toTRPCError(err);
+      opts.onError?.({ error: tErr, type: "unknown", path: undefined, input: undefined, ctx, req });
+      const formatted = formatJsonRpcError(tErr, undefined, isDev);
+      return buildJsonResponse(
+        isBatch ? paths.map(() => formatted.payload) : formatted.payload,
+        formatted.httpStatus,
+        resHeaders,
+      );
+    }
+  }
+
+  // Lazily parse raw input once (sharing the in-flight Promise across concurrent batch calls)
+  let parsedBodyPromise: Promise<unknown> | null = null;
+  let parsedBodySnapshot: unknown = undefined;
+
+  function loadParsedContainer(): Promise<unknown> {
+    if (!parsedBodyPromise) {
+      parsedBodyPromise = (async () => {
+        try {
+          let val: unknown;
+          if (method === "GET") {
+            const inputParam = getQueryParam(query, "input");
+            val = inputParam === null || inputParam.length === 0 ? undefined : JSON.parse(inputParam);
+          } else {
+            const text = await req.text();
+            val = text.length === 0 ? undefined : JSON.parse(text);
+          }
+          parsedBodySnapshot = val;
+          return val;
+        } catch (err) {
+          throw new _TRPCError({
+            code: "BAD_REQUEST",
+            message: err instanceof Error ? err.message : "Unable to parse JSON input",
+            cause: err,
+          });
+        }
+      })();
+    }
+    return parsedBodyPromise;
+  }
+
+  if (!isBatch) {
+    const procPath = paths[0] ?? "";
+    try {
+      const data = await dispatch(procPath, ctx, loadParsedContainer, method);
+      return buildJsonResponse({ result: { data } }, 200, resHeaders);
+    } catch (err) {
+      const tErr = _toTRPCError(err);
+      opts.onError?.({
+        error: tErr,
+        type: method === "GET" ? "query" : "mutation",
+        path: procPath,
+        input: parsedBodySnapshot,
+        ctx,
+        req,
+      });
+      const formatted = formatJsonRpcError(tErr, procPath, isDev);
+      return buildJsonResponse(formatted.payload, formatted.httpStatus, resHeaders, tErr._allow);
+    }
+  }
+
+  // Batch request (?batch=1): execute all procedures concurrently
+  let allowHeader: string | undefined;
+  const results = await Promise.all(
+    paths.map(async (procPath, idx) => {
+      const getCallInput = async (): Promise<unknown> => {
+        const container = await loadParsedContainer();
+        if (container !== null && typeof container === "object") {
+          return (container as Record<string, unknown>)[String(idx)];
+        }
+        return undefined;
+      };
+      try {
+        const data = await dispatch(procPath, ctx, getCallInput, method);
+        return { httpStatus: 200, payload: { result: { data } } as unknown };
+      } catch (err) {
+        const tErr = _toTRPCError(err);
+        if (tErr._allow && !allowHeader) allowHeader = tErr._allow;
+        opts.onError?.({
+          error: tErr,
+          type: method === "GET" ? "query" : "mutation",
+          path: procPath,
+          input: undefined,
+          ctx,
+          req,
+        });
+        return formatJsonRpcError(tErr, procPath, isDev);
+      }
+    }),
+  );
+
+  const statuses = new Set<number>();
+  const payloads: unknown[] = [];
+  for (const r of results) {
+    statuses.add(r.httpStatus);
+    payloads.push(r.payload);
+  }
+  const finalStatus = statuses.size === 1 ? (results[0]?.httpStatus ?? 200) : 207;
+  return buildJsonResponse(payloads, finalStatus, resHeaders, allowHeader);
+}
+
+export function _makeCallerFactory(
+  dispatch: TrpcDispatchFn,
+  pathList: ReadonlyArray<ReadonlyArray<string>>,
+): (ctx: unknown) => Record<string, unknown> {
+  return (ctx: unknown) => {
+    const root: Record<string, unknown> = {};
+    for (const segs of pathList) {
+      let cur = root;
+      for (let i = 0; i < segs.length - 1; i++) {
+        const key = segs[i]!;
+        let next = cur[key];
+        if (next === undefined || typeof next !== "object" || next === null) {
+          next = {};
+          cur[key] = next;
+        }
+        cur = next as Record<string, unknown>;
+      }
+      const leaf = segs[segs.length - 1]!;
+      const fullPath = segs.join(".");
+      cur[leaf] = (rawInput?: unknown) =>
+        dispatch(fullPath, ctx, () => Promise.resolve(rawInput), null);
+    }
+    return root;
+  };
+}

@@ -1,0 +1,162 @@
+// Soundness of discriminated-union switch dispatch with ObjectEmitHints.
+//
+// Invariants:
+//   1. Outer object guard runs BEFORE reading `v[discKey]` so non-objects / arrays
+//      never crash or bypass validation when `skipObjectCheck: true` is passed.
+//   2. Switch dispatch is ONLY synthesized when branch tags are pairwise disjoint
+//      (overlapping tags MUST fall back to sequential union trial).
+//   3. When a discriminator case accepts `null`, presence `discKey in v` is checked
+//      before switching so missing keys are rejected cleanly.
+//   4. `knownDisc` only skips re-validating the tag field when that field is non-mutating.
+//
+// Code: packages/alloykit-schema/src/ir.ts (tryBuildDiscriminator),
+//       packages/alloykit-schema/src/codegen.ts (callDiscBranch, union case).
+
+const GUARD_OUTER_OBJECT: Bool;
+const REQUIRE_DISJOINT_TAGS: Bool;
+const CHECK_KEY_IN_FOR_NULL_TAG: Bool;
+const REQUIRE_NON_MUTATING_TAG: Bool;
+
+type UnionShape = | DisjointStatic | OverlappingTags | NullTagBranch | MutatingTagBranch
+type InputShape = | ValidObj | NonObject | MissingDiscKey
+type Phase = | Start | Done
+
+struct State {
+    shape: UnionShape,
+    input: InputShape,
+    phase: Phase,
+    crashed_non_object: Bool,
+    shadowed_overlapping_branch: Bool,
+    misclassified_missing_null_tag: Bool,
+    skipped_tag_mutation: Bool,
+    used_fast_switch: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any sh: UnionShape {
+            any inp: InputShape {
+                State {
+                    shape: sh,
+                    input: inp,
+                    phase: Start,
+                    crashed_non_object: false,
+                    shadowed_overlapping_branch: false,
+                    misclassified_missing_null_tag: false,
+                    skipped_tag_mutation: false,
+                    used_fast_switch: false,
+                }
+            }
+        }
+    }
+
+    action dispatch(self) -> State {
+        require self.phase == Start;
+        let built_switch = self.shape != OverlappingTags || !REQUIRE_DISJOINT_TAGS;
+        let crash = built_switch && self.input == NonObject && !GUARD_OUTER_OBJECT;
+        let shadow = built_switch && self.shape == OverlappingTags && self.input == ValidObj;
+        let miss_null =
+            built_switch && self.shape == NullTagBranch && self.input == MissingDiscKey && !CHECK_KEY_IN_FOR_NULL_TAG;
+        let skip_mut =
+            built_switch && self.shape == MutatingTagBranch && self.input == ValidObj && !REQUIRE_NON_MUTATING_TAG;
+
+        Self {
+            ..self,
+            phase: Done,
+            crashed_non_object: crash,
+            shadowed_overlapping_branch: shadow,
+            misclassified_missing_null_tag: miss_null,
+            skipped_tag_mutation: skip_mut,
+            used_fast_switch: self.shape == DisjointStatic && built_switch,
+        }
+    }
+
+    action next(self) -> State {
+        self.dispatch()
+    }
+
+    fn never_crash_on_non_object(self) -> Bool {
+        !self.crashed_non_object
+    }
+
+    fn never_shadow_overlapping_tags(self) -> Bool {
+        !self.shadowed_overlapping_branch
+    }
+
+    fn never_misclassify_missing_null_tag(self) -> Bool {
+        !self.misclassified_missing_null_tag
+    }
+
+    fn never_skip_tag_mutation(self) -> Bool {
+        !self.skipped_tag_mutation
+    }
+
+    fn optimizes_disjoint_static_unions(self) -> Bool {
+        !(self.phase == Done && self.shape == DisjointStatic) || self.used_fast_switch
+    }
+}
+
+model fixed {
+    const GUARD_OUTER_OBJECT = true;
+    const REQUIRE_DISJOINT_TAGS = true;
+    const CHECK_KEY_IN_FOR_NULL_TAG = true;
+    const REQUIRE_NON_MUTATING_TAG = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_crash_on_non_object,
+        State::never_shadow_overlapping_tags,
+        State::never_misclassify_missing_null_tag,
+        State::never_skip_tag_mutation,
+        State::optimizes_disjoint_static_unions,
+    ];
+    deadlock = false;
+}
+
+model missing_outer_object_guard_bug {
+    const GUARD_OUTER_OBJECT = false;
+    const REQUIRE_DISJOINT_TAGS = true;
+    const CHECK_KEY_IN_FOR_NULL_TAG = true;
+    const REQUIRE_NON_MUTATING_TAG = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_crash_on_non_object];
+    deadlock = false;
+    expect = invariant;
+}
+
+model overlapping_tags_switch_bug {
+    const GUARD_OUTER_OBJECT = true;
+    const REQUIRE_DISJOINT_TAGS = false;
+    const CHECK_KEY_IN_FOR_NULL_TAG = true;
+    const REQUIRE_NON_MUTATING_TAG = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_shadow_overlapping_tags];
+    deadlock = false;
+    expect = invariant;
+}
+
+model missing_null_key_guard_bug {
+    const GUARD_OUTER_OBJECT = true;
+    const REQUIRE_DISJOINT_TAGS = true;
+    const CHECK_KEY_IN_FOR_NULL_TAG = false;
+    const REQUIRE_NON_MUTATING_TAG = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_misclassify_missing_null_tag];
+    deadlock = false;
+    expect = invariant;
+}
+
+model skip_mutating_tag_bug {
+    const GUARD_OUTER_OBJECT = true;
+    const REQUIRE_DISJOINT_TAGS = true;
+    const CHECK_KEY_IN_FOR_NULL_TAG = true;
+    const REQUIRE_NON_MUTATING_TAG = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_skip_tag_mutation];
+    deadlock = false;
+    expect = invariant;
+}

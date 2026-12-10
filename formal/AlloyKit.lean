@@ -4,3 +4,8 @@ import AlloyKit.CpsGeneratorErasure
 import AlloyKit.SchemaElision
 import AlloyKit.HonoRouting
 import AlloyKit.TsFusion
+import AlloyKit.TsSoundness
+import AlloyKit.DrizzleSql
+import AlloyKit.TrpcRouting
+import AlloyKit.XStateFsm
+import AlloyKit.SchemaMultiFrontend

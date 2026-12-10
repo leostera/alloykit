@@ -1,0 +1,168 @@
+// Soundness of @alloykit/xstate eventless `always` microstep drain, pre-start
+// side-effect buffering, nested final `onDone` cascading, and post-done absorption.
+//
+// Proves:
+//   1. `createActor(m)` runs initial `assign` + `always` microsteps immediately so
+//      `getSnapshot()` before `start()` has the resolved state/context, while
+//      deferring side effects until `start()` is called.
+//   2. Targetless `always` microstep drain stops at fixed point when neither
+//      `state` nor `context` changes (no infinite microstep livelock).
+//   3. Reaching a top-level `type: "final"` state sets `status = Done` and absorbs
+//      all subsequent `send()` calls without executing actions or changing state.
+//
+// Code: packages/alloykit-xstate/src/codegen.ts (__ak_m*_drain, __ak_m*_init),
+//       packages/alloykit-xstate/src/runtime.ts (_XActor._defer, start, send).
+
+const DEFER_INIT_EFFECTS: Bool;
+const STOP_ON_FIXEDPOINT: Bool;
+const ABSORB_AFTER_DONE: Bool;
+
+type ActorPhase = | Created | Started | Finished
+type FsmLoc = | Boot | Ready | SubFinal | TopFinal
+
+struct State {
+    actor_phase: ActorPhase,
+    loc: FsmLoc,
+    ctx: Int,
+    pending_effects: Int,
+    flushed_effects: Int,
+    drain_iters: Int,
+    livelocked: Bool,
+    effect_before_start: Bool,
+    post_done_mutation: Bool,
+}
+
+impl State {
+    action init() -> State {
+        // Simulates `createActor(m)`: initial entry runs assign (ctx=1) and
+        // eventless `always` Boot -> Ready, with side effect buffered until start().
+        let ran_eager = !DEFER_INIT_EFFECTS;
+        State {
+            actor_phase: Created,
+            loc: Ready,
+            ctx: 1,
+            pending_effects: if DEFER_INIT_EFFECTS { 1 } else { 0 },
+            flushed_effects: if ran_eager { 1 } else { 0 },
+            drain_iters: 1,
+            livelocked: false,
+            effect_before_start: ran_eager,
+            post_done_mutation: false,
+        }
+    }
+
+    action start_actor(self) -> State {
+        require self.actor_phase == Created;
+        Self {
+            ..self,
+            actor_phase: Started,
+            pending_effects: 0,
+            flushed_effects: self.flushed_effects + self.pending_effects,
+        }
+    }
+
+    // Simulates a targetless `always` check that produces no state/context change.
+    action targetless_always_noop(self) -> State {
+        require self.actor_phase == Started && self.loc == Ready && self.drain_iters < 4;
+        if STOP_ON_FIXEDPOINT {
+            // Fixed-point break (`a._s === __prevS && a._c === __prevC`) stops immediately.
+            Self { ..self, drain_iters: 4 }
+        } else {
+            // Bug: without fixed-point termination, targetless always loops until cap!
+            let next_it = self.drain_iters + 1;
+            Self { ..self, drain_iters: next_it, livelocked: next_it >= 4 }
+        }
+    }
+
+    // Simulates transitioning into nested final -> automatic `onDone` -> top-level final.
+    action reach_sub_final(self) -> State {
+        require self.actor_phase == Started && self.loc == Ready;
+        Self { ..self, loc: SubFinal }
+    }
+
+    action drain_on_done(self) -> State {
+        require self.actor_phase == Started && self.loc == SubFinal;
+        Self { ..self, actor_phase: Finished, loc: TopFinal, ctx: self.ctx + 10 }
+    }
+
+    // Simulates calling `actor.send(ev)` after reaching top-level final (`status == done`).
+    action send_after_done(self) -> State {
+        require self.actor_phase == Finished && !self.post_done_mutation;
+        if ABSORB_AFTER_DONE {
+            Self { ..self }
+        } else {
+            // Bug: missing `if (this._st !== 0) return;` mutates ctx after done!
+            Self { ..self, ctx: self.ctx + 1, post_done_mutation: true }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.start_actor(),
+            self.targetless_always_noop(),
+            self.reach_sub_final(),
+            self.drain_on_done(),
+            self.send_after_done(),
+        }
+    }
+
+    fn no_side_effects_before_start(self) -> Bool {
+        !self.effect_before_start
+            && (!(self.actor_phase == Created) || self.flushed_effects == 0)
+    }
+
+    fn microstep_terminates_at_fixedpoint(self) -> Bool {
+        !self.livelocked
+    }
+
+    fn final_state_absorbs_events(self) -> Bool {
+        !self.post_done_mutation
+            && (!(self.actor_phase == Finished) || (self.loc == TopFinal && self.ctx == 11))
+    }
+}
+
+model fixed {
+    const DEFER_INIT_EFFECTS = true;
+    const STOP_ON_FIXEDPOINT = true;
+    const ABSORB_AFTER_DONE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_side_effects_before_start,
+        State::microstep_terminates_at_fixedpoint,
+        State::final_state_absorbs_events,
+    ];
+    deadlock = false;
+}
+
+model eager_prestart_effect_bug {
+    const DEFER_INIT_EFFECTS = false;
+    const STOP_ON_FIXEDPOINT = true;
+    const ABSORB_AFTER_DONE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_side_effects_before_start];
+    deadlock = false;
+    expect = invariant;
+}
+
+model missing_fixedpoint_stop_bug {
+    const DEFER_INIT_EFFECTS = true;
+    const STOP_ON_FIXEDPOINT = false;
+    const ABSORB_AFTER_DONE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::microstep_terminates_at_fixedpoint];
+    deadlock = false;
+    expect = invariant;
+}
+
+model missing_done_guard_bug {
+    const DEFER_INIT_EFFECTS = true;
+    const STOP_ON_FIXEDPOINT = true;
+    const ABSORB_AFTER_DONE = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::final_state_absorbs_events];
+    deadlock = false;
+    expect = invariant;
+}

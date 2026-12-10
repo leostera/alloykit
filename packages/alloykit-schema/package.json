@@ -1,0 +1,24 @@
+{
+  "name": "@alloykit/schema",
+  "version": "0.0.1",
+  "description": "Zero-eval AOT schema compiler adapter for AlloyKit supporting Zod (v3/v4), Valibot, ArkType, and Yup",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime.d.ts",
+      "default": "./dist/runtime.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@alloykit/core": "workspace:*"
+  }
+}

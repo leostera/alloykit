@@ -1,80 +1,136 @@
-// Soundness of @alloykit/ts immutable const lattice & escape/mutation analysis:
-//   A top-level `const obj = { k: 1 }` may ONLY be constant-folded if it is NOT exported,
-//   NOT locally mutated, and NEVER escapes to an opaque callee that could mutate it.
+// Soundness of @alloykit/ts immutable const lattice, nested sub-object escape analysis,
+// and shallow-spread scalarization (`{ ...STATIC_OBJ }`).
 //
-// Code: packages/alloykit-ts/src/const-eval.ts (collectImmutableConsts, isReadOnlyContainerUse)
+// Models three real soundness bugs caught by formal audit of `const-eval.ts` & `transform.ts`:
+//   1. `missing_shift_assign_bug`: `isAssignmentOp` omitting `<<=`, `>>=`, `>>>=`, `**=`
+//      treats `cfg.bits <<= 2` as read-only and folds `cfg.bits` on the LHS -> SyntaxError!
+//   2. `nested_subobject_escape_bug`: `isMutatedOrEscapedAccess` allowing `cfg.items.push(3)`
+//      or `const ref = cfg.nested; ref.x = 99` leaves `cfg` in `constEnv` and folds stale values!
+//   3. `shallow_spread_clone_bug`: expanding `{ ...DEF }` when `DEF` holds a nested mutable
+//      object/array turns a JS shallow copy (shared reference identity) into a deep clone!
+//
+// Code: packages/alloykit-ts/src/const-eval.ts (isAssignmentOp, isReadOnlyContainerUse),
+//       packages/alloykit-ts/src/transform.ts (ts:spreadScalarize).
 
-const CHECK_ESCAPE_AND_MUTATION: Bool;
+const CHECK_ALL_ASSIGN_OPS: Bool;
+const CHECK_NESTED_ESCAPE: Bool;
+const ONLY_PRIMITIVE_SPREAD: Bool;
 
-type ContainerUse = | ReadOnly | LocalMutated | EscapedToCallee | Exported
+type ProgramKind =
+    | PurePrimConst
+    | ShiftAssignMut
+    | NestedMutOrAlias
+    | NestedObjectSpread
+
 type Phase = | Start | Done
 
 struct State {
-    use_kind: ContainerUse,
+    prog: ProgramKind,
     phase: Phase,
-    folded_stale_value: Bool,
-    folded_safe_const: Bool,
+    folded: Bool,
+    syntax_or_stale_bug: Bool,
+    aliasing_broken: Bool,
 }
 
 impl State {
     action init() -> State {
-        any u: ContainerUse {
+        any p: ProgramKind {
             State {
-                use_kind: u,
+                prog: p,
                 phase: Start,
-                folded_stale_value: false,
-                folded_safe_const: false,
+                folded: false,
+                syntax_or_stale_bug: false,
+                aliasing_broken: false,
             }
         }
     }
 
-    action analyze(self) -> State {
+    action analyze_and_fold(self) -> State {
         require self.phase == Start;
-        let eligible = self.use_kind == ReadOnly || !CHECK_ESCAPE_AND_MUTATION;
-        if eligible {
-            Self {
-                ..self,
-                phase: Done,
-                folded_stale_value: self.use_kind != ReadOnly,
-                folded_safe_const: self.use_kind == ReadOnly,
+        if self.prog == PurePrimConst {
+            Self { ..self, phase: Done, folded: true }
+        } else if self.prog == ShiftAssignMut {
+            if CHECK_ALL_ASSIGN_OPS {
+                Self { ..self, phase: Done, folded: false }
+            } else {
+                Self { ..self, phase: Done, folded: true, syntax_or_stale_bug: true }
+            }
+        } else if self.prog == NestedMutOrAlias {
+            if CHECK_NESTED_ESCAPE {
+                Self { ..self, phase: Done, folded: false }
+            } else {
+                Self { ..self, phase: Done, folded: true, syntax_or_stale_bug: true }
             }
         } else {
-            Self {
-                ..self,
-                phase: Done,
-                folded_stale_value: false,
-                folded_safe_const: false,
+            // NestedObjectSpread: `{ ...DEF }` where `DEF = { nested: { x: 1 } }`
+            if ONLY_PRIMITIVE_SPREAD {
+                Self { ..self, phase: Done, folded: false }
+            } else {
+                Self { ..self, phase: Done, folded: true, aliasing_broken: true }
             }
         }
     }
 
-    action next(self) -> State { self.analyze() }
-
-    fn never_fold_mutated_or_escaped_container(self) -> Bool {
-        !self.folded_stale_value
+    action next(self) -> State {
+        self.analyze_and_fold()
     }
 
-    fn folds_proven_readonly_container(self) -> Bool {
-        !(self.phase == Done && self.use_kind == ReadOnly) || self.folded_safe_const
+    fn no_stale_fold_or_syntax_error(self) -> Bool {
+        !self.syntax_or_stale_bug
+    }
+
+    fn preserves_shallow_spread_aliasing(self) -> Bool {
+        !self.aliasing_broken
+    }
+
+    fn folds_pure_prim_consts(self) -> Bool {
+        !(self.phase == Done && self.prog == PurePrimConst) || self.folded
     }
 }
 
 model fixed {
-    const CHECK_ESCAPE_AND_MUTATION = true;
+    const CHECK_ALL_ASSIGN_OPS = true;
+    const CHECK_NESTED_ESCAPE = true;
+    const ONLY_PRIMITIVE_SPREAD = true;
     init = State::init;
     next = State::next;
     invariants = [
-        State::never_fold_mutated_or_escaped_container,
-        State::folds_proven_readonly_container,
+        State::no_stale_fold_or_syntax_error,
+        State::preserves_shallow_spread_aliasing,
+        State::folds_pure_prim_consts,
     ];
     deadlock = false;
 }
 
-model missing_escape_check_bug {
-    const CHECK_ESCAPE_AND_MUTATION = false;
+model missing_shift_assign_bug {
+    const CHECK_ALL_ASSIGN_OPS = false;
+    const CHECK_NESTED_ESCAPE = true;
+    const ONLY_PRIMITIVE_SPREAD = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_fold_mutated_or_escaped_container];
+    invariants = [State::no_stale_fold_or_syntax_error];
+    deadlock = false;
+    expect = invariant;
+}
+
+model nested_subobject_escape_bug {
+    const CHECK_ALL_ASSIGN_OPS = true;
+    const CHECK_NESTED_ESCAPE = false;
+    const ONLY_PRIMITIVE_SPREAD = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_stale_fold_or_syntax_error];
+    deadlock = false;
+    expect = invariant;
+}
+
+model shallow_spread_clone_bug {
+    const CHECK_ALL_ASSIGN_OPS = true;
+    const CHECK_NESTED_ESCAPE = true;
+    const ONLY_PRIMITIVE_SPREAD = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_shallow_spread_aliasing];
     deadlock = false;
     expect = invariant;
 }

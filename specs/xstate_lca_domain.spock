@@ -1,0 +1,173 @@
+// Soundness of @alloykit/xstate SCXML / XState v5 transition domain & LCA lowering.
+//
+// Proves that `lowerMachineToFlatFsm` computes exact XState v5 exit and entry sets
+// across all 5 hierarchical transition topologies:
+//   - LeafSelfDefault (a -> a, reenter=false): exits [], enters []
+//   - LeafSelfReenter (a -> a, reenter=true): exits [a], enters [a]
+//   - CompoundSelfDefault (p -> p from p.c1, reenter=false): exits [c1], enters [c1] (keeps p)
+//   - ChildToAncestor (p.c1 -> p, reenter=false): domain=root, exits [c1, p], enters [p, c1]
+//   - SiblingInCompound (p.c1 -> p.c2, reenter=false): domain=p, exits [c1], enters [c2] (keeps p)
+//
+// Code: packages/alloykit-xstate/src/ir.ts (lowerTransition, findLCA, isDescendant).
+
+const RESPECT_REENTER_DEFAULT: Bool;
+const CHILD_TO_ANCESTOR_USES_LCA: Bool;
+const SIBLING_STOPS_AT_LCA: Bool;
+
+type Topo =
+    | LeafSelfDefault
+    | LeafSelfReenter
+    | CompoundSelfDefault
+    | ChildToAncestor
+    | SiblingInCompound
+
+type Phase = | Start | Done
+
+struct State {
+    topo: Topo,
+    phase: Phase,
+    exited_child: Bool,
+    exited_parent: Bool,
+    entered_parent: Bool,
+    entered_child: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any t: Topo {
+            State {
+                topo: t,
+                phase: Start,
+                exited_child: false,
+                exited_parent: false,
+                entered_parent: false,
+                entered_child: false,
+            }
+        }
+    }
+
+    action lower_leaf_self_default(self) -> State {
+        require self.phase == Start && self.topo == LeafSelfDefault;
+        if RESPECT_REENTER_DEFAULT {
+            Self { ..self, phase: Done, exited_child: false, exited_parent: false, entered_parent: false, entered_child: false }
+        } else {
+            Self { ..self, phase: Done, exited_child: true, exited_parent: false, entered_parent: false, entered_child: true }
+        }
+    }
+
+    action lower_leaf_self_reenter(self) -> State {
+        require self.phase == Start && self.topo == LeafSelfReenter;
+        Self { ..self, phase: Done, exited_child: true, exited_parent: false, entered_parent: false, entered_child: true }
+    }
+
+    action lower_compound_self_default(self) -> State {
+        require self.phase == Start && self.topo == CompoundSelfDefault;
+        if RESPECT_REENTER_DEFAULT {
+            Self { ..self, phase: Done, exited_child: true, exited_parent: false, entered_parent: false, entered_child: true }
+        } else {
+            Self { ..self, phase: Done, exited_child: true, exited_parent: true, entered_parent: true, entered_child: true }
+        }
+    }
+
+    action lower_child_to_ancestor(self) -> State {
+        require self.phase == Start && self.topo == ChildToAncestor;
+        if CHILD_TO_ANCESTOR_USES_LCA {
+            Self { ..self, phase: Done, exited_child: true, exited_parent: true, entered_parent: true, entered_child: true }
+        } else {
+            Self { ..self, phase: Done, exited_child: true, exited_parent: false, entered_parent: false, entered_child: true }
+        }
+    }
+
+    action lower_sibling(self) -> State {
+        require self.phase == Start && self.topo == SiblingInCompound;
+        if SIBLING_STOPS_AT_LCA {
+            Self { ..self, phase: Done, exited_child: true, exited_parent: false, entered_parent: false, entered_child: true }
+        } else {
+            Self { ..self, phase: Done, exited_child: true, exited_parent: true, entered_parent: true, entered_child: true }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.lower_leaf_self_default(),
+            self.lower_leaf_self_reenter(),
+            self.lower_compound_self_default(),
+            self.lower_child_to_ancestor(),
+            self.lower_sibling(),
+        }
+    }
+
+    fn leaf_self_default_exact(self) -> Bool {
+        !(self.phase == Done && self.topo == LeafSelfDefault)
+            || (!self.exited_child && !self.exited_parent && !self.entered_parent && !self.entered_child)
+    }
+
+    fn leaf_self_reenter_exact(self) -> Bool {
+        !(self.phase == Done && self.topo == LeafSelfReenter)
+            || (self.exited_child && !self.exited_parent && !self.entered_parent && self.entered_child)
+    }
+
+    fn compound_self_default_exact(self) -> Bool {
+        !(self.phase == Done && self.topo == CompoundSelfDefault)
+            || (self.exited_child && !self.exited_parent && !self.entered_parent && self.entered_child)
+    }
+
+    fn child_to_ancestor_exits_and_reenters_parent(self) -> Bool {
+        !(self.phase == Done && self.topo == ChildToAncestor)
+            || (self.exited_child && self.exited_parent && self.entered_parent && self.entered_child)
+    }
+
+    fn sibling_preserves_parent(self) -> Bool {
+        !(self.phase == Done && self.topo == SiblingInCompound)
+            || (self.exited_child && !self.exited_parent && !self.entered_parent && self.entered_child)
+    }
+}
+
+model fixed {
+    const RESPECT_REENTER_DEFAULT = true;
+    const CHILD_TO_ANCESTOR_USES_LCA = true;
+    const SIBLING_STOPS_AT_LCA = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::leaf_self_default_exact,
+        State::leaf_self_reenter_exact,
+        State::compound_self_default_exact,
+        State::child_to_ancestor_exits_and_reenters_parent,
+        State::sibling_preserves_parent,
+    ];
+    deadlock = false;
+}
+
+model naive_reenter_default_bug {
+    const RESPECT_REENTER_DEFAULT = false;
+    const CHILD_TO_ANCESTOR_USES_LCA = true;
+    const SIBLING_STOPS_AT_LCA = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::leaf_self_default_exact, State::compound_self_default_exact];
+    deadlock = false;
+    expect = invariant;
+}
+
+model child_to_ancestor_internal_bug {
+    const RESPECT_REENTER_DEFAULT = true;
+    const CHILD_TO_ANCESTOR_USES_LCA = false;
+    const SIBLING_STOPS_AT_LCA = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::child_to_ancestor_exits_and_reenters_parent];
+    deadlock = false;
+    expect = invariant;
+}
+
+model over_exit_parent_sibling_bug {
+    const RESPECT_REENTER_DEFAULT = true;
+    const CHILD_TO_ANCESTOR_USES_LCA = true;
+    const SIBLING_STOPS_AT_LCA = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::sibling_preserves_parent];
+    deadlock = false;
+    expect = invariant;
+}

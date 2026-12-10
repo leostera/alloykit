@@ -1,0 +1,172 @@
+// Soundness of tRPC v11 middleware context augmentation and TRPCError HTTP status mapping.
+//
+// In @alloykit/trpc's compiled stage runner (_runStages):
+//   1. Each middleware calling `next({ ctx: extra })` shallow-merges
+//      `Object.assign({}, ctx, extra)`, preserving all keys augmented by earlier
+//      middlewares (e.g., `reqId` from outer trace middleware survives when auth
+//      middleware adds `user` and `role`).
+//   2. Throwing a `TRPCError` in any middleware or input validator short-circuits
+//      all downstream stages and the resolver, preserving the exact TRPCError ->
+//      HTTP status code mapping (401, 400, 403, 404, 405, 500).
+//
+// Code: packages/alloykit-trpc/src/runtime.ts (_runStages, _HTTP_STATUS, _handleFetch),
+//       packages/alloykit-trpc/src/codegen.ts (emitProcedureCase).
+
+const MERGE_CTX_PROPERLY: Bool;
+
+type Outcome =
+    | OkReq
+    | WrongMethod
+    | MissingAuth
+    | BannedUser
+    | BadInput
+    | ResolverNotFound
+    | ResolverCrash
+
+type Phase =
+    | Start
+    | MethodChecked
+    | OuterMwDone
+    | AuthMwDone
+    | InputParsed
+    | ResolverDone
+    | Done
+
+struct State {
+    outcome: Outcome,
+    phase: Phase,
+    has_req_id: Bool,
+    has_user: Bool,
+    has_role: Bool,
+    input_ran: Bool,
+    resolver_ran: Bool,
+    status: Int,
+}
+
+impl State {
+    action init() -> State {
+        any o: Outcome {
+            State {
+                outcome: o,
+                phase: Start,
+                has_req_id: false,
+                has_user: false,
+                has_role: false,
+                input_ran: false,
+                resolver_ran: false,
+                status: 0,
+            }
+        }
+    }
+
+    action check_method(self) -> State {
+        require self.phase == Start;
+        if self.outcome == WrongMethod {
+            // Method mismatch rejects with 405 METHOD_NOT_SUPPORTED before any stage runs
+            Self { ..self, phase: Done, status: 405 }
+        } else {
+            Self { ..self, phase: MethodChecked }
+        }
+    }
+
+    action run_outer_mw(self) -> State {
+        require self.phase == MethodChecked;
+        // Outer tracing middleware augments ctx with reqId
+        Self { ..self, phase: OuterMwDone, has_req_id: true }
+    }
+
+    action run_auth_mw(self) -> State {
+        require self.phase == OuterMwDone;
+        if self.outcome == MissingAuth {
+            // UNAUTHORIZED -> 401, skips input parsing and resolver
+            Self { ..self, phase: Done, status: 401 }
+        } else if self.outcome == BannedUser {
+            // FORBIDDEN -> 403, skips input parsing and resolver
+            Self { ..self, phase: Done, status: 403 }
+        } else if MERGE_CTX_PROPERLY {
+            // next({ ctx: { user, role } }) merges with prior ctx (preserves has_req_id!)
+            Self { ..self, phase: AuthMwDone, has_user: true, has_role: true }
+        } else {
+            // Buggy overwrite drops reqId from prior outer middleware!
+            Self { ..self, phase: AuthMwDone, has_req_id: false, has_user: true, has_role: true }
+        }
+    }
+
+    action run_input_parse(self) -> State {
+        require self.phase == AuthMwDone;
+        if self.outcome == BadInput {
+            // BAD_REQUEST -> 400, skips resolver
+            Self { ..self, phase: Done, input_ran: true, status: 400 }
+        } else {
+            Self { ..self, phase: InputParsed, input_ran: true }
+        }
+    }
+
+    action run_resolver(self) -> State {
+        require self.phase == InputParsed;
+        if self.outcome == ResolverNotFound {
+            Self { ..self, phase: Done, resolver_ran: true, status: 404 }
+        } else if self.outcome == ResolverCrash {
+            Self { ..self, phase: Done, resolver_ran: true, status: 500 }
+        } else {
+            Self { ..self, phase: Done, resolver_ran: true, status: 200 }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.check_method(),
+            self.run_outer_mw(),
+            self.run_auth_mw(),
+            self.run_input_parse(),
+            self.run_resolver(),
+        }
+    }
+
+    fn ctx_augmentation_preserved(self) -> Bool {
+        !(self.phase == Done && self.resolver_ran) || (self.has_req_id && self.has_user && self.has_role)
+    }
+
+    fn auth_short_circuits_downstream(self) -> Bool {
+        !(self.phase == Done && (self.outcome == MissingAuth || self.outcome == BannedUser))
+            || (!self.input_ran && !self.resolver_ran)
+    }
+
+    fn bad_input_short_circuits_resolver(self) -> Bool {
+        !(self.phase == Done && self.outcome == BadInput) || (self.input_ran && !self.resolver_ran && self.status == 400)
+    }
+
+    fn http_status_preserved(self) -> Bool {
+        !(self.phase == Done) || (
+            (self.outcome == OkReq && self.status == 200) ||
+            (self.outcome == WrongMethod && self.status == 405 && !self.resolver_ran) ||
+            (self.outcome == MissingAuth && self.status == 401) ||
+            (self.outcome == BannedUser && self.status == 403) ||
+            (self.outcome == BadInput && self.status == 400) ||
+            (self.outcome == ResolverNotFound && self.status == 404) ||
+            (self.outcome == ResolverCrash && self.status == 500)
+        )
+    }
+}
+
+model fixed {
+    const MERGE_CTX_PROPERLY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::ctx_augmentation_preserved,
+        State::auth_short_circuits_downstream,
+        State::bad_input_short_circuits_resolver,
+        State::http_status_preserved,
+    ];
+    deadlock = false;
+}
+
+model buggy_ctx_overwrite {
+    const MERGE_CTX_PROPERLY = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::ctx_augmentation_preserved];
+    deadlock = false;
+    expect = invariant;
+}

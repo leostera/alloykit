@@ -1,0 +1,57 @@
+{
+  "benchmark": "@trpc/server v11.36.9 -> AlloyKit (@alloykit/trpc)",
+  "runtime": "Cloudflare workerd (V8)",
+  "parityVerified": true,
+  "zeroEval": true,
+  "trpcStripped": true,
+  "bundle": {
+    "nativeMinKb": 47.28,
+    "compiledMinKb": 9.48,
+    "minRatio": 5,
+    "nativeGzKb": 16.02,
+    "compiledGzKb": 3.48,
+    "gzRatio": 4.6
+  },
+  "latencyNs": {
+    "staticQueryNs": {
+      "native": 237400,
+      "compiled": 22100,
+      "speedup": 10.7
+    },
+    "authedNestedQueryNs": {
+      "native": 241200,
+      "compiled": 52400,
+      "speedup": 4.6
+    },
+    "mutationPostNs": {
+      "native": 277200,
+      "compiled": 172000,
+      "speedup": 1.6
+    },
+    "batchGetNs": {
+      "native": 292500,
+      "compiled": 67400,
+      "speedup": 4.3
+    },
+    "unauth401Ns": {
+      "native": 190600,
+      "compiled": 62733.3,
+      "speedup": 3
+    },
+    "notFound404Ns": {
+      "native": 197600,
+      "compiled": 39866.7,
+      "speedup": 5
+    }
+  },
+  "isolateMemoryAndBoot": {
+    "rssDeltaPerIsoKb": {
+      "native": 577,
+      "compiled": 65
+    },
+    "coldBootDeltaPerIsoMs": {
+      "native": 4.55,
+      "compiled": 0.25
+    }
+  }
+}

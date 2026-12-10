@@ -1,0 +1,52 @@
+{
+  "benchmark": "Drizzle ORM v0.45.4 (D1 / SQLite) -> AlloyKit (@alloykit/drizzle)",
+  "runtime": "Cloudflare workerd (V8)",
+  "parityVerified": true,
+  "zeroEval": true,
+  "drizzleStripped": true,
+  "bundle": {
+    "nativeMinKb": 69.98,
+    "compiledMinKb": 2.11,
+    "minRatio": 33.2,
+    "nativeGzKb": 18.84,
+    "compiledGzKb": 0.82,
+    "gzRatio": 23
+  },
+  "latencyNs": {
+    "selectByIdNs": {
+      "native": 165440,
+      "compiled": 6960,
+      "speedup": 23.8
+    },
+    "selectFilteredNs": {
+      "native": 335000,
+      "compiled": 1675,
+      "speedup": 200
+    },
+    "insertReturningNs": {
+      "native": 258075,
+      "compiled": 800,
+      "speedup": 322.6
+    },
+    "updateReturningNs": {
+      "native": 230575,
+      "compiled": 5250,
+      "speedup": 43.9
+    },
+    "deleteRunNs": {
+      "native": 92920,
+      "compiled": 4340,
+      "speedup": 21.4
+    }
+  },
+  "isolateMemoryAndBoot": {
+    "rssDeltaPerIsoKb": {
+      "native": 987,
+      "compiled": 5
+    },
+    "coldBootDeltaPerIsoMs": {
+      "native": 27.3,
+      "compiled": 7.9
+    }
+  }
+}

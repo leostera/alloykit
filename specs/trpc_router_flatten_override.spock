@@ -1,0 +1,107 @@
+// Soundness of flattening t.mergeRouters(r1, r2) into an O(1) switch(path) table.
+//
+// Unlike HTTP first-match routers (such as Hono, where the first registered route wins),
+// tRPC's `t.mergeRouters(r1, r2)` merges procedure records with JavaScript object-spread
+// semantics: on colliding procedure paths, the LATER router (r2) overrides the earlier
+// router (r1) — including its handler and procedure kind (query vs mutation).
+//
+// Code: packages/alloykit-trpc/src/ir.ts (flattenRouterTree),
+//       formal/AlloyKit/TrpcRouting.lean (flatten_router_equiv_tree).
+
+const LAST_WRITER_WINS: Bool;
+
+type ProcPath = | PathA | PathShared | PathB
+type Handler = | NoneH | R1Handler | R2Handler
+type Phase = | Start | VisitR1 | VisitR2 | Lookup
+
+struct State {
+    query_path: ProcPath,
+    phase: Phase,
+    table_a: Handler,
+    table_shared: Handler,
+    table_b: Handler,
+    resolved: Handler,
+}
+
+impl State {
+    action init() -> State {
+        any p: ProcPath {
+            State {
+                query_path: p,
+                phase: Start,
+                table_a: NoneH,
+                table_shared: NoneH,
+                table_b: NoneH,
+                resolved: NoneH,
+            }
+        }
+    }
+
+    action visit_r1(self) -> State {
+        require self.phase == Start;
+        // r1 defines PathA and PathShared
+        Self {
+            ..self,
+            phase: VisitR1,
+            table_a: R1Handler,
+            table_shared: R1Handler,
+        }
+    }
+
+    action visit_r2(self) -> State {
+        require self.phase == VisitR1;
+        // r2 defines PathShared (colliding with r1!) and PathB
+        let next_shared = if LAST_WRITER_WINS { R2Handler } else { self.table_shared };
+        Self {
+            ..self,
+            phase: VisitR2,
+            table_shared: next_shared,
+            table_b: R2Handler,
+        }
+    }
+
+    action lookup(self) -> State {
+        require self.phase == VisitR2;
+        let h = if self.query_path == PathA {
+            self.table_a
+        } else if self.query_path == PathShared {
+            self.table_shared
+        } else {
+            self.table_b
+        };
+        Self { ..self, phase: Lookup, resolved: h }
+    }
+
+    action next(self) -> State {
+        any {
+            self.visit_r1(),
+            self.visit_r2(),
+            self.lookup(),
+        }
+    }
+
+    fn flat_matches_merge_semantics(self) -> Bool {
+        !(self.phase == Lookup) || (
+            (self.query_path == PathA && self.resolved == R1Handler) ||
+            (self.query_path == PathShared && self.resolved == R2Handler) ||
+            (self.query_path == PathB && self.resolved == R2Handler)
+        )
+    }
+}
+
+model fixed {
+    const LAST_WRITER_WINS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::flat_matches_merge_semantics];
+    deadlock = false;
+}
+
+model buggy_first_writer_wins {
+    const LAST_WRITER_WINS = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::flat_matches_merge_semantics];
+    deadlock = false;
+    expect = invariant;
+}

@@ -1,0 +1,171 @@
+// Soundness of dialect-specific INSERT missing-column lowering & dynamic-default fallback:
+//   1. In SQLite, an omitted column with a static literal `.default(v)` MUST bind `v` as a
+//      `?` parameter (not `null`), while a nullable/autoincrement column without default emits `null`.
+//   2. In Postgres, an omitted column MUST emit SQL `default` inline (never `null`), preserving
+//      Postgres column defaults and `serial` sequences.
+//   3. Any omitted column with a dynamic default (`.default(sql`...`)`, `.$defaultFn()`,
+//      `.defaultNow()`, `.defaultRandom()`) MUST fall back to native Drizzle rather than
+//      silently dropping the default expression.
+//
+// Code: packages/alloykit-drizzle/src/ir.ts (compileQueryToSql insert branch),
+//       packages/alloykit-drizzle/src/analyze.ts (analyzeColumnBuilder),
+//       packages/alloykit-drizzle/src/transform.ts (failedDbIds guard).
+
+const BIND_SQLITE_STATIC_DEFAULT: Bool;
+const USE_PG_DEFAULT_KEYWORD: Bool;
+const REJECT_OMITTED_DYNAMIC_DEFAULT: Bool;
+
+type Dialect = | Sqlite | Postgres
+type ColKind = | Provided | OmittedNullable | OmittedStaticDefault | OmittedDynamicDefault
+type Emitted = | None | ParamBound | NullLiteral | DefaultKeyword | Fallback
+type Phase = | Start | Compiled
+
+struct State {
+    dialect: Dialect,
+    col: ColKind,
+    phase: Phase,
+    emitted: Emitted,
+    dropped_default: Bool,
+    wrong_pg_null: Bool,
+    miscompiled_dynamic_default: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any d: Dialect {
+            any c: ColKind {
+                State {
+                    dialect: d,
+                    col: c,
+                    phase: Start,
+                    emitted: None,
+                    dropped_default: false,
+                    wrong_pg_null: false,
+                    miscompiled_dynamic_default: false,
+                }
+            }
+        }
+    }
+
+    action lower_provided(self) -> State {
+        require self.phase == Start && self.col == Provided;
+        Self { ..self, phase: Compiled, emitted: ParamBound }
+    }
+
+    action lower_dynamic_default(self) -> State {
+        require self.phase == Start && self.col == OmittedDynamicDefault;
+        if REJECT_OMITTED_DYNAMIC_DEFAULT {
+            Self { ..self, phase: Compiled, emitted: Fallback }
+        } else {
+            Self {
+                ..self,
+                phase: Compiled,
+                emitted: NullLiteral,
+                miscompiled_dynamic_default: true,
+            }
+        }
+    }
+
+    action lower_pg_omitted(self) -> State {
+        require self.phase == Start && self.dialect == Postgres
+            && (self.col == OmittedNullable || self.col == OmittedStaticDefault);
+        if USE_PG_DEFAULT_KEYWORD {
+            Self { ..self, phase: Compiled, emitted: DefaultKeyword }
+        } else {
+            Self {
+                ..self,
+                phase: Compiled,
+                emitted: NullLiteral,
+                wrong_pg_null: self.col == OmittedStaticDefault,
+            }
+        }
+    }
+
+    action lower_sqlite_omitted(self) -> State {
+        require self.phase == Start && self.dialect == Sqlite
+            && (self.col == OmittedNullable || self.col == OmittedStaticDefault);
+        if self.col == OmittedStaticDefault && BIND_SQLITE_STATIC_DEFAULT {
+            Self { ..self, phase: Compiled, emitted: ParamBound }
+        } else {
+            Self {
+                ..self,
+                phase: Compiled,
+                emitted: NullLiteral,
+                dropped_default: self.col == OmittedStaticDefault && !BIND_SQLITE_STATIC_DEFAULT,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.lower_provided(),
+            self.lower_dynamic_default(),
+            self.lower_pg_omitted(),
+            self.lower_sqlite_omitted(),
+        }
+    }
+
+    fn sqlite_static_default_preserved(self) -> Bool {
+        !self.dropped_default
+    }
+
+    fn pg_default_keyword_preserved(self) -> Bool {
+        !self.wrong_pg_null
+    }
+
+    fn dynamic_default_never_dropped(self) -> Bool {
+        !self.miscompiled_dynamic_default
+    }
+
+    fn valid_columns_compile(self) -> Bool {
+        !(self.phase == Compiled && self.col != OmittedDynamicDefault) || self.emitted != Fallback
+    }
+}
+
+model fixed {
+    const BIND_SQLITE_STATIC_DEFAULT = true;
+    const USE_PG_DEFAULT_KEYWORD = true;
+    const REJECT_OMITTED_DYNAMIC_DEFAULT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::sqlite_static_default_preserved,
+        State::pg_default_keyword_preserved,
+        State::dynamic_default_never_dropped,
+        State::valid_columns_compile,
+    ];
+    deadlock = false;
+}
+
+model sqlite_default_as_null_bug {
+    const BIND_SQLITE_STATIC_DEFAULT = false;
+    const USE_PG_DEFAULT_KEYWORD = true;
+    const REJECT_OMITTED_DYNAMIC_DEFAULT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::sqlite_static_default_preserved];
+    deadlock = false;
+    expect = invariant;
+}
+
+model pg_omitted_as_null_bug {
+    const BIND_SQLITE_STATIC_DEFAULT = true;
+    const USE_PG_DEFAULT_KEYWORD = false;
+    const REJECT_OMITTED_DYNAMIC_DEFAULT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::pg_default_keyword_preserved];
+    deadlock = false;
+    expect = invariant;
+}
+
+model ignored_dynamic_default_bug {
+    const BIND_SQLITE_STATIC_DEFAULT = true;
+    const USE_PG_DEFAULT_KEYWORD = true;
+    const REJECT_OMITTED_DYNAMIC_DEFAULT = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::dynamic_default_never_dropped];
+    deadlock = false;
+    expect = invariant;
+}
