@@ -421,4 +421,72 @@ describe("@alloykit/effect differential oracle", () => {
       await pair.cleanup();
     }
   });
+
+  test("Wave 2 ops: ManagedRuntime (hoisted Layer), AllRecord, ForEach, Filter, Partition, Flip, Match, AcquireUseRelease, inline yield*", async () => {
+    const src = `
+      import { Effect, Layer, Context, ManagedRuntime, Data } from "effect";
+
+      class NegErr extends Data.TaggedError("NegErr")<{ readonly n: number }> {}
+      class Cfg extends Context.Service<Cfg, { readonly mult: number }>()("Cfg") {}
+
+      let cfgBuilds = 0;
+      const CfgLive = Layer.sync(Cfg, () => { cfgBuilds++; return { mult: 3 }; });
+      const rt = ManagedRuntime.make(CfgLive);
+
+      export function runWave2() {
+        const log: string[] = [];
+
+        // ManagedRuntime reuses hoisted Layer across calls (cfgBuilds === 1!)
+        const m1 = rt.runSync(Effect.gen(function* () { const c = yield* Cfg; return c.mult * 2; }));
+        const m2 = rt.runSync(Effect.gen(function* () { const c = yield* Cfg; return c.mult * 5; }));
+
+        // Record Effect.all + inline yield* inside expressions + local thunk inside gen
+        const recAndInline = Effect.runSync(Effect.gen(function* () {
+          const step = Effect.succeed(10).pipe(Effect.map((x) => x + 1));
+          const sum = (yield* step) + (yield* Effect.succeed(4));
+          const rec = yield* Effect.all({ a: Effect.succeed("hi"), b: Effect.succeed(sum) });
+          return rec;
+        }));
+
+        // forEach, filter, partition
+        const colRes = Effect.runSync(Effect.gen(function* () {
+          const doubled = yield* Effect.forEach([1, 2, 3], (n) => Effect.succeed(n * 2));
+          const evens = yield* Effect.filter([1, 2, 3, 4], (n) => Effect.succeed(n % 2 === 0));
+          const [passes, fails] = yield* Effect.partition([0, 1, 2, 3], (n) =>
+            n % 2 === 0 ? Effect.fail(n) : Effect.succeed(n * 10),
+          );
+          return { doubled, evens, passes, fails };
+        }));
+
+        // flip, match, orElseSucceed, acquireUseRelease
+        const flipped = Effect.runSync(Effect.fail("ok-now").pipe(Effect.flip));
+        const matched = Effect.runSync(
+          Effect.fail(new NegErr({ n: -5 })).pipe(
+            Effect.match({ onFailure: (e) => "neg:" + e.n, onSuccess: () => "ok" }),
+          ),
+        );
+        const orElseVal = Effect.runSync(Effect.fail("x").pipe(Effect.orElseSucceed(() => 99)));
+        const acqVal = Effect.runSync(
+          Effect.acquireUseRelease(
+            Effect.sync(() => { log.push("acq"); return "handle"; }),
+            (h) => Effect.sync(() => { log.push("use:" + h); return h.toUpperCase(); }),
+            (h) => Effect.sync(() => { log.push("rel:" + h); }),
+          ),
+        );
+
+        return { m1, m2, cfgBuilds, recAndInline, colRes, flipped, matched, orElseVal, acqVal, log };
+      }
+    `;
+
+    const pair = await buildAndLoadPair(src);
+    try {
+      assertEffectStrippedAndSafe(pair.compiledCode);
+      const nRes = pair.nativeMod.runWave2();
+      const cRes = pair.compiledMod.runWave2();
+      expect(cRes).toEqual(nRes);
+      expect(cRes.cfgBuilds).toBe(1);
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

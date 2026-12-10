@@ -253,6 +253,8 @@ async function runJsRuntimeBench(
 
     const vN = benchSync(() => nativeMod.handleSync(VALID));
     const vC = benchSync(() => compiledMod.handleSync(VALID));
+    const mN = benchSync(() => nativeMod.handleManaged(VALID));
+    const mC = benchSync(() => compiledMod.handleManaged(VALID));
     const eN = benchSync(() => nativeMod.handleSync(ERR));
     const eC = benchSync(() => compiledMod.handleSync(ERR));
     const sN = benchSync(() => nativeMod.handleSync(BAD));
@@ -264,6 +266,7 @@ async function runJsRuntimeBench(
     console.log(JSON.stringify({
       runtimeVersion: typeof Bun !== "undefined" ? "Bun " + Bun.version : "Node " + process.version,
       valid: fmt(vN, vC),
+      managedValid: fmt(mN, mC),
       typedErr: fmt(eN, eC),
       schemaReject: fmt(sN, sC),
       asyncValid: fmt(aN, aC),
@@ -391,6 +394,8 @@ const wCompiled :Workerd.Worker = (modules = [(name = "worker.mjs", esModule = e
     // Throughput inside native workerd V8
     const wValidN = await measureWorkerdOpNs(portNative!, "valid", 10_000);
     const wValidC = await measureWorkerdOpNs(portCompiled!, "valid", 40_000);
+    const wMrtN = await measureWorkerdOpNs(portNative!, "managed_valid", 10_000);
+    const wMrtC = await measureWorkerdOpNs(portCompiled!, "managed_valid", 50_000);
     const wErrN = await measureWorkerdOpNs(portNative!, "typed_err", 10_000);
     const wErrC = await measureWorkerdOpNs(portCompiled!, "typed_err", 30_000);
     const wBadN = await measureWorkerdOpNs(portNative!, "schema_reject", 10_000);
@@ -435,6 +440,7 @@ const wCompiled :Workerd.Worker = (modules = [(name = "worker.mjs", esModule = e
         speedup: +(bootPerIsoNativeMs / bootPerIsoCompiledMs).toFixed(1),
       },
       valid: fmt(wValidN, wValidC),
+      managedValid: fmt(wMrtN, wMrtC),
       typedErr: fmt(wErrN, wErrC),
       schemaReject: fmt(wBadN, wBadC),
       asyncValid: fmt(wAsyncN, wAsyncC),

@@ -5,7 +5,7 @@
  */
 
 export const EFFECT_WORKER_APP_SRC = `
-import { Effect, Layer, Context, Data, Match, Schema } from "effect";
+import { Effect, Layer, Context, ManagedRuntime, Data, Match, Schema } from "effect";
 
 class NotFound extends Data.TaggedError("NotFound")<{ readonly id: string }> {}
 class Forbidden extends Data.TaggedError("Forbidden")<{ readonly role: string }> {}
@@ -65,6 +65,7 @@ const AuthLive = Layer.effect(
 ).pipe(Layer.provide(ConfigLive));
 
 const AppLive = Layer.merge(UsersLive, AuthLive);
+const AppRuntime = ManagedRuntime.make(AppLive);
 
 const processSync = Effect.fn("processSync")(function* (raw: unknown) {
   const req = yield* Schema.decodeUnknownEffect(RequestSchema)(raw);
@@ -103,6 +104,18 @@ export function handleSync(raw: unknown) {
   );
 }
 
+export function handleManaged(raw: unknown) {
+  return AppRuntime.runSync(
+    processSync(raw).pipe(
+      Effect.catchTags({
+        NotFound: (e) => Effect.succeed({ status: 404, body: "not_found:" + e.id }),
+        Forbidden: (e) => Effect.succeed({ status: 403, body: "forbidden:" + e.role }),
+      }),
+      Effect.catch(() => Effect.succeed({ status: 400, body: "bad_request" })),
+    ),
+  );
+}
+
 export function handleAsync(raw: unknown) {
   return Effect.runPromise(
     processAsync(raw).pipe(
@@ -134,8 +147,9 @@ export default {
         BENCH_BAD,
       ];
       const syncOut = inputs.map((p) => handleSync(p));
+      const managedOut = inputs.map((p) => handleManaged(p));
       const asyncOut = await Promise.all(inputs.map((p) => handleAsync(p)));
-      return Response.json({ syncOut, asyncOut });
+      return Response.json({ syncOut, managedOut, asyncOut });
     }
     const op = url.searchParams.get("op") ?? "noop";
     const n = Number(url.searchParams.get("n") ?? "0");
@@ -143,6 +157,8 @@ export default {
     let sink = 0;
     if (op === "valid") {
       for (let i = 0; i < n; i++) sink += handleSync(BENCH_VALID).status;
+    } else if (op === "managed_valid") {
+      for (let i = 0; i < n; i++) sink += handleManaged(BENCH_VALID).status;
     } else if (op === "typed_err") {
       for (let i = 0; i < n; i++) sink += handleSync(BENCH_ERR).status;
     } else if (op === "schema_reject") {

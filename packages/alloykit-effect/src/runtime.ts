@@ -169,6 +169,25 @@ export function _schemaThrow(path: string, message: string): never {
   throw _makeParseError(path, message);
 }
 
+const _UnknownErrorProto = Object.create(Error.prototype, {
+  name: { value: "UnknownError", enumerable: false, configurable: true },
+  stack: {
+    get(this: { message?: string }) {
+      return new Error(this.message).stack;
+    },
+    configurable: true,
+  },
+});
+
+export function _unknownError(cause: unknown, message: string): Error & { readonly _tag: "UnknownError"; readonly cause: unknown } {
+  const err = Object.create(_UnknownErrorProto);
+  err._tag = "UnknownError";
+  err["~effect/Cause/UnknownError"] = "~effect/Cause/UnknownError";
+  err.cause = cause;
+  err.message = message;
+  return err;
+}
+
 export function _exitIsSuccess<A, E>(exit: CompiledExit<A, E>): exit is CompiledExitSuccess<A> {
   return exit._tag === "Success";
 }

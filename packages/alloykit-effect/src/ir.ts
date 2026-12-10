@@ -66,7 +66,20 @@ export type GenStep =
   | { readonly kind: "RawStmt"; readonly code: string }
   | { readonly kind: "ReturnExpr"; readonly expr: string | null }
   | { readonly kind: "If"; readonly cond: string; readonly thenSteps: ReadonlyArray<GenStep>; readonly elseSteps: ReadonlyArray<GenStep> | null }
-  | { readonly kind: "Loop"; readonly header: string; readonly bodySteps: ReadonlyArray<GenStep> };
+  | { readonly kind: "Loop"; readonly header: string; readonly bodySteps: ReadonlyArray<GenStep> }
+  | {
+      readonly kind: "TryBlock";
+      readonly trySteps: ReadonlyArray<GenStep>;
+      readonly catchParam: string | null;
+      readonly catchSteps: ReadonlyArray<GenStep> | null;
+      readonly finallySteps: ReadonlyArray<GenStep> | null;
+    }
+  | {
+      readonly kind: "LocalThunk";
+      readonly varName: string;
+      readonly params: ReadonlyArray<string>;
+      readonly effect: EffectIR;
+    };
 
 export type EffectIR =
   | { readonly kind: "Succeed"; readonly expr: string; readonly caps: EffectCaps }
@@ -85,8 +98,69 @@ export type EffectIR =
   | { readonly kind: "CatchTag"; readonly inner: EffectIR; readonly tag: string; readonly param: string | null; readonly handler: EffectIR; readonly caps: EffectCaps }
   | { readonly kind: "CatchTags"; readonly inner: EffectIR; readonly cases: ReadonlyArray<{ readonly tag: string; readonly param: string | null; readonly handler: EffectIR }>; readonly caps: EffectCaps }
   | { readonly kind: "CatchDefect"; readonly inner: EffectIR; readonly param: string | null; readonly handler: EffectIR; readonly caps: EffectCaps }
+  | { readonly kind: "CatchIf"; readonly inner: EffectIR; readonly predExpr: string; readonly param: string | null; readonly handler: EffectIR; readonly caps: EffectCaps }
   | { readonly kind: "Ensuring"; readonly inner: EffectIR; readonly finalizer: EffectIR; readonly caps: EffectCaps }
+  | { readonly kind: "ExitWrap"; readonly inner: EffectIR; readonly caps: EffectCaps }
+  | { readonly kind: "Flip"; readonly inner: EffectIR; readonly caps: EffectCaps }
+  | { readonly kind: "OrDie"; readonly inner: EffectIR; readonly mapFnExpr: string | null; readonly caps: EffectCaps }
+  | { readonly kind: "Ignore"; readonly inner: EffectIR; readonly caps: EffectCaps }
+  | { readonly kind: "As"; readonly inner: EffectIR; readonly valueExpr: string; readonly caps: EffectCaps }
+  | { readonly kind: "TapError"; readonly inner: EffectIR; readonly tag: string | null; readonly param: string | null; readonly body: EffectIR; readonly caps: EffectCaps }
+  | { readonly kind: "MapBoth"; readonly inner: EffectIR; readonly onSuccessExpr: string; readonly onFailureExpr: string; readonly caps: EffectCaps }
+  | { readonly kind: "Match"; readonly inner: EffectIR; readonly onSuccessExpr: string; readonly onFailureExpr: string; readonly caps: EffectCaps }
+  | {
+      readonly kind: "MatchEffect";
+      readonly inner: EffectIR;
+      readonly okParam: string | null;
+      readonly okBody: EffectIR;
+      readonly errParam: string | null;
+      readonly errBody: EffectIR;
+      readonly caps: EffectCaps;
+    }
+  | { readonly kind: "Zip"; readonly left: EffectIR; readonly right: EffectIR; readonly mode: "both" | "left" | "right"; readonly caps: EffectCaps }
+  | {
+      readonly kind: "ForEach";
+      readonly itemsExpr: string;
+      readonly itemParam: string | null;
+      readonly indexParam: string | null;
+      readonly body: EffectIR;
+      readonly concurrent: boolean;
+      readonly discard: boolean;
+      readonly caps: EffectCaps;
+    }
+  | {
+      readonly kind: "AcquireUseRelease";
+      readonly acquire: EffectIR;
+      readonly useParam: string | null;
+      readonly useBody: EffectIR;
+      readonly releaseResParam: string | null;
+      readonly releaseExitParam: string | null;
+      readonly releaseBody: EffectIR;
+      readonly caps: EffectCaps;
+    }
   | { readonly kind: "All"; readonly items: ReadonlyArray<EffectIR>; readonly concurrent: boolean; readonly caps: EffectCaps }
+  | {
+      readonly kind: "AllRecord";
+      readonly entries: ReadonlyArray<{ readonly key: string; readonly effect: EffectIR }>;
+      readonly concurrent: boolean;
+      readonly caps: EffectCaps;
+    }
+  | {
+      readonly kind: "Filter";
+      readonly itemsExpr: string;
+      readonly itemParam: string | null;
+      readonly indexParam: string | null;
+      readonly pred: EffectIR;
+      readonly caps: EffectCaps;
+    }
+  | {
+      readonly kind: "Partition";
+      readonly itemsExpr: string;
+      readonly itemParam: string | null;
+      readonly indexParam: string | null;
+      readonly body: EffectIR;
+      readonly caps: EffectCaps;
+    }
   | { readonly kind: "Gen"; readonly steps: ReadonlyArray<GenStep>; readonly caps: EffectCaps }
   | { readonly kind: "Service"; readonly tag: string; readonly caps: EffectCaps }
   | { readonly kind: "ProvideService"; readonly inner: EffectIR; readonly tag: string; readonly implExpr: string; readonly caps: EffectCaps }

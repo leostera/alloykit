@@ -42,6 +42,7 @@ export type EffectNamespace =
   | "Schema"
   | "Exit"
   | "Cause"
+  | "ManagedRuntime"
   | "pipe";
 
 export interface EffectImportMap {
@@ -49,6 +50,8 @@ export interface EffectImportMap {
   readonly bindings: Map<string, EffectNamespace>;
   /** Local identifiers bound to ambient fiber/runtime namespaces (Fiber, Clock, Scheduler, etc.) */
   readonly fiberAmbientBindings: Set<string>;
+  /** True if the module imports Equal or Hash (structural equality on TaggedError/Exit). */
+  readonly usesStructuralEqual: boolean;
   readonly hasEffectImports: boolean;
 }
 
@@ -74,6 +77,7 @@ const SUBPATH_TO_NS: Record<string, EffectNamespace> = {
   "effect/Schema": "Schema",
   "effect/Exit": "Exit",
   "effect/Cause": "Cause",
+  "effect/ManagedRuntime": "ManagedRuntime",
 };
 
 const NAMED_TO_NS: Record<string, EffectNamespace> = {
@@ -86,6 +90,7 @@ const NAMED_TO_NS: Record<string, EffectNamespace> = {
   Schema: "Schema",
   Exit: "Exit",
   Cause: "Cause",
+  ManagedRuntime: "ManagedRuntime",
   pipe: "pipe",
 };
 
@@ -93,6 +98,7 @@ export function collectEffectImports(sf: ts.SourceFile): EffectImportMap {
   const raw = collectImportBindings(sf);
   const bindings = new Map<string, EffectNamespace>();
   const fiberAmbientBindings = new Set<string>();
+  let usesStructuralEqual = false;
   let hasEffectImports = false;
 
   for (const [localName, b] of raw.entries()) {
@@ -101,6 +107,7 @@ export function collectEffectImports(sf: ts.SourceFile): EffectImportMap {
       const mapped = NAMED_TO_NS[b.importedName];
       if (mapped) bindings.set(localName, mapped);
       if (FIBER_AMBIENT_EXPORTS.has(b.importedName)) fiberAmbientBindings.add(localName);
+      if (b.importedName === "Equal" || b.importedName === "Hash") usesStructuralEqual = true;
     } else if (b.moduleSpecifier === "effect/Function") {
       hasEffectImports = true;
       if (b.importedName === "pipe") bindings.set(localName, "pipe");
@@ -113,10 +120,11 @@ export function collectEffectImports(sf: ts.SourceFile): EffectImportMap {
       hasEffectImports = true;
       const sub = b.moduleSpecifier.slice("effect/".length);
       if (FIBER_AMBIENT_EXPORTS.has(sub)) fiberAmbientBindings.add(localName);
+      if (sub === "Equal" || sub === "Hash") usesStructuralEqual = true;
     }
   }
 
-  return { bindings, fiberAmbientBindings, hasEffectImports };
+  return { bindings, fiberAmbientBindings, usesStructuralEqual, hasEffectImports };
 }
 
 export interface CompiledServiceMethodInfo {
@@ -276,6 +284,19 @@ function extractCallback(
   const p = u.parameters[0];
   const param = p ? exprText(ctx, p.name) : null;
   return { param, body: u.body, fnNode: u };
+}
+
+function extractMultiCallback(
+  node: ts.Expression,
+  ctx: ModuleAnalysisContext,
+  maxParams: number,
+): { readonly params: ReadonlyArray<string | null>; readonly body: ts.ConciseBody; readonly fnNode: ts.ArrowFunction | ts.FunctionExpression } | null {
+  const u = unwrapParens(node);
+  if (!ts.isArrowFunction(u) && !ts.isFunctionExpression(u)) return null;
+  if (u.asteriskToken || u.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return null;
+  if (u.parameters.length > maxParams) return null;
+  const params = u.parameters.map((p) => exprText(ctx, p.name));
+  return { params, body: u.body, fnNode: u };
 }
 
 function extractCallbackExprBody(
@@ -558,9 +579,17 @@ function resolveServiceTag(node: ts.Expression, ctx: ModuleAnalysisContext, shad
   throw new AlloyEffectUnsupportedError(`Unknown Service tag: ${exprText(ctx, u)}`);
 }
 
+export interface LocalCompiledBinding {
+  readonly varName: string;
+  readonly isThunk: boolean;
+  readonly caps: EffectCaps;
+}
+
 export interface AnalyzeEffectExtra {
   readonly serviceImplTag?: string;
   readonly emitEffectBodyFn?: (ir: EffectIR, envVar: string) => string;
+  readonly localCompiled?: ReadonlyMap<string, LocalCompiledBinding>;
+  readonly disallowSelfName?: string;
 }
 
 /**
@@ -593,8 +622,28 @@ export async function analyzeEffectExpr(
   assertNoFiberAmbientRefs(node, ctx, shadowed);
   const u = unwrapParens(node);
 
-  // 1. Direct service tag yield: `yield* Db`
+  // 0. Static Effect value constants: `Effect.void`
+  if (isNsMember(u, "Effect", "void", ctx, shadowed)) {
+    return { kind: "Succeed", expr: "undefined", caps: PURE_CAPS };
+  }
+
+  // 1. Direct service tag yield / local compiled thunk / module-level compiled thunk
+  if (ts.isIdentifier(u)) {
+    const localThunk = extra?.localCompiled?.get(u.text);
+    if (localThunk && localThunk.isThunk) {
+      return {
+        kind: "CallCompiled",
+        calleeExpr: localThunk.varName,
+        args: [],
+        passEnv: false,
+        caps: localThunk.caps,
+      };
+    }
+  }
   if (ts.isIdentifier(u) && !shadowed.has(u.text)) {
+    if (extra?.disallowSelfName && u.text === extra.disallowSelfName) {
+      throw new AlloyEffectUnsupportedError(`Direct self-recursion in ${u.text} requires trampolined runtime`);
+    }
     const svcTag = ctx.services.get(u.text);
     if (svcTag) {
       return {
@@ -675,8 +724,23 @@ export async function analyzeEffectExpr(
     }
   }
 
-  // 6. Calling a compiled module-level Effect helper function: `getUser(id)`
+  // 6. Calling a compiled local or module-level Effect helper function: `getUser(id)`
   const callee = unwrapParens(u.expression);
+  if (ts.isIdentifier(callee)) {
+    if (extra?.disallowSelfName && callee.text === extra.disallowSelfName) {
+      throw new AlloyEffectUnsupportedError(`Direct self-recursion in ${callee.text}() requires trampolined runtime`);
+    }
+    const localFn = extra?.localCompiled?.get(callee.text);
+    if (localFn && !localFn.isThunk) {
+      return {
+        kind: "CallCompiled",
+        calleeExpr: localFn.varName,
+        args: u.arguments.map((a) => exprText(ctx, a)),
+        passEnv: false,
+        caps: localFn.caps,
+      };
+    }
+  }
   if (ts.isIdentifier(callee) && !shadowed.has(callee.text)) {
     const helper = ctx.helpers.get(callee.text);
     if (helper && !helper.isThunk) {
@@ -729,11 +793,27 @@ export async function analyzeEffectExpr(
         caps: { isAsync: false, canFail: true, canDie: false, services: new Set() },
       };
 
+    case "failSync":
+      if (u.arguments.length !== 1) throw new AlloyEffectUnsupportedError("Effect.failSync expects 1 arg");
+      return {
+        kind: "Fail",
+        expr: `(${exprText(ctx, u.arguments[0]!)})()`,
+        caps: { isAsync: false, canFail: true, canDie: true, services: new Set() },
+      };
+
     case "die":
       if (u.arguments.length !== 1) throw new AlloyEffectUnsupportedError("Effect.die expects 1 arg");
       return {
         kind: "Die",
         expr: exprText(ctx, u.arguments[0]!),
+        caps: { isAsync: false, canFail: false, canDie: true, services: new Set() },
+      };
+
+    case "dieSync":
+      if (u.arguments.length !== 1) throw new AlloyEffectUnsupportedError("Effect.dieSync expects 1 arg");
+      return {
+        kind: "Die",
+        expr: `(${exprText(ctx, u.arguments[0]!)})()`,
         caps: { isAsync: false, canFail: false, canDie: true, services: new Set() },
       };
 
@@ -776,10 +856,6 @@ export async function analyzeEffectExpr(
       if (u.arguments.length < 1 || u.arguments.length > 2) {
         throw new AlloyEffectUnsupportedError("Effect.all expects 1-2 args");
       }
-      const arr = unwrapParens(u.arguments[0]!);
-      if (!ts.isArrayLiteralExpression(arr)) {
-        throw new AlloyEffectUnsupportedError("Effect.all currently requires array literal");
-      }
       let concurrent = false;
       if (u.arguments.length === 2) {
         const opts = unwrapParens(u.arguments[1]!);
@@ -803,30 +879,157 @@ export async function analyzeEffectExpr(
           }
         }
       }
-      const items: EffectIR[] = [];
-      let caps = PURE_CAPS;
-      for (const el of arr.elements) {
-        if (ts.isSpreadElement(el) || ts.isOmittedExpression(el)) {
-          throw new AlloyEffectUnsupportedError("Effect.all spread elements unsupported");
+      const firstArg = unwrapParens(u.arguments[0]!);
+      if (ts.isArrayLiteralExpression(firstArg)) {
+        const items: EffectIR[] = [];
+        let caps = PURE_CAPS;
+        for (const el of firstArg.elements) {
+          if (ts.isSpreadElement(el) || ts.isOmittedExpression(el)) {
+            throw new AlloyEffectUnsupportedError("Effect.all spread elements unsupported");
+          }
+          const itemIr = await analyzeEffectExpr(el, ctx, shadowed, localServiceVars, extra);
+          items.push(itemIr);
+          caps = mergeCaps(caps, itemIr.caps);
         }
-        const itemIr = await analyzeEffectExpr(el, ctx, shadowed, localServiceVars, extra);
-        items.push(itemIr);
-        caps = mergeCaps(caps, itemIr.caps);
+        return { kind: "All", items, concurrent, caps };
       }
-      return { kind: "All", items, concurrent, caps };
+      if (ts.isObjectLiteralExpression(firstArg)) {
+        const entries: Array<{ readonly key: string; readonly effect: EffectIR }> = [];
+        let caps = PURE_CAPS;
+        for (const prop of firstArg.properties) {
+          if (ts.isPropertyAssignment(prop)) {
+            const key = ts.isIdentifier(prop.name) ? prop.name.text : ts.isStringLiteral(prop.name) ? prop.name.text : null;
+            if (key === null) throw new AlloyEffectUnsupportedError("Effect.all record requires static keys");
+            const effIr = await analyzeEffectExpr(prop.initializer, ctx, shadowed, localServiceVars, extra);
+            entries.push({ key, effect: effIr });
+            caps = mergeCaps(caps, effIr.caps);
+          } else if (ts.isShorthandPropertyAssignment(prop)) {
+            const effIr = await analyzeEffectExpr(prop.name, ctx, shadowed, localServiceVars, extra);
+            entries.push({ key: prop.name.text, effect: effIr });
+            caps = mergeCaps(caps, effIr.caps);
+          } else {
+            throw new AlloyEffectUnsupportedError("Effect.all record spread unsupported");
+          }
+        }
+        return { kind: "AllRecord", entries, concurrent, caps };
+      }
+      throw new AlloyEffectUnsupportedError("Effect.all currently requires array or object literal");
+    }
+
+    case "filter": {
+      if (u.arguments.length !== 2) throw new AlloyEffectUnsupportedError("Effect.filter expects 2 args");
+      const itemsExpr = exprText(ctx, u.arguments[0]!);
+      const cb = extractMultiCallback(u.arguments[1]!, ctx, 2);
+      if (!cb) throw new AlloyEffectUnsupportedError("Effect.filter expects callback");
+      const bodyExpr = extractCallbackExprBody(cb);
+      if (!bodyExpr) throw new AlloyEffectUnsupportedError("Effect.filter callback expects expression body");
+      const pred = await analyzeEffectExpr(bodyExpr, ctx, extendShadowedScope(cb.fnNode, shadowed), localServiceVars, extra);
+      return {
+        kind: "Filter",
+        itemsExpr,
+        itemParam: cb.params[0] ?? null,
+        indexParam: cb.params[1] ?? null,
+        pred,
+        caps: pred.caps,
+      };
+    }
+
+    case "partition": {
+      if (u.arguments.length !== 2) throw new AlloyEffectUnsupportedError("Effect.partition expects 2 args");
+      const itemsExpr = exprText(ctx, u.arguments[0]!);
+      const cb = extractMultiCallback(u.arguments[1]!, ctx, 2);
+      if (!cb) throw new AlloyEffectUnsupportedError("Effect.partition expects callback");
+      const bodyExpr = extractCallbackExprBody(cb);
+      if (!bodyExpr) throw new AlloyEffectUnsupportedError("Effect.partition callback expects expression body");
+      const body = await analyzeEffectExpr(bodyExpr, ctx, extendShadowedScope(cb.fnNode, shadowed), localServiceVars, extra);
+      return {
+        kind: "Partition",
+        itemsExpr,
+        itemParam: cb.params[0] ?? null,
+        indexParam: cb.params[1] ?? null,
+        body,
+        caps: { ...body.caps, canFail: false },
+      };
+    }
+
+    // Unary data-first combinators: Effect.exit(e), Effect.flip(e), Effect.asVoid(e), Effect.orDie(e), Effect.ignore(e)
+    case "exit":
+    case "flip":
+    case "asVoid":
+    case "orDie":
+    case "ignore": {
+      if (u.arguments.length !== 1) {
+        throw new AlloyEffectUnsupportedError(`Effect.${member} expects 1 arg`);
+      }
+      const target = await analyzeEffectExpr(u.arguments[0]!, ctx, shadowed, localServiceVars, extra);
+      return applyEffectOp(target, member, [], ctx, shadowed, localServiceVars, extra);
+    }
+
+    case "forEach":
+      return analyzeForEachCall(u, ctx, shadowed, localServiceVars, extra);
+
+    case "acquireUseRelease": {
+      if (u.arguments.length !== 3) {
+        throw new AlloyEffectUnsupportedError("Effect.acquireUseRelease expects 3 args");
+      }
+      const acquire = await analyzeEffectExpr(u.arguments[0]!, ctx, shadowed, localServiceVars, extra);
+      const useCb = extractCallback(u.arguments[1]!, ctx);
+      if (!useCb) throw new AlloyEffectUnsupportedError("Effect.acquireUseRelease use must be callback");
+      const useBodyExpr = extractCallbackExprBody(useCb);
+      if (!useBodyExpr) throw new AlloyEffectUnsupportedError("Effect.acquireUseRelease use expects expression body");
+      const useBody = await analyzeEffectExpr(useBodyExpr, ctx, extendShadowedScope(useCb.fnNode, shadowed), localServiceVars, extra);
+
+      const relCb = extractMultiCallback(u.arguments[2]!, ctx, 2);
+      if (!relCb) throw new AlloyEffectUnsupportedError("Effect.acquireUseRelease release must be callback");
+      const relBodyExpr = extractCallbackExprBody(relCb);
+      if (!relBodyExpr) throw new AlloyEffectUnsupportedError("Effect.acquireUseRelease release expects expression body");
+      const releaseBody = await analyzeEffectExpr(relBodyExpr, ctx, extendShadowedScope(relCb.fnNode, shadowed), localServiceVars, extra);
+      if (releaseBody.caps.canFail && (useBody.caps.canFail || useBody.caps.canDie)) {
+        throw new AlloyEffectUnsupportedError("acquireUseRelease with failable release and failable use requires Cause.combine");
+      }
+
+      return {
+        kind: "AcquireUseRelease",
+        acquire,
+        useParam: useCb.param,
+        useBody,
+        releaseResParam: relCb.params[0] ?? null,
+        releaseExitParam: relCb.params[1] ?? null,
+        releaseBody,
+        caps: mergeCaps(mergeCaps(acquire.caps, useBody.caps), releaseBody.caps),
+      };
     }
 
     // Data-first combinators: Effect.map(eff, f), Effect.flatMap(eff, f), etc.
     case "map":
+    case "mapEager":
     case "flatMap":
+    case "flatMapEager":
     case "andThen":
     case "tap":
+    case "tapError":
+    case "tapErrorTag":
     case "mapError":
+    case "mapErrorEager":
+    case "mapBoth":
+    case "mapBothEager":
+    case "match":
+    case "matchEffect":
+    case "as":
     case "catch":
+    case "catchEager":
     case "catchAll":
     case "catchTag":
     case "catchTags":
     case "catchDefect":
+    case "catchIf":
+    case "orElse":
+    case "orElseSucceed":
+    case "orElseFail":
+    case "orDieWith":
+    case "zip":
+    case "zipLeft":
+    case "zipRight":
     case "ensuring":
     case "provide":
     case "provideService": {
@@ -865,6 +1068,65 @@ function analyzeTryCall(u: ts.CallExpression, isAsync: boolean, ctx: ModuleAnaly
   return { kind, tryExpr: exprText(ctx, arg), catchExpr: null, caps };
 }
 
+async function analyzeForEachCall(
+  u: ts.CallExpression,
+  ctx: ModuleAnalysisContext,
+  shadowed: ReadonlySet<string>,
+  localServiceVars: ReadonlyMap<string, string>,
+  extra?: AnalyzeEffectExtra,
+): Promise<EffectIR> {
+  if (u.arguments.length < 2 || u.arguments.length > 3) {
+    throw new AlloyEffectUnsupportedError("Effect.forEach expects 2-3 args");
+  }
+  const itemsExpr = exprText(ctx, u.arguments[0]!);
+  const cb = extractMultiCallback(u.arguments[1]!, ctx, 2);
+  if (!cb) throw new AlloyEffectUnsupportedError("Effect.forEach expects callback");
+  const bodyExpr = extractCallbackExprBody(cb);
+  if (!bodyExpr) throw new AlloyEffectUnsupportedError("Effect.forEach callback expects expression body");
+  const body = await analyzeEffectExpr(bodyExpr, ctx, extendShadowedScope(cb.fnNode, shadowed), localServiceVars, extra);
+
+  let concurrent = false;
+  let discard = false;
+  if (u.arguments.length === 3) {
+    const opts = unwrapParens(u.arguments[2]!);
+    if (!ts.isObjectLiteralExpression(opts)) {
+      throw new AlloyEffectUnsupportedError("Effect.forEach options must be object literal");
+    }
+    for (const p of opts.properties) {
+      if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name)) {
+        const val = unwrapParens(p.initializer);
+        if (p.name.text === "concurrency") {
+          if (ts.isStringLiteral(val) && val.text === "unbounded") concurrent = true;
+          else if (ts.isNumericLiteral(val) && Number(val.text) > 1) concurrent = true;
+          else if (ts.isNumericLiteral(val) && Number(val.text) === 1) concurrent = false;
+          else throw new AlloyEffectUnsupportedError(`Unsupported Effect.forEach concurrency: ${exprText(ctx, val)}`);
+        } else if (p.name.text === "discard") {
+          if (val.kind === ts.SyntaxKind.TrueKeyword) discard = true;
+          else if (val.kind === ts.SyntaxKind.FalseKeyword) discard = false;
+          else throw new AlloyEffectUnsupportedError("Effect.forEach discard must be boolean literal");
+        } else {
+          throw new AlloyEffectUnsupportedError(`Unsupported Effect.forEach option: ${p.name.text}`);
+        }
+      } else {
+        throw new AlloyEffectUnsupportedError("Unsupported Effect.forEach option");
+      }
+    }
+  }
+
+  return {
+    kind: "ForEach",
+    itemsExpr,
+    itemParam: cb.params[0] ?? null,
+    indexParam: cb.params[1] ?? null,
+    body,
+    concurrent,
+    discard,
+    caps: body.caps,
+  };
+}
+
+const UNARY_PIPE_OPS = new Set(["exit", "flip", "asVoid", "orDie", "ignore"]);
+
 async function applyEffectPipeStep(
   target: EffectIR,
   step: ts.Expression,
@@ -874,6 +1136,11 @@ async function applyEffectPipeStep(
   extra?: AnalyzeEffectExtra,
 ): Promise<EffectIR> {
   const s = unwrapParens(step);
+  // Unary point-free pipe steps: `.pipe(Effect.exit)`, `.pipe(Effect.flip)`, `.pipe(Effect.asVoid)`, etc.
+  const bareMember = getNsMember(s, "Effect", ctx, shadowed);
+  if (bareMember && UNARY_PIPE_OPS.has(bareMember)) {
+    return applyEffectOp(target, bareMember, [], ctx, shadowed, localServiceVars, extra);
+  }
   if (!ts.isCallExpression(s)) {
     throw new AlloyEffectUnsupportedError(`Unsupported pipe step: ${exprText(ctx, s).slice(0, 60)}`);
   }
@@ -894,8 +1161,9 @@ async function applyEffectOp(
   extra?: AnalyzeEffectExtra,
 ): Promise<EffectIR> {
   switch (op) {
-    case "map": {
-      if (args.length !== 1) throw new AlloyEffectUnsupportedError("Effect.map expects 1 arg");
+    case "map":
+    case "mapEager": {
+      if (args.length !== 1) throw new AlloyEffectUnsupportedError(`Effect.${op} expects 1 arg`);
       return {
         kind: "Map",
         inner: target,
@@ -904,8 +1172,9 @@ async function applyEffectOp(
       };
     }
 
-    case "mapError": {
-      if (args.length !== 1) throw new AlloyEffectUnsupportedError("Effect.mapError expects 1 arg");
+    case "mapError":
+    case "mapErrorEager": {
+      if (args.length !== 1) throw new AlloyEffectUnsupportedError(`Effect.${op} expects 1 arg`);
       return {
         kind: "MapError",
         inner: target,
@@ -914,7 +1183,233 @@ async function applyEffectOp(
       };
     }
 
+    case "mapBoth":
+    case "mapBothEager": {
+      if (args.length !== 1) throw new AlloyEffectUnsupportedError(`Effect.${op} expects 1 object arg`);
+      const obj = unwrapParens(args[0]!);
+      if (!ts.isObjectLiteralExpression(obj)) throw new AlloyEffectUnsupportedError(`Effect.${op} expects object literal`);
+      let onSuccessExpr: string | null = null;
+      let onFailureExpr: string | null = null;
+      for (const p of obj.properties) {
+        if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name)) {
+          if (p.name.text === "onSuccess") onSuccessExpr = exprText(ctx, p.initializer);
+          else if (p.name.text === "onFailure") onFailureExpr = exprText(ctx, p.initializer);
+        }
+      }
+      if (!onSuccessExpr || !onFailureExpr) throw new AlloyEffectUnsupportedError(`Effect.${op} requires onSuccess & onFailure`);
+      return { kind: "MapBoth", inner: target, onSuccessExpr, onFailureExpr, caps: { ...target.caps, canDie: true } };
+    }
+
+    case "match": {
+      if (args.length !== 1) throw new AlloyEffectUnsupportedError("Effect.match expects 1 object arg");
+      const obj = unwrapParens(args[0]!);
+      if (!ts.isObjectLiteralExpression(obj)) throw new AlloyEffectUnsupportedError("Effect.match expects object literal");
+      let onSuccessExpr: string | null = null;
+      let onFailureExpr: string | null = null;
+      for (const p of obj.properties) {
+        if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name)) {
+          if (p.name.text === "onSuccess") onSuccessExpr = exprText(ctx, p.initializer);
+          else if (p.name.text === "onFailure") onFailureExpr = exprText(ctx, p.initializer);
+        }
+      }
+      if (!onSuccessExpr || !onFailureExpr) throw new AlloyEffectUnsupportedError("Effect.match requires onSuccess & onFailure");
+      return {
+        kind: "Match",
+        inner: target,
+        onSuccessExpr,
+        onFailureExpr,
+        caps: { ...target.caps, canFail: false, canDie: true },
+      };
+    }
+
+    case "matchEffect": {
+      if (args.length !== 1) throw new AlloyEffectUnsupportedError("Effect.matchEffect expects 1 object arg");
+      const obj = unwrapParens(args[0]!);
+      if (!ts.isObjectLiteralExpression(obj)) throw new AlloyEffectUnsupportedError("Effect.matchEffect expects object literal");
+      let okNode: ts.Expression | null = null;
+      let errNode: ts.Expression | null = null;
+      for (const p of obj.properties) {
+        if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name)) {
+          if (p.name.text === "onSuccess") okNode = p.initializer;
+          else if (p.name.text === "onFailure") errNode = p.initializer;
+        }
+      }
+      if (!okNode || !errNode) throw new AlloyEffectUnsupportedError("Effect.matchEffect requires onSuccess & onFailure");
+      const okCb = extractCallback(okNode, ctx);
+      const errCb = extractCallback(errNode, ctx);
+      if (!okCb || !errCb) throw new AlloyEffectUnsupportedError("Effect.matchEffect expects callbacks");
+      const okExpr = extractCallbackExprBody(okCb);
+      const errExpr = extractCallbackExprBody(errCb);
+      if (!okExpr || !errExpr) throw new AlloyEffectUnsupportedError("Effect.matchEffect expects expression bodies");
+      const okBody = await analyzeEffectExpr(okExpr, ctx, extendShadowedScope(okCb.fnNode, shadowed), localServiceVars, extra);
+      const errBody = await analyzeEffectExpr(errExpr, ctx, extendShadowedScope(errCb.fnNode, shadowed), localServiceVars, extra);
+      return {
+        kind: "MatchEffect",
+        inner: target,
+        okParam: okCb.param,
+        okBody,
+        errParam: errCb.param,
+        errBody,
+        caps: mergeCaps({ ...target.caps, canFail: false }, mergeCaps(okBody.caps, errBody.caps)),
+      };
+    }
+
+    case "as":
+      if (args.length !== 1) throw new AlloyEffectUnsupportedError("Effect.as expects 1 arg");
+      return { kind: "As", inner: target, valueExpr: exprText(ctx, args[0]!), caps: target.caps };
+
+    case "asVoid":
+      return { kind: "As", inner: target, valueExpr: "undefined", caps: target.caps };
+
+    case "exit":
+      return {
+        kind: "ExitWrap",
+        inner: target,
+        caps: { ...target.caps, canFail: false, canDie: false },
+      };
+
+    case "flip":
+      return {
+        kind: "Flip",
+        inner: target,
+        caps: { ...target.caps, canFail: true },
+      };
+
+    case "orDie":
+      return {
+        kind: "OrDie",
+        inner: target,
+        mapFnExpr: null,
+        caps: { ...target.caps, canFail: false, canDie: target.caps.canDie || target.caps.canFail },
+      };
+
+    case "orDieWith":
+      if (args.length !== 1) throw new AlloyEffectUnsupportedError("Effect.orDieWith expects 1 arg");
+      return {
+        kind: "OrDie",
+        inner: target,
+        mapFnExpr: exprText(ctx, args[0]!),
+        caps: { ...target.caps, canFail: false, canDie: target.caps.canDie || target.caps.canFail },
+      };
+
+    case "ignore":
+      return {
+        kind: "Ignore",
+        inner: target,
+        caps: { ...target.caps, canFail: false },
+      };
+
+    case "orElse": {
+      if (args.length !== 1) throw new AlloyEffectUnsupportedError("Effect.orElse expects 1 thunk arg");
+      const cb = extractCallback(args[0]!, ctx);
+      if (!cb) throw new AlloyEffectUnsupportedError("Effect.orElse expects thunk");
+      const bodyExpr = extractCallbackExprBody(cb);
+      if (!bodyExpr) throw new AlloyEffectUnsupportedError("Effect.orElse thunk expects expression body");
+      const handlerIr = await analyzeEffectExpr(bodyExpr, ctx, extendShadowedScope(cb.fnNode, shadowed), localServiceVars, extra);
+      return {
+        kind: "CatchAll",
+        inner: target,
+        param: null,
+        handler: handlerIr,
+        caps: mergeCaps({ ...target.caps, canFail: false }, handlerIr.caps),
+      };
+    }
+
+    case "orElseSucceed": {
+      if (args.length !== 1) throw new AlloyEffectUnsupportedError("Effect.orElseSucceed expects 1 thunk arg");
+      const handlerIr: EffectIR = {
+        kind: "Sync",
+        thunkExpr: exprText(ctx, args[0]!),
+        caps: { isAsync: false, canFail: false, canDie: true, services: new Set() },
+      };
+      return {
+        kind: "CatchAll",
+        inner: target,
+        param: null,
+        handler: handlerIr,
+        caps: mergeCaps({ ...target.caps, canFail: false }, handlerIr.caps),
+      };
+    }
+
+    case "orElseFail": {
+      if (args.length !== 1) throw new AlloyEffectUnsupportedError("Effect.orElseFail expects 1 thunk arg");
+      const handlerIr: EffectIR = {
+        kind: "Fail",
+        expr: `(${exprText(ctx, args[0]!)})()`,
+        caps: { isAsync: false, canFail: true, canDie: true, services: new Set() },
+      };
+      return {
+        kind: "CatchAll",
+        inner: target,
+        param: null,
+        handler: handlerIr,
+        caps: mergeCaps({ ...target.caps, canFail: false }, handlerIr.caps),
+      };
+    }
+
+    case "zip":
+    case "zipLeft":
+    case "zipRight": {
+      if (args.length !== 1) throw new AlloyEffectUnsupportedError(`Effect.${op} expects 1 arg`);
+      const right = await analyzeEffectExpr(args[0]!, ctx, shadowed, localServiceVars, extra);
+      const mode = op === "zip" ? "both" : op === "zipLeft" ? "left" : "right";
+      return { kind: "Zip", left: target, right, mode, caps: mergeCaps(target.caps, right.caps) };
+    }
+
+    case "tapError": {
+      if (args.length !== 1) throw new AlloyEffectUnsupportedError("Effect.tapError expects 1 arg");
+      const cb = extractCallback(args[0]!, ctx);
+      if (!cb) throw new AlloyEffectUnsupportedError("Effect.tapError expects callback");
+      const bodyExpr = extractCallbackExprBody(cb);
+      if (!bodyExpr) throw new AlloyEffectUnsupportedError("Effect.tapError callback expects expression body");
+      const bodyIr = await analyzeEffectExpr(bodyExpr, ctx, extendShadowedScope(cb.fnNode, shadowed), localServiceVars, extra);
+      return {
+        kind: "TapError",
+        inner: target,
+        tag: null,
+        param: cb.param,
+        body: bodyIr,
+        caps: mergeCaps(target.caps, bodyIr.caps),
+      };
+    }
+
+    case "tapErrorTag": {
+      if (args.length !== 2) throw new AlloyEffectUnsupportedError("Effect.tapErrorTag expects 2 args");
+      const tag = getStringLit(args[0]);
+      const cb = extractCallback(args[1]!, ctx);
+      if (tag === null || !cb) throw new AlloyEffectUnsupportedError("Effect.tapErrorTag expects tag + callback");
+      const bodyExpr = extractCallbackExprBody(cb);
+      if (!bodyExpr) throw new AlloyEffectUnsupportedError("Effect.tapErrorTag callback expects expression body");
+      const bodyIr = await analyzeEffectExpr(bodyExpr, ctx, extendShadowedScope(cb.fnNode, shadowed), localServiceVars, extra);
+      return {
+        kind: "TapError",
+        inner: target,
+        tag,
+        param: cb.param,
+        body: bodyIr,
+        caps: mergeCaps(target.caps, bodyIr.caps),
+      };
+    }
+
+    case "catchIf": {
+      if (args.length !== 2) throw new AlloyEffectUnsupportedError("Effect.catchIf expects 2 args");
+      const cb = extractCallback(args[1]!, ctx);
+      if (!cb) throw new AlloyEffectUnsupportedError("Effect.catchIf expects handler callback");
+      const bodyExpr = extractCallbackExprBody(cb);
+      if (!bodyExpr) throw new AlloyEffectUnsupportedError("Effect.catchIf handler expects expression body");
+      const handlerIr = await analyzeEffectExpr(bodyExpr, ctx, extendShadowedScope(cb.fnNode, shadowed), localServiceVars, extra);
+      return {
+        kind: "CatchIf",
+        inner: target,
+        predExpr: exprText(ctx, args[0]!),
+        param: cb.param,
+        handler: handlerIr,
+        caps: mergeCaps(target.caps, handlerIr.caps),
+      };
+    }
+
     case "flatMap":
+    case "flatMapEager":
     case "andThen": {
       if (args.length !== 1) throw new AlloyEffectUnsupportedError(`Effect.${op} expects 1 arg`);
       const cb = extractCallback(args[0]!, ctx);
@@ -963,6 +1458,7 @@ async function applyEffectOp(
     }
 
     case "catch":
+    case "catchEager":
     case "catchAll": {
       if (args.length !== 1) throw new AlloyEffectUnsupportedError(`Effect.${op} expects 1 arg`);
       const cb = extractCallback(args[0]!, ctx);
@@ -1138,6 +1634,89 @@ function asYieldStar(expr: ts.Expression | undefined): ts.Expression | null {
   return null;
 }
 
+let anfCounter = 0;
+
+/**
+ * ANF-hoist unconditional inline `yield* eff` subexpressions out of an arbitrary expression
+ * (e.g. `assert.strictEqual(yield* e1, yield* e2)` or `const x = (yield* a) + 1`) in exact
+ * left-to-right JS evaluation order. Rejects `yield*` inside short-circuiting RHS of
+ * `&&`, `||`, `??`, or ternary branches to avoid evaluating skipped expressions.
+ */
+async function hoistInlineYields(
+  rootExpr: ts.Expression,
+  ctx: ModuleAnalysisContext,
+  shadowed: ReadonlySet<string>,
+  localServiceVars: Map<string, string>,
+  extra: AnalyzeEffectExtra | undefined,
+  outSteps: GenStep[],
+): Promise<{ readonly rewrittenExpr: string; readonly caps: EffectCaps }> {
+  const yieldNodes: Array<{ readonly node: ts.YieldExpression; readonly inner: ts.Expression }> = [];
+
+  const collect = (n: ts.Node, conditional: boolean) => {
+    if (ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n) || ts.isArrowFunction(n)) return;
+    if (ts.isYieldExpression(n)) {
+      if (conditional || !n.asteriskToken || !n.expression) {
+        throw new AlloyEffectUnsupportedError("Conditional or bare yield inside expression not supported");
+      }
+      // Also check nested yield* inside n.expression (not supported in single pass)
+      if (containsYield(n.expression)) {
+        throw new AlloyEffectUnsupportedError("Nested yield* inside yield* argument not supported");
+      }
+      yieldNodes.push({ node: n, inner: n.expression });
+      return;
+    }
+    if (ts.isConditionalExpression(n)) {
+      collect(n.condition, conditional);
+      collect(n.whenTrue, true);
+      collect(n.whenFalse, true);
+      return;
+    }
+    if (
+      ts.isBinaryExpression(n) &&
+      (n.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+        n.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+        n.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+    ) {
+      collect(n.left, conditional);
+      collect(n.right, true);
+      return;
+    }
+    ts.forEachChild(n, (c) => collect(c, conditional));
+  };
+
+  collect(rootExpr, false);
+  if (yieldNodes.length === 0) {
+    return { rewrittenExpr: exprText(ctx, rootExpr), caps: PURE_CAPS };
+  }
+
+  let caps = PURE_CAPS;
+  const baseStart = rootExpr.getStart(ctx.sf);
+  const fullText = exprText(ctx, rootExpr);
+  const replacements: Array<{ start: number; end: number; name: string }> = [];
+
+  for (const item of yieldNodes) {
+    const effIr = await analyzeEffectExpr(item.inner, ctx, shadowed, localServiceVars, extra);
+    caps = mergeCaps(caps, effIr.caps);
+    const tmpName = `__ak_anf${anfCounter++}`;
+    outSteps.push({ kind: "YieldBind", declKind: "const", pattern: tmpName, effect: effIr });
+    replacements.push({
+      start: item.node.getStart(ctx.sf) - baseStart,
+      end: item.node.getEnd() - baseStart,
+      name: tmpName,
+    });
+  }
+
+  replacements.sort((a, b) => a.start - b.start);
+  let rebuilt = "";
+  let cursor = 0;
+  for (const r of replacements) {
+    rebuilt += fullText.slice(cursor, r.start) + r.name;
+    cursor = r.end;
+  }
+  rebuilt += fullText.slice(cursor);
+  return { rewrittenExpr: rebuilt, caps };
+}
+
 async function analyzeGenStatements(
   stmts: ts.NodeArray<ts.Statement> | ReadonlyArray<ts.Statement>,
   ctx: ModuleAnalysisContext,
@@ -1157,6 +1736,54 @@ async function analyzeGenStatements(
 
       const hasAnyYield = stmt.declarationList.declarations.some((d) => d.initializer && containsYield(d.initializer));
       if (!hasAnyYield) {
+        // Check if this is a gen-local Effect thunk (`const eff = Effect.succeed(1)...`) or
+        // gen-local Effect-returning arrow (`const fn = (x) => Effect.succeed(x)`)
+        if (declKind === "const" && stmt.declarationList.declarations.length === 1) {
+          const single = stmt.declarationList.declarations[0]!;
+          if (ts.isIdentifier(single.name) && single.initializer) {
+            const localName = single.name.text;
+            const initU = unwrapParens(single.initializer);
+            // Case A: local Effect-returning arrow function
+            if ((ts.isArrowFunction(initU) || ts.isFunctionExpression(initU)) && !initU.asteriskToken) {
+              const bExpr = extractCallbackExprBody({ body: initU.body });
+              if (bExpr) {
+                try {
+                  const fnIr = await analyzeEffectExpr(
+                    bExpr,
+                    ctx,
+                    extendShadowedScope(initU, shadowed),
+                    localServiceVars,
+                    { ...extra, disallowSelfName: localName },
+                  );
+                  const varName = `__ak_lt_${localName}_${anfCounter++}`;
+                  const params = initU.parameters.map((p) => exprText(ctx, p.name));
+                  steps.push({ kind: "LocalThunk", varName, params, effect: fnIr });
+                  const nextLocal = new Map(extra?.localCompiled ?? []);
+                  nextLocal.set(localName, { varName, isThunk: false, caps: fnIr.caps });
+                  extra = { ...extra, localCompiled: nextLocal };
+                  continue;
+                } catch {
+                  // Regular non-Effect arrow function
+                }
+              }
+            }
+            // Case B: local lazy Effect thunk (`const program = Effect.succeed(1)...`)
+            try {
+              const effIr = await analyzeEffectExpr(initU, ctx, shadowed, localServiceVars, {
+                ...extra,
+                disallowSelfName: localName,
+              });
+              const varName = `__ak_lt_${localName}_${anfCounter++}`;
+              steps.push({ kind: "LocalThunk", varName, params: [], effect: effIr });
+              const nextLocal = new Map(extra?.localCompiled ?? []);
+              nextLocal.set(localName, { varName, isThunk: true, caps: effIr.caps });
+              extra = { ...extra, localCompiled: nextLocal };
+              continue;
+            } catch {
+              // Regular non-Effect value
+            }
+          }
+        }
         steps.push({ kind: "RawStmt", code: exprText(ctx, stmt) });
         continue;
       }
@@ -1177,9 +1804,9 @@ async function analyzeGenStatements(
             effect: effIr,
           });
         } else if (decl.initializer && containsYield(decl.initializer)) {
-          throw new AlloyEffectUnsupportedError(
-            `Nested yield* inside complex expression not yet supported: ${exprText(ctx, decl).slice(0, 80)}`,
-          );
+          const hoisted = await hoistInlineYields(decl.initializer, ctx, shadowed, localServiceVars, extra, steps);
+          caps = mergeCaps(caps, hoisted.caps);
+          steps.push({ kind: "RawStmt", code: `${declKind} ${exprText(ctx, decl.name)} = ${hoisted.rewrittenExpr};` });
         } else {
           const initPart = decl.initializer ? ` = ${exprText(ctx, decl.initializer)}` : "";
           steps.push({ kind: "RawStmt", code: `${declKind} ${exprText(ctx, decl.name)}${initPart};` });
@@ -1214,8 +1841,11 @@ async function analyzeGenStatements(
           continue;
         }
       }
-      if (containsYield(stmt)) {
-        throw new AlloyEffectUnsupportedError(`Unsupported nested yield* in statement: ${exprText(ctx, stmt).slice(0, 80)}`);
+      if (containsYield(stmt.expression)) {
+        const hoisted = await hoistInlineYields(stmt.expression, ctx, shadowed, localServiceVars, extra, steps);
+        caps = mergeCaps(caps, hoisted.caps);
+        steps.push({ kind: "RawStmt", code: `${hoisted.rewrittenExpr};` });
+        continue;
       }
       steps.push({ kind: "RawStmt", code: exprText(ctx, stmt) });
       continue;
@@ -1231,7 +1861,10 @@ async function analyzeGenStatements(
         continue;
       }
       if (stmt.expression && containsYield(stmt.expression)) {
-        throw new AlloyEffectUnsupportedError(`Unsupported nested yield* in return: ${exprText(ctx, stmt).slice(0, 80)}`);
+        const hoisted = await hoistInlineYields(stmt.expression, ctx, shadowed, localServiceVars, extra, steps);
+        caps = mergeCaps(caps, hoisted.caps);
+        steps.push({ kind: "ReturnExpr", expr: hoisted.rewrittenExpr });
+        continue;
       }
       // If returning an object literal inside Layer.effect(Svc, Effect.gen(...)), compile service methods too!
       if (stmt.expression && extra?.serviceImplTag && extra.emitEffectBodyFn) {
@@ -1288,6 +1921,40 @@ async function analyzeGenStatements(
       const bodyRes = await analyzeGenStatements(bodyStmts, ctx, loopShadowed, new Map(localServiceVars), extra);
       caps = mergeCaps(caps, bodyRes.caps);
       steps.push({ kind: "Loop", header, bodySteps: bodyRes.steps });
+      continue;
+    }
+
+    // 5b. Try / Catch / Finally inside Effect.gen
+    if (ts.isTryStatement(stmt)) {
+      const tryRes = await analyzeGenStatements(stmt.tryBlock.statements, ctx, extendShadowedScope(stmt.tryBlock, shadowed), new Map(localServiceVars), extra);
+      caps = mergeCaps(caps, tryRes.caps);
+      let catchParam: string | null = null;
+      let catchSteps: ReadonlyArray<GenStep> | null = null;
+      if (stmt.catchClause) {
+        catchParam = stmt.catchClause.variableDeclaration ? exprText(ctx, stmt.catchClause.variableDeclaration.name) : null;
+        const cRes = await analyzeGenStatements(
+          stmt.catchClause.block.statements,
+          ctx,
+          extendShadowedScope(stmt.catchClause.block, extendShadowedScope(stmt.catchClause, shadowed)),
+          new Map(localServiceVars),
+          extra,
+        );
+        caps = mergeCaps(caps, cRes.caps);
+        catchSteps = cRes.steps;
+      }
+      let finallySteps: ReadonlyArray<GenStep> | null = null;
+      if (stmt.finallyBlock) {
+        const fRes = await analyzeGenStatements(
+          stmt.finallyBlock.statements,
+          ctx,
+          extendShadowedScope(stmt.finallyBlock, shadowed),
+          new Map(localServiceVars),
+          extra,
+        );
+        caps = mergeCaps(caps, fRes.caps);
+        finallySteps = fRes.steps;
+      }
+      steps.push({ kind: "TryBlock", trySteps: tryRes.steps, catchParam, catchSteps, finallySteps });
       continue;
     }
 

@@ -42,14 +42,15 @@ runtime. We mechanize semantic preservation (observational bisimulation over
 outcomes and side-effect traces) in Lean~4 with zero \texttt{sorry}, model-check
 channel unwinding, diamond layer memoization, and AST pruning invariants in
 Spock, and validate against both a differential AST fuzzer and Effect~4.2.1's
-upstream test suite (526/526 passing, zero regressions). Across native Cloudflare \texttt{workerd} V8, Node~v26 V8, and Bun~1.4.5
-JSC on a representative Effect~4.2.1 worker application,
-\texttt{@alloykit/effect} reduces gzipped bundle size by $77.8\times$
-($121.4\text{ KB} \to 1.56\text{ KB}$), \texttt{workerd} cold V8 heap by
-$100.1\times$ ($1{,}971\text{ KB} \to 19.7\text{ KB}$), isolate cold boot
-by $42.9\times$ ($28.31\text{ ms} \to 0.66\text{ ms}$), and request latency
-by $100.5\times$ on valid requests ($10{,}350\text{ ns} \to 103.0\text{ ns}$),
-$103.0\times$ on typed errors, and $147.6\times$ on schema rejections.
+upstream test suite (954/954 passing across 15 suites, zero regressions). Across
+native Cloudflare \texttt{workerd} V8, Node~v26 V8, and Bun~1.4.5 JSC on a
+representative Effect~4.2.1 worker application, \texttt{@alloykit/effect}
+reduces gzipped bundle size by $70.7\times$ ($122.2\text{ KB} \to 1.73\text{ KB}$),
+\texttt{workerd} cold V8 heap by $87.4\times$ ($1{,}985\text{ KB} \to 22.7\text{ KB}$),
+isolate cold boot by $43.9\times$ ($28.52\text{ ms} \to 0.65\text{ ms}$),
+\texttt{ManagedRuntime} request latency to $46.2\text{ ns}$ ($79.0\times$ faster),
+\texttt{Effect.provide} valid latency by $103.9\times$ ($11{,}077\text{ ns} \to 106.6\text{ ns}$),
+typed errors by $119.1\times$, and schema rejections by $135.4\times$.
 \end{abstract}
 
 \section{Introduction}

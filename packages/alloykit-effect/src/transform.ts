@@ -35,11 +35,12 @@ import {
 import {
   emitEffectBody,
   emitEffectThunk,
+  emitManagedRuntimeInit,
   emitMatchExpr,
   type CodegenContext,
   type RuntimeNames,
 } from "./codegen.js";
-import { AlloyEffectUnsupportedError, type EffectIR } from "./ir.js";
+import { AlloyEffectUnsupportedError, layerProvidedTags, type EffectIR, type LayerIR } from "./ir.js";
 import { compileEffectV4Schema } from "./schema-v4.js";
 
 export interface EffectDiagnostic {
@@ -136,6 +137,7 @@ export async function transformEffectSource(
     taggedError: `${prefix}taggedError`,
     schemaFail: `${prefix}schemaFail`,
     schemaThrow: `${prefix}schemaThrow`,
+    unknownError: `${prefix}unknownError`,
   };
   const exitIsSuccessName = `${prefix}exitIsSuccess`;
   const exitIsFailureName = `${prefix}exitIsFailure`;
@@ -144,10 +146,21 @@ export async function transformEffectSource(
   let usedExitIsSuccess = false;
   let usedExitIsFailure = false;
 
+  let nativeExitNs: string | null = null;
+  if (options.bridgeTestEffects) {
+    for (const [loc, ns] of imports.bindings) {
+      if (ns === "Exit") {
+        nativeExitNs = loc;
+        break;
+      }
+    }
+  }
+
   const cgCtx: CodegenContext = {
     rt,
     envVar: `${prefix}env`,
     usedRuntime,
+    nativeExitNs,
     varCounter: 0,
   };
 
@@ -185,6 +198,7 @@ export async function transformEffectSource(
   // ── Pass 1: Collect declarations (top-level AND function-block-local Layers / Effect helpers) ──
 
   const localPrunableStmts: Array<{ readonly stmt: ts.Statement; readonly name: string; readonly compiledDecl?: string }> = [];
+  const managedRuntimes = new Map<string, { readonly layer: LayerIR; readonly provided: ReadonlySet<string>; readonly isAsyncLayer: boolean; readonly compiledVar: string; readonly stmt: ts.Statement }>();
 
   async function registerBindingStatement(
     stmt: ts.Statement,
@@ -199,7 +213,7 @@ export async function transformEffectSource(
         return;
       }
       const errCls = matchTaggedErrorClass(stmt, ctx);
-      if (errCls) {
+      if (errCls && !imports.usesStructuralEqual) {
         usedRuntime.add("taggedError");
         edits.push({
           start: errCls.heritageNode.getStart(sf),
@@ -207,6 +221,7 @@ export async function transformEffectSource(
           replacement: `${rt.taggedError}(${JSON.stringify(errCls.tag)})`,
         });
         compiledCount++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "taggedError" });
         return;
       }
     }
@@ -221,6 +236,30 @@ export async function transformEffectSource(
         ctx.prunableBindings.add(name);
       }
 
+      // ManagedRuntime.make(AppLive) declaration
+      if (
+        isTopLevel &&
+        ts.isCallExpression(init) &&
+        isNsMember(init.expression, "ManagedRuntime", "make", ctx, shadowed) &&
+        init.arguments.length === 1
+      ) {
+        try {
+          const layerIr = await analyzeLayerExpr(init.arguments[0]!, ctx, shadowed, emitBodyFn, new Map());
+          const compiledVar = `${prefix}mrt_${name}`;
+          managedRuntimes.set(name, {
+            layer: layerIr,
+            provided: layerProvidedTags(layerIr),
+            isAsyncLayer: layerIr.caps.isAsync,
+            compiledVar,
+            stmt,
+          });
+          if (!isExportedStatement(stmt)) ctx.prunableBindings.add(name);
+          return;
+        } catch {
+          // Unsupported Layer inside ManagedRuntime -> leave on native ManagedRuntime
+        }
+      }
+
       // Layer declaration
       try {
         const layerIr = await analyzeLayerExpr(init, ctx, shadowed, emitBodyFn, new Map(), name);
@@ -232,16 +271,31 @@ export async function transformEffectSource(
         // Not a Layer expression
       }
 
-      // Effect.fn("name")(function* (args) { ... })
-      if (ts.isCallExpression(init) && ts.isCallExpression(unwrapParens(init.expression))) {
-        const outer = unwrapParens(init.expression) as ts.CallExpression;
-        if (isNsMember(outer.expression, "Effect", "fn", ctx, shadowed) && init.arguments.length === 1) {
-          const genArg = unwrapParens(init.arguments[0]!);
-          if (ts.isFunctionExpression(genArg) && genArg.asteriskToken) {
+      // Effect.fn("name")(function* (args) { ... }) / Effect.fnUntraced(function* (args) { ... })
+      const directFnGen =
+        ts.isCallExpression(init) &&
+        (isNsMember(init.expression, "Effect", "fnUntraced", ctx, shadowed) ||
+          isNsMember(init.expression, "Effect", "fnUntracedEager", ctx, shadowed)) &&
+        init.arguments.length === 1
+          ? unwrapParens(init.arguments[0]!)
+          : null;
+      const namedFnGen =
+        ts.isCallExpression(init) &&
+        ts.isCallExpression(unwrapParens(init.expression)) &&
+        isNsMember((unwrapParens(init.expression) as ts.CallExpression).expression, "Effect", "fn", ctx, shadowed) &&
+        init.arguments.length === 1
+          ? unwrapParens(init.arguments[0]!)
+          : null;
+      const fnGenCandidate = directFnGen ?? namedFnGen;
+      if (fnGenCandidate && ts.isFunctionExpression(fnGenCandidate) && fnGenCandidate.asteriskToken) {
+        const genArg = fnGenCandidate;
+        {
+          if (true) {
             try {
               const params = genArg.parameters.map((p) => source.slice(p.name.getStart(sf), p.name.getEnd()));
               const bodyIr = await analyzeGenBody(genArg.body, ctx, extendShadowedScope(genArg, shadowed), new Map(), {
                 emitEffectBodyFn: emitBodyFn,
+                disallowSelfName: name,
               });
               const compiledName = isTopLevel ? `${prefix}fn_${name}` : `${prefix}lfn_${name}_${stmt.getStart(sf)}`;
               ctx.helpers.set(name, { name, compiledName, params, bodyIr, isThunk: false, stmt });
@@ -283,7 +337,7 @@ export async function transformEffectSource(
               ctx,
               extendShadowedScope(init, shadowed),
               new Map(),
-              { emitEffectBodyFn: emitBodyFn },
+              { emitEffectBodyFn: emitBodyFn, disallowSelfName: name },
             );
             const params = init.parameters.map((p) => source.slice(p.name.getStart(sf), p.name.getEnd()));
             const compiledName = isTopLevel ? `${prefix}fn_${name}` : `${prefix}lfn_${name}_${stmt.getStart(sf)}`;
@@ -380,10 +434,11 @@ export async function transformEffectSource(
   // ── Pass 2: Walk AST to find & rewrite boundary call sites ──
 
   const pendingCalls: Array<{
-    readonly kind: "runSync" | "runSyncExit" | "runPromise" | "runPromiseExit" | "exitIsSuccess" | "exitIsFailure" | "match" | "schemaDecodeSync" | "schemaIs" | "bridgeTestEffect";
+    readonly kind: "runSync" | "runSyncExit" | "runPromise" | "runPromiseExit" | "mrtRunSync" | "mrtRunSyncExit" | "mrtRunPromise" | "mrtRunPromiseExit" | "exitIsSuccess" | "exitIsFailure" | "match" | "schemaDecodeSync" | "schemaIs" | "bridgeTestEffect";
     readonly node: ts.CallExpression;
     readonly shadowed: ReadonlySet<string>;
     readonly bridgeExpr?: ts.Expression;
+    readonly mrtName?: string;
   }> = [];
 
   const coveredSpans: Array<{ start: number; end: number }> = [];
@@ -418,6 +473,23 @@ export async function transformEffectSource(
         pendingCalls.push({ kind: "runPromiseExit", node, shadowed });
         coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
         return;
+      }
+
+      // ManagedRuntime instance runners: runtime.runSync(eff), runtime.runPromise(eff), etc.
+      if (
+        ts.isPropertyAccessExpression(node.expression) &&
+        ts.isIdentifier(node.expression.expression) &&
+        !shadowed.has(node.expression.expression.text) &&
+        managedRuntimes.has(node.expression.expression.text) &&
+        node.arguments.length === 1
+      ) {
+        const m = node.expression.name.text;
+        if (m === "runSync" || m === "runSyncExit" || m === "runPromise" || m === "runPromiseExit") {
+          const mrtKind = m === "runSync" ? "mrtRunSync" : m === "runSyncExit" ? "mrtRunSyncExit" : m === "runPromise" ? "mrtRunPromise" : "mrtRunPromiseExit";
+          pendingCalls.push({ kind: mrtKind, node, shadowed, mrtName: node.expression.expression.text });
+          coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
+          return;
+        }
       }
       if (isNsMember(node.expression, "Exit", "isSuccess", ctx, shadowed) && node.arguments.length === 1) {
         pendingCalls.push({ kind: "exitIsSuccess", node, shadowed });
@@ -616,6 +688,43 @@ export async function transformEffectSource(
         continue;
       }
 
+      // ManagedRuntime instance runners: rt.runSync(eff) / rt.runPromise(eff)
+      if (
+        call.kind === "mrtRunSync" ||
+        call.kind === "mrtRunSyncExit" ||
+        call.kind === "mrtRunPromise" ||
+        call.kind === "mrtRunPromiseExit"
+      ) {
+        if (!call.mrtName) continue;
+        const mrt = managedRuntimes.get(call.mrtName)!;
+        const effIr = await analyzeEffectExpr(call.node.arguments[0]!, ctx, call.shadowed, new Map(), {
+          emitEffectBodyFn: emitBodyFn,
+        });
+        for (const reqSvc of effIr.caps.services) {
+          if (!mrt.provided.has(reqSvc)) {
+            throw new AlloyEffectUnsupportedError(`Unprovided service ${reqSvc} in ManagedRuntime ${call.mrtName}`);
+          }
+        }
+        const isSyncRun = call.kind === "mrtRunSync" || call.kind === "mrtRunSyncExit";
+        if (isSyncRun && (effIr.caps.isAsync || mrt.isAsyncLayer)) {
+          throw new AlloyEffectUnsupportedError(`Cannot lower async Effect/Layer inside ${call.kind}`);
+        }
+        const runnerKey: keyof RuntimeNames =
+          call.kind === "mrtRunSync" ? "runSync" : call.kind === "mrtRunSyncExit" ? "runSyncExit" : call.kind === "mrtRunPromise" ? "runPromise" : "runPromiseExit";
+        usedRuntime.add(runnerKey);
+        const envExpr = mrt.isAsyncLayer ? `await ${mrt.compiledVar}.get()` : `${mrt.compiledVar}.get()`;
+        const asyncKw = effIr.caps.isAsync || mrt.isAsyncLayer ? "async " : "";
+        const bodyJs = emitEffectBody(effIr, cgCtx, `${prefix}menv`);
+        edits.push({
+          start: call.node.getStart(sf),
+          end: call.node.getEnd(),
+          replacement: `${rt[runnerKey]}(${asyncKw}() => { const ${prefix}menv = ${envExpr};\n${bodyJs}\n})`,
+        });
+        compiledCount++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: call.kind });
+        continue;
+      }
+
       // Effect.runSync / runSyncExit / runPromise / runPromiseExit
       const effIr = await analyzeEffectExpr(call.node.arguments[0]!, ctx, call.shadowed, new Map(), {
         emitEffectBodyFn: emitBodyFn,
@@ -725,6 +834,7 @@ export async function transformEffectSource(
     taggedError: "_taggedError",
     schemaFail: "_schemaFail",
     schemaThrow: "_schemaThrow",
+    unknownError: "_unknownError",
   };
   for (const key of usedRuntime) {
     rtImports.push(`${runtimeKeyToExport[key]} as ${rt[key]}`);
@@ -738,6 +848,15 @@ export async function transformEffectSource(
   }
   if (emittedHelperDecls.length > 0) {
     preambleParts.push(emittedHelperDecls.join("\n"));
+  }
+  const emittedMrtDecls: string[] = [];
+  for (const [, mrt] of managedRuntimes) {
+    if (transformed.includes(mrt.compiledVar)) {
+      emittedMrtDecls.push(`const ${mrt.compiledVar} = ${emitManagedRuntimeInit(mrt.layer, cgCtx)};`);
+    }
+  }
+  if (emittedMrtDecls.length > 0) {
+    preambleParts.push(emittedMrtDecls.join("\n"));
   }
 
   if (preambleParts.length > 0) {

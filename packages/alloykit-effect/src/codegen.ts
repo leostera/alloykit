@@ -19,12 +19,15 @@ export interface RuntimeNames {
   readonly taggedError: string;
   readonly schemaFail: string;
   readonly schemaThrow: string;
+  readonly unknownError: string;
 }
 
 export interface CodegenContext {
   readonly rt: RuntimeNames;
   readonly envVar: string;
   readonly usedRuntime: Set<keyof RuntimeNames>;
+  /** When set (hybrid/bridge mode), ExitWrap constructs native Exit.succeed/fail/die. */
+  readonly nativeExitNs?: string | null;
   varCounter: number;
 }
 
@@ -49,6 +52,7 @@ export function emitEffectBody(ir: EffectIR, ctx: CodegenContext, envVar = ctx.e
     rt: ctx.rt,
     envVar,
     usedRuntime: ctx.usedRuntime,
+    nativeExitNs: ctx.nativeExitNs ?? null,
     get varCounter() {
       return ctx.varCounter;
     },
@@ -108,7 +112,7 @@ function emitEvalInto(ir: EffectIR, outVar: string, ctx: CodegenContext): string
       const errVar = freshVar(ctx, "_e");
       const catchVal = ir.catchExpr
         ? `${useRt(ctx, "fail")}((${ir.catchExpr})(${errVar}))`
-        : `${useRt(ctx, "fail")}(${errVar})`;
+        : `${useRt(ctx, "fail")}(${useRt(ctx, "unknownError")}(${errVar}, "An error occurred in Effect.try"))`;
       return (
         `let ${outVar};\n` +
         `try { ${outVar} = (${ir.tryExpr})(); } catch (${errVar}) { ${outVar} = ${catchVal}; }`
@@ -119,7 +123,7 @@ function emitEvalInto(ir: EffectIR, outVar: string, ctx: CodegenContext): string
       const errVar = freshVar(ctx, "_e");
       const catchVal = ir.catchExpr
         ? `${useRt(ctx, "fail")}((${ir.catchExpr})(${errVar}))`
-        : `${useRt(ctx, "fail")}(${errVar})`;
+        : `${useRt(ctx, "fail")}(${useRt(ctx, "unknownError")}(${errVar}, "An error occurred in Effect.tryPromise"))`;
       return (
         `let ${outVar};\n` +
         `try { ${outVar} = await (${ir.tryExpr})(); } catch (${errVar}) { ${outVar} = ${catchVal}; }`
@@ -180,7 +184,7 @@ function emitReturn(ir: EffectIR, ctx: CodegenContext): string {
       const errVar = freshVar(ctx, "_e");
       const catchVal = ir.catchExpr
         ? `${useRt(ctx, "fail")}((${ir.catchExpr})(${errVar}))`
-        : `${useRt(ctx, "fail")}(${errVar})`;
+        : `${useRt(ctx, "fail")}(${useRt(ctx, "unknownError")}(${errVar}, "An error occurred in Effect.try"))`;
       return `try { return (${ir.tryExpr})(); } catch (${errVar}) { return ${catchVal}; }`;
     }
 
@@ -188,7 +192,7 @@ function emitReturn(ir: EffectIR, ctx: CodegenContext): string {
       const errVar = freshVar(ctx, "_e");
       const catchVal = ir.catchExpr
         ? `${useRt(ctx, "fail")}((${ir.catchExpr})(${errVar}))`
-        : `${useRt(ctx, "fail")}(${errVar})`;
+        : `${useRt(ctx, "fail")}(${useRt(ctx, "unknownError")}(${errVar}, "An error occurred in Effect.tryPromise"))`;
       return `try { return await (${ir.tryExpr})(); } catch (${errVar}) { return ${catchVal}; }`;
     }
 
@@ -291,6 +295,20 @@ function emitReturn(ir: EffectIR, ctx: CodegenContext): string {
       );
     }
 
+    case "CatchIf": {
+      const tmp = freshVar(ctx, "_r");
+      const evalInner = emitEvalInto(ir.inner, tmp, ctx);
+      if (!ir.inner.caps.canFail) {
+        return `${evalInner}\nreturn ${tmp};`;
+      }
+      const bindLine = ir.param !== null ? `const ${ir.param} = ${tmp}.e;\n` : "";
+      const handlerCode = emitReturn(ir.handler, ctx);
+      return (
+        `${evalInner}\n` +
+        `if (${isFail()}(${tmp}) && (${ir.predExpr})(${tmp}.e)) {\n${bindLine}${handlerCode}\n}\nreturn ${tmp};`
+      );
+    }
+
     case "Ensuring": {
       const resVar = freshVar(ctx, "_r");
       const threwVar = freshVar(ctx, "_th");
@@ -306,6 +324,239 @@ function emitReturn(ir: EffectIR, ctx: CodegenContext): string {
         `${finEval}\n` +
         `if (${threwVar}) throw ${errVar};\n` +
         `return ${resVar};`
+      );
+    }
+
+    case "ExitWrap": {
+      const awaitKw = ir.inner.caps.isAsync ? "await " : "";
+      const asyncKw = ir.inner.caps.isAsync ? "async " : "";
+      const innerBody = emitReturn(ir.inner, ctx);
+      if (ctx.nativeExitNs) {
+        const resVar = freshVar(ctx, "_exr");
+        const errVar = freshVar(ctx, "_exe");
+        return (
+          `try {\n  const ${resVar} = ${awaitKw}(${asyncKw}() => {\n${innerBody}\n  })();\n` +
+          `  return ${isFail()}(${resVar}) ? ${ctx.nativeExitNs}.fail(${resVar}.e) : ${ctx.nativeExitNs}.succeed(${resVar});\n` +
+          `} catch (${errVar}) {\n  return ${ctx.nativeExitNs}.die(${useRt(ctx, "unwrapDie")}(${errVar}));\n}`
+        );
+      }
+      const runner = ir.inner.caps.isAsync ? useRt(ctx, "runPromiseExit") : useRt(ctx, "runSyncExit");
+      return `return ${awaitKw}${runner}(${asyncKw}() => {\n${innerBody}\n});`;
+    }
+
+    case "Flip": {
+      const tmp = freshVar(ctx, "_r");
+      const evalInner = emitEvalInto(ir.inner, tmp, ctx);
+      return `${evalInner}\nif (${isFail()}(${tmp})) return ${tmp}.e;\nreturn ${useRt(ctx, "fail")}(${tmp});`;
+    }
+
+    case "OrDie": {
+      const tmp = freshVar(ctx, "_r");
+      const evalInner = emitEvalInto(ir.inner, tmp, ctx);
+      if (!ir.inner.caps.canFail) {
+        return `${evalInner}\nreturn ${tmp};`;
+      }
+      const dieArg = ir.mapFnExpr ? `(${ir.mapFnExpr})(${tmp}.e)` : `${tmp}.e`;
+      return `${evalInner}\nif (${isFail()}(${tmp})) ${useRt(ctx, "die")}(${dieArg});\nreturn ${tmp};`;
+    }
+
+    case "Ignore": {
+      const tmp = freshVar(ctx, "_r");
+      const evalInner = emitEvalInto(ir.inner, tmp, ctx);
+      return `${evalInner}\nreturn undefined;`;
+    }
+
+    case "As": {
+      const tmp = freshVar(ctx, "_r");
+      const evalInner = emitEvalInto(ir.inner, tmp, ctx);
+      if (!ir.inner.caps.canFail) {
+        return `${evalInner}\nreturn (${ir.valueExpr});`;
+      }
+      return `${evalInner}\nif (${isFail()}(${tmp})) return ${tmp};\nreturn (${ir.valueExpr});`;
+    }
+
+    case "TapError": {
+      const tmp = freshVar(ctx, "_r");
+      const tapRes = freshVar(ctx, "_te");
+      const evalInner = emitEvalInto(ir.inner, tmp, ctx);
+      if (!ir.inner.caps.canFail) {
+        return `${evalInner}\nreturn ${tmp};`;
+      }
+      const cond = ir.tag !== null
+        ? `${isFail()}(${tmp}) && ${tmp}.e !== null && typeof ${tmp}.e === "object" && ${tmp}.e._tag === ${JSON.stringify(ir.tag)}`
+        : `${isFail()}(${tmp})`;
+      const bindLine = ir.param !== null ? `const ${ir.param} = ${tmp}.e;\n` : "";
+      const evalTap = emitEvalInto(ir.body, tapRes, ctx);
+      const failTap = ir.body.caps.canFail ? `if (${isFail()}(${tapRes})) return ${tapRes};\n` : "";
+      return `${evalInner}\nif (${cond}) {\n${bindLine}${evalTap}\n${failTap}}\nreturn ${tmp};`;
+    }
+
+    case "MapBoth": {
+      const tmp = freshVar(ctx, "_r");
+      const evalInner = emitEvalInto(ir.inner, tmp, ctx);
+      if (!ir.inner.caps.canFail) {
+        return `${evalInner}\nreturn (${ir.onSuccessExpr})(${tmp});`;
+      }
+      return `${evalInner}\nif (${isFail()}(${tmp})) return ${useRt(ctx, "fail")}((${ir.onFailureExpr})(${tmp}.e));\nreturn (${ir.onSuccessExpr})(${tmp});`;
+    }
+
+    case "Match": {
+      const tmp = freshVar(ctx, "_r");
+      const evalInner = emitEvalInto(ir.inner, tmp, ctx);
+      if (!ir.inner.caps.canFail) {
+        return `${evalInner}\nreturn (${ir.onSuccessExpr})(${tmp});`;
+      }
+      return `${evalInner}\nif (${isFail()}(${tmp})) return (${ir.onFailureExpr})(${tmp}.e);\nreturn (${ir.onSuccessExpr})(${tmp});`;
+    }
+
+    case "MatchEffect": {
+      const tmp = freshVar(ctx, "_r");
+      const evalInner = emitEvalInto(ir.inner, tmp, ctx);
+      const okBind = ir.okParam !== null ? `const ${ir.okParam} = ${tmp};\n` : "";
+      const okCode = emitReturn(ir.okBody, ctx);
+      if (!ir.inner.caps.canFail) {
+        return `${evalInner}\n${okBind}${okCode}`;
+      }
+      const errBind = ir.errParam !== null ? `const ${ir.errParam} = ${tmp}.e;\n` : "";
+      const errCode = emitReturn(ir.errBody, ctx);
+      return `${evalInner}\nif (${isFail()}(${tmp})) {\n${errBind}${errCode}\n}\n${okBind}${okCode}`;
+    }
+
+    case "Zip": {
+      const lv = freshVar(ctx, "_zl");
+      const rv = freshVar(ctx, "_zr");
+      const evalL = emitEvalInto(ir.left, lv, ctx);
+      const failL = ir.left.caps.canFail ? `if (${isFail()}(${lv})) return ${lv};\n` : "";
+      const evalR = emitEvalInto(ir.right, rv, ctx);
+      const failR = ir.right.caps.canFail ? `if (${isFail()}(${rv})) return ${rv};\n` : "";
+      const ret = ir.mode === "both" ? `[${lv}, ${rv}]` : ir.mode === "left" ? lv : rv;
+      return `${evalL}\n${failL}${evalR}\n${failR}return ${ret};`;
+    }
+
+    case "ForEach": {
+      const idxVar = freshVar(ctx, "_fi");
+      const itVar = freshVar(ctx, "_fe");
+      const outVar = freshVar(ctx, "_fo");
+      const resVar = freshVar(ctx, "_fr");
+      const itemBind = ir.itemParam !== null ? `const ${ir.itemParam} = ${itVar};\n` : "";
+      const idxBind = ir.indexParam !== null ? `const ${ir.indexParam} = ${idxVar};\n` : "";
+
+      if (ir.concurrent && ir.caps.isAsync) {
+        const asyncKw = ir.body.caps.isAsync ? "async " : "";
+        const bodyCode = emitReturn(ir.body, ctx);
+        const arrVar = freshVar(ctx, "_fa");
+        const scanVar = freshVar(ctx, "_fs");
+        return (
+          `const ${arrVar} = await Promise.all(Array.from(${ir.itemsExpr}, ${asyncKw}(${itVar}, ${idxVar}) => {\n${itemBind}${idxBind}${bodyCode}\n}));\n` +
+          `for (let ${scanVar} = 0; ${scanVar} < ${arrVar}.length; ${scanVar}++) {\n  if (${isFail()}(${arrVar}[${scanVar}])) return ${arrVar}[${scanVar}];\n}\n` +
+          (ir.discard ? "return undefined;" : `return ${arrVar};`)
+        );
+      }
+
+      const evalBody = emitEvalInto(ir.body, resVar, ctx);
+      const failCheck = ir.body.caps.canFail ? `  if (${isFail()}(${resVar})) return ${resVar};\n` : "";
+      const initOut = ir.discard ? "" : `const ${outVar} = [];\n`;
+      const pushOut = ir.discard ? "" : `  ${outVar}.push(${resVar});\n`;
+      const retOut = ir.discard ? "return undefined;" : `return ${outVar};`;
+      return (
+        `${initOut}let ${idxVar} = 0;\n` +
+        `for (const ${itVar} of (${ir.itemsExpr})) {\n` +
+        `${itemBind}${idxBind}  ${evalBody}\n${failCheck}${pushOut}  ${idxVar}++;\n}\n${retOut}`
+      );
+    }
+
+    case "AcquireUseRelease": {
+      const resVar = freshVar(ctx, "_acq");
+      const outVar = freshVar(ctx, "_use");
+      const threwVar = freshVar(ctx, "_ath");
+      const errVar = freshVar(ctx, "_aerr");
+      const exitVar = freshVar(ctx, "_aex");
+      const relVar = freshVar(ctx, "_arel");
+
+      const evalAcq = emitEvalInto(ir.acquire, resVar, ctx);
+      const failAcq = ir.acquire.caps.canFail ? `if (${isFail()}(${resVar})) return ${resVar};\n` : "";
+
+      const useAsync = ir.useBody.caps.isAsync ? "async " : "";
+      const useAwait = ir.useBody.caps.isAsync ? "await " : "";
+      const useBind = ir.useParam !== null ? `const ${ir.useParam} = ${resVar};\n` : "";
+      const useCode = emitReturn(ir.useBody, ctx);
+
+      const relResBind = ir.releaseResParam !== null ? `const ${ir.releaseResParam} = ${resVar};\n` : "";
+      const relExitBind = ir.releaseExitParam !== null
+        ? `const ${ir.releaseExitParam} = ${threwVar} ? { _tag: "Failure", cause: { _tag: "Die", defect: ${useRt(ctx, "unwrapDie")}(${errVar}), reasons: [{ _tag: "Die", defect: ${useRt(ctx, "unwrapDie")}(${errVar}) }] } } : ${isFail()}(${outVar}) ? { _tag: "Failure", cause: { _tag: "Fail", error: ${outVar}.e, reasons: [{ _tag: "Fail", error: ${outVar}.e }] } } : { _tag: "Success", value: ${outVar} };\n`
+        : "";
+      const evalRel = emitEvalInto(ir.releaseBody, relVar, ctx);
+
+      const relFailProp = ir.releaseBody.caps.canFail
+        ? `  if (${isFail()}(${relVar})) return ${relVar};\n`
+        : "";
+      return (
+        `${evalAcq}\n${failAcq}` +
+        `let ${outVar}, ${threwVar} = false, ${errVar};\n` +
+        `try {\n  ${outVar} = ${useAwait}(${useAsync}() => {\n${useBind}${useCode}\n  })();\n} catch (${exitVar}) { ${threwVar} = true; ${errVar} = ${exitVar}; }\n` +
+        `{\n${relResBind}${relExitBind}${evalRel}\n${relFailProp}}\n` +
+        `if (${threwVar}) throw ${errVar};\n` +
+        `return ${outVar};`
+      );
+    }
+
+    case "AllRecord": {
+      if (ir.entries.length === 0) return "return {};";
+      if (ir.concurrent && ir.caps.isAsync) {
+        const arrVar = freshVar(ctx, "_ar");
+        const scanVar = freshVar(ctx, "_as");
+        const thunks = ir.entries.map((ent) => {
+          const a = ent.effect.caps.isAsync ? "async " : "";
+          return `(${a}() => {\n${emitReturn(ent.effect, ctx)}\n})()`;
+        });
+        const fields = ir.entries.map((ent, idx) => `[${JSON.stringify(ent.key)}]: ${arrVar}[${idx}]`).join(", ");
+        return (
+          `const ${arrVar} = await Promise.all([${thunks.join(", ")}]);\n` +
+          `for (let ${scanVar} = 0; ${scanVar} < ${arrVar}.length; ${scanVar}++) {\n  if (${isFail()}(${arrVar}[${scanVar}])) return ${arrVar}[${scanVar}];\n}\n` +
+          `return { ${fields} };`
+        );
+      }
+      const lines: string[] = [];
+      const fields: string[] = [];
+      for (const ent of ir.entries) {
+        const v = freshVar(ctx, "_ak");
+        lines.push(emitEvalInto(ent.effect, v, ctx));
+        if (ent.effect.caps.canFail) lines.push(`if (${isFail()}(${v})) return ${v};`);
+        fields.push(`[${JSON.stringify(ent.key)}]: ${v}`);
+      }
+      lines.push(`return { ${fields.join(", ")} };`);
+      return lines.join("\n");
+    }
+
+    case "Filter": {
+      const idxVar = freshVar(ctx, "_fi");
+      const itVar = freshVar(ctx, "_fe");
+      const outVar = freshVar(ctx, "_fo");
+      const okVar = freshVar(ctx, "_fp");
+      const itemBind = ir.itemParam !== null ? `const ${ir.itemParam} = ${itVar};\n` : "";
+      const idxBind = ir.indexParam !== null ? `const ${ir.indexParam} = ${idxVar};\n` : "";
+      const evalPred = emitEvalInto(ir.pred, okVar, ctx);
+      const failCheck = ir.pred.caps.canFail ? `  if (${isFail()}(${okVar})) return ${okVar};\n` : "";
+      return (
+        `const ${outVar} = [];\nlet ${idxVar} = 0;\n` +
+        `for (const ${itVar} of (${ir.itemsExpr})) {\n` +
+        `${itemBind}${idxBind}  ${evalPred}\n${failCheck}  if (${okVar}) ${outVar}.push(${itVar});\n  ${idxVar}++;\n}\nreturn ${outVar};`
+      );
+    }
+
+    case "Partition": {
+      const idxVar = freshVar(ctx, "_pi");
+      const itVar = freshVar(ctx, "_pe");
+      const leftVar = freshVar(ctx, "_pl");
+      const rightVar = freshVar(ctx, "_pr");
+      const resVar = freshVar(ctx, "_pv");
+      const itemBind = ir.itemParam !== null ? `const ${ir.itemParam} = ${itVar};\n` : "";
+      const idxBind = ir.indexParam !== null ? `const ${ir.indexParam} = ${idxVar};\n` : "";
+      const evalBody = emitEvalInto(ir.body, resVar, ctx);
+      return (
+        `const ${leftVar} = [], ${rightVar} = [];\nlet ${idxVar} = 0;\n` +
+        `for (const ${itVar} of (${ir.itemsExpr})) {\n` +
+        `${itemBind}${idxBind}  ${evalBody}\n  if (${isFail()}(${resVar})) ${rightVar}.push(${resVar}.e); else ${leftVar}.push(${resVar});\n  ${idxVar}++;\n}\nreturn [${leftVar}, ${rightVar}];`
       );
     }
 
@@ -361,6 +612,18 @@ function emitReturn(ir: EffectIR, ctx: CodegenContext): string {
       return lines.join("\n");
     }
   }
+}
+
+/** Emit standalone diamond-memoized Layer initialization expression for `ManagedRuntime.make(layer)`. */
+export function emitManagedRuntimeInit(layer: LayerIR, ctx: CodegenContext): string {
+  const memo = new Map<string, string>();
+  const lines: string[] = [];
+  const layerEnvVar = emitLayerBuild(layer, ctx, "", memo, lines);
+  lines.push(`return ${layerEnvVar};`);
+  if (layer.caps.isAsync) {
+    return `(() => { let _p; return { get: () => (_p ??= (async () => {\n${lines.join("\n")}\n})()) }; })()`;
+  }
+  return `(() => { let _e; return { get: () => (_e !== undefined ? _e : (_e = (() => {\n${lines.join("\n")}\n})())) }; })()`;
 }
 
 /**
@@ -494,6 +757,27 @@ function emitGenSteps(steps: ReadonlyArray<GenStep>, ctx: CodegenContext): strin
       case "Loop": {
         const bodyCode = emitGenSteps(step.bodySteps, ctx);
         lines.push(`${step.header} {\n${bodyCode}\n}`);
+        break;
+      }
+
+      case "LocalThunk": {
+        const asyncKw = step.effect.caps.isAsync ? "async " : "";
+        const bodyJs = emitReturn(step.effect, ctx);
+        lines.push(`const ${step.varName} = ${asyncKw}(${step.params.join(", ")}) => {\n${bodyJs}\n};`);
+        break;
+      }
+
+      case "TryBlock": {
+        const tryCode = emitGenSteps(step.trySteps, ctx);
+        let code = `try {\n${tryCode}\n}`;
+        if (step.catchSteps !== null) {
+          const cp = step.catchParam !== null ? ` (${step.catchParam})` : "";
+          code += ` catch${cp} {\n${emitGenSteps(step.catchSteps, ctx)}\n}`;
+        }
+        if (step.finallySteps !== null) {
+          code += ` finally {\n${emitGenSteps(step.finallySteps, ctx)}\n}`;
+        }
+        lines.push(code);
         break;
       }
     }
