@@ -183,6 +183,15 @@ const EventSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
+// Static JSON Schema folded at build time -> 0 ms startup for MCP / AI SDK / OpenAPI
+export const EVENT_JSON_SCHEMA = z.toJSONSchema(EventSchema);
+
+// Static JSON Schema folded at build time -> 0 ms startup for MCP / AI SDK / OpenAPI
+export const EVENT_JSON_SCHEMA = z.toJSONSchema(EventSchema);
+
+// Static JSON Schema folded at build time -> 0 ms startup for MCP / AI SDK / OpenAPI
+export const EVENT_JSON_SCHEMA = z.toJSONSchema(EventSchema);
+
 export function parseEvent(raw: unknown) {
   const res = EventSchema.safeParse(raw);
   if (!res.success) return { ok: false as const, issues: res.error.issues };
