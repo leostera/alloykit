@@ -3,7 +3,7 @@
 [project]
 
 [files]
-exclude = ["formal/.lake/**"]
+exclude = ["formal/.lake/**", "tests/external/**"]
 
 [rules]
 packs = ["typescript", "structure", "spock", "json", "toml", "datalog"]

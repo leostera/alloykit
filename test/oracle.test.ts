@@ -91,8 +91,8 @@ describe("@alloykit/effect differential oracle", () => {
     const src = `
       import { Effect, Data, Exit } from "effect";
 
-      export class NotFound extends Data.TaggedError("NotFound")<{ readonly id: string }> {}
-      export class Forbidden extends Data.TaggedError("Forbidden")<{ readonly reason: string }> {}
+      class NotFound extends Data.TaggedError("NotFound")<{ readonly id: string }> {}
+      class Forbidden extends Data.TaggedError("Forbidden")<{ readonly reason: string }> {}
 
       export function runAll() {
         const log: string[] = [];

@@ -15,6 +15,8 @@
     "test": "bun test test/",
     "bench:workerd": "bun bench/multi-runtime.ts",
     "test:upstream": "bun scripts/upstream-oracle.ts",
+    "setup:external": "git submodule update --init --recommend-shallow && (cd tests/external/effetch && pnpm install --frozen-lockfile) && (cd tests/external/effect-local && pnpm install --frozen-lockfile) && (cd tests/external/effect-machine && pnpm install --frozen-lockfile)",
+    "test:external": "bun scripts/external-oracle.ts",
     "paper:001": "cd docs/papers/001-capability-guided-effect-lowering && tectonic main.tex",
     "bench:multi": "bun bench/multi-runtime.ts"
   },

@@ -621,6 +621,9 @@ export async function analyzeEffectExpr(
 ): Promise<EffectIR> {
   assertNoFiberAmbientRefs(node, ctx, shadowed);
   const u = unwrapParens(node);
+  if (containsYield(u)) {
+    throw new AlloyEffectUnsupportedError("Nested yield* inside Effect expression not yet supported");
+  }
 
   // 0. Static Effect value constants: `Effect.void`
   if (isNsMember(u, "Effect", "void", ctx, shadowed)) {
@@ -713,8 +716,13 @@ export async function analyzeEffectExpr(
       (schemaMember === "decodeUnknownEffect" || schemaMember === "decodeUnknown") &&
       outer.arguments.length === 1
     ) {
-      const liveSchema = await evaluateExpressionSlice(ctx.sf, ctx.source, ctx.filePath, outer.arguments[0]!);
-      const validatorCode = compileEffectV4Schema(liveSchema, ctx.schemaHelpers);
+      let validatorCode: string;
+      try {
+        const liveSchema = await evaluateExpressionSlice(ctx.sf, ctx.source, ctx.filePath, outer.arguments[0]!);
+        validatorCode = compileEffectV4Schema(liveSchema, ctx.schemaHelpers);
+      } catch (err) {
+        throw new AlloyEffectUnsupportedError(`Schema decode fallback: ${err instanceof Error ? err.message : String(err)}`);
+      }
       return {
         kind: "SchemaDecode",
         validatorCode,
@@ -1914,6 +1922,14 @@ async function analyzeGenStatements(
 
     // 5. For / ForOf / ForIn / While loops (supports yield* inside loop body!)
     if (ts.isForStatement(stmt) || ts.isForOfStatement(stmt) || ts.isForInStatement(stmt) || ts.isWhileStatement(stmt)) {
+      const headerHasYield = ts.isForStatement(stmt)
+        ? (stmt.initializer !== undefined && containsYield(stmt.initializer)) ||
+          (stmt.condition !== undefined && containsYield(stmt.condition)) ||
+          (stmt.incrementor !== undefined && containsYield(stmt.incrementor))
+        : containsYield(stmt.expression);
+      if (headerHasYield) {
+        throw new AlloyEffectUnsupportedError("yield* inside loop header not yet supported");
+      }
       const bodyStart = stmt.statement.getStart(ctx.sf);
       const header = ctx.source.slice(stmt.getStart(ctx.sf), bodyStart).trim();
       const bodyStmts = ts.isBlock(stmt.statement) ? stmt.statement.statements : [stmt.statement];

@@ -1,0 +1,12 @@
+[submodule "tests/external/effetch"]
+	path = tests/external/effetch
+	url = https://github.com/monarcode/effetch.git
+	shallow = true
+[submodule "tests/external/effect-machine"]
+	path = tests/external/effect-machine
+	url = https://github.com/typeonce-dev/effect-machine.git
+	shallow = true
+[submodule "tests/external/effect-local"]
+	path = tests/external/effect-local
+	url = https://github.com/lucas-barake/effect-local.git
+	shallow = true
