@@ -325,4 +325,53 @@ theorem to_number_rejects_nan_and_threw {N : Type} (c : CoerceNum N) :
     (evalToNumber c = none ↔ (c = .nan ∨ c = .threw)) := by
   cases c <;> simp [evalToNumber]
 
+/-! ## File-Wide `SharedEmitRegistry` Sub-Validator Deduplication -/
+
+/-- A deduplication registry mapping canonical subgraph keys `Key` (which include
+    strict/non-strict mode, node metadata, and DFS cycle back-references) to hoisted
+    validator functions `I → O`. -/
+def RegistryValid {Node Key I O : Type}
+    (keyOf : Node → Key) (evalNode : Node → I → O)
+    (reg : Key → Option (I → O)) : Prop :=
+  ∀ (n : Node) (fn : I → O), reg (keyOf n) = some fn → ∀ x, fn x = evalNode n x
+
+/-- Lookup-or-emit against a `SharedEmitRegistry`: returns the hoisted function when
+    `keyOf n` is already present, or `evalNode n` on a cache miss. -/
+def dispatchShared {Node Key I O : Type}
+    (keyOf : Node → Key) (evalNode : Node → I → O)
+    (reg : Key → Option (I → O)) (n : Node) (x : I) : O :=
+  match reg (keyOf n) with
+  | some fn => fn x
+  | none => evalNode n x
+
+/-- Theorem 11 (`SharedEmitRegistry` Sub-Validator Deduplication Soundness):
+    Under a semantically sound canonical key (`keyOf n1 = keyOf n2 → evalNode n1 = evalNode n2`),
+    inserting an emitted validator `evalNode n0` under `keyOf n0` preserves `RegistryValid`
+    and guarantees `dispatchShared` produces the exact same result as unshared `evalNode`
+    for every schema node `n` and every input `x`. -/
+theorem shared_subvalidator_dedup_equiv {Node Key I O : Type} [DecidableEq Key]
+    (keyOf : Node → Key) (evalNode : Node → I → O)
+    (hCanon : ∀ n1 n2, keyOf n1 = keyOf n2 → ∀ x, evalNode n1 x = evalNode n2 x)
+    (reg : Key → Option (I → O)) (hReg : RegistryValid keyOf evalNode reg)
+    (n0 : Node) :
+    let reg' : Key → Option (I → O) := fun k => if k = keyOf n0 then some (evalNode n0) else reg k
+    RegistryValid keyOf evalNode reg' ∧
+    (∀ n x, dispatchShared keyOf evalNode reg' n x = evalNode n x) := by
+  intro reg'
+  have hValid : RegistryValid keyOf evalNode reg' := by
+    intro n fn hLookup x
+    dsimp only [reg'] at hLookup
+    split at hLookup
+    · rename_i hEq
+      injection hLookup with hFn
+      rw [← hFn]
+      exact hCanon n0 n hEq.symm x
+    · exact hReg n fn hLookup x
+  refine ⟨hValid, ?_⟩
+  intro n x
+  unfold dispatchShared
+  cases h : reg' (keyOf n) with
+  | none => rfl
+  | some fn => exact hValid n fn h x
+
 end AlloyKit.SchemaMultiFrontend
