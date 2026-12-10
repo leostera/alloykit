@@ -280,4 +280,49 @@ theorem wrapped_poly_helper_specialization_equiv {S I O R : Type}
     post (compiled raw) = post (parse (wrapSchema schema) raw) := by
   rw [hCompiled]
 
+/-! ## Chained Schemas in `v.pipe(...)` & Built-in `v.toNumber()` Semantics -/
+
+/-- Monadic pipe composition of two validation/transformation stages (`Option` models
+    `some out` on success and `none` on validation failure). -/
+def pipeStage {A B C : Type} (s1 : A → Option B) (s2 : B → Option C) (x : A) : Option C :=
+  match s1 x with
+  | none => none
+  | some y => s2 y
+
+/-- Theorem 9 (Chained `v.pipe` Schema Associativity):
+    Re-associating a chained schema inside `v.pipe(s1, s2, s3)` so trailing validations
+    `s3` attach directly to the inner schema `s2` (`pipeStage s1 (pipeStage s2 s3)`)
+    is extensionally identical to left-associated staging (`pipeStage (pipeStage s1 s2) s3`). -/
+theorem pipe_chained_schema_assoc {A B C D : Type}
+    (s1 : A → Option B) (s2 : B → Option C) (s3 : C → Option D) (x : A) :
+    pipeStage s1 (pipeStage s2 s3) x = pipeStage (pipeStage s1 s2) s3 x := by
+  unfold pipeStage
+  cases s1 x with
+  | none => rfl
+  | some y =>
+    cases s2 y with
+    | none => rfl
+    | some z => rfl
+
+/-- Abstract `Number(v)` coercion outcome: either a valid non-`NaN` number, `NaN`, or a
+    thrown `TypeError` (e.g., `Symbol` or `Object.create(null)`). -/
+inductive CoerceNum (N : Type) where
+  | valid (n : N)
+  | nan
+  | threw
+  deriving DecidableEq, Repr
+
+/-- `v.toNumber()` succeeds iff `Number(v)` produces a non-`NaN` number without throwing. -/
+def evalToNumber {N : Type} : CoerceNum N → Option N
+  | .valid n => some n
+  | .nan => none
+  | .threw => none
+
+/-- Theorem 10 (`v.toNumber()` Coercion Soundness):
+    `evalToNumber` returns `some n` iff `Number(v)` yields `valid n`, and fails cleanly
+    (never propagating `NaN` or an uncaught exception) on `nan` or `threw`. -/
+theorem to_number_rejects_nan_and_threw {N : Type} (c : CoerceNum N) :
+    (evalToNumber c = none ↔ (c = .nan ∨ c = .threw)) := by
+  cases c <;> simp [evalToNumber]
+
 end AlloyKit.SchemaMultiFrontend
