@@ -1,6 +1,6 @@
 /**
- * Pure IR & static value serializer for @alloykit/ts.
- * Zero dependency on TypeScript or any bundler.
+ * Pure IR & static emitters for @alloykit/ts (default general-purpose TypeScript optimizer).
+ * Zero dependency on TypeScript, esbuild, or any runtime library.
  */
 
 export class AlloyTsUnsupportedError extends Error {
@@ -12,7 +12,8 @@ export class AlloyTsUnsupportedError extends Error {
 
 export type PipelineStage =
   | { readonly kind: "map"; readonly param: string; readonly bodyExpr: string }
-  | { readonly kind: "filter"; readonly param: string; readonly bodyExpr: string };
+  | { readonly kind: "filter"; readonly param: string; readonly bodyExpr: string }
+  | { readonly kind: "flatMap"; readonly param: string; readonly bodyExpr: string };
 
 export type PipelineTerminal =
   | { readonly kind: "collect" }
@@ -25,7 +26,20 @@ export type PipelineTerminal =
     }
   | { readonly kind: "some"; readonly param: string; readonly bodyExpr: string }
   | { readonly kind: "every"; readonly param: string; readonly bodyExpr: string }
-  | { readonly kind: "find"; readonly param: string; readonly bodyExpr: string };
+  | { readonly kind: "find"; readonly param: string; readonly bodyExpr: string }
+  | { readonly kind: "findIndex"; readonly param: string; readonly bodyExpr: string }
+  | { readonly kind: "join"; readonly sepExpr: string }
+  | { readonly kind: "toSet" }
+  | {
+      readonly kind: "toMap";
+      readonly keyExpr?: string;
+      readonly valExpr?: string;
+    }
+  | {
+      readonly kind: "toObject";
+      readonly keyExpr?: string;
+      readonly valExpr?: string;
+    };
 
 export interface ArrayPipelineIR {
   readonly receiverExpr: string;
@@ -36,9 +50,18 @@ export interface ArrayPipelineIR {
 }
 
 /**
- * Emit a single fused, zero-intermediate-allocation `for` loop for a pure
- * array pipeline (`.map/.filter/.reduce/.some/.every/.find`), guarded by
- * `Array.isArray` unless the receiver is syntactically an array literal.
+ * Emit a single fused, zero-intermediate-allocation loop for a pure array/container
+ * pipeline (`.map/.filter/.flatMap` -> collect/reduce/some/every/find/findIndex/join/Set/Map/Object.fromEntries).
+ *
+ * Soundness invariants:
+ *   1. Non-Array receivers (e.g. Effect Chunk, Option, RxJS) hit the `!Array.isArray`
+ *      guard and execute the original expression untouched.
+ *   2. Sparse-array holes are skipped via the zero-cost dense fast-path check
+ *      `if (v === undefined && !(i in arr)) continue;` for hole-skipping operations.
+ *   3. `findIndex` after `.filter`/`.flatMap` tracks a dedicated post-stage counter
+ *      `__ak_k` rather than the pre-filter index `__ak_i`.
+ *   4. `new Map(xs.map(x => [k, v]))` and `Object.fromEntries(xs.map(x => [k, v]))`
+ *      scalarize the `[k, v]` pair completely (zero intermediate array AND zero N tuple allocations!).
  */
 export function emitFusedPipeline(ir: ArrayPipelineIR, id: number): string {
   const arrVar = `__ak_a${id}`;
@@ -46,79 +69,185 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number): string {
   const lenVar = `__ak_n${id}`;
   const valVar = `__ak_v${id}`;
   const outVar = `__ak_o${id}`;
+  const cntVar = `__ak_k${id}`;
+  const firstVar = `__ak_f${id}`;
 
-  const loopBody: string[] = [];
-  let curVar = valVar;
-  loopBody.push(`let ${curVar} = ${arrVar}[${idxVar}];`);
+  // Does the pipeline preserve sparse holes (pure map-only collect)?
+  // Pure filter/flatMap/reduce/some/every/find/findIndex/Set/Map/Object skip holes per ECMAScript spec.
+  const hasFilterOrFlatMap = ir.stages.some((s) => s.kind === "filter" || s.kind === "flatMap");
+  const isMapOnlyCollect = ir.terminal.kind === "collect" && !hasFilterOrFlatMap;
 
-  for (let s = 0; s < ir.stages.length; s++) {
-    const st = ir.stages[s]!;
-    if (st.kind === "filter") {
-      const cond = substituteIdent(st.bodyExpr, st.param, curVar);
-      loopBody.push(`if (!(${cond})) continue;`);
-    } else {
-      const nextVar = `__ak_s${id}_${s}`;
-      const mapped = substituteIdent(st.bodyExpr, st.param, curVar);
-      loopBody.push(`const ${nextVar} = ${mapped};`);
-      curVar = nextVar;
+  // Build nested stage body recursively so flatMap naturally nests a tight inner loop!
+  function buildStageBody(stageIdx: number, curVar: string, emitLeaf: (v: string) => string[]): string[] {
+    if (stageIdx >= ir.stages.length) {
+      return emitLeaf(curVar);
     }
+    const st = ir.stages[stageIdx]!;
+    if (st.kind === "filter") {
+      const cond = st.bodyExpr.replaceAll(st.param, curVar);
+      return [
+        `if (${cond}) {`,
+        ...buildStageBody(stageIdx + 1, curVar, emitLeaf),
+        `}`,
+      ];
+    }
+    if (st.kind === "map") {
+      const nextVar = `__ak_s${id}_${stageIdx}`;
+      const mapped = st.bodyExpr.replaceAll(st.param, curVar);
+      return [
+        `const ${nextVar} = ${mapped};`,
+        ...buildStageBody(stageIdx + 1, nextVar, emitLeaf),
+      ];
+    }
+    // flatMap: iterate returned array (or single non-array item, matching Array.prototype.flatMap!)
+    const subVar = `__ak_sub${id}_${stageIdx}`;
+    const subIdx = `__ak_si${id}_${stageIdx}`;
+    const subLen = `__ak_sn${id}_${stageIdx}`;
+    const subEl = `__ak_se${id}_${stageIdx}`;
+    const expr = st.bodyExpr.replaceAll(st.param, curVar);
+    return [
+      `const ${subVar} = ${expr};`,
+      `if (Array.isArray(${subVar})) {`,
+      `const ${subLen} = ${subVar}.length;`,
+      `for (let ${subIdx} = 0; ${subIdx} < ${subLen}; ${subIdx}++) {`,
+      `const ${subEl} = ${subVar}[${subIdx}];`,
+      `if (${subEl} === undefined && !(${subIdx} in ${subVar})) continue;`,
+      ...buildStageBody(stageIdx + 1, subEl, emitLeaf),
+      `}`,
+      `} else {`,
+      ...buildStageBody(stageIdx + 1, subVar, emitLeaf),
+      `}`,
+    ];
   }
 
-  const lines: string[] = [];
-  lines.push(`const ${lenVar} = ${arrVar}.length;`);
+  const prologue: string[] = [`const ${lenVar} = ${arrVar}.length;`];
+  const epilogue: string[] = [];
+  let leafEmitter: (v: string) => string[];
 
   switch (ir.terminal.kind) {
     case "collect":
-      lines.push(`const ${outVar} = [];`);
-      lines.push(`for (let ${idxVar} = 0; ${idxVar} < ${lenVar}; ${idxVar}++) {`);
-      for (const b of loopBody) lines.push(`  ${b}`);
-      lines.push(`  ${outVar}.push(${curVar});`);
-      lines.push(`}`);
-      lines.push(`return ${outVar};`);
+      if (isMapOnlyCollect) {
+        prologue.push(`const ${outVar} = new Array(${lenVar});`);
+        leafEmitter = (v) => [`${outVar}[${idxVar}] = ${v};`];
+      } else {
+        prologue.push(`const ${outVar} = [];`);
+        leafEmitter = (v) => [`${outVar}.push(${v});`];
+      }
+      epilogue.push(`return ${outVar};`);
       break;
 
     case "reduce": {
       const t = ir.terminal;
-      lines.push(`let ${outVar} = ${t.initExpr};`);
-      lines.push(`for (let ${idxVar} = 0; ${idxVar} < ${lenVar}; ${idxVar}++) {`);
-      for (const b of loopBody) lines.push(`  ${b}`);
-      const step = substituteIdent(substituteIdent(t.bodyExpr, t.accParam, outVar), t.itemParam, curVar);
-      lines.push(`  ${outVar} = ${step};`);
-      lines.push(`}`);
-      lines.push(`return ${outVar};`);
+      prologue.push(`let ${outVar} = ${t.initExpr};`);
+      leafEmitter = (v) => {
+        const step = t.bodyExpr.replaceAll(t.accParam, outVar).replaceAll(t.itemParam, v);
+        return [`${outVar} = ${step};`];
+      };
+      epilogue.push(`return ${outVar};`);
       break;
     }
 
     case "some": {
-      const cond = substituteIdent(ir.terminal.bodyExpr, ir.terminal.param, curVar);
-      lines.push(`for (let ${idxVar} = 0; ${idxVar} < ${lenVar}; ${idxVar}++) {`);
-      for (const b of loopBody) lines.push(`  ${b}`);
-      lines.push(`  if (${cond}) return true;`);
-      lines.push(`}`);
-      lines.push(`return false;`);
+      const t = ir.terminal;
+      leafEmitter = (v) => {
+        const cond = t.bodyExpr.replaceAll(t.param, v);
+        return [`if (${cond}) return true;`];
+      };
+      epilogue.push(`return false;`);
       break;
     }
 
     case "every": {
-      const cond = substituteIdent(ir.terminal.bodyExpr, ir.terminal.param, curVar);
-      lines.push(`for (let ${idxVar} = 0; ${idxVar} < ${lenVar}; ${idxVar}++) {`);
-      for (const b of loopBody) lines.push(`  ${b}`);
-      lines.push(`  if (!(${cond})) return false;`);
-      lines.push(`}`);
-      lines.push(`return true;`);
+      const t = ir.terminal;
+      leafEmitter = (v) => {
+        const cond = t.bodyExpr.replaceAll(t.param, v);
+        return [`if (!(${cond})) return false;`];
+      };
+      epilogue.push(`return true;`);
       break;
     }
 
     case "find": {
-      const cond = substituteIdent(ir.terminal.bodyExpr, ir.terminal.param, curVar);
-      lines.push(`for (let ${idxVar} = 0; ${idxVar} < ${lenVar}; ${idxVar}++) {`);
-      for (const b of loopBody) lines.push(`  ${b}`);
-      lines.push(`  if (${cond}) return ${curVar};`);
-      lines.push(`}`);
-      lines.push(`return undefined;`);
+      const t = ir.terminal;
+      leafEmitter = (v) => {
+        const cond = t.bodyExpr.replaceAll(t.param, v);
+        return [`if (${cond}) return ${v};`];
+      };
+      epilogue.push(`return undefined;`);
+      break;
+    }
+
+    case "findIndex": {
+      const t = ir.terminal;
+      prologue.push(`let ${cntVar} = 0;`);
+      leafEmitter = (v) => {
+        const cond = t.bodyExpr.replaceAll(t.param, v);
+        return [`if (${cond}) return ${cntVar};`, `${cntVar}++;`];
+      };
+      epilogue.push(`return -1;`);
+      break;
+    }
+
+    case "join": {
+      const sepVar = `__ak_sep${id}`;
+      prologue.push(`const ${sepVar} = ${ir.terminal.sepExpr};`);
+      prologue.push(`let ${outVar} = "";`);
+      prologue.push(`let ${firstVar} = true;`);
+      leafEmitter = (v) => [
+        `if (${firstVar}) { ${firstVar} = false; } else { ${outVar} += ${sepVar}; }`,
+        `if (${v} !== null && ${v} !== undefined) ${outVar} += ${v};`,
+      ];
+      epilogue.push(`return ${outVar};`);
+      break;
+    }
+
+    case "toSet":
+      prologue.push(`const ${outVar} = new Set();`);
+      leafEmitter = (v) => [`${outVar}.add(${v});`];
+      epilogue.push(`return ${outVar};`);
+      break;
+
+    case "toMap": {
+      const t = ir.terminal;
+      prologue.push(`const ${outVar} = new Map();`);
+      if (t.keyExpr !== undefined && t.valExpr !== undefined) {
+        leafEmitter = (v) => [
+          `${outVar}.set(${t.keyExpr!.replaceAll("__AK_PAIR_ITEM__", v)}, ${t.valExpr!.replaceAll("__AK_PAIR_ITEM__", v)});`,
+        ];
+      } else {
+        leafEmitter = (v) => [`${outVar}.set(${v}[0], ${v}[1]);`];
+      }
+      epilogue.push(`return ${outVar};`);
+      break;
+    }
+
+    case "toObject": {
+      const t = ir.terminal;
+      prologue.push(`const ${outVar} = {};`);
+      if (t.keyExpr !== undefined && t.valExpr !== undefined) {
+        leafEmitter = (v) => [
+          `${outVar}[${t.keyExpr!.replaceAll("__AK_PAIR_ITEM__", v)}] = ${t.valExpr!.replaceAll("__AK_PAIR_ITEM__", v)};`,
+        ];
+      } else {
+        leafEmitter = (v) => [`${outVar}[${v}[0]] = ${v}[1];`];
+      }
+      epilogue.push(`return ${outVar};`);
       break;
     }
   }
+
+  const innerLoop = buildStageBody(0, valVar, leafEmitter);
+  const lines: string[] = [
+    ...prologue,
+    `for (let ${idxVar} = 0; ${idxVar} < ${lenVar}; ${idxVar}++) {`,
+    `const ${valVar} = ${arrVar}[${idxVar}];`,
+    ...(ir.terminal.kind === "join" && !hasFilterOrFlatMap
+      ? [] // join on dense map includes undefined as empty string
+      : [`if (${valVar} === undefined && !(${idxVar} in ${arrVar})) continue;`]),
+    ...innerLoop,
+    `}`,
+    ...epilogue,
+  ];
 
   const fastBody = lines.join(" ");
   if (ir.receiverIsKnownArray) {
@@ -129,18 +258,29 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number): string {
 }
 
 /**
- * Replace whole-word identifier occurrences NOT preceded by `.` (property access)
- * and NOT followed by `:` (object key). Safe because analyzer already verified
- * no shadowing, no string literals containing param clashes (uses placeholder replacement!).
+ * Emit a zero-allocation unrolled equality check for small static literal membership tests:
+ * `["GET", "POST", "PUT"].includes(x)` or `new Set(["a", "b"]).has(x)`
+ * -> `((__ak_m) => __ak_m === "GET" || __ak_m === "POST" || __ak_m === "PUT")(x)`
+ * (or directly `x === "GET" || x === "POST"` when `x` is a simple identifier!).
  */
-function substituteIdent(expr: string, from: string, to: string): string {
-  if (!from) return expr;
-  return expr.replaceAll(from, to);
+export function emitStaticIncludesUnroll(
+  literalExprs: ReadonlyArray<string>,
+  targetExpr: string,
+  targetIsSimpleIdent: boolean,
+  id: number,
+): string {
+  if (literalExprs.length === 0) {
+    return targetIsSimpleIdent ? "false" : `((${targetExpr}), false)`;
+  }
+  const v = targetIsSimpleIdent ? targetExpr : `__ak_m${id}`;
+  const checks = literalExprs.map((lit) => (lit === "NaN" ? `Number.isNaN(${v})` : `${v} === ${lit}`));
+  const cond = checks.join(" || ");
+  return targetIsSimpleIdent ? `(${cond})` : `(((${v}) => ${cond})(${targetExpr}))`;
 }
 
 /**
  * Serialize a pure JS value produced by build-time `comptime(() => ...)` evaluation
- * into a zero-`eval` static JS literal expression.
+ * or constant folding into a zero-`eval` static JS literal expression.
  */
 export function serializeComptimeValue(value: unknown, seen: Set<object> = new Set()): string {
   if (value === null) return "null";
@@ -165,12 +305,9 @@ export function serializeComptimeValue(value: unknown, seen: Set<object> = new S
   }
   seen.add(obj);
   try {
-    if (obj instanceof RegExp) {
-      return obj.toString();
-    }
-    if (obj instanceof Date) {
-      return `new Date(${obj.getTime()})`;
-    }
+    if (obj instanceof RegExp) return obj.toString();
+    if (obj instanceof Date) return `new Date(${obj.getTime()})`;
+    if (obj instanceof Uint8Array) return `new Uint8Array([${Array.from(obj).join(", ")}])`;
     if (obj instanceof Set) {
       const items = [...obj].map((x) => serializeComptimeValue(x, seen));
       return `new Set([${items.join(", ")}])`;
@@ -186,7 +323,9 @@ export function serializeComptimeValue(value: unknown, seen: Set<object> = new S
     }
     const proto = Object.getPrototypeOf(obj);
     if (proto !== Object.prototype && proto !== null) {
-      throw new AlloyTsUnsupportedError("comptime() only serializes plain objects, arrays, Map, Set, Date, RegExp");
+      throw new AlloyTsUnsupportedError(
+        "comptime() only serializes plain objects, arrays, Uint8Array, Map, Set, Date, RegExp",
+      );
     }
     const entries = Object.entries(obj).map(
       ([k, v]) => `${JSON.stringify(k)}: ${serializeComptimeValue(v, seen)}`,

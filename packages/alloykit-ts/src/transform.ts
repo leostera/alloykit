@@ -1,11 +1,26 @@
 /**
  * General-purpose TypeScript bundle-time optimizer (@alloykit/ts).
  *
- * Runs by default across ANY TypeScript module (zero config) with strict soundness:
+ * Runs by default across ANY TypeScript module (zero config, zero `eval`,
+ * bounded fixpoint up to 3 passes) with strict soundness:
  *   1. `comptime(() => expr)` staging (evaluates closed pure thunk at build time, inlines literal, prunes dead helpers/imports)
- *   2. Pure array pipeline fusion (`.map/.filter/.reduce/.some/.every/.find` -> single tight `for` loop, guarded by `Array.isArray`)
- *   3. Pure curried factory specialization (`const make = (k) => (x) => ...; const f = make(10)`)
- *   4. Static `Object.keys/values/entries({ ... })` literal folding
+ *   2. Extended array & container pipeline deforestation:
+ *      - `.map/.filter/.flatMap` -> collect / `.reduce` / `.some` / `.every` / `.find` / `.findIndex` / `.join`
+ *      - `new Set(xs.filter/map(...))`, `new Map(xs.filter/map(x => [k, v]))`, `Object.fromEntries(xs.filter/map(x => [k, v]))`
+ *        (with full `[k, v]` pair scalarization!)
+ *      - `for (const x of xs.filter(...).map(...)) { ... }` loop fusion
+ *      - Guarded by `Array.isArray` (custom `.map()` classes safe) + zero-cost sparse-hole check
+ *   3. Immutable `const` lattice (mutation & escape-analyzed):
+ *      - Property/index folding, template-literal folding, static arithmetic/boolean folding
+ *      - Dead `if` / ternary branch elimination (guarded against `var`/function hoisting)
+ *      - Monomorphic object-spread scalarization (`{ ...STATIC_DEFAULTS, port: 8080 }`)
+ *   4. Static membership & allocation hoisting:
+ *      - `["a", "b", "c"].includes(x)` / `STATIC_ARR.includes(x)` / `new Set(["a", "b"]).has(x)`
+ *        -> unrolled `===` (<= 8 items) or hoisted module-level `Set.has` (> 8 items)
+ *      - `new RegExp("lit", "i")` -> static RegExp literal (validated at compile time)
+ *      - `Object.keys/values/entries({ ... })` -> static literal array
+ *   5. Pure small-function partial evaluation / inlining (strict CBV single-eval guard)
+ *      + pure curried factory specialization
  */
 
 import ts from "typescript";
@@ -22,11 +37,18 @@ import {
 import {
   AlloyTsUnsupportedError,
   emitFusedPipeline,
+  emitStaticIncludesUnroll,
   serializeComptimeValue,
   type ArrayPipelineIR,
   type PipelineStage,
   type PipelineTerminal,
 } from "./ir.js";
+import {
+  collectImmutableConsts,
+  evalStaticExpr,
+  staticConstToLiteral,
+  type StaticConstValue,
+} from "./const-eval.js";
 
 export interface TsTransformOptions {
   readonly onUnsupported?: "fallback" | "warn" | "error";
@@ -81,11 +103,14 @@ function isSimpleLiteralExpr(node: ts.Expression): boolean {
   return false;
 }
 
+function isSimpleIdentOrLiteral(node: ts.Expression): boolean {
+  const u = unwrapParens(node);
+  return ts.isIdentifier(u) || isSimpleLiteralExpr(u);
+}
+
 /**
- * Conservative static purity check for an arrow-function expression body.
- * Guarantees ZERO observable side effects (no mutations, no throws from unknown calls,
- * no `await`/`yield`, no assignments) so fusing `.map/.filter/.reduce/.some/.every/.find`
- * is 100% observationally equivalent to unfused execution!
+ * Conservative static purity check for an expression.
+ * Guarantees ZERO observable side effects (no mutations, no unknown calls, no await/yield).
  */
 function isStaticallyPureExpr(node: ts.Node): boolean {
   if (
@@ -172,15 +197,29 @@ function isStaticallyPureExpr(node: ts.Node): boolean {
     });
   }
 
-  // Allow strictly whitelisted pure JS standard-library calls (Math.*, Number.*, String pure methods)
-  if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
-    const recv = node.expression.expression;
-    const m = node.expression.name.text;
-    const argsPure = node.arguments.every((a) => isStaticallyPureExpr(a));
-    if (!argsPure) return false;
-    if (ts.isIdentifier(recv) && recv.text === "Math" && PURE_MATH_METHODS.has(m)) return true;
-    if (ts.isIdentifier(recv) && recv.text === "Number" && PURE_NUMBER_METHODS.has(m)) return true;
-    if (PURE_STRING_OR_ARRAY_METHODS.has(m) && isStaticallyPureExpr(recv)) return true;
+  if (ts.isCallExpression(node)) {
+    if (ts.isPropertyAccessExpression(node.expression)) {
+      const recv = node.expression.expression;
+      const m = node.expression.name.text;
+      const argsPure = node.arguments.every((a) => isStaticallyPureExpr(a));
+      if (!argsPure) return false;
+      if (ts.isIdentifier(recv) && recv.text === "Math" && PURE_MATH_METHODS.has(m)) return true;
+      if (ts.isIdentifier(recv) && recv.text === "Number" && PURE_NUMBER_METHODS.has(m)) return true;
+      if (PURE_STRING_OR_ARRAY_METHODS.has(m) && isStaticallyPureExpr(recv)) return true;
+      return false;
+    }
+    // Pure single-expression IIFE: ((p1, p2) => pureBody)(pureArg1, pureArg2)
+    const callee = unwrapParens(node.expression);
+    if (
+      ts.isArrowFunction(callee) &&
+      !callee.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) &&
+      !callee.asteriskToken &&
+      !ts.isBlock(callee.body) &&
+      node.arguments.every((a) => isStaticallyPureExpr(a)) &&
+      isStaticallyPureExpr(callee.body)
+    ) {
+      return true;
+    }
     return false;
   }
 
@@ -188,9 +227,8 @@ function isStaticallyPureExpr(node: ts.Node): boolean {
 }
 
 /**
- * Rewrite identifier references matching `paramNames` inside `expr` into unique
- * placeholders so string substitution in `emitFusedPipeline` never collides with
- * property names, object keys, or string literals!
+ * Rewrite value identifier references matching `paramMap` inside `expr` into unique
+ * placeholders (never clobbering property names, object keys, type nodes, or strings!).
  */
 function parameterizePureExpr(
   expr: ts.Expression,
@@ -232,15 +270,45 @@ function parameterizePureExpr(
   return applyTextEdits(source.slice(baseStart, baseEnd), edits);
 }
 
-/**
- * Extract a pure 1-parameter arrow/function callback `(x) => pureExpr`.
- */
+/** Count value references to each parameter name inside an expression. */
+function countParamUses(expr: ts.Expression, params: ReadonlyArray<string>): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const p of params) counts.set(p, 0);
+  const walk = (n: ts.Node): void => {
+    if (ts.isTypeNode(n)) return;
+    if (ts.isShorthandPropertyAssignment(n)) {
+      const c = counts.get(n.name.text);
+      if (c !== undefined) counts.set(n.name.text, c + 1);
+      return;
+    }
+    if (ts.isIdentifier(n) && isValueIdentifierReference(n)) {
+      const c = counts.get(n.text);
+      if (c !== undefined) counts.set(n.text, c + 1);
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(expr);
+  return counts;
+}
+
+function extractSingleReturnBody(fn: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration): ts.Expression | null {
+  if (!fn.body) return null;
+  if (ts.isBlock(fn.body)) {
+    if (fn.body.statements.length !== 1) return null;
+    const only = fn.body.statements[0]!;
+    if (!ts.isReturnStatement(only) || !only.expression) return null;
+    return only.expression;
+  }
+  return fn.body;
+}
+
 function extractPureUnaryCallback(
   arg: ts.Expression | undefined,
   sf: ts.SourceFile,
   source: string,
   placeholder: string,
-): { readonly paramPlaceholder: string; readonly bodyExpr: string } | null {
+): { readonly paramPlaceholder: string; readonly bodyExpr: string; readonly rawBody: ts.Expression; readonly paramName: string } | null {
   if (!arg) return null;
   const u = unwrapParens(arg);
   if (!ts.isArrowFunction(u) && !ts.isFunctionExpression(u)) return null;
@@ -250,27 +318,17 @@ function extractPureUnaryCallback(
   const p = u.parameters[0]!;
   if (p.dotDotDotToken || p.initializer || !ts.isIdentifier(p.name)) return null;
 
-  let bodyExpr: ts.Expression;
-  if (ts.isBlock(u.body)) {
-    if (u.body.statements.length !== 1) return null;
-    const only = u.body.statements[0]!;
-    if (!ts.isReturnStatement(only) || !only.expression) return null;
-    bodyExpr = only.expression;
-  } else {
-    bodyExpr = u.body;
-  }
-
-  if (!isStaticallyPureExpr(bodyExpr)) return null;
+  const bodyExpr = extractSingleReturnBody(u);
+  if (!bodyExpr || !isStaticallyPureExpr(bodyExpr)) return null;
   const map = new Map([[p.name.text, placeholder]]);
   return {
     paramPlaceholder: placeholder,
     bodyExpr: parameterizePureExpr(bodyExpr, sf, source, map),
+    rawBody: bodyExpr,
+    paramName: p.name.text,
   };
 }
 
-/**
- * Extract a pure 2-parameter reduce callback `(acc, x) => pureExpr`.
- */
 function extractPureReduceCallback(
   arg: ts.Expression | undefined,
   sf: ts.SourceFile,
@@ -290,17 +348,8 @@ function extractPureReduceCallback(
   if (p1.dotDotDotToken || p1.initializer || !ts.isIdentifier(p1.name)) return null;
   if (p0.name.text === p1.name.text) return null;
 
-  let bodyExpr: ts.Expression;
-  if (ts.isBlock(u.body)) {
-    if (u.body.statements.length !== 1) return null;
-    const only = u.body.statements[0]!;
-    if (!ts.isReturnStatement(only) || !only.expression) return null;
-    bodyExpr = only.expression;
-  } else {
-    bodyExpr = u.body;
-  }
-
-  if (!isStaticallyPureExpr(bodyExpr)) return null;
+  const bodyExpr = extractSingleReturnBody(u);
+  if (!bodyExpr || !isStaticallyPureExpr(bodyExpr)) return null;
   const map = new Map([
     [p0.name.text, accPlaceholder],
     [p1.name.text, itemPlaceholder],
@@ -313,51 +362,109 @@ function extractPureReduceCallback(
 }
 
 /**
- * Attempt to match a multi-stage array pipeline (>= 2 stages, e.g. `.map().filter()`,
- * `.filter().map().reduce()`, `.map().some()`, etc.) rooted at `call`.
+ * Extract an array pipeline rooted at `call`.
+ * `minStages` = 2 for standalone array chains, or 1 when consumed directly by
+ * `new Set(...)`, `new Map(...)`, `Object.fromEntries(...)`, or `for (const x of ...)`.
  */
 function matchArrayPipeline(
   call: ts.CallExpression,
   sf: ts.SourceFile,
   source: string,
+  minStages: number,
+  containerKind?: "toSet" | "toMap" | "toObject",
+  outerWrapExpr?: { readonly prefix: string; readonly suffix: string },
 ): ArrayPipelineIR | null {
   const chain: Array<{ readonly method: string; readonly call: ts.CallExpression }> = [];
   let cur: ts.Expression = call;
 
   while (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
     const m = cur.expression.name.text;
-    if (m !== "map" && m !== "filter" && m !== "reduce" && m !== "some" && m !== "every" && m !== "find") {
+    if (
+      m !== "map" && m !== "filter" && m !== "flatMap" &&
+      m !== "reduce" && m !== "some" && m !== "every" &&
+      m !== "find" && m !== "findIndex" && m !== "join"
+    ) {
       break;
     }
     chain.push({ method: m, call: cur });
     cur = cur.expression.expression;
   }
 
-  // Only fuse when >= 2 stages exist (eliminates at least 1 intermediate array allocation!)
-  if (chain.length < 2) return null;
+  if (chain.length < minStages) return null;
   chain.reverse();
 
-  // Only the last stage may be a terminal (reduce/some/every/find); all earlier stages must be map/filter
   const stages: PipelineStage[] = [];
-  let terminal: PipelineTerminal = { kind: "collect" };
+  let terminal: PipelineTerminal = containerKind ? { kind: containerKind } : { kind: "collect" };
 
   for (let i = 0; i < chain.length; i++) {
     const step = chain[i]!;
     const isLast = i === chain.length - 1;
     const args = step.call.arguments;
 
-    if (step.method === "map" || step.method === "filter") {
-      if (args.length !== 1) return null; // Reject thisArg
+    if (step.method === "map" || step.method === "filter" || step.method === "flatMap") {
+      if (args.length !== 1) return null;
       const cb = extractPureUnaryCallback(args[0], sf, source, `__AK_P${i}__`);
       if (!cb) return null;
+
+      // Tuple scalarization for `new Map(xs.map(x => [k, v]))` and `Object.fromEntries(xs.map(x => [k, v]))`!
+      if (isLast && (containerKind === "toMap" || containerKind === "toObject") && step.method === "map") {
+        const raw = unwrapParens(cb.rawBody);
+        if (ts.isArrayLiteralExpression(raw) && raw.elements.length === 2 &&
+            !ts.isSpreadElement(raw.elements[0]!) && !ts.isSpreadElement(raw.elements[1]!) &&
+            !ts.isOmittedExpression(raw.elements[0]!) && !ts.isOmittedExpression(raw.elements[1]!)) {
+          const pMap = new Map([[cb.paramName, "__AK_PAIR_ITEM__"]]);
+          const keyExpr = parameterizePureExpr(raw.elements[0]!, sf, source, pMap);
+          const valExpr = parameterizePureExpr(raw.elements[1]!, sf, source, pMap);
+          terminal = { kind: containerKind, keyExpr, valExpr };
+          continue; // Don't emit intermediate [k, v] tuple allocation!
+        }
+      }
+
+      // Unwrap single-arg pure IIFE inside map stages:
+      // `map(x => ((p) => clampBody)(arg))` -> `map(x => arg)` + `map(p => clampBody)`
+      // Eliminates inner arrow closure call inside fused loops!
+      if (step.method === "map") {
+        const raw = unwrapParens(cb.rawBody);
+        if (
+          ts.isCallExpression(raw) &&
+          raw.arguments.length === 1 &&
+          isStaticallyPureExpr(raw.arguments[0]!)
+        ) {
+          const callee = unwrapParens(raw.expression);
+          if (
+            ts.isArrowFunction(callee) &&
+            !callee.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) &&
+            !callee.asteriskToken &&
+            !ts.isBlock(callee.body) &&
+            callee.parameters.length === 1 &&
+            ts.isIdentifier(callee.parameters[0]!.name) &&
+            !callee.parameters[0]!.dotDotDotToken &&
+            !callee.parameters[0]!.initializer &&
+            isStaticallyPureExpr(callee.body)
+          ) {
+            const p1 = `__AK_P${i}a__`;
+            const p2 = `__AK_P${i}b__`;
+            const argBody = parameterizePureExpr(raw.arguments[0]!, sf, source, new Map([[cb.paramName, p1]]));
+            const innerBody = parameterizePureExpr(
+              callee.body,
+              sf,
+              source,
+              new Map([[callee.parameters[0]!.name.text, p2]]),
+            );
+            stages.push({ kind: "map", param: p1, bodyExpr: argBody });
+            stages.push({ kind: "map", param: p2, bodyExpr: innerBody });
+            continue;
+          }
+        }
+      }
       stages.push({ kind: step.method, param: cb.paramPlaceholder, bodyExpr: cb.bodyExpr });
       continue;
     }
 
-    if (!isLast) return null;
+    if (!isLast || containerKind) return null;
 
     if (step.method === "reduce") {
-      if (args.length !== 2) return null; // Require explicit initialValue!
+      if (args.length !== 2) return null;
       if (!isStaticallyPureExpr(args[1]!)) return null;
       const cb = extractPureReduceCallback(args[0], sf, source, "__AK_ACC__", "__AK_ITEM__");
       if (!cb) return null;
@@ -371,11 +478,19 @@ function matchArrayPipeline(
       continue;
     }
 
-    if (step.method === "some" || step.method === "every" || step.method === "find") {
+    if (step.method === "some" || step.method === "every" || step.method === "find" || step.method === "findIndex") {
       if (args.length !== 1) return null;
       const cb = extractPureUnaryCallback(args[0], sf, source, "__AK_TERM__");
       if (!cb) return null;
       terminal = { kind: step.method, param: cb.paramPlaceholder, bodyExpr: cb.bodyExpr };
+      continue;
+    }
+
+    if (step.method === "join") {
+      if (args.length > 1) return null;
+      if (args.length === 1 && !isStaticallyPureExpr(args[0]!)) return null;
+      const sepExpr = args.length === 1 ? source.slice(args[0]!.getStart(sf), args[0]!.getEnd()) : '","';
+      terminal = { kind: "join", sepExpr };
       continue;
     }
 
@@ -386,9 +501,9 @@ function matchArrayPipeline(
   const recvEnd = cur.getEnd();
   const receiverExpr = source.slice(recvStart, recvEnd);
   const receiverIsKnownArray = ts.isArrayLiteralExpression(unwrapParens(cur));
-  const callStart = call.getStart(sf);
   const callEnd = call.getEnd();
-  const originalExpr = `__AK_RECV__${source.slice(recvEnd, callEnd)}`;
+  const coreFallback = `__AK_RECV__${source.slice(recvEnd, callEnd)}`;
+  const originalExpr = outerWrapExpr ? `${outerWrapExpr.prefix}${coreFallback}${outerWrapExpr.suffix}` : coreFallback;
 
   return {
     receiverExpr,
@@ -400,13 +515,15 @@ function matchArrayPipeline(
 }
 
 /**
- * Match `Object.keys({ a: 1, b: 2 })` / `Object.values(...)` / `Object.entries(...)`
- * on a static object literal with pure values (no spreads, getters, or computed keys).
+ * Match `Object.keys/values/entries(obj)` where `obj` is either a static literal or
+ * an immutable `const` object in `constEnv`.
  */
 function matchStaticObjectFold(
   call: ts.CallExpression,
   sf: ts.SourceFile,
   source: string,
+  constEnv: ReadonlyMap<string, StaticConstValue>,
+  shadowed: ReadonlySet<string>,
 ): string | null {
   if (!ts.isPropertyAccessExpression(call.expression)) return null;
   if (!ts.isIdentifier(call.expression.expression) || call.expression.expression.text !== "Object") return null;
@@ -415,19 +532,27 @@ function matchStaticObjectFold(
   if (call.arguments.length !== 1) return null;
 
   const arg = unwrapParens(call.arguments[0]!);
-  if (!ts.isObjectLiteralExpression(arg)) return null;
+  if (ts.isIdentifier(arg) && !shadowed.has(arg.text)) {
+    const cv = constEnv.get(arg.text);
+    if (cv && cv.kind === "obj") {
+      const keys = [...cv.props.keys()].map((k) => JSON.stringify(k));
+      const vals = [...cv.props.values()].map((v) => staticConstToLiteral(v));
+      if (method === "keys") return `[${keys.join(", ")}]`;
+      if (method === "values") return `[${vals.join(", ")}]`;
+      return `[${keys.map((k, i) => `[${k}, ${vals[i]}]`).join(", ")}]`;
+    }
+  }
 
+  if (!ts.isObjectLiteralExpression(arg)) return null;
   const keys: string[] = [];
   const vals: string[] = [];
-
   for (const prop of arg.properties) {
     if (ts.isPropertyAssignment(prop)) {
       let keyStr: string | null = null;
       if (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) || ts.isNumericLiteral(prop.name)) {
         keyStr = prop.name.text;
       }
-      if (keyStr === null) return null;
-      if (!isStaticallyPureExpr(prop.initializer)) return null;
+      if (keyStr === null || !isStaticallyPureExpr(prop.initializer)) return null;
       keys.push(JSON.stringify(keyStr));
       vals.push(source.slice(prop.initializer.getStart(sf), prop.initializer.getEnd()));
     } else if (ts.isShorthandPropertyAssignment(prop)) {
@@ -437,10 +562,36 @@ function matchStaticObjectFold(
       return null;
     }
   }
-
   if (method === "keys") return `[${keys.join(", ")}]`;
   if (method === "values") return `[${vals.join(", ")}]`;
   return `[${keys.map((k, i) => `[${k}, ${vals[i]}]`).join(", ")}]`;
+}
+
+/**
+ * Extract static primitive items from an array literal or immutable `const` array.
+ */
+function extractStaticPrimitiveList(
+  expr: ts.Expression,
+  constEnv: ReadonlyMap<string, StaticConstValue>,
+  shadowed: ReadonlySet<string>,
+): string[] | null {
+  const u = unwrapParens(expr);
+  if (ts.isIdentifier(u) && !shadowed.has(u.text)) {
+    const cv = constEnv.get(u.text);
+    if (cv && cv.kind === "arr" && cv.items.every((it) => it.kind === "prim")) {
+      return cv.items.map((it) => staticConstToLiteral(it));
+    }
+    return null;
+  }
+  if (!ts.isArrayLiteralExpression(u)) return null;
+  const out: string[] = [];
+  for (const el of u.elements) {
+    if (ts.isSpreadElement(el) || ts.isOmittedExpression(el)) return null;
+    const v = evalStaticExpr(el, constEnv, shadowed);
+    if (!v || v.kind !== "prim") return null;
+    out.push(staticConstToLiteral(v));
+  }
+  return out;
 }
 
 interface PureCurriedFactory {
@@ -449,64 +600,117 @@ interface PureCurriedFactory {
   readonly innerFn: ts.ArrowFunction | ts.FunctionExpression;
 }
 
-/**
- * Collect top-level non-exported pure curried factories:
- * `const makeAdder = (n: number) => (x: number) => x + n;`
- */
-function collectPureCurriedFactories(sf: ts.SourceFile): Map<string, PureCurriedFactory> {
-  const out = new Map<string, PureCurriedFactory>();
-  for (const stmt of sf.statements) {
-    if (!ts.isVariableStatement(stmt) || isExportedStatement(stmt)) continue;
-    if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) continue;
-    if (stmt.declarationList.declarations.length !== 1) continue;
-    const decl = stmt.declarationList.declarations[0]!;
-    if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
-    const init = unwrapParens(decl.initializer);
-    if (!ts.isArrowFunction(init)) continue;
-    if (init.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) continue;
-    if (init.parameters.length === 0) continue;
-    const outerParams: string[] = [];
-    let paramsOk = true;
-    for (const p of init.parameters) {
-      if (p.dotDotDotToken || p.initializer || !ts.isIdentifier(p.name)) {
-        paramsOk = false;
-        break;
-      }
-      outerParams.push(p.name.text);
-    }
-    if (!paramsOk) continue;
-
-    if (ts.isBlock(init.body)) continue;
-    const body = unwrapParens(init.body);
-    if (!ts.isArrowFunction(body) && !ts.isFunctionExpression(body)) continue;
-    // Inner params must not shadow outerParams
-    const innerShadow = extendShadowedScope(body, new Set());
-    if (outerParams.some((p) => innerShadow.has(p))) continue;
-
-    out.set(decl.name.text, { name: decl.name.text, outerParams, innerFn: body });
-  }
-  return out;
+interface PureInlineHelper {
+  readonly name: string;
+  readonly params: ReadonlyArray<string>;
+  readonly bodyExpr: ts.Expression;
+  readonly paramUses: ReadonlyMap<string, number>;
 }
 
-export async function transformTsSource(
+/**
+ * Collect top-level non-exported pure curried factories AND pure small inlineable helpers.
+ */
+function collectPureHelpers(sf: ts.SourceFile, source: string): {
+  readonly factories: Map<string, PureCurriedFactory>;
+  readonly inlinables: Map<string, PureInlineHelper>;
+} {
+  const factories = new Map<string, PureCurriedFactory>();
+  const inlinables = new Map<string, PureInlineHelper>();
+
+  const tryRegisterFn = (name: string, fn: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration) => {
+    if (fn.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return;
+    if (fn.asteriskToken) return;
+    const params: string[] = [];
+    for (const p of fn.parameters) {
+      if (p.dotDotDotToken || p.initializer || !ts.isIdentifier(p.name)) return;
+      params.push(p.name.text);
+    }
+
+    // Check curried factory: `(a) => (b) => ...`
+    if (ts.isArrowFunction(fn) && !ts.isBlock(fn.body) && params.length > 0) {
+      const body = unwrapParens(fn.body);
+      if (ts.isArrowFunction(body) || ts.isFunctionExpression(body)) {
+        const innerShadow = extendShadowedScope(body, new Set());
+        if (!params.some((p) => innerShadow.has(p))) {
+          factories.set(name, { name, outerParams: params, innerFn: body });
+          return;
+        }
+      }
+    }
+
+    // Check pure small expression helper (non-recursive, <= 180 chars)
+    const bodyExpr = extractSingleReturnBody(fn);
+    if (!bodyExpr || !isStaticallyPureExpr(bodyExpr)) return;
+    const len = bodyExpr.getEnd() - bodyExpr.getStart(sf);
+    if (len > 180) return;
+    // Reject self-recursion (check if `name` appears free inside bodyExpr)
+    let selfRef = false;
+    const checkRec = (n: ts.Node): void => {
+      if (selfRef || ts.isTypeNode(n)) return;
+      if (ts.isIdentifier(n) && isValueIdentifierReference(n) && n.text === name) {
+        selfRef = true;
+        return;
+      }
+      ts.forEachChild(n, checkRec);
+    };
+    checkRec(bodyExpr);
+    if (selfRef) return;
+
+    inlinables.set(name, {
+      name,
+      params,
+      bodyExpr,
+      paramUses: countParamUses(bodyExpr, params),
+    });
+  };
+
+  for (const stmt of sf.statements) {
+    if (isExportedStatement(stmt)) continue;
+    if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      tryRegisterFn(stmt.name.text, stmt);
+    } else if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+        const init = unwrapParens(decl.initializer);
+        if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+          tryRegisterFn(decl.name.text, init);
+        }
+      }
+    }
+  }
+  void source;
+  return { factories, inlinables };
+}
+
+/** Check whether a statement/block contains hoisted `var` or `function` declarations. */
+function containsHoistedDecl(node: ts.Node): boolean {
+  let found = false;
+  const walk = (n: ts.Node): void => {
+    if (found) return;
+    if (ts.isFunctionLike(n) && n !== node) return; // Don't cross into nested function scope
+    if (ts.isVariableDeclarationList(n) && (n.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0) {
+      found = true;
+      return;
+    }
+    if (ts.isFunctionDeclaration(n)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(node);
+  return found;
+}
+
+/**
+ * Single pass of @alloykit/ts transformations.
+ */
+async function runTsPass(
   source: string,
   filePath: string,
-  options: TsTransformOptions = {},
-): Promise<TsTransformResult | null> {
-  // Fast skip if none of the target patterns exist in the file
-  const hasComptime = source.includes("comptime");
-  const hasPipeline =
-    source.includes(".map(") ||
-    source.includes(".filter(") ||
-    source.includes(".reduce(");
-  const hasObjFold =
-    source.includes("Object.keys(") ||
-    source.includes("Object.values(") ||
-    source.includes("Object.entries(");
-  const hasCurriedArrow = /=>\s*\([^)]*\)\s*=>/.test(source);
-
-  if (!hasComptime && !hasPipeline && !hasObjFold && !hasCurriedArrow) return null;
-
+  options: TsTransformOptions,
+  passIndex: number,
+): Promise<{ readonly code: string; readonly sites: number } | null> {
   const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true);
 
   // Detect `import { comptime } from "@alloykit/ts"`
@@ -524,21 +728,224 @@ export async function transformTsSource(
     }
   }
 
-  const factories = hasCurriedArrow ? collectPureCurriedFactories(sf) : new Map<string, PureCurriedFactory>();
+  const { env: constEnv, importedModules: constImportedModules } = collectImmutableConsts(sf, filePath);
+  const { factories, inlinables } = collectPureHelpers(sf, source);
 
   const edits: TextEdit[] = [];
+  const hoistedDecls: string[] = [];
   const comptimeCalls: Array<{ readonly node: ts.CallExpression; readonly fnArg: ts.Expression }> = [];
-  let pipelineId = 0;
-  let compiledSites = 0;
+  let uid = passIndex * 1000;
+  let sites = 0;
 
   const visit = (node: ts.Node, shadowed: ReadonlySet<string>): void => {
     if (ts.isTypeNode(node)) return;
+
+    // 1. Dead `if (staticConst)` branch elimination (guarded against var/function hoisting!)
+    if (ts.isIfStatement(node)) {
+      const condVal = evalStaticExpr(node.expression, constEnv, shadowed);
+      if (condVal && condVal.kind === "prim") {
+        const live = condVal.value ? node.thenStatement : node.elseStatement;
+        const dead = condVal.value ? node.elseStatement : node.thenStatement;
+        if (!dead || !containsHoistedDecl(dead)) {
+          const replacement = live ? source.slice(live.getStart(sf), live.getEnd()) : "";
+          edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement });
+          sites++;
+          options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:deadBranch" });
+          return;
+        }
+      }
+    }
+
+    // 2. `for (const x of arr.filter(p).map(f)) { body }` loop fusion!
+    if (ts.isForOfStatement(node) && !node.awaitModifier) {
+      const init = node.initializer;
+      const expr = unwrapParens(node.expression);
+      if (
+        ts.isVariableDeclarationList(init) &&
+        init.declarations.length === 1 &&
+        ts.isIdentifier(init.declarations[0]!.name) &&
+        ts.isCallExpression(expr)
+      ) {
+        const pipeIr = matchArrayPipeline(expr, sf, source, 1);
+        if (pipeIr && pipeIr.terminal.kind === "collect" && !pipeIr.stages.some((s) => s.kind === "flatMap")) {
+          const id = uid++;
+          const arrVar = `__ak_fa${id}`;
+          const idxVar = `__ak_fi${id}`;
+          const lenVar = `__ak_fn${id}`;
+          const loopVar = init.declarations[0]!.name.text;
+          const declKw = (init.flags & ts.NodeFlags.Const) !== 0 ? "const" : "let";
+          const bodySrc = source.slice(node.statement.getStart(sf), node.statement.getEnd());
+
+          // Build stage prelude inside loop body
+          let curVar = `__ak_fv${id}`;
+          const stageLines: string[] = [
+            `const ${curVar} = ${arrVar}[${idxVar}];`,
+            `if (${curVar} === undefined && !(${idxVar} in ${arrVar})) continue;`,
+          ];
+          for (let s = 0; s < pipeIr.stages.length; s++) {
+            const st = pipeIr.stages[s]!;
+            if (st.kind === "filter") {
+              stageLines.push(`if (!(${st.bodyExpr.replaceAll(st.param, curVar)})) continue;`);
+            } else if (st.kind === "map") {
+              const nv = `__ak_fs${id}_${s}`;
+              stageLines.push(`const ${nv} = ${st.bodyExpr.replaceAll(st.param, curVar)};`);
+              curVar = nv;
+            }
+          }
+          stageLines.push(`${declKw} ${loopVar} = ${curVar};`);
+          const fastLoop = `for (let ${idxVar} = 0, ${lenVar} = ${arrVar}.length; ${idxVar} < ${lenVar}; ${idxVar}++) { ${stageLines.join(" ")} ${bodySrc} }`;
+          const fallbackExpr = pipeIr.originalExpr.replace("__AK_RECV__", arrVar);
+          const fallbackLoop = `for (${declKw} ${loopVar} of ${fallbackExpr}) ${bodySrc}`;
+          const replacement = pipeIr.receiverIsKnownArray
+            ? `{ const ${arrVar} = ${pipeIr.receiverExpr}; ${fastLoop} }`
+            : `{ const ${arrVar} = ${pipeIr.receiverExpr}; if (Array.isArray(${arrVar})) { ${fastLoop} } else { ${fallbackLoop} } }`;
+          edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement });
+          sites++;
+          options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:forOfFusion" });
+          return;
+        }
+      }
+    }
+
+    // 3. Static ternary `staticConst ? a : b` elimination
+    if (ts.isConditionalExpression(node)) {
+      const condVal = evalStaticExpr(node.condition, constEnv, shadowed);
+      if (condVal && condVal.kind === "prim") {
+        const live = condVal.value ? node.whenTrue : node.whenFalse;
+        edits.push({
+          start: node.getStart(sf),
+          end: node.getEnd(),
+          replacement: `(${source.slice(live.getStart(sf), live.getEnd())})`,
+        });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:deadTernary" });
+        return;
+      }
+    }
+
+    // 4. Container-fused `new Set(xs.filter/map(...))` & `new Map(xs.filter/map(x => [k, v]))`
+    //    AND static `new RegExp("lit", "flags")` -> regex literal!
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && !shadowed.has(node.expression.text)) {
+      const ctor = node.expression.text;
+      const args = node.arguments ?? [];
+
+      if ((ctor === "Set" || ctor === "Map") && args.length === 1) {
+        const inner = unwrapParens(args[0]!);
+        if (ts.isCallExpression(inner)) {
+          const pipeIr = matchArrayPipeline(
+            inner,
+            sf,
+            source,
+            1,
+            ctor === "Set" ? "toSet" : "toMap",
+            { prefix: `new ${ctor}(`, suffix: ")" },
+          );
+          if (pipeIr) {
+            edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
+            sites++;
+            options.onDiagnostic?.({ filePath, kind: "compiled", site: `ts:fusedNew${ctor}` });
+            return;
+          }
+        }
+      }
+
+      // `new RegExp("^[a-z]+$", "i")` -> /^[a-z]+$/i (stateless validated literal!)
+      if (ctor === "RegExp" && (args.length === 1 || args.length === 2)) {
+        const pat = evalStaticExpr(args[0]!, constEnv, shadowed);
+        const flg = args.length === 2 ? evalStaticExpr(args[1]!, constEnv, shadowed) : { kind: "prim" as const, value: "" };
+        if (pat && pat.kind === "prim" && typeof pat.value === "string" && flg && flg.kind === "prim" && typeof flg.value === "string") {
+          try {
+            const compiled = new RegExp(pat.value, flg.value);
+            edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: compiled.toString() });
+            sites++;
+            options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:staticRegExp" });
+            return;
+          } catch {
+            // Invalid regex syntax -> preserve runtime throw behavior!
+          }
+        }
+      }
+    }
+
+    // 5. Monomorphic object spread scalarization: `{ ...STATIC_OBJ, x: 1 }`
+    if (ts.isObjectLiteralExpression(node) && node.properties.some((p) => ts.isSpreadAssignment(p))) {
+      let hasStaticSpread = false;
+      const expanded: string[] = [];
+      let allOk = true;
+      for (const p of node.properties) {
+        if (ts.isSpreadAssignment(p)) {
+          const sp = evalStaticExpr(p.expression, constEnv, shadowed);
+          if (sp && sp.kind === "obj") {
+            hasStaticSpread = true;
+            for (const [k, v] of sp.props) {
+              expanded.push(`${JSON.stringify(k)}: ${staticConstToLiteral(v)}`);
+            }
+          } else {
+            expanded.push(source.slice(p.getStart(sf), p.getEnd()));
+          }
+        } else {
+          expanded.push(source.slice(p.getStart(sf), p.getEnd()));
+        }
+      }
+      if (hasStaticSpread && allOk) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `({ ${expanded.join(", ")} })` });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:spreadScalarize" });
+        return;
+      }
+    }
+
+    // 6. Static property/element reads from immutable consts & template-literal folding
+    if (
+      (ts.isPropertyAccessExpression(node) ||
+        ts.isElementAccessExpression(node) ||
+        ts.isTemplateExpression(node) ||
+        ts.isBinaryExpression(node)) &&
+      // Do NOT rewrite the LHS of an assignment or callee of a method call
+      !(ts.isCallExpression(node.parent) && node.parent.expression === node) &&
+      !(ts.isBinaryExpression(node.parent) && node.parent.left === node && node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken)
+    ) {
+      const folded = evalStaticExpr(node, constEnv, shadowed);
+      if (folded && folded.kind === "prim") {
+        // Only fold if it actually simplifies (not a plain literal)
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: staticConstToLiteral(folded) });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:constFold" });
+        return;
+      }
+    }
+
+    // Partial template folding: `https://${HOST}/v${VER}/users/${id}` -> `https://api.example.com/v2/users/${id}`
+    if (ts.isTemplateExpression(node)) {
+      let anyFolded = false;
+      let acc = node.head.rawText ?? node.head.text;
+      const parts: string[] = [];
+      for (const sp of node.templateSpans) {
+        const v = evalStaticExpr(sp.expression, constEnv, shadowed);
+        const litRaw = sp.literal.rawText ?? sp.literal.text;
+        if (v && v.kind === "prim") {
+          anyFolded = true;
+          const escaped = String(v.value).replace(/\\/g, "\\\\").replace(/`/g, "\\`").replace(/\$\{/g, "\\${");
+          acc += escaped + litRaw;
+        } else {
+          parts.push(`${acc}${"${"}${source.slice(sp.expression.getStart(sf), sp.expression.getEnd())}${"}"}`);
+          acc = litRaw;
+        }
+      }
+      if (anyFolded) {
+        const replacement = `\`${parts.join("")}${acc}\``;
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:templatePartialFold" });
+        return;
+      }
+    }
 
     const nextShadow =
       ts.isFunctionLike(node) || ts.isBlock(node) ? extendShadowedScope(node, shadowed) : shadowed;
 
     if (ts.isCallExpression(node)) {
-      // 1. Explicit comptime(() => expr)
+      // 7. Explicit comptime(() => expr)
       if (
         ts.isIdentifier(node.expression) &&
         comptimeNames.has(node.expression.text) &&
@@ -549,28 +956,94 @@ export async function transformTsSource(
         return;
       }
 
-      // 2. Multi-stage pure array pipeline fusion (.map/.filter/.reduce/.some/.every/.find)
-      const pipeIr = matchArrayPipeline(node, sf, source);
-      if (pipeIr) {
-        const replacement = emitFusedPipeline(pipeIr, pipelineId++);
-        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement });
-        compiledSites++;
-        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:arrayPipeline" });
-        return; // Don't visit inner calls of the fused pipeline!
+      // 8. Container-fused `Object.fromEntries(xs.filter/map(x => [k, v]))`
+      if (
+        !shadowed.has("Object") &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        ts.isIdentifier(node.expression.expression) &&
+        node.expression.expression.text === "Object" &&
+        node.expression.name.text === "fromEntries" &&
+        node.arguments.length === 1
+      ) {
+        const inner = unwrapParens(node.arguments[0]!);
+        if (ts.isCallExpression(inner)) {
+          const pipeIr = matchArrayPipeline(inner, sf, source, 1, "toObject", {
+            prefix: "Object.fromEntries(",
+            suffix: ")",
+          });
+          if (pipeIr) {
+            edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
+            sites++;
+            options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:fusedFromEntries" });
+            return;
+          }
+        }
       }
 
-      // 3. Static Object.keys/values/entries({ ... }) folding
+      // 9. Static membership specialization:
+      //    `["GET", "POST"].includes(x)`, `STATIC_ROLES.includes(x)`, `new Set(["a", "b"]).has(x)`
+      if (ts.isPropertyAccessExpression(node.expression) && node.arguments.length === 1) {
+        const method = node.expression.name.text;
+        const recv = unwrapParens(node.expression.expression);
+        let staticItems: string[] | null = null;
+
+        if (method === "includes") {
+          staticItems = extractStaticPrimitiveList(recv, constEnv, shadowed);
+        } else if (
+          method === "has" &&
+          ts.isNewExpression(recv) &&
+          ts.isIdentifier(recv.expression) &&
+          recv.expression.text === "Set" &&
+          !shadowed.has("Set") &&
+          recv.arguments?.length === 1
+        ) {
+          staticItems = extractStaticPrimitiveList(recv.arguments[0]!, constEnv, shadowed);
+        }
+
+        if (staticItems) {
+          const targetArg = node.arguments[0]!;
+          const targetSrc = source.slice(targetArg.getStart(sf), targetArg.getEnd());
+          const id = uid++;
+          if (staticItems.length <= 8) {
+            const replacement = emitStaticIncludesUnroll(
+              staticItems,
+              targetSrc,
+              ts.isIdentifier(unwrapParens(targetArg)),
+              id,
+            );
+            edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement });
+          } else {
+            const setVar = `__ak_set${id}`;
+            hoistedDecls.push(`const ${setVar} = new Set([${staticItems.join(", ")}]);`);
+            edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `${setVar}.has(${targetSrc})` });
+          }
+          sites++;
+          options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:staticMembership" });
+          return;
+        }
+      }
+
+      // 10. Multi-stage pure array pipeline fusion (.map/.filter/.flatMap/.reduce/.some/.every/.find/.findIndex/.join)
+      const pipeIr = matchArrayPipeline(node, sf, source, 2);
+      if (pipeIr) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:arrayPipeline" });
+        return;
+      }
+
+      // 11. Static Object.keys/values/entries(...) folding
       if (!shadowed.has("Object")) {
-        const objFold = matchStaticObjectFold(node, sf, source);
+        const objFold = matchStaticObjectFold(node, sf, source, constEnv, shadowed);
         if (objFold !== null) {
           edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: objFold });
-          compiledSites++;
+          sites++;
           options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:objectFold" });
           return;
         }
       }
 
-      // 4. Pure curried factory specialization: makeAdder(10) -> (x) => x + 10
+      // 12. Pure curried factory specialization: makeThreshold(18) -> (x) => x >= 18
       if (
         ts.isIdentifier(node.expression) &&
         !shadowed.has(node.expression.text) &&
@@ -586,8 +1059,61 @@ export async function transformTsSource(
           const specialized = parameterizePureExpr(f.innerFn, sf, source, map);
           edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `(${specialized})` });
           prunableBindings.add(f.name);
-          compiledSites++;
+          sites++;
           options.onDiagnostic?.({ filePath, kind: "compiled", site: `ts:curriedFactory:${f.name}` });
+          return;
+        }
+      }
+
+      // 13. Pure small-function inlining & call-site partial evaluation (strict CBV single-eval guard!)
+      if (
+        ts.isIdentifier(node.expression) &&
+        !shadowed.has(node.expression.text) &&
+        inlinables.has(node.expression.text)
+      ) {
+        const h = inlinables.get(node.expression.text)!;
+        if (node.arguments.length === h.params.length && !node.arguments.some((a) => ts.isSpreadElement(a))) {
+          const map = new Map<string, string>();
+          const tempParams: string[] = [];
+          const tempArgs: string[] = [];
+          const sideEffectPre: string[] = [];
+          const id = uid++;
+
+          for (let i = 0; i < h.params.length; i++) {
+            const pName = h.params[i]!;
+            const arg = node.arguments[i]!;
+            const foldedArg = evalStaticExpr(arg, constEnv, shadowed);
+            const argSrc = foldedArg && foldedArg.kind === "prim"
+              ? staticConstToLiteral(foldedArg)
+              : source.slice(arg.getStart(sf), arg.getEnd());
+            const uses = h.paramUses.get(pName) ?? 0;
+
+            if (uses === 0) {
+              if (!foldedArg && !isStaticallyPureExpr(arg)) sideEffectPre.push(`(${argSrc})`);
+            } else if (uses === 1 || (foldedArg && foldedArg.kind === "prim") || isSimpleIdentOrLiteral(arg)) {
+              map.set(pName, `(${argSrc})`);
+            } else {
+              // Argument is non-trivial & referenced > 1 time -> bind strictly once (CBV soundness!)
+              const tmp = `__ak_p${id}_${i}`;
+              tempParams.push(tmp);
+              tempArgs.push(argSrc);
+              map.set(pName, tmp);
+            }
+          }
+
+          let inlined = parameterizePureExpr(h.bodyExpr, sf, source, map);
+          if (sideEffectPre.length > 0) {
+            inlined = `(${sideEffectPre.join(", ")}, (${inlined}))`;
+          }
+          const replacement =
+            tempParams.length > 0
+              ? `(((${tempParams.join(", ")}) => (${inlined}))(${tempArgs.join(", ")}))`
+              : `(${inlined})`;
+
+          edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement });
+          prunableBindings.add(h.name);
+          sites++;
+          options.onDiagnostic?.({ filePath, kind: "compiled", site: `ts:inline:${h.name}` });
           return;
         }
       }
@@ -598,7 +1124,7 @@ export async function transformTsSource(
 
   visit(sf, new Set());
 
-  // Evaluate explicit comptime(() => ...) calls at build time via @alloykit/core's slice evaluator!
+  // Evaluate explicit comptime(() => ...) calls at build time via @alloykit/core
   for (const c of comptimeCalls) {
     try {
       const thunk = await evaluateExpressionSlice(sf, source, filePath, c.fnArg);
@@ -608,7 +1134,7 @@ export async function transformTsSource(
       const value = (thunk as () => unknown)();
       const serialized = serializeComptimeValue(value);
       edits.push({ start: c.node.getStart(sf), end: c.node.getEnd(), replacement: serialized });
-      compiledSites++;
+      sites++;
       options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:comptime" });
     } catch (err) {
       if (options.onUnsupported === "error") {
@@ -628,14 +1154,54 @@ export async function transformTsSource(
   if (edits.length === 0) return null;
 
   let transformed = applyTextEdits(source, edits);
-  if (comptimeNames.size > 0 || prunableBindings.size > 0) {
+  if (hoistedDecls.length > 0) {
+    // Insert hoisted module-level Sets right after the last import declaration
+    const sf2 = ts.createSourceFile(filePath, transformed, ts.ScriptTarget.Latest, true);
+    let insertPos = 0;
+    for (const stmt of sf2.statements) {
+      if (ts.isImportDeclaration(stmt)) insertPos = stmt.getEnd();
+      else break;
+    }
+    const hoistBlock = `\n${hoistedDecls.join("\n")}\n`;
+    transformed = transformed.slice(0, insertPos) + hoistBlock + transformed.slice(insertPos);
+  }
+
+  // Mark immutable non-exported consts prunable if all reads were folded away
+  for (const name of constEnv.keys()) {
+    prunableBindings.add(name);
+  }
+
+  if (comptimeNames.size > 0 || prunableBindings.size > 0 || constImportedModules.size > 0) {
     transformed = pruneDeadCode(transformed, filePath, {
-      prunableModules: (spec) => spec === "@alloykit/ts",
+      prunableModules: (spec) => spec === "@alloykit/ts" || constImportedModules.has(spec),
       prunableBindings,
     });
   }
 
-  return { code: transformed, compiledSites };
+  return { code: transformed, sites };
+}
+
+/**
+ * Run @alloykit/ts to a bounded fixpoint (up to 3 passes) so optimizations compose:
+ * e.g. comptime / const-fold -> dead-branch elimination -> pipeline fusion & dead-code pruning.
+ */
+export async function transformTsSource(
+  source: string,
+  filePath: string,
+  options: TsTransformOptions = {},
+): Promise<TsTransformResult | null> {
+  let current = source;
+  let totalSites = 0;
+
+  for (let pass = 0; pass < 3; pass++) {
+    const res = await runTsPass(current, filePath, options, pass);
+    if (!res || res.code === current) break;
+    current = res.code;
+    totalSites += res.sites;
+  }
+
+  if (totalSites === 0) return null;
+  return { code: current, compiledSites: totalSites };
 }
 
 /** Built-in default TypeScript optimizer adapter for AlloyKit plugins. */

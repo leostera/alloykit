@@ -1,0 +1,80 @@
+// Soundness of @alloykit/ts fused `xs.filter(p).findIndex(q)` + sparse-array hole skipping:
+//   1. `findIndex` after `filter` MUST return the post-filter index `k`, NOT the raw index `i`.
+//   2. Sparse-array holes MUST be skipped (neither counted in `k` nor passed to `p`/`q`).
+//
+// Code: packages/alloykit-ts/src/ir.ts (emitFusedPipeline findIndex & hole check)
+
+const TRACK_POST_FILTER_INDEX: Bool;
+const SKIP_SPARSE_HOLES: Bool;
+
+// 3-element array: [0]=hole, [1]=rejected_by_filter, [2]=matches_filter_and_q
+// Expected native result of [ , 1, 2 ].filter(x => x > 1).findIndex(x => x == 2) == 0!
+struct State {
+    i: 0..4,
+    k: 0..4,
+    result: -1..4,
+    done: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { i: 0, k: 0, result: -1, done: false }
+    }
+
+    action step(self) -> State {
+        require !self.done;
+        if self.i == 0 {
+            // Index 0 is a sparse hole
+            if SKIP_SPARSE_HOLES {
+                Self { ..self, i: 1 }
+            } else {
+                // Buggy: treats hole as passing/counting
+                Self { ..self, i: 1, k: self.k + 1 }
+            }
+        } else if self.i == 1 {
+            // Index 1 is present but rejected by filter(p)
+            Self { ..self, i: 2 }
+        } else if self.i == 2 {
+            // Index 2 passes filter(p) AND matches findIndex(q)
+            let ret = if TRACK_POST_FILTER_INDEX { self.k } else { self.i };
+            Self { ..self, i: 3, result: ret, done: true }
+        } else {
+            Self { ..self, done: true }
+        }
+    }
+
+    action next(self) -> State { self.step() }
+
+    fn matches_native_find_index(self) -> Bool {
+        !self.done || self.result == 0
+    }
+}
+
+model fixed {
+    const TRACK_POST_FILTER_INDEX = true;
+    const SKIP_SPARSE_HOLES = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::matches_native_find_index];
+    deadlock = false;
+}
+
+model raw_index_bug {
+    const TRACK_POST_FILTER_INDEX = false;
+    const SKIP_SPARSE_HOLES = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::matches_native_find_index];
+    deadlock = false;
+    expect = invariant;
+}
+
+model sparse_hole_bug {
+    const TRACK_POST_FILTER_INDEX = true;
+    const SKIP_SPARSE_HOLES = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::matches_native_find_index];
+    deadlock = false;
+    expect = invariant;
+}

@@ -1,0 +1,59 @@
+// Soundness of @alloykit/ts cross-file immutable const folding:
+//   Exported non-primitive objects/arrays from `./flags.ts` may ONLY be folded across
+//   files when explicitly marked `as const` AND proven read-only in the importer!
+//   Exported mutable objects without `as const` MUST NOT be folded across files.
+//
+// Code: packages/alloykit-ts/src/const-eval.ts (collectExportedConstsFromFile)
+
+const REQUIRE_AS_CONST_AND_READONLY: Bool;
+
+type ExportKind = | PrimitiveConst | AsConstReadOnly | AsConstMutatedInImporter | MutableExport
+type Phase = | Start | Done
+
+struct State {
+    kind: ExportKind,
+    phase: Phase,
+    unsound_fold: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any k: ExportKind {
+            State { kind: k, phase: Start, unsound_fold: false }
+        }
+    }
+
+    action fold(self) -> State {
+        require self.phase == Start;
+        let safe = self.kind == PrimitiveConst || self.kind == AsConstReadOnly;
+        let do_fold = safe || !REQUIRE_AS_CONST_AND_READONLY;
+        Self {
+            ..self,
+            phase: Done,
+            unsound_fold: do_fold && !safe,
+        }
+    }
+
+    action next(self) -> State { self.fold() }
+
+    fn never_fold_mutable_cross_file_export(self) -> Bool {
+        !self.unsound_fold
+    }
+}
+
+model fixed {
+    const REQUIRE_AS_CONST_AND_READONLY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_fold_mutable_cross_file_export];
+    deadlock = false;
+}
+
+model missing_guard_bug {
+    const REQUIRE_AS_CONST_AND_READONLY = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_fold_mutable_cross_file_export];
+    deadlock = false;
+    expect = invariant;
+}

@@ -1,0 +1,71 @@
+// Soundness of @alloykit/ts pure helper inlining under JavaScript call-by-value (CBV):
+//   If parameter `x` is referenced >1 times in the body and the call argument has side effects
+//   (e.g. `clamp(nextVal(), 0, 100)`), binding `x` once via `((__ak_p) => ...)(arg)` evaluates
+//   `arg` strictly once (eval_count == 1). Direct textual substitution would duplicate side effects!
+//
+// Code: packages/alloykit-ts/src/transform.ts (pure small-function inlining)
+
+const BIND_TEMP_ON_MULTI_USE: Bool;
+
+type ArgKind = | SimpleIdent | EffectfulExpr
+type UseCount = | ZeroUses | OneUse | MultiUse
+type Phase = | Start | Done
+
+struct State {
+    arg: ArgKind,
+    uses: UseCount,
+    phase: Phase,
+    eval_count: 0..3,
+}
+
+impl State {
+    action init() -> State {
+        any a: ArgKind {
+            any u: UseCount {
+                State {
+                    arg: a,
+                    uses: u,
+                    phase: Start,
+                    eval_count: 0,
+                }
+            }
+        }
+    }
+
+    action inline_call(self) -> State {
+        require self.phase == Start;
+        if self.uses == ZeroUses {
+            // Preserve side-effecting unused argument via comma operator
+            Self { ..self, phase: Done, eval_count: 1 }
+        } else if self.uses == OneUse || self.arg == SimpleIdent {
+            Self { ..self, phase: Done, eval_count: 1 }
+        } else {
+            // MultiUse + EffectfulExpr: must bind temp to guarantee eval_count == 1!
+            let count = if BIND_TEMP_ON_MULTI_USE { 1 } else { 2 };
+            Self { ..self, phase: Done, eval_count: count }
+        }
+    }
+
+    action next(self) -> State { self.inline_call() }
+
+    fn effectful_arg_evaluated_strictly_once(self) -> Bool {
+        !(self.phase == Done && self.arg == EffectfulExpr) || self.eval_count == 1
+    }
+}
+
+model fixed {
+    const BIND_TEMP_ON_MULTI_USE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::effectful_arg_evaluated_strictly_once];
+    deadlock = false;
+}
+
+model duplicate_eval_bug {
+    const BIND_TEMP_ON_MULTI_USE = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::effectful_arg_evaluated_strictly_once];
+    deadlock = false;
+    expect = invariant;
+}

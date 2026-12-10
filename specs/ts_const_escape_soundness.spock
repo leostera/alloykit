@@ -1,0 +1,80 @@
+// Soundness of @alloykit/ts immutable const lattice & escape/mutation analysis:
+//   A top-level `const obj = { k: 1 }` may ONLY be constant-folded if it is NOT exported,
+//   NOT locally mutated, and NEVER escapes to an opaque callee that could mutate it.
+//
+// Code: packages/alloykit-ts/src/const-eval.ts (collectImmutableConsts, isReadOnlyContainerUse)
+
+const CHECK_ESCAPE_AND_MUTATION: Bool;
+
+type ContainerUse = | ReadOnly | LocalMutated | EscapedToCallee | Exported
+type Phase = | Start | Done
+
+struct State {
+    use_kind: ContainerUse,
+    phase: Phase,
+    folded_stale_value: Bool,
+    folded_safe_const: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any u: ContainerUse {
+            State {
+                use_kind: u,
+                phase: Start,
+                folded_stale_value: false,
+                folded_safe_const: false,
+            }
+        }
+    }
+
+    action analyze(self) -> State {
+        require self.phase == Start;
+        let eligible = self.use_kind == ReadOnly || !CHECK_ESCAPE_AND_MUTATION;
+        if eligible {
+            Self {
+                ..self,
+                phase: Done,
+                folded_stale_value: self.use_kind != ReadOnly,
+                folded_safe_const: self.use_kind == ReadOnly,
+            }
+        } else {
+            Self {
+                ..self,
+                phase: Done,
+                folded_stale_value: false,
+                folded_safe_const: false,
+            }
+        }
+    }
+
+    action next(self) -> State { self.analyze() }
+
+    fn never_fold_mutated_or_escaped_container(self) -> Bool {
+        !self.folded_stale_value
+    }
+
+    fn folds_proven_readonly_container(self) -> Bool {
+        !(self.phase == Done && self.use_kind == ReadOnly) || self.folded_safe_const
+    }
+}
+
+model fixed {
+    const CHECK_ESCAPE_AND_MUTATION = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_fold_mutated_or_escaped_container,
+        State::folds_proven_readonly_container,
+    ];
+    deadlock = false;
+}
+
+model missing_escape_check_bug {
+    const CHECK_ESCAPE_AND_MUTATION = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_fold_mutated_or_escaped_container];
+    deadlock = false;
+    expect = invariant;
+}
