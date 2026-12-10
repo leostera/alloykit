@@ -43,14 +43,17 @@ export interface RouteEntryIR {
   readonly methods: ReadonlyArray<HttpMethod>;
   readonly path: ParsedPath;
   readonly handlers: ReadonlyArray<CompiledHandlerIR>;
+  /** Index into app's `registrationStmts` (-1 if chained directly on `new Hono()`). */
+  readonly stmtIdx?: number;
 }
 
 export interface HonoAppIR {
   readonly varName: string;
   readonly entries: ReadonlyArray<RouteEntryIR>;
-  readonly notFoundHandler?: CompiledHandlerIR;
+  readonly notFoundHandler?: CompiledHandlerIR & { readonly stmtIdx?: number };
   readonly onErrorHandler?: {
     readonly rawFnSource: string;
+    readonly stmtIdx?: number;
   };
 }
 

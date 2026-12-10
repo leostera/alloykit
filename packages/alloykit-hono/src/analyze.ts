@@ -51,11 +51,14 @@ export interface HonoImportInfo {
   readonly honoClassNames: Set<string>;
 }
 
-export function collectHonoImports(sf: ts.SourceFile): HonoImportInfo {
+export function collectHonoImports(
+  sf: ts.SourceFile,
+  isHonoSpec: (spec: string) => boolean = isHonoModuleSpecifier,
+): HonoImportInfo {
   const honoClassNames = new Set<string>();
   for (const stmt of sf.statements) {
     if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
-    if (!isHonoModuleSpecifier(stmt.moduleSpecifier.text)) continue;
+    if (!isHonoSpec(stmt.moduleSpecifier.text)) continue;
     const clause = stmt.importClause;
     if (!clause || clause.isTypeOnly) continue;
     if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
@@ -215,8 +218,8 @@ export function analyzeHandler(
           return;
         }
         if (method === "notFound" && args.length === 0) {
-          localUsed.add("notFound");
-          edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `${rt.notFound}()` });
+          // May invoke app's custom app.notFound(...) handler -> use _HonoCtx!
+          canScalarize = false;
           return;
         }
 
@@ -382,12 +385,14 @@ export function analyzeHandler(
 }
 
 export interface AnalyzedHonoApp {
+  readonly id: string;
   readonly ir: HonoAppIR;
   readonly declStmt: ts.VariableStatement;
   readonly declInit: ts.Expression;
   readonly registrationStmts: ReadonlyArray<ts.Statement>;
   readonly usedRuntime: Set<keyof HonoRuntimeRefs>;
   readonly isSubAppOnly: boolean;
+  readonly isTopLevel: boolean;
 }
 
 /**
@@ -423,7 +428,39 @@ export function analyzeHonoModule(
   source: string,
   imports: HonoImportInfo,
   rt: HonoRuntimeRefs,
-): Map<string, AnalyzedHonoApp> {
+): AnalyzedHonoApp[] {
+  const results: AnalyzedHonoApp[] = [];
+  let appCounter = 0;
+
+  const analyzeStmtList = (stmts: ts.NodeArray<ts.Statement>, isTopLevel: boolean): void => {
+    const localApps = analyzeScopeStatements(stmts, isTopLevel, sf, source, imports, rt, () => appCounter++);
+    for (const a of localApps) results.push(a);
+
+    const visitBlocks = (n: ts.Node): void => {
+      if (ts.isBlock(n)) {
+        analyzeStmtList(n.statements, false);
+        return;
+      }
+      ts.forEachChild(n, visitBlocks);
+    };
+    for (const stmt of stmts) {
+      ts.forEachChild(stmt, visitBlocks);
+    }
+  };
+
+  analyzeStmtList(sf.statements, true);
+  return results;
+}
+
+function analyzeScopeStatements(
+  stmts: ts.NodeArray<ts.Statement>,
+  isTopLevel: boolean,
+  sf: ts.SourceFile,
+  source: string,
+  imports: HonoImportInfo,
+  rt: HonoRuntimeRefs,
+  nextId: () => number,
+): AnalyzedHonoApp[] {
   const apps = new Map<
     string,
     {
@@ -432,8 +469,8 @@ export function analyzeHonoModule(
       declStmt: ts.VariableStatement;
       declInit: ts.Expression;
       entries: RouteEntryIR[];
-      notFoundHandler?: CompiledHandlerIR;
-      onErrorHandler?: { rawFnSource: string };
+      notFoundHandler?: CompiledHandlerIR & { stmtIdx?: number };
+      onErrorHandler?: { rawFnSource: string; stmtIdx?: number };
       registrationStmts: ts.Statement[];
       usedRuntime: Set<keyof HonoRuntimeRefs>;
       mountedIntoParent: boolean;
@@ -445,6 +482,8 @@ export function analyzeHonoModule(
   const applyCall = (
     app: NonNullable<ReturnType<typeof apps.get>>,
     call: ts.CallExpression,
+    chainedPathRef: { current: string | null },
+    stmtIdx: number,
   ): void => {
     if (!ts.isPropertyAccessExpression(call.expression)) {
       app.unsupportedReason = "Non-member Hono call";
@@ -479,9 +518,10 @@ export function analyzeHonoModule(
       let handlerArgs: ts.Expression[];
       if (firstStr !== null) {
         rawPath = joinHonoPaths(app.basePath, firstStr);
+        chainedPathRef.current = rawPath;
         handlerArgs = Array.from(args.slice(1));
       } else {
-        rawPath = joinHonoPaths(app.basePath, "*");
+        rawPath = chainedPathRef.current ?? joinHonoPaths(app.basePath, "/");
         handlerArgs = Array.from(args);
       }
       if (handlerArgs.length === 0) {
@@ -489,8 +529,14 @@ export function analyzeHonoModule(
         return;
       }
       const parsed = parseHonoPath(rawPath);
-      const handlers = handlerArgs.map((h) => analyzeHandler(h, sf, source, rt, app.usedRuntime));
-      app.entries.push({ kind: "route", methods: [mappedMethod], path: parsed, handlers });
+      const handlers = handlerArgs.map((h) => {
+        const srcText = source.slice(h.getStart(sf), h.getEnd());
+        if (/\.parseBody\s*\(|\.valid\s*\(|\.addValidatedData\s*\(/.test(srcText)) {
+          throw new AlloyHonoUnsupportedError("Handler uses parseBody/valid (falls back to native Hono)");
+        }
+        return analyzeHandler(h, sf, source, rt, app.usedRuntime);
+      });
+      app.entries.push({ kind: "route", methods: [mappedMethod], path: parsed, handlers, stmtIdx });
       return;
     }
 
@@ -535,7 +581,7 @@ export function analyzeHonoModule(
       }
       const parsed = parseHonoPath(joinHonoPaths(app.basePath, pStr));
       const handlers = Array.from(args.slice(2)).map((h) => analyzeHandler(h, sf, source, rt, app.usedRuntime));
-      app.entries.push({ kind: "route", methods, path: parsed, handlers });
+      app.entries.push({ kind: "route", methods, path: parsed, handlers, stmtIdx });
       return;
     }
 
@@ -564,20 +610,20 @@ export function analyzeHonoModule(
         ...analyzeHandler(h, sf, source, rt, app.usedRuntime),
         needsFullCtx: true,
       }));
-      app.entries.push({ kind: "middleware", methods: ["ALL"], path: parsed, handlers });
+      app.entries.push({ kind: "middleware", methods: ["ALL"], path: parsed, handlers, stmtIdx });
       return;
     }
 
     // app.notFound(handler)
     if (method === "notFound" && args.length === 1) {
-      app.notFoundHandler = analyzeHandler(args[0]!, sf, source, rt, app.usedRuntime);
+      app.notFoundHandler = { ...analyzeHandler(args[0]!, sf, source, rt, app.usedRuntime), stmtIdx };
       return;
     }
 
     // app.onError(handler)
     if (method === "onError" && args.length === 1) {
       const u = unwrapParens(args[0]!);
-      app.onErrorHandler = { rawFnSource: source.slice(u.getStart(sf), u.getEnd()) };
+      app.onErrorHandler = { rawFnSource: source.slice(u.getStart(sf), u.getEnd()), stmtIdx };
       return;
     }
 
@@ -590,14 +636,14 @@ export function analyzeHonoModule(
         return;
       }
       const sub = apps.get(subId.text);
-      if (!sub || sub.unsupportedReason) {
-        app.unsupportedReason = `Sub-app ${subId.text} is not statically analyzable`;
+      if (!sub || sub.unsupportedReason || sub.onErrorHandler || sub.notFoundHandler) {
+        app.unsupportedReason = `Sub-app ${subId.text} requires native Hono routing`;
         return;
       }
       const fullPrefix = joinHonoPaths(app.basePath, pfx);
       for (const e of sub.entries) {
         const joined = parseHonoPath(joinHonoPaths(fullPrefix, e.path.raw));
-        app.entries.push({ ...e, path: joined });
+        app.entries.push({ ...e, path: joined, stmtIdx });
       }
       for (const r of sub.usedRuntime) app.usedRuntime.add(r);
       sub.mountedIntoParent = true;
@@ -607,8 +653,8 @@ export function analyzeHonoModule(
     app.unsupportedReason = `Unsupported Hono method .${method}()`;
   };
 
-  // Pass 1: collect top-level `const app = new Hono()...` and top-level `app.get(...)` statements
-  for (const stmt of sf.statements) {
+  // Pass 1: collect `const app = new Hono()...` and `app.get(...)` statements in this scope
+  for (const stmt of stmts) {
     if (ts.isVariableStatement(stmt) && stmt.declarationList.declarations.length === 1) {
       const decl = stmt.declarationList.declarations[0]!;
       if (ts.isIdentifier(decl.name) && decl.initializer) {
@@ -630,9 +676,10 @@ export function analyzeHonoModule(
               optsArgs && optsArgs.length > 0 ? "Custom new Hono(options) falls back to native Hono" : undefined,
           };
           if (!appState.unsupportedReason) {
+            const chainedPathRef = { current: null as string | null };
             try {
               for (const c of chain.calls) {
-                applyCall(appState, c);
+                applyCall(appState, c, chainedPathRef, -1);
                 if (appState.unsupportedReason) break;
               }
             } catch (err) {
@@ -657,9 +704,11 @@ export function analyzeHonoModule(
         const appState = apps.get(cur.text);
         if (appState && !appState.unsupportedReason) {
           calls.reverse();
+          const chainedPathRef = { current: null as string | null };
+          const curStmtIdx = appState.registrationStmts.length;
           try {
             for (const c of calls) {
-              applyCall(appState, c);
+              applyCall(appState, c, chainedPathRef, curStmtIdx);
               if (appState.unsupportedReason) break;
             }
             if (!appState.unsupportedReason) {
@@ -673,48 +722,79 @@ export function analyzeHonoModule(
     }
   }
 
-  // Pass 2: Escape analysis — verify every remaining reference to `app` is safe
-  // (export default app, export { app }, app.fetch, app.request, or mounted in parent app.route())
-  const regStmtSet = new Set<ts.Statement>();
-  for (const app of apps.values()) {
-    regStmtSet.add(app.declStmt);
-    for (const s of app.registrationStmts) regStmtSet.add(s);
-  }
-
-  for (const stmt of sf.statements) {
-    if (regStmtSet.has(stmt)) continue;
-
-    // export default app;
-    if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && ts.isIdentifier(unwrapParens(stmt.expression))) {
-      continue;
+  // Pass 2: Fixpoint escape analysis — if an outer app falls back to native Hono,
+  // any sub-app passed to its .route() MUST also fall back (native Hono reads subApp.routes!).
+  let escapeChanged = true;
+  while (escapeChanged) {
+    escapeChanged = false;
+    const regStmtSet = new Set<ts.Statement>();
+    for (const app of apps.values()) {
+      if (app.unsupportedReason) continue;
+      regStmtSet.add(app.declStmt);
+      for (const s of app.registrationStmts) regStmtSet.add(s);
     }
-    // export { app };
-    if (ts.isExportDeclaration(stmt)) continue;
 
-    const checkEscape = (n: ts.Node): void => {
-      if (ts.isTypeNode(n)) return;
-      if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression)) {
-        const app = apps.get(n.expression.text);
-        if (app && (n.name.text === "fetch" || n.name.text === "request")) {
-          return; // Safe! Compiled app exposes .fetch and .request
-        }
+    for (const stmt of stmts) {
+      if (regStmtSet.has(stmt)) continue;
+
+      if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && ts.isIdentifier(unwrapParens(stmt.expression))) {
+        continue;
       }
-      if (ts.isIdentifier(n) && isValueIdentifierReference(n)) {
-        const app = apps.get(n.text);
-        if (app) {
-          app.escaped = true;
-          app.unsupportedReason = `Hono app ${n.text} escapes to dynamic expression`;
-        }
+      if (ts.isExportDeclaration(stmt)) continue;
+      if (!isTopLevel && ts.isReturnStatement(stmt) && stmt.expression && ts.isIdentifier(unwrapParens(stmt.expression))) {
+        continue;
       }
-      ts.forEachChild(n, checkEscape);
-    };
-    checkEscape(stmt);
+
+      const checkEscape = (n: ts.Node): void => {
+        if (ts.isTypeNode(n)) return;
+        if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression)) {
+          const app = apps.get(n.expression.text);
+          if (app && !app.unsupportedReason && (n.name.text === "fetch" || n.name.text === "request")) {
+            return;
+          }
+        }
+        if (ts.isIdentifier(n) && isValueIdentifierReference(n)) {
+          const app = apps.get(n.text);
+          if (app && !app.unsupportedReason) {
+            app.escaped = true;
+            app.unsupportedReason = `Hono app ${n.text} escapes to dynamic expression`;
+            escapeChanged = true;
+          }
+        }
+        ts.forEachChild(n, checkEscape);
+      };
+      checkEscape(stmt);
+    }
   }
 
-  const out = new Map<string, AnalyzedHonoApp>();
-  for (const [name, app] of apps) {
+  for (const app of apps.values()) {
+    const flags = app.declStmt.declarationList.flags;
+    const isConst = (flags & ts.NodeFlags.Const) !== 0;
+    if (!isConst) {
+      let reassigned = false;
+      const checkAssign = (n: ts.Node): void => {
+        if (
+          ts.isBinaryExpression(n) &&
+          n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isIdentifier(n.left) &&
+          n.left.text === app.varName
+        ) {
+          reassigned = true;
+        }
+        ts.forEachChild(n, checkAssign);
+      };
+      for (const s of stmts) {
+        if (s !== app.declStmt) checkAssign(s);
+      }
+      if (reassigned) app.unsupportedReason = `Hono app ${app.varName} is reassigned`;
+    }
+  }
+
+  const out: AnalyzedHonoApp[] = [];
+  for (const [, app] of apps) {
     if (app.unsupportedReason) continue;
-    out.set(name, {
+    out.push({
+      id: `${app.varName}_${nextId()}`,
       ir: {
         varName: app.varName,
         entries: app.entries,
@@ -726,6 +806,7 @@ export function analyzeHonoModule(
       registrationStmts: app.registrationStmts,
       usedRuntime: app.usedRuntime,
       isSubAppOnly: app.mountedIntoParent,
+      isTopLevel,
     });
   }
   return out;

@@ -10,6 +10,7 @@ import { AlloyHonoUnsupportedError } from "./ir.js";
 
 export interface HonoTransformOptions {
   readonly runtimeModule?: string;
+  readonly isHonoModule?: (specifier: string) => boolean;
   readonly onUnsupported?: "fallback" | "warn" | "error";
   readonly onDiagnostic?: (diag: {
     readonly filePath: string;
@@ -35,6 +36,7 @@ const RUNTIME_REF_MAP: HonoRuntimeRefs = {
   redirect: "__ak_h_redirect",
   notFound: "__ak_h_notFound",
   onError: "__ak_h_onError",
+  toError: "__ak_h_toError",
   head: "__ak_h_head",
   HonoCtx: "__ak_h_Ctx",
   makeApp: "__ak_h_makeApp",
@@ -51,6 +53,7 @@ const RUNTIME_EXPORT_NAME: Record<keyof HonoRuntimeRefs, string> = {
   redirect: "_redirect",
   notFound: "_notFound",
   onError: "_onError",
+  toError: "_toError",
   head: "_head",
   HonoCtx: "_HonoCtx",
   makeApp: "_makeApp",
@@ -61,18 +64,34 @@ export function transformHonoSource(
   filePath: string,
   options: HonoTransformOptions = {},
 ): HonoTransformResult | null {
-  if (!source.includes("hono")) return null;
+  const matchSpec = options.isHonoModule
+    ? (s: string) => isHonoModuleSpecifier(s) || options.isHonoModule!(s)
+    : isHonoModuleSpecifier;
+
+  if (!source.includes("hono") && !source.includes("Hono")) return null;
 
   const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true);
-  const imports = collectHonoImports(sf);
+  const imports = collectHonoImports(sf, matchSpec);
   if (imports.honoClassNames.size === 0) return null;
 
   const analyzed = analyzeHonoModule(sf, source, imports, RUNTIME_REF_MAP);
-  if (analyzed.size === 0) {
+  if (analyzed.length === 0) {
     if (options.onUnsupported === "error") {
       throw new AlloyHonoUnsupportedError(`No statically compilable Hono app found in ${filePath}`);
     }
     return null;
+  }
+
+  const sortedApps = [...analyzed].sort((a, b) => a.declStmt.getStart(sf) - b.declStmt.getStart(sf));
+  const accepted: typeof sortedApps = [];
+  for (const app of sortedApps) {
+    const start = app.declStmt.getStart(sf);
+    const end = app.declStmt.getEnd();
+    const insidePrior = accepted.some((p) => {
+      if (start >= p.declInit.getStart(sf) && end <= p.declInit.getEnd()) return true;
+      return p.registrationStmts.some((rs) => start >= rs.getStart(sf) && end <= rs.getEnd());
+    });
+    if (!insidePrior) accepted.push(app);
   }
 
   const edits: TextEdit[] = [];
@@ -81,33 +100,70 @@ export function transformHonoSource(
   const prunableBindings = new Set<string>();
   let compiledApps = 0;
 
-  for (const [name, app] of analyzed) {
-    // Sub-apps mounted into a parent app are inlined; still emit a compiled app in case exported,
-    // or prune cleanly if non-exported and unreferenced!
-    const fnName = `__ak_hono_fetch_${name}`;
+  for (const app of accepted) {
+    const fnName = `__ak_hono_fetch_${app.id}`;
     const emitted = emitHonoFetch(app.ir, fnName, RUNTIME_REF_MAP);
 
     for (const r of app.usedRuntime) allUsedRuntime.add(r);
     for (const r of emitted.usedRuntime) allUsedRuntime.add(r);
 
-    helperDecls.push(emitted.fetchFnDecl);
-    edits.push({
-      start: app.declInit.getStart(sf),
-      end: app.declInit.getEnd(),
-      replacement: `${RUNTIME_REF_MAP.makeApp}(${fnName})`,
-    });
-    for (const regStmt of app.registrationStmts) {
+    const declInits: string[] = [];
+    const byStmtIdx = new Map<number, string[]>();
+    for (const fv of emitted.factoryVars) {
+      if (fv.stmtIdx < 0) {
+        declInits.push(`${fv.varName} = ${fv.exprSrc};`);
+      } else {
+        let list = byStmtIdx.get(fv.stmtIdx);
+        if (!list) {
+          list = [];
+          byStmtIdx.set(fv.stmtIdx, list);
+        }
+        list.push(`${fv.varName} = ${fv.exprSrc};`);
+      }
+    }
+
+    if (emitted.factoryVars.length > 0) {
+      const letDecl = `let ${emitted.factoryVars.map((f) => f.varName).join(", ")};\n`;
+      edits.push({
+        start: app.declStmt.getStart(sf),
+        end: app.declStmt.getStart(sf),
+        replacement: letDecl,
+      });
+      const initPrefix = declInits.length > 0 ? `${declInits.join("\n")}\n` : "";
+      edits.push({
+        start: app.declInit.getStart(sf),
+        end: app.declInit.getEnd(),
+        replacement: `(() => {\n${initPrefix}${emitted.fetchFnDecl}\nreturn ${RUNTIME_REF_MAP.makeApp}(${fnName});\n})()`,
+      });
+    } else if (app.isTopLevel) {
+      helperDecls.push(emitted.fetchFnDecl);
+      edits.push({
+        start: app.declInit.getStart(sf),
+        end: app.declInit.getEnd(),
+        replacement: `${RUNTIME_REF_MAP.makeApp}(${fnName})`,
+      });
+    } else {
+      edits.push({
+        start: app.declInit.getStart(sf),
+        end: app.declInit.getEnd(),
+        replacement: `${RUNTIME_REF_MAP.makeApp}((${emitted.fetchFnDecl}))`,
+      });
+    }
+
+    for (let idx = 0; idx < app.registrationStmts.length; idx++) {
+      const regStmt = app.registrationStmts[idx]!;
+      const assigns = byStmtIdx.get(idx);
       edits.push({
         start: regStmt.getFullStart(),
         end: regStmt.getEnd(),
-        replacement: "",
+        replacement: assigns && assigns.length > 0 ? `\n${assigns.join("\n")}` : "",
       });
     }
-    if (app.isSubAppOnly) {
-      prunableBindings.add(name);
+    if (app.isSubAppOnly && app.isTopLevel) {
+      prunableBindings.add(app.ir.varName);
     }
     compiledApps++;
-    options.onDiagnostic?.({ filePath, kind: "compiled", site: `Hono:${name}` });
+    options.onDiagnostic?.({ filePath, kind: "compiled", site: `Hono:${app.ir.varName}` });
   }
 
   let transformed = applyTextEdits(source, edits);
@@ -124,7 +180,7 @@ export function transformHonoSource(
 
   // Prune dead `import { Hono } from "hono"` and any inlined private sub-apps!
   transformed = pruneDeadCode(transformed, filePath, {
-    prunableModules: isHonoModuleSpecifier,
+    prunableModules: matchSpec,
     prunableBindings,
   });
 

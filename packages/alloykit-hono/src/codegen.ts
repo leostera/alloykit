@@ -17,6 +17,7 @@ export interface HonoRuntimeRefs {
   readonly redirect: string;
   readonly notFound: string;
   readonly onError: string;
+  readonly toError: string;
   readonly head: string;
   readonly HonoCtx: string;
   readonly makeApp: string;
@@ -25,6 +26,7 @@ export interface HonoRuntimeRefs {
 export interface EmitHonoResult {
   readonly fetchFnDecl: string;
   readonly fetchFnName: string;
+  readonly factoryVars: ReadonlyArray<{ readonly varName: string; readonly exprSrc: string; readonly stmtIdx: number }>;
   readonly usedRuntime: ReadonlySet<keyof HonoRuntimeRefs>;
 }
 
@@ -108,8 +110,9 @@ function emitPathMatcher(
       const nextSlashCheck = `${pathVar}.indexOf("/", ${startOff}) === -1 && ${pathVar}.length > ${startOff}`;
       if (seg.regex) {
         const re = `/^(?:${seg.regex})$/`;
+        const regexSlashCheck = `${pathVar}.indexOf("/", ${startOff}) === -1 && ${pathVar}.length >= ${startOff}`;
         return {
-          cond: `${pathVar}.startsWith(${JSON.stringify(leadingStatic + "/")}) && ${nextSlashCheck} && ${re}.test(${pathVar}.slice(${startOff}))`,
+          cond: `${pathVar}.startsWith(${JSON.stringify(leadingStatic + "/")}) && ${regexSlashCheck} && ${re}.test(${pathVar}.slice(${startOff}))`,
           setup: `const ${pVar} = ${decFn}(${pathVar}.slice(${startOff}));`,
           paramVars,
         };
@@ -137,8 +140,8 @@ function emitPathMatcher(
     } else {
       const pat = seg.regex ? seg.regex.replace(/\//g, "\\/") : "[^\\/]+";
       reStr += `\\/(${pat})`;
-      const pVar = `${idxPrefix}_p_${seg.name}`;
-      paramVars.set(seg.name, pVar);
+      const pVar = `${idxPrefix}_p_${grp}`;
+      if (!paramVars.has(seg.name)) paramVars.set(seg.name, pVar);
       setupLines.push(`const ${pVar} = ${decFn}(${idxPrefix}_m[${grp++}]);`);
     }
   }
@@ -191,17 +194,42 @@ export function emitHonoFetch(
   const used = new Set<keyof HonoRuntimeRefs>(["path", "makeApp", "head"]);
   const middlewares = app.entries.filter((e) => e.kind === "middleware");
   const routes = app.entries.filter((e) => e.kind === "route");
-  const hasAnyMiddleware = middlewares.length > 0;
+  // Check if any two routes overlap or any route handler takes (c, next) / non-scalarizable multi-step
+  const hasChainedRoutes =
+    routes.some((r) => r.handlers.length > 1 || r.handlers.some((h) => h.needsFullCtx)) ||
+    (() => {
+      const seen = new Set<string>();
+      for (const r of routes) {
+        for (const m of r.methods) {
+          const k = `${m}:${r.path.raw}`;
+          if (seen.has(k)) return true;
+          seen.add(k);
+        }
+      }
+      return false;
+    })();
+  const hasAnyMiddleware = middlewares.length > 0 || hasChainedRoutes || app.onErrorHandler !== undefined || app.notFoundHandler !== undefined;
   const hasCustomOnError = app.onErrorHandler !== undefined;
   const hasCustomNotFound = app.notFoundHandler !== undefined;
 
   if (!hasCustomOnError) used.add("onError");
   if (!hasCustomNotFound) used.add("notFound");
 
+  const factoryVars: Array<{ readonly varName: string; readonly exprSrc: string; readonly stmtIdx: number }> = [];
+  let fnIdx = 0;
+  const hoistFn = (src: string, stmtIdx: number): string => {
+    const v = `${fnName}_h${fnIdx++}`;
+    factoryVars.push({ varName: v, exprSrc: src, stmtIdx });
+    return v;
+  };
+  const hoistedOnError = app.onErrorHandler ? hoistFn(app.onErrorHandler.rawFnSource, app.onErrorHandler.stmtIdx ?? -1) : undefined;
+  const hoistedNotFound = app.notFoundHandler ? hoistFn(app.notFoundHandler.rawFnSource, app.notFoundHandler.stmtIdx ?? -1) : undefined;
+
   const errorCall = (errVar: string): string => {
     if (hasCustomOnError) {
       used.add("HonoCtx");
-      return `(${app.onErrorHandler!.rawFnSource})(${errVar}, new ${rt.HonoCtx}(__ak_req, __ak_path, {}, __ak_env, __ak_ctx))`;
+      used.add("toError");
+      return `(() => { const __ak_e2 = ${rt.toError}(${errVar}); const __ak_ec = new ${rt.HonoCtx}(__ak_req, __ak_path, {}, __ak_env, __ak_ctx); __ak_ec.error = __ak_e2; return (${hoistedOnError!})(__ak_e2, __ak_ec); })()`;
     }
     return `${rt.onError}(${errVar})`;
   };
@@ -215,7 +243,7 @@ ${nf.scalarBodyJs}
 })()`;
       }
       used.add("HonoCtx");
-      return `(${nf.rawFnSource})(new ${rt.HonoCtx}(__ak_req, __ak_path, {}, __ak_env, __ak_ctx))`;
+      return `(${hoistedNotFound!})(new ${rt.HonoCtx}(__ak_req, __ak_path, {}, __ak_env, __ak_ctx))`;
     }
     return `${rt.notFound}()`;
   };
@@ -341,11 +369,12 @@ ${nf.scalarBodyJs}
     lines.push(`  }`);
     lines.push(`}`);
 
-    return { fetchFnDecl: lines.join("\n"), fetchFnName: fnName, usedRuntime: used };
+    return { fetchFnDecl: lines.join("\n"), fetchFnName: fnName, factoryVars, usedRuntime: used };
   }
 
   // ── GENERAL PATH (with Middleware onion dispatch — still 100% zero Hono router!) ──
   used.add("HonoCtx");
+  if (hasCustomOnError) used.add("toError");
   const lines: string[] = [];
   lines.push(`function ${fnName}(__ak_req, __ak_env, __ak_ctx) {`);
   lines.push(`  const __ak_url = __ak_req.url;`);
@@ -353,8 +382,7 @@ ${nf.scalarBodyJs}
   lines.push(`  const __ak_method = __ak_req.method;`);
   lines.push(`  const __ak_isHead = __ak_method === "HEAD";`);
   lines.push(`  const __ak_chain = [];`);
-  lines.push(`  const __ak_params = {};`);
-  lines.push(`  let __ak_matchedRoute = false;`);
+  lines.push(`  let __ak_reachedEnd = false;`);
   lines.push(`  try {`);
 
   let matchIdx = 0;
@@ -365,72 +393,82 @@ ${nf.scalarBodyJs}
     const matcher = emitPathMatcher(entry.path, "__ak_path", rt.dec, id);
     if (matcher.declVar) lines.push(`    let ${matcher.declVar};`);
     const baseCond = mCond === "true" ? matcher.cond : matcher.cond === "true" ? mCond : `(${mCond}) && (${matcher.cond})`;
-    const fullCond = entry.kind === "route" ? `!__ak_matchedRoute && (${baseCond})` : baseCond;
 
-    lines.push(`    if (${fullCond}) {`);
+    lines.push(`    if (${baseCond}) {`);
     if (matcher.setup) {
       for (const sl of matcher.setup.split("\n")) lines.push(`      ${sl}`);
     }
-    for (const [k, v] of matcher.paramVars) {
-      lines.push(`      __ak_params[${JSON.stringify(k)}] = ${v};`);
-    }
+    const entryParams = buildParamsObject(matcher.paramVars);
     for (const h of entry.handlers) {
-      lines.push(`      __ak_chain.push(${h.rawFnSource});`);
-    }
-    if (entry.kind === "route") {
-      lines.push(`      __ak_matchedRoute = true;`);
+      const hRef = hoistFn(h.rawFnSource, entry.stmtIdx ?? -1);
+      lines.push(`      __ak_chain.push([${hRef}, ${entryParams}]);`);
     }
     lines.push(`    }`);
   }
 
-  lines.push(`    const __ak_c = new ${rt.HonoCtx}(__ak_req, __ak_path, __ak_params, __ak_env, __ak_ctx);`);
+  const nfArg = hasCustomNotFound ? `, ${hoistedNotFound!}` : "";
+  lines.push(`    const __ak_c = new ${rt.HonoCtx}(__ak_req, __ak_path, {}, __ak_env, __ak_ctx${nfArg});`);
+  lines.push(`    const __ak_handleErr = (__ak_e) => {`);
+  lines.push(`      const __ak_errObj = ${hasCustomOnError ? `${rt.toError}(__ak_e)` : "__ak_e"};`);
+  lines.push(`      if (__ak_errObj instanceof Error) __ak_c.error = __ak_errObj;`);
+  lines.push(`      const __ak_er = ${hasCustomOnError ? `(${hoistedOnError!})(__ak_errObj, __ak_c)` : `${rt.onError}(__ak_e)`};`);
+  lines.push(`      if (__ak_er && typeof __ak_er.then === "function") return __ak_er.then((r) => { if (r instanceof Response) __ak_c.res = r; });`);
+  lines.push(`      if (__ak_er instanceof Response) __ak_c.res = __ak_er;`);
+  lines.push(`      return Promise.resolve();`);
+  lines.push(`    };`);
+  lines.push(`    const __ak_runNotFound = () => {`);
+  if (hasCustomNotFound) {
+    lines.push(`      let __ak_nfr;`);
+    lines.push(`      try { __ak_nfr = (${hoistedNotFound!})(__ak_c); } catch (__ak_e) { return __ak_handleErr(__ak_e); }`);
+    lines.push(`      if (__ak_nfr && typeof __ak_nfr.then === "function") return __ak_nfr.then((r) => { if (r instanceof Response) __ak_c.res = r; }, __ak_handleErr);`);
+    lines.push(`      if (__ak_nfr instanceof Response) __ak_c.res = __ak_nfr;`);
+    lines.push(`      return Promise.resolve();`);
+  } else {
+    lines.push(`      __ak_c.res = ${rt.notFound}();`);
+    lines.push(`      return Promise.resolve();`);
+  }
+  lines.push(`    };`);
   lines.push(`    const __ak_dispatch = (i) => {`);
   lines.push(`      if (i >= __ak_chain.length) {`);
-  lines.push(`        if (!__ak_matchedRoute) {`);
-  if (hasCustomNotFound) {
-    lines.push(`          const __ak_nfr = (${app.notFoundHandler!.rawFnSource})(__ak_c);`);
-    lines.push(`          if (__ak_nfr && typeof __ak_nfr.then === "function") return __ak_nfr.then((r) => { if (r instanceof Response) __ak_c.res = r; });`);
-    lines.push(`          if (__ak_nfr instanceof Response) __ak_c.res = __ak_nfr;`);
-  } else {
-    lines.push(`          __ak_c.res = ${rt.notFound}();`);
-  }
-  lines.push(`        }`);
-  lines.push(`        return Promise.resolve();`);
+  lines.push(`        __ak_reachedEnd = true;`);
+  lines.push(`        return __ak_c.finalized ? Promise.resolve() : __ak_runNotFound();`);
   lines.push(`      }`);
-  lines.push(`      const __ak_fn = __ak_chain[i];`);
+  lines.push(`      const [__ak_fn, __ak_ep] = __ak_chain[i];`);
+  lines.push(`      const __ak_prevP = __ak_c._params;`);
+  lines.push(`      __ak_c._params = __ak_ep;`);
   lines.push(`      let __ak_called = false;`);
   lines.push(`      const __ak_next = () => {`);
   lines.push(`        if (__ak_called) return Promise.reject(new Error("next() called multiple times"));`);
   lines.push(`        __ak_called = true;`);
   lines.push(`        return __ak_dispatch(i + 1);`);
   lines.push(`      };`);
-  lines.push(`      const __ak_handleErr = (__ak_e) => {`);
-  lines.push(`        const __ak_er = ${hasCustomOnError ? `(${app.onErrorHandler!.rawFnSource})(__ak_e, __ak_c)` : `${rt.onError}(__ak_e)`};`);
-  lines.push(`        if (__ak_er && typeof __ak_er.then === "function") return __ak_er.then((r) => { if (r instanceof Response) __ak_c.res = r; });`);
-  lines.push(`        if (__ak_er instanceof Response) __ak_c.res = __ak_er;`);
-  lines.push(`        return Promise.resolve();`);
-  lines.push(`      };`);
   lines.push(`      let __ak_out;`);
-  lines.push(`      try { __ak_out = __ak_fn(__ak_c, __ak_next); } catch (__ak_e) { return __ak_handleErr(__ak_e); }`);
+  lines.push(`      try { __ak_out = __ak_fn(__ak_c, __ak_next); } catch (__ak_e) { __ak_c._params = __ak_prevP; return __ak_handleErr(__ak_e); }`);
   lines.push(`      if (__ak_out && typeof __ak_out.then === "function") {`);
-  lines.push(`        return __ak_out.then((r) => { if (r instanceof Response) __ak_c.res = r; }, __ak_handleErr);`);
+  lines.push(`        return __ak_out.then((r) => { __ak_c._params = __ak_prevP; if (r instanceof Response && !__ak_c.finalized) __ak_c.res = r; }, (e) => { __ak_c._params = __ak_prevP; return __ak_handleErr(e); });`);
   lines.push(`      }`);
-  lines.push(`      if (__ak_out instanceof Response) __ak_c.res = __ak_out;`);
+  lines.push(`      __ak_c._params = __ak_prevP;`);
+  lines.push(`      if (__ak_out instanceof Response && !__ak_c.finalized) __ak_c.res = __ak_out;`);
   lines.push(`      return Promise.resolve();`);
   lines.push(`    };`);
   lines.push(`    return __ak_dispatch(0).then(() => {`);
+  lines.push(`      if (!__ak_c.finalized) {`);
+  lines.push(`        if (!__ak_reachedEnd && __ak_chain.length > 1) {`);
+  lines.push(`          return __ak_handleErr(new Error("Context is not finalized. Did you forget to return a Response object or await next()?")).then(() => (__ak_isHead ? ${rt.head}(__ak_c.res) : __ak_c.res));`);
+  lines.push(`        }`);
+  lines.push(`        return __ak_runNotFound().then(() => (__ak_isHead ? ${rt.head}(__ak_c.res) : __ak_c.res));`);
+  lines.push(`      }`);
   lines.push(`      const __ak_res = __ak_c.res;`);
   lines.push(`      return __ak_isHead ? ${rt.head}(__ak_res) : __ak_res;`);
   lines.push(`    }).catch((__ak_err) => {`);
-  lines.push(`      const __ak_er = ${hasCustomOnError ? `(${app.onErrorHandler!.rawFnSource})(__ak_err, __ak_c)` : `${rt.onError}(__ak_err)`};`);
-  lines.push(`      return __ak_isHead && __ak_er instanceof Response ? ${rt.head}(__ak_er) : __ak_er;`);
+  lines.push(`      return __ak_handleErr(__ak_err).then(() => (__ak_isHead ? ${rt.head}(__ak_c.res) : __ak_c.res));`);
   lines.push(`    });`);
   lines.push(`  } catch (__ak_err) {`);
   lines.push(`    return ${errorCall("__ak_err")};`);
   lines.push(`  }`);
   lines.push(`}`);
 
-  return { fetchFnDecl: lines.join("\n"), fetchFnName: fnName, usedRuntime: used };
+  return { fetchFnDecl: lines.join("\n"), fetchFnName: fnName, factoryVars, usedRuntime: used };
 }
 
 function buildParamsObject(paramVars: ReadonlyMap<string, string>): string {
@@ -459,10 +497,12 @@ function emitSingleHandlerReturn(
     });
     body = body.replace(/__AK_ALL_PARAMS__/g, buildParamsObject(paramVars));
     if (h.scalarIsAsync) {
+      used.add("notFound");
       const iife = `(async () => {
 ${body}
 })()`;
-      return `${indent}${wrapHeadAndError(iife, true, canBeHead, rt.head, errorCall)}`;
+      const norm = `(__ak_v instanceof Response ? __ak_v : ${rt.notFound}())`;
+      return `${indent}return Promise.resolve(${iife}).then((__ak_v) => { const __ak_out = ${norm}; return ${canBeHead ? `__ak_isHead ? ${rt.head}(__ak_out) : __ak_out` : "__ak_out"}; }).catch((__ak_err) => ${errorCall("__ak_err")});`;
     }
     // Direct expression fast path (zero IIFE closure allocation on hot sync routes!)
     const trimmed = body.trim();
@@ -485,13 +525,15 @@ ${body}
         `${indent}return ${canBeHead ? `__ak_isHead ? ${rt.head}(__ak_r) : __ak_r` : "__ak_r"};`,
       ].join("\n");
     }
+    used.add("notFound");
     const iife = `(() => {
 ${body}
 })()`;
     return [
       `${indent}const __ak_r = ${iife};`,
-      `${indent}if (__ak_r && typeof __ak_r.then === "function") return __ak_r.then((__ak_v) => (${canBeHead ? `__ak_isHead ? ${rt.head}(__ak_v) : __ak_v` : "__ak_v"})).catch((__ak_err) => ${errorCall("__ak_err")});`,
-      `${indent}return ${canBeHead ? `__ak_isHead ? ${rt.head}(__ak_r) : __ak_r` : "__ak_r"};`,
+      `${indent}if (__ak_r && typeof __ak_r.then === "function") return __ak_r.then((__ak_v) => { const __ak_o = __ak_v instanceof Response ? __ak_v : ${rt.notFound}(); return ${canBeHead ? `__ak_isHead ? ${rt.head}(__ak_o) : __ak_o` : "__ak_o"}; }).catch((__ak_err) => ${errorCall("__ak_err")});`,
+      `${indent}const __ak_o = __ak_r instanceof Response ? __ak_r : ${rt.notFound}();`,
+      `${indent}return ${canBeHead ? `__ak_isHead ? ${rt.head}(__ak_o) : __ak_o` : "__ak_o"};`,
     ].join("\n");
   }
 

@@ -170,6 +170,51 @@ export function _notFound(): Response {
   return new Response("404 Not Found", { status: 404, headers: TEXT_HDR });
 }
 
+export function _toError(err: unknown): Error {
+  if (err instanceof Error) return err;
+  const msg = typeof err === "string" ? err : undefined;
+  return new Error(msg, { cause: err });
+}
+
+export function _queries(url: string, key?: string): string[] | Record<string, string[]> | undefined {
+  const q = url.indexOf("?");
+  if (q === -1) return key === undefined ? {} : undefined;
+  const h = url.indexOf("#", q + 1);
+  const end = h === -1 ? url.length : h;
+  let pos = q + 1;
+  if (key !== undefined) {
+    const res: string[] = [];
+    while (pos <= end) {
+      let amp = url.indexOf("&", pos);
+      if (amp === -1 || amp > end) amp = end;
+      if (amp > pos) {
+        const eq = url.indexOf("=", pos);
+        const kEnd = eq === -1 || eq > amp ? amp : eq;
+        if (decQuery(url.slice(pos, kEnd)) === key) {
+          res.push(kEnd === amp ? "" : decQuery(url.slice(kEnd + 1, amp)));
+        }
+      }
+      pos = amp + 1;
+    }
+    return res.length > 0 ? res : undefined;
+  }
+  const out: Record<string, string[]> = {};
+  while (pos <= end) {
+    let amp = url.indexOf("&", pos);
+    if (amp === -1 || amp > end) amp = end;
+    if (amp > pos) {
+      const eq = url.indexOf("=", pos);
+      const kEnd = eq === -1 || eq > amp ? amp : eq;
+      const k = decQuery(url.slice(pos, kEnd));
+      const v = kEnd === amp ? "" : decQuery(url.slice(kEnd + 1, amp));
+      if (!out[k]) out[k] = [v];
+      else out[k]!.push(v);
+    }
+    pos = amp + 1;
+  }
+  return out;
+}
+
 export function _onError(err: unknown): Response {
   if (err && typeof err === "object" && "getResponse" in err) {
     const gr = (err as { getResponse?: unknown }).getResponse;
@@ -185,25 +230,32 @@ export function _head(res: Response): Response {
 /** Lightweight Hono-compatible Context used ONLY when middleware or non-scalarizable handlers need c. */
 export class _HonoCtx {
   readonly req: {
-    readonly raw: Request;
+    raw: Request;
     readonly url: string;
     readonly method: string;
     readonly path: string;
     param: (key?: string) => unknown;
     query: (key?: string) => unknown;
+    queries: (key?: string) => unknown;
     header: (name?: string) => unknown;
     json: () => Promise<unknown>;
     text: () => Promise<string>;
     arrayBuffer: () => Promise<ArrayBuffer>;
     blob: () => Promise<Blob>;
     formData: () => Promise<FormData>;
+    parseBody: () => Promise<Record<string, unknown>>;
   };
   readonly env: unknown;
   readonly executionCtx: unknown;
+  error: Error | undefined = undefined;
   private _status = 200;
-  private _headers: Headers | null = null;
+  private _preparedHeaders: Array<readonly [string, string | undefined, boolean]> | null = null;
   private _res: Response | undefined = undefined;
+  private _finalized = false;
   private _vars: Map<string, unknown> | null = null;
+  private _notFoundFn: ((c: _HonoCtx) => Response | Promise<Response>) | undefined;
+  private _renderer: (content: string, ...args: unknown[]) => Response | Promise<Response>;
+  _params: Record<string, string>;
   readonly var: Record<string, unknown>;
 
   constructor(
@@ -212,32 +264,50 @@ export class _HonoCtx {
     params: Record<string, string>,
     env: unknown,
     executionCtx: unknown,
+    notFoundFn?: (c: _HonoCtx) => Response | Promise<Response>,
   ) {
     this.env = env;
     this.executionCtx = executionCtx;
+    this._notFoundFn = notFoundFn;
+    this._params = params;
+    this._renderer = (content: string) => this.html(content);
     const url = raw.url;
+    const self = this;
     this.req = {
       raw,
       url,
       method: raw.method,
       path,
-      param: (key?: string) => (key === undefined ? params : params[key]),
+      param: (key?: string) => (key === undefined ? self._params : self._params[key]),
       query: (key?: string) => _query(url, key),
+      queries: (key?: string) => _queries(url, key),
       header: (name?: string) => {
-        if (name !== undefined) return raw.headers.get(name) ?? undefined;
+        const hdrs = self.req.raw.headers;
+        if (name !== undefined) return hdrs.get(name) ?? undefined;
         const out: Record<string, string> = {};
-        raw.headers.forEach((v, k) => {
+        hdrs.forEach((v, k) => {
           out[k.toLowerCase()] = v;
         });
         return out;
       },
-      json: () => raw.json(),
-      text: () => raw.text(),
-      arrayBuffer: () => raw.arrayBuffer(),
-      blob: () => raw.blob(),
-      formData: () => raw.formData(),
+      json: () => self.req.raw.json(),
+      text: () => self.req.raw.text(),
+      arrayBuffer: () => self.req.raw.arrayBuffer(),
+      blob: () => self.req.raw.blob(),
+      formData: () => self.req.raw.formData(),
+      parseBody: async () => {
+        const ct = (self.req.raw.headers.get("content-type") ?? "").toLowerCase();
+        if (ct.includes("multipart/form-data") || ct.includes("application/x-www-form-urlencoded")) {
+          const fd = await self.req.raw.formData();
+          const out: Record<string, unknown> = {};
+          fd.forEach((v, k) => {
+            out[k] = v;
+          });
+          return out;
+        }
+        return {};
+      },
     };
-    const self = this;
     this.var = new Proxy(
       {},
       {
@@ -248,21 +318,57 @@ export class _HonoCtx {
     );
   }
 
+  get finalized(): boolean {
+    return this._finalized;
+  }
+
+  private _applyPrepared(h: Headers): void {
+    if (!this._preparedHeaders) return;
+    for (const [k, v, append] of this._preparedHeaders) {
+      if (v === undefined) h.delete(k);
+      else if (append) h.append(k, v);
+      else h.set(k, v);
+    }
+  }
+
   get res(): Response {
-    if (!this._res) this._res = _notFound();
+    if (!this._res) {
+      const h = new Headers();
+      this._applyPrepared(h);
+      this._preparedHeaders = null;
+      this._res = new Response("404 Not Found", { status: 404, headers: h });
+    }
     return this._res;
   }
 
   set res(r: Response) {
-    if (this._headers && r) {
+    if (this._res && r && r !== this._res) {
       const merged = new Headers(r.headers);
-      this._headers.forEach((v, k) => {
-        if (!merged.has(k)) merged.set(k, v);
+      this._res.headers.forEach((v, k) => {
+        if (k.toLowerCase() === "vary") {
+          const cur = merged.get("vary");
+          if (!cur) merged.set("vary", v);
+          else if (!cur.includes(v)) merged.set("vary", `${v}, ${cur}`);
+        } else if (!merged.has(k)) {
+          merged.set(k, v);
+        }
       });
+      this._applyPrepared(merged);
+      this._preparedHeaders = null;
       this._res = new Response(r.body, { status: r.status, statusText: r.statusText, headers: merged });
+      this._finalized = true;
+      return;
+    }
+    if (this._preparedHeaders && r) {
+      const merged = new Headers(r.headers);
+      this._applyPrepared(merged);
+      this._preparedHeaders = null;
+      this._res = new Response(r.body, { status: r.status, statusText: r.statusText, headers: merged });
+      this._finalized = true;
       return;
     }
     this._res = r;
+    this._finalized = true;
   }
 
   status(code: number): void {
@@ -270,10 +376,11 @@ export class _HonoCtx {
   }
 
   header(name: string, value: string | undefined, opts?: { append?: boolean }): void {
+    const append = !!opts?.append;
     if (this._res) {
       const h = new Headers(this._res.headers);
       if (value === undefined) h.delete(name);
-      else if (opts?.append) h.append(name, value);
+      else if (append) h.append(name, value);
       else h.set(name, value);
       this._res = new Response(this._res.body, {
         status: this._res.status,
@@ -282,10 +389,8 @@ export class _HonoCtx {
       });
       return;
     }
-    if (!this._headers) this._headers = new Headers();
-    if (value === undefined) this._headers.delete(name);
-    else if (opts?.append) this._headers.append(name, value);
-    else this._headers.set(name, value);
+    if (!this._preparedHeaders) this._preparedHeaders = [];
+    this._preparedHeaders.push([name, value, append]);
   }
 
   set(key: string, value: unknown): void {
@@ -307,11 +412,18 @@ export class _HonoCtx {
       st = status;
     }
     let finalHdr: HeadersInit | undefined;
-    if (!this._headers && !extraHdr) {
+    if (!this._preparedHeaders && !this._res && !extraHdr) {
       finalHdr = defHdr ?? undefined;
     } else {
       const h = new Headers(defHdr ?? undefined);
-      if (this._headers) this._headers.forEach((v, k) => h.set(k, v));
+      if (this._res) {
+        this._res.headers.forEach((v, k) => {
+          if (k.toLowerCase() === "content-type" && defHdr) return;
+          h.set(k, v);
+        });
+      }
+      this._applyPrepared(h);
+      this._preparedHeaders = null;
       if (extraHdr) new Headers(extraHdr).forEach((v, k) => h.set(k, v));
       finalHdr = h;
     }
@@ -323,39 +435,54 @@ export class _HonoCtx {
       if (finalHdr !== undefined) init.headers = finalHdr;
       r = new Response(body, init);
     }
-    this._res = r;
+    if (!this._finalized) {
+      this._res = r;
+      this._finalized = true;
+    }
     return r;
   }
 
-  text(data: string, status?: number | ResponseInit, headers?: HeadersInit): Response {
+  text = (data: string, status?: number | ResponseInit, headers?: HeadersInit): Response => {
     return this._build(data, null, status, headers);
-  }
+  };
 
-  json(data: unknown, status?: number | ResponseInit, headers?: HeadersInit): Response {
+  json = (data: unknown, status?: number | ResponseInit, headers?: HeadersInit): Response => {
     return this._build(JSON.stringify(data), JSON_HDR, status, headers);
-  }
+  };
 
-  html(data: string, status?: number | ResponseInit, headers?: HeadersInit): Response {
+  html = (data: string, status?: number | ResponseInit, headers?: HeadersInit): Response => {
     return this._build(data, HTML_HDR, status, headers);
-  }
+  };
 
-  body(data: BodyInit | null, status?: number | ResponseInit, headers?: HeadersInit): Response {
+  body = (data: BodyInit | null, status?: number | ResponseInit, headers?: HeadersInit): Response => {
     return this._build(data, null, status, headers);
-  }
+  };
 
-  newResponse(data: BodyInit | null, status?: number | ResponseInit, headers?: HeadersInit): Response {
+  newResponse = (data: BodyInit | null, status?: number | ResponseInit, headers?: HeadersInit): Response => {
     return this._build(data, null, status, headers);
-  }
+  };
 
-  redirect(location: string | URL, status = 302): Response {
+  redirect = (location: string | URL, status = 302): Response => {
     const r = _redirect(location, status);
-    this._res = r;
+    if (!this._finalized) {
+      this._res = r;
+      this._finalized = true;
+    }
     return r;
-  }
+  };
 
-  notFound(): Response {
+  notFound = (): Response | Promise<Response> => {
+    if (this._notFoundFn) return this._notFoundFn(this);
     return _notFound();
-  }
+  };
+
+  setRenderer = (renderer: (content: string, ...args: unknown[]) => Response | Promise<Response>): void => {
+    this._renderer = renderer;
+  };
+
+  render = (content: string, ...args: unknown[]): Response | Promise<Response> => {
+    return this._renderer(content, ...args);
+  };
 }
 
 export interface CompiledHonoApp {
