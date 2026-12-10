@@ -191,6 +191,90 @@ theorem method_partition_first_match_equiv (reqM : Method) (reqP : Path) :
       | true => rfl
       | false => exact method_partition_first_match_equiv reqM reqP rest
 
+/-! ## Theorem 3: Hono Validator Middleware Fusion (`sValidator`/`zValidator`/`vValidator`) -/
+
+/-- Outcome of parsing & validating a request target (`json`/`query`/`param`/`header`). -/
+inductive ValidatorInput where
+  | malformedJson
+  | invalidPayload
+  | validPayload (v : Nat)
+  deriving DecidableEq, Repr
+
+/-- Native Hono + `@hono/*-validator` response (HTTP status + `c.req.valid(target)` value). -/
+structure ValidatedOutcome where
+  status : Nat
+  validData : Option Nat
+  deriving DecidableEq, Repr
+
+/-- Native Hono + `@hono/*-validator` 3-stage middleware onion:
+    Stage 1 parses raw body/query; Stage 2 runs schema validator & stores in `c.req.valid`
+    key-value list; Stage 3 runs optional custom hook, then dispatches route handler which
+    reads `c.req.valid(target)` by key lookup. -/
+def nativeMiddlewareOnion
+    (target : String) (inp : ValidatorInput)
+    (hookOverride : Option Nat) (handlerStatus : Nat) : ValidatedOutcome :=
+  -- Stage 1: target extraction
+  let parsed : Option (Option Nat) := match inp with
+    | .malformedJson => none
+    | .invalidPayload => some none
+    | .validPayload v => some (some v)
+  match parsed with
+  | none => { status := 400, validData := none }
+  | some validated =>
+    -- Stage 2: populate `c.req._validated` association list on success
+    let store : List (String × Nat) := match validated with
+      | some v => [(target, v)]
+      | none => []
+    -- Stage 3: run custom hook or default 400 short-circuit, else invoke handler lookup
+    let lookedUp := (store.find? (fun kv => kv.1 == target)).map (·.2)
+    match validated, hookOverride with
+    | none, some s => { status := s, validData := lookedUp }
+    | none, none => { status := 400, validData := lookedUp }
+    | some _, some s => { status := s, validData := lookedUp }
+    | some _, none => { status := handlerStatus, validData := lookedUp }
+
+/-- AlloyKit's fused single-step flat validator `_validate`: skips middleware frames and
+    association-list allocation, scalarizing the validated payload directly into the handler. -/
+def evalFusedHonoValidator
+    (inp : ValidatorInput) (hookOverride : Option Nat) (handlerStatus : Nat) : ValidatedOutcome :=
+  match inp with
+  | .malformedJson => { status := 400, validData := none }
+  | .invalidPayload => { status := hookOverride.getD 400, validData := none }
+  | .validPayload v => { status := hookOverride.getD handlerStatus, validData := some v }
+
+/-- Buggy fused validator that ignores a custom hook override on invalid payloads. -/
+def evalBuggyFusedHonoValidatorNoHook
+    (inp : ValidatorInput) (handlerStatus : Nat) : ValidatedOutcome :=
+  match inp with
+  | .malformedJson => { status := 400, validData := none }
+  | .invalidPayload => { status := 400, validData := none }
+  | .validPayload v => { status := handlerStatus, validData := some v }
+
+/-- Theorem 3 (Hono validator fusion soundness): AlloyKit's single-step flat fused validator
+    is observationally equivalent to Hono's 3-stage middleware onion + `c.req.valid(target)`
+    lookup for every target name, input variant, custom hook, and handler status. -/
+theorem hono_validator_fusion_equiv
+    (target : String) (inp : ValidatorInput) (hookOverride : Option Nat) (handlerStatus : Nat) :
+    evalFusedHonoValidator inp hookOverride handlerStatus =
+      nativeMiddlewareOnion target inp hookOverride handlerStatus := by
+  cases inp with
+  | malformedJson => rfl
+  | invalidPayload =>
+    cases hookOverride <;> rfl
+  | validPayload v =>
+    cases hookOverride <;> (
+      unfold evalFusedHonoValidator nativeMiddlewareOnion
+      simp [List.find?]
+    )
+
+/-- Necessity counterexample: dropping a custom hook override (e.g. returning 422 on
+    invalid payloads) causes fused validation to diverge from native Hono middleware! -/
+theorem hono_validator_dropping_custom_hook_diverges :
+    ∃ (target : String) (inp : ValidatorInput) (hookOverride : Option Nat) (handlerStatus : Nat),
+      evalBuggyFusedHonoValidatorNoHook inp handlerStatus ≠
+        nativeMiddlewareOnion target inp hookOverride handlerStatus := by
+  refine ⟨"json", .invalidPayload, some 422, 200, by decide⟩
+
 /-! ## Adversarial Non-Vacuity Witnesses & Necessity Counterexamples -/
 
 /-- Non-vacuity witness: on a multi-method route table `[POST /items -> 1, GET /items -> 2]`

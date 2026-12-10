@@ -1,12 +1,13 @@
-// Soundness of lazy-stack error sentinel & call-stack path unwinding.
+// Dual-semantics executable model of lazy-stack error sentinel & call-stack path unwinding.
 //
-// Invariants:
-//   1. `_fail(msg)` MUST reset `_errPath = ""` so stale path segments from a prior
-//      failed union branch or prior parse never leak into a new error.
-//   2. `_prop(seg)` MUST prepend outer segments (`seg + _errPath`) while unwinding
-//      from inner leaf to root so paths read outer-to-inner (`$.a.b`, not `$.b.a`).
-//   3. Non-throwing `safeParse()` MUST use lazy-stack `_safeError` (zero eager V8
-//      stack-trace capture) while still preserving `instanceof Error`.
+// Models a concrete global mutable segment sequence err_path: Seq<Seg> shared across parses:
+//   1. A prior failed union branch leaves a stale path [Stale] in the global slot.
+//   2. A new parse fails at nested path $.users[0].email:
+//      - Leaf _fail() resets err_path = [] (or forgets -> leaves [Stale]!).
+//      - Leaf unwinds Email, array frame unwinds Idx0, object frame unwinds Users
+//        using prepend [seg] ++ err_path (or broken append err_path ++ [seg]).
+//   3. Wrapper builds either throwing AlloySchemaError (eager stack capture) or
+//      non-throwing safeParse lazy-stack _safeError (zero eager stack captures).
 //
 // Code: packages/alloykit-schema/src/runtime.ts (_ERR, _fail, _prop, _fp, _safeError).
 
@@ -14,16 +15,25 @@ const RESET_PATH_ON_FAIL: Bool;
 const PREPEND_ON_UNWIND: Bool;
 const LAZY_STACK_ON_SAFEPARSE: Bool;
 
+type Seg = | Users | Idx0 | Email | Stale
 type CallKind = | ThrowingParse | SafeParse
-type PathOrder = | Empty | LeafOnly | OuterThenInner | ReversedInnerThenOuter | CorruptedStale
-type Phase = | PriorFail | InnerFail | UnwindOuter | WrapResult | Done
+type Phase = | LeafFail | UnwindEmail | UnwindIdx0 | UnwindUsers | WrapResult | Done
 
 struct State {
     call: CallKind,
     phase: Phase,
-    path: PathOrder,
-    paid_eager_stack_on_safe: Bool,
-    is_error_instance: Bool,
+    err_path: Seq<Seg>,
+    ref_path: Seq<Seg>,
+    eager_stack_captures: Nat,
+    has_error_proto: Bool,
+}
+
+fn push_seg(path: Seq<Seg>, seg: Seg, prepend: Bool) -> Seq<Seg> {
+    if prepend {
+        [seg] ++ path
+    } else {
+        path ++ [seg]
+    }
 }
 
 impl State {
@@ -31,76 +41,86 @@ impl State {
         any ck: CallKind {
             State {
                 call: ck,
-                phase: PriorFail,
-                path: OuterThenInner,
-                paid_eager_stack_on_safe: false,
-                is_error_instance: false,
+                phase: LeafFail,
+                err_path: [Stale],
+                ref_path: [Users, Idx0, Email],
+                eager_stack_captures: 0,
+                has_error_proto: false,
             }
         }
     }
 
-    action start_new_failure(self) -> State {
-        require self.phase == PriorFail;
-        let next_path = if RESET_PATH_ON_FAIL { Empty } else { CorruptedStale };
-        Self { ..self, phase: InnerFail, path: next_path }
+    action leaf_fail(self) -> State {
+        require self.phase == LeafFail;
+        let next_path: Seq<Seg> = if RESET_PATH_ON_FAIL { [] } else { self.err_path };
+        Self { ..self, phase: UnwindEmail, err_path: next_path }
     }
 
-    action unwind_inner(self) -> State {
-        require self.phase == InnerFail;
-        let next_path = if self.path == CorruptedStale { CorruptedStale } else { LeafOnly };
-        Self { ..self, phase: UnwindOuter, path: next_path }
+    action unwind_email(self) -> State {
+        require self.phase == UnwindEmail;
+        Self {
+            ..self,
+            phase: UnwindIdx0,
+            err_path: push_seg(self.err_path, Email, PREPEND_ON_UNWIND),
+        }
     }
 
-    action unwind_outer(self) -> State {
-        require self.phase == UnwindOuter;
-        let next_path =
-            if self.path == CorruptedStale {
-                CorruptedStale
-            } else if PREPEND_ON_UNWIND {
-                OuterThenInner
-            } else {
-                ReversedInnerThenOuter
-            };
-        Self { ..self, phase: WrapResult, path: next_path }
+    action unwind_idx0(self) -> State {
+        require self.phase == UnwindIdx0;
+        Self {
+            ..self,
+            phase: UnwindUsers,
+            err_path: push_seg(self.err_path, Idx0, PREPEND_ON_UNWIND),
+        }
+    }
+
+    action unwind_users(self) -> State {
+        require self.phase == UnwindUsers;
+        Self {
+            ..self,
+            phase: WrapResult,
+            err_path: push_seg(self.err_path, Users, PREPEND_ON_UNWIND),
+        }
     }
 
     action wrap_result(self) -> State {
         require self.phase == WrapResult;
-        let eager_on_safe = self.call == SafeParse && !LAZY_STACK_ON_SAFEPARSE;
+        let captures: Nat = match self.call {
+            ThrowingParse => 1,
+            SafeParse => if LAZY_STACK_ON_SAFEPARSE { 0 } else { 1 },
+        };
         Self {
             ..self,
             phase: Done,
-            paid_eager_stack_on_safe: eager_on_safe,
-            is_error_instance: true,
+            eager_stack_captures: captures,
+            has_error_proto: true,
         }
     }
 
     action next(self) -> State {
-        if self.phase == PriorFail {
-            self.start_new_failure()
-        } else if self.phase == InnerFail {
-            self.unwind_inner()
-        } else if self.phase == UnwindOuter {
-            self.unwind_outer()
-        } else {
-            self.wrap_result()
+        any {
+            self.leaf_fail(),
+            self.unwind_email(),
+            self.unwind_idx0(),
+            self.unwind_users(),
+            self.wrap_result(),
         }
     }
 
-    fn no_stale_path_leak(self) -> Bool {
-        self.path != CorruptedStale
+    fn is_done(self) -> Bool {
+        self.phase == Done
     }
 
-    fn outer_to_inner_path_order(self) -> Bool {
-        !(self.phase == Done) || self.path == OuterThenInner
+    fn exact_path_parity(self) -> Bool {
+        !(self.phase == Done) || self.err_path == self.ref_path
     }
 
     fn zero_eager_stack_on_safeparse(self) -> Bool {
-        !self.paid_eager_stack_on_safe
+        !(self.phase == Done && self.call == SafeParse) || self.eager_stack_captures == 0
     }
 
-    fn preserves_error_instance(self) -> Bool {
-        !(self.phase == Done) || self.is_error_instance
+    fn preserves_error_proto(self) -> Bool {
+        !(self.phase == Done) || self.has_error_proto
     }
 }
 
@@ -111,43 +131,27 @@ model fixed {
     init = State::init;
     next = State::next;
     invariants = [
-        State::no_stale_path_leak,
-        State::outer_to_inner_path_order,
+        State::exact_path_parity,
         State::zero_eager_stack_on_safeparse,
-        State::preserves_error_instance,
+        State::preserves_error_proto,
     ];
-    deadlock = false;
+    terminal = State::is_done;
 }
 
 model stale_path_leak_bug {
+    ..fixed;
     const RESET_PATH_ON_FAIL = false;
-    const PREPEND_ON_UNWIND = true;
-    const LAZY_STACK_ON_SAFEPARSE = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::no_stale_path_leak];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::exact_path_parity);
 }
 
 model reversed_unwind_order_bug {
-    const RESET_PATH_ON_FAIL = true;
+    ..fixed;
     const PREPEND_ON_UNWIND = false;
-    const LAZY_STACK_ON_SAFEPARSE = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::outer_to_inner_path_order];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::exact_path_parity);
 }
 
 model eager_stack_on_safeparse_bug {
-    const RESET_PATH_ON_FAIL = true;
-    const PREPEND_ON_UNWIND = true;
+    ..fixed;
     const LAZY_STACK_ON_SAFEPARSE = false;
-    init = State::init;
-    next = State::next;
-    invariants = [State::zero_eager_stack_on_safeparse];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::zero_eager_stack_on_safeparse);
 }

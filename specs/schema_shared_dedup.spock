@@ -1,42 +1,85 @@
-// Dual-semantics soundness of file-wide SharedEmitRegistry sub-validator deduplication.
+// Dual-semantics executable model of file-wide SharedEmitRegistry sub-validator deduplication.
 //
-// Models two schemas in the same file (`s0`: strict object `{ a: string }` or cyclic node;
-// `s1`: non-strict intersection inner `{ a: string }` or non-isomorphic cycle), plus an
-// optional failing polymorphic helper that attempts to compile an unsupported schema.
-// Actually computes canonical keys, populates a concrete registry (`reg_s0_strict`),
-// executes BOTH native validation (`nat_ok`) and registry-dispatched compiled validation
-// (`opt_ok`) over concrete payloads (`ValidOnlyA`, `ExtraKeyB`, `CyclicDepth2`), AND checks
-// dead-decl leakage (`dead_reg_entries`) on helper rollback!
+// Models a REAL registry Map<CanonKey, ValidatorSpec> keyed by a computed canonical subgraph
+// key (node_tag, non_strict_bit, cycle_backref_idx), a concrete staging buffer for atomic
+// helper rollback, and a concrete validator interpreter executed on both native schema S1
+// and the registry-dispatched compiled validator for S1!
+//
+// Code: packages/alloykit-schema/src/codegen.ts (SharedEmitRegistry, canonicalSubgraphKey),
+//       packages/alloykit-schema/src/transform.ts (atomic helper staging).
 
 const KEY_INCLUDES_NON_STRICT: Bool;
 const KEY_ENCODES_CYCLE_BACKREF: Bool;
 const STAGE_HELPER_BEFORE_EMIT: Bool;
 
+type NodeTag = | ObjA | CyclicNode
+type SchemaSpec = { tag: NodeTag, non_strict: Bool, cycle_depth: 0..=2 }
 type SchemaPair =
     | SharedIsomorphicStrict
     | StrictThenNonStrictSameObj
     | DistinctCycleDepths
     | HelperFailsHalfway
 
-type Payload = | ValidOnlyA | HasExtraKeyB | SelfCycle | TwoStepCycle
+type Payload = | OnlyA | AWithExtraB | Depth1Cycle | Depth2Cycle
 type Phase = | EmitS0 | EmitS1 | Validate | Done
+
+struct CanonKey {
+    tag: NodeTag,
+    strict_key: Bool,
+    cycle_key: 0..=2,
+}
+
+fn compute_key(spec: SchemaSpec) -> CanonKey {
+    CanonKey {
+        tag: spec.tag,
+        strict_key: if KEY_INCLUDES_NON_STRICT { spec.non_strict } else { false },
+        cycle_key: if KEY_ENCODES_CYCLE_BACKREF { spec.cycle_depth } else { 0 },
+    }
+}
+
+fn eval_validator(spec: SchemaSpec, p: Payload) -> Bool {
+    match spec.tag {
+        ObjA => match p {
+            OnlyA => true,
+            AWithExtraB => spec.non_strict,
+            _ => false,
+        },
+        CyclicNode => match p {
+            Depth1Cycle => spec.cycle_depth == 1,
+            Depth2Cycle => spec.cycle_depth == 2,
+            _ => false,
+        },
+    }
+}
+
+fn s0_spec_for(pair: SchemaPair) -> SchemaSpec {
+    match pair {
+        SharedIsomorphicStrict => { tag: ObjA, non_strict: false, cycle_depth: 0 },
+        StrictThenNonStrictSameObj => { tag: ObjA, non_strict: false, cycle_depth: 0 },
+        DistinctCycleDepths => { tag: CyclicNode, non_strict: false, cycle_depth: 1 },
+        HelperFailsHalfway => { tag: ObjA, non_strict: false, cycle_depth: 0 },
+    }
+}
+
+fn s1_spec_for(pair: SchemaPair) -> SchemaSpec {
+    match pair {
+        SharedIsomorphicStrict => { tag: ObjA, non_strict: false, cycle_depth: 0 },
+        StrictThenNonStrictSameObj => { tag: ObjA, non_strict: true, cycle_depth: 0 },
+        DistinctCycleDepths => { tag: CyclicNode, non_strict: false, cycle_depth: 2 },
+        HelperFailsHalfway => { tag: ObjA, non_strict: false, cycle_depth: 0 },
+    }
+}
 
 struct State {
     pair: SchemaPair,
     payload: Payload,
     phase: Phase,
-    // Concrete registry state: key0 stored with strictness/cycle behavior of s0
-    reg_key0: Int,
-    reg_fn0_accepts_extra: Bool,
-    reg_fn0_accepts_two_step: Bool,
-    reg_dead_entries: Int,
-    // Dispatch for s1
-    s1_reused_fn0: Bool,
-    s1_accepts_extra: Bool,
-    s1_accepts_two_step: Bool,
-    // Observational outputs
+    registry: Map<CanonKey, SchemaSpec>,
+    dead_reg_entries: Nat,
+    s1_reused: Bool,
+    s1_resolved: SchemaSpec,
     nat_ok: Bool,
-    opt_ok: Bool,
+    cmp_ok: Bool,
 }
 
 impl State {
@@ -46,131 +89,88 @@ impl State {
                 pair: p,
                 payload: pay,
                 phase: EmitS0,
-                reg_key0: 0,
-                reg_fn0_accepts_extra: false,
-                reg_fn0_accepts_two_step: false,
-                reg_dead_entries: 0,
-                s1_reused_fn0: false,
-                s1_accepts_extra: false,
-                s1_accepts_two_step: false,
+                registry: {},
+                dead_reg_entries: 0,
+                s1_reused: false,
+                s1_resolved: { tag: ObjA, non_strict: false, cycle_depth: 0 },
                 nat_ok: false,
-                opt_ok: false,
+                cmp_ok: false,
             }
         }
     }
 
     action emit_s0(self) -> State {
         require self.phase == EmitS0;
+        let spec0 = s0_spec_for(self.pair);
+        let k0 = compute_key(spec0);
         if self.pair == HelperFailsHalfway {
-            // Helper site 0 succeeds then site 1 fails -> must NOT leak site 0 into global registry
-            let leaked = if STAGE_HELPER_BEFORE_EMIT { 0 } else { 1 };
-            Self { ..self, phase: EmitS1, reg_dead_entries: leaked }
-        } else if self.pair == StrictThenNonStrictSameObj {
-            // s0 is strict `{ a: string }` (rejects ExtraKeyB): key = 10 if strictness encoded else 1
-            let k0 = if KEY_INCLUDES_NON_STRICT { 10 } else { 1 };
-            Self {
-                ..self,
-                phase: EmitS1,
-                reg_key0: k0,
-                reg_fn0_accepts_extra: false,
-                reg_fn0_accepts_two_step: false,
-            }
-        } else if self.pair == DistinctCycleDepths {
-            // s0 is self-cycle (accepts SelfCycle only): key = 20 if backref encoded else 2
-            let k0 = if KEY_ENCODES_CYCLE_BACKREF { 20 } else { 2 };
-            Self {
-                ..self,
-                phase: EmitS1,
-                reg_key0: k0,
-                reg_fn0_accepts_extra: false,
-                reg_fn0_accepts_two_step: false,
+            // Helper site 0 compiles, then site 1 fails -> staged rollback leaves registry untouched!
+            if STAGE_HELPER_BEFORE_EMIT {
+                Self { ..self, phase: EmitS1 }
+            } else {
+                Self {
+                    ..self,
+                    phase: EmitS1,
+                    registry: self.registry.update(k0, spec0),
+                    dead_reg_entries: 1,
+                }
             }
         } else {
-            // SharedIsomorphicStrict: s0 is strict `{ a: string }`
-            let k0 = if KEY_INCLUDES_NON_STRICT { 10 } else { 1 };
             Self {
                 ..self,
                 phase: EmitS1,
-                reg_key0: k0,
-                reg_fn0_accepts_extra: false,
-                reg_fn0_accepts_two_step: false,
+                registry: self.registry.update(k0, spec0),
             }
         }
     }
 
     action emit_s1(self) -> State {
         require self.phase == EmitS1;
-        if self.pair == HelperFailsHalfway {
-            Self { ..self, phase: Validate, s1_reused_fn0: false }
-        } else if self.pair == StrictThenNonStrictSameObj {
-            // s1 is non-strict `{ a: string }` (accepts ExtraKeyB)
-            let k1 = if KEY_INCLUDES_NON_STRICT { 11 } else { 1 };
-            let reused = k1 == self.reg_key0;
+        let spec1 = s1_spec_for(self.pair);
+        let k1 = compute_key(spec1);
+        if k1 in self.registry.keys() {
             Self {
                 ..self,
                 phase: Validate,
-                s1_reused_fn0: reused,
-                s1_accepts_extra: if reused { self.reg_fn0_accepts_extra } else { true },
-                s1_accepts_two_step: false,
-            }
-        } else if self.pair == DistinctCycleDepths {
-            // s1 is 2-step cycle (accepts TwoStepCycle)
-            let k1 = if KEY_ENCODES_CYCLE_BACKREF { 21 } else { 2 };
-            let reused = k1 == self.reg_key0;
-            Self {
-                ..self,
-                phase: Validate,
-                s1_reused_fn0: reused,
-                s1_accepts_extra: false,
-                s1_accepts_two_step: if reused { self.reg_fn0_accepts_two_step } else { true },
+                s1_reused: true,
+                s1_resolved: self.registry[k1],
             }
         } else {
-            // SharedIsomorphicStrict: s1 is IDENTICAL strict `{ a: string }` -> SHOULD reuse fn0!
-            let k1 = if KEY_INCLUDES_NON_STRICT { 10 } else { 1 };
-            let reused = k1 == self.reg_key0;
             Self {
                 ..self,
                 phase: Validate,
-                s1_reused_fn0: reused,
-                s1_accepts_extra: false,
-                s1_accepts_two_step: false,
+                registry: self.registry.update(k1, spec1),
+                s1_reused: false,
+                s1_resolved: spec1,
             }
         }
     }
 
     action validate(self) -> State {
         require self.phase == Validate;
-        // Native validation of s1 on self.payload
-        let nat = if self.pair == StrictThenNonStrictSameObj {
-            self.payload == ValidOnlyA || self.payload == HasExtraKeyB
-        } else if self.pair == DistinctCycleDepths {
-            self.payload == TwoStepCycle
-        } else if self.pair == SharedIsomorphicStrict {
-            self.payload == ValidOnlyA
-        } else {
-            self.payload == ValidOnlyA
-        };
-        // Compiled validation of s1 using resolved registry function
-        let opt = if self.pair == StrictThenNonStrictSameObj {
-            self.payload == ValidOnlyA || (self.payload == HasExtraKeyB && self.s1_accepts_extra)
-        } else if self.pair == DistinctCycleDepths {
-            self.payload == TwoStepCycle && self.s1_accepts_two_step
-        } else {
-            self.payload == ValidOnlyA
-        };
-        Self { ..self, phase: Done, nat_ok: nat, opt_ok: opt }
+        let spec1 = s1_spec_for(self.pair);
+        Self {
+            ..self,
+            phase: Done,
+            nat_ok: eval_validator(spec1, self.payload),
+            cmp_ok: eval_validator(self.s1_resolved, self.payload),
+        }
     }
 
     action next(self) -> State {
         any { self.emit_s0(), self.emit_s1(), self.validate() }
     }
 
+    fn is_done(self) -> Bool {
+        self.phase == Done
+    }
+
     fn obs_equiv_and_zero_leaks(self) -> Bool {
-        self.reg_dead_entries == 0 && (!(self.phase == Done) || self.opt_ok == self.nat_ok)
+        self.dead_reg_entries == 0 && (!(self.phase == Done) || self.cmp_ok == self.nat_ok)
     }
 
     fn deduplicates_isomorphic_subschemas(self) -> Bool {
-        !(self.phase == Done && self.pair == SharedIsomorphicStrict) || self.s1_reused_fn0
+        !(self.phase == Done && self.pair == SharedIsomorphicStrict) || self.s1_reused
     }
 }
 
@@ -181,38 +181,23 @@ model fixed {
     init = State::init;
     next = State::next;
     invariants = [State::obs_equiv_and_zero_leaks, State::deduplicates_isomorphic_subschemas];
-    deadlock = false;
+    terminal = State::is_done;
 }
 
 model ignore_non_strict_flag_bug {
+    ..fixed;
     const KEY_INCLUDES_NON_STRICT = false;
-    const KEY_ENCODES_CYCLE_BACKREF = true;
-    const STAGE_HELPER_BEFORE_EMIT = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv_and_zero_leaks];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv_and_zero_leaks);
 }
 
 model ignore_cycle_backref_bug {
-    const KEY_INCLUDES_NON_STRICT = true;
+    ..fixed;
     const KEY_ENCODES_CYCLE_BACKREF = false;
-    const STAGE_HELPER_BEFORE_EMIT = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv_and_zero_leaks];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv_and_zero_leaks);
 }
 
 model unrolled_failed_helper_pollutes_bug {
-    const KEY_INCLUDES_NON_STRICT = true;
-    const KEY_ENCODES_CYCLE_BACKREF = true;
+    ..fixed;
     const STAGE_HELPER_BEFORE_EMIT = false;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv_and_zero_leaks];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv_and_zero_leaks);
 }

@@ -1,12 +1,14 @@
-// Dual-semantics soundness of polymorphic schema-parameter helper specialization
-// (e.g., `function parseBody(c, schema) { return v.safeParse(schema, raw); }`).
+// Dual-semantics executable model of polymorphic schema-parameter helper specialization
+// (e.g. function parseBody(c, schema) { return v.safeParse(schema, raw); }).
 //
-// Models a concrete helper function with two callers (`caller0`, `caller1`) and adversarial
-// JS module patterns (exported helper called externally with an uncompiled raw schema,
-// dynamic call site, shadowed inner `schema`, `arguments[1]` introspection, sibling param
-// default referencing `schema`, and self-recursion).
-// Executes BOTH native execution (`nat_ok`) AND compiled execution (`opt_ok`, `opt_crashed`)
-// across callers and asserts exact observational equivalence!
+// Models a concrete module with 3 callers (StaticCaller0, SecondCaller, SelfRecCaller)
+// passing actual runtime objects (RawValibotSchema vs CompiledParser) into the helper,
+// and an optional raw-argument inspector (arguments[1] or sibling default).
+// Executes EVERY active caller against BOTH the native helper body (v.safeParse expects
+// RawValibotSchema) AND the compiled helper body (schema.safeParse expects CompiledParser),
+// asserting exact outcome parity!
+//
+// Code: packages/alloykit-schema/src/transform.ts (collectSchemaHelperCandidates).
 
 const BAIL_ON_EXPORT_OR_ESCAPE: Bool;
 const REQUIRE_ALL_CALLSITES_COMPILE: Bool;
@@ -20,18 +22,45 @@ type HelperPattern =
     | UsesArgumentsOrSiblingDefault
     | SelfRecursiveHelper
 
-type Phase = | Compile | ExecuteCallers | Done
+type ArgObj = | RawValibotSchema | CompiledParser
+type HelperAbi = | NativeVCall | CompiledMethodCall
+type CallRes = | Pending | OkVal | TypeErrCrash | MetaMismatchCrash
+type Phase = | Compile | RunCallers | Done
+
+// Execute helper body with a concrete argument object and raw-arg inspection flag
+fn invoke_helper(abi: HelperAbi, arg: ArgObj, inspects_raw_meta: Bool) -> CallRes {
+    let meta_ok = !inspects_raw_meta || arg == RawValibotSchema;
+    if !meta_ok {
+        MetaMismatchCrash
+    } else {
+        match abi {
+            NativeVCall => match arg {
+                RawValibotSchema => OkVal,
+                CompiledParser => TypeErrCrash,
+            },
+            CompiledMethodCall => match arg {
+                CompiledParser => OkVal,
+                RawValibotSchema => TypeErrCrash,
+            },
+        }
+    }
+}
 
 struct State {
     pat: HelperPattern,
     phase: Phase,
-    // Did compiler rewrite inner `v.safeParse(schema, x)` -> `schema.safeParse(x)`?
-    rewrote_inner_to_compiled_api: Bool,
-    // Did caller1 pass a compiled parser object (has `.safeParse`) or raw Valibot schema (NO `.safeParse`)?
-    caller1_passed_compiled: Bool,
-    // Native vs compiled outputs (1 = valid result, -1 = TypeError: schema.safeParse is not a function)
-    nat_out: Int,
-    opt_out: Int,
+    // Concrete helper ABI & caller argument objects after compilation
+    cmp_abi: HelperAbi,
+    caller0_arg: ArgObj,
+    caller1_arg: ArgObj,
+    rec_arg: ArgObj,
+    // Native vs compiled results across all callers
+    nat_r0: CallRes,
+    nat_r1: CallRes,
+    nat_rrec: CallRes,
+    cmp_r0: CallRes,
+    cmp_r1: CallRes,
+    cmp_rrec: CallRes,
 }
 
 impl State {
@@ -40,10 +69,16 @@ impl State {
             State {
                 pat: p,
                 phase: Compile,
-                rewrote_inner_to_compiled_api: false,
-                caller1_passed_compiled: false,
-                nat_out: 0,
-                opt_out: 0,
+                cmp_abi: NativeVCall,
+                caller0_arg: RawValibotSchema,
+                caller1_arg: RawValibotSchema,
+                rec_arg: RawValibotSchema,
+                nat_r0: Pending,
+                nat_r1: Pending,
+                nat_rrec: Pending,
+                cmp_r0: Pending,
+                cmp_r1: Pending,
+                cmp_rrec: Pending,
             }
         }
     }
@@ -55,43 +90,60 @@ impl State {
             && (!REQUIRE_ALL_CALLSITES_COMPILE || self.pat != OneDynamicCallSite)
             && (!BAIL_ON_ARGUMENTS_OR_SIBLING_DEFAULT || self.pat != UsesArgumentsOrSiblingDefault)
             && (!BAIL_ON_SELF_RECURSION || self.pat != SelfRecursiveHelper);
-        // Only AllStaticClosed can rewrite ALL callers to pass compiled parsers!
-        let c1_compiled = can_spec && self.pat == AllStaticClosed;
+
+        let abi = if can_spec { CompiledMethodCall } else { NativeVCall };
+        // Caller 0 is always a static in-file call site -> rewritten when specialized
+        let c0 = if can_spec { CompiledParser } else { RawValibotSchema };
+        // Caller 1 is external (ExportedHelper) or dynamic (OneDynamicCallSite) -> CANNOT be rewritten!
+        let c1_can_rewrite = self.pat != ExportedHelper && self.pat != OneDynamicCallSite;
+        let c1 = if can_spec && c1_can_rewrite { CompiledParser } else { RawValibotSchema };
+        // Self-recursive call passes a raw schema expression inside the helper -> not rewritten!
+        let crec = if can_spec && self.pat != SelfRecursiveHelper { CompiledParser } else { RawValibotSchema };
+
         Self {
             ..self,
-            phase: ExecuteCallers,
-            rewrote_inner_to_compiled_api: can_spec,
-            caller1_passed_compiled: c1_compiled,
+            phase: RunCallers,
+            cmp_abi: abi,
+            caller0_arg: c0,
+            caller1_arg: c1,
+            rec_arg: crec,
         }
     }
 
-    action execute_callers(self) -> State {
-        require self.phase == ExecuteCallers;
-        // Native Valibot `v.safeParse(rawSchema, x)` succeeds (1) on all patterns
-        let nat = 1;
-        // Compiled: if inner was rewritten to `schema.safeParse(x)` (compiled parser ABI),
-        // ANY caller passing a raw Valibot schema (external caller, dynamic site, recursive call)
-        // OR inspecting raw Valibot schema via `arguments[1]` / sibling default crashes (-1)!
-        let opt = if !self.rewrote_inner_to_compiled_api {
-            1
-        } else if self.pat == AllStaticClosed && self.caller1_passed_compiled {
-            1
-        } else {
-            -1
-        };
-        Self { ..self, phase: Done, nat_out: nat, opt_out: opt }
+    action run_callers(self) -> State {
+        require self.phase == RunCallers;
+        let inspects = self.pat == UsesArgumentsOrSiblingDefault;
+        let has_rec = self.pat == SelfRecursiveHelper;
+        Self {
+            ..self,
+            phase: Done,
+            nat_r0: invoke_helper(NativeVCall, RawValibotSchema, inspects),
+            nat_r1: invoke_helper(NativeVCall, RawValibotSchema, inspects),
+            nat_rrec: if has_rec { invoke_helper(NativeVCall, RawValibotSchema, inspects) } else { OkVal },
+            cmp_r0: invoke_helper(self.cmp_abi, self.caller0_arg, inspects),
+            cmp_r1: invoke_helper(self.cmp_abi, self.caller1_arg, inspects),
+            cmp_rrec: if has_rec { invoke_helper(self.cmp_abi, self.rec_arg, inspects) } else { OkVal },
+        }
     }
 
     action next(self) -> State {
-        any { self.compile(), self.execute_callers() }
+        any { self.compile(), self.run_callers() }
+    }
+
+    fn is_done(self) -> Bool {
+        self.phase == Done
     }
 
     fn obs_equiv(self) -> Bool {
-        !(self.phase == Done) || self.opt_out == self.nat_out
+        !(self.phase == Done) || (
+            self.cmp_r0 == self.nat_r0
+            && self.cmp_r1 == self.nat_r1
+            && self.cmp_rrec == self.nat_rrec
+        )
     }
 
     fn specializes_clean_closed_helper(self) -> Bool {
-        !(self.phase == Done && self.pat == AllStaticClosed) || self.rewrote_inner_to_compiled_api
+        !(self.phase == Done && self.pat == AllStaticClosed) || self.cmp_abi == CompiledMethodCall
     }
 }
 
@@ -103,53 +155,29 @@ model fixed {
     init = State::init;
     next = State::next;
     invariants = [State::obs_equiv, State::specializes_clean_closed_helper];
-    deadlock = false;
+    terminal = State::is_done;
 }
 
 model specialize_exported_helper_bug {
+    ..fixed;
     const BAIL_ON_EXPORT_OR_ESCAPE = false;
-    const REQUIRE_ALL_CALLSITES_COMPILE = true;
-    const BAIL_ON_ARGUMENTS_OR_SIBLING_DEFAULT = true;
-    const BAIL_ON_SELF_RECURSION = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv);
 }
 
 model partial_dynamic_callsite_bug {
-    const BAIL_ON_EXPORT_OR_ESCAPE = true;
+    ..fixed;
     const REQUIRE_ALL_CALLSITES_COMPILE = false;
-    const BAIL_ON_ARGUMENTS_OR_SIBLING_DEFAULT = true;
-    const BAIL_ON_SELF_RECURSION = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv);
 }
 
 model ignore_arguments_or_default_bug {
-    const BAIL_ON_EXPORT_OR_ESCAPE = true;
-    const REQUIRE_ALL_CALLSITES_COMPILE = true;
+    ..fixed;
     const BAIL_ON_ARGUMENTS_OR_SIBLING_DEFAULT = false;
-    const BAIL_ON_SELF_RECURSION = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv);
 }
 
 model self_recursion_abi_mismatch_bug {
-    const BAIL_ON_EXPORT_OR_ESCAPE = true;
-    const REQUIRE_ALL_CALLSITES_COMPILE = true;
-    const BAIL_ON_ARGUMENTS_OR_SIBLING_DEFAULT = true;
+    ..fixed;
     const BAIL_ON_SELF_RECURSION = false;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv);
 }

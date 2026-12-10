@@ -1,123 +1,157 @@
-// Dual-semantics soundness of pure closed-function AOT inlining (`v.custom`, `v.check`,
-// `v.transform`), 0-arg deterministic defaults (`() => 0`), and wrapped polymorphic helpers.
+// Dual-semantics executable model of pure closed-function AOT inlining (closed-fn.ts),
+// 0-arg deterministic defaults, and uniform wrapped polymorphic helpers.
 //
-// Models concrete defining-scope vs AOT-scope environments (`def_limit = 10`, `aot_limit = 0`),
-// stateful counter defaults (`tick = 1` vs `tick = 2` on two calls), CSP `eval` violation,
-// and wrapped helper invocations (`v.array(row)` vs `v.optional(row)`).
-// Simulates BOTH native execution (`nat_r1`, `nat_r2`) and compiled execution (`opt_r1`, `opt_r2`,
-// `opt_csp_err`) and asserts exact observational equivalence!
+// Models a concrete expression AST evaluator running in two lexical environments:
+//   - def_env = { Limit -> 10 } (defining module scope)
+//   - aot_env = {} (hoisted AOT validator scope where free vars are absent!)
+// Executes TWO sequential calls with a real mutable counter: Nat and compares
+// Native vs Compiled outcomes on every expression and input!
+//
+// Code: packages/alloykit-schema/src/closed-fn.ts, valibot.ts, ir.ts, transform.ts.
 
 const CHECK_FREE_VARS: Bool;
 const REJECT_UNSAFE_SYNTAX: Bool;
 const CHECK_PURE_ZERO_ARG_DEFAULT: Bool;
 const REQUIRE_UNIFORM_WRAPPER: Bool;
 
-type FnCase =
-    | PureClosedCheck       // (x) => x > 5 (no free vars)
-    | FreeVarCapture        // (x) => x > limit (limit = 10 in def scope, missing/0 in AOT scope!)
-    | UnsafeEvalSyntax      // uses `eval` or `this` (CSP/runtime error if inlined into workerd!)
-    | StatefulDefaultFn     // () => ++counter (returns 1 on call 1, 2 on call 2)
-    | MismatchedWrapper     // helper uses v.array(s) at site 1 and v.optional(s) at site 2
+type Var = | Limit
+type Expr =
+    | GtConst(Int)
+    | GtFreeVar(Var)
+    | EvalDynamic
+    | IncCounterDefault
+    | MismatchedWrapHelper
 
-type Phase = | RunNative | CompileAndRun | Done
+type EvalRes = | Val(Int) | RefCrash | CspCrash
+type Phase = | Call1 | Call2 | Done
+
+fn eval_in_env(
+    expr: Expr,
+    env: Map<Var, Int>,
+    is_aot_csp: Bool,
+    arg: Int,
+    counter: Nat,
+    call_idx: Nat,
+    frozen_default: Option<Int>,
+    uniform_wrapper: Bool,
+) -> EvalRes {
+    match expr {
+        GtConst(k) => Val(if arg > k { 1 } else { 0 }),
+        GtFreeVar(v) =>
+            if v in env.keys() {
+                Val(if arg > env[v] { 1 } else { 0 })
+            } else {
+                RefCrash
+            },
+        EvalDynamic => if is_aot_csp { CspCrash } else { Val(1) },
+        IncCounterDefault => match frozen_default {
+            Some(c) => Val(c),
+            None => Val((counter + 1).to_int()),
+        },
+        MismatchedWrapHelper =>
+            if uniform_wrapper {
+                Val(10)
+            } else {
+                Val(if call_idx == 0 { 10 } else { 20 })
+            },
+    }
+}
+
+fn should_inline(expr: Expr) -> Bool {
+    match expr {
+        GtConst(_) => true,
+        GtFreeVar(_) => !CHECK_FREE_VARS,
+        EvalDynamic => !REJECT_UNSAFE_SYNTAX,
+        IncCounterDefault => !CHECK_PURE_ZERO_ARG_DEFAULT,
+        MismatchedWrapHelper => !REQUIRE_UNIFORM_WRAPPER,
+    }
+}
 
 struct State {
-    kind: FnCase,
-    input_x: Int,
+    expr: Expr,
+    arg: Int,
     phase: Phase,
     inlined: Bool,
-    // Results across 2 invocations (r = -99 means ReferenceError/CSP crash)
-    nat_r1: Int,
-    nat_r2: Int,
-    opt_r1: Int,
-    opt_r2: Int,
+    nat_counter: Nat,
+    cmp_counter: Nat,
+    nat_r1: EvalRes,
+    nat_r2: EvalRes,
+    cmp_r1: EvalRes,
+    cmp_r2: EvalRes,
 }
 
 impl State {
     action init() -> State {
-        any k: FnCase, x in { 3, 7, 12 } {
+        any e in { GtConst(5), GtFreeVar(Limit), EvalDynamic, IncCounterDefault, MismatchedWrapHelper }, x in { 3, 7, 12 } {
             State {
-                kind: k,
-                input_x: x,
-                phase: RunNative,
-                inlined: false,
-                nat_r1: 0,
-                nat_r2: 0,
-                opt_r1: 0,
-                opt_r2: 0,
+                expr: e,
+                arg: x,
+                phase: Call1,
+                inlined: should_inline(e),
+                nat_counter: 0,
+                cmp_counter: 0,
+                nat_r1: Val(0),
+                nat_r2: Val(0),
+                cmp_r1: Val(0),
+                cmp_r2: Val(0),
             }
         }
     }
 
-    action run_native(self) -> State {
-        require self.phase == RunNative;
-        if self.kind == PureClosedCheck {
-            let ok = if self.input_x > 5 { 1 } else { 0 };
-            Self { ..self, phase: CompileAndRun, nat_r1: ok, nat_r2: ok }
-        } else if self.kind == FreeVarCapture {
-            // In defining lexical scope, `limit = 10`
-            let ok = if self.input_x > 10 { 1 } else { 0 };
-            Self { ..self, phase: CompileAndRun, nat_r1: ok, nat_r2: ok }
-        } else if self.kind == UnsafeEvalSyntax {
-            // Native fallback executes inside host runtime without violating AOT zero-eval contract
-            Self { ..self, phase: CompileAndRun, nat_r1: 1, nat_r2: 1 }
-        } else if self.kind == StatefulDefaultFn {
-            // () => ++counter produces 1 on first call, 2 on second call
-            Self { ..self, phase: CompileAndRun, nat_r1: 1, nat_r2: 2 }
+    action call1(self) -> State {
+        require self.phase == Call1;
+        let def_env: Map<Var, Int> = { Limit -> 10 };
+        let aot_env: Map<Var, Int> = {};
+        let nr1 = eval_in_env(self.expr, def_env, false, self.arg, self.nat_counter, 0, None, false);
+        let cr1 = if self.inlined {
+            eval_in_env(self.expr, aot_env, true, self.arg, self.cmp_counter, 0, Some(1), true)
         } else {
-            // MismatchedWrapper: site 1 expects array (returns 10), site 2 expects optional (returns 20)
-            Self { ..self, phase: CompileAndRun, nat_r1: 10, nat_r2: 20 }
+            eval_in_env(self.expr, def_env, false, self.arg, self.cmp_counter, 0, None, false)
+        };
+        let ncnt: Nat = if self.expr == IncCounterDefault { self.nat_counter + 1 } else { self.nat_counter };
+        let ccnt: Nat = if self.expr == IncCounterDefault && !self.inlined { self.cmp_counter + 1 } else { self.cmp_counter };
+        Self {
+            ..self,
+            phase: Call2,
+            nat_counter: ncnt,
+            cmp_counter: ccnt,
+            nat_r1: nr1,
+            cmp_r1: cr1,
         }
     }
 
-    action compile_and_run(self) -> State {
-        require self.phase == CompileAndRun;
-        if self.kind == PureClosedCheck {
-            let ok = if self.input_x > 5 { 1 } else { 0 };
-            Self { ..self, phase: Done, inlined: true, opt_r1: ok, opt_r2: ok }
-        } else if self.kind == FreeVarCapture {
-            if CHECK_FREE_VARS {
-                // Safe fallback preserves defining closure (`limit = 10`)
-                Self { ..self, phase: Done, inlined: false, opt_r1: self.nat_r1, opt_r2: self.nat_r2 }
-            } else {
-                // Inlined into AOT validator where `limit` is missing -> ReferenceError (-99)!
-                Self { ..self, phase: Done, inlined: true, opt_r1: -99, opt_r2: -99 }
-            }
-        } else if self.kind == UnsafeEvalSyntax {
-            if REJECT_UNSAFE_SYNTAX {
-                Self { ..self, phase: Done, inlined: false, opt_r1: self.nat_r1, opt_r2: self.nat_r2 }
-            } else {
-                // Emitted `eval`/`this` into workerd AOT validator -> CSP/TypeError (-99)!
-                Self { ..self, phase: Done, inlined: true, opt_r1: -99, opt_r2: -99 }
-            }
-        } else if self.kind == StatefulDefaultFn {
-            if CHECK_PURE_ZERO_ARG_DEFAULT {
-                Self { ..self, phase: Done, inlined: false, opt_r1: self.nat_r1, opt_r2: self.nat_r2 }
-            } else {
-                // Frozen build-time constant `1` returned on BOTH calls instead of `1, 2`!
-                Self { ..self, phase: Done, inlined: true, opt_r1: 1, opt_r2: 1 }
-            }
+    action call2(self) -> State {
+        require self.phase == Call2;
+        let def_env: Map<Var, Int> = { Limit -> 10 };
+        let aot_env: Map<Var, Int> = {};
+        let nr2 = eval_in_env(self.expr, def_env, false, self.arg, self.nat_counter, 1, None, false);
+        let cr2 = if self.inlined {
+            eval_in_env(self.expr, aot_env, true, self.arg, self.cmp_counter, 1, Some(1), true)
         } else {
-            // MismatchedWrapper
-            if REQUIRE_UNIFORM_WRAPPER {
-                Self { ..self, phase: Done, inlined: false, opt_r1: self.nat_r1, opt_r2: self.nat_r2 }
-            } else {
-                // Compiled site 1's wrapper `v.array(s)` used for site 2 as well -> returns 10, 10!
-                Self { ..self, phase: Done, inlined: true, opt_r1: 10, opt_r2: 10 }
-            }
+            eval_in_env(self.expr, def_env, false, self.arg, self.cmp_counter, 1, None, false)
+        };
+        Self {
+            ..self,
+            phase: Done,
+            nat_r2: nr2,
+            cmp_r2: cr2,
         }
     }
 
     action next(self) -> State {
-        any { self.run_native(), self.compile_and_run() }
+        any { self.call1(), self.call2() }
+    }
+
+    fn is_done(self) -> Bool {
+        self.phase == Done
     }
 
     fn obs_equiv(self) -> Bool {
-        !(self.phase == Done) || (self.opt_r1 == self.nat_r1 && self.opt_r2 == self.nat_r2)
+        !(self.phase == Done) || (self.cmp_r1 == self.nat_r1 && self.cmp_r2 == self.nat_r2)
     }
 
     fn inlines_pure_closed(self) -> Bool {
-        !(self.phase == Done && self.kind == PureClosedCheck) || self.inlined
+        !(self.expr == GtConst(5)) || self.inlined
     }
 }
 
@@ -129,53 +163,29 @@ model fixed {
     init = State::init;
     next = State::next;
     invariants = [State::obs_equiv, State::inlines_pure_closed];
-    deadlock = false;
+    terminal = State::is_done;
 }
 
 model free_var_capture_bug {
+    ..fixed;
     const CHECK_FREE_VARS = false;
-    const REJECT_UNSAFE_SYNTAX = true;
-    const CHECK_PURE_ZERO_ARG_DEFAULT = true;
-    const REQUIRE_UNIFORM_WRAPPER = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv);
 }
 
 model unsafe_this_eval_async_bug {
-    const CHECK_FREE_VARS = true;
+    ..fixed;
     const REJECT_UNSAFE_SYNTAX = false;
-    const CHECK_PURE_ZERO_ARG_DEFAULT = true;
-    const REQUIRE_UNIFORM_WRAPPER = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv);
 }
 
 model impure_default_fn_bug {
-    const CHECK_FREE_VARS = true;
-    const REJECT_UNSAFE_SYNTAX = true;
+    ..fixed;
     const CHECK_PURE_ZERO_ARG_DEFAULT = false;
-    const REQUIRE_UNIFORM_WRAPPER = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv);
 }
 
 model mismatched_helper_wrapper_bug {
-    const CHECK_FREE_VARS = true;
-    const REJECT_UNSAFE_SYNTAX = true;
-    const CHECK_PURE_ZERO_ARG_DEFAULT = true;
+    ..fixed;
     const REQUIRE_UNIFORM_WRAPPER = false;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv);
 }

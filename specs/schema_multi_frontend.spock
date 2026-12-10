@@ -1,192 +1,206 @@
-// Soundness of @alloykit/schema multi-frontend compilation (Zod, Valibot, ArkType, Yup):
-//   1. Strict-object soundness: extra enumerable keys MUST be rejected; non-plain
-//      prototypes or mutating fields MUST clone (never leak mutated input or class proto).
-//   2. Fallback + import-pruning soundness: when a module contains an unsupported
-//      dynamic schema (e.g. .refine() / v.check() / .narrow() / .test()), that site
-//      falls back to the native library AND the library import MUST NOT be pruned.
-//      Conversely, when all sites compile, the library import IS pruned cleanly.
-//   3. Error-shape soundness: compiled safeParse / apply / parse wrappers MUST emit the
-//      exact frontend-native failure shape (Zod {success:false,error}, Valibot {success:false,issues},
-//      ArkType ArkTypeErrors, Yup throwing AlloySchemaError).
+// Dual-semantics executable model of @alloykit/schema multi-frontend compilation
+// (Zod, Valibot, ArkType, Yup).
 //
-// Code: packages/alloykit-schema/src/codegen.ts (emitStandardObjectBody, emitInlineParser),
-//       packages/alloykit-schema/src/runtime.ts (_wrapZod, _wrapValibot, _wrapArktype, _wrapYup),
-//       packages/alloykit-schema/src/transform.ts (transformSchemaSource, pruneDeadCode).
+// Models a concrete module with two sites (site0: static strict object { a: string };
+// site1: either static OR dynamic .refine() fallback), real dead-code import pruning,
+// and concrete input objects { keys, a_val, proto }.
+// Executes BOTH the native library interpreter AND the compiled+pruned module over
+// every frontend x object x module shape and asserts exact ParseResult parity!
+//
+// Code: packages/alloykit-schema/src/codegen.ts, runtime.ts, transform.ts.
 
-const CHECK_EXTRA_KEYS: Bool;
-const KEEP_IMPORT_ON_FALLBACK: Bool;
-const MATCH_FRONTEND_ERROR_SHAPE: Bool;
+const EMIT_STRICT_EXTRA_KEY_CHECK: Bool;
+const CLONE_NON_PLAIN_PROTO: Bool;
+const KEEP_LIB_WHEN_SITE_REFS_IT: Bool;
+const WRAP_PER_FRONTEND_STYLE: Bool;
 
 type Frontend = | Zod | Valibot | ArkType | Yup
-type SchemaKind = | StaticStrict | DynamicUnsupported
-type PayloadKind = | ValidPlain | ExtraKey | BadType | NonPlainProto
-type Phase = | Compile | Execute | Done
+type Key = | KeyA | KeyExtra
+type Val = | StrVal | NumVal
+type Proto = | PlainObj | CustomClass
+type Site1Kind = | StaticSite | DynamicFallback
+type Phase = | CompileModule | ExecBoth | Done
+
+type ParseResult =
+    | Ok(Proto)
+    | ZodSafeErr
+    | ValibotIssuesErr
+    | ArkErrorsObj
+    | YupThrowErr
+    | DanglingImportCrash
+
+fn err_for_frontend(fe: Frontend) -> ParseResult {
+    match fe {
+        Zod => ZodSafeErr,
+        Valibot => ValibotIssuesErr,
+        ArkType => ArkErrorsObj,
+        Yup => YupThrowErr,
+    }
+}
+
+fn eval_native_strict(
+    fe: Frontend,
+    keys: Set<Key>,
+    a_val: Val,
+    proto: Proto,
+) -> ParseResult {
+    if !(KeyA in keys) || a_val != StrVal || (KeyExtra in keys) {
+        err_for_frontend(fe)
+    } else {
+        let out_proto = match fe {
+            ArkType => proto,
+            _ => PlainObj,
+        };
+        Ok(out_proto)
+    }
+}
+
+fn eval_compiled_strict(
+    fe: Frontend,
+    keys: Set<Key>,
+    a_val: Val,
+    proto: Proto,
+) -> ParseResult {
+    let err_res = if WRAP_PER_FRONTEND_STYLE { err_for_frontend(fe) } else { ZodSafeErr };
+    let extra_rejected = EMIT_STRICT_EXTRA_KEY_CHECK && (KeyExtra in keys);
+    if !(KeyA in keys) || a_val != StrVal || extra_rejected {
+        err_res
+    } else {
+        let out_proto = match fe {
+            ArkType => proto,
+            _ => if CLONE_NON_PLAIN_PROTO { PlainObj } else { proto },
+        };
+        Ok(out_proto)
+    }
+}
 
 struct State {
     fe: Frontend,
-    schema: SchemaKind,
-    payload: PayloadKind,
+    site1: Site1Kind,
+    keys: Set<Key>,
+    a_val: Val,
+    proto: Proto,
     phase: Phase,
-    compiled: Bool,
-    import_pruned: Bool,
-    dangling_ref: Bool,
-    accepted_extra_key: Bool,
-    leaked_non_plain: Bool,
-    wrong_error_shape: Bool,
+    site0_compiled: Bool,
+    site1_compiled: Bool,
+    lib_import_kept: Bool,
+    nat_r0: ParseResult,
+    nat_r1: ParseResult,
+    cmp_r0: ParseResult,
+    cmp_r1: ParseResult,
 }
 
 impl State {
     action init() -> State {
-        any fe: Frontend {
-            any sc: SchemaKind {
-                any pl: PayloadKind {
-                    State {
-                        fe: fe,
-                        schema: sc,
-                        payload: pl,
-                        phase: Compile,
-                        compiled: false,
-                        import_pruned: false,
-                        dangling_ref: false,
-                        accepted_extra_key: false,
-                        leaked_non_plain: false,
-                        wrong_error_shape: false,
-                    }
-                }
+        any fe: Frontend, s1: Site1Kind, ks in ({ KeyA, KeyExtra }).subsets(), av: Val, pr: Proto {
+            State {
+                fe: fe,
+                site1: s1,
+                keys: ks,
+                a_val: av,
+                proto: pr,
+                phase: CompileModule,
+                site0_compiled: false,
+                site1_compiled: false,
+                lib_import_kept: true,
+                nat_r0: Ok(PlainObj),
+                nat_r1: Ok(PlainObj),
+                cmp_r0: Ok(PlainObj),
+                cmp_r1: Ok(PlainObj),
             }
         }
     }
 
-    action compile_step(self) -> State {
-        require self.phase == Compile;
-        if self.schema == StaticStrict {
-            Self {
-                ..self,
-                phase: Execute,
-                compiled: true,
-                import_pruned: true,
-                dangling_ref: false,
-            }
-        } else {
-            // Dynamic / unsupported schema falls back to native library.
-            let pruned = !KEEP_IMPORT_ON_FALLBACK;
-            Self {
-                ..self,
-                phase: Execute,
-                compiled: false,
-                import_pruned: pruned,
-                dangling_ref: pruned,
-            }
+    action compile_module(self) -> State {
+        require self.phase == CompileModule;
+        let s0_c = true;
+        let s1_c = self.site1 == StaticSite;
+        let site_refs_lib = !s0_c || !s1_c;
+        let keep_lib = site_refs_lib && KEEP_LIB_WHEN_SITE_REFS_IT;
+        Self {
+            ..self,
+            phase: ExecBoth,
+            site0_compiled: s0_c,
+            site1_compiled: s1_c,
+            lib_import_kept: keep_lib,
         }
     }
 
-    action execute_step(self) -> State {
-        require self.phase == Execute;
-        if !self.compiled {
-            // Native library handles fallback site identically if import was preserved.
-            Self { ..self, phase: Done }
-        } else if self.payload == ExtraKey {
-            let rejected = CHECK_EXTRA_KEYS;
-            let err_mismatch = rejected && !MATCH_FRONTEND_ERROR_SHAPE;
-            Self {
-                ..self,
-                phase: Done,
-                accepted_extra_key: !rejected,
-                wrong_error_shape: err_mismatch,
-            }
-        } else if self.payload == BadType {
-            Self {
-                ..self,
-                phase: Done,
-                wrong_error_shape: !MATCH_FRONTEND_ERROR_SHAPE,
-            }
-        } else if self.payload == NonPlainProto {
-            // Strict object clones non-plain inputs for Zod/Valibot/Yup and preserves
-            // identity for ArkType (never corrupting prototype invariants).
-            Self {
-                ..self,
-                phase: Done,
-                leaked_non_plain: false,
-            }
+    action exec_both(self) -> State {
+        require self.phase == ExecBoth;
+        let nr = eval_native_strict(self.fe, self.keys, self.a_val, self.proto);
+        let cr0 = if self.site0_compiled {
+            eval_compiled_strict(self.fe, self.keys, self.a_val, self.proto)
+        } else if self.lib_import_kept {
+            nr
         } else {
-            Self { ..self, phase: Done }
+            DanglingImportCrash
+        };
+        let cr1 = if self.site1_compiled {
+            eval_compiled_strict(self.fe, self.keys, self.a_val, self.proto)
+        } else if self.lib_import_kept {
+            nr
+        } else {
+            DanglingImportCrash
+        };
+        Self {
+            ..self,
+            phase: Done,
+            nat_r0: nr,
+            nat_r1: nr,
+            cmp_r0: cr0,
+            cmp_r1: cr1,
         }
     }
 
     action next(self) -> State {
-        if self.phase == Compile {
-            self.compile_step()
-        } else {
-            self.execute_step()
-        }
+        any { self.compile_module(), self.exec_both() }
     }
 
-    fn strict_rejects_extra_keys(self) -> Bool {
-        !self.accepted_extra_key
+    fn is_done(self) -> Bool {
+        self.phase == Done
     }
 
-    fn fallback_never_dangles(self) -> Bool {
-        !self.dangling_ref
+    fn obs_equiv(self) -> Bool {
+        !(self.phase == Done) || (self.cmp_r0 == self.nat_r0 && self.cmp_r1 == self.nat_r1)
     }
 
-    fn error_shape_always_matches_frontend(self) -> Bool {
-        !self.wrong_error_shape
-    }
-
-    fn static_schemas_strip_library(self) -> Bool {
-        !(self.phase == Done && self.schema == StaticStrict) || (self.compiled && self.import_pruned)
-    }
-
-    fn never_leaks_non_plain(self) -> Bool {
-        !self.leaked_non_plain
+    fn strips_lib_when_all_static(self) -> Bool {
+        !(self.phase == Done && self.site1 == StaticSite) || !self.lib_import_kept
     }
 }
 
 model fixed {
-    const CHECK_EXTRA_KEYS = true;
-    const KEEP_IMPORT_ON_FALLBACK = true;
-    const MATCH_FRONTEND_ERROR_SHAPE = true;
+    const EMIT_STRICT_EXTRA_KEY_CHECK = true;
+    const CLONE_NON_PLAIN_PROTO = true;
+    const KEEP_LIB_WHEN_SITE_REFS_IT = true;
+    const WRAP_PER_FRONTEND_STYLE = true;
     init = State::init;
     next = State::next;
-    invariants = [
-        State::strict_rejects_extra_keys,
-        State::fallback_never_dangles,
-        State::error_shape_always_matches_frontend,
-        State::static_schemas_strip_library,
-        State::never_leaks_non_plain,
-    ];
-    deadlock = false;
+    invariants = [State::obs_equiv, State::strips_lib_when_all_static];
+    terminal = State::is_done;
 }
 
 model missing_strict_key_check_bug {
-    const CHECK_EXTRA_KEYS = false;
-    const KEEP_IMPORT_ON_FALLBACK = true;
-    const MATCH_FRONTEND_ERROR_SHAPE = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::strict_rejects_extra_keys];
-    deadlock = false;
-    expect = invariant;
+    ..fixed;
+    const EMIT_STRICT_EXTRA_KEY_CHECK = false;
+    expect = invariant(State::obs_equiv);
+}
+
+model leak_non_plain_proto_bug {
+    ..fixed;
+    const CLONE_NON_PLAIN_PROTO = false;
+    expect = invariant(State::obs_equiv);
 }
 
 model eager_prune_on_fallback_bug {
-    const CHECK_EXTRA_KEYS = true;
-    const KEEP_IMPORT_ON_FALLBACK = false;
-    const MATCH_FRONTEND_ERROR_SHAPE = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::fallback_never_dangles];
-    deadlock = false;
-    expect = invariant;
+    ..fixed;
+    const KEEP_LIB_WHEN_SITE_REFS_IT = false;
+    expect = invariant(State::obs_equiv);
 }
 
 model wrong_error_shape_bug {
-    const CHECK_EXTRA_KEYS = true;
-    const KEEP_IMPORT_ON_FALLBACK = true;
-    const MATCH_FRONTEND_ERROR_SHAPE = false;
-    init = State::init;
-    next = State::next;
-    invariants = [State::error_shape_always_matches_frontend];
-    deadlock = false;
-    expect = invariant;
+    ..fixed;
+    const WRAP_PER_FRONTEND_STYLE = false;
+    expect = invariant(State::obs_equiv);
 }

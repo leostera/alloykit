@@ -374,6 +374,66 @@ theorem shared_subvalidator_dedup_equiv {Node Key I O : Type} [DecidableEq Key]
   | none => rfl
   | some fn => exact hValid n fn h x
 
+/-! ## Theorem 12: Standard Schema v1 (`~standard.validate`) Equivalence & Fresh JSON Schema Folding -/
+
+/-- Standard Schema v1 result discriminated union (`{ value }` vs `{ issues }`). -/
+inductive StandardResult (β : Type) where
+  | ok (value : β)
+  | fail (issueCount : Nat)
+  deriving DecidableEq, Repr
+
+/-- Wrapping an AOT validator `parse : α → Option β` into the Standard Schema v1 protocol. -/
+def standardValidate (parse : α → Option β) (x : α) : StandardResult β :=
+  match parse x with
+  | some v => .ok v
+  | none => .fail 1
+
+/-- Theorem 12 (Standard Schema v1 parity): if the compiled AOT validator agrees with the
+    native schema parser on every input `x`, then `~standard.validate(x)` produces identical
+    Standard Schema v1 outcomes (`{ value }` on success, `{ issues }` on failure). -/
+theorem standard_schema_v1_equiv
+    {α β : Type} (nativeParse compiledParse : α → Option β)
+    (hEquiv : ∀ x, compiledParse x = nativeParse x) :
+    ∀ x, standardValidate compiledParse x = standardValidate nativeParse x := by
+  intro x
+  unfold standardValidate
+  rw [hEquiv x]
+
+/-- Model of build-time JSON Schema folding: two consecutive calls where caller 1 mutates
+    its returned schema object's `title` field in place before caller 2 reads its schema. -/
+structure JsonSchemaHeap where
+  slot1 : String
+  slot2 : String
+  deriving DecidableEq, Repr
+
+/-- Fresh-literal emission (`() => ({ type: "object", title: orig })`): each call allocates
+    a distinct object, so mutating call 1 never aliases call 2. -/
+def evalFreshJsonSchema (orig mutated : String) : String :=
+  let h0 : JsonSchemaHeap := { slot1 := orig, slot2 := orig }
+  let h1 : JsonSchemaHeap := { h0 with slot1 := mutated }
+  h1.slot2
+
+/-- Buggy hoisted shared constant (`const _JS = { ... }; () => _JS`): mutating call 1
+    corrupts the shared object observed by call 2. -/
+def evalHoistedSharedJsonSchema (orig mutated : String) : String :=
+  let _shared0 := orig
+  let shared1 := mutated
+  shared1
+
+/-- Theorem 13 (Build-time JSON Schema fresh-literal non-aliasing): emitting a fresh object
+    literal at every folded `z.toJSONSchema(S)` / `toJsonSchema(S)` / `S["~standard"].jsonSchema`
+    site guarantees caller 2 always observes the original unmutated schema `orig`, for ANY
+    in-place mutation `mutated` performed by caller 1. -/
+theorem json_schema_fresh_literal_no_aliasing (orig mutated : String) :
+    evalFreshJsonSchema orig mutated = orig := rfl
+
+/-- Necessity counterexample (JSON Schema aliasing): hoisting a single shared mutable JSON
+    Schema object diverges from native per-call allocation whenever caller 1 mutates it! -/
+theorem json_schema_hoisted_shared_aliasing_diverges :
+    ∃ (orig mutated : String),
+      evalHoistedSharedJsonSchema orig mutated ≠ evalFreshJsonSchema orig mutated := by
+  refine ⟨"User", "MutatedUser", by decide⟩
+
 /-! ## Adversarial Non-Vacuity Witnesses & Necessity Counterexamples -/
 
 /-- Necessity counterexample (`SharedEmitRegistry`): if a buggy registry ignores the

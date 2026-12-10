@@ -1,191 +1,252 @@
-// Dual-semantics executable model of @alloykit/schema Ecosystem Bridges #2 & #3:
-//   - Bridge #2: Auto-compiling schema arguments in tRPC (.input/.output) and
-//     Hono (sValidator via ~standard.validate, zValidator via safeParseAsync).
-//   - Bridge #3: Build-time static JSON Schema folding (z.toJSONSchema, toJsonSchema,
-//     zodToJsonSchema, S["~standard"].jsonSchema.input/output) with fresh mutable
-//     object allocation per call (zero mutation aliasing).
+// Dual-semantics executable model of @alloykit/schema Ecosystem Bridges #2 & #3.
 //
-// Models BOTH a concrete Native Runtime and a concrete Compiled Runtime executing
-// the same trace of calls + caller mutations, asserting strict observational
-// equivalence (obs_equiv) at every step.
+// Bridge #3 (JSON Schema folding): models a concrete Heap (Map<Addr, SchemaObj>) where
+//   native z.toJSONSchema() allocates a fresh heap address on every call, while
+//   compiled folding either allocates a fresh literal/JSON.parse address OR (bug)
+//   returns a single hoisted const address 0. The caller mutates heap[addr1].title
+//   in place, calls getJsonSchema() a second time -> addr2, and reads heap[addr2].title.
 //
-// Code: packages/alloykit-schema/src/runtime.ts (_wrapZod.safeParseAsync, ~standard),
+// Bridge #2 (Ecosystem consumers): models compiled parser objects with a concrete
+//   method set (Set<Method>) and concrete validators executing over input values.
+//   Downstream consumers (tRPC v11, @hono/standard-validator, @hono/zod-validator,
+//   custom closure .input(fn)) dispatch dynamically against the object's real methods.
+//
+// Code: packages/alloykit-schema/src/runtime.ts (_wrapZod, _makeStandard),
 //       packages/alloykit-schema/src/transform.ts (schema_arg, json_schema_fold).
 
 const FRESH_OBJECT_PER_CALL: Bool;
-const EXPOSE_SAFE_PARSE_ASYNC: Bool;
-const EXPOSE_STANDARD_V1: Bool;
-const FALLBACK_ON_DYNAMIC: Bool;
+const WRAP_ZOD_HAS_SAFE_PARSE_ASYNC: Bool;
+const WRAPPERS_HAVE_STANDARD_V1: Bool;
+const SKIP_FUNCTION_SCHEMA_ARG: Bool;
 
-type TitleVal = | Orig | Mutated
-type Consumer = | TrpcStandard | HonoZValidator | HonoSValidator | TrpcDynamicFn
-type Payload = | Valid | Invalid
-type Outcome = | Pending | Ok | Err | Crash
-type Step = | Init | Call1Mutate | Call2Read | RunConsumer | Done
+type Addr = 0..4;
+type Title = | Orig | Mutated
+type Method = | Parse | SafeParse | SafeParseAsync | StandardValidate
+type Consumer = | TrpcV11 | HonoZValidator | HonoSValidator | TrpcCustomFn
+type ArgVal = | ValidUser | InvalidUser | CustomSpecial
+type ValOutcome = | Pending | Accepted(Int) | Rejected | TypeCrash
+type Phase = | Call1 | Mutate1 | Call2 | Dispatch | Done
+
+struct SchemaObj {
+    title: Title,
+}
+
+fn eval_static_schema(v: ArgVal) -> ValOutcome {
+    match v {
+        ValidUser => Accepted(1),
+        InvalidUser => Rejected,
+        CustomSpecial => Rejected,
+    }
+}
+
+fn eval_custom_closure(v: ArgVal) -> ValOutcome {
+    match v {
+        CustomSpecial => Accepted(2),
+        ValidUser => Rejected,
+        InvalidUser => Rejected,
+    }
+}
+
+fn dispatch_consumer(
+    c: Consumer,
+    methods: Set<Method>,
+    is_custom_fn: Bool,
+    v: ArgVal,
+) -> ValOutcome {
+    match c {
+        HonoZValidator =>
+            if SafeParseAsync in methods {
+                eval_static_schema(v)
+            } else {
+                TypeCrash
+            },
+        HonoSValidator =>
+            if StandardValidate in methods {
+                eval_static_schema(v)
+            } else {
+                TypeCrash
+            },
+        TrpcV11 =>
+            if StandardValidate in methods {
+                eval_static_schema(v)
+            } else {
+                TypeCrash
+            },
+        TrpcCustomFn =>
+            if is_custom_fn {
+                eval_custom_closure(v)
+            } else if StandardValidate in methods {
+                eval_static_schema(v)
+            } else {
+                TypeCrash
+            },
+    }
+}
 
 struct State {
     consumer: Consumer,
-    payload: Payload,
-    step: Step,
-    // Concrete native runtime state
-    nat_slot1: TitleVal,
-    nat_slot2: TitleVal,
-    nat_read2: TitleVal,
-    nat_outcome: Outcome,
-    // Concrete compiled runtime state
-    cmp_shared_const: TitleVal,
-    cmp_slot1: TitleVal,
-    cmp_slot2: TitleVal,
-    cmp_read2: TitleVal,
-    cmp_outcome: Outcome,
+    arg: ArgVal,
+    phase: Phase,
+    nat_heap: Map<Addr, SchemaObj>,
+    nat_next_addr: Addr,
+    nat_addr1: Addr,
+    nat_addr2: Addr,
+    nat_title2: Title,
+    nat_out: ValOutcome,
+    cmp_heap: Map<Addr, SchemaObj>,
+    cmp_next_addr: Addr,
+    cmp_addr1: Addr,
+    cmp_addr2: Addr,
+    cmp_title2: Title,
+    cmp_out: ValOutcome,
 }
 
 impl State {
     action init() -> State {
-        any c: Consumer {
-            any p: Payload {
-                State {
-                    consumer: c,
-                    payload: p,
-                    step: Init,
-                    nat_slot1: Orig,
-                    nat_slot2: Orig,
-                    nat_read2: Orig,
-                    nat_outcome: Pending,
-                    cmp_shared_const: Orig,
-                    cmp_slot1: Orig,
-                    cmp_slot2: Orig,
-                    cmp_read2: Orig,
-                    cmp_outcome: Pending,
-                }
+        any c: Consumer, a: ArgVal {
+            State {
+                consumer: c,
+                arg: a,
+                phase: Call1,
+                nat_heap: { 0 -> SchemaObj { title: Orig } },
+                nat_next_addr: 1,
+                nat_addr1: 0,
+                nat_addr2: 0,
+                nat_title2: Orig,
+                nat_out: Pending,
+                cmp_heap: { 0 -> SchemaObj { title: Orig } },
+                cmp_next_addr: 1,
+                cmp_addr1: 0,
+                cmp_addr2: 0,
+                cmp_title2: Orig,
+                cmp_out: Pending,
             }
         }
     }
 
-    // Caller mutates the first returned JSON Schema object's title in place.
-    action call1_and_mutate(self) -> State {
-        require self.step == Init;
+    action call1(self) -> State {
+        require self.phase == Call1;
+        let na = self.nat_next_addr;
+        let ca = if FRESH_OBJECT_PER_CALL { self.cmp_next_addr } else { 0 };
+        let cnext = if FRESH_OBJECT_PER_CALL { self.cmp_next_addr + 1 } else { self.cmp_next_addr };
+        let cheap = if FRESH_OBJECT_PER_CALL {
+            self.cmp_heap.update(ca, SchemaObj { title: Orig })
+        } else {
+            self.cmp_heap
+        };
         Self {
             ..self,
-            step: Call1Mutate,
-            nat_slot1: Mutated,
-            cmp_slot1: Mutated,
-            cmp_shared_const: if FRESH_OBJECT_PER_CALL { self.cmp_shared_const } else { Mutated },
+            phase: Mutate1,
+            nat_heap: self.nat_heap.update(na, SchemaObj { title: Orig }),
+            nat_next_addr: self.nat_next_addr + 1,
+            nat_addr1: na,
+            cmp_heap: cheap,
+            cmp_next_addr: cnext,
+            cmp_addr1: ca,
         }
     }
 
-    // Second call must observe the unmutated original title (zero aliasing).
-    action call2_read(self) -> State {
-        require self.step == Call1Mutate;
-        let cmp_val = if FRESH_OBJECT_PER_CALL { self.cmp_slot2 } else { self.cmp_shared_const };
+    action mutate1(self) -> State {
+        require self.phase == Mutate1;
         Self {
             ..self,
-            step: Call2Read,
-            nat_read2: self.nat_slot2,
-            cmp_read2: cmp_val,
+            phase: Call2,
+            nat_heap: self.nat_heap.update(self.nat_addr1, SchemaObj { title: Mutated }),
+            cmp_heap: self.cmp_heap.update(self.cmp_addr1, SchemaObj { title: Mutated }),
         }
     }
 
-    // Execute the downstream consumer (~standard.validate, safeParseAsync, or dynamic closure).
-    action run_consumer(self) -> State {
-        require self.step == Call2Read;
-        let nat_out = if self.payload == Valid { Ok } else { Err };
+    action call2_and_read(self) -> State {
+        require self.phase == Call2;
+        let na = self.nat_next_addr;
+        let nheap = self.nat_heap.update(na, SchemaObj { title: Orig });
+        let ca = if FRESH_OBJECT_PER_CALL { self.cmp_next_addr } else { 0 };
+        let cheap = if FRESH_OBJECT_PER_CALL {
+            self.cmp_heap.update(ca, SchemaObj { title: Orig })
+        } else {
+            self.cmp_heap
+        };
+        Self {
+            ..self,
+            phase: Dispatch,
+            nat_heap: nheap,
+            nat_addr2: na,
+            nat_title2: nheap[na].title,
+            cmp_heap: cheap,
+            cmp_addr2: ca,
+            cmp_title2: cheap[ca].title,
+        }
+    }
 
-        let cmp_out =
-            if self.consumer == HonoZValidator {
-                if !EXPOSE_SAFE_PARSE_ASYNC { Crash }
-                else if self.payload == Valid { Ok }
-                else { Err }
-            } else if self.consumer == HonoSValidator || self.consumer == TrpcStandard {
-                if !EXPOSE_STANDARD_V1 { Crash }
-                else if self.payload == Valid { Ok }
-                else { Err }
-            } else {
-                // TrpcDynamicFn: custom closure validator that MUST fall back cleanly
-                if !FALLBACK_ON_DYNAMIC { Ok }
-                else if self.payload == Valid { Ok }
-                else { Err }
-            };
+    action dispatch(self) -> State {
+        require self.phase == Dispatch;
+        let native_methods: Set<Method> = { Parse, SafeParse, SafeParseAsync, StandardValidate };
+        let nat_is_fn = self.consumer == TrpcCustomFn;
+        let nat_res = dispatch_consumer(self.consumer, native_methods, nat_is_fn, self.arg);
+
+        let base_methods: Set<Method> = { Parse, SafeParse };
+        let m1 = if WRAP_ZOD_HAS_SAFE_PARSE_ASYNC { base_methods | { SafeParseAsync } } else { base_methods };
+        let cmp_methods = if WRAPPERS_HAVE_STANDARD_V1 { m1 | { StandardValidate } } else { m1 };
+        let cmp_is_fn = self.consumer == TrpcCustomFn && SKIP_FUNCTION_SCHEMA_ARG;
+        let cmp_res = dispatch_consumer(self.consumer, cmp_methods, cmp_is_fn, self.arg);
 
         Self {
             ..self,
-            step: Done,
-            nat_outcome: nat_out,
-            cmp_outcome: cmp_out,
+            phase: Done,
+            nat_out: nat_res,
+            cmp_out: cmp_res,
         }
     }
 
     action next(self) -> State {
-        if self.step == Init {
-            self.call1_and_mutate()
-        } else if self.step == Call1Mutate {
-            self.call2_read()
-        } else {
-            self.run_consumer()
+        any {
+            self.call1(),
+            self.mutate1(),
+            self.call2_and_read(),
+            self.dispatch(),
         }
     }
 
-    // Observational equivalence between Native and Compiled runtimes across all steps
+    fn is_done(self) -> Bool {
+        self.phase == Done
+    }
+
     fn obs_equiv(self) -> Bool {
-        self.nat_read2 == self.cmp_read2 && self.nat_outcome == self.cmp_outcome
+        self.nat_title2 == self.cmp_title2 && self.nat_out == self.cmp_out
     }
 }
 
 model fixed {
     const FRESH_OBJECT_PER_CALL = true;
-    const EXPOSE_SAFE_PARSE_ASYNC = true;
-    const EXPOSE_STANDARD_V1 = true;
-    const FALLBACK_ON_DYNAMIC = true;
+    const WRAP_ZOD_HAS_SAFE_PARSE_ASYNC = true;
+    const WRAPPERS_HAVE_STANDARD_V1 = true;
+    const SKIP_FUNCTION_SCHEMA_ARG = true;
     init = State::init;
     next = State::next;
     invariants = [State::obs_equiv];
-    deadlock = false;
+    terminal = State::is_done;
 }
 
 model shared_json_schema_const_bug {
+    ..fixed;
     const FRESH_OBJECT_PER_CALL = false;
-    const EXPOSE_SAFE_PARSE_ASYNC = true;
-    const EXPOSE_STANDARD_V1 = true;
-    const FALLBACK_ON_DYNAMIC = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv);
 }
 
 model missing_safe_parse_async_bug {
-    const FRESH_OBJECT_PER_CALL = true;
-    const EXPOSE_SAFE_PARSE_ASYNC = false;
-    const EXPOSE_STANDARD_V1 = true;
-    const FALLBACK_ON_DYNAMIC = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    ..fixed;
+    const WRAP_ZOD_HAS_SAFE_PARSE_ASYNC = false;
+    expect = invariant(State::obs_equiv);
 }
 
 model missing_standard_v1_bug {
-    const FRESH_OBJECT_PER_CALL = true;
-    const EXPOSE_SAFE_PARSE_ASYNC = true;
-    const EXPOSE_STANDARD_V1 = false;
-    const FALLBACK_ON_DYNAMIC = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    ..fixed;
+    const WRAPPERS_HAVE_STANDARD_V1 = false;
+    expect = invariant(State::obs_equiv);
 }
 
 model rewrite_dynamic_consumer_schema_bug {
-    const FRESH_OBJECT_PER_CALL = true;
-    const EXPOSE_SAFE_PARSE_ASYNC = true;
-    const EXPOSE_STANDARD_V1 = true;
-    const FALLBACK_ON_DYNAMIC = false;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    ..fixed;
+    const SKIP_FUNCTION_SCHEMA_ARG = false;
+    expect = invariant(State::obs_equiv);
 }

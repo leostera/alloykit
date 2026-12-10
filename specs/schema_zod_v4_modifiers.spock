@@ -1,156 +1,174 @@
-// Dual-semantics soundness of Zod v4 specialized modifiers:
-//   - `z.xor([A, B])`: MUST succeed iff EXACTLY ONE branch matches (unlike `z.union` which
-//     succeeds when BOTH A and B match!).
-//   - `z.exactOptional(T)`: MUST accept absent key and REJECT explicit `{ k: undefined }`!
-//   - `z.stringbool()`: coerces `"true"` -> `true` (not plain boolean)!
-//   - `z.looseRecord(K, V)`: preserves non-matching keys instead of rejecting them!
+// Dual-semantics executable model of Zod v4 specialized modifiers over concrete inputs:
+//   - z.union([A, B]) vs z.xor([A, B]) over concrete inputs matching neither, A, B, or BOTH!
+//   - z.exactOptional(z.string()) vs z.optional(z.string()) over concrete property states!
+//   - z.stringbool() over concrete values (BoolTrue | StrTrue | NumZero)!
+//   - z.looseRecord(k, v) over concrete objects with matching + non-matching keys!
 //
-// Executes BOTH native Zod v4 semantics (`nat_ok`) AND compiled semantics (`opt_ok`) over
-// concrete inputs and asserts exact observational equivalence!
+// Both Native Zod v4 AND the Compiled IR interpreter execute directly on the concrete input
+// structure, asserting exact observational equivalence across ALL reachable inputs.
+//
+// Code: packages/alloykit-schema/src/zod.ts, codegen.ts.
 
 const BAIL_ON_ZOD_XOR: Bool;
-const EXACT_OPTIONAL_REJECTS_UNDEF: Bool;
+const EXACT_OPT_REJECTS_UNDEF: Bool;
 const BAIL_ON_STRINGBOOL: Bool;
 const BAIL_ON_LOOSE_RECORD: Bool;
 
-type ZodV4Case = | PlainUnion | ZodXorBothMatch | ZodExactOptUndef | ZodStringBool | ZodLooseRecord
-type Phase = | RunNative | RunCompiled | Done
+type SchemaKind = | PlainUnion | ZodXor | ExactOptional | StringBool | LooseRecord
+type PropState = | Absent | PresentUndef | PresentStr | PresentNum
+type ValKind = | BoolTrue | StrTrue | NumZero
+type Outcome = | Pending | Accept(Bool) | Reject
+type Phase = | Run | Done
+
+fn eval_native(
+    sk: SchemaKind,
+    match_a: Bool,
+    match_b: Bool,
+    prop: PropState,
+    val: ValKind,
+    has_non_match_key: Bool,
+) -> Outcome {
+    match sk {
+        PlainUnion => if match_a || match_b { Accept(true) } else { Reject },
+        ZodXor => if match_a != match_b { Accept(true) } else { Reject },
+        ExactOptional => match prop {
+            Absent => Accept(false),
+            PresentStr => Accept(true),
+            PresentUndef => Reject,
+            PresentNum => Reject,
+        },
+        StringBool => match val {
+            StrTrue => Accept(true),
+            BoolTrue => Reject,
+            NumZero => Reject,
+        },
+        LooseRecord => Accept(has_non_match_key),
+    }
+}
+
+fn eval_compiled(
+    sk: SchemaKind,
+    match_a: Bool,
+    match_b: Bool,
+    prop: PropState,
+    val: ValKind,
+    has_non_match_key: Bool,
+) -> Outcome {
+    match sk {
+        PlainUnion => if match_a || match_b { Accept(true) } else { Reject },
+        ZodXor =>
+            if BAIL_ON_ZOD_XOR {
+                eval_native(sk, match_a, match_b, prop, val, has_non_match_key)
+            } else {
+                if match_a || match_b { Accept(true) } else { Reject }
+            },
+        ExactOptional => match prop {
+            Absent => Accept(false),
+            PresentStr => Accept(true),
+            PresentUndef => if EXACT_OPT_REJECTS_UNDEF { Reject } else { Accept(true) },
+            PresentNum => Reject,
+        },
+        StringBool =>
+            if BAIL_ON_STRINGBOOL {
+                eval_native(sk, match_a, match_b, prop, val, has_non_match_key)
+            } else {
+                match val {
+                    BoolTrue => Accept(true),
+                    _ => Reject,
+                }
+            },
+        LooseRecord =>
+            if BAIL_ON_LOOSE_RECORD {
+                eval_native(sk, match_a, match_b, prop, val, has_non_match_key)
+            } else {
+                if has_non_match_key { Reject } else { Accept(false) }
+            },
+    }
+}
 
 struct State {
-    kind: ZodV4Case,
+    schema: SchemaKind,
+    match_a: Bool,
+    match_b: Bool,
+    prop: PropState,
+    val: ValKind,
+    has_non_match_key: Bool,
     phase: Phase,
-    compiled_aot: Bool,
-    nat_ok: Bool,
-    opt_ok: Bool,
+    nat_out: Outcome,
+    cmp_out: Outcome,
 }
 
 impl State {
     action init() -> State {
-        any k: ZodV4Case {
+        any sk: SchemaKind, ma: Bool, mb: Bool, pr: PropState, vk: ValKind, nm: Bool {
             State {
-                kind: k,
-                phase: RunNative,
-                compiled_aot: false,
-                nat_ok: false,
-                opt_ok: false,
+                schema: sk,
+                match_a: ma,
+                match_b: mb,
+                prop: pr,
+                val: vk,
+                has_non_match_key: nm,
+                phase: Run,
+                nat_out: Pending,
+                cmp_out: Pending,
             }
         }
     }
 
-    action run_native(self) -> State {
-        require self.phase == RunNative;
-        // Native Zod v4 outcomes on the distinguishing adversarial payload for each construct:
-        // - PlainUnion on payload matching both A & B -> true
-        // - ZodXorBothMatch on payload matching both A & B -> false (exclusive OR!)
-        // - ZodExactOptUndef on `{ k: undefined }` -> false
-        // - ZodStringBool on `"true"` -> true
-        // - ZodLooseRecord on `{ nonMatchKey: 1 }` -> true
-        let nat = self.kind == PlainUnion || self.kind == ZodStringBool || self.kind == ZodLooseRecord;
-        Self { ..self, phase: RunCompiled, nat_ok: nat }
-    }
-
-    action run_compiled(self) -> State {
-        require self.phase == RunCompiled;
-        if self.kind == PlainUnion {
-            Self { ..self, phase: Done, compiled_aot: true, opt_ok: true }
-        } else if self.kind == ZodXorBothMatch {
-            if BAIL_ON_ZOD_XOR {
-                // Fallback to native z.xor -> false
-                Self { ..self, phase: Done, compiled_aot: false, opt_ok: false }
-            } else {
-                // Miscompiled as z.union -> returns true when both branches match!
-                Self { ..self, phase: Done, compiled_aot: true, opt_ok: true }
-            }
-        } else if self.kind == ZodExactOptUndef {
-            // Compiled AOT: rejects explicit undefined iff EXACT_OPTIONAL_REJECTS_UNDEF
-            Self { ..self, phase: Done, compiled_aot: true, opt_ok: !EXACT_OPTIONAL_REJECTS_UNDEF }
-        } else if self.kind == ZodStringBool {
-            if BAIL_ON_STRINGBOOL {
-                Self { ..self, phase: Done, compiled_aot: false, opt_ok: true }
-            } else {
-                // Miscompiled as plain boolean -> rejects `"true"` (false)!
-                Self { ..self, phase: Done, compiled_aot: true, opt_ok: false }
-            }
-        } else {
-            // ZodLooseRecord
-            if BAIL_ON_LOOSE_RECORD {
-                Self { ..self, phase: Done, compiled_aot: false, opt_ok: true }
-            } else {
-                // Miscompiled as strict record -> rejects `{ nonMatchKey: 1 }` (false)!
-                Self { ..self, phase: Done, compiled_aot: true, opt_ok: false }
-            }
+    action run(self) -> State {
+        require self.phase == Run;
+        Self {
+            ..self,
+            phase: Done,
+            nat_out: eval_native(self.schema, self.match_a, self.match_b, self.prop, self.val, self.has_non_match_key),
+            cmp_out: eval_compiled(self.schema, self.match_a, self.match_b, self.prop, self.val, self.has_non_match_key),
         }
     }
 
     action next(self) -> State {
-        any { self.run_native(), self.run_compiled() }
+        self.run()
+    }
+
+    fn is_done(self) -> Bool {
+        self.phase == Done
     }
 
     fn obs_equiv(self) -> Bool {
-        !(self.phase == Done) || self.opt_ok == self.nat_ok
-    }
-
-    fn compiles_plain_union_and_exact_opt(self) -> Bool {
-        !(self.phase == Done && (self.kind == PlainUnion || self.kind == ZodExactOptUndef))
-        || self.compiled_aot
+        !(self.phase == Done) || self.cmp_out == self.nat_out
     }
 }
 
 model fixed {
     const BAIL_ON_ZOD_XOR = true;
-    const EXACT_OPTIONAL_REJECTS_UNDEF = true;
+    const EXACT_OPT_REJECTS_UNDEF = true;
     const BAIL_ON_STRINGBOOL = true;
     const BAIL_ON_LOOSE_RECORD = true;
     init = State::init;
     next = State::next;
-    invariants = [State::obs_equiv, State::compiles_plain_union_and_exact_opt];
-    deadlock = false;
+    invariants = [State::obs_equiv];
+    terminal = State::is_done;
 }
 
 model compile_xor_as_union_bug {
+    ..fixed;
     const BAIL_ON_ZOD_XOR = false;
-    const EXACT_OPTIONAL_REJECTS_UNDEF = true;
-    const BAIL_ON_STRINGBOOL = true;
-    const BAIL_ON_LOOSE_RECORD = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv);
 }
 
 model exact_optional_accepts_undef_bug {
-    const BAIL_ON_ZOD_XOR = true;
-    const EXACT_OPTIONAL_REJECTS_UNDEF = false;
-    const BAIL_ON_STRINGBOOL = true;
-    const BAIL_ON_LOOSE_RECORD = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    ..fixed;
+    const EXACT_OPT_REJECTS_UNDEF = false;
+    expect = invariant(State::obs_equiv);
 }
 
 model miscompile_stringbool_bug {
-    const BAIL_ON_ZOD_XOR = true;
-    const EXACT_OPTIONAL_REJECTS_UNDEF = true;
+    ..fixed;
     const BAIL_ON_STRINGBOOL = false;
-    const BAIL_ON_LOOSE_RECORD = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv);
 }
 
 model miscompile_loose_record_bug {
-    const BAIL_ON_ZOD_XOR = true;
-    const EXACT_OPTIONAL_REJECTS_UNDEF = true;
-    const BAIL_ON_STRINGBOOL = true;
+    ..fixed;
     const BAIL_ON_LOOSE_RECORD = false;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv);
 }

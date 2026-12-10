@@ -1,32 +1,45 @@
-// Dual-semantics soundness of `@alloykit/schema` source rewriting:
-//   1. Top-level compiled parser declarations MUST be inserted BEFORE top-level statements
-//      (after imports & directive prologues), otherwise top-level `const x = S.parse(raw)`
-//      hits a TDZ ReferenceError before `const __ak_P0 = ...` initializes!
-//   2. Nested calls `Outer.parse(Inner.parse(x))` MUST replace only the callee span
-//      (non-overlapping edits), otherwise editing the full outer call span corrupts/erases
-//      the inner edit!
-//   3. Explicit `compileSchema(S)` macro MUST NOT also be matched by auto-mode on its
-//      surrounding `.parse()` call (preventing double-compilation overlapping spans!).
+// Dual-semantics executable model of @alloykit/schema source rewriting:
+//   1. Executes a real top-level module statement sequence with a concrete TDZ binding
+//      table (Map<Var, SlotState>: TdzUninit -> Ready) to verify compiled parser const
+//      decls initialize BEFORE top-level calls use them!
+//   2. Validates concrete text-edit spans [start, end) with a real interval-overlap
+//      checker so nested calls Outer.parse(Inner.parse(x)) and explicit compile(S).parse(x)
+//      never produce overlapping edits!
+//
+// Code: packages/alloykit-schema/src/transform.ts (transformSchemaSource, applyTextEdits).
 
 const INSERT_DECLS_AFTER_IMPORTS: Bool;
 const EDIT_CALLEE_SPAN_ONLY: Bool;
 const SKIP_MACRO_SITES_IN_AUTO: Bool;
 
 type SourceShape = | TopLevelEval | NestedParseCalls | ExplicitCompileMacro
-type Phase = | Rewrite | ExecuteModule | Done
+type Var = | ParserP0 | ResultX
+type SlotState = | TdzUninit | Ready
+type Stmt = | DeclP0 | EvalUseP0
+type ExecRes = | Pending | OkResult | TdzRefErr | OverlapCorruptErr
+type Phase = | Rewrite | ExecStmt0 | ExecStmt1 | Done
+
+struct Span {
+    start: Nat,
+    end: Nat,
+}
+
+fn spans_overlap(a: Span, b: Span) -> Bool {
+    a.start < b.end && b.start < a.end
+}
 
 struct State {
     shape: SourceShape,
     phase: Phase,
-    // Concrete span ranges [edit0_start..edit0_end] and [edit1_start..edit1_end]
-    edit0_end: Int,
-    edit1_start: Int,
-    // Declaration order (decl_line vs use_line)
-    decl_line: Int,
-    use_line: Int,
-    // Execution results (1 = valid result, -1 = TDZ ReferenceError, -2 = corrupted overlapping text)
-    nat_out: Int,
-    opt_out: Int,
+    // Concrete emitted text-edit spans
+    edit0: Span,
+    edit1: Span,
+    // Concrete emitted module top-level statement order
+    stmts: Seq<Stmt>,
+    // Concrete JS module lexical environment (TDZ state of each const)
+    env: Map<Var, SlotState>,
+    nat_res: ExecRes,
+    cmp_res: ExecRes,
 }
 
 impl State {
@@ -35,55 +48,103 @@ impl State {
             State {
                 shape: s,
                 phase: Rewrite,
-                edit0_end: 0,
-                edit1_start: 100,
-                decl_line: 0,
-                use_line: 0,
-                nat_out: 0,
-                opt_out: 0,
+                edit0: Span { start: 0, end: 0 },
+                edit1: Span { start: 0, end: 0 },
+                stmts: [],
+                env: { ParserP0 -> TdzUninit, ResultX -> TdzUninit },
+                nat_res: Pending,
+                cmp_res: Pending,
             }
         }
     }
 
     action rewrite(self) -> State {
         require self.phase == Rewrite;
-        if self.shape == TopLevelEval {
-            // Imports end at line 2; top-level `const x = S.parse(raw)` is at line 5; EOF is line 20.
-            let dl = if INSERT_DECLS_AFTER_IMPORTS { 3 } else { 20 };
-            Self { ..self, phase: ExecuteModule, decl_line: dl, use_line: 5 }
-        } else if self.shape == NestedParseCalls {
-            // Outer call is [10..40]; outer callee is [10..21]; inner call is [22..39].
-            let e0_end = if EDIT_CALLEE_SPAN_ONLY { 21 } else { 40 };
-            Self { ..self, phase: ExecuteModule, edit0_end: e0_end, edit1_start: 22, decl_line: 3, use_line: 5 }
+        let ordered_stmts: Seq<Stmt> = if INSERT_DECLS_AFTER_IMPORTS {
+            [DeclP0, EvalUseP0]
         } else {
-            // Explicit `compileSchema(S).parse(x)`: macro span is [10..26]; auto span would be [10..34]
-            let e0_end = if SKIP_MACRO_SITES_IN_AUTO { 26 } else { 34 };
-            let e1_start = if SKIP_MACRO_SITES_IN_AUTO { 100 } else { 10 };
-            Self { ..self, phase: ExecuteModule, edit0_end: e0_end, edit1_start: e1_start, decl_line: 3, use_line: 5 }
+            [EvalUseP0, DeclP0]
+        };
+        let e0 = match self.shape {
+            TopLevelEval => Span { start: 10, end: 21 },
+            NestedParseCalls => if EDIT_CALLEE_SPAN_ONLY { Span { start: 10, end: 21 } } else { Span { start: 10, end: 40 } },
+            ExplicitCompileMacro => Span { start: 10, end: 26 },
+        };
+        let e1 = match self.shape {
+            TopLevelEval => Span { start: 50, end: 50 },
+            NestedParseCalls => Span { start: 22, end: 39 },
+            ExplicitCompileMacro => if SKIP_MACRO_SITES_IN_AUTO { Span { start: 50, end: 50 } } else { Span { start: 10, end: 34 } },
+        };
+        Self {
+            ..self,
+            phase: ExecStmt0,
+            edit0: e0,
+            edit1: e1,
+            stmts: ordered_stmts,
+            nat_res: OkResult,
         }
     }
 
-    action execute_module(self) -> State {
-        require self.phase == ExecuteModule;
-        let nat = 1;
-        let has_overlap = self.edit0_end > self.edit1_start;
-        let has_tdz = self.decl_line > self.use_line;
-        let opt = if has_overlap {
-            -2
-        } else if has_tdz {
-            -1
+    action exec_stmt0(self) -> State {
+        require self.phase == ExecStmt0;
+        if spans_overlap(self.edit0, self.edit1) {
+            Self { ..self, phase: Done, cmp_res: OverlapCorruptErr }
         } else {
-            1
-        };
-        Self { ..self, phase: Done, nat_out: nat, opt_out: opt }
+            let st = self.stmts[0];
+            match st {
+                DeclP0 => Self {
+                    ..self,
+                    phase: ExecStmt1,
+                    env: self.env.update(ParserP0, Ready),
+                },
+                EvalUseP0 =>
+                    if self.env[ParserP0] == Ready {
+                        Self { ..self, phase: ExecStmt1, env: self.env.update(ResultX, Ready) }
+                    } else {
+                        Self { ..self, phase: Done, cmp_res: TdzRefErr }
+                    },
+            }
+        }
+    }
+
+    action exec_stmt1(self) -> State {
+        require self.phase == ExecStmt1;
+        let st = self.stmts[1];
+        match st {
+            DeclP0 => Self {
+                ..self,
+                phase: Done,
+                env: self.env.update(ParserP0, Ready),
+                cmp_res: OkResult,
+            },
+            EvalUseP0 =>
+                if self.env[ParserP0] == Ready {
+                    Self {
+                        ..self,
+                        phase: Done,
+                        env: self.env.update(ResultX, Ready),
+                        cmp_res: OkResult,
+                    }
+                } else {
+                    Self { ..self, phase: Done, cmp_res: TdzRefErr }
+                },
+        }
     }
 
     action next(self) -> State {
-        any { self.rewrite(), self.execute_module() }
+        any {
+            self.rewrite(),
+            self.exec_stmt0(),
+            self.exec_stmt1(),
+        }
+    }
+
+    fn is_done(self) -> Bool {
+        self.phase == Done
     }
 
     fn obs_equiv(self) -> Bool {
-        !(self.phase == Done) || self.opt_out == self.nat_out
+        !(self.phase == Done) || self.cmp_res == self.nat_res
     }
 }
 
@@ -94,38 +155,23 @@ model fixed {
     init = State::init;
     next = State::next;
     invariants = [State::obs_equiv];
-    deadlock = false;
+    terminal = State::is_done;
 }
 
 model decls_at_eof_tdz_bug {
+    ..fixed;
     const INSERT_DECLS_AFTER_IMPORTS = false;
-    const EDIT_CALLEE_SPAN_ONLY = true;
-    const SKIP_MACRO_SITES_IN_AUTO = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv);
 }
 
 model nested_overlapping_edits_bug {
-    const INSERT_DECLS_AFTER_IMPORTS = true;
+    ..fixed;
     const EDIT_CALLEE_SPAN_ONLY = false;
-    const SKIP_MACRO_SITES_IN_AUTO = true;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv);
 }
 
 model double_compile_macro_bug {
-    const INSERT_DECLS_AFTER_IMPORTS = true;
-    const EDIT_CALLEE_SPAN_ONLY = true;
+    ..fixed;
     const SKIP_MACRO_SITES_IN_AUTO = false;
-    init = State::init;
-    next = State::next;
-    invariants = [State::obs_equiv];
-    deadlock = false;
-    expect = invariant;
+    expect = invariant(State::obs_equiv);
 }
