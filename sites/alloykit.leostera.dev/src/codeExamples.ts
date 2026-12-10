@@ -371,18 +371,18 @@ export const ARCHITECTURE_TABS: readonly ArchitectureTab[] = [
       "All 7 built-in adapters compose in one pass — Effect, Schema (Zod/Valibot/ArkType/Yup), Drizzle, XState, tRPC, Hono, and default-on @alloykit/ts (up to 125.9× faster on plain TS) — plus custom user AlloyKitAdapter[] plugins.",
     points: [
       "Flambda + ReScript compiler passes: .akx cross-module summaries, pre-staging dead-branch folding, self-TCO -> while(true), uncurrying, worker-wrapper option-bag unboxing, flow-sensitive shape/tag narrowing, return-IIFE flattening, LICM hoisting, and benefit-vs-size presets.",
-      "Standalone @alloykit/comptime, Standard Schema v1 (~standard), Hono sValidator/zValidator/vValidator + c.req.valid() fusion, tRPC .input()/.output() fusion, and 0 ms build-time JSON Schema folding.",
+      "Standalone @alloykit/comptime, Standard Schema v1 (~standard + Effect Schema.toStandardSchemaV1), Hono sValidator/zValidator/vValidator + c.req.valid() fusion, tRPC .input()/.output() fusion, and 0 ms build-time JSON Schema folding.",
       "Lean 4 & Spock run strictly offline in AlloyKit's own repo to verify our compiler's rewrite rules — user builds run only pure TypeScript inside Vite, esbuild, or Bun with zero Lean dependency.",
     ],
-    traceTitle: "offline compiler verification · main (7,182 checks)",
+    traceTitle: "offline compiler verification · main (7,202 checks)",
     traceLines: [
       { kind: "dim", text: "offline formal & upstream oracle suite · 12 packages (zero Lean in user builds)" },
       { kind: "pass", text: "  pass  Effect-TS/effect@4.2.1 + 3 repos     4,133 / 4,133" },
       { kind: "pass", text: "  pass  honojs/hono@5.0.0 (19 suites, AOT)     619 / 619" },
-      { kind: "pass", text: "  pass  Local oracle + fuzz (72/72 suites)   2,430 / 2,430" },
+      { kind: "pass", text: "  pass  Local oracle + fuzz (73/73 suites)   2,450 / 2,450" },
       { kind: "pass", text: "  pass  CF Workflows (22 Vite 8 Workers)     2,850+ / 0 regr." },
-      { kind: "pass", text: "  pass  Lean 4.36.0 (offline) & Spock        11/11 · 223+" },
-      { kind: "accent", text: "total   7,182 core checks · 2,850+ CF Workflows · 0 semguard errors" },
+      { kind: "pass", text: "  pass  Lean 4.36.0 (offline) & Spock        11/11 · 223/223" },
+      { kind: "accent", text: "total   7,202 core checks · 2,850+ CF Workflows · 0 semguard errors" },
     ],
   },
 ];
