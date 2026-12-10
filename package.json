@@ -1,0 +1,31 @@
+{
+  "name": "alloykit-monorepo",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "tsc -b tsconfig.build.json",
+    "clean": "tsc -b --clean tsconfig.build.json",
+    "check": "tsc --noEmit",
+    "lint": "semguard check",
+    "specs": "spock test specs/",
+    "formal": "cd formal && lake build",
+    "test": "bun test test/",
+    "bench:workerd": "bun bench/workerd.ts"
+  },
+  "devDependencies": {
+    "@alloykit/core": "workspace:*",
+    "@alloykit/effect": "workspace:*",
+    "@alloykit/esbuild": "workspace:*",
+    "@alloykit/vite": "workspace:*",
+    "@alloykit/bun": "workspace:*",
+    "@types/bun": "^1.3.11",
+    "effect": "^4.2.1",
+    "esbuild": "^0.27.7",
+    "fast-check": "^4.6.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.2"
+  }
+}

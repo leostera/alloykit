@@ -1,0 +1,21 @@
+{
+  "name": "@alloykit/bun",
+  "version": "0.0.1",
+  "description": "Bun.build plugin for AlloyKit",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@alloykit/core": "workspace:*",
+    "@alloykit/effect": "workspace:*"
+  }
+}

@@ -1,0 +1,13 @@
+# semguard: architectural invariants for AlloyKit. See https://semguard.leostera.dev.
+
+[project]
+
+[files]
+exclude = ["formal/.lake/**"]
+
+[rules]
+packs = ["typescript", "structure", "spock", "json", "toml", "datalog"]
+dir = ".semguard/rules"
+warn = []
+deny = []
+off = []

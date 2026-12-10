@@ -1,0 +1,3 @@
+% Pure Effect IR, Schema AST compiler, and JS codegen must remain 100%
+% TypeScript-agnostic, Effect-agnostic, and bundler-agnostic.
+ts:import(File, _, Specifier, _, Line), matchesRegex(File, "(^|/)packages/alloykit-effect/src/(ir|codegen|schema-v4)\\.ts$"), matchesRegex(Specifier, "^(typescript|effect$|effect/|vite|esbuild|rollup|bun|@alloykit/(core|esbuild|vite|bun))")

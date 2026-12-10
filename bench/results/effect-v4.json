@@ -1,0 +1,30 @@
+{
+  "timestamp": "2026-12-10T01:36:07.738Z",
+  "runtime": "Bun 1.4.5",
+  "effectVersion": "4.2.1",
+  "bundle": {
+    "nativeMinBytes": 372360,
+    "compiledMinBytes": 2918,
+    "minRatio": 127.6,
+    "nativeGzBytes": 123980,
+    "compiledGzBytes": 1085,
+    "gzRatio": 114.3
+  },
+  "latencyNs": {
+    "valid": {
+      "native": 9608.4,
+      "compiled": 158.3,
+      "speedup": 60.7
+    },
+    "typedError": {
+      "native": 10471.9,
+      "compiled": 492.2,
+      "speedup": 21.3
+    },
+    "schemaReject": {
+      "native": 9884.8,
+      "compiled": 440.7,
+      "speedup": 22.4
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "name": "@alloykit/effect",
+  "version": "0.0.1",
+  "description": "Bundle-time AOT compiler for EffectTS: lowers Effect.gen, pipe, Layer DI, Data.TaggedError, and Match to zero-overhead JS",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime.d.ts",
+      "default": "./dist/runtime.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@alloykit/core": "workspace:*"
+  }
+}

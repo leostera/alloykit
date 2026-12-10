@@ -1,0 +1,667 @@
+/**
+ * Source-to-source EffectTS bundle-time compiler.
+ *
+ * Orchestrates:
+ *  1. Top-level declaration analysis (Services, TaggedErrors, Schemas, Layers, Effect helpers/thunks)
+ *  2. Call-site lowering (Effect.runSync/runPromise/Exit, Match.value, Schema.decodeUnknownSync/is)
+ *  3. Emission of minimal used runtime imports + compiled helper functions
+ *  4. Iterative dead declaration and dead `effect` import pruning
+ */
+
+import ts from "typescript";
+import {
+  applyTextEdits,
+  evaluateExpressionSlice,
+  extendShadowedScope,
+  isExportedStatement,
+  pickSafePrefix,
+  pruneDeadCode,
+  type OptimizePreset,
+  type TextEdit,
+  type UnsupportedBehavior,
+} from "@alloykit/core";
+import {
+  analyzeEffectExpr,
+  analyzeGenBody,
+  analyzeLayerExpr,
+  collectEffectImports,
+  isNsMember,
+  matchServiceClass,
+  matchTaggedErrorClass,
+  tryAnalyzeMatchExpr,
+  type CompiledHelperDecl,
+  type ModuleAnalysisContext,
+} from "./analyze.js";
+import {
+  emitEffectBody,
+  emitEffectThunk,
+  emitMatchExpr,
+  type CodegenContext,
+  type RuntimeNames,
+} from "./codegen.js";
+import { AlloyEffectUnsupportedError, type EffectIR } from "./ir.js";
+import { compileEffectV4Schema } from "./schema-v4.js";
+
+export interface EffectTransformOptions {
+  /** Optimization preset (default: "balanced"). */
+  readonly optimize?: OptimizePreset;
+  /**
+   * How to handle Effect sites that require fiber runtime or unsupported ops:
+   * - "fallback" (default): keep that call site on native `effect`
+   * - "warn": log warning and keep on native `effect`
+   * - "error": throw AlloyEffectUnsupportedError
+   */
+  readonly onUnsupported?: UnsupportedBehavior;
+  /** Runtime specifier emitted in compiled output (default: "@alloykit/effect/runtime"). */
+  readonly runtimeSpecifier?: string;
+}
+
+export interface TransformResult {
+  readonly code: string;
+  readonly compiledCount: number;
+  readonly fallbackCount: number;
+}
+
+function unwrapParens(node: ts.Expression): ts.Expression {
+  let cur = node;
+  while (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur)) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function isEffectModuleSpecifier(spec: string): boolean {
+  return spec === "effect" || spec.startsWith("effect/");
+}
+
+/** Check if an expression looks like a pure Schema constructor (`Schema.*`). */
+function looksLikeSchemaExpr(expr: ts.Expression, ctx: ModuleAnalysisContext): boolean {
+  let found = false;
+  const visit = (n: ts.Node) => {
+    if (found) return;
+    if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression)) {
+      if (ctx.imports.bindings.get(n.expression.text) === "Schema") {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(expr);
+  return found;
+}
+
+/**
+ * Transform a TypeScript/JavaScript source file, compiling fiber-free EffectTS
+ * programs to zero-overhead, zero-`eval` JS and pruning unused `effect` imports.
+ * Returns `null` if the file contains no Effect imports or nothing was transformed.
+ */
+export async function transformEffectSource(
+  source: string,
+  filePath: string,
+  options: EffectTransformOptions = {},
+): Promise<TransformResult | null> {
+  const onUnsupported: UnsupportedBehavior = options.onUnsupported ?? "fallback";
+  const runtimeSpecifier = options.runtimeSpecifier ?? "@alloykit/effect/runtime";
+
+  const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.ESNext, true);
+  const imports = collectEffectImports(sf);
+  if (!imports.hasEffectImports) return null;
+
+  const prefix = pickSafePrefix(source, "__ak_");
+  const rt: RuntimeNames = {
+    fail: `${prefix}fail`,
+    die: `${prefix}die`,
+    isFail: `${prefix}isFail`,
+    unwrapDie: `${prefix}unwrapDie`,
+    runSync: `${prefix}runSync`,
+    runSyncExit: `${prefix}runSyncExit`,
+    runPromise: `${prefix}runPromise`,
+    runPromiseExit: `${prefix}runPromiseExit`,
+    taggedError: `${prefix}taggedError`,
+    schemaFail: `${prefix}schemaFail`,
+    schemaThrow: `${prefix}schemaThrow`,
+  };
+  const exitIsSuccessName = `${prefix}exitIsSuccess`;
+  const exitIsFailureName = `${prefix}exitIsFailure`;
+
+  const usedRuntime = new Set<keyof RuntimeNames>();
+  let usedExitIsSuccess = false;
+  let usedExitIsFailure = false;
+
+  const cgCtx: CodegenContext = {
+    rt,
+    envVar: `${prefix}env`,
+    usedRuntime,
+    varCounter: 0,
+  };
+
+  const schemaHelpers = {
+    failExpr: (pathExpr: string, msgLit: string) => {
+      usedRuntime.add("schemaFail");
+      return `${rt.schemaFail}(${pathExpr}, ${msgLit})`;
+    },
+    isFailExpr: (v: string) => {
+      usedRuntime.add("isFail");
+      return `${rt.isFail}(${v})`;
+    },
+  };
+
+  const ctx: ModuleAnalysisContext = {
+    sf,
+    source,
+    filePath,
+    imports,
+    schemaHelpers,
+    services: new Map(),
+    serviceMethods: new Map(),
+    layers: new Map(),
+    helpers: new Map(),
+    prunableBindings: new Set(),
+    layerIdCounter: 0,
+  };
+
+  const emitBodyFn = (ir: EffectIR, envVar: string) => emitEffectBody(ir, cgCtx, envVar);
+
+  const edits: TextEdit[] = [];
+  let compiledCount = 0;
+  let fallbackCount = 0;
+
+  // ── Pass 1: Collect declarations (top-level AND function-block-local Layers / Effect helpers) ──
+
+  const localPrunableStmts: Array<{ readonly stmt: ts.Statement; readonly name: string; readonly compiledDecl?: string }> = [];
+
+  async function registerBindingStatement(
+    stmt: ts.Statement,
+    isTopLevel: boolean,
+    shadowed: ReadonlySet<string>,
+  ): Promise<void> {
+    if (isTopLevel && ts.isClassDeclaration(stmt)) {
+      const svc = matchServiceClass(stmt, ctx);
+      if (svc) {
+        ctx.services.set(svc.className, svc.tag);
+        if (!isExportedStatement(stmt)) ctx.prunableBindings.add(svc.className);
+        return;
+      }
+      const errCls = matchTaggedErrorClass(stmt, ctx);
+      if (errCls) {
+        usedRuntime.add("taggedError");
+        edits.push({
+          start: errCls.heritageNode.getStart(sf),
+          end: errCls.heritageNode.getEnd(),
+          replacement: `${rt.taggedError}(${JSON.stringify(errCls.tag)})`,
+        });
+        compiledCount++;
+        return;
+      }
+    }
+
+    if (ts.isVariableStatement(stmt) && stmt.declarationList.declarations.length === 1) {
+      const decl = stmt.declarationList.declarations[0]!;
+      if (!ts.isIdentifier(decl.name) || !decl.initializer) return;
+      const name = decl.name.text;
+      const init = unwrapParens(decl.initializer);
+
+      if (isTopLevel && !isExportedStatement(stmt) && looksLikeSchemaExpr(init, ctx)) {
+        ctx.prunableBindings.add(name);
+      }
+
+      // Layer declaration
+      try {
+        const layerIr = await analyzeLayerExpr(init, ctx, shadowed, emitBodyFn, new Map(), name);
+        ctx.layers.set(name, layerIr);
+        if (isTopLevel && !isExportedStatement(stmt)) ctx.prunableBindings.add(name);
+        else if (!isTopLevel) localPrunableStmts.push({ stmt, name });
+        return;
+      } catch {
+        // Not a Layer expression
+      }
+
+      // Effect.fn("name")(function* (args) { ... })
+      if (ts.isCallExpression(init) && ts.isCallExpression(unwrapParens(init.expression))) {
+        const outer = unwrapParens(init.expression) as ts.CallExpression;
+        if (isNsMember(outer.expression, "Effect", "fn", ctx, shadowed) && init.arguments.length === 1) {
+          const genArg = unwrapParens(init.arguments[0]!);
+          if (ts.isFunctionExpression(genArg) && genArg.asteriskToken) {
+            try {
+              const params = genArg.parameters.map((p) => source.slice(p.name.getStart(sf), p.name.getEnd()));
+              const bodyIr = await analyzeGenBody(genArg.body, ctx, extendShadowedScope(genArg, shadowed), new Map(), {
+                emitEffectBodyFn: emitBodyFn,
+              });
+              const compiledName = isTopLevel ? `${prefix}fn_${name}` : `${prefix}lfn_${name}_${stmt.getStart(sf)}`;
+              ctx.helpers.set(name, { name, compiledName, params, bodyIr, isThunk: false, stmt });
+              if (isTopLevel && !isExportedStatement(stmt)) ctx.prunableBindings.add(name);
+              else if (!isTopLevel) {
+                const needsEnv = bodyIr.caps.services.size > 0;
+                const asyncKw = bodyIr.caps.isAsync ? "async " : "";
+                const fullParams = needsEnv ? [...params, cgCtx.envVar] : params;
+                const bodyJs = emitEffectBody(bodyIr, cgCtx);
+                localPrunableStmts.push({
+                  stmt,
+                  name,
+                  compiledDecl: `const ${compiledName} = ${asyncKw}(${fullParams.join(", ")}) => {\n${bodyJs}\n};`,
+                });
+              }
+              return;
+            } catch {
+              // Unsupported Effect.fn body
+            }
+          }
+        }
+      }
+
+      // Effect-returning arrow/function helper
+      if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && !init.asteriskToken) {
+        let bodyExpr: ts.Expression | null = null;
+        if (!ts.isBlock(init.body)) bodyExpr = init.body;
+        else if (
+          init.body.statements.length === 1 &&
+          ts.isReturnStatement(init.body.statements[0]!) &&
+          init.body.statements[0]!.expression
+        ) {
+          bodyExpr = init.body.statements[0]!.expression;
+        }
+        if (bodyExpr) {
+          try {
+            const bodyIr = await analyzeEffectExpr(
+              bodyExpr,
+              ctx,
+              extendShadowedScope(init, shadowed),
+              new Map(),
+              { emitEffectBodyFn: emitBodyFn },
+            );
+            const params = init.parameters.map((p) => source.slice(p.name.getStart(sf), p.name.getEnd()));
+            const compiledName = isTopLevel ? `${prefix}fn_${name}` : `${prefix}lfn_${name}_${stmt.getStart(sf)}`;
+            ctx.helpers.set(name, { name, compiledName, params, bodyIr, isThunk: false, stmt });
+            if (isTopLevel && !isExportedStatement(stmt)) ctx.prunableBindings.add(name);
+            else if (!isTopLevel) {
+              const needsEnv = bodyIr.caps.services.size > 0;
+              const asyncKw = bodyIr.caps.isAsync ? "async " : "";
+              const fullParams = needsEnv ? [...params, cgCtx.envVar] : params;
+              const bodyJs = emitEffectBody(bodyIr, cgCtx);
+              localPrunableStmts.push({
+                stmt,
+                name,
+                compiledDecl: `const ${compiledName} = ${asyncKw}(${fullParams.join(", ")}) => {\n${bodyJs}\n};`,
+              });
+            }
+            return;
+          } catch {
+            // Regular function
+          }
+        }
+      }
+
+      // Lazy Effect thunk: `const inc = Effect.sync(...)`
+      try {
+        const bodyIr = await analyzeEffectExpr(init, ctx, shadowed, new Map(), {
+          emitEffectBodyFn: emitBodyFn,
+        });
+        const compiledName = isTopLevel ? `${prefix}eff_${name}` : `${prefix}leff_${name}_${stmt.getStart(sf)}`;
+        ctx.helpers.set(name, { name, compiledName, params: [], bodyIr, isThunk: true, stmt });
+        if (isTopLevel && !isExportedStatement(stmt)) ctx.prunableBindings.add(name);
+        else if (!isTopLevel) {
+          const needsEnv = bodyIr.caps.services.size > 0;
+          const asyncKw = bodyIr.caps.isAsync ? "async " : "";
+          const fullParams = needsEnv ? [cgCtx.envVar] : [];
+          const bodyJs = emitEffectBody(bodyIr, cgCtx);
+          localPrunableStmts.push({
+            stmt,
+            name,
+            compiledDecl: `const ${compiledName} = ${asyncKw}(${fullParams.join(", ")}) => {\n${bodyJs}\n};`,
+          });
+        }
+        return;
+      } catch {
+        // Not an Effect expression
+      }
+    }
+
+    if (isTopLevel && ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body && !stmt.asteriskToken) {
+      if (
+        stmt.body.statements.length === 1 &&
+        ts.isReturnStatement(stmt.body.statements[0]!) &&
+        stmt.body.statements[0]!.expression
+      ) {
+        try {
+          const name = stmt.name.text;
+          const bodyIr = await analyzeEffectExpr(
+            stmt.body.statements[0]!.expression,
+            ctx,
+            extendShadowedScope(stmt, shadowed),
+            new Map(),
+            { emitEffectBodyFn: emitBodyFn },
+          );
+          const params = stmt.parameters.map((p) => source.slice(p.name.getStart(sf), p.name.getEnd()));
+          ctx.helpers.set(name, {
+            name,
+            compiledName: `${prefix}fn_${name}`,
+            params,
+            bodyIr,
+            isThunk: false,
+            stmt,
+          });
+          if (!isExportedStatement(stmt)) ctx.prunableBindings.add(name);
+        } catch {
+          // Regular function
+        }
+      }
+    }
+  }
+
+  for (const stmt of sf.statements) {
+    await registerBindingStatement(stmt, true, new Set());
+    // Also scan immediate body of top-level functions (e.g. Worker fetch/handler functions)
+    if (ts.isFunctionDeclaration(stmt) && stmt.body) {
+      const fnShadowed = extendShadowedScope(stmt, new Set());
+      for (const inner of stmt.body.statements) {
+        await registerBindingStatement(inner, false, fnShadowed);
+      }
+    }
+  }
+
+  const localBindingNames = new Set(localPrunableStmts.map((l) => l.name));
+
+  // ── Pass 2: Walk AST to find & rewrite boundary call sites ──
+
+  const pendingCalls: Array<{
+    readonly kind: "runSync" | "runSyncExit" | "runPromise" | "runPromiseExit" | "exitIsSuccess" | "exitIsFailure" | "match" | "schemaDecodeSync" | "schemaIs";
+    readonly node: ts.CallExpression;
+    readonly shadowed: ReadonlySet<string>;
+  }> = [];
+
+  const coveredSpans: Array<{ start: number; end: number }> = [];
+  const isInsideCovered = (node: ts.Node) => {
+    const s = node.getStart(sf);
+    const e = node.getEnd();
+    return coveredSpans.some((r) => s >= r.start && e <= r.end);
+  };
+
+  const walk = (node: ts.Node, shadowed: ReadonlySet<string>) => {
+    if (ts.isTypeNode(node)) return;
+    if (isInsideCovered(node)) return;
+
+    if (ts.isCallExpression(node)) {
+      // Boundary Effect runners
+      if (isNsMember(node.expression, "Effect", "runSync", ctx, shadowed) && node.arguments.length === 1) {
+        pendingCalls.push({ kind: "runSync", node, shadowed });
+        coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
+        return;
+      }
+      if (isNsMember(node.expression, "Effect", "runSyncExit", ctx, shadowed) && node.arguments.length === 1) {
+        pendingCalls.push({ kind: "runSyncExit", node, shadowed });
+        coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
+        return;
+      }
+      if (isNsMember(node.expression, "Effect", "runPromise", ctx, shadowed) && node.arguments.length === 1) {
+        pendingCalls.push({ kind: "runPromise", node, shadowed });
+        coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
+        return;
+      }
+      if (isNsMember(node.expression, "Effect", "runPromiseExit", ctx, shadowed) && node.arguments.length === 1) {
+        pendingCalls.push({ kind: "runPromiseExit", node, shadowed });
+        coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
+        return;
+      }
+      if (isNsMember(node.expression, "Exit", "isSuccess", ctx, shadowed) && node.arguments.length === 1) {
+        pendingCalls.push({ kind: "exitIsSuccess", node, shadowed });
+        coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
+        return;
+      }
+      if (isNsMember(node.expression, "Exit", "isFailure", ctx, shadowed) && node.arguments.length === 1) {
+        pendingCalls.push({ kind: "exitIsFailure", node, shadowed });
+        coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
+        return;
+      }
+
+      // Standalone Schema.decodeUnknownSync(S)(raw) / Schema.is(S)(raw)
+      if (ts.isCallExpression(unwrapParens(node.expression)) && node.arguments.length === 1) {
+        const outer = unwrapParens(node.expression) as ts.CallExpression;
+        if (isNsMember(outer.expression, "Schema", "decodeUnknownSync", ctx, shadowed) && outer.arguments.length === 1) {
+          pendingCalls.push({ kind: "schemaDecodeSync", node, shadowed });
+          coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
+          return;
+        }
+        if (isNsMember(outer.expression, "Schema", "is", ctx, shadowed) && outer.arguments.length === 1) {
+          pendingCalls.push({ kind: "schemaIs", node, shadowed });
+          coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
+          return;
+        }
+      }
+
+      // Match.value(x).pipe(...)
+      const matchIr = tryAnalyzeMatchExpr(node, ctx, shadowed);
+      if (matchIr) {
+        pendingCalls.push({ kind: "match", node, shadowed });
+        coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
+        return;
+      }
+    }
+
+    let nextShadowed = extendShadowedScope(node, shadowed);
+    // Do not self-shadow function-local Layers/helpers inside their own declaring function block
+    if (ts.isBlock(node) && node.parent && ts.isFunctionDeclaration(node.parent) && localBindingNames.size > 0) {
+      const filtered = new Set(nextShadowed);
+      for (const name of localBindingNames) filtered.delete(name);
+      nextShadowed = filtered;
+    }
+    ts.forEachChild(node, (c) => walk(c, nextShadowed));
+  };
+
+  for (const stmt of sf.statements) {
+    walk(stmt, new Set());
+  }
+
+  for (const call of pendingCalls) {
+    try {
+      if (call.kind === "exitIsSuccess") {
+        usedExitIsSuccess = true;
+        const argText = source.slice(call.node.arguments[0]!.getStart(sf), call.node.arguments[0]!.getEnd());
+        edits.push({
+          start: call.node.getStart(sf),
+          end: call.node.getEnd(),
+          replacement: `${exitIsSuccessName}(${argText})`,
+        });
+        compiledCount++;
+        continue;
+      }
+
+      if (call.kind === "exitIsFailure") {
+        usedExitIsFailure = true;
+        const argText = source.slice(call.node.arguments[0]!.getStart(sf), call.node.arguments[0]!.getEnd());
+        edits.push({
+          start: call.node.getStart(sf),
+          end: call.node.getEnd(),
+          replacement: `${exitIsFailureName}(${argText})`,
+        });
+        compiledCount++;
+        continue;
+      }
+
+      if (call.kind === "match") {
+        const matchIr = tryAnalyzeMatchExpr(call.node, ctx, call.shadowed)!;
+        edits.push({
+          start: call.node.getStart(sf),
+          end: call.node.getEnd(),
+          replacement: emitMatchExpr(matchIr, cgCtx),
+        });
+        compiledCount++;
+        continue;
+      }
+
+      if (call.kind === "schemaDecodeSync") {
+        const outer = unwrapParens(call.node.expression) as ts.CallExpression;
+        const liveSchema = await evaluateExpressionSlice(sf, source, filePath, outer.arguments[0]!);
+        const validator = compileEffectV4Schema(liveSchema, {
+          failExpr: (pathExpr, msgLit) => {
+            usedRuntime.add("schemaThrow");
+            return `${rt.schemaThrow}(${pathExpr}, ${msgLit})`;
+          },
+          isFailExpr: (v) => {
+            usedRuntime.add("isFail");
+            return `${rt.isFail}(${v})`;
+          },
+        });
+        const inputText = source.slice(call.node.arguments[0]!.getStart(sf), call.node.arguments[0]!.getEnd());
+        edits.push({
+          start: call.node.getStart(sf),
+          end: call.node.getEnd(),
+          replacement: `(${validator})(${inputText})`,
+        });
+        compiledCount++;
+        continue;
+      }
+
+      if (call.kind === "schemaIs") {
+        const outer = unwrapParens(call.node.expression) as ts.CallExpression;
+        const liveSchema = await evaluateExpressionSlice(sf, source, filePath, outer.arguments[0]!);
+        const validator = compileEffectV4Schema(liveSchema, schemaHelpers);
+        usedRuntime.add("isFail");
+        const inputText = source.slice(call.node.arguments[0]!.getStart(sf), call.node.arguments[0]!.getEnd());
+        edits.push({
+          start: call.node.getStart(sf),
+          end: call.node.getEnd(),
+          replacement: `(!${rt.isFail}((${validator})(${inputText})))`,
+        });
+        compiledCount++;
+        continue;
+      }
+
+      // Effect.runSync / runSyncExit / runPromise / runPromiseExit
+      const effIr = await analyzeEffectExpr(call.node.arguments[0]!, ctx, call.shadowed, new Map(), {
+        emitEffectBodyFn: emitBodyFn,
+      });
+
+      if (effIr.caps.services.size > 0) {
+        throw new AlloyEffectUnsupportedError(
+          `Unprovided Effect service(s) at run boundary: ${[...effIr.caps.services].join(", ")}`,
+        );
+      }
+
+      if ((call.kind === "runSync" || call.kind === "runSyncExit") && effIr.caps.isAsync) {
+        throw new AlloyEffectUnsupportedError(`Cannot lower async Effect inside ${call.kind}`);
+      }
+
+      const runnerKey: keyof RuntimeNames = call.kind;
+      usedRuntime.add(runnerKey);
+      const thunkJs = emitEffectThunk(effIr, cgCtx, false);
+      edits.push({
+        start: call.node.getStart(sf),
+        end: call.node.getEnd(),
+        replacement: `${rt[runnerKey]}(${thunkJs})`,
+      });
+      compiledCount++;
+    } catch (err) {
+      if (err instanceof AlloyEffectUnsupportedError) {
+        fallbackCount++;
+        if (onUnsupported === "error") throw err;
+        if (onUnsupported === "warn") {
+          console.warn(`[alloykit/effect] ${filePath}: fallback to native effect (${err.message})`);
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (edits.length === 0) {
+    return null;
+  }
+
+  // Replace local Layer / Effect helper declarations inside functions when no fallback occurred
+  if (fallbackCount === 0) {
+    for (const local of localPrunableStmts) {
+      const s = local.stmt.getStart(sf);
+      const e = local.stmt.getEnd();
+      const overlaps = edits.some((ed) => !(e <= ed.start || s >= ed.end));
+      if (!overlaps) {
+        edits.push({ start: s, end: e, replacement: local.compiledDecl ?? "" });
+      }
+    }
+  }
+
+  // ── Pass 3: Apply edits, emit only referenced compiled helpers + runtime imports, prune dead code ──
+
+  let transformed = applyTextEdits(source, edits);
+
+  // Determine which top-level compiled helpers are actually referenced in the transformed code
+  const localCompiledSet = new Set(localPrunableStmts.map((l) => l.name));
+  const neededHelpers = new Set<string>();
+  const findNeeded = (code: string) => {
+    let added = false;
+    for (const [name, helper] of ctx.helpers) {
+      if (localCompiledSet.has(name)) continue;
+      if (!neededHelpers.has(name) && code.includes(helper.compiledName)) {
+        neededHelpers.add(name);
+        added = true;
+      }
+    }
+    return added;
+  };
+  findNeeded(transformed);
+
+  // Transitive closure of helpers calling other helpers
+  const emittedHelperDecls: string[] = [];
+  const emittedHelperNames = new Set<string>();
+  let progress = true;
+  while (progress) {
+    progress = false;
+    for (const name of neededHelpers) {
+      if (emittedHelperNames.has(name)) continue;
+      const h = ctx.helpers.get(name)!;
+      const needsEnv = h.bodyIr.caps.services.size > 0;
+      const asyncKw = h.bodyIr.caps.isAsync ? "async " : "";
+      const params = needsEnv ? [...h.params, cgCtx.envVar] : h.params;
+      const bodyJs = emitEffectBody(h.bodyIr, cgCtx);
+      const declCode = `const ${h.compiledName} = ${asyncKw}(${params.join(", ")}) => {\n${bodyJs}\n};`;
+      emittedHelperDecls.push(declCode);
+      emittedHelperNames.add(name);
+      if (findNeeded(declCode)) progress = true;
+    }
+  }
+
+  // Build minimal runtime import line
+  const rtImports: string[] = [];
+  const runtimeKeyToExport: Record<keyof RuntimeNames, string> = {
+    fail: "_fail",
+    die: "_die",
+    isFail: "_isFail",
+    unwrapDie: "_unwrapDie",
+    runSync: "_runSync",
+    runSyncExit: "_runSyncExit",
+    runPromise: "_runPromise",
+    runPromiseExit: "_runPromiseExit",
+    taggedError: "_taggedError",
+    schemaFail: "_schemaFail",
+    schemaThrow: "_schemaThrow",
+  };
+  for (const key of usedRuntime) {
+    rtImports.push(`${runtimeKeyToExport[key]} as ${rt[key]}`);
+  }
+  if (usedExitIsSuccess) rtImports.push(`_exitIsSuccess as ${exitIsSuccessName}`);
+  if (usedExitIsFailure) rtImports.push(`_exitIsFailure as ${exitIsFailureName}`);
+
+  const preambleParts: string[] = [];
+  if (rtImports.length > 0) {
+    preambleParts.push(`import { ${rtImports.join(", ")} } from ${JSON.stringify(runtimeSpecifier)};`);
+  }
+  if (emittedHelperDecls.length > 0) {
+    preambleParts.push(emittedHelperDecls.join("\n"));
+  }
+
+  if (preambleParts.length > 0) {
+    transformed = `${preambleParts.join("\n")}\n${transformed}`;
+  }
+
+  // ── Pass 4: Prune unreferenced pure Effect declarations & unused `effect` imports ──
+  transformed = pruneDeadCode(transformed, filePath, {
+    prunableModules: isEffectModuleSpecifier,
+    prunableBindings: ctx.prunableBindings,
+  });
+
+  return {
+    code: transformed,
+    compiledCount,
+    fallbackCount,
+  };
+}

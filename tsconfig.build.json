@@ -1,0 +1,20 @@
+{
+  "files": [],
+  "references": [
+    {
+      "path": "packages/alloykit-core"
+    },
+    {
+      "path": "packages/alloykit-effect"
+    },
+    {
+      "path": "packages/alloykit-esbuild"
+    },
+    {
+      "path": "packages/alloykit-vite"
+    },
+    {
+      "path": "packages/alloykit-bun"
+    }
+  ]
+}
