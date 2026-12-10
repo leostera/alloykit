@@ -496,6 +496,116 @@ theorem global_fold_unsound_when_toplevel_shadowed :
     "URL", rfl, by decide, by decide
   ⟩
 
+/-! ## 12. Wave 6 & Fuel-Bounded Pure Partial Evaluation Soundness (`fuel-eval.ts`, `wave6.ts`) -/
+
+/-- Fuel-bounded small-step evaluator modeling `packages/alloykit-ts/src/fuel-eval.ts`.
+    Takes a deterministic pure step relation `step : σ → Option σ` (`none` = normal form).
+    Returns `some s'` ONLY when a normal form is reached within `fuel` steps; on fuel
+    exhaustion returns `none`, forcing AlloyKit to fall back untouched to runtime. -/
+def evalFuel {σ : Type} (step : σ → Option σ) : Nat → σ → Option σ
+  | 0, _ => none
+  | fuel + 1, s =>
+    match step s with
+    | none => some s
+    | some sNext => evalFuel step fuel sNext
+
+/-- Buggy fuel evaluator that returns the last intermediate state on fuel exhaustion
+    instead of aborting to runtime fallback. -/
+def evalFuelBuggyPartial {σ : Type} (step : σ → Option σ) : Nat → σ → σ
+  | 0, s => s
+  | fuel + 1, s =>
+    match step s with
+    | none => s
+    | some sNext => evalFuelBuggyPartial step fuel sNext
+
+/-- Theorem 17 (Fuel-bounded partial evaluation soundness & budget monotonicity):
+    Whenever `evalFuel step k s` terminates with `some s'`, `s'` is a genuine normal form
+    (`step s' = none`) AND every larger fuel budget `k + d` produces the exact same `some s'`. -/
+theorem fuel_eval_sound_and_mono {σ : Type} (step : σ → Option σ) :
+    ∀ (k d : Nat) (s s' : σ),
+      evalFuel step k s = some s' →
+      step s' = none ∧ evalFuel step (k + d) s = some s'
+  | 0, _, _, _, h => by simp [evalFuel] at h
+  | k + 1, d, s, s', h => by
+    unfold evalFuel at h
+    cases hs : step s with
+    | none =>
+      rw [hs] at h
+      injection h with hEq
+      subst hEq
+      refine ⟨hs, ?_⟩
+      rw [Nat.succ_add]
+      unfold evalFuel
+      rw [hs]
+    | some sNext =>
+      rw [hs] at h
+      have ih := fuel_eval_sound_and_mono step k d sNext s' h
+      refine ⟨ih.1, ?_⟩
+      rw [Nat.succ_add]
+      unfold evalFuel
+      rw [hs]
+      exact ih.2
+
+/-- Necessity counterexample: returning an intermediate state on fuel exhaustion diverges
+    from the true normal form of a terminating 3-step countdown. -/
+theorem fuel_eval_partial_on_exhaust_diverges :
+    let step : Nat → Option Nat := fun n => if n == 0 then none else some (n - 1)
+    evalFuelBuggyPartial step 2 3 ≠ 0 ∧ evalFuel step 4 3 = some 0 := by
+  decide
+
+/-- Reference JavaScript default parameter semantics for IIFE specialization (`wave6.ts`):
+    `arg = none` (omitted) OR `arg = some none` (explicit `undefined`) BOTH trigger `defaultVal`. -/
+def evalIifeDefaultRef {α : Type} (arg : Option (Option α)) (defaultVal : α) : α :=
+  match arg with
+  | none => defaultVal
+  | some none => defaultVal
+  | some (some v) => v
+
+/-- Buggy IIFE specialization (Audit #3 Bug W6-2) that only checks `!argNode` (`none`)
+    and skips `defaultVal` when explicit `undefined` (`some none`) is passed. -/
+def evalIifeDefaultBuggy {α : Type} (arg : Option (Option α)) (defaultVal : α) : Option α :=
+  match arg with
+  | none => some defaultVal
+  | some v => v
+
+/-- Necessity counterexample (Audit #3 Bug W6-2): `((a = 10) => a)(undefined)` evaluates to
+    `10` in native JS, whereas buggy IIFE specialization produces `undefined` (`none`). -/
+theorem iife_explicit_undef_skips_default_diverges :
+    evalIifeDefaultBuggy (some (none : Option Nat)) 10 ≠
+      some (evalIifeDefaultRef (some (none : Option Nat)) 10) := by
+  decide
+
+/-- Single-use consumable generator iterator model (Audit #3 Bug FE-4):
+    draining an iterator yields its items once and marks it exhausted; a second drain yields `[]`. -/
+structure GenIter (α : Type) where
+  items : List α
+  consumed : Bool
+  deriving DecidableEq, Repr
+
+def drainIter {α : Type} (it : GenIter α) : List α × GenIter α :=
+  if it.consumed then ([], it) else (it.items, { it with consumed := true })
+
+def drainTwiceNative {α : Type} (it : GenIter α) : List α × List α :=
+  let (a, it1) := drainIter it
+  let (b, _) := drainIter it1
+  (a, b)
+
+def drainTwiceBuggyReusable {α : Type} (it : GenIter α) : List α × List α :=
+  (it.items, it.items)
+
+/-- Theorem 18 (Single-use generator drain): draining any fresh generator iterator twice
+    always yields `[]` on the second drain. -/
+theorem gen_iter_second_drain_empty {α : Type} (xs : List α) :
+    (drainTwiceNative { items := xs, consumed := false }).2 = [] := by
+  rfl
+
+/-- Necessity counterexample (Audit #3 Bug FE-4): modeling a generator iterator as a
+    reusable array diverges from native JS on `[[...it], [...it]]`. -/
+theorem reusable_gen_iter_diverges :
+    ∃ (it : GenIter Nat),
+      drainTwiceBuggyReusable it ≠ drainTwiceNative it := by
+  refine ⟨{ items := [1, 2], consumed := false }, by decide⟩
+
 /-- Non-vacuity witness: prototype-safe object lookup delegates `"toString"` misses to
     `tbl` while hitting own key `"a"` inline, and `filterTakeK` early-exits after 2 matches. -/
 example :
