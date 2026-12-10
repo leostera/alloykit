@@ -8,6 +8,65 @@ export interface PlaygroundExample {
 
 export const PLAYGROUND_EXAMPLES: readonly PlaygroundExample[] = [
   {
+    id: "flambda",
+    title: "Flambda + ReScript Passes (TCO, Unbox, Narrow)",
+    fileName: "flambda.ts",
+    blurb: "Self-TCO -> while(true), uncurrying, option-bag unboxing, flow narrowing, IIFE flattening, LICM",
+    code: `// 1. ReScript self-tail-call elimination -> labeled while (true) loop
+export function sumDown(n: number, acc: number): number {
+  if (n <= 0) return acc;
+  return sumDown(n - 1, acc + n);
+}
+
+// 2. ReScript uncurried arity specialization + fixpoint inlining -> x * y + 5
+const mulAdd = (a: number) => (b: number) => (c: number) => a * b + c;
+export function linear(x: number, y: number): number {
+  return mulAdd(x)(y)(5);
+}
+
+// 3. Flambda worker-wrapper option-bag unboxing (zero object alloc per call)
+function formatUrl({
+  host,
+  port = 443,
+  tls = true,
+}: {
+  host: string;
+  port?: number;
+  tls?: boolean;
+}) {
+  return (tls ? "https://" : "http://") + host + ":" + port;
+}
+
+export function apiEndpoints(host: string) {
+  return [
+    formatUrl({ host }),
+    formatUrl({ host, port: 8443, tls: true }),
+    formatUrl({ host, port: 8080, tls: false }),
+  ];
+}
+
+// 4. Flow-sensitive Array.isArray narrowing + Return-IIFE statement flattening
+export function sumPositive(xs: unknown): number {
+  if (Array.isArray(xs)) {
+    return xs
+      .filter((n: number) => n > 0)
+      .map((n: number) => n * 2)
+      .reduce((a: number, b: number) => a + b, 0);
+  }
+  return 0;
+}
+
+// 5. LICM TextEncoder hoisting with /*#__PURE__*/
+export function encodeBatch(items: string[]): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  for (let i = 0; i < items.length; i++) {
+    out.push(new TextEncoder().encode(items[i]!));
+  }
+  return out;
+}
+`,
+  },
+  {
     id: "ts",
     title: "Your Code (Plain TS + comptime)",
     fileName: "metrics.ts",
