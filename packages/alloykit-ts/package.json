@@ -1,0 +1,24 @@
+{
+  "name": "@alloykit/ts",
+  "version": "0.0.1",
+  "description": "Default general-purpose TypeScript bundle-time optimizer for AlloyKit: comptime staging, pure array pipeline fusion, curried factory specialization, and static object folding",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./compiler": {
+      "types": "./dist/compiler.d.ts",
+      "default": "./dist/compiler.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@alloykit/core": "workspace:*"
+  }
+}

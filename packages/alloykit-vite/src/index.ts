@@ -1,11 +1,14 @@
 /**
  * Drop-in Vite plugin for AlloyKit (compatible with @cloudflare/vite-plugin and Vite 6/7/8).
- * By default activates only in production builds (`apply: "build"`) so dev/tests keep native diagnostics.
+ * Optimizes plain TypeScript by default (@alloykit/ts) and runs specialized adapters
+ * (@alloykit/effect, @alloykit/hono, plus any user-supplied adapters).
  */
 
 import type { Plugin } from "vite";
+import { runAlloyKitAdapters, type AlloyKitAdapter } from "@alloykit/core";
 import { transformEffectSource, type EffectTransformOptions } from "@alloykit/effect";
 import { transformHonoSource } from "@alloykit/hono";
+import { transformTsSource } from "@alloykit/ts/compiler";
 
 export interface AlloyKitViteOptions extends EffectTransformOptions {
   /** Also compile during `vite dev` (default: false). */
@@ -14,6 +17,10 @@ export interface AlloyKitViteOptions extends EffectTransformOptions {
   readonly include?: RegExp;
   /** Override @alloykit/hono/runtime import path. */
   readonly honoRuntimeModule?: string;
+  /** General-purpose TypeScript optimizations (default: true). */
+  readonly ts?: boolean;
+  /** Additional custom AlloyKit adapters to run in the pipeline. */
+  readonly adapters?: ReadonlyArray<AlloyKitAdapter>;
 }
 
 export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
@@ -46,6 +53,27 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
       if (honoRes) {
         current = honoRes.code;
         changed = true;
+      }
+
+      if (options.adapters && options.adapters.length > 0) {
+        const customRes = await runAlloyKitAdapters(current, cleanId, options.adapters, {
+          ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
+        });
+        if (customRes !== null) {
+          current = customRes;
+          changed = true;
+        }
+      }
+
+      if (options.ts !== false) {
+        const tsRes = await transformTsSource(current, cleanId, {
+          ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
+          ...(options.onDiagnostic ? { onDiagnostic: options.onDiagnostic } : {}),
+        });
+        if (tsRes) {
+          current = tsRes.code;
+          changed = true;
+        }
       }
 
       if (!changed) return null;

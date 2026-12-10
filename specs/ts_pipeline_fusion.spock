@@ -1,0 +1,113 @@
+// Soundness of @alloykit/ts default array pipeline fusion:
+//   1. Custom non-Array receivers implementing .map()/.filter() (e.g. Effect Chunk,
+//      Option, RxJS Observable) MUST NOT run the Array for-loop (guarded by Array.isArray).
+//   2. Impure callbacks (with observable side effects) MUST NOT be fused across stages
+//      (would reorder side effects between .map and .filter).
+//
+// Code: packages/alloykit-ts/src/transform.ts (isStaticallyPureExpr),
+//       packages/alloykit-ts/src/ir.ts (emitFusedPipeline Array.isArray guard).
+
+const CHECK_IS_ARRAY: Bool;
+const CHECK_PURE_CALLBACKS: Bool;
+
+type ReceiverKind = | RealArray | CustomMappable
+type CallbackKind = | Pure | Impure
+type Phase = | Start | Done
+
+struct State {
+    recv: ReceiverKind,
+    cb: CallbackKind,
+    phase: Phase,
+    ran_fused_loop: Bool,
+    miscompiled_custom: Bool,
+    reordered_effects: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any r: ReceiverKind {
+            any c: CallbackKind {
+                State {
+                    recv: r,
+                    cb: c,
+                    phase: Start,
+                    ran_fused_loop: false,
+                    miscompiled_custom: false,
+                    reordered_effects: false,
+                }
+            }
+        }
+    }
+
+    action run(self) -> State {
+        require self.phase == Start;
+        let compile_ok = self.cb == Pure || !CHECK_PURE_CALLBACKS;
+        let runtime_ok = self.recv == RealArray || !CHECK_IS_ARRAY;
+        if compile_ok && runtime_ok {
+            Self {
+                ..self,
+                phase: Done,
+                ran_fused_loop: true,
+                miscompiled_custom: self.recv == CustomMappable,
+                reordered_effects: self.cb == Impure,
+            }
+        } else {
+            Self {
+                ..self,
+                phase: Done,
+                ran_fused_loop: false,
+                miscompiled_custom: false,
+                reordered_effects: false,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        self.run()
+    }
+
+    fn never_miscompile_custom_mappable(self) -> Bool {
+        !self.miscompiled_custom
+    }
+
+    fn never_reorder_impure_callbacks(self) -> Bool {
+        !self.reordered_effects
+    }
+
+    fn fuses_pure_real_arrays(self) -> Bool {
+        !(self.phase == Done && self.recv == RealArray && self.cb == Pure) || self.ran_fused_loop
+    }
+}
+
+model fixed {
+    const CHECK_IS_ARRAY = true;
+    const CHECK_PURE_CALLBACKS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_miscompile_custom_mappable,
+        State::never_reorder_impure_callbacks,
+        State::fuses_pure_real_arrays,
+    ];
+    deadlock = false;
+}
+
+model missing_is_array_bug {
+    const CHECK_IS_ARRAY = false;
+    const CHECK_PURE_CALLBACKS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_miscompile_custom_mappable];
+    deadlock = false;
+    expect = invariant;
+}
+
+model impure_reorder_bug {
+    const CHECK_IS_ARRAY = true;
+    const CHECK_PURE_CALLBACKS = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_reorder_impure_callbacks];
+    deadlock = false;
+    expect = invariant;
+}

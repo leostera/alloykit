@@ -11,6 +11,9 @@
       "path": "packages/alloykit-hono"
     },
     {
+      "path": "packages/alloykit-ts"
+    },
+    {
       "path": "packages/alloykit-esbuild"
     },
     {

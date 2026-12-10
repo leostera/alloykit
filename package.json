@@ -26,6 +26,7 @@
     "@alloykit/core": "workspace:*",
     "@alloykit/effect": "workspace:*",
     "@alloykit/hono": "workspace:*",
+    "@alloykit/ts": "workspace:*",
     "@alloykit/esbuild": "workspace:*",
     "@alloykit/vite": "workspace:*",
     "@effect/vitest": "4.2.1",

@@ -9,6 +9,12 @@ export {
 } from "./scope.js";
 export { evaluateExpressionSlice, sliceExpressionSource } from "./eval-slice.js";
 export { pruneDeadCode, type PruneOptions } from "./pruning.js";
+export {
+  runAlloyKitAdapters,
+  type AlloyKitAdapter,
+  type AlloyKitAdapterContext,
+  type AlloyKitDiagnostic,
+} from "./adapter.js";
 
 export type UnsupportedBehavior = "fallback" | "warn" | "error";
 export type OptimizePreset = "balanced" | "size" | "speed";

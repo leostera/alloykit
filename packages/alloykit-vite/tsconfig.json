@@ -16,6 +16,9 @@
     },
     {
       "path": "../alloykit-hono"
+    },
+    {
+      "path": "../alloykit-ts"
     }
   ]
 }
