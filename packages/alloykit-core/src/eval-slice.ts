@@ -147,6 +147,35 @@ export async function evaluateExpressionSlice(
     format: "esm",
     platform: "node",
     nodePaths: nodePaths ? [...nodePaths] : [join(process.cwd(), "node_modules")],
+    plugins: [
+      {
+        name: "alloykit-cloudflare-virtual-stub",
+        setup(build) {
+          build.onResolve({ filter: /^cloudflare:/ }, (args) => ({
+            path: args.path,
+            namespace: "alloykit-cf-stub",
+          }));
+          build.onLoad({ filter: /.*/, namespace: "alloykit-cf-stub" }, (args) => {
+            if (args.path === "cloudflare:workers") {
+              return {
+                contents: [
+                  "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }",
+                  "export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }",
+                  "export class WorkflowEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }",
+                  "export class RpcTarget {}",
+                  "export class RpcStub {}",
+                  "export const env = {};",
+                  "export function waitUntil() {}",
+                  "export default {};",
+                ].join("\n"),
+                loader: "js",
+              };
+            }
+            return { contents: "export default {};", loader: "js" };
+          });
+        },
+      },
+    ],
     logLevel: "silent",
   });
 

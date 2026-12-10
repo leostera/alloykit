@@ -1,0 +1,137 @@
+// Soundness of pure closed-function AOT inlining (`v.custom`, `v.check`, `v.transform`),
+// 0-arg deterministic defaults/fallbacks (`() => null`, `() => ({})`), and wrapped
+// polymorphic helper specialization (`v.safeParse(v.array(row), rows)`).
+//
+// Invariants:
+//   1. Any closure capturing a free non-builtin variable MUST bail to fallback (never
+//      emit a dangling reference or stale value).
+//   2. Any function using `this`, `eval`, `new Function`, or `async` MUST bail
+//      (preserves zero-eval CSP and synchronous runtime semantics).
+//   3. Dynamic default/fallback functions with parameters (`fn.length > 0`) or
+//      non-deterministic results (`() => ++n`) MUST bail to fallback.
+//   4. Wrapped helper specialization (`v.array(row)`) MUST require EVERY use of `row`
+//      in the helper to share the EXACT same wrapper template and capture no other local.
+//
+// Code: packages/alloykit-schema/src/closed-fn.ts,
+//       packages/alloykit-schema/src/valibot.ts,
+//       packages/alloykit-schema/src/transform.ts.
+
+const CHECK_FREE_VARS: Bool;
+const REJECT_UNSAFE_SYNTAX: Bool;
+const CHECK_PURE_ZERO_ARG_DEFAULT: Bool;
+const REQUIRE_UNIFORM_WRAPPER: Bool;
+
+type CaseKind =
+    | PureClosedFn
+    | FreeVarCapture
+    | UnsafeThisEvalAsync
+    | ImpureOrParamDefault
+    | MismatchedHelperWrappers
+
+type Phase = | Start | Done
+
+struct State {
+    kind: CaseKind,
+    phase: Phase,
+    unsound_inline: Bool,
+    inlined_pure_closed: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any k: CaseKind {
+            State {
+                kind: k,
+                phase: Start,
+                unsound_inline: false,
+                inlined_pure_closed: false,
+            }
+        }
+    }
+
+    action compile_site(self) -> State {
+        require self.phase == Start;
+        let bad_free = self.kind == FreeVarCapture && !CHECK_FREE_VARS;
+        let bad_syntax = self.kind == UnsafeThisEvalAsync && !REJECT_UNSAFE_SYNTAX;
+        let bad_def = self.kind == ImpureOrParamDefault && !CHECK_PURE_ZERO_ARG_DEFAULT;
+        let bad_wrap = self.kind == MismatchedHelperWrappers && !REQUIRE_UNIFORM_WRAPPER;
+        Self {
+            ..self,
+            phase: Done,
+            unsound_inline: bad_free || bad_syntax || bad_def || bad_wrap,
+            inlined_pure_closed: self.kind == PureClosedFn,
+        }
+    }
+
+    action next(self) -> State { self.compile_site() }
+
+    fn never_inline_unsound_closure_or_wrapper(self) -> Bool {
+        !self.unsound_inline
+    }
+
+    fn inlines_pure_closed_fn(self) -> Bool {
+        !(self.phase == Done && self.kind == PureClosedFn) || self.inlined_pure_closed
+    }
+}
+
+model fixed {
+    const CHECK_FREE_VARS = true;
+    const REJECT_UNSAFE_SYNTAX = true;
+    const CHECK_PURE_ZERO_ARG_DEFAULT = true;
+    const REQUIRE_UNIFORM_WRAPPER = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_inline_unsound_closure_or_wrapper,
+        State::inlines_pure_closed_fn,
+    ];
+    deadlock = false;
+}
+
+model free_var_capture_bug {
+    const CHECK_FREE_VARS = false;
+    const REJECT_UNSAFE_SYNTAX = true;
+    const CHECK_PURE_ZERO_ARG_DEFAULT = true;
+    const REQUIRE_UNIFORM_WRAPPER = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_inline_unsound_closure_or_wrapper];
+    deadlock = false;
+    expect = invariant;
+}
+
+model unsafe_this_eval_async_bug {
+    const CHECK_FREE_VARS = true;
+    const REJECT_UNSAFE_SYNTAX = false;
+    const CHECK_PURE_ZERO_ARG_DEFAULT = true;
+    const REQUIRE_UNIFORM_WRAPPER = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_inline_unsound_closure_or_wrapper];
+    deadlock = false;
+    expect = invariant;
+}
+
+model impure_default_fn_bug {
+    const CHECK_FREE_VARS = true;
+    const REJECT_UNSAFE_SYNTAX = true;
+    const CHECK_PURE_ZERO_ARG_DEFAULT = false;
+    const REQUIRE_UNIFORM_WRAPPER = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_inline_unsound_closure_or_wrapper];
+    deadlock = false;
+    expect = invariant;
+}
+
+model mismatched_helper_wrapper_bug {
+    const CHECK_FREE_VARS = true;
+    const REJECT_UNSAFE_SYNTAX = true;
+    const CHECK_PURE_ZERO_ARG_DEFAULT = true;
+    const REQUIRE_UNIFORM_WRAPPER = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_inline_unsound_closure_or_wrapper];
+    deadlock = false;
+    expect = invariant;
+}

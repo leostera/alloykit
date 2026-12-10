@@ -223,6 +223,7 @@ class SchemaCodeEmitter {
   private readonly regexes = new Map<string, string>();
   private readonly valueSets = new Map<string, string>();
   private readonly keySets = new Map<string, string>();
+  private readonly customFns = new Map<string, string>();
   private readonly calledFns = new Set<NodeId>();
   private readonly emittedFns = new Map<NodeId, string>();
   private readonly calledNonStrictFns = new Set<NodeId>();
@@ -247,6 +248,14 @@ class SchemaCodeEmitter {
     if (existing) return existing;
     const name = `${this.prefix}R${this.regexes.size}`;
     this.regexes.set(lit, name);
+    return name;
+  }
+
+  private addCustomFn(fnSource: string): string {
+    const existing = this.customFns.get(fnSource);
+    if (existing) return existing;
+    const name = `${this.prefix}F${this.customFns.size}`;
+    this.customFns.set(fnSource, name);
     return name;
   }
 
@@ -2168,6 +2177,19 @@ class SchemaCodeEmitter {
         lines.push(`  if (typeof v !== "string") return ${fail()}("expected string");`);
         lines.push(`  try { return JSON.parse(v); } catch { return ${fail()}("invalid JSON"); }`);
         break;
+
+      case "custom_check": {
+        const fnName = this.addCustomFn(node.fnSource);
+        lines.push(`  if (!${fnName}(v)) return ${fail()}(${JSON.stringify(node.message)});`);
+        lines.push(`  return v;`);
+        break;
+      }
+
+      case "custom_transform": {
+        const fnName = this.addCustomFn(node.fnSource);
+        lines.push(`  return ${fnName}(v);`);
+        break;
+      }
     }
 
     lines.push(`}`);
@@ -2211,6 +2233,9 @@ class SchemaCodeEmitter {
     }
     for (const [code, name] of this.keySets) {
       parts.push(`const ${name} = ${code};`);
+    }
+    for (const [fnSrc, name] of this.customFns) {
+      parts.push(`const ${name} = (${fnSrc});`);
     }
     for (const decl of this.emittedSpecialized) {
       parts.push(decl);

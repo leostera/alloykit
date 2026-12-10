@@ -238,6 +238,15 @@ export type IRNode =
   | {
       readonly kind: "builtin_transform";
       readonly op: "parse_json";
+    }
+  | {
+      readonly kind: "custom_check";
+      readonly fnSource: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "custom_transform";
+      readonly fnSource: string;
     };
 
 export type OptInKind = "optional" | "defaulted" | undefined;
@@ -485,6 +494,60 @@ function extractDiscriminatorValues(
   return null;
 }
 
+export function isDeepEqualConst(a: ConstExprIR, b: ConstExprIR): boolean {
+  if (a.kind === "primitive" && b.kind === "primitive") return Object.is(a.value, b.value);
+  if (a.kind === "date" && b.kind === "date") return Object.is(a.ms, b.ms);
+  if (a.kind === "array" && b.kind === "array") {
+    return a.items.length === b.items.length && a.items.every((item, i) => isDeepEqualConst(item, b.items[i]!));
+  }
+  if (a.kind === "object" && b.kind === "object") {
+    return (
+      a.entries.length === b.entries.length &&
+      a.entries.every(([k, v], i) => b.entries[i]![0] === k && isDeepEqualConst(v, b.entries[i]![1]))
+    );
+  }
+  return false;
+}
+
+/**
+ * Evaluate a zero-arg or context-ignoring callback twice with a proxy trap and verify
+ * deterministic, plain-serializable constant output for AOT inlining.
+ */
+export function extractStaticFnConst(
+  fn: (ctx: unknown) => unknown,
+  path: string,
+  label: string,
+  source = "alloykit/schema",
+): ConstExprIR {
+  const trap = new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        throw new AlloySchemaCompileError(
+          path,
+          `dynamic ${label} callback accesses context property '${String(prop)}'`,
+          source,
+        );
+      },
+    },
+  );
+  let v1: unknown;
+  let v2: unknown;
+  try {
+    v1 = fn(trap);
+    v2 = fn(trap);
+  } catch (err) {
+    if (err instanceof AlloySchemaCompileError) throw err;
+    throw new AlloySchemaCompileError(path, `dynamic ${label} callback threw during AOT evaluation`, source);
+  }
+  const c1 = serializeConstValue(v1, path);
+  const c2 = serializeConstValue(v2, path);
+  if (!isDeepEqualConst(c1, c2)) {
+    throw new AlloySchemaCompileError(path, `non-deterministic ${label} callback cannot be compiled AOT`, source);
+  }
+  return c1;
+}
+
 export function tryBuildDiscriminator(
   nodes: ReadonlyArray<IRNode | undefined>,
   optionIds: ReadonlyArray<NodeId>,
@@ -705,6 +768,7 @@ export function computeMutates(
       case "intersection":
       case "pipe":
       case "builtin_transform":
+      case "custom_transform":
         mutates[i] = true;
         break;
       default:

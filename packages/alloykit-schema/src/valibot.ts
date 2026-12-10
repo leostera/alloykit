@@ -8,6 +8,7 @@
 
 import {
   AlloySchemaCompileError,
+  extractStaticFnConst,
   finalizeIR,
   isIdentityTransform,
   serializeConstValue,
@@ -15,6 +16,7 @@ import {
   tryBuildDiscriminator,
   type BigIntCheckIR,
   type CompiledIR,
+  type ConstExprIR,
   type DateCheckIR,
   type IRNode,
   type LengthCheckIR,
@@ -26,6 +28,7 @@ import {
   type SizeCheckIR,
   type StringCheckIR,
 } from "./ir.js";
+import { extractClosedPureFn } from "./closed-fn.js";
 
 interface RawValibotItem {
   readonly kind: string;
@@ -44,6 +47,8 @@ interface RawValibotItem {
   readonly default?: unknown;
   readonly fallback?: unknown;
   readonly getter?: (dataset?: unknown) => unknown;
+  readonly check?: unknown;
+  readonly message?: unknown;
   readonly requirement?: unknown;
   readonly operation?: unknown;
   readonly config?: unknown;
@@ -403,6 +408,41 @@ function assertOnlyPassthroughPipeActions(
   }
 }
 
+function extractValibotDefaultConst(
+  rawVal: unknown,
+  path: string,
+  label: string,
+): ConstExprIR {
+  if (typeof rawVal !== "function") {
+    return serializeConstValue(rawVal, path);
+  }
+  if (rawVal.length > 0) {
+    fail(path, `parameterized ${label} function cannot be compiled AOT`);
+  }
+  let fnSrc: string;
+  try {
+    fnSrc = Function.prototype.toString.call(rawVal);
+  } catch {
+    fail(path, `dynamic ${label} function cannot be compiled AOT`);
+  }
+  if (/\barguments\b/.test(fnSrc)) {
+    fail(path, `dynamic ${label} function accessing arguments cannot be compiled AOT`);
+  }
+  return extractStaticFnConst(rawVal as () => unknown, path, label);
+}
+
+function isCustomPipeStep(action: RawValibotItem): boolean {
+  if (action.kind === "validation" && action.type === "check") return true;
+  if (
+    action.kind === "transformation" &&
+    action.type === "transform" &&
+    !isIdentityTransform(action.operation)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function collectPipeActions(raw: RawValibotItem): RawValibotItem[] {
   if (!raw.pipe || raw.pipe.length <= 1) return [];
   const base = raw.pipe[0];
@@ -432,24 +472,25 @@ export function extractValibotIR(schema: unknown): CompiledIR {
     if (raw.pipe && raw.pipe.length > 1 && raw.pipe[0] && Object.hasOwn(raw.pipe[0], "fallback")) {
       const afterActions = raw.pipe.slice(1);
       const innerId = visit(raw.pipe[0], path);
-      assertOnlyPassthroughPipeActions(afterActions, "fallback", path);
-      seen.set(raw, innerId);
-      return innerId;
+      const innerNode = nodes[innerId];
+      if (!innerNode) fail(path, "internal error in v.fallback() pipe");
+      const wrappedNode = applyTrailingActions(innerNode, afterActions, "fallback", path);
+      const id = wrappedNode === innerNode ? innerId : alloc(wrappedNode);
+      seen.set(raw, id);
+      return id;
     }
 
     if (Object.hasOwn(raw, "fallback")) {
-      if (typeof raw.fallback === "function") {
-        fail(path, "dynamic v.fallback(() => ...) cannot be compiled AOT");
-      }
-      const fallbackVal = serializeConstValue(raw.fallback, `${path}(fallback)`);
+      const fallbackVal = extractValibotDefaultConst(raw.fallback, `${path}(fallback)`, "v.fallback()");
+      const isUndef = fallbackVal.kind === "primitive" && fallbackVal.value === undefined;
       const { fallback: _ignored, ...rest } = raw;
       const innerId = visit(rest, path);
       const id = alloc({
         kind: "catch",
         inner: innerId,
         value: fallbackVal,
-        fallbackOnMissing: raw.fallback !== undefined,
-        inheritOptionality: raw.fallback === undefined,
+        fallbackOnMissing: !isUndef,
+        inheritOptionality: isUndef,
       });
       seen.set(raw, id);
       return id;
@@ -486,42 +527,122 @@ export function extractValibotIR(schema: unknown): CompiledIR {
     return id;
   }
 
+  function applyTrailingActions(
+    baseNode: IRNode,
+    trailing: ReadonlyArray<RawValibotItem>,
+    schemaType: string,
+    path: string,
+  ): IRNode {
+    let cur = baseNode;
+    for (const action of trailing) {
+      if (action.kind === "metadata") continue;
+      if (action.kind === "transformation") {
+        if (action.type === "brand" || action.type === "flavor") continue;
+        if (action.type === "readonly") {
+          cur = { kind: "readonly", inner: alloc(cur) };
+          continue;
+        }
+        if (action.type === "transform") {
+          if (isIdentityTransform(action.operation)) continue;
+          const fnSource = extractClosedPureFn(action.operation);
+          if (!fnSource) {
+            fail(path, "v.transform() closure with free variables cannot be compiled AOT");
+          }
+          cur = {
+            kind: "pipe",
+            in: alloc(cur),
+            out: alloc({ kind: "custom_transform", fnSource }),
+          };
+          continue;
+        }
+      }
+      if (action.kind === "validation" && action.type === "check") {
+        const fnSource = extractClosedPureFn(action.requirement);
+        if (!fnSource) {
+          fail(path, "v.check() closure with free variables cannot be compiled AOT");
+        }
+        const message = typeof action.message === "string" ? action.message : "custom check failed";
+        cur = {
+          kind: "pipe",
+          in: alloc(cur),
+          out: alloc({ kind: "custom_check", fnSource, message }),
+        };
+        continue;
+      }
+      fail(path, `unsupported Valibot pipe action '${action.type}' on '${schemaType}'`);
+    }
+    return cur;
+  }
+
   function buildNodeWithPipe(
     raw: RawValibotItem,
     actions: ReadonlyArray<RawValibotItem>,
     path: string,
   ): IRNode {
-    switch (raw.type) {
-      case "string": {
-        const parseJsonIdx = actions.findIndex(
-          (a) => a.kind === "transformation" && a.type === "parse_json",
-        );
-        if (parseJsonIdx !== -1) {
-          const pjAction = actions[parseJsonIdx];
-          if (
-            pjAction &&
-            typeof pjAction.config === "object" &&
-            pjAction.config !== null &&
-            Reflect.get(pjAction.config, "reviver") !== undefined
-          ) {
-            fail(path, "v.parseJson({ reviver }) cannot be compiled AOT");
-          }
-          const beforeChecks = extractPipeStringChecks(actions.slice(0, parseJsonIdx), path);
-          const strId = alloc({ kind: "string", coerce: false, checks: beforeChecks, lengthUnit: "utf16" });
-          const pjId = alloc({ kind: "builtin_transform", op: "parse_json" });
-          const parsedId = alloc({ kind: "pipe", in: strId, out: pjId });
-          const after = actions.slice(parseJsonIdx + 1);
-          if (after.length === 0) return { kind: "pipe", in: strId, out: pjId };
-          const firstAfter = after[0];
-          if (firstAfter && firstAfter.kind === "schema") {
-            const nextActions = [...collectPipeActions(firstAfter), ...after.slice(1)];
-            const nextId = alloc(buildNodeWithPipe(firstAfter, nextActions, `${path}|parseJson`));
-            return { kind: "pipe", in: parsedId, out: nextId };
-          }
-          assertOnlyPassthroughPipeActions(after, "parse_json", path);
-          return { kind: "pipe", in: strId, out: pjId };
+    if (raw.type === "string") {
+      const parseJsonIdx = actions.findIndex(
+        (a) => a.kind === "transformation" && a.type === "parse_json",
+      );
+      if (parseJsonIdx !== -1) {
+        const pjAction = actions[parseJsonIdx];
+        if (
+          pjAction &&
+          typeof pjAction.config === "object" &&
+          pjAction.config !== null &&
+          Reflect.get(pjAction.config, "reviver") !== undefined
+        ) {
+          fail(path, "v.parseJson({ reviver }) cannot be compiled AOT");
         }
+        const beforeActions = actions.slice(0, parseJsonIdx);
+        const beforeSplit = beforeActions.findIndex(isCustomPipeStep);
+        const beforeStrChecks = extractPipeStringChecks(
+          beforeSplit === -1 ? beforeActions : beforeActions.slice(0, beforeSplit),
+          path,
+        );
+        let strNode: IRNode = { kind: "string", coerce: false, checks: beforeStrChecks, lengthUnit: "utf16" };
+        if (beforeSplit !== -1) {
+          strNode = applyTrailingActions(strNode, beforeActions.slice(beforeSplit), "string", path);
+        }
+        const strId = alloc(strNode);
+        const pjId = alloc({ kind: "builtin_transform", op: "parse_json" });
+        const parsedNode: IRNode = { kind: "pipe", in: strId, out: pjId };
+        const after = actions.slice(parseJsonIdx + 1);
+        if (after.length === 0) return parsedNode;
+        const firstAfter = after[0];
+        if (firstAfter && firstAfter.kind === "schema") {
+          const nextActions = [...collectPipeActions(firstAfter), ...after.slice(1)];
+          const nextId = alloc(buildNodeWithPipe(firstAfter, nextActions, `${path}|parseJson`));
+          return { kind: "pipe", in: alloc(parsedNode), out: nextId };
+        }
+        return applyTrailingActions(parsedNode, after, "parse_json", path);
+      }
+    }
+
+    const splitIdx = actions.findIndex(isCustomPipeStep);
+    const baseActions = splitIdx === -1 ? actions : actions.slice(0, splitIdx);
+    const trailingActions = splitIdx === -1 ? [] : actions.slice(splitIdx);
+    const baseNode = buildBaseNode(raw, baseActions, path);
+    if (trailingActions.length === 0) return baseNode;
+    return applyTrailingActions(baseNode, trailingActions, raw.type, path);
+  }
+
+  function buildBaseNode(
+    raw: RawValibotItem,
+    actions: ReadonlyArray<RawValibotItem>,
+    path: string,
+  ): IRNode {
+    switch (raw.type) {
+      case "string":
         return { kind: "string", coerce: false, checks: extractPipeStringChecks(actions, path), lengthUnit: "utf16" };
+
+      case "custom": {
+        assertOnlyPassthroughPipeActions(actions, "custom", path);
+        const fnSource = extractClosedPureFn(raw.check);
+        if (!fnSource) {
+          fail(path, "v.custom() closure with free variables cannot be compiled AOT");
+        }
+        const message = typeof raw.message === "string" ? raw.message : "custom validation failed";
+        return { kind: "custom_check", fnSource, message };
       }
 
       case "number": {
@@ -662,8 +783,8 @@ export function extractValibotIR(schema: unknown): CompiledIR {
         assertOnlyPassthroughPipeActions(actions, "optional", path);
         const inner = visit(raw.wrapped, path);
         if ("default" in raw && raw.default !== undefined) {
-          if (typeof raw.default === "function") fail(path, "dynamic default function cannot be compiled AOT");
-          return { kind: "prefault", inner, value: serializeConstValue(raw.default, `${path}(default)`) };
+          const defVal = extractValibotDefaultConst(raw.default, `${path}(default)`, "v.optional() default");
+          return { kind: "prefault", inner, value: defVal };
         }
         return { kind: "optional", inner, shallow: true };
       }
@@ -679,12 +800,14 @@ export function extractValibotIR(schema: unknown): CompiledIR {
         assertOnlyPassthroughPipeActions(actions, "nullable", path);
         const inner = visit(raw.wrapped, path);
         if ("default" in raw && raw.default !== undefined) {
-          if (raw.default === null) return { kind: "nullable", inner, shallow: true };
-          if (typeof raw.default === "function") fail(path, "dynamic nullable default cannot be compiled AOT");
+          const defVal = extractValibotDefaultConst(raw.default, `${path}(default)`, "v.nullable() default");
+          if (defVal.kind === "primitive" && defVal.value === null) {
+            return { kind: "nullable", inner, shallow: true };
+          }
           return {
             kind: "prefault",
             inner,
-            value: serializeConstValue(raw.default, `${path}(default)`),
+            value: defVal,
             trigger: "null",
             requiredKey: true,
           };
@@ -696,18 +819,18 @@ export function extractValibotIR(schema: unknown): CompiledIR {
         assertOnlyPassthroughPipeActions(actions, "nullish", path);
         const inner = visit(raw.wrapped, path);
         if ("default" in raw && raw.default !== undefined) {
-          if (raw.default === null) {
+          const defVal = extractValibotDefaultConst(raw.default, `${path}(default)`, "v.nullish() default");
+          if (defVal.kind === "primitive" && defVal.value === null) {
             return {
               kind: "default",
               inner: alloc({ kind: "nullable", inner, shallow: true }),
               value: { kind: "primitive", value: null },
             };
           }
-          if (typeof raw.default === "function") fail(path, "dynamic nullish default cannot be compiled AOT");
           return {
             kind: "prefault",
             inner,
-            value: serializeConstValue(raw.default, `${path}(default)`),
+            value: defVal,
             trigger: "nullish",
           };
         }
@@ -718,11 +841,11 @@ export function extractValibotIR(schema: unknown): CompiledIR {
         assertOnlyPassthroughPipeActions(actions, "undefinedable", path);
         const inner = visit(raw.wrapped, path);
         if ("default" in raw && raw.default !== undefined) {
-          if (typeof raw.default === "function") fail(path, "dynamic undefinedable default cannot be compiled AOT");
+          const defVal = extractValibotDefaultConst(raw.default, `${path}(default)`, "v.undefinedable() default");
           return {
             kind: "prefault",
             inner,
-            value: serializeConstValue(raw.default, `${path}(default)`),
+            value: defVal,
             requiredKey: true,
           };
         }

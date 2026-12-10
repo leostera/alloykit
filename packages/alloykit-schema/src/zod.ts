@@ -9,6 +9,7 @@
 
 import {
   AlloySchemaCompileError,
+  extractStaticFnConst,
   finalizeIR,
   getFiniteRecordKeys,
   isIdentityTransform,
@@ -214,50 +215,7 @@ function getZodEnumValues(entries: Record<string, string | number>): Array<strin
     .map(([, v]) => v);
 }
 
-function isDeepEqualConst(a: ConstExprIR, b: ConstExprIR): boolean {
-  if (a.kind === "primitive" && b.kind === "primitive") return Object.is(a.value, b.value);
-  if (a.kind === "date" && b.kind === "date") return Object.is(a.ms, b.ms);
-  if (a.kind === "array" && b.kind === "array") {
-    return a.items.length === b.items.length && a.items.every((item, i) => isDeepEqualConst(item, b.items[i]!));
-  }
-  if (a.kind === "object" && b.kind === "object") {
-    return (
-      a.entries.length === b.entries.length &&
-      a.entries.every(([k, v], i) => b.entries[i]![0] === k && isDeepEqualConst(v, b.entries[i]![1]))
-    );
-  }
-  return false;
-}
 
-function extractStaticFnConst(
-  fn: (ctx: unknown) => unknown,
-  path: string,
-  label: string,
-): ConstExprIR {
-  const trap = new Proxy(
-    {},
-    {
-      get(_target, prop) {
-        fail(path, `dynamic ${label} callback accesses context property '${String(prop)}'`);
-      },
-    },
-  );
-  let v1: unknown;
-  let v2: unknown;
-  try {
-    v1 = fn(trap);
-    v2 = fn(trap);
-  } catch (err) {
-    if (err instanceof AlloySchemaCompileError) throw err;
-    fail(path, `dynamic ${label} callback threw during AOT evaluation`);
-  }
-  const c1 = serializeConstValue(v1, path);
-  const c2 = serializeConstValue(v2, path);
-  if (!isDeepEqualConst(c1, c2)) {
-    fail(path, `non-deterministic ${label} callback cannot be compiled AOT`);
-  }
-  return c1;
-}
 
 function recognizeStringOverwrite(
   tx: (v: unknown) => unknown,

@@ -837,4 +837,124 @@ describe("@alloykit/schema differential oracle", () => {
     expect(p.is({ a: "hello" })).toBe(true);
     expect(p.is({ a: "hi" })).toBe(false);
   });
+
+  test("Cloudflare Workflows patterns: pure closed v.custom / v.check / v.transform, 0-arg deterministic defaults/fallbacks, and wrapped v.array(row) helper specialization strip Valibot 100%", async () => {
+    const src = `
+      import * as v from "valibot";
+
+      const NumberSchema = v.custom<number>((x) => typeof x === "number" && Number.isFinite(x));
+      const NotArraySchema = v.custom<unknown>((x) => !Array.isArray(x));
+      const RangeSchema = v.pipe(
+        v.strictObject({ min: NumberSchema, max: NumberSchema }),
+        v.check((o) => o.min <= o.max, "min must be <= max"),
+      );
+      const ScopeSchema = v.pipe(
+        v.union([v.string(), v.array(v.string())]),
+        v.transform((scope) => [scope].flat()),
+      );
+      const RevSchema = v.pipe(
+        v.object({ revision: v.number() }),
+        v.transform(({ revision }) => revision),
+      );
+      const DefaultsSchema = v.object({
+        note: v.optional(v.nullable(v.string()), () => null),
+        meta: v.fallback(v.record(v.string(), v.unknown()), () => ({})),
+      });
+      const RowA = v.object({ id: v.string(), count: NumberSchema });
+      const RowB = v.object({ name: v.string() });
+
+      async function queryAccount<T>(accountId: string, row: v.GenericSchema<unknown, T>, rows: unknown) {
+        const parsed = v.safeParse(v.array(row), rows);
+        return { accountId, ok: parsed.success, data: parsed.success ? parsed.output : null };
+      }
+
+      export function parseNumber(x: unknown) { return v.safeParse(NumberSchema, x); }
+      export function parseNotArray(x: unknown) { return v.is(NotArraySchema, x); }
+      export function parseRange(x: unknown) { return v.safeParse(RangeSchema, x); }
+      export function parseScope(x: unknown) { return v.parse(ScopeSchema, x); }
+      export function parseRev(x: unknown) { return v.parse(RevSchema, x); }
+      export function parseDefaults(x: unknown) { return v.parse(DefaultsSchema, x); }
+      export function queryA(rows: unknown) { return queryAccount("acc1", RowA, rows); }
+      export function queryB(rows: unknown) { return queryAccount("acc2", RowB, rows); }
+    `;
+
+    const pair = await buildPair(src, { onUnsupported: "error" });
+    try {
+      assertZeroEval(pair.compiledCode);
+      // Valibot MUST be 100% stripped!
+      expect(pair.compiledCode).not.toContain("safeParseAsync");
+      expect(pair.compiledCode).not.toContain("ValiError");
+
+      for (const n of [0, 42, -3.5, NaN, Infinity, "42"]) {
+        expect((pair.compiledMod.parseNumber!(n) as { success: boolean }).success).toBe(
+          (pair.nativeMod.parseNumber!(n) as { success: boolean }).success,
+        );
+      }
+      for (const x of [{}, "hi", 1, null, [], [1, 2]]) {
+        expect(pair.compiledMod.parseNotArray!(x)).toBe(pair.nativeMod.parseNotArray!(x));
+      }
+      for (const r of [{ min: 1, max: 5 }, { min: 5, max: 5 }, { min: 6, max: 5 }, { min: 1, max: 5, extra: 1 }]) {
+        expect((pair.compiledMod.parseRange!(r) as { success: boolean }).success).toBe(
+          (pair.nativeMod.parseRange!(r) as { success: boolean }).success,
+        );
+      }
+      expect(pair.compiledMod.parseScope!("read")).toEqual(["read"]);
+      expect(pair.compiledMod.parseScope!(["read", "write"])).toEqual(["read", "write"]);
+      expect(pair.compiledMod.parseRev!({ revision: 7 })).toBe(7);
+
+      // Verify () => ({}) allocates a FRESH object every call (no shared mutable default!)
+      const d1 = pair.compiledMod.parseDefaults!({ meta: "bad" }) as { note: null; meta: Record<string, unknown> };
+      const d2 = pair.compiledMod.parseDefaults!({ meta: "bad" }) as { note: null; meta: Record<string, unknown> };
+      expect(d1).toEqual({ note: null, meta: {} });
+      d1.meta.mutated = true;
+      expect(d2.meta.mutated).toBeUndefined();
+
+      expect(await pair.compiledMod.queryA!([{ id: "a", count: 2 }])).toEqual(
+        await pair.nativeMod.queryA!([{ id: "a", count: 2 }]),
+      );
+      expect(await pair.compiledMod.queryA!([{ id: "a", count: Infinity }])).toEqual(
+        await pair.nativeMod.queryA!([{ id: "a", count: Infinity }]),
+      );
+      expect(await pair.compiledMod.queryB!([{ name: "wf" }])).toEqual(
+        await pair.nativeMod.queryB!([{ name: "wf" }]),
+      );
+    } finally {
+      await pair.cleanup();
+    }
+  });
+
+  test("Closed-function soundness guards: closures with free variables, impure defaults, and exported wrapped helpers fall back cleanly", async () => {
+    const src = `
+      import * as v from "valibot";
+
+      const ALLOWED = new Set(["prod", "staging"]);
+      let seq = 0;
+
+      const ClosureCustom = v.custom<string>((x) => typeof x === "string" && ALLOWED.has(x));
+      const StatefulDefault = v.object({ id: v.optional(v.number(), () => ++seq) });
+      const ParamFallback = v.fallback(v.number(), (info) => (info.issues.length > 0 ? -1 : 0));
+
+      export function parseClosure(x: unknown) { return v.safeParse(ClosureCustom, x); }
+      export function parseStateful(x: unknown) { return v.parse(StatefulDefault, x); }
+      export function parseParamFallback(x: unknown) { return v.parse(ParamFallback, x); }
+      // Exported helper wrapping param in v.array(row) MUST NOT emit noisy shadowed-ident esbuild error!
+      export function exportedQuery<T>(row: v.GenericSchema<unknown, T>, rows: unknown) {
+        return v.safeParse(v.array(row), rows);
+      }
+    `;
+
+    const pair = await buildPair(src, { onUnsupported: "fallback" });
+    try {
+      // ClosureCustom, StatefulDefault, ParamFallback fall back (3); exportedQuery skipped cleanly (0 noisy errors!)
+      expect(pair.diagnostics.filter((d) => d.kind === "fallback").length).toBe(3);
+
+      expect((pair.compiledMod.parseClosure!("prod") as { success: boolean }).success).toBe(true);
+      expect((pair.compiledMod.parseClosure!("dev") as { success: boolean }).success).toBe(false);
+      expect(pair.compiledMod.parseStateful!({})).toEqual({ id: 1 });
+      expect(pair.compiledMod.parseStateful!({})).toEqual({ id: 2 });
+      expect(pair.compiledMod.parseParamFallback!("bad")).toBe(-1);
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });
