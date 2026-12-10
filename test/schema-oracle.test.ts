@@ -849,6 +849,7 @@ describe("@alloykit/schema differential oracle", () => {
       const NotArrayRec = v.pipe(NotArraySchema, v.record(v.string(), NumberSchema));
       const ChainedCustom = v.pipe(NotArraySchema, v.custom<unknown>((x) => x !== null));
       const JwtExpSchema = v.pipe(v.union([v.string(), v.number()]), v.toNumber());
+      const PositiveCustomNum = v.pipe(NumberSchema, v.gtValue(0), v.integer());
       const RangeSchema = v.pipe(
         v.strictObject({ min: NumberSchema, max: NumberSchema }),
         v.check((o) => o.min <= o.max, "min must be <= max"),
@@ -884,6 +885,7 @@ describe("@alloykit/schema differential oracle", () => {
       export function parseNotArrRec(x: unknown) { return v.safeParse(NotArrayRec, x); }
       export function parseChainedCustom(x: unknown) { return v.safeParse(ChainedCustom, x); }
       export function parseJwtExp(x: unknown) { return v.safeParse(JwtExpSchema, x); }
+      export function parsePosCustomNum(x: unknown) { return v.safeParse(PositiveCustomNum, x); }
       export function queryA(rows: unknown) { return queryAccount("acc1", RowA, rows); }
       export function queryB(rows: unknown) { return queryAccount("acc2", RowB, rows); }
     `;
@@ -949,6 +951,11 @@ describe("@alloykit/schema differential oracle", () => {
         const nat = pair.nativeMod.parseJwtExp!(exp) as { success: boolean; output: unknown };
         expect(cmp.success).toBe(nat.success);
         if (nat.success) expect(cmp.output).toBe(nat.output);
+      }
+      for (const n of [1, 42, 0, -1, 1.5, NaN, Infinity, "5"]) {
+        expect((pair.compiledMod.parsePosCustomNum!(n) as { success: boolean }).success).toBe(
+          (pair.nativeMod.parsePosCustomNum!(n) as { success: boolean }).success,
+        );
       }
     } finally {
       await pair.cleanup();

@@ -431,6 +431,63 @@ function extractValibotDefaultConst(
   return extractStaticFnConst(rawVal as () => unknown, path, label);
 }
 
+function formatComparableLiteral(req: unknown): string | null {
+  if (typeof req === "number") {
+    if (Number.isNaN(req)) return null;
+    if (Object.is(req, -0)) return "-0";
+    if (!Number.isFinite(req)) return req > 0 ? "Infinity" : "-Infinity";
+    return String(req);
+  }
+  if (typeof req === "bigint") return `${req.toString()}n`;
+  if (typeof req === "string") return JSON.stringify(req);
+  return null;
+}
+
+function buildTrailingScalarValidationFn(
+  action: RawValibotItem,
+): { readonly fnSource: string; readonly message: string } | null {
+  const customMsg = typeof action.message === "string" ? action.message : null;
+  switch (action.type) {
+    case "gt_value": {
+      const lit = formatComparableLiteral(action.requirement);
+      if (lit === null) return null;
+      return { fnSource: `(v) => v > ${lit}`, message: customMsg ?? `expected value > ${lit}` };
+    }
+    case "lt_value": {
+      const lit = formatComparableLiteral(action.requirement);
+      if (lit === null) return null;
+      return { fnSource: `(v) => v < ${lit}`, message: customMsg ?? `expected value < ${lit}` };
+    }
+    case "min_value": {
+      const lit = formatComparableLiteral(action.requirement);
+      if (lit === null) return null;
+      return { fnSource: `(v) => v >= ${lit}`, message: customMsg ?? `expected value >= ${lit}` };
+    }
+    case "max_value": {
+      const lit = formatComparableLiteral(action.requirement);
+      if (lit === null) return null;
+      return { fnSource: `(v) => v <= ${lit}`, message: customMsg ?? `expected value <= ${lit}` };
+    }
+    case "integer":
+      return { fnSource: "(v) => Number.isInteger(v)", message: customMsg ?? "expected integer" };
+    case "safe_integer":
+      return { fnSource: "(v) => Number.isSafeInteger(v)", message: customMsg ?? "expected safe integer" };
+    case "finite":
+      return { fnSource: "(v) => Number.isFinite(v)", message: customMsg ?? "expected finite number" };
+    case "multiple_of": {
+      if (typeof action.requirement !== "number" || !Number.isFinite(action.requirement) || action.requirement === 0) {
+        return null;
+      }
+      return {
+        fnSource: `(v) => v % ${action.requirement} === 0`,
+        message: customMsg ?? `expected multiple of ${action.requirement}`,
+      };
+    }
+    default:
+      return null;
+  }
+}
+
 function isCustomPipeStep(action: RawValibotItem): boolean {
   if (action.kind === "schema") return true;
   if (action.kind === "validation" && action.type === "check") return true;
@@ -578,18 +635,29 @@ export function extractValibotIR(schema: unknown): CompiledIR {
           continue;
         }
       }
-      if (action.kind === "validation" && action.type === "check") {
-        const fnSource = extractClosedPureFn(action.requirement);
-        if (!fnSource) {
-          fail(path, "v.check() closure with free variables cannot be compiled AOT");
+      if (action.kind === "validation") {
+        if (action.type === "check") {
+          const fnSource = extractClosedPureFn(action.requirement);
+          if (!fnSource) {
+            fail(path, "v.check() closure with free variables cannot be compiled AOT");
+          }
+          const message = typeof action.message === "string" ? action.message : "custom check failed";
+          cur = {
+            kind: "pipe",
+            in: alloc(cur),
+            out: alloc({ kind: "custom_check", fnSource, message }),
+          };
+          continue;
         }
-        const message = typeof action.message === "string" ? action.message : "custom check failed";
-        cur = {
-          kind: "pipe",
-          in: alloc(cur),
-          out: alloc({ kind: "custom_check", fnSource, message }),
-        };
-        continue;
+        const scalarPred = buildTrailingScalarValidationFn(action);
+        if (scalarPred !== null) {
+          cur = {
+            kind: "pipe",
+            in: alloc(cur),
+            out: alloc({ kind: "custom_check", fnSource: scalarPred.fnSource, message: scalarPred.message }),
+          };
+          continue;
+        }
       }
       fail(path, `unsupported Valibot pipe action '${action.type}' on '${schemaType}'`);
     }
@@ -658,13 +726,13 @@ export function extractValibotIR(schema: unknown): CompiledIR {
         return { kind: "string", coerce: false, checks: extractPipeStringChecks(actions, path), lengthUnit: "utf16" };
 
       case "custom": {
-        assertOnlyPassthroughPipeActions(actions, "custom", path);
         const fnSource = extractClosedPureFn(raw.check);
         if (!fnSource) {
           fail(path, "v.custom() closure with free variables cannot be compiled AOT");
         }
         const message = typeof raw.message === "string" ? raw.message : "custom validation failed";
-        return { kind: "custom_check", fnSource, message };
+        const baseCustom: IRNode = { kind: "custom_check", fnSource, message };
+        return actions.length === 0 ? baseCustom : applyTrailingActions(baseCustom, actions, "custom", path);
       }
 
       case "number": {
