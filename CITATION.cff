@@ -1,0 +1,33 @@
+cff-version: 1.2.0
+title: "AlloyKit: Bundle-Time Partial Evaluation for TypeScript Libraries"
+message: "If you use AlloyKit or the Lean 4 mechanization in research, talks, benchmarks, or derivative tools, please cite the paper below."
+type: software
+authors:
+  - family-names: Ostera
+    given-names: Leandro
+    email: leandro@ostera.io
+    affiliation: Cloudflare
+repository-code: "https://github.com/leostera/alloykit"
+url: "https://github.com/leostera/alloykit"
+license: MIT
+version: "0.1.0"
+date-released: "2026-12-10"
+keywords:
+  - compilers
+  - partial-evaluation
+  - algebraic-effects
+  - effect-ts
+  - typescript
+  - lean4
+  - cloudflare-workers
+preferred-citation:
+  type: report
+  title: "Capability-Guided Bundle-Time Lowering of Algebraic Effects in TypeScript"
+  authors:
+    - family-names: Ostera
+      given-names: Leandro
+      email: leandro@ostera.io
+      affiliation: Cloudflare
+  year: 2026
+  month: 12
+  url: "https://github.com/leostera/alloykit/blob/main/paper/capability-guided-effect-lowering.pdf"

@@ -8,4 +8,6 @@ formal/.lake/
 *.log
 *.out
 *.toc
-docs/papers/**/*.pdf
+paper/*.aux
+paper/*.log
+paper/*.out
