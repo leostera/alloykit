@@ -720,40 +720,51 @@ function matchStaticObjectFold(
   if (method !== "keys" && method !== "values" && method !== "entries") return null;
   if (call.arguments.length !== 1) return null;
 
+  // Enforce ECMAScript OrdinaryOwnPropertyKeys ordering (array indices ascending, then string keys in insertion order)
+  const formatOrdered = (entries: ReadonlyArray<readonly [string, string]>): string => {
+    const ordered: Record<string, string> = Object.create(null) as Record<string, string>;
+    for (const [k, v] of entries) ordered[k] = v;
+    const finalEntries = Object.entries(ordered);
+    const keys = finalEntries.map(([k]) => JSON.stringify(k));
+    const vals = finalEntries.map(([, v]) => v);
+    if (method === "keys") return `[${keys.join(", ")}]`;
+    if (method === "values") return `[${vals.join(", ")}]`;
+    return `[${keys.map((k, i) => `[${k}, ${vals[i]}]`).join(", ")}]`;
+  };
+
   const arg = unwrapParens(call.arguments[0]!);
   if (ts.isIdentifier(arg) && !shadowed.has(arg.text)) {
     const cv = constEnv.get(arg.text);
     if (cv && cv.kind === "obj") {
-      const keys = [...cv.props.keys()].map((k) => JSON.stringify(k));
-      const vals = [...cv.props.values()].map((v) => staticConstToLiteral(v));
-      if (method === "keys") return `[${keys.join(", ")}]`;
-      if (method === "values") return `[${vals.join(", ")}]`;
-      return `[${keys.map((k, i) => `[${k}, ${vals[i]}]`).join(", ")}]`;
+      const pairs: Array<readonly [string, string]> = [];
+      for (const [k, v] of cv.props) {
+        if (k === "__proto__") return null;
+        pairs.push([k, staticConstToLiteral(v)]);
+      }
+      return formatOrdered(pairs);
     }
   }
 
   if (!ts.isObjectLiteralExpression(arg)) return null;
-  const keys: string[] = [];
-  const vals: string[] = [];
+  const pairs: Array<readonly [string, string]> = [];
   for (const prop of arg.properties) {
     if (ts.isPropertyAssignment(prop)) {
       let keyStr: string | null = null;
-      if (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) || ts.isNumericLiteral(prop.name)) {
+      if (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) {
         keyStr = prop.name.text;
+      } else if (ts.isNumericLiteral(prop.name)) {
+        keyStr = String(Number(prop.name.text));
       }
-      if (keyStr === null || !isStaticallyPureExpr(prop.initializer)) return null;
-      keys.push(JSON.stringify(keyStr));
-      vals.push(source.slice(prop.initializer.getStart(sf), prop.initializer.getEnd()));
+      if (keyStr === null || keyStr === "__proto__" || !isStaticallyPureExpr(prop.initializer)) return null;
+      pairs.push([keyStr, source.slice(prop.initializer.getStart(sf), prop.initializer.getEnd())]);
     } else if (ts.isShorthandPropertyAssignment(prop)) {
-      keys.push(JSON.stringify(prop.name.text));
-      vals.push(prop.name.text);
+      if (prop.name.text === "__proto__") return null;
+      pairs.push([prop.name.text, prop.name.text]);
     } else {
       return null;
     }
   }
-  if (method === "keys") return `[${keys.join(", ")}]`;
-  if (method === "values") return `[${vals.join(", ")}]`;
-  return `[${keys.map((k, i) => `[${k}, ${vals[i]}]`).join(", ")}]`;
+  return formatOrdered(pairs);
 }
 
 /**
@@ -1781,7 +1792,7 @@ async function runTsPass(
 
     // Wave 6 Pass 7 (Bun AOT-inspired): Fuel-bounded pure evaluation of [...gen(staticArgs)]
     if (ts.isArrayLiteralExpression(node) && node.elements.length === 1 && ts.isSpreadElement(node.elements[0]!)) {
-      const fuelHit = tryFuelEvaluateExpr(node, fuelFns, localConsts, shadowed);
+      const fuelHit = tryFuelEvaluateExpr(node, fuelFns, constEnv, localConsts, shadowed);
       if (fuelHit !== null) {
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: fuelHit.literal });
         prunableBindings.add(fuelHit.fnName);
@@ -1937,7 +1948,7 @@ async function runTsPass(
       }
 
       // Wave 6 Pass 7 (Bun AOT-inspired): Fuel-bounded pure evaluation of static local calls & iterator chains
-      const fuelCallHit = tryFuelEvaluateExpr(node, fuelFns, localConsts, shadowed);
+      const fuelCallHit = tryFuelEvaluateExpr(node, fuelFns, constEnv, localConsts, shadowed);
       if (fuelCallHit !== null) {
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: fuelCallHit.literal });
         prunableBindings.add(fuelCallHit.fnName);

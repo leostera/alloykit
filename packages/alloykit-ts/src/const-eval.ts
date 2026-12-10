@@ -58,7 +58,8 @@ export function evalStaticExpr(
   if (u.kind === ts.SyntaxKind.UndefinedKeyword) return { kind: "prim", value: undefined };
 
   if (ts.isIdentifier(u)) {
-    if (u.text === "undefined" && !shadowed.has("undefined")) {
+    if (shadowed.has(u.text)) return null;
+    if (u.text === "undefined") {
       return { kind: "prim", value: undefined };
     }
     return env.get(u.text) ?? null;

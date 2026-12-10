@@ -109,17 +109,19 @@ export function tryFoldOptionalChain(
   }
 
   if (isKnownNonNullishExpr(base, constEnv, shadowed)) {
-    const baseSrc = source.slice(base.getStart(sf), base.getEnd());
+    const rawBaseSrc = source.slice(base.getStart(sf), base.getEnd());
+    const uBase = unwrapParens(base);
+    const needsParensForDot = ts.isNumericLiteral(uBase) && !rawBaseSrc.startsWith("(");
     if (ts.isPropertyAccessExpression(node)) {
-      return `${baseSrc}.${node.name.text}`;
+      return `${needsParensForDot ? `(${rawBaseSrc})` : rawBaseSrc}.${node.name.text}`;
     }
     if (ts.isElementAccessExpression(node)) {
       const argSrc = source.slice(node.argumentExpression.getStart(sf), node.argumentExpression.getEnd());
-      return `${baseSrc}[${argSrc}]`;
+      return `${rawBaseSrc}[${argSrc}]`;
     }
     if (ts.isCallExpression(node)) {
       const argsSrc = node.arguments.map((a) => source.slice(a.getStart(sf), a.getEnd())).join(", ");
-      return `${baseSrc}(${argsSrc})`;
+      return `${rawBaseSrc}(${argsSrc})`;
     }
   }
 
@@ -216,19 +218,26 @@ export function tryInlineIife(
   const argMap = new Map<string, string>();
   const preEffects: string[] = [];
 
+  // Bug #3 guard: shadow ALL IIFE param names when evaluating default expressions
+  const defaultShadow = new Set<string>(shadowed);
+  for (const p of params) defaultShadow.add(p.name);
+
   for (let i = 0; i < params.length; i++) {
     const param = params[i]!;
     const argNode = call.arguments[i];
     const refs = refCounts.get(param.name) ?? 0;
 
+    const evalDefault = (): string | null => {
+      if (!param.defaultExpr) return "(undefined)";
+      const dv = evalStaticExpr(param.defaultExpr, constEnv, defaultShadow);
+      if (!dv || dv.kind !== "prim") return null;
+      return `(${staticConstToLiteral(dv)})`;
+    };
+
     if (!argNode) {
-      if (param.defaultExpr) {
-        const dv = evalStaticExpr(param.defaultExpr, constEnv, shadowed);
-        if (!dv || dv.kind !== "prim") return null;
-        argMap.set(param.name, staticConstToLiteral(dv));
-      } else {
-        argMap.set(param.name, "undefined");
-      }
+      const defLit = evalDefault();
+      if (defLit === null) return null;
+      argMap.set(param.name, defLit);
       continue;
     }
 
@@ -239,11 +248,30 @@ export function tryInlineIife(
       (ev !== null && ev.kind === "prim") ||
       (ts.isIdentifier(uArg) && !shadowed.has(uArg.text) && constEnv.has(uArg.text));
 
+    // Bug #2 guard: when a default initializer exists, explicit `undefined` triggers the default!
+    if (param.defaultExpr) {
+      if (!isPureArg) return null;
+      const isStaticUndefined =
+        (ev !== null && ev.kind === "prim" && ev.value === undefined) ||
+        (ts.isIdentifier(uArg) && uArg.text === "undefined" && !shadowed.has("undefined"));
+      if (isStaticUndefined) {
+        const defLit = evalDefault();
+        if (defLit === null) return null;
+        argMap.set(param.name, defLit);
+        continue;
+      }
+      // Must be provably non-undefined to skip default initializer safely
+      if (!(ev !== null && ev.kind === "prim" && ev.value !== undefined)) {
+        return null;
+      }
+    }
+
     if (refs === 0) {
       if (!isPureArg) preEffects.push(`(${argSrc})`);
     } else {
       if (!isPureArg) return null;
-      argMap.set(param.name, ev && ev.kind === "prim" ? staticConstToLiteral(ev) : `(${argSrc})`);
+      // Bug #4 fix: always parenthesize substituted literals so `((a) => a.toString())(1)` -> `((1).toString())`!
+      argMap.set(param.name, ev && ev.kind === "prim" ? `(${staticConstToLiteral(ev)})` : `(${argSrc})`);
     }
   }
 
@@ -559,7 +587,9 @@ export function collectSwitchMergeEdits(sw: ts.SwitchStatement, sf: ts.SourceFil
     const effective =
       ts.isBreakStatement(last) && !last.label ? stmts.slice(0, stmts.length - 1) : Array.from(stmts);
     if (effective.length === 0) return null;
-    return effective.map((st) => source.slice(st.getStart(sf), st.getEnd()).replace(/\s+/g, " ").trim()).join(";");
+    return effective
+      .map((st) => tokenizeNormalized(source.slice(st.getStart(sf), st.getEnd())))
+      .join("|;|");
   };
 
   const edits: TextEdit[] = [];
@@ -582,4 +612,15 @@ export function collectSwitchMergeEdits(sw: ts.SwitchStatement, sf: ts.SourceFil
   }
 
   return edits;
+}
+
+function tokenizeNormalized(code: string): string {
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, true, ts.LanguageVariant.Standard, code);
+  const tokens: string[] = [];
+  let tok = scanner.scan();
+  while (tok !== ts.SyntaxKind.EndOfFileToken) {
+    tokens.push(`${tok}:${scanner.getTokenText()}`);
+    tok = scanner.scan();
+  }
+  return tokens.join(" ");
 }

@@ -30,6 +30,8 @@ interface ClosureVal {
 interface IterVal {
   readonly __ak_iter: true;
   readonly items: unknown[];
+  cursor: number;
+  readonly returnValue: unknown;
 }
 
 interface EvalEnv {
@@ -45,6 +47,7 @@ type StmtSignal =
 
 export interface PureFnTable {
   readonly fns: ReadonlyMap<string, ts.FunctionLikeDeclarationBase>;
+  readonly topLevelDeclared: ReadonlySet<string>;
 }
 
 function isClosure(v: unknown): v is ClosureVal {
@@ -120,17 +123,39 @@ function isSafePureFunctionBody(fn: ts.FunctionLikeDeclarationBase): boolean {
 export function collectFuelPureFunctions(sf: ts.SourceFile): PureFnTable {
   const fns = new Map<string, ts.FunctionLikeDeclarationBase>();
   const declCounts = new Map<string, number>();
+  const topLevelDeclared = new Set<string>();
+
+  const recordBinding = (b: ts.BindingName): void => {
+    if (ts.isIdentifier(b)) topLevelDeclared.add(b.text);
+    else for (const el of b.elements) if (ts.isBindingElement(el)) recordBinding(el.name);
+  };
 
   for (const stmt of sf.statements) {
-    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
-      const name = stmt.name.text;
-      declCounts.set(name, (declCounts.get(name) ?? 0) + 1);
-      if (isSafePureFunctionBody(stmt)) {
-        fns.set(name, stmt);
+    if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      topLevelDeclared.add(stmt.name.text);
+      if (stmt.body) {
+        const name = stmt.name.text;
+        declCounts.set(name, (declCounts.get(name) ?? 0) + 1);
+        if (isSafePureFunctionBody(stmt)) {
+          fns.set(name, stmt);
+        }
       }
-    } else if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
+    } else if (ts.isClassDeclaration(stmt) && stmt.name) {
+      topLevelDeclared.add(stmt.name.text);
+    } else if (ts.isEnumDeclaration(stmt)) {
+      topLevelDeclared.add(stmt.name.text);
+    } else if (ts.isImportDeclaration(stmt) && stmt.importClause && !stmt.importClause.isTypeOnly) {
+      if (stmt.importClause.name) topLevelDeclared.add(stmt.importClause.name.text);
+      const nb = stmt.importClause.namedBindings;
+      if (nb && ts.isNamespaceImport(nb)) topLevelDeclared.add(nb.name.text);
+      else if (nb && ts.isNamedImports(nb)) {
+        for (const el of nb.elements) if (!el.isTypeOnly) topLevelDeclared.add(el.name.text);
+      }
+    } else if (ts.isVariableStatement(stmt)) {
+      const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
       for (const decl of stmt.declarationList.declarations) {
-        if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+        recordBinding(decl.name);
+        if (!isConst || !ts.isIdentifier(decl.name) || !decl.initializer) continue;
         const name = decl.name.text;
         declCounts.set(name, (declCounts.get(name) ?? 0) + 1);
         const init = unwrapExpr(decl.initializer);
@@ -141,11 +166,10 @@ export function collectFuelPureFunctions(sf: ts.SourceFile): PureFnTable {
     }
   }
 
-  // Drop overloaded / redeclared names
   for (const [name, cnt] of declCounts) {
     if (cnt > 1) fns.delete(name);
   }
-  return { fns };
+  return { fns, topLevelDeclared };
 }
 
 class FuelEvaluator {
@@ -157,11 +181,18 @@ class FuelEvaluator {
   constructor(
     private readonly fnTable: PureFnTable,
     constEnv: ReadonlyMap<string, StaticConstValue>,
+    private readonly shadowedBuiltins: ReadonlySet<string>,
   ) {
     const vars = new Map<string, { value: unknown; isConst: boolean }>();
-    vars.set("undefined", { value: undefined, isConst: true });
-    vars.set("NaN", { value: Number.NaN, isConst: true });
-    vars.set("Infinity", { value: Number.POSITIVE_INFINITY, isConst: true });
+    if (!shadowedBuiltins.has("undefined") && !fnTable.topLevelDeclared.has("undefined")) {
+      vars.set("undefined", { value: undefined, isConst: true });
+    }
+    if (!shadowedBuiltins.has("NaN") && !fnTable.topLevelDeclared.has("NaN")) {
+      vars.set("NaN", { value: Number.NaN, isConst: true });
+    }
+    if (!shadowedBuiltins.has("Infinity") && !fnTable.topLevelDeclared.has("Infinity")) {
+      vars.set("Infinity", { value: Number.POSITIVE_INFINITY, isConst: true });
+    }
     for (const [k, v] of constEnv) {
       vars.set(k, { value: this.cloneStatic(v), isConst: true });
     }
@@ -176,17 +207,27 @@ class FuelEvaluator {
   }
 
   private cloneStatic(v: StaticConstValue): unknown {
-    if (v === null || typeof v !== "object") return v;
-    if (Array.isArray(v)) {
-      const arr = v.map((el) => this.cloneStatic(el));
-      return arr;
+    if (v.kind === "prim") return v.value;
+    if (v.kind === "arr") {
+      return v.items.map((el) => this.cloneStatic(el));
     }
     const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-    for (const [k, val] of Object.entries(v)) {
+    for (const [k, val] of v.props) {
       if (k === "__proto__") this.abort();
       out[k] = this.cloneStatic(val);
     }
     return out;
+  }
+
+  private drainIterable(val: unknown): { readonly items: unknown[]; readonly returnValue: unknown } {
+    if (isIter(val)) {
+      const rest = val.items.slice(val.cursor);
+      val.cursor = val.items.length;
+      return { items: rest, returnValue: val.returnValue };
+    }
+    if (Array.isArray(val)) return { items: val, returnValue: undefined };
+    if (typeof val === "string") return { items: [...val], returnValue: undefined };
+    this.abort();
   }
 
   private tick(cost = 1): void {
@@ -215,8 +256,7 @@ class FuelEvaluator {
       return;
     }
     if (ts.isArrayBindingPattern(pat)) {
-      const items = isIter(value) ? value.items : Array.isArray(value) ? value : null;
-      if (!items) this.abort();
+      const { items } = this.drainIterable(value);
       for (let i = 0; i < pat.elements.length; i++) {
         const el = pat.elements[i]!;
         if (ts.isOmittedExpression(el)) continue;
@@ -295,8 +335,9 @@ class FuelEvaluator {
         if (!fn.body || !ts.isBlock(fn.body)) this.abort();
         const yielded: unknown[] = [];
         this.localOwned.add(yielded);
-        this.evalBlock(fn.body, callEnv, yielded);
-        return { __ak_iter: true, items: yielded } satisfies IterVal;
+        const sig = this.evalBlock(fn.body, callEnv, yielded);
+        const returnValue = sig.kind === "return" ? sig.value : undefined;
+        return { __ak_iter: true, items: yielded, cursor: 0, returnValue } satisfies IterVal;
       }
 
       if (!fn.body) this.abort();
@@ -368,34 +409,44 @@ class FuelEvaluator {
       return { kind: "normal" };
     }
     if (ts.isForStatement(stmt)) {
-      const loopEnv: EvalEnv = { parent: env, vars: new Map() };
+      let curEnv: EvalEnv = { parent: env, vars: new Map() };
+      let isLetInit = false;
       if (stmt.initializer) {
         if (ts.isVariableDeclarationList(stmt.initializer)) {
           const isConst = (stmt.initializer.flags & ts.NodeFlags.Const) !== 0;
           const isLet = (stmt.initializer.flags & ts.NodeFlags.Let) !== 0;
           if (!isConst && !isLet) this.abort();
+          isLetInit = isLet;
           for (const d of stmt.initializer.declarations) {
-            const v = d.initializer ? this.evalExpr(d.initializer, loopEnv, yielded) : undefined;
-            this.bindPattern(d.name, v, loopEnv, isConst);
+            const v = d.initializer ? this.evalExpr(d.initializer, curEnv, yielded) : undefined;
+            this.bindPattern(d.name, v, curEnv, isConst);
           }
         } else {
-          this.evalExpr(stmt.initializer, loopEnv, yielded);
+          this.evalExpr(stmt.initializer, curEnv, yielded);
         }
       }
+      const clonePerIter = (prev: EvalEnv): EvalEnv => {
+        const nextVars = new Map<string, { value: unknown; isConst: boolean }>();
+        for (const [k, slot] of prev.vars) {
+          nextVars.set(k, { value: slot.value, isConst: slot.isConst });
+        }
+        return { parent: env, vars: nextVars };
+      };
+      if (isLetInit) curEnv = clonePerIter(curEnv);
       while (true) {
         this.tick();
-        if (stmt.condition && !this.evalExpr(stmt.condition, loopEnv, yielded)) break;
-        const sig = this.evalStmt(stmt.statement, loopEnv, yielded);
+        if (stmt.condition && !this.evalExpr(stmt.condition, curEnv, yielded)) break;
+        const sig = this.evalStmt(stmt.statement, curEnv, yielded);
         if (sig.kind === "return") return sig;
         if (sig.kind === "break") break;
-        if (stmt.incrementor) this.evalExpr(stmt.incrementor, loopEnv, yielded);
+        if (isLetInit) curEnv = clonePerIter(curEnv);
+        if (stmt.incrementor) this.evalExpr(stmt.incrementor, curEnv, yielded);
       }
       return { kind: "normal" };
     }
     if (ts.isForOfStatement(stmt) && !stmt.awaitModifier) {
       const iterVal = this.evalExpr(stmt.expression, env, yielded);
-      const items = isIter(iterVal) ? iterVal.items : Array.isArray(iterVal) ? iterVal : typeof iterVal === "string" ? [...iterVal] : null;
-      if (!items) this.abort();
+      const { items } = this.drainIterable(iterVal);
       for (const item of items) {
         this.tick();
         const iterEnv: EvalEnv = { parent: env, vars: new Map() };
@@ -449,8 +500,7 @@ class FuelEvaluator {
         if (ts.isOmittedExpression(el)) this.abort();
         if (ts.isSpreadElement(el)) {
           const spreadVal = this.evalExpr(el.expression, env, yielded);
-          const items = isIter(spreadVal) ? spreadVal.items : Array.isArray(spreadVal) ? spreadVal : null;
-          if (!items) this.abort();
+          const { items } = this.drainIterable(spreadVal);
           if (arr.length + items.length > MAX_COLLECTION_LEN) this.abort();
           this.tick(items.length);
           for (const it of items) arr.push(it);
@@ -509,17 +559,17 @@ class FuelEvaluator {
       if (expr.asteriskToken) {
         if (!expr.expression) this.abort();
         const sub = this.evalExpr(expr.expression, env, yielded);
-        const items = isIter(sub) ? sub.items : Array.isArray(sub) ? sub : null;
-        if (!items) this.abort();
+        const { items, returnValue } = this.drainIterable(sub);
         if (yielded.length + items.length > MAX_COLLECTION_LEN) this.abort();
         this.tick(items.length);
         for (const it of items) yielded.push(it);
+        return returnValue;
       } else {
         if (yielded.length >= MAX_COLLECTION_LEN) this.abort();
         const v = expr.expression ? this.evalExpr(expr.expression, env, yielded) : undefined;
         yielded.push(v);
+        return undefined;
       }
-      return undefined;
     }
 
     if (ts.isConditionalExpression(expr)) {
@@ -634,6 +684,7 @@ class FuelEvaluator {
       if (isPlainObj(base) && (typeof idx === "string" || typeof idx === "number")) {
         const k = String(idx);
         if (k === "__proto__") this.abort();
+        if (!Object.prototype.hasOwnProperty.call(base, k) && k in Object.prototype) this.abort();
         return base[k];
       }
       this.abort();
@@ -667,6 +718,7 @@ class FuelEvaluator {
       this.abort();
     }
     if (isPlainObj(base)) {
+      if (!Object.prototype.hasOwnProperty.call(base, name) && name in Object.prototype) this.abort();
       return Object.prototype.hasOwnProperty.call(base, name) ? base[name] : undefined;
     }
     this.abort();
@@ -680,15 +732,15 @@ class FuelEvaluator {
       const ns = callee.expression.text;
       const m = callee.name.text;
       if (!this.lookup(env, ns)) {
+        if (this.shadowedBuiltins.has(ns) || this.fnTable.topLevelDeclared.has(ns)) this.abort();
         const args = this.evalArgs(expr.arguments, env, yielded);
         if (ns === "Math" && PURE_MATH_FNS.has(m)) {
           const fn = Reflect.get(Math, m);
           if (typeof fn === "function") return Reflect.apply(fn, Math, args);
         }
         if (ns === "Array" && m === "from" && args.length === 1) {
-          const src = args[0];
-          const items = isIter(src) ? src.items : Array.isArray(src) ? src : typeof src === "string" ? [...src] : null;
-          if (!items || items.length > MAX_COLLECTION_LEN) this.abort();
+          const { items } = this.drainIterable(args[0]);
+          if (items.length > MAX_COLLECTION_LEN) this.abort();
           const copy = items.slice();
           this.localOwned.add(copy);
           return copy;
@@ -726,13 +778,19 @@ class FuelEvaluator {
 
       if (isIter(recv)) {
         if (m === "take" && args.length === 1 && typeof args[0] === "number" && args[0] >= 0) {
-          return { __ak_iter: true, items: recv.items.slice(0, Math.trunc(args[0])) } satisfies IterVal;
+          const n = Math.trunc(args[0]);
+          const slice = recv.items.slice(recv.cursor, recv.cursor + n);
+          recv.cursor = Math.min(recv.items.length, recv.cursor + n);
+          return { __ak_iter: true, items: slice, cursor: 0, returnValue: undefined } satisfies IterVal;
         }
         if (m === "drop" && args.length === 1 && typeof args[0] === "number" && args[0] >= 0) {
-          return { __ak_iter: true, items: recv.items.slice(Math.trunc(args[0])) } satisfies IterVal;
+          const n = Math.trunc(args[0]);
+          recv.cursor = Math.min(recv.items.length, recv.cursor + n);
+          return { __ak_iter: true, items: recv.items.slice(recv.cursor), cursor: 0, returnValue: recv.returnValue } satisfies IterVal;
         }
         if (m === "toArray" && args.length === 0) {
-          const copy = recv.items.slice();
+          const { items } = this.drainIterable(recv);
+          const copy = items.slice();
           this.localOwned.add(copy);
           return copy;
         }
@@ -762,8 +820,7 @@ class FuelEvaluator {
     for (const a of argNodes) {
       if (ts.isSpreadElement(a)) {
         const sv = this.evalExpr(a.expression, env, yielded);
-        const items = isIter(sv) ? sv.items : Array.isArray(sv) ? sv : null;
-        if (!items) this.abort();
+        const { items } = this.drainIterable(sv);
         for (const it of items) out.push(it);
       } else {
         out.push(this.evalExpr(a, env, yielded));
@@ -884,7 +941,8 @@ class FuelEvaluator {
 export function tryFuelEvaluateExpr(
   expr: ts.Expression,
   fnTable: PureFnTable,
-  constEnv: ReadonlyMap<string, StaticConstValue>,
+  topConstEnv: ReadonlyMap<string, StaticConstValue>,
+  localConstEnv: ReadonlyMap<string, StaticConstValue>,
   shadowed: ReadonlySet<string>,
 ): { readonly literal: string; readonly fnName: string } | null {
   if (fnTable.fns.size === 0) return null;
@@ -922,8 +980,15 @@ export function tryFuelEvaluateExpr(
   }
 
   try {
-    const ev = new FuelEvaluator(fnTable, constEnv);
-    const val = ev.evalExpr(u, ev["rootEnv"], null);
+    const ev = new FuelEvaluator(fnTable, topConstEnv, shadowed);
+    const callSiteVars = new Map<string, { value: unknown; isConst: boolean }>();
+    for (const [k, v] of localConstEnv) {
+      if (topConstEnv.get(k) !== v) {
+        callSiteVars.set(k, { value: ev["cloneStatic"](v), isConst: true });
+      }
+    }
+    const callSiteEnv: EvalEnv = callSiteVars.size > 0 ? { parent: ev["rootEnv"], vars: callSiteVars } : ev["rootEnv"];
+    const val = ev.evalExpr(u, callSiteEnv, null);
     if (isClosure(val) || isIter(val)) return null;
     // Normalize null-prototype plain objects to regular plain objects for serializer
     const normalized = normalizeForSerialize(val);

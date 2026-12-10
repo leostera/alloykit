@@ -928,4 +928,119 @@ export function process(nums: number[]) {
       await pair.cleanup();
     }
   });
+
+  test("Formal Audit #3 regressions (all 12 live repros across wave6.ts, fuel-eval.ts, and const-eval.ts)", async () => {
+    const src = `
+      // Bug #1: numeric literal optional chain -> (1).toString() (valid JS!)
+      export const b1 = (1 as number)?.toString();
+      export const b1Lit = 1?.toString();
+
+      // Bug #2: IIFE explicit undefined triggers default param (both pure & impure!)
+      export const b2a = ((a = 10) => a + 1)(undefined);
+      let b2Counter = 0;
+      export const b2b = ((a = ++b2Counter) => a)(undefined);
+      export const b2Count = b2Counter;
+
+      // Bug #3: IIFE default param must NOT evaluate against outer constEnv when shadowing earlier param
+      const a = 100;
+      export const b3 = ((a: number, b = a + 1) => b)(5);
+
+      // Bug #4: numeric literal substituted before .toString() in IIFE
+      export const b4 = ((n: number) => n.toString())(1);
+
+      // Bug #5: switch case merging must NOT collapse whitespace inside string literals!
+      export function b5(x: number): string {
+        switch (x) {
+          case 1: return "a  b";
+          case 2: return "a b";
+          default: return "other";
+        }
+      }
+
+      // Bug #6: fuel-eval cloneStatic must unwrap StaticConstValue (prim/arr/obj + dead-writer let!)
+      const N = 10;
+      const CFG = { a: 1, b: 2 };
+      const ARR = [1, 2, 3];
+      let deadLet = 1;
+      function neverRuns() { deadLet = 2; }
+      function checkN() { return typeof N; }
+      function checkKeys() { return Object.keys(CFG); }
+      function checkArrLen() { return ARR.length; }
+      function checkDeadLet() { return deadLet; }
+      export const b6a = checkN();
+      export const b6b = checkKeys();
+      export const b6c = checkArrLen();
+      export const b6d = checkDeadLet();
+
+      // Bug #7: for (let i = ...) per-iteration closure binding!
+      function mkClosures() {
+        const fns: Array<() => number> = [];
+        for (let i = 0; i < 3; i++) {
+          fns.push(() => i);
+        }
+        return fns.map((f) => f());
+      }
+      export const b7 = mkClosures();
+
+      // Bug #8: yield* delegated generator return value!
+      function* subGen() { yield 1; return 42; }
+      function* mainGen() { const r = yield* subGen(); yield r; }
+      export const b8 = [...mainGen()];
+
+      // Bug #9: Generator iterator is single-use / consumable!
+      function* onceGen() { yield 1; yield 2; }
+      function drainTwice() {
+        const it = onceGen();
+        return [[...it], [...it]];
+      }
+      export const b9 = drainTwice();
+
+      // Bug #10: top-level non-const shadowing of Math/Object/Array in fuel-eval!
+      let Math: { abs: (x: number) => number } = { abs: () => 999 };
+      function useShadowedMath(x: number) { return Math.abs(x); }
+      export const b10 = useShadowedMath(-5);
+
+      // Bug #11: Object.prototype property visibility on plain objects in fuel-eval!
+      function checkProtoProp() {
+        const o: Record<string, unknown> = {};
+        return typeof o["toString"];
+      }
+      export const b11 = checkProtoProp();
+
+      // Bug #12: ECMAScript OrdinaryOwnPropertyKeys integer-index ordering on Object.keys/values/entries!
+      const ORD = { b: 1, "2": 2, a: 3, "1": 4 };
+      export const b12Keys = Object.keys(ORD);
+      export const b12Vals = Object.values(ORD);
+      export const b12Entries = Object.entries(ORD);
+      export const b12Lit = Object.keys({ z: 1, 10: 2, a: 3, 2: 4 });
+    `;
+
+    const pair = await buildTsPair(src);
+    try {
+      expect(pair.compiledMod.b1).toBe(pair.nativeMod.b1);
+      expect(pair.compiledMod.b1Lit).toBe("1");
+      expect(pair.compiledMod.b2a).toBe(11);
+      expect(pair.compiledMod.b2b).toBe(1);
+      expect(pair.compiledMod.b2Count).toBe(1);
+      expect(pair.compiledMod.b3).toBe(6);
+      expect(pair.compiledMod.b4).toBe("1");
+      expect(pair.compiledMod.b5(1)).toBe("a  b");
+      expect(pair.compiledMod.b5(2)).toBe("a b");
+      expect(pair.compiledMod.b6a).toBe("number");
+      expect(pair.compiledMod.b6b).toEqual(["a", "b"]);
+      expect(pair.compiledMod.b6c).toBe(3);
+      expect(pair.compiledMod.b6d).toBe(1);
+      expect(pair.compiledMod.b7).toEqual([0, 1, 2]);
+      expect(pair.compiledMod.b8).toEqual([1, 42]);
+      expect(pair.compiledMod.b9).toEqual([[1, 2], []]);
+      expect(pair.compiledMod.b10).toBe(999);
+      expect(pair.compiledMod.b11).toBe("function");
+      expect(pair.compiledMod.b12Keys).toEqual(["1", "2", "b", "a"]);
+      expect(pair.compiledMod.b12Vals).toEqual([4, 2, 1, 3]);
+      expect(pair.compiledMod.b12Entries).toEqual([["1", 4], ["2", 2], ["b", 1], ["a", 3]]);
+      expect(pair.compiledMod.b12Lit).toEqual(["2", "10", "z", "a"]);
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });
