@@ -21,7 +21,13 @@ export type DrizzleDriver =
   | "neon-http"
   | "pglite";
 
-export type ColumnCodec = "identity" | "sqlite_boolean" | "sqlite_timestamp" | "sqlite_timestamp_ms" | "json";
+export type ColumnCodec =
+  | "identity"
+  | "sqlite_boolean"
+  | "sqlite_timestamp"
+  | "sqlite_timestamp_ms"
+  | "pg_timestamp"
+  | "json";
 
 export interface ColumnSchemaIR {
   readonly jsName: string;
@@ -32,6 +38,7 @@ export interface ColumnSchemaIR {
   readonly hasStaticDefault: boolean;
   readonly staticDefaultJs?: string;
   readonly hasDynamicDefault: boolean;
+  readonly hasOnUpdate: boolean;
 }
 
 export interface TableSchemaIR {
@@ -51,6 +58,8 @@ export interface ColumnRefIR {
 export interface ParamExprIR {
   readonly exprJs: string;
   readonly codec: ColumnCodec;
+  /** Optional runtime fallback expression when `exprJs` evaluates to `undefined` (for INSERT values). */
+  readonly undefFallbackJs?: string;
 }
 
 export type WhereExprIR =
@@ -110,6 +119,8 @@ export type ProjectionNodeIR =
       readonly kind: "nested";
       readonly outKey: string;
       readonly fields: ReadonlyArray<ProjectionNodeIR>;
+      /** True when all leaf columns come from outer-joined (nullable) tables: collapses to `null` if every leaf is `null`. */
+      readonly nullableGroup?: boolean;
     };
 
 export interface ProjectionIR {
@@ -135,8 +146,13 @@ export interface SelectQueryIR {
   readonly terminal: TerminalKind;
 }
 
+export interface InsertValueIR {
+  readonly exprJs: string;
+  readonly isLiteral: boolean;
+}
+
 export interface InsertRowIR {
-  readonly valuesByJsName: ReadonlyMap<string, string>;
+  readonly valuesByJsName: ReadonlyMap<string, InsertValueIR>;
 }
 
 export interface InsertQueryIR {
@@ -312,9 +328,25 @@ export function compileQueryToSql(query: DrizzleQueryIR): CompiledSql {
       for (const row of query.rows) {
         const rowParts: string[] = [];
         for (const col of cols) {
-          const providedJs = row.valuesByJsName.get(col.jsName);
-          if (providedJs !== undefined) {
-            rowParts.push(b.placeholder({ exprJs: providedJs, codec: col.codec }));
+          const provided = row.valuesByJsName.get(col.jsName);
+          if (provided !== undefined) {
+            if (provided.isLiteral) {
+              rowParts.push(b.placeholder({ exprJs: provided.exprJs, codec: col.codec }));
+            } else if (query.dialect === "sqlite") {
+              const undefFallbackJs =
+                col.hasStaticDefault && col.staticDefaultJs !== undefined
+                  ? col.staticDefaultJs
+                  : "null";
+              rowParts.push(
+                b.placeholder({
+                  exprJs: provided.exprJs,
+                  codec: col.codec,
+                  undefFallbackJs,
+                }),
+              );
+            } else {
+              rowParts.push(b.placeholder({ exprJs: provided.exprJs, codec: col.codec }));
+            }
           } else if (col.hasDynamicDefault) {
             throw new AlloyDrizzleUnsupportedError(
               `Column "${col.jsName}" has dynamic default; falling back`,
@@ -348,6 +380,14 @@ export function compileQueryToSql(query: DrizzleQueryIR): CompiledSql {
     case "update": {
       if (query.assignments.length === 0) {
         throw new AlloyDrizzleUnsupportedError("Empty update().set({}) is unsupported");
+      }
+      const assignedNames = new Set(query.assignments.map((a) => a.col.jsName));
+      for (const col of query.table.columns) {
+        if (col.hasOnUpdate && !assignedNames.has(col.jsName)) {
+          throw new AlloyDrizzleUnsupportedError(
+            `Column "${col.jsName}" has $onUpdate hook; falling back`,
+          );
+        }
       }
       const setClauses = query.assignments.map((a) => {
         const ph = b.placeholder({ exprJs: a.valueJs, codec: a.col.codec });

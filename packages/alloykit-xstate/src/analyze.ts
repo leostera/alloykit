@@ -23,6 +23,8 @@ import {
   type EventTransitionGroupIR,
   type GuardIR,
   type MachineIR,
+  type OutputSpecIR,
+  type ParamsMode,
   type RawTransitionIR,
   type StateNodeIR,
   type StateNodeKind,
@@ -146,6 +148,51 @@ function getStaticBool(node: ts.Expression): boolean | null {
   if (u.kind === ts.SyntaxKind.TrueKeyword) return true;
   if (u.kind === ts.SyntaxKind.FalseKeyword) return false;
   return null;
+}
+
+function isUndefinedExpr(node: ts.Expression): boolean {
+  const u = unwrapExpr(node);
+  if (u.kind === ts.SyntaxKind.UndefinedKeyword) return true;
+  if (ts.isIdentifier(u) && u.text === "undefined") return true;
+  if (ts.isVoidExpression(u)) return true;
+  return false;
+}
+
+/** True iff `node` is guaranteed at compile time to evaluate to a non-function JS value. */
+function isDefinitelyNonCallable(node: ts.Expression): boolean {
+  const u = unwrapExpr(node);
+  if (
+    ts.isNumericLiteral(u) ||
+    ts.isStringLiteral(u) ||
+    ts.isNoSubstitutionTemplateLiteral(u) ||
+    ts.isTemplateExpression(u) ||
+    ts.isBigIntLiteral(u) ||
+    ts.isRegularExpressionLiteral(u) ||
+    ts.isObjectLiteralExpression(u) ||
+    ts.isArrayLiteralExpression(u) ||
+    u.kind === ts.SyntaxKind.TrueKeyword ||
+    u.kind === ts.SyntaxKind.FalseKeyword ||
+    u.kind === ts.SyntaxKind.NullKeyword ||
+    isUndefinedExpr(u)
+  ) {
+    return true;
+  }
+  if (ts.isPrefixUnaryExpression(u) || ts.isTypeOfExpression(u)) {
+    return true;
+  }
+  if (ts.isBinaryExpression(u)) {
+    const op = u.operatorToken.kind;
+    if (
+      op !== ts.SyntaxKind.AmpersandAmpersandToken &&
+      op !== ts.SyntaxKind.BarBarToken &&
+      op !== ts.SyntaxKind.QuestionQuestionToken &&
+      op !== ts.SyntaxKind.CommaToken &&
+      op !== ts.SyntaxKind.EqualsToken
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isXStateCall(
@@ -298,6 +345,10 @@ function parseFnExpr(
   const isBlock = ts.isBlock(u.body);
   const bodyJs = source.slice(u.body.getStart(sf), u.body.getEnd());
 
+  if (bodyJs.includes("__u0") || bodyJs.includes("__u1")) {
+    return { kind: "raw", fnJs: rawText };
+  }
+
   return {
     kind: "scalar",
     ...(ctxParam !== undefined ? { ctxParam } : {}),
@@ -312,13 +363,16 @@ function parseParamsProp(
   expr: ts.Expression,
   sf: ts.SourceFile,
   source: string,
-): { readonly paramsJs: string; readonly paramsIsFn: boolean } {
+): { readonly paramsJs: string; readonly paramsMode: ParamsMode } {
   const u = unwrapExpr(expr);
-  const paramsIsFn = ts.isArrowFunction(u) || ts.isFunctionExpression(u);
-  return {
-    paramsJs: source.slice(u.getStart(sf), u.getEnd()),
-    paramsIsFn,
-  };
+  const paramsJs = source.slice(u.getStart(sf), u.getEnd());
+  if (ts.isArrowFunction(u) || ts.isFunctionExpression(u)) {
+    return { paramsJs, paramsMode: "fn" };
+  }
+  if (isDefinitelyNonCallable(u)) {
+    return { paramsJs, paramsMode: "expr" };
+  }
+  return { paramsJs, paramsMode: "dynamic" };
 }
 
 function parseGuard(
@@ -386,7 +440,7 @@ function parseGuard(
 
   if (ts.isObjectLiteralExpression(u)) {
     let typeName: string | null = null;
-    let paramsInfo: { readonly paramsJs: string; readonly paramsIsFn: boolean } | undefined;
+    let paramsInfo: { readonly paramsJs: string; readonly paramsMode: ParamsMode } | undefined;
     for (const prop of u.properties) {
       if (!ts.isPropertyAssignment(prop)) {
         throw new AlloyXStateUnsupportedError("Dynamic property in guard object is unsupported");
@@ -406,7 +460,7 @@ function parseGuard(
     return {
       kind: "named",
       name: typeName,
-      ...(paramsInfo ? { paramsJs: paramsInfo.paramsJs, paramsIsFn: paramsInfo.paramsIsFn } : {}),
+      ...(paramsInfo ? { paramsJs: paramsInfo.paramsJs, paramsMode: paramsInfo.paramsMode } : {}),
     };
   }
 
@@ -456,16 +510,21 @@ function parseSingleAction(
                 key,
                 value: { kind: "fn", fn: parseFnExpr(val, sf, source, imports, shadowed) },
               });
-            } else {
+            } else if (isDefinitelyNonCallable(val)) {
               entries.push({
                 key,
                 value: { kind: "expr", exprJs: source.slice(val.getStart(sf), val.getEnd()) },
+              });
+            } else {
+              entries.push({
+                key,
+                value: { kind: "dynamic", exprJs: source.slice(val.getStart(sf), val.getEnd()) },
               });
             }
           } else if (ts.isShorthandPropertyAssignment(prop)) {
             entries.push({
               key: prop.name.text,
-              value: { kind: "expr", exprJs: prop.name.text },
+              value: { kind: "dynamic", exprJs: prop.name.text },
             });
           } else if (ts.isMethodDeclaration(prop)) {
             const key = getPropName(prop.name);
@@ -495,7 +554,7 @@ function parseSingleAction(
 
   if (ts.isObjectLiteralExpression(u)) {
     let typeName: string | null = null;
-    let paramsInfo: { readonly paramsJs: string; readonly paramsIsFn: boolean } | undefined;
+    let paramsInfo: { readonly paramsJs: string; readonly paramsMode: ParamsMode } | undefined;
     for (const prop of u.properties) {
       if (!ts.isPropertyAssignment(prop)) {
         throw new AlloyXStateUnsupportedError("Dynamic property in action object is unsupported");
@@ -515,7 +574,7 @@ function parseSingleAction(
     return {
       kind: "namedAction",
       name: typeName,
-      ...(paramsInfo ? { paramsJs: paramsInfo.paramsJs, paramsIsFn: paramsInfo.paramsIsFn } : {}),
+      ...(paramsInfo ? { paramsJs: paramsInfo.paramsJs, paramsMode: paramsInfo.paramsMode } : {}),
     };
   }
 
@@ -539,12 +598,14 @@ function parseActionList(
   shadowed: ReadonlySet<string>,
 ): ReadonlyArray<ActionIR> {
   const u = unwrapExpr(expr);
+  if (isUndefinedExpr(u)) return [];
   if (ts.isArrayLiteralExpression(u)) {
     const out: ActionIR[] = [];
     for (const el of u.elements) {
       if (ts.isSpreadElement(el)) {
         throw new AlloyXStateUnsupportedError("Spread in actions array is unsupported");
       }
+      if (isUndefinedExpr(el)) continue;
       out.push(parseSingleAction(el, sf, source, imports, shadowed));
     }
     return out;
@@ -585,7 +646,7 @@ function parseSingleTransition(
     }
     if (key === "target") {
       const val = unwrapExpr(prop.initializer);
-      if (val.kind === ts.SyntaxKind.UndefinedKeyword) {
+      if (isUndefinedExpr(val)) {
         target = undefined;
       } else {
         const tsStr = getStaticString(val);
@@ -612,7 +673,11 @@ function parseSingleTransition(
       }
       reenter = b;
     } else if (key === "guard") {
-      guard = parseGuard(prop.initializer, sf, source, imports, shadowed);
+      if (isUndefinedExpr(prop.initializer)) {
+        guard = undefined;
+      } else {
+        guard = parseGuard(prop.initializer, sf, source, imports, shadowed);
+      }
     } else if (key === "actions") {
       actions = parseActionList(prop.initializer, sf, source, imports, shadowed);
     } else if (key === "description" || key === "meta") {
@@ -653,6 +718,7 @@ function parseTransitionList(
 
 function parseTags(expr: ts.Expression): ReadonlyArray<string> {
   const u = unwrapExpr(expr);
+  if (isUndefinedExpr(u)) return [];
   const single = getStaticString(u);
   if (single !== null) return [single];
   if (ts.isArrayLiteralExpression(u)) {
@@ -678,12 +744,15 @@ function parseOutputSpec(
   source: string,
   imports: XStateImportInfo,
   shadowed: ReadonlySet<string>,
-): { readonly kind: "expr"; readonly exprJs: string } | { readonly kind: "fn"; readonly fn: CompiledFnExpr } {
+): OutputSpecIR {
   const u = unwrapExpr(expr);
   if (ts.isArrowFunction(u) || ts.isFunctionExpression(u)) {
     return { kind: "fn", fn: parseFnExpr(u, sf, source, imports, shadowed) };
   }
-  return { kind: "expr", exprJs: source.slice(u.getStart(sf), u.getEnd()) };
+  if (isDefinitelyNonCallable(u)) {
+    return { kind: "expr", exprJs: source.slice(u.getStart(sf), u.getEnd()) };
+  }
+  return { kind: "dynamic", exprJs: source.slice(u.getStart(sf), u.getEnd()) };
 }
 
 function parseStateNode(
@@ -700,12 +769,12 @@ function parseStateNode(
   let initial: string | undefined;
   let entry: ReadonlyArray<ActionIR> = [];
   let exit: ReadonlyArray<ActionIR> = [];
-  const on: EventTransitionGroupIR[] = [];
+  const onByEvent = new Map<string, EventTransitionGroupIR>();
   let always: ReadonlyArray<RawTransitionIR> = [];
   let onDone: ReadonlyArray<RawTransitionIR> = [];
   let tags: ReadonlyArray<string> = [];
   let output: StateNodeIR["output"];
-  const states: StateNodeIR[] = [];
+  const statesByKey = new Map<string, StateNodeIR>();
 
   for (const prop of obj.properties) {
     if (!ts.isPropertyAssignment(prop)) {
@@ -751,19 +820,21 @@ function parseStateNode(
         if (evName === null) {
           throw new AlloyXStateUnsupportedError("Computed event key in `on` is unsupported");
         }
-        on.push({
+        onByEvent.set(evName, {
           eventType: evName,
           transitions: parseTransitionList(evProp.initializer, sf, source, imports, shadowed),
         });
       }
     } else if (pName === "always") {
-      always = parseTransitionList(val, sf, source, imports, shadowed);
+      always = isUndefinedExpr(val) ? [] : parseTransitionList(val, sf, source, imports, shadowed);
     } else if (pName === "onDone") {
-      onDone = parseTransitionList(val, sf, source, imports, shadowed);
+      onDone = isUndefinedExpr(val) ? [] : parseTransitionList(val, sf, source, imports, shadowed);
     } else if (pName === "tags") {
       tags = parseTags(val);
     } else if (pName === "output") {
-      output = parseOutputSpec(val, sf, source, imports, shadowed);
+      output = isUndefinedExpr(val)
+        ? undefined
+        : parseOutputSpec(val, sf, source, imports, shadowed);
     } else if (pName === "states") {
       if (!ts.isObjectLiteralExpression(val)) {
         throw new AlloyXStateUnsupportedError("Dynamic `states` object is unsupported");
@@ -780,7 +851,8 @@ function parseStateNode(
         if (!ts.isObjectLiteralExpression(childObj)) {
           throw new AlloyXStateUnsupportedError(`State "${childKey}" config must be an object literal`);
         }
-        states.push(
+        statesByKey.set(
+          childKey,
           parseStateNode(childObj, childKey, [...path, childKey], sf, source, imports, shadowed),
         );
       }
@@ -790,6 +862,9 @@ function parseStateNode(
       throw new AlloyXStateUnsupportedError(`Unsupported state property "${pName}"`);
     }
   }
+
+  const on = [...onByEvent.values()];
+  const states = [...statesByKey.values()];
 
   let kind: StateNodeKind;
   if (explicitType === "final") {
@@ -914,6 +989,8 @@ export interface AnalyzedMachine {
   readonly id: number;
   readonly callExpr: ts.CallExpression;
   readonly varName?: string;
+  readonly declNode?: ts.VariableDeclaration;
+  readonly declScope?: ts.Node;
   readonly isTopLevel: boolean;
   readonly setupVarName?: string;
   readonly ir: MachineIR;
@@ -922,8 +999,7 @@ export interface AnalyzedMachine {
 export interface AnalyzedActorCall {
   readonly callExpr: ts.CallExpression;
   readonly calleeExpr: ts.Expression;
-  readonly machineVarName?: string;
-  readonly inlineMachineCall?: ts.CallExpression;
+  readonly machineId: number;
 }
 
 export interface RejectedSite {
@@ -980,18 +1056,31 @@ function parseMachineConfigCall(
     } else if (key === "context") {
       const val = unwrapExpr(prop.initializer);
       if (ts.isArrowFunction(val) || ts.isFunctionExpression(val)) {
+        // Validate context factory does not use unsupported actor APIs (`spawn`, `self`, `system`)
+        parseFnExpr(val, sf, source, imports, shadowed);
         contextInit = {
           kind: "factory",
           fnJs: source.slice(val.getStart(sf), val.getEnd()),
         };
-      } else {
+      } else if (isDefinitelyNonCallable(val)) {
         contextInit = {
           kind: "expr",
           exprJs: source.slice(val.getStart(sf), val.getEnd()),
         };
+      } else {
+        const badHelper = detectUnsupportedHelperCall(val, imports, shadowed);
+        if (badHelper) {
+          throw new AlloyXStateUnsupportedError(`Unsupported XState helper "${badHelper}" in context`);
+        }
+        contextInit = {
+          kind: "dynamic",
+          exprJs: source.slice(val.getStart(sf), val.getEnd()),
+        };
       }
     } else if (key === "output") {
-      machineOutput = parseOutputSpec(prop.initializer, sf, source, imports, shadowed);
+      machineOutput = isUndefinedExpr(prop.initializer)
+        ? undefined
+        : parseOutputSpec(prop.initializer, sf, source, imports, shadowed);
     }
   }
 
@@ -1015,26 +1104,153 @@ function parseMachineConfigCall(
 }
 
 /**
- * Check if a machine variable has unsupported dynamic method calls (e.g. `.provide(...)`)
- * anywhere in the source file.
+ * Strict escape check for a named `const` machine variable.
+ *
+ * A compiled machine descriptor (`_makeMachine(...)`) is an internal AlloyKit
+ * representation and MUST NOT escape to native `xstate.createActor(...)`,
+ * external modules (`export const m` / `export { m }`), `.provide(...)`, or
+ * arbitrary helper calls. Every value reference to `varName` MUST be either:
+ *   - arg0 of an in-module `xstate` `createActor(varName, ...)` call, OR
+ *   - a read of `varName.id`.
  */
-function hasUnsupportedMachineUsage(sf: ts.SourceFile, varName: string): string | null {
+function checkMachineEscape(
+  sf: ts.SourceFile,
+  varName: string,
+  declNode: ts.VariableDeclaration,
+  imports: XStateImportInfo,
+): string | null {
+  const varList = declNode.parent;
+  const varStmt = varList?.parent;
+  if (varStmt && ts.isVariableStatement(varStmt) && isExportedStatement(varStmt)) {
+    return `Exported machine "${varName}" may escape to native xstate consumers`;
+  }
+  if (!(varList && ts.isVariableDeclarationList(varList) && (varList.flags & ts.NodeFlags.Const))) {
+    return `Non-const machine binding "${varName}" may be reassigned dynamically`;
+  }
+
+  // Find the lexical scope block (or SourceFile) that owns `declNode`
+  let declScope: ts.Node = sf;
+  if (varStmt && varStmt.parent) {
+    declScope = varStmt.parent;
+  }
+
   let reason: string | null = null;
-  const visit = (n: ts.Node) => {
+  const visit = (n: ts.Node, shadowed: ReadonlySet<string>) => {
     if (reason) return;
-    if (
-      ts.isPropertyAccessExpression(n) &&
-      ts.isIdentifier(n.expression) &&
-      n.expression.text === varName &&
-      UNSUPPORTED_MACHINE_METHODS.has(n.name.text)
-    ) {
-      reason = `Dynamic machine method ".${n.name.text}()" on "${varName}"`;
+    if (n === declNode.name) return;
+
+    // Detect `export { varName }` (only possible at top-level)
+    if (declScope === sf && ts.isExportDeclaration(n) && n.exportClause && ts.isNamedExports(n.exportClause)) {
+      for (const el of n.exportClause.elements) {
+        if (!el.isTypeOnly && (el.propertyName ?? el.name).text === varName) {
+          reason = `Re-exported machine "${varName}" may escape to native xstate consumers`;
+          return;
+        }
+      }
+    }
+
+    if (ts.isIdentifier(n) && n.text === varName && isValueIdentifierReference(n) && !shadowed.has(varName)) {
+      // Unwrap enclosing parens/type assertions
+      let cur: ts.Node = n;
+      while (
+        cur.parent &&
+        (ts.isParenthesizedExpression(cur.parent) ||
+          ts.isAsExpression(cur.parent) ||
+          ts.isSatisfiesExpression(cur.parent) ||
+          ts.isNonNullExpression(cur.parent))
+      ) {
+        cur = cur.parent;
+      }
+      const p = cur.parent;
+      // Allowed 1: `createActor(varName, ...)`
+      if (
+        p &&
+        ts.isCallExpression(p) &&
+        p.arguments[0] === cur &&
+        isXStateCall(p.expression, "createActor", imports, shadowed)
+      ) {
+        return;
+      }
+      // Allowed 2: `varName.id` read (not method call / assignment)
+      if (p && ts.isPropertyAccessExpression(p) && p.expression === cur) {
+        if (UNSUPPORTED_MACHINE_METHODS.has(p.name.text)) {
+          reason = `Dynamic machine method ".${p.name.text}()" on "${varName}"`;
+          return;
+        }
+        if (p.name.text === "id") {
+          return;
+        }
+      }
+      reason = `Machine "${varName}" escapes to non-createActor reference`;
       return;
     }
-    ts.forEachChild(n, visit);
+
+    const nextSh = n === declScope ? shadowed : extendShadowedScope(n, shadowed);
+    ts.forEachChild(n, (c) => visit(c, nextSh));
   };
-  visit(sf);
+  visit(declScope, new Set());
   return reason;
+}
+
+/** Check whether an inline `createMachine(...)` expression is directly arg0 of `createActor(...)`. */
+function isDirectCreateActorArg(
+  callNode: ts.CallExpression,
+  imports: XStateImportInfo,
+  shadowed: ReadonlySet<string>,
+): boolean {
+  let cur: ts.Node = callNode;
+  while (
+    cur.parent &&
+    (ts.isParenthesizedExpression(cur.parent) ||
+      ts.isAsExpression(cur.parent) ||
+      ts.isSatisfiesExpression(cur.parent) ||
+      ts.isNonNullExpression(cur.parent))
+  ) {
+    cur = cur.parent;
+  }
+  const p = cur.parent;
+  return Boolean(
+    p &&
+      ts.isCallExpression(p) &&
+      p.arguments[0] === cur &&
+      isXStateCall(p.expression, "createActor", imports, shadowed),
+  );
+}
+
+/** Find the lexical VariableDeclaration (or null if non-variable binding) visible for `varName` at `refNode`. */
+function findNearestDecl(refNode: ts.Node, varName: string): ts.Node | null {
+  let cur: ts.Node | undefined = refNode.parent;
+  while (cur) {
+    if (ts.isBlock(cur) || ts.isSourceFile(cur)) {
+      for (const stmt of cur.statements) {
+        if (ts.isVariableStatement(stmt)) {
+          for (const d of stmt.declarationList.declarations) {
+            if (ts.isIdentifier(d.name) && d.name.text === varName) {
+              return d;
+            }
+          }
+        } else if (
+          (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
+          stmt.name?.text === varName
+        ) {
+          return stmt;
+        }
+      }
+    } else if (
+      ts.isFunctionDeclaration(cur) ||
+      ts.isFunctionExpression(cur) ||
+      ts.isArrowFunction(cur) ||
+      ts.isMethodDeclaration(cur)
+    ) {
+      for (const p of cur.parameters) {
+        if (ts.isIdentifier(p.name) && p.name.text === varName) {
+          return p;
+        }
+      }
+    }
+    cur = cur.parent;
+  }
+  return null;
 }
 
 /**
@@ -1085,8 +1301,8 @@ export function analyzeXStateModule(
 
   // 2. Walk AST to find `setup({...}).createMachine(...)`, `setupVar.createMachine(...)`, and `createMachine(...)`
   const machines: AnalyzedMachine[] = [];
-  const compiledMachineVars = new Set<string>();
-  const compiledMachineCalls = new Set<ts.CallExpression>();
+  const machineByDecl = new Map<ts.Node, AnalyzedMachine>();
+  const machineByCall = new Map<ts.CallExpression, AnalyzedMachine>();
   const usedSetupVars = new Set<string>();
   let nextId = 0;
 
@@ -1152,8 +1368,10 @@ export function analyzeXStateModule(
       }
 
       if (matched) {
-        // Determine enclosing variable name if `const m = createMachine(...)`
+        // Determine enclosing variable declaration if `const m = createMachine(...)`
         let varName: string | undefined;
+        let varDeclNode: ts.VariableDeclaration | undefined;
+        let declScope: ts.Node | undefined;
         let declTopLevel = false;
         let curParent: ts.Node | undefined = node.parent;
         while (
@@ -1166,8 +1384,10 @@ export function analyzeXStateModule(
         }
         if (curParent && ts.isVariableDeclaration(curParent) && ts.isIdentifier(curParent.name)) {
           varName = curParent.name.text;
+          varDeclNode = curParent;
           const varList = curParent.parent;
           const varStmt = varList?.parent;
+          declScope = varStmt?.parent ?? sf;
           declTopLevel = varStmt?.parent === sf;
         }
 
@@ -1176,11 +1396,15 @@ export function analyzeXStateModule(
           if (!configArg) {
             throw new AlloyXStateUnsupportedError("createMachine() missing config argument");
           }
-          if (varName) {
-            const badUsage = hasUnsupportedMachineUsage(sf, varName);
-            if (badUsage) {
-              throw new AlloyXStateUnsupportedError(badUsage);
+          if (varName && varDeclNode) {
+            const escapeReason = checkMachineEscape(sf, varName, varDeclNode, imports);
+            if (escapeReason) {
+              throw new AlloyXStateUnsupportedError(escapeReason);
             }
+          } else if (!isDirectCreateActorArg(node, imports, shadowed)) {
+            throw new AlloyXStateUnsupportedError(
+              "Inline machine escapes non-createActor position",
+            );
           }
           const ir = parseMachineConfigCall(
             configArg,
@@ -1192,16 +1416,19 @@ export function analyzeXStateModule(
             imports,
             shadowed,
           );
-          machines.push({
+          const analyzedM: AnalyzedMachine = {
             id: nextId++,
             callExpr: node,
             ...(varName !== undefined ? { varName } : {}),
+            ...(varDeclNode !== undefined ? { declNode: varDeclNode } : {}),
+            ...(declScope !== undefined ? { declScope } : {}),
             isTopLevel: declTopLevel || isTopLevel,
             ...(setupVarName !== undefined ? { setupVarName } : {}),
             ir,
-          });
-          compiledMachineCalls.add(node);
-          if (varName) compiledMachineVars.add(varName);
+          };
+          machines.push(analyzedM);
+          machineByCall.set(node, analyzedM);
+          if (varDeclNode) machineByDecl.set(varDeclNode, analyzedM);
           if (setupVarName) usedSetupVars.add(setupVarName);
         } catch (err) {
           if (err instanceof AlloyXStateUnsupportedError) {
@@ -1219,10 +1446,9 @@ export function analyzeXStateModule(
   };
   visitMachines(sf, new Set(), true);
 
-  // 3. Find `createActor(machine, options?)` calls targeting compiled machines
+  // 3. Find `createActor(machine, options?)` calls targeting lexically resolved compiled machines
   const actorCalls: AnalyzedActorCall[] = [];
-  const taintedMachineVars = new Set<string>();
-  const taintedMachineCalls = new Set<ts.CallExpression>();
+  const taintedMachineIds = new Set<number>();
 
   const visitActors = (node: ts.Node, shadowed: ReadonlySet<string>) => {
     const nextSh = extendShadowedScope(node, shadowed);
@@ -1230,19 +1456,21 @@ export function analyzeXStateModule(
       const arg0 = node.arguments[0] ? unwrapExpr(node.arguments[0]) : undefined;
       const arg1 = node.arguments[1] ? unwrapExpr(node.arguments[1]) : undefined;
 
-      let targetVar: string | undefined;
-      let targetCall: ts.CallExpression | undefined;
-      if (arg0 && ts.isIdentifier(arg0) && compiledMachineVars.has(arg0.text)) {
-        targetVar = arg0.text;
-      } else if (arg0 && ts.isCallExpression(arg0) && compiledMachineCalls.has(arg0)) {
-        targetCall = arg0;
+      let matchedMachine: AnalyzedMachine | undefined;
+      if (arg0 && ts.isIdentifier(arg0)) {
+        const nearest = findNearestDecl(arg0, arg0.text);
+        if (nearest) {
+          matchedMachine = machineByDecl.get(nearest);
+        }
+      } else if (arg0 && ts.isCallExpression(arg0)) {
+        matchedMachine = machineByCall.get(arg0);
       }
 
-      if (targetVar !== undefined || targetCall !== undefined) {
+      if (matchedMachine !== undefined) {
         // Check actor options for unsupported keys (`snapshot`, `inspect`, `systemId`, `parent`, `id`)
         let optsOk = true;
         let badReason = "";
-        if (arg1 !== undefined) {
+        if (arg1 !== undefined && !isUndefinedExpr(arg1)) {
           if (!ts.isObjectLiteralExpression(arg1)) {
             optsOk = false;
             badReason = "Dynamic createActor options object is unsupported";
@@ -1264,15 +1492,16 @@ export function analyzeXStateModule(
         }
 
         if (!optsOk) {
-          rejected.push({ site: `createActor:${targetVar ?? "inline"}`, reason: badReason });
-          if (targetVar) taintedMachineVars.add(targetVar);
-          if (targetCall) taintedMachineCalls.add(targetCall);
+          rejected.push({
+            site: `createActor:${matchedMachine.varName ?? "inline"}`,
+            reason: badReason,
+          });
+          taintedMachineIds.add(matchedMachine.id);
         } else {
           actorCalls.push({
             callExpr: node,
             calleeExpr: node.expression,
-            ...(targetVar !== undefined ? { machineVarName: targetVar } : {}),
-            ...(targetCall !== undefined ? { inlineMachineCall: targetCall } : {}),
+            machineId: matchedMachine.id,
           });
         }
       }
@@ -1282,21 +1511,9 @@ export function analyzeXStateModule(
   visitActors(sf, new Set());
 
   // Filter out any machines tainted by unsupported createActor options
-  const finalMachines = machines.filter(
-    (m) =>
-      (!m.varName || !taintedMachineVars.has(m.varName)) &&
-      !taintedMachineCalls.has(m.callExpr),
-  );
-  const finalMachineVars = new Set(
-    finalMachines.map((m) => m.varName).filter((v): v is string => v !== undefined),
-  );
-  const finalMachineCalls = new Set(finalMachines.map((m) => m.callExpr));
-
-  const finalActors = actorCalls.filter(
-    (a) =>
-      (a.machineVarName !== undefined && finalMachineVars.has(a.machineVarName)) ||
-      (a.inlineMachineCall !== undefined && finalMachineCalls.has(a.inlineMachineCall)),
-  );
+  const finalMachines = machines.filter((m) => !taintedMachineIds.has(m.id));
+  const finalMachineIds = new Set(finalMachines.map((m) => m.id));
+  const finalActors = actorCalls.filter((a) => finalMachineIds.has(a.machineId));
 
   // Identify prunable non-exported `setup(...)` bindings
   const prunableSetupVars = new Set<string>();

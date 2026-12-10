@@ -727,4 +727,289 @@ describe("@alloykit/drizzle differential oracle", () => {
       await pair.cleanup();
     }
   });
+
+  test("Adversarial soundness regressions: shadowing, LEFT JOIN null-collapse, $onUpdate, drizzle({client})/URL, runtime undefined, PG timestamp & dup-col, __proto__, blob json", async () => {
+    // 1. LEFT JOIN whole-table & nested null collapsing + drizzle({ client }) + runtime undefined defaults (strict D1 rejecting undefined!) + __proto__ alias + nested db shadowing
+    const compiledSrc = `
+      import { drizzle } from "drizzle-orm/bun-sqlite";
+      import { drizzle as drizzleD1 } from "drizzle-orm/d1";
+      import { sqliteTable, integer, text } from "drizzle-orm/sqlite-core";
+      import { eq, asc } from "drizzle-orm";
+
+      const users = sqliteTable("users", {
+        id: integer("id").primaryKey({ autoIncrement: true }),
+        email: text("email").notNull(),
+        displayName: text("display_name"),
+        role: text("role").notNull().default("member"),
+        age: integer("age").notNull().default(0),
+      });
+
+      const posts = sqliteTable("posts", {
+        id: integer("id").primaryKey({ autoIncrement: true }),
+        userId: integer("user_id").notNull(),
+        title: text("title").notNull(),
+        views: integer("views").notNull().default(0),
+      });
+
+      export async function runAdversarialCompiled(client: any, sqlite2: any, strictD1: any, maybeRole: string | undefined, maybeName: string | undefined) {
+        // drizzle({ client }) shorthand object constructor (BUG #6)
+        const db = drizzle({ client });
+
+        // Runtime undefined on static default & nullable columns (BUG #9)
+        const ins1 = db.insert(users).values({ email: "nopost@a.io", role: maybeRole, displayName: maybeName }).returning().all();
+        const ins2 = db.insert(users).values({ email: "haspost@a.io", displayName: "Bob", role: "admin" }).returning().all();
+        db.insert(posts).values({ userId: ins2[0]!.id, title: "Deep Dive", views: 42 }).run();
+
+        // LEFT JOIN whole-table & nested projection null-collapse (BUG #2)
+        const leftWhole = db.select({ user: users, post: posts })
+          .from(users)
+          .leftJoin(posts, eq(users.id, posts.userId))
+          .orderBy(asc(users.id))
+          .all();
+
+        const leftNested = db.select({
+          user: { id: users.id, email: users.email },
+          post: { id: posts.id, title: posts.title },
+        })
+          .from(users)
+          .leftJoin(posts, eq(users.id, posts.userId))
+          .orderBy(asc(users.id))
+          .all();
+
+        // Nested block shadowing outer \`db\` with a second database (BUG #1)
+        let innerDbRows: any[] = [];
+        {
+          const db = drizzle(sqlite2);
+          db.insert(users).values({ email: "db2@only.io", displayName: "DB2" }).run();
+          innerDbRows = db.select({ email: users.email }).from(users).all();
+        }
+        const outerStillDb1 = db.select({ email: users.email }).from(users).orderBy(asc(users.id)).all();
+
+        // Strict D1 binding that throws if \`undefined\` ever reaches .bind() (BUG #9)
+        const d1 = drizzleD1(strictD1);
+        const d1Ins = await d1.insert(users).values({ email: "d1undef@cf.dev", role: maybeRole, displayName: maybeName }).returning().all();
+
+        // __proto__ output alias must never mutate Object.prototype (BUG #8)
+        const protoRows = db.select({ ["__proto__"]: users.email, id: users.id }).from(users).orderBy(asc(users.id)).limit(1).all();
+        const protoChainIntact = Object.getPrototypeOf(protoRows[0]) === Object.prototype;
+        const protoOwnProp = Object.hasOwn(protoRows[0]!, "__proto__");
+
+        return { ins1, leftWhole, leftNested, innerDbRows, outerStillDb1, d1Ins, protoChainIntact, protoOwnProp };
+      }
+    `;
+
+    const pair1 = await buildDrizzlePair(compiledSrc, { onUnsupported: "error" });
+    try {
+      assertDrizzleStrippedAndSafe(pair1.compiledCode);
+
+      const s1n = new Database(":memory:");
+      const s2n = new Database(":memory:");
+      const s3n = new Database(":memory:");
+      const s1c = new Database(":memory:");
+      const s2c = new Database(":memory:");
+      const s3c = new Database(":memory:");
+      for (const s of [s1n, s2n, s3n, s1c, s2c, s3c]) setupSchema(s);
+
+      // Strict D1 simulator that throws D1_TYPE_ERROR on undefined (matching real Cloudflare D1!)
+      const makeStrictD1 = (sqlite: Database) => {
+        const base = createD1FromSqlite(sqlite, true);
+        return {
+          prepare(sql: string) {
+            const stmt = base.prepare(sql);
+            return {
+              ...stmt,
+              bind(...params: unknown[]) {
+                for (const p of params) {
+                  if (p === undefined) {
+                    throw new TypeError("D1_TYPE_ERROR: Type 'undefined' not supported");
+                  }
+                }
+                return stmt.bind(...params);
+              },
+            };
+          },
+        };
+      };
+
+      const [nOut, cOut] = await Promise.all([
+        pair1.nativeMod.runAdversarialCompiled(s1n, s2n, makeStrictD1(s3n), undefined, undefined),
+        pair1.compiledMod.runAdversarialCompiled(s1c, s2c, makeStrictD1(s3c), undefined, undefined),
+      ]);
+      const { protoOwnProp: cProtoOwn, ...cParity } = cOut;
+      const { protoOwnProp: _nProtoOwn, ...nParity } = nOut;
+      expect(cParity).toEqual(nParity);
+      expect(cOut.leftWhole[0].post).toBeNull();
+      expect(cOut.leftNested[0].post).toBeNull();
+      expect(cOut.leftNested[1].post).toEqual({ id: 1, title: "Deep Dive" });
+      expect(cOut.innerDbRows).toEqual([{ email: "db2@only.io" }]);
+      expect(cOut.outerStillDb1.map((r: { email: string }) => r.email)).toEqual(["nopost@a.io", "haspost@a.io"]);
+      expect(cOut.d1Ins[0].role).toBe("member");
+      expect(cOut.d1Ins[0].displayName).toBeNull();
+      expect(cOut.protoChainIntact).toBe(true);
+      expect(cProtoOwn).toBe(true);
+    } finally {
+      await pair1.cleanup();
+    }
+
+    // 2. Fallback soundness regressions: enclosing param shadowing (BUG #1), $onUpdate (BUG #3),
+    //    drizzle(":memory:") & drizzle({ client }) partial fallback (BUG #6), blob({ mode: "json" }) (BUG #7)
+    const fallbackSrc = `
+      import { drizzle } from "drizzle-orm/bun-sqlite";
+      import { sqliteTable, integer, text, blob } from "drizzle-orm/sqlite-core";
+      import { eq, sql } from "drizzle-orm";
+
+      const items = sqliteTable("items", {
+        id: integer("id").primaryKey({ autoIncrement: true }),
+        name: text("name").notNull(),
+        updatedAt: integer("updated_at").$onUpdate(() => 77777),
+      });
+
+      const blobs = sqliteTable("blobs", {
+        id: integer("id").primaryKey({ autoIncrement: true }),
+        payload: blob("payload", { mode: "json" }),
+      });
+
+      // Parameter \`items\` shadows top-level table \`items\` (BUG #1)
+      export function withShadowedParam(sqlite: any, items: any) {
+        const db = drizzle(sqlite);
+        return db.select({ id: items.id }).from(items).all();
+      }
+
+      export function makeOtherTable() {
+        return sqliteTable("other_items", { id: integer("id").primaryKey() });
+      }
+
+      // Shorthand \`drizzle({ client })\` with partial fallback must keep \`client:\` property key (BUG #6)
+      export function partialShorthandAndHooks(client: any) {
+        const db = drizzle({ client });
+        // Static insert works on simple table? No, updatedAt has dynamic default, so falls back cleanly!
+        db.insert(items).values({ name: "v1" }).run();
+        const upd = db.update(items).set({ name: "v2" }).where(eq(items.id, 1)).returning().all();
+        const viaSql = db.select().from(items).where(sql\`\${items.id} = 1\`).all();
+        const blobIns = db.insert(blobs).values({ payload: { nested: [1, 2] } }).returning().all();
+        return { upd, viaSql, blobIns };
+      }
+
+      // String-URL constructor \`drizzle(":memory:")\` must fall back, never crash (BUG #6)
+      export function urlCtorSmoke() {
+        const memDb = drizzle(":memory:");
+        return typeof memDb.select === "function";
+      }
+    `;
+
+    const pair2 = await buildDrizzlePair(fallbackSrc, { onUnsupported: "fallback" });
+    try {
+      const setup2 = (s: Database) => {
+        s.run("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, updated_at INTEGER)");
+        s.run("CREATE TABLE blobs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload BLOB)");
+        s.run("CREATE TABLE other_items (id INTEGER PRIMARY KEY); INSERT INTO other_items (id) VALUES (42);");
+      };
+      const sN = new Database(":memory:");
+      const sC = new Database(":memory:");
+      setup2(sN);
+      setup2(sC);
+
+      expect(pair2.compiledMod.partialShorthandAndHooks(sC)).toEqual(
+        pair2.nativeMod.partialShorthandAndHooks(sN),
+      );
+      // Verify shadowed param \`items\` queries \`other_items\` (returns [{ id: 42 }]), NOT top-level \`items\`!
+      const otherN = pair2.nativeMod.makeOtherTable();
+      const otherC = pair2.compiledMod.makeOtherTable();
+      expect(pair2.compiledMod.withShadowedParam(sC, otherC)).toEqual([{ id: 42 }]);
+      expect(pair2.compiledMod.withShadowedParam(sC, otherC)).toEqual(
+        pair2.nativeMod.withShadowedParam(sN, otherN),
+      );
+      expect(pair2.compiledMod.urlCtorSmoke()).toBe(true);
+    } finally {
+      await pair2.cleanup();
+    }
+
+    // 3. Postgres timestamp default { mode: "date" } codec (BUG #4) + duplicate SQL col name fallback (BUG #5)
+    const pgSrc = `
+      import { drizzle } from "drizzle-orm/postgres-js";
+      import { pgTable, serial, text, integer, timestamp } from "drizzle-orm/pg-core";
+      import { eq } from "drizzle-orm";
+
+      const pgUsers = pgTable("pg_users", {
+        id: serial("id").primaryKey(),
+        email: text("email").notNull(),
+        createdAt: timestamp("created_at").notNull(),
+        createdStr: timestamp("created_str", { mode: "string" }),
+      });
+
+      const pgPosts = pgTable("pg_posts", {
+        id: serial("id").primaryKey(),
+        userId: integer("user_id").notNull(),
+        title: text("title").notNull(),
+      });
+
+      export async function runPgAdversarial(pgClient: any) {
+        const db = drizzle(pgClient);
+        const dt = new Date("2025-02-03T04:05:06.000Z");
+        const insSql = db.insert(pgUsers).values({ email: "ts@cf.dev", createdAt: dt, createdStr: "2025-02-03" }).toSQL();
+        const rows = await db.select({ id: pgUsers.id, createdAt: pgUsers.createdAt, createdStr: pgUsers.createdStr })
+          .from(pgUsers)
+          .where(eq(pgUsers.createdAt, dt));
+        return { insSql, rows };
+      }
+
+      // Duplicate SQL column name ("id") in Postgres JOIN MUST fall back (BUG #5)
+      export async function runPgDupCol(pgClient: any) {
+        const db = drizzle(pgClient);
+        return db.select({ userId: pgUsers.id, postId: pgPosts.id })
+          .from(pgPosts)
+          .innerJoin(pgUsers, eq(pgPosts.userId, pgUsers.id));
+      }
+    `;
+
+    const pgDiagnostics: Array<{ kind: string; site: string; reason?: string }> = [];
+    const pgTrans = transformDrizzleSource(pgSrc, "pg-adv.ts", {
+      runtimeModule: DRIZZLE_RUNTIME,
+      onUnsupported: "fallback",
+      onDiagnostic: (d) => pgDiagnostics.push({ kind: d.kind, site: d.site, ...(d.reason ? { reason: d.reason } : {}) }),
+    });
+    expect(pgTrans).not.toBeNull();
+    expect(pgTrans!.compiledQueries).toBe(2);
+    expect(pgDiagnostics.some((d) => d.kind === "fallback" && (d.reason ?? "").includes("duplicate SQL column names"))).toBe(true);
+
+    // Execute compiled PG timestamp function against mock client
+    const pgDir = await mkdtemp(join(tmpdir(), "alloykit-drizzle-pg-ts-"));
+    try {
+      const onlyTsSrc = pgSrc.slice(0, pgSrc.indexOf("// Duplicate SQL column"));
+      const tsTrans = transformDrizzleSource(onlyTsSrc, "pg-ts.ts", {
+        runtimeModule: DRIZZLE_RUNTIME,
+        onUnsupported: "error",
+      });
+      expect(tsTrans).not.toBeNull();
+      assertDrizzleStrippedAndSafe(tsTrans!.code);
+      const entry = join(pgDir, "pg-ts.ts");
+      await writeFile(entry, tsTrans!.code);
+      const bundled = await esbuild.build({
+        entryPoints: [entry],
+        bundle: true,
+        format: "esm",
+        platform: "neutral",
+        write: false,
+      });
+      const outPath = join(pgDir, "pg-ts.mjs");
+      await writeFile(outPath, bundled.outputFiles![0]!.text);
+      const mod = await import(pathToFileURL(outPath).href);
+      const mockPg = {
+        async unsafe(_sql: string, params: unknown[]) {
+          expect(params).toEqual(["2025-02-03T04:05:06.000Z"]);
+          return [{ id: 1, created_at: "2025-02-03T04:05:06.000Z", created_str: "2025-02-03" }];
+        },
+      };
+      const res = await mod.runPgAdversarial(mockPg);
+      expect(res.insSql).toEqual({
+        sql: 'insert into "pg_users" ("id", "email", "created_at", "created_str") values (default, $1, $2, $3)',
+        params: ["ts@cf.dev", "2025-02-03T04:05:06.000Z", "2025-02-03"],
+      });
+      expect(res.rows).toEqual([
+        { id: 1, createdAt: new Date("2025-02-03T04:05:06.000Z"), createdStr: "2025-02-03" },
+      ]);
+    } finally {
+      await rm(pgDir, { recursive: true, force: true });
+    }
+  });
 });

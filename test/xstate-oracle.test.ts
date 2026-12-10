@@ -910,4 +910,288 @@ describe("@alloykit/xstate differential oracle", () => {
       await pair.cleanup();
     }
   });
+
+  test("Adversarial parity: identifier fns in assign/context/output/params, undefined fields, can({}) semantics, and matches({})", async () => {
+    const src = `
+      import { setup, createActor, assign } from "xstate";
+
+      const incByParam = ({ context }: { context: { n: number } }, p: { k: number }) => context.n + p.k;
+      const computeParams = ({ context }: { context: { n: number } }) => ({ k: context.n * 2 });
+      const initCtx = ({ input }: { input?: { start?: number } }) => ({ n: input?.start ?? 3 });
+      const computeOut = ({ context }: { context: { n: number } }) => ({ res: context.n });
+
+      export function runCallablesAndCan() {
+        const m = setup({
+          actions: {
+            bump: assign({ n: incByParam }),
+          },
+        }).createMachine({
+          id: "callables",
+          initial: "a",
+          context: initCtx,
+          output: computeOut,
+          states: {
+            a: {
+              on: {
+                EMPTY: {},
+                UNDEF_ALL: { target: undefined, guard: undefined, actions: undefined },
+                GUARDED_EMPTY_THEN_TARGET: [
+                  { guard: ({ context }) => context.n < 5 },
+                  { target: "done" },
+                ],
+                ACT: { actions: { type: "bump", params: computeParams } },
+                GO: { target: "done", actions: assign({ n: ({ context }) => context.n + 1 }) },
+              },
+            },
+            done: { type: "final" },
+          },
+        });
+
+        const actor = createActor(m, { input: { start: 3 } }).start();
+        const s0 = actor.getSnapshot();
+        const checks0 = {
+          canEmpty: s0.can({ type: "EMPTY" }),
+          canUndefAll: s0.can({ type: "UNDEF_ALL" }),
+          canGuardedEmptyLow: s0.can({ type: "GUARDED_EMPTY_THEN_TARGET" }),
+          canAct: s0.can({ type: "ACT" }),
+          matchesEmptyObjFlat: s0.matches({}),
+          matchesA: s0.matches("a"),
+        };
+
+        actor.send({ type: "UNDEF_ALL" });
+        actor.send({ type: "ACT" }); // 3 + 3*2 = 9
+        const s1 = actor.getSnapshot();
+        const checks1 = {
+          ctx: s1.context,
+          canGuardedEmptyHigh: s1.can({ type: "GUARDED_EMPTY_THEN_TARGET" }),
+        };
+
+        actor.send({ type: "GO" }); // 9 + 1 = 10 -> done
+        const s2 = actor.getSnapshot();
+        return {
+          checks0,
+          checks1,
+          finalVal: s2.value,
+          finalCtx: s2.context,
+          finalStatus: s2.status,
+          finalOut: s2.output,
+        };
+      }
+    `;
+
+    const pair = await buildXStatePair(src);
+    try {
+      assertXStateStrippedAndSafe(pair.compiledCode);
+      expect(pair.compiledMod.runCallablesAndCan()).toEqual(
+        pair.nativeMod.runCallablesAndCan(),
+      );
+    } finally {
+      await pair.cleanup();
+    }
+  });
+
+  test("Adversarial parity: re-entrant send() in subscribe(), late complete(), single-shot guarded onDone, top-level final exit order, and hierarchical matches({})", async () => {
+    const src = `
+      import { createMachine, createActor, assign } from "xstate";
+
+      export function runEdgeRuntime() {
+        // 1. Re-entrant send inside subscribe must preserve FIFO delivery to all subscribers
+        const subTrace: string[] = [];
+        const mRe = createMachine({
+          id: "re",
+          initial: "s0",
+          states: {
+            s0: { on: { A: "s1" } },
+            s1: { on: { B: "s2" } },
+            s2: { type: "final" },
+          },
+        });
+        const aRe = createActor(mRe);
+        aRe.subscribe((s) => {
+          subTrace.push("sub1:" + s.value);
+          if (s.value === "s1") aRe.send({ type: "B" });
+        });
+        aRe.subscribe((s) => {
+          subTrace.push("sub2:" + s.value);
+        });
+        aRe.start();
+        aRe.send({ type: "A" });
+
+        // Late subscribe on already-done actor fires complete()
+        const lateTrace: string[] = [];
+        aRe.subscribe({
+          next: (s) => lateTrace.push("next:" + s.status),
+          complete: () => lateTrace.push("complete"),
+        });
+
+        // 2. Guarded onDone that fails on entry MUST NOT re-fire on a later unrelated event
+        const odLog: string[] = [];
+        const mOd = createMachine({
+          id: "od",
+          initial: "p",
+          context: { ok: false },
+          on: {
+            ALLOW: { actions: assign({ ok: true }) },
+          },
+          states: {
+            p: {
+              initial: "f",
+              states: {
+                f: { type: "final" },
+              },
+              onDone: {
+                guard: ({ context }) => context.ok,
+                target: "after",
+                actions: () => odLog.push("onDone"),
+              },
+            },
+            after: {},
+          },
+        });
+        const aOd = createActor(mOd).start();
+        const odSnap0 = aOd.getSnapshot();
+        const hierMatches = {
+          empty: odSnap0.matches({}),
+          pEmpty: odSnap0.matches({ p: {} }),
+          p: odSnap0.matches("p"),
+          pf: odSnap0.matches({ p: "f" }),
+        };
+        aOd.send({ type: "ALLOW" });
+
+        // 3. Top-level final state computes output BEFORE running exit on final leaf & root
+        const finLog: string[] = [];
+        const mFin = createMachine({
+          id: "finExit",
+          initial: "a",
+          context: { n: 1 },
+          output: ({ context }) => ({ outN: context.n }),
+          exit: [() => finLog.push("exit:root")],
+          states: {
+            a: { on: { GO: "b" } },
+            b: {
+              type: "final",
+              entry: [
+                assign({ n: ({ context }) => context.n + 10 }),
+                ({ context }) => finLog.push("entry:b:" + context.n),
+              ],
+              exit: [
+                assign({ n: ({ context }) => context.n + 100 }),
+                ({ context }) => finLog.push("exit:b:" + context.n),
+              ],
+            },
+          },
+        });
+        const aFin = createActor(mFin).start();
+        aFin.send({ type: "GO" });
+        const sFin = aFin.getSnapshot();
+
+        return {
+          subTrace,
+          reFinal: aRe.getSnapshot().value,
+          lateTrace,
+          odValueAfterAllow: aOd.getSnapshot().value,
+          odCtxAfterAllow: aOd.getSnapshot().context,
+          odLog,
+          hierMatches,
+          finOutput: sFin.output,
+          finCtx: sFin.context,
+          finStatus: sFin.status,
+          finLog,
+        };
+      }
+    `;
+
+    const pair = await buildXStatePair(src);
+    try {
+      assertXStateStrippedAndSafe(pair.compiledCode);
+      expect(pair.compiledMod.runEdgeRuntime()).toEqual(pair.nativeMod.runEdgeRuntime());
+    } finally {
+      await pair.cleanup();
+    }
+  });
+
+  test("Adversarial soundness: exported machine escape, let reassignment, same-name shadowed fallback, context({ spawn }), and __proto__ guard", async () => {
+    const src = `
+      import { createMachine, createActor } from "xstate";
+
+      // 1. Exported machine MUST fall back to native XState so external native createActor() works!
+      export const exportedMachine = createMachine({
+        id: "exp",
+        initial: "off",
+        states: {
+          off: { on: { TOGGLE: "on" } },
+          on: { on: { TOGGLE: "off" } },
+        },
+      });
+
+      // 2. Non-const (let) machine MUST fall back so reassignment never causes ABI mismatch
+      let mutableMachine = createMachine({
+        id: "mut",
+        initial: "a",
+        states: { a: { on: { GO: "b" } }, b: {} },
+      });
+
+      // 3. Same variable name "m" in two scopes: compiled flat FSM vs native parallel fallback!
+      export function runCompiledScope() {
+        const m = createMachine({
+          id: "okScope",
+          initial: "x",
+          states: { x: { on: { NEXT: "y" } }, y: {} },
+        });
+        const a = createActor(m).start();
+        a.send({ type: "NEXT" });
+        return a.getSnapshot().value;
+      }
+
+      export function runFallbackScope() {
+        const m = createMachine({
+          id: "parScope",
+          type: "parallel",
+          states: {
+            r1: { initial: "a", states: { a: { on: { GO: "b" } }, b: {} } },
+            r2: { initial: "c", states: { c: {} } },
+          },
+        });
+        const a = createActor(m).start();
+        a.send({ type: "GO" });
+        return a.getSnapshot().value;
+      }
+
+      // 4. context factory destructuring { spawn } MUST fall back safely
+      const spawnCtxMachine = createMachine({
+        id: "spawnCtx",
+        initial: "idle",
+        context: ({ spawn }) => ({ hasSpawn: typeof spawn === "function" }),
+        states: { idle: {} },
+      });
+
+      export function runAllEscapeChecks() {
+        const aExp = createActor(exportedMachine).start();
+        aExp.send({ type: "TOGGLE" });
+        const aMut = createActor(mutableMachine).start();
+        aMut.send({ type: "GO" });
+        const aSpawn = createActor(spawnCtxMachine).start();
+        return {
+          exportedHasNativeApi: typeof (exportedMachine as unknown as Record<string, unknown>).provide === "function",
+          exportedVal: aExp.getSnapshot().value,
+          mutVal: aMut.getSnapshot().value,
+          compiledScopeVal: runCompiledScope(),
+          fallbackScopeVal: runFallbackScope(),
+          spawnCtx: aSpawn.getSnapshot().context,
+        };
+      }
+    `;
+
+    const pair = await buildXStatePair(src, "fallback");
+    try {
+      expect(pair.compiledMod.runAllEscapeChecks()).toEqual(
+        pair.nativeMod.runAllEscapeChecks(),
+      );
+      // Verify the non-escaping `runCompiledScope` machine WAS still compiled!
+      expect(pair.compiledCode).toContain("_makeMachine");
+      expect(pair.compiledCode).toContain("_createActor");
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

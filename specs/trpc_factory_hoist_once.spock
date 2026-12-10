@@ -1,0 +1,167 @@
+// Soundness of module-init hoisting for stateful middleware/schema/resolver factories.
+//
+// In native @trpc/server, expressions passed to `t.middleware(makeLimiter())`,
+// `.input(z.object(...))`, and `.query(makeCounter())` are evaluated ONCE when
+// the module initializes, sharing closure state across derived procedures and across
+// requests.
+//
+// Verifies two critical compiler invariants:
+//   1. Hoisting non-identifier stage expressions to module-level `const` bindings
+//      evaluates each factory EXACTLY ONCE (never per-request!).
+//   2. Inserting each hoisted `const` at its originating top-level declaration offset
+//      (rather than appending at the bottom of the module) prevents Temporal Dead Zone
+//      (TDZ) ReferenceErrors when an immediate top-level caller executes right after
+//      router definition.
+//
+// Code: packages/alloykit-trpc/src/analyze.ts (captureStageExpr, HoistedTrpcDecl),
+//       packages/alloykit-trpc/src/transform.ts (hoistedByOffset).
+
+const HOIST_ONCE: Bool;
+const HOIST_AT_DECL_OFFSET: Bool;
+
+type Phase = | ModuleStart | RouterDecl | EagerTopCall | ModuleEnd | Req1 | Req2 | Done
+
+struct State {
+    phase: Phase,
+    hoist_initialized: Bool,
+    factory_inits: Int,
+    shared_hits: Int,
+    tdz_crash: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            phase: ModuleStart,
+            hoist_initialized: false,
+            factory_inits: 0,
+            shared_hits: 0,
+            tdz_crash: false,
+        }
+    }
+
+    action eval_router_decl(self) -> State {
+        require self.phase == ModuleStart;
+        if HOIST_ONCE && HOIST_AT_DECL_OFFSET {
+            Self {
+                ..self,
+                phase: RouterDecl,
+                hoist_initialized: true,
+                factory_inits: self.factory_inits + 1,
+            }
+        } else {
+            Self { ..self, phase: RouterDecl }
+        }
+    }
+
+    action run_eager_top_call(self) -> State {
+        require self.phase == RouterDecl;
+        if HOIST_ONCE && !self.hoist_initialized {
+            // Bug: hoisted const was placed at module bottom -> TDZ ReferenceError!
+            Self { ..self, phase: Done, tdz_crash: true }
+        } else if HOIST_ONCE {
+            Self { ..self, phase: EagerTopCall, shared_hits: self.shared_hits + 1 }
+        } else {
+            // Bug: inline per-request evaluation re-runs factory and resets state to 1!
+            Self {
+                ..self,
+                phase: EagerTopCall,
+                factory_inits: self.factory_inits + 1,
+                shared_hits: 1,
+            }
+        }
+    }
+
+    action reach_module_end(self) -> State {
+        require self.phase == EagerTopCall;
+        if HOIST_ONCE && !HOIST_AT_DECL_OFFSET {
+            Self {
+                ..self,
+                phase: ModuleEnd,
+                hoist_initialized: true,
+                factory_inits: self.factory_inits + 1,
+            }
+        } else {
+            Self { ..self, phase: ModuleEnd }
+        }
+    }
+
+    action handle_req1(self) -> State {
+        require self.phase == ModuleEnd;
+        if HOIST_ONCE {
+            Self { ..self, phase: Req1, shared_hits: self.shared_hits + 1 }
+        } else {
+            Self {
+                ..self,
+                phase: Req1,
+                factory_inits: self.factory_inits + 1,
+                shared_hits: 1,
+            }
+        }
+    }
+
+    action handle_req2(self) -> State {
+        require self.phase == Req1;
+        if HOIST_ONCE {
+            Self { ..self, phase: Done, shared_hits: self.shared_hits + 1 }
+        } else {
+            Self {
+                ..self,
+                phase: Done,
+                factory_inits: self.factory_inits + 1,
+                shared_hits: 1,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.eval_router_decl(),
+            self.run_eager_top_call(),
+            self.reach_module_end(),
+            self.handle_req1(),
+            self.handle_req2(),
+        }
+    }
+
+    fn no_tdz_crash(self) -> Bool {
+        !self.tdz_crash
+    }
+
+    fn factory_evaluated_once_and_state_shared(self) -> Bool {
+        !(self.phase == Done && !self.tdz_crash)
+            || (self.factory_inits == 1 && self.shared_hits == 3)
+    }
+}
+
+model fixed {
+    const HOIST_ONCE = true;
+    const HOIST_AT_DECL_OFFSET = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_tdz_crash,
+        State::factory_evaluated_once_and_state_shared,
+    ];
+    deadlock = false;
+}
+
+model buggy_inline_per_request {
+    const HOIST_ONCE = false;
+    const HOIST_AT_DECL_OFFSET = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::factory_evaluated_once_and_state_shared];
+    deadlock = false;
+    expect = invariant;
+}
+
+model buggy_hoist_at_bottom_tdz {
+    const HOIST_ONCE = true;
+    const HOIST_AT_DECL_OFFSET = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_tdz_crash];
+    deadlock = false;
+    expect = invariant;
+}

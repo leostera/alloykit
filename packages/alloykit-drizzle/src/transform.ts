@@ -52,8 +52,11 @@ const RUNTIME_REF_MAP: DrizzleRuntimeRefs = {
   decTs: "__ak_dr_decTs",
   encTsMs: "__ak_dr_encTsMs",
   decTsMs: "__ak_dr_decTsMs",
+  encPgTs: "__ak_dr_encPgTs",
+  decPgTs: "__ak_dr_decPgTs",
   encJson: "__ak_dr_encJson",
   decJson: "__ak_dr_decJson",
+  def: "__ak_dr_def",
 };
 
 const RUNTIME_EXPORT_NAME: Record<keyof DrizzleRuntimeRefs, string> = {
@@ -73,8 +76,11 @@ const RUNTIME_EXPORT_NAME: Record<keyof DrizzleRuntimeRefs, string> = {
   decTs: "_decTs",
   encTsMs: "_encTsMs",
   decTsMs: "_decTsMs",
+  encPgTs: "_encPgTs",
+  decPgTs: "_decPgTs",
   encJson: "_encJson",
   decJson: "_decJson",
+  def: "_def",
 };
 
 export function transformDrizzleSource(
@@ -199,10 +205,12 @@ export function transformDrizzleSource(
         end: db.declStmt.getStart(sf),
         replacement: `const ${db.clientVarName} = ${clientSrc};\n`,
       });
+      const isShorthandClient =
+        db.clientExpr.parent && ts.isShorthandPropertyAssignment(db.clientExpr.parent);
       edits.push({
         start: db.clientExpr.getStart(sf),
         end: db.clientExpr.getEnd(),
-        replacement: db.clientVarName,
+        replacement: isShorthandClient ? `client: ${db.clientVarName}` : db.clientVarName,
       });
     }
   }

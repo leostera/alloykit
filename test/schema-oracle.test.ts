@@ -663,4 +663,178 @@ describe("@alloykit/schema differential oracle", () => {
       await pair.cleanup();
     }
   });
+
+  test("Zod v4 soundness guards: z.exactOptional AOT parity + clean fallback on z.xor, z.stringbool, z.codec, z.looseRecord", async () => {
+    const src = `
+      import { z } from "zod";
+
+      const ExactObj = z.object({ a: z.string().exactOptional() });
+      const ExactSingle = z.string().exactOptional();
+      const XorSchema = z.xor([z.object({ a: z.string() }), z.object({ b: z.number() })]);
+      const BoolStr = z.stringbool();
+      const NumCodec = z.codec(z.string(), z.number(), { decode: (s) => Number(s), encode: (n) => String(n) });
+      const LooseRec = z.looseRecord(z.string().min(2), z.number());
+
+      export function parseExactObj(x: unknown) { return ExactObj.safeParse(x); }
+      export function parseExactSingle(x: unknown) { return ExactSingle.safeParse(x); }
+      export function parseXor(x: unknown) { return XorSchema.safeParse(x); }
+      export function parseBoolStr(x: unknown) { return BoolStr.safeParse(x); }
+      export function parseCodec(x: unknown) { return NumCodec.safeParse(x); }
+      export function parseLooseRec(x: unknown) { return LooseRec.safeParse(x); }
+    `;
+
+    const pair = await buildPair(src, { onUnsupported: "fallback" });
+    try {
+      assertZeroEval(pair.compiledCode);
+      // ExactObj & ExactSingle MUST compile AOT; xor / stringbool / codec / looseRecord MUST fall back cleanly!
+      expect(pair.diagnostics.filter((d) => d.kind === "compiled").length).toBe(2);
+      expect(pair.diagnostics.filter((d) => d.kind === "fallback").length).toBe(4);
+
+      for (const inp of [{}, { a: "hi" }, { a: undefined }, { a: 123 }]) {
+        expect((pair.compiledMod.parseExactObj!(inp) as { success: boolean }).success).toBe(
+          (pair.nativeMod.parseExactObj!(inp) as { success: boolean }).success,
+        );
+      }
+      for (const inp of ["hi", undefined, 123]) {
+        expect((pair.compiledMod.parseExactSingle!(inp) as { success: boolean }).success).toBe(
+          (pair.nativeMod.parseExactSingle!(inp) as { success: boolean }).success,
+        );
+      }
+      for (const inp of [{ a: "ok" }, { b: 1 }, { a: "ok", b: 1 }, {}]) {
+        expect((pair.compiledMod.parseXor!(inp) as { success: boolean }).success).toBe(
+          (pair.nativeMod.parseXor!(inp) as { success: boolean }).success,
+        );
+      }
+      for (const inp of ["true", "false", "maybe"]) {
+        expect(pair.compiledMod.parseBoolStr!(inp)).toEqual(pair.nativeMod.parseBoolStr!(inp));
+      }
+      expect(pair.compiledMod.parseCodec!("42")).toEqual(pair.nativeMod.parseCodec!("42"));
+      expect(pair.compiledMod.parseLooseRec!({ ab: 1, x: "keep" })).toEqual(
+        pair.nativeMod.parseLooseRec!({ ab: 1, x: "keep" }),
+      );
+    } finally {
+      await pair.cleanup();
+    }
+  });
+
+  test("Adversarial helper specialization guards: named export, recursion, sibling defaults, var redecl, arguments, optional chaining, catch shadowing, and directive prologue", async () => {
+    const src = `"use strict";
+      import * as v from "valibot";
+      import { z } from "zod";
+      import { type } from "arktype";
+      import { compile } from "@alloykit/schema";
+
+      const V1 = v.object({ a: v.string() });
+      const V2 = v.object({ b: v.number() });
+      const Z1 = z.object({ a: z.string() });
+      const ArkS = type({ a: "string" });
+
+      // 1. Named re-export escapes -> MUST NOT specialize
+      function exportedHelper(raw: unknown, schema: any) { return v.safeParse(schema, raw); }
+      export { exportedHelper };
+      export function callExported(raw: unknown) { return exportedHelper(raw, V1); }
+
+      // 2. Self-recursive helper -> MUST track & compile BOTH outer and recursive call sites!
+      function recursiveHelper(raw: unknown, schema: any, retry: boolean): any {
+        const res = v.safeParse(schema, raw);
+        if (!res.success && retry) return recursiveHelper(raw, V2, false);
+        return res;
+      }
+      export function callRecursive(raw: unknown) { return recursiveHelper(raw, V1, true); }
+
+      // 3. Sibling parameter default referencing schema -> MUST NOT specialize
+      function siblingDefaultHelper(raw: unknown, schema: any, kind = schema.type) {
+        return { ok: v.safeParse(schema, raw).success, kind };
+      }
+      export function callSiblingDefault(raw: unknown) { return siblingDefaultHelper(raw, V1); }
+
+      // 4. Function-scoped var schema = V2 inside branch -> MUST NOT specialize
+      function varRedeclHelper(raw: unknown, schema: any, useAlt: boolean) {
+        if (useAlt) { var schema = V2; }
+        return v.safeParse(schema, raw);
+      }
+      export function callVarRedecl(raw: unknown, useAlt: boolean) { return varRedeclHelper(raw, V1, useAlt); }
+
+      // 5. arguments access -> MUST NOT specialize
+      function argsHelper(raw: unknown, schema: any) {
+        return { ok: v.safeParse(schema, raw).success, kind: arguments[1].type };
+      }
+      export function callArgs(raw: unknown) { return argsHelper(raw, V1); }
+
+      // 6. Optional chaining schema?.parse -> MUST NOT specialize
+      function optionalChainHelper(raw: unknown, schema?: any) {
+        return schema?.parse(raw);
+      }
+      export function callOptionalChain(raw: unknown) { return optionalChainHelper(raw, Z1); }
+
+      // 7. catch (schema) shadowing -> SAFE to specialize!
+      function catchShadowHelper(raw: unknown, schema: any) {
+        try { return v.safeParse(schema, raw); }
+        catch (schema) { return { err: schema }; }
+      }
+      export function callCatchShadow(raw: unknown) { return catchShadowHelper(raw, V1); }
+
+      // 8. ArkType arrow wrapper + explicit compile(Z1) passed to helper -> ZERO spurious fallbacks!
+      const arkWrap = (x: unknown) => ArkS(x);
+      function runCompiled(raw: unknown, parser: any) { return parser.parse(raw); }
+      export function callArkWrap(raw: unknown) { return arkWrap(raw); }
+      export function callCompiledArg(raw: unknown) { return runCompiled(raw, compile(Z1)); }
+    `;
+
+    const pair = await buildPair(src, { onUnsupported: "fallback" });
+    try {
+      assertZeroEval(pair.compiledCode);
+      // Zero spurious fallbacks from arkWrap or runCompiled(compile(Z1))!
+      expect(pair.diagnostics.filter((d) => d.kind === "fallback").length).toBe(0);
+
+      // External caller passing a native Valibot schema to named-exported helper MUST work!
+      const dynValibot = (await import(resolve(UPSTREAM_NODE_MODULES, "valibot/dist/index.mjs"))).object({
+        c: (await import(resolve(UPSTREAM_NODE_MODULES, "valibot/dist/index.mjs"))).number(),
+      });
+      expect((pair.compiledMod.exportedHelper!({ c: 9 }, dynValibot) as { success: boolean }).success).toBe(true);
+      expect(pair.compiledMod.callExported!({ a: "hi" })).toEqual(pair.nativeMod.callExported!({ a: "hi" }));
+      expect(pair.compiledMod.callRecursive!({ b: 7 })).toEqual(pair.nativeMod.callRecursive!({ b: 7 }));
+      expect(pair.compiledMod.callSiblingDefault!({ a: "hi" })).toEqual({ ok: true, kind: "object" });
+      expect(pair.compiledMod.callVarRedecl!({ b: 9 }, true)).toEqual(pair.nativeMod.callVarRedecl!({ b: 9 }, true));
+      expect(pair.compiledMod.callArgs!({ a: "hi" })).toEqual({ ok: true, kind: "object" });
+      expect(pair.compiledMod.callOptionalChain!({ a: "hi" })).toEqual({ a: "hi" });
+      expect(pair.compiledMod.callCatchShadow!({ a: "hi" })).toEqual(pair.nativeMod.callCatchShadow!({ a: "hi" }));
+      expect(pair.compiledMod.callArkWrap!({ a: "hello" })).toEqual({ a: "hello" });
+      expect(pair.compiledMod.callCompiledArg!({ a: "ok" })).toEqual({ a: "ok" });
+    } finally {
+      await pair.cleanup();
+    }
+  });
+
+  test("ArkType non-enumerable own property descriptor preservation & Valibot dev-mode compile() fallback", async () => {
+    const src = `
+      import { type } from "arktype";
+      const StrictArk = type({ "+": "reject", a: "string", "b?": "number", c: "string = 'def'" });
+      export function parseArk(x: unknown) { return StrictArk(x); }
+    `;
+
+    const pair = await buildPair(src, { onUnsupported: "error" });
+    try {
+      const nonEnum: Record<string, unknown> = { a: "hi" };
+      Object.defineProperty(nonEnum, "b", { value: 1, enumerable: false });
+      const cmpArk = pair.compiledMod.parseArk!(nonEnum) as Record<string, unknown>;
+      const natArk = pair.nativeMod.parseArk!(nonEnum) as Record<string, unknown>;
+      expect(Object.keys(cmpArk).sort()).toEqual(Object.keys(natArk).sort());
+      expect(Object.getOwnPropertyDescriptor(cmpArk, "b")?.enumerable).toBe(false);
+      expect(Object.getOwnPropertyDescriptor(cmpArk, "b")?.value).toBe(1);
+    } finally {
+      await pair.cleanup();
+    }
+
+    // Exercise uncompiled/dev-mode runtime.ts compile(valibotSchema) directly
+    const v = await import(resolve(UPSTREAM_NODE_MODULES, "valibot/dist/index.mjs"));
+    const rt = await import(SCHEMA_RUNTIME);
+    const dyn = v.object({ a: v.pipe(v.string(), v.minLength(3)) });
+    const p = rt.compile(dyn);
+    expect(p.parse({ a: "hello" })).toEqual({ a: "hello" });
+    expect(p.safeParse({ a: "hello" })).toEqual({ ok: true, value: { a: "hello" } });
+    expect(p.safeParse({ a: "hi" }).ok).toBe(false);
+    expect(p.is({ a: "hello" })).toBe(true);
+    expect(p.is({ a: "hi" })).toBe(false);
+  });
 });

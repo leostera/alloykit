@@ -7,7 +7,7 @@
  *   - `t.procedure` chains (`.use()`, `.input()`, `.output()`, `.query()`, `.mutation()`)
  *     including reusable derived procedure builders (`const authed = t.procedure.use(...)`)
  *   - `t.router({ ... })` (including nested routers & inline router records)
- *   - `t.mergeRouters(r1, r2, ...)`
+ *   - `t.mergeRouters(r1, r2, ...)` (verifying disjoint top-level keys)
  *   - `fetchRequestHandler({ endpoint, req, router, createContext, onError, batching })`
  *   - `t.createCallerFactory(router)` / `createCallerFactory(router)`
  */
@@ -99,6 +99,13 @@ interface RouterBindingInfo {
   readonly isExported: boolean;
 }
 
+export interface HoistedTrpcDecl {
+  readonly varName: string;
+  readonly exprSrc: string;
+  /** Source offset (start of the originating top-level statement) to preserve evaluation order & avoid TDZ. */
+  readonly insertAt: number;
+}
+
 export interface CompiledFetchConsumer {
   readonly kind: "fetch";
   readonly callNode: ts.CallExpression;
@@ -119,6 +126,7 @@ export type CompiledTrpcConsumer = CompiledFetchConsumer | CompiledCallerConsume
 export interface AnalyzedTrpcModule {
   readonly routers: ReadonlyMap<string, TrpcRouterIR>;
   readonly consumers: ReadonlyArray<CompiledTrpcConsumer>;
+  readonly hoistedDecls: ReadonlyArray<HoistedTrpcDecl>;
   readonly prunableBindings: ReadonlySet<string>;
   readonly trpcErrorRefRanges: ReadonlyArray<readonly [number, number]>;
   readonly canStripTrpc: boolean;
@@ -150,6 +158,15 @@ function getPropertyKeyName(name: ts.PropertyName): string | null {
   return null;
 }
 
+function collectTopLevelRouterKeys(node: RouterTreeNode, out = new Set<string>()): Set<string> {
+  if (node.kind === "router") {
+    for (const [k] of node.entries) out.add(k);
+  } else if (node.kind === "merge") {
+    for (const child of node.routers) collectTopLevelRouterKeys(child, out);
+  }
+  return out;
+}
+
 /**
  * Slice an expression from `source`, optionally rewriting non-shadowed `TRPCError`
  * identifier references to `trpcErrorRefName`.
@@ -160,6 +177,7 @@ function sliceExprWithRewrites(
   sf: ts.SourceFile,
   trpcErrorNames: ReadonlySet<string>,
   trpcErrorRefName: string | null,
+  outerShadowed: ReadonlySet<string> = new Set(),
 ): string {
   const baseStart = node.getStart(sf);
   const baseEnd = node.getEnd();
@@ -185,7 +203,7 @@ function sliceExprWithRewrites(
     const nextShadowed = extendShadowedScope(n, shadowed);
     ts.forEachChild(n, (child) => visit(child, nextShadowed));
   };
-  visit(node, new Set());
+  visit(node, outerShadowed);
   if (replacements.length === 0) return raw;
 
   replacements.sort((a, b) => b.start - a.start);
@@ -197,13 +215,18 @@ function sliceExprWithRewrites(
 }
 
 /** Check whether `expr` refers to `initTRPC` (direct import or namespace property). */
-function isInitTrpcRef(expr: ts.Expression, imports: TrpcImports): boolean {
+function isInitTrpcRef(
+  expr: ts.Expression,
+  imports: TrpcImports,
+  shadowed: ReadonlySet<string> = new Set(),
+): boolean {
   const u = unwrapAsOrSatisfies(expr);
-  if (ts.isIdentifier(u) && imports.initTRPCNames.has(u.text)) return true;
+  if (ts.isIdentifier(u) && imports.initTRPCNames.has(u.text) && !shadowed.has(u.text)) return true;
   if (
     ts.isPropertyAccessExpression(u) &&
     ts.isIdentifier(u.expression) &&
     imports.trpcNamespaces.has(u.expression.text) &&
+    !shadowed.has(u.expression.text) &&
     u.name.text === "initTRPC"
   ) {
     return true;
@@ -215,6 +238,7 @@ function isInitTrpcRef(expr: ts.Expression, imports: TrpcImports): boolean {
 function parseInitTrpcCreate(
   expr: ts.Expression,
   imports: TrpcImports,
+  shadowed: ReadonlySet<string> = new Set(),
 ): { readonly isDev: boolean | "env" } | null {
   const u = unwrapAsOrSatisfies(expr);
   if (!ts.isCallExpression(u)) return null;
@@ -224,7 +248,7 @@ function parseInitTrpcCreate(
 
   // Walk receiver chain: must terminate at `initTRPC` with only `.context()` / `.meta()` calls.
   let cur: ts.Expression = unwrapAsOrSatisfies(u.expression.expression);
-  while (!isInitTrpcRef(cur, imports)) {
+  while (!isInitTrpcRef(cur, imports, shadowed)) {
     if (
       ts.isCallExpression(cur) &&
       ts.isPropertyAccessExpression(cur.expression) &&
@@ -282,13 +306,20 @@ function parseInitTrpcCreate(
   return { isDev };
 }
 
-function isFetchRequestHandlerCall(expr: ts.CallExpression, imports: TrpcImports): boolean {
+function isFetchRequestHandlerCall(
+  expr: ts.CallExpression,
+  imports: TrpcImports,
+  shadowed: ReadonlySet<string>,
+): boolean {
   const callee = unwrapAsOrSatisfies(expr.expression);
-  if (ts.isIdentifier(callee) && imports.fetchHandlerNames.has(callee.text)) return true;
+  if (ts.isIdentifier(callee) && imports.fetchHandlerNames.has(callee.text) && !shadowed.has(callee.text)) {
+    return true;
+  }
   if (
     ts.isPropertyAccessExpression(callee) &&
     ts.isIdentifier(callee.expression) &&
     imports.trpcNamespaces.has(callee.expression.text) &&
+    !shadowed.has(callee.expression.text) &&
     callee.name.text === "fetchRequestHandler"
   ) {
     return true;
@@ -296,36 +327,48 @@ function isFetchRequestHandlerCall(expr: ts.CallExpression, imports: TrpcImports
   return false;
 }
 
+/** Check whether an expression is an unhoisted call/new factory that would misbehave if evaluated per-request. */
+function isCallOrNewExpr(expr: ts.Expression): boolean {
+  const u = unwrapAsOrSatisfies(expr);
+  return ts.isCallExpression(u) || ts.isNewExpression(u);
+}
+
 export function analyzeTrpcModule(
   sf: ts.SourceFile,
   source: string,
   imports: TrpcImports,
   trpcErrorRefName: string,
+  safePrefix = "__ak_trpc",
 ): AnalyzedTrpcModule {
   const tInstances = new Map<string, TrpcInstanceInfo>();
-  // Destructured helpers mapped back to their `t` instance name
   const routerFnToT = new Map<string, string>();
   const mergeFnToT = new Map<string, string>();
   const middlewareFnToT = new Map<string, string>();
   const callerFactoryFnToT = new Map<string, string>();
   const procedureBuilders = new Map<string, ProcedureBuilderInfo>();
-  // `const mw = t.middleware(fn)` -> extracted unwrapped `fn` source
   const middlewareBindings = new Map<string, { readonly tInstance: string; readonly fnExprSrc: string }>();
-  // Standalone bound completed procedures (`const getUser = t.procedure.query(...)`)
   const boundProcedures = new Map<string, { readonly tInstance: string; readonly node: RouterTreeNode }>();
-  // Named routers (`const userRouter = t.router(...)`, `const appRouter = ...`)
   const routerBindings = new Map<string, RouterBindingInfo>();
 
   const prunableBindings = new Set<string>();
   const unsupportedReasons: string[] = [];
   let inlineRouterCounter = 0;
 
-  function isMethodOfT(expr: ts.Expression, method: "router" | "mergeRouters" | "middleware" | "createCallerFactory"): string | null {
+  function isMethodOfT(
+    expr: ts.Expression,
+    method: "router" | "mergeRouters" | "middleware" | "createCallerFactory",
+    shadowed: ReadonlySet<string> = new Set(),
+  ): string | null {
     const u = unwrapAsOrSatisfies(expr);
-    if (ts.isPropertyAccessExpression(u) && ts.isIdentifier(u.expression) && u.name.text === method) {
+    if (
+      ts.isPropertyAccessExpression(u) &&
+      ts.isIdentifier(u.expression) &&
+      u.name.text === method &&
+      !shadowed.has(u.expression.text)
+    ) {
       if (tInstances.has(u.expression.text)) return u.expression.text;
     }
-    if (ts.isIdentifier(u)) {
+    if (ts.isIdentifier(u) && !shadowed.has(u.text)) {
       if (method === "router") return routerFnToT.get(u.text) ?? null;
       if (method === "mergeRouters") return mergeFnToT.get(u.text) ?? null;
       if (method === "middleware") return middlewareFnToT.get(u.text) ?? null;
@@ -334,281 +377,38 @@ export function analyzeTrpcModule(
     return null;
   }
 
-  function isBaseProcedure(expr: ts.Expression): ProcedureBuilderInfo | null {
+  function isBaseProcedure(
+    expr: ts.Expression,
+    shadowed: ReadonlySet<string> = new Set(),
+  ): ProcedureBuilderInfo | null {
     const u = unwrapAsOrSatisfies(expr);
-    if (ts.isPropertyAccessExpression(u) && ts.isIdentifier(u.expression) && u.name.text === "procedure") {
+    if (
+      ts.isPropertyAccessExpression(u) &&
+      ts.isIdentifier(u.expression) &&
+      u.name.text === "procedure" &&
+      !shadowed.has(u.expression.text)
+    ) {
       if (tInstances.has(u.expression.text)) {
         return { tInstance: u.expression.text, stages: [] };
       }
     }
-    if (ts.isIdentifier(u)) {
+    if (ts.isIdentifier(u) && !shadowed.has(u.text)) {
       return procedureBuilders.get(u.text) ?? null;
     }
     return null;
   }
 
-  function extractMiddlewareFnSrc(arg: ts.Expression, rewriteTrpcError: boolean): string {
-    const u = unwrapAsOrSatisfies(arg);
-    if (ts.isIdentifier(u)) {
-      const bound = middlewareBindings.get(u.text);
-      if (bound) return bound.fnExprSrc;
-    }
-    if (ts.isCallExpression(u)) {
-      const tName = isMethodOfT(u.expression, "middleware");
-      if (tName) {
-        if (u.arguments.length !== 1) {
-          throw new AlloyTrpcUnsupportedError("t.middleware() expects exactly 1 argument");
-        }
-        return sliceExprWithRewrites(
-          u.arguments[0]!,
-          source,
-          sf,
-          imports.trpcErrorNames,
-          rewriteTrpcError ? trpcErrorRefName : null,
-        );
-      }
-      // Check for unsupported middleware chaining like `mw.unstable_pipe(...)`
-      if (ts.isPropertyAccessExpression(u.expression)) {
-        const innerName = u.expression.name.text;
-        if (innerName === "unstable_pipe" || innerName === "pipe") {
-          throw new AlloyTrpcUnsupportedError(`Middleware .${innerName}() is not statically supported`);
-        }
-      }
-    }
-    return sliceExprWithRewrites(
-      u,
-      source,
-      sf,
-      imports.trpcErrorNames,
-      rewriteTrpcError ? trpcErrorRefName : null,
-    );
-  }
-
-  /**
-   * Parse a procedure builder chain (`t.procedure.use(...).input(...).output(...)`)
-   * without a terminal `.query()`/`.mutation()`.
-   */
-  function parseProcedureBuilder(expr: ts.Expression, rewriteTrpcError: boolean): ProcedureBuilderInfo | null {
-    const base = isBaseProcedure(expr);
-    if (base) return base;
-
-    const u = unwrapAsOrSatisfies(expr);
-    if (!ts.isCallExpression(u) || !ts.isPropertyAccessExpression(u.expression)) return null;
-
-    const method = u.expression.name.text;
-    const recv = parseProcedureBuilder(u.expression.expression, rewriteTrpcError);
-    if (!recv) return null;
-
-    if (method === "use") {
-      if (u.arguments.length !== 1) {
-        throw new AlloyTrpcUnsupportedError("Procedure .use() expects exactly 1 argument");
-      }
-      const fnExprSrc = extractMiddlewareFnSrc(u.arguments[0]!, rewriteTrpcError);
-      return {
-        tInstance: recv.tInstance,
-        stages: composeProcedureStages(recv.stages, [{ kind: "middleware", fnExprSrc }]),
-      };
-    }
-
-    if (method === "input") {
-      if (u.arguments.length !== 1) {
-        throw new AlloyTrpcUnsupportedError("Procedure .input() expects exactly 1 argument");
-      }
-      const schemaExprSrc = sliceExprWithRewrites(
-        u.arguments[0]!,
-        source,
-        sf,
-        imports.trpcErrorNames,
-        rewriteTrpcError ? trpcErrorRefName : null,
-      );
-      return {
-        tInstance: recv.tInstance,
-        stages: composeProcedureStages(recv.stages, [{ kind: "input", schemaExprSrc }]),
-      };
-    }
-
-    if (method === "output") {
-      if (u.arguments.length !== 1) {
-        throw new AlloyTrpcUnsupportedError("Procedure .output() expects exactly 1 argument");
-      }
-      const schemaExprSrc = sliceExprWithRewrites(
-        u.arguments[0]!,
-        source,
-        sf,
-        imports.trpcErrorNames,
-        rewriteTrpcError ? trpcErrorRefName : null,
-      );
-      return {
-        tInstance: recv.tInstance,
-        stages: composeProcedureStages(recv.stages, [{ kind: "output", schemaExprSrc }]),
-      };
-    }
-
-    if (method === "query" || method === "mutation") {
-      return null;
-    }
-
-    if (method === "subscription") {
-      throw new AlloyTrpcUnsupportedError("tRPC subscriptions/SSE are not statically supported");
-    }
-
-    throw new AlloyTrpcUnsupportedError(`Unsupported tRPC procedure builder method ".${method}()"`);
-  }
-
-  /** Parse a completed procedure (`.query(fn)` or `.mutation(fn)`). */
-  function parseCompletedProcedure(
-    expr: ts.Expression,
+  function analyzePass(
     rewriteTrpcError: boolean,
-  ): { readonly tInstance: string; readonly node: RouterTreeNode } | null {
-    const u = unwrapAsOrSatisfies(expr);
-    if (ts.isIdentifier(u)) {
-      return boundProcedures.get(u.text) ?? null;
-    }
-    if (!ts.isCallExpression(u) || !ts.isPropertyAccessExpression(u.expression)) return null;
-    const method = u.expression.name.text;
-    if (method === "subscription") {
-      const recv = parseProcedureBuilder(u.expression.expression, rewriteTrpcError);
-      if (recv) {
-        throw new AlloyTrpcUnsupportedError("tRPC subscriptions/SSE are not statically supported");
-      }
-      return null;
-    }
-    if (method !== "query" && method !== "mutation") return null;
-
-    const builder = parseProcedureBuilder(u.expression.expression, rewriteTrpcError);
-    if (!builder) return null;
-    if (u.arguments.length !== 1) {
-      throw new AlloyTrpcUnsupportedError(`Procedure .${method}() expects exactly 1 resolver argument`);
-    }
-    const resolverExprSrc = sliceExprWithRewrites(
-      u.arguments[0]!,
-      source,
-      sf,
-      imports.trpcErrorNames,
-      rewriteTrpcError ? trpcErrorRefName : null,
-    );
-    return {
-      tInstance: builder.tInstance,
-      node: {
-        kind: "procedure",
-        procKind: method,
-        stages: builder.stages,
-        resolverExprSrc,
-      },
-    };
-  }
-
-  /** Recursively parse a router expression, nested object literal, or mergeRouters call. */
-  function parseRouterExpr(
-    expr: ts.Expression,
-    rewriteTrpcError: boolean,
-  ): { readonly tInstance: string; readonly tree: RouterTreeNode } | null {
-    const u = unwrapAsOrSatisfies(expr);
-
-    if (ts.isIdentifier(u)) {
-      const existing = routerBindings.get(u.text);
-      if (existing) {
-        return { tInstance: existing.tInstance, tree: existing.tree };
-      }
-      return null;
-    }
-
-    if (ts.isCallExpression(u)) {
-      const tRouter = isMethodOfT(u.expression, "router");
-      if (tRouter) {
-        if (u.arguments.length !== 1) {
-          throw new AlloyTrpcUnsupportedError("t.router() expects exactly 1 object argument");
-        }
-        const arg = unwrapAsOrSatisfies(u.arguments[0]!);
-        if (!ts.isObjectLiteralExpression(arg)) {
-          throw new AlloyTrpcUnsupportedError("Dynamic t.router(expr) is not statically supported");
-        }
-        return {
-          tInstance: tRouter,
-          tree: parseRouterRecord(arg, tRouter, rewriteTrpcError),
-        };
-      }
-
-      const tMerge = isMethodOfT(u.expression, "mergeRouters");
-      if (tMerge) {
-        if (u.arguments.length === 0) {
-          throw new AlloyTrpcUnsupportedError("t.mergeRouters() with zero arguments is not supported");
-        }
-        const children: RouterTreeNode[] = [];
-        for (const arg of u.arguments) {
-          if (ts.isSpreadElement(arg)) {
-            throw new AlloyTrpcUnsupportedError("Spread arguments in t.mergeRouters() are not statically supported");
-          }
-          const parsed = parseRouterExpr(arg, rewriteTrpcError);
-          if (!parsed) {
-            throw new AlloyTrpcUnsupportedError("Dynamic router argument in t.mergeRouters() is not statically supported");
-          }
-          children.push(parsed.tree);
-        }
-        return {
-          tInstance: tMerge,
-          tree: { kind: "merge", routers: children },
-        };
-      }
-    }
-
-    return null;
-  }
-
-  function parseRouterRecord(
-    obj: ts.ObjectLiteralExpression,
-    tInstance: string,
-    rewriteTrpcError: boolean,
-  ): RouterTreeNode {
-    const entries: Array<readonly [string, RouterTreeNode]> = [];
-    for (const prop of obj.properties) {
-      if (ts.isSpreadAssignment(prop)) {
-        throw new AlloyTrpcUnsupportedError("Spread properties in tRPC router are not statically supported");
-      }
-      if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) {
-        throw new AlloyTrpcUnsupportedError("Unsupported method/accessor property in tRPC router");
-      }
-      const key = getPropertyKeyName(prop.name);
-      if (key === null) {
-        throw new AlloyTrpcUnsupportedError("Computed property key in tRPC router is not statically supported");
-      }
-      const valExpr = ts.isShorthandPropertyAssignment(prop) ? prop.name : prop.initializer;
-      const uVal = unwrapAsOrSatisfies(valExpr);
-
-      const proc = parseCompletedProcedure(uVal, rewriteTrpcError);
-      if (proc) {
-        entries.push([key, proc.node]);
-        continue;
-      }
-
-      const subRouter = parseRouterExpr(uVal, rewriteTrpcError);
-      if (subRouter) {
-        entries.push([key, subRouter.tree]);
-        continue;
-      }
-
-      if (ts.isObjectLiteralExpression(uVal)) {
-        entries.push([key, parseRouterRecord(uVal, tInstance, rewriteTrpcError)]);
-        continue;
-      }
-
-      throw new AlloyTrpcUnsupportedError(
-        `Dynamic or unsupported procedure/sub-router entry "${key}" in tRPC router`,
-      );
-    }
-    return { kind: "router", entries };
-  }
-
-  // Pass 1: Discover top-level tRPC declarations (t, destructured helpers, middlewares,
-  // derived procedures, routers, merged routers).
-  // We first run with `rewriteTrpcError = true`; if we later determine `canStripTrpc` is false,
-  // we re-run cleanly without rewriting `TRPCError`.
-  function analyzePass(rewriteTrpcError: boolean): {
+    hoistTopLevel: boolean,
+  ): {
     consumers: CompiledTrpcConsumer[];
     routers: Map<string, TrpcRouterIR>;
+    hoistedDecls: HoistedTrpcDecl[];
     tStatements: Set<ts.Statement>;
     consumerCalls: Set<ts.CallExpression>;
     exportedRouterNames: Set<string>;
+    hasNonHoistedFactoryExpr: boolean;
   } {
     tInstances.clear();
     routerFnToT.clear();
@@ -622,13 +422,285 @@ export function analyzeTrpcModule(
     prunableBindings.clear();
     inlineRouterCounter = 0;
 
+    const hoistedDecls: HoistedTrpcDecl[] = [];
+    let hoistCounter = 0;
+    let hasNonHoistedFactoryExpr = false;
+
+    function captureStageExpr(
+      expr: ts.Expression,
+      topLevelInsertAt: number | null,
+      shadowed: ReadonlySet<string>,
+    ): string {
+      const u = unwrapAsOrSatisfies(expr);
+      const sliced = sliceExprWithRewrites(
+        u,
+        source,
+        sf,
+        imports.trpcErrorNames,
+        rewriteTrpcError ? trpcErrorRefName : null,
+        shadowed,
+      );
+      // Plain identifiers are already evaluated once at their own declaration
+      if (ts.isIdentifier(u)) return sliced;
+
+      if (topLevelInsertAt !== null && hoistTopLevel) {
+        const varName = `${safePrefix}_h_${hoistCounter++}`;
+        hoistedDecls.push({ varName, exprSrc: sliced, insertAt: topLevelInsertAt });
+        return varName;
+      }
+
+      if (topLevelInsertAt !== null && !hoistTopLevel && isCallOrNewExpr(u)) {
+        hasNonHoistedFactoryExpr = true;
+      }
+      return sliced;
+    }
+
+    function extractMiddlewareFnSrc(
+      arg: ts.Expression,
+      topLevelInsertAt: number | null,
+      shadowed: ReadonlySet<string>,
+    ): string {
+      const u = unwrapAsOrSatisfies(arg);
+      if (ts.isIdentifier(u) && !shadowed.has(u.text)) {
+        const bound = middlewareBindings.get(u.text);
+        if (bound) return bound.fnExprSrc;
+      }
+      if (ts.isCallExpression(u)) {
+        const tName = isMethodOfT(u.expression, "middleware", shadowed);
+        if (tName) {
+          if (u.arguments.length !== 1) {
+            throw new AlloyTrpcUnsupportedError("t.middleware() expects exactly 1 argument");
+          }
+          return captureStageExpr(u.arguments[0]!, topLevelInsertAt, shadowed);
+        }
+        if (ts.isPropertyAccessExpression(u.expression)) {
+          const innerName = u.expression.name.text;
+          if (innerName === "unstable_pipe" || innerName === "pipe") {
+            throw new AlloyTrpcUnsupportedError(`Middleware .${innerName}() is not statically supported`);
+          }
+        }
+      }
+      return captureStageExpr(u, topLevelInsertAt, shadowed);
+    }
+
+    function parseProcedureBuilder(
+      expr: ts.Expression,
+      topLevelInsertAt: number | null,
+      shadowed: ReadonlySet<string>,
+    ): ProcedureBuilderInfo | null {
+      const base = isBaseProcedure(expr, shadowed);
+      if (base) return base;
+
+      const u = unwrapAsOrSatisfies(expr);
+      if (!ts.isCallExpression(u) || !ts.isPropertyAccessExpression(u.expression)) return null;
+
+      const method = u.expression.name.text;
+      const recv = parseProcedureBuilder(u.expression.expression, topLevelInsertAt, shadowed);
+      if (!recv) return null;
+
+      if (method === "use") {
+        if (u.arguments.length !== 1) {
+          throw new AlloyTrpcUnsupportedError("Procedure .use() expects exactly 1 argument");
+        }
+        const fnExprSrc = extractMiddlewareFnSrc(u.arguments[0]!, topLevelInsertAt, shadowed);
+        return {
+          tInstance: recv.tInstance,
+          stages: composeProcedureStages(recv.stages, [{ kind: "middleware", fnExprSrc }]),
+        };
+      }
+
+      if (method === "input") {
+        if (u.arguments.length !== 1) {
+          throw new AlloyTrpcUnsupportedError("Procedure .input() expects exactly 1 argument");
+        }
+        const schemaExprSrc = captureStageExpr(u.arguments[0]!, topLevelInsertAt, shadowed);
+        return {
+          tInstance: recv.tInstance,
+          stages: composeProcedureStages(recv.stages, [{ kind: "input", schemaExprSrc }]),
+        };
+      }
+
+      if (method === "output") {
+        if (u.arguments.length !== 1) {
+          throw new AlloyTrpcUnsupportedError("Procedure .output() expects exactly 1 argument");
+        }
+        const schemaExprSrc = captureStageExpr(u.arguments[0]!, topLevelInsertAt, shadowed);
+        return {
+          tInstance: recv.tInstance,
+          stages: composeProcedureStages(recv.stages, [{ kind: "output", schemaExprSrc }]),
+        };
+      }
+
+      if (method === "query" || method === "mutation") {
+        return null;
+      }
+
+      if (method === "subscription") {
+        throw new AlloyTrpcUnsupportedError("tRPC subscriptions/SSE are not statically supported");
+      }
+
+      throw new AlloyTrpcUnsupportedError(`Unsupported tRPC procedure builder method ".${method}()"`);
+    }
+
+    function parseCompletedProcedure(
+      expr: ts.Expression,
+      topLevelInsertAt: number | null,
+      shadowed: ReadonlySet<string>,
+    ): { readonly tInstance: string; readonly node: RouterTreeNode } | null {
+      const u = unwrapAsOrSatisfies(expr);
+      if (ts.isIdentifier(u) && !shadowed.has(u.text)) {
+        return boundProcedures.get(u.text) ?? null;
+      }
+      if (!ts.isCallExpression(u) || !ts.isPropertyAccessExpression(u.expression)) return null;
+      const method = u.expression.name.text;
+      if (method === "subscription") {
+        const recv = parseProcedureBuilder(u.expression.expression, topLevelInsertAt, shadowed);
+        if (recv) {
+          throw new AlloyTrpcUnsupportedError("tRPC subscriptions/SSE are not statically supported");
+        }
+        return null;
+      }
+      if (method !== "query" && method !== "mutation") return null;
+
+      const builder = parseProcedureBuilder(u.expression.expression, topLevelInsertAt, shadowed);
+      if (!builder) return null;
+      if (u.arguments.length !== 1) {
+        throw new AlloyTrpcUnsupportedError(`Procedure .${method}() expects exactly 1 resolver argument`);
+      }
+      const resolverExprSrc = captureStageExpr(u.arguments[0]!, topLevelInsertAt, shadowed);
+      return {
+        tInstance: builder.tInstance,
+        node: {
+          kind: "procedure",
+          procKind: method,
+          stages: builder.stages,
+          resolverExprSrc,
+        },
+      };
+    }
+
+    function parseRouterExpr(
+      expr: ts.Expression,
+      topLevelInsertAt: number | null,
+      shadowed: ReadonlySet<string>,
+    ): { readonly tInstance: string; readonly tree: RouterTreeNode } | null {
+      const u = unwrapAsOrSatisfies(expr);
+
+      if (ts.isIdentifier(u) && !shadowed.has(u.text)) {
+        const existing = routerBindings.get(u.text);
+        if (existing) {
+          return { tInstance: existing.tInstance, tree: existing.tree };
+        }
+        return null;
+      }
+
+      if (ts.isCallExpression(u)) {
+        const tRouter = isMethodOfT(u.expression, "router", shadowed);
+        if (tRouter) {
+          if (u.arguments.length !== 1) {
+            throw new AlloyTrpcUnsupportedError("t.router() expects exactly 1 object argument");
+          }
+          const arg = unwrapAsOrSatisfies(u.arguments[0]!);
+          if (!ts.isObjectLiteralExpression(arg)) {
+            throw new AlloyTrpcUnsupportedError("Dynamic t.router(expr) is not statically supported");
+          }
+          return {
+            tInstance: tRouter,
+            tree: parseRouterRecord(arg, tRouter, topLevelInsertAt, shadowed),
+          };
+        }
+
+        const tMerge = isMethodOfT(u.expression, "mergeRouters", shadowed);
+        if (tMerge) {
+          if (u.arguments.length === 0) {
+            throw new AlloyTrpcUnsupportedError("t.mergeRouters() with zero arguments is not supported");
+          }
+          const children: RouterTreeNode[] = [];
+          const seenTopKeys = new Set<string>();
+          for (const arg of u.arguments) {
+            if (ts.isSpreadElement(arg)) {
+              throw new AlloyTrpcUnsupportedError("Spread arguments in t.mergeRouters() are not statically supported");
+            }
+            const parsed = parseRouterExpr(arg, topLevelInsertAt, shadowed);
+            if (!parsed) {
+              throw new AlloyTrpcUnsupportedError("Dynamic router argument in t.mergeRouters() is not statically supported");
+            }
+            const childKeys = collectTopLevelRouterKeys(parsed.tree);
+            for (const key of childKeys) {
+              if (seenTopKeys.has(key)) {
+                throw new AlloyTrpcUnsupportedError(
+                  `Duplicate key "${key}" in t.mergeRouters() is not statically supported`,
+                );
+              }
+              seenTopKeys.add(key);
+            }
+            children.push(parsed.tree);
+          }
+          return {
+            tInstance: tMerge,
+            tree: { kind: "merge", routers: children },
+          };
+        }
+      }
+
+      return null;
+    }
+
+    function parseRouterRecord(
+      obj: ts.ObjectLiteralExpression,
+      tInstance: string,
+      topLevelInsertAt: number | null,
+      shadowed: ReadonlySet<string>,
+    ): RouterTreeNode {
+      const entries: Array<readonly [string, RouterTreeNode]> = [];
+      for (const prop of obj.properties) {
+        if (ts.isSpreadAssignment(prop)) {
+          throw new AlloyTrpcUnsupportedError("Spread properties in tRPC router are not statically supported");
+        }
+        if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) {
+          throw new AlloyTrpcUnsupportedError("Unsupported method/accessor property in tRPC router");
+        }
+        const key = getPropertyKeyName(prop.name);
+        if (key === null) {
+          throw new AlloyTrpcUnsupportedError("Computed property key in tRPC router is not statically supported");
+        }
+        const valExpr = ts.isShorthandPropertyAssignment(prop) ? prop.name : prop.initializer;
+        const uVal = unwrapAsOrSatisfies(valExpr);
+
+        const proc = parseCompletedProcedure(uVal, topLevelInsertAt, shadowed);
+        if (proc) {
+          entries.push([key, proc.node]);
+          continue;
+        }
+
+        const subRouter = parseRouterExpr(uVal, topLevelInsertAt, shadowed);
+        if (subRouter) {
+          entries.push([key, subRouter.tree]);
+          continue;
+        }
+
+        if (ts.isObjectLiteralExpression(uVal)) {
+          entries.push([key, parseRouterRecord(uVal, tInstance, topLevelInsertAt, shadowed)]);
+          continue;
+        }
+
+        throw new AlloyTrpcUnsupportedError(
+          `Dynamic or unsupported procedure/sub-router entry "${key}" in tRPC router`,
+        );
+      }
+      return { kind: "router", entries };
+    }
+
     const tStatements = new Set<ts.Statement>();
     const consumerCalls = new Set<ts.CallExpression>();
     const exportedRouterNames = new Set<string>();
+    const emptyShadowed: ReadonlySet<string> = new Set();
 
     for (const stmt of sf.statements) {
       if (!ts.isVariableStatement(stmt)) continue;
       const exported = isExportedStatement(stmt);
+      const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+      const stmtStart = stmt.getStart(sf);
 
       for (const decl of stmt.declarationList.declarations) {
         if (!decl.initializer) continue;
@@ -636,8 +708,13 @@ export function analyzeTrpcModule(
 
         // 1. `const t = initTRPC...create(...)`
         if (ts.isIdentifier(decl.name)) {
-          const created = parseInitTrpcCreate(init, imports);
+          const created = parseInitTrpcCreate(init, imports, emptyShadowed);
           if (created) {
+            if (!isConst) {
+              throw new AlloyTrpcUnsupportedError(
+                `Mutable let/var tRPC instance "${decl.name.text}" is not statically supported`,
+              );
+            }
             tInstances.set(decl.name.text, {
               varName: decl.name.text,
               isDev: created.isDev,
@@ -651,6 +728,9 @@ export function analyzeTrpcModule(
 
         // 2. Destructuring `const { router, procedure, middleware, mergeRouters, createCallerFactory } = t;`
         if (ts.isObjectBindingPattern(decl.name) && ts.isIdentifier(init) && tInstances.has(init.text)) {
+          if (!isConst) {
+            throw new AlloyTrpcUnsupportedError("Mutable let/var destructuring of tRPC instance is not statically supported");
+          }
           const tName = init.text;
           let allKnown = true;
           for (const el of decl.name.elements) {
@@ -658,9 +738,10 @@ export function analyzeTrpcModule(
               allKnown = false;
               continue;
             }
-            const propName = el.propertyName && ts.isIdentifier(el.propertyName)
-              ? el.propertyName.text
-              : el.name.text;
+            const propName =
+              el.propertyName && ts.isIdentifier(el.propertyName)
+                ? el.propertyName.text
+                : el.name.text;
             const localName = el.name.text;
             if (propName === "router") routerFnToT.set(localName, tName);
             else if (propName === "mergeRouters") mergeFnToT.set(localName, tName);
@@ -682,26 +763,14 @@ export function analyzeTrpcModule(
         if (ts.isPropertyAccessExpression(init) && ts.isIdentifier(init.expression) && tInstances.has(init.expression.text)) {
           const tName = init.expression.text;
           const prop = init.name.text;
-          if (prop === "router") {
-            routerFnToT.set(name, tName);
-            tStatements.add(stmt);
-            if (!exported) prunableBindings.add(name);
-            continue;
-          }
-          if (prop === "mergeRouters") {
-            mergeFnToT.set(name, tName);
-            tStatements.add(stmt);
-            if (!exported) prunableBindings.add(name);
-            continue;
-          }
-          if (prop === "middleware") {
-            middlewareFnToT.set(name, tName);
-            tStatements.add(stmt);
-            if (!exported) prunableBindings.add(name);
-            continue;
-          }
-          if (prop === "createCallerFactory") {
-            callerFactoryFnToT.set(name, tName);
+          if (prop === "router" || prop === "mergeRouters" || prop === "middleware" || prop === "createCallerFactory") {
+            if (!isConst) {
+              throw new AlloyTrpcUnsupportedError(`Mutable let/var tRPC helper "${name}" is not statically supported`);
+            }
+            if (prop === "router") routerFnToT.set(name, tName);
+            else if (prop === "mergeRouters") mergeFnToT.set(name, tName);
+            else if (prop === "middleware") middlewareFnToT.set(name, tName);
+            else callerFactoryFnToT.set(name, tName);
             tStatements.add(stmt);
             if (!exported) prunableBindings.add(name);
             continue;
@@ -710,18 +779,15 @@ export function analyzeTrpcModule(
 
         // 4. `const mw = t.middleware(fn)`
         if (ts.isCallExpression(init)) {
-          const tMw = isMethodOfT(init.expression, "middleware");
+          const tMw = isMethodOfT(init.expression, "middleware", emptyShadowed);
           if (tMw) {
+            if (!isConst) {
+              throw new AlloyTrpcUnsupportedError(`Mutable let/var middleware "${name}" is not statically supported`);
+            }
             if (init.arguments.length !== 1) {
               throw new AlloyTrpcUnsupportedError("t.middleware() expects exactly 1 argument");
             }
-            const fnExprSrc = sliceExprWithRewrites(
-              init.arguments[0]!,
-              source,
-              sf,
-              imports.trpcErrorNames,
-              rewriteTrpcError ? trpcErrorRefName : null,
-            );
+            const fnExprSrc = captureStageExpr(init.arguments[0]!, stmtStart, emptyShadowed);
             middlewareBindings.set(name, { tInstance: tMw, fnExprSrc });
             tStatements.add(stmt);
             if (!exported) prunableBindings.add(name);
@@ -730,8 +796,11 @@ export function analyzeTrpcModule(
         }
 
         // 5. `const procBuilder = t.procedure.use(...).input(...)`
-        const builder = parseProcedureBuilder(init, rewriteTrpcError);
+        const builder = parseProcedureBuilder(init, stmtStart, emptyShadowed);
         if (builder) {
+          if (!isConst) {
+            throw new AlloyTrpcUnsupportedError(`Mutable let/var procedure builder "${name}" is not statically supported`);
+          }
           procedureBuilders.set(name, builder);
           tStatements.add(stmt);
           if (!exported) prunableBindings.add(name);
@@ -739,8 +808,11 @@ export function analyzeTrpcModule(
         }
 
         // 6. `const myProc = t.procedure.query(...)`
-        const completed = parseCompletedProcedure(init, rewriteTrpcError);
+        const completed = parseCompletedProcedure(init, stmtStart, emptyShadowed);
         if (completed) {
+          if (!isConst) {
+            throw new AlloyTrpcUnsupportedError(`Mutable let/var procedure "${name}" is not statically supported`);
+          }
           boundProcedures.set(name, completed);
           tStatements.add(stmt);
           if (!exported) prunableBindings.add(name);
@@ -748,8 +820,11 @@ export function analyzeTrpcModule(
         }
 
         // 7. `const r = t.router(...)` or `t.mergeRouters(...)`
-        const parsedRouter = parseRouterExpr(init, rewriteTrpcError);
+        const parsedRouter = parseRouterExpr(init, stmtStart, emptyShadowed);
         if (parsedRouter) {
+          if (!isConst) {
+            throw new AlloyTrpcUnsupportedError(`Mutable let/var tRPC router "${name}" is not statically supported`);
+          }
           const tInfo = tInstances.get(parsedRouter.tInstance)!;
           const procedures = flattenRouterTree(parsedRouter.tree);
           const ir: TrpcRouterIR = {
@@ -779,13 +854,14 @@ export function analyzeTrpcModule(
     }
 
     // Pass 2: Find all `fetchRequestHandler(...)` and `createCallerFactory(...)` consumers
+    // tracking lexical shadowing so local params/vars never alias top-level tRPC routers!
     const consumers: CompiledTrpcConsumer[] = [];
     const compiledRouters = new Map<string, TrpcRouterIR>();
 
-    const visitConsumers = (node: ts.Node): void => {
+    const visitConsumers = (node: ts.Node, shadowed: ReadonlySet<string>): void => {
       if (ts.isCallExpression(node)) {
         // A. `fetchRequestHandler({ endpoint, req, router, createContext, ... })`
-        if (isFetchRequestHandlerCall(node, imports)) {
+        if (isFetchRequestHandlerCall(node, imports, shadowed)) {
           if (node.arguments.length !== 1) {
             throw new AlloyTrpcUnsupportedError("fetchRequestHandler() expects 1 options argument");
           }
@@ -809,7 +885,11 @@ export function analyzeTrpcModule(
             if (ts.isSpreadAssignment(prop)) {
               throw new AlloyTrpcUnsupportedError("Spread options in fetchRequestHandler() are not statically supported");
             }
-            if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) {
+            if (
+              !ts.isPropertyAssignment(prop) &&
+              !ts.isShorthandPropertyAssignment(prop) &&
+              !ts.isMethodDeclaration(prop)
+            ) {
               throw new AlloyTrpcUnsupportedError("Unsupported property in fetchRequestHandler() options");
             }
             const key = getPropertyKeyName(prop.name);
@@ -819,6 +899,9 @@ export function analyzeTrpcModule(
               );
             }
             if (key === "router") {
+              if (ts.isMethodDeclaration(prop)) {
+                throw new AlloyTrpcUnsupportedError("Method declaration for router in fetchRequestHandler() is not supported");
+              }
               routerExpr = ts.isShorthandPropertyAssignment(prop) ? prop.name : prop.initializer;
             } else {
               keptProps.push(
@@ -828,6 +911,7 @@ export function analyzeTrpcModule(
                   sf,
                   imports.trpcErrorNames,
                   rewriteTrpcError ? trpcErrorRefName : null,
+                  shadowed,
                 ),
               );
             }
@@ -839,14 +923,14 @@ export function analyzeTrpcModule(
           const uRouter = unwrapAsOrSatisfies(routerExpr);
           let routerVarName: string;
           let routerIr: TrpcRouterIR;
-          if (ts.isIdentifier(uRouter) && routerBindings.has(uRouter.text)) {
+          if (ts.isIdentifier(uRouter) && !shadowed.has(uRouter.text) && routerBindings.has(uRouter.text)) {
             const info = routerBindings.get(uRouter.text)!;
             routerVarName = info.varName;
             routerIr = info.ir;
           } else {
-            const inlineParsed = parseRouterExpr(uRouter, rewriteTrpcError);
+            const inlineParsed = parseRouterExpr(uRouter, null, shadowed);
             if (!inlineParsed) {
-              throw new AlloyTrpcUnsupportedError("Dynamic router in fetchRequestHandler() is not statically supported");
+              throw new AlloyTrpcUnsupportedError("Dynamic or shadowed router in fetchRequestHandler() is not statically supported");
             }
             const tInfo = tInstances.get(inlineParsed.tInstance)!;
             routerVarName = `inline_${inlineRouterCounter++}`;
@@ -870,7 +954,7 @@ export function analyzeTrpcModule(
         }
 
         // B. `t.createCallerFactory(router)` or `createCallerFactory(router)`
-        const tCaller = isMethodOfT(node.expression, "createCallerFactory");
+        const tCaller = isMethodOfT(node.expression, "createCallerFactory", shadowed);
         if (tCaller) {
           if (node.arguments.length !== 1) {
             throw new AlloyTrpcUnsupportedError("createCallerFactory() expects 1 router argument");
@@ -878,14 +962,14 @@ export function analyzeTrpcModule(
           const uRouter = unwrapAsOrSatisfies(node.arguments[0]!);
           let routerVarName: string;
           let routerIr: TrpcRouterIR;
-          if (ts.isIdentifier(uRouter) && routerBindings.has(uRouter.text)) {
+          if (ts.isIdentifier(uRouter) && !shadowed.has(uRouter.text) && routerBindings.has(uRouter.text)) {
             const info = routerBindings.get(uRouter.text)!;
             routerVarName = info.varName;
             routerIr = info.ir;
           } else {
-            const inlineParsed = parseRouterExpr(uRouter, rewriteTrpcError);
+            const inlineParsed = parseRouterExpr(uRouter, null, shadowed);
             if (!inlineParsed) {
-              throw new AlloyTrpcUnsupportedError("Dynamic router in createCallerFactory() is not statically supported");
+              throw new AlloyTrpcUnsupportedError("Dynamic or shadowed router in createCallerFactory() is not statically supported");
             }
             const tInfo = tInstances.get(inlineParsed.tInstance)!;
             routerVarName = `inline_${inlineRouterCounter++}`;
@@ -907,29 +991,33 @@ export function analyzeTrpcModule(
           return;
         }
       }
-      ts.forEachChild(node, visitConsumers);
+      const nextShadowed = extendShadowedScope(node, shadowed);
+      ts.forEachChild(node, (child) => visitConsumers(child, nextShadowed));
     };
 
-    visitConsumers(sf);
+    visitConsumers(sf, new Set());
 
     return {
       consumers,
       routers: compiledRouters,
+      hoistedDecls,
       tStatements,
       consumerCalls,
       exportedRouterNames,
+      hasNonHoistedFactoryExpr,
     };
   }
 
   let passRes: ReturnType<typeof analyzePass>;
   try {
-    passRes = analyzePass(true);
+    passRes = analyzePass(true, true);
   } catch (err) {
     if (err instanceof AlloyTrpcUnsupportedError) {
       unsupportedReasons.push(err.message);
       return {
         routers: new Map(),
         consumers: [],
+        hoistedDecls: [],
         prunableBindings: new Set(),
         trpcErrorRefRanges: [],
         canStripTrpc: false,
@@ -943,6 +1031,7 @@ export function analyzeTrpcModule(
     return {
       routers: new Map(),
       consumers: [],
+      hoistedDecls: [],
       prunableBindings: new Set(),
       trpcErrorRefRanges: [],
       canStripTrpc: false,
@@ -1009,9 +1098,23 @@ export function analyzeTrpcModule(
 
   const canStripTrpc = !hasEscape;
   if (!canStripTrpc) {
-    // Re-analyze without rewriting TRPCError so external/escaped native tRPC code
-    // shares the native TRPCError class cleanly.
-    passRes = analyzePass(false);
+    // Re-analyze without rewriting TRPCError or hoisting declarations so exported/escaped
+    // native tRPC routers keep native TRPCError & never double-evaluate module-init factories.
+    passRes = analyzePass(false, false);
+    if (passRes.hasNonHoistedFactoryExpr) {
+      unsupportedReasons.push(
+        "Runtime-escaped tRPC router uses factory expressions; falling back to avoid double initialization",
+      );
+      return {
+        routers: new Map(),
+        consumers: [],
+        hoistedDecls: [],
+        prunableBindings: new Set(),
+        trpcErrorRefRanges: [],
+        canStripTrpc: false,
+        unsupportedReasons,
+      };
+    }
   }
 
   // Collect remaining non-shadowed TRPCError value references outside tStatements & consumerCalls
@@ -1041,6 +1144,7 @@ export function analyzeTrpcModule(
   return {
     routers: passRes.routers,
     consumers: passRes.consumers,
+    hoistedDecls: passRes.hoistedDecls,
     prunableBindings: canStripTrpc ? new Set(prunableBindings) : new Set(),
     trpcErrorRefRanges,
     canStripTrpc,

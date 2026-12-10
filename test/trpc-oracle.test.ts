@@ -636,4 +636,276 @@ describe("@alloykit/trpc differential oracle", () => {
       expect(threw).toBe(true);
     }
   });
+
+  test("Bug-hunt regressions: once-only module-init factory hoisting (no per-request reset, zero TDZ), middleware marker, class ctx, URL #fragment & trailing slash, batch non-object input, onError types, prototype keys, and __ak_trpc hygiene", async () => {
+    const src = `
+      import { initTRPC, TRPCError } from "@trpc/server";
+      import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
+      import { z } from "zod";
+
+      // Deliberately declare colliding __ak_trpc identifiers to test pickSafePrefix hygiene!
+      const __ak_trpc_path = "user-var-path";
+      const __ak_trpc_ctx = "user-var-ctx";
+      const __ak_trpc_dispatch_0 = "user-var-dispatch";
+
+      let mwFactoryCalls = 0;
+      let schemaFactoryCalls = 0;
+      let resolverFactoryCalls = 0;
+
+      function makeCounterMiddleware() {
+        mwFactoryCalls++;
+        let hits = 0;
+        return async ({ ctx, next }: any) => {
+          hits++;
+          return next({ ctx: { hits, hygiene: __ak_trpc_path + ":" + __ak_trpc_ctx + ":" + __ak_trpc_dispatch_0 } });
+        };
+      }
+
+      function makeSchema() {
+        schemaFactoryCalls++;
+        return z.object({ n: z.number().default(10) }).optional();
+      }
+
+      function makeCounterResolver() {
+        resolverFactoryCalls++;
+        let calls = 0;
+        return ({ ctx, input }: any) => {
+          calls++;
+          return { calls, hits: ctx.hits, n: input?.n ?? 99, hygiene: ctx.hygiene };
+        };
+      }
+
+      class MyCtx {
+        own = "from-class";
+        getOwn() {
+          return this.own;
+        }
+      }
+
+      const t = initTRPC.context<any>().create({ isDev: false });
+      const sharedMw = t.middleware(makeCounterMiddleware());
+      const counted = t.procedure.use(sharedMw);
+
+      const appRouter = t.router({
+        a: counted.input(makeSchema()).query(makeCounterResolver()),
+        b: counted.query(({ ctx }) => ({ hits: ctx.hits })),
+        stats: t.procedure.query(() => ({
+          mwFactoryCalls,
+          schemaFactoryCalls,
+          resolverFactoryCalls,
+        })),
+        retUndef: t.procedure.query(() => undefined),
+        retNull: t.procedure.query(() => null),
+        retVoid: t.procedure.mutation(() => {}),
+        mwNoNext: t.procedure.use((() => "raw-short-circuit") as any).query(() => "never"),
+        mwThrowAfterNext: t.procedure
+          .use(async ({ next }) => {
+            await next();
+            throw new TRPCError({ code: "CONFLICT", message: "after-next" });
+          })
+          .query(() => "ok"),
+        mwClassCtx: t.procedure
+          .use(({ next }) => next({ ctx: { added: 1 } }))
+          .query(({ ctx }) => ({ own: ctx.own, proto: typeof ctx.getOwn, added: ctx.added })),
+        mwMutateData: t.procedure
+          .use(async ({ next }) => {
+            const res = await next();
+            if (res.ok) return { ...res, data: "wrapped:" + res.data };
+            return res;
+          })
+          .query(() => "inner"),
+        zodOut: t.procedure
+          .input(z.object({ n: z.number().default(10) }).optional())
+          .output(z.object({ v: z.number() }).transform((x) => ({ v: x.v * 2 })))
+          .query(({ input }) => ({ v: input?.n ?? 99 })),
+        shadowedErrParam: t.procedure.query(() => {
+          const fn = (TRPCError: string) => TRPCError;
+          return fn("not-a-class");
+        }),
+        constructor: t.router({
+          get: t.procedure.query(() => "ctor-ok"),
+        }),
+        toString: t.procedure.query(() => "toString-ok"),
+        mutFail: t.procedure.mutation(() => {
+          throw new TRPCError({ code: "CONFLICT", message: "mut-conflict" });
+        }),
+      });
+
+      // Immediate top-level createCallerFactory invocation verifies zero TDZ on hoisted bindings!
+      export const createCaller = t.createCallerFactory(appRouter);
+      const eagerCaller = createCaller({});
+      export const eagerStats = await eagerCaller.stats();
+
+      export const onErrorLog: Array<{ type: string; path: string | undefined; code: string }> = [];
+
+      export default {
+        fetch(req: Request, endpoint = "/trpc", useClassCtx = false) {
+          return fetchRequestHandler({
+            endpoint,
+            req,
+            router: appRouter,
+            createContext: useClassCtx ? () => new MyCtx() : () => ({}),
+            onError(opts) {
+              onErrorLog.push({ type: opts.type, path: opts.path, code: opts.error.code });
+            },
+          });
+        },
+      };
+    `;
+
+    const pair = await buildTrpcPair(src);
+    try {
+      assertTrpcStrippedAndSafe(pair.compiledCode);
+
+      // Module-init factories ran ONCE before eagerCaller ran (zero TDZ, zero per-request reset)
+      expect(pair.compiledMod.eagerStats).toEqual({
+        mwFactoryCalls: 1,
+        schemaFactoryCalls: 1,
+        resolverFactoryCalls: 1,
+      });
+      expect(pair.compiledMod.eagerStats).toEqual(pair.nativeMod.eagerStats);
+
+      // Stateful middleware & resolver increment across requests and share state across procedures a & b!
+      const seqReqs: Array<[Request, string?, boolean?]> = [
+        [new Request("http://localhost/trpc/a")],
+        [new Request("http://localhost/trpc/b")],
+        [new Request("http://localhost/trpc/a?input=" + encodeURIComponent(JSON.stringify({ n: 5 })))],
+        [new Request("http://localhost/trpc/stats")],
+        [new Request("http://localhost/trpc/retUndef")],
+        [new Request("http://localhost/trpc/retNull#frag")],
+        [new Request("http://localhost/trpc/retNull/")],
+        [new Request("http://localhost/retNull"), ""],
+        [new Request("http://localhost/retNull"), "/"],
+        [new Request("http://localhost/trpc/retVoid", { method: "POST", headers: { "content-type": "application/json; charset=utf-8" }, body: "" })],
+        [new Request("http://localhost/trpc/retVoid", { method: "POST", headers: { "content-type": "text/plain" }, body: "hi" })],
+        [new Request("http://localhost/trpc/retNull", { method: "OPTIONS" })],
+        [new Request("http://localhost/trpc/mwNoNext")],
+        [new Request("http://localhost/trpc/mwThrowAfterNext")],
+        [new Request("http://localhost/trpc/mwClassCtx"), "/trpc", true],
+        [new Request("http://localhost/trpc/mwMutateData")],
+        [new Request("http://localhost/trpc/zodOut")],
+        [new Request("http://localhost/trpc/zodOut?input=" + encodeURIComponent(JSON.stringify({})))],
+        [new Request("http://localhost/trpc/shadowedErrParam")],
+        [new Request("http://localhost/trpc/constructor.get")],
+        [new Request("http://localhost/trpc/toString")],
+        // Batch non-object inputs -> 400
+        [new Request("http://localhost/trpc/zodOut?batch=1&input=null")],
+        [new Request("http://localhost/trpc/zodOut?batch=1&input=" + encodeURIComponent(JSON.stringify([{ n: 5 }])))],
+        [new Request("http://localhost/trpc/retNull?batch=1#hash")],
+        // onError type checks (404 -> unknown, 405 GET-to-mutation -> mutation, POST mutation -> mutation)
+        [new Request("http://localhost/trpc/doesNotExist")],
+        [new Request("http://localhost/trpc/mutFail")],
+        [new Request("http://localhost/trpc/mutFail", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })],
+      ];
+
+      for (const [req, ep, useClass] of seqReqs) {
+        const [nRes, cRes] = await Promise.all([
+          pair.nativeMod.default.fetch(req.clone(), ep, useClass),
+          pair.compiledMod.default.fetch(req.clone(), ep, useClass),
+        ]);
+        expect(await snap(cRes)).toEqual(await snap(nRes));
+      }
+
+      // Verify onError callback received identical (type, path, code) sequence!
+      expect(pair.compiledMod.onErrorLog).toEqual(pair.nativeMod.onErrorLog);
+
+      // Prototype-safe nested caller (constructor.get) without polluting Object.prototype
+      const cCaller = pair.compiledMod.createCaller({});
+      const nCaller = pair.nativeMod.createCaller({});
+      expect(await cCaller.constructor.get()).toBe(await nCaller.constructor.get());
+      expect(await cCaller.toString()).toBe("toString-ok");
+      expect(({} as Record<string, unknown>).get).toBeUndefined();
+    } finally {
+      await pair.cleanup();
+    }
+  });
+
+  test("Bug-hunt soundness guards: shadowed router parameter, mutable let router, and duplicate mergeRouters key fall back cleanly", async () => {
+    const soundnessCases = [
+      {
+        name: "shadowed router parameter",
+        src: `
+          import { initTRPC } from "@trpc/server";
+          import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
+          const t = initTRPC.create({ isDev: false });
+          const appRouter = t.router({
+            which: t.procedure.query(() => "outer"),
+          });
+          const otherRouter = t.router({
+            which: t.procedure.query(() => "inner"),
+          });
+          function dispatch(req: Request, appRouter: any) {
+            return fetchRequestHandler({ endpoint: "/trpc", req, router: appRouter });
+          }
+          export default {
+            fetch(req: Request) {
+              return dispatch(req, otherRouter);
+            },
+          };
+        `,
+        expectBody: JSON.stringify({ result: { data: "inner" } }),
+      },
+      {
+        name: "mutable let router reassigned conditionally",
+        src: `
+          import { initTRPC } from "@trpc/server";
+          import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
+          const t = initTRPC.create({ isDev: false });
+          let appRouter = t.router({
+            which: t.procedure.query(() => "initial"),
+          });
+          if (true) {
+            appRouter = t.router({
+              which: t.procedure.query(() => "reassigned"),
+            });
+          }
+          export default {
+            fetch(req: Request) {
+              return fetchRequestHandler({ endpoint: "/trpc", req, router: appRouter });
+            },
+          };
+        `,
+        expectBody: JSON.stringify({ result: { data: "reassigned" } }),
+      },
+    ];
+
+    for (const sc of soundnessCases) {
+      const pair = await buildTrpcPair(sc.src, "fallback");
+      try {
+        expect(pair.diagnostics.some((d) => d.kind === "fallback")).toBe(true);
+        const req = new Request("http://localhost/trpc/which");
+        const [nRes, cRes] = await Promise.all([
+          pair.nativeMod.default.fetch(req.clone()),
+          pair.compiledMod.default.fetch(req.clone()),
+        ]);
+        const cSnap = await snap(cRes);
+        expect(cSnap).toEqual(await snap(nRes));
+        expect(cSnap.body).toBe(sc.expectBody);
+      } finally {
+        await pair.cleanup();
+      }
+    }
+
+    // Duplicate key in t.mergeRouters(r1, r2) must fall back so native throws Duplicate key at runtime
+    const dupMergeSrc = `
+      import { initTRPC } from "@trpc/server";
+      import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
+      const t = initTRPC.create({ isDev: false });
+      const r1 = t.router({ shared: t.procedure.query(() => 1) });
+      const r2 = t.router({ shared: t.procedure.query(() => 2) });
+      const merged = t.mergeRouters(r1, r2);
+      export default {
+        fetch(req: Request) {
+          return fetchRequestHandler({ endpoint: "/trpc", req, router: merged });
+        },
+      };
+    `;
+    let dupThrew = false;
+    try {
+      await buildTrpcPair(dupMergeSrc, "error", true);
+    } catch (err) {
+      dupThrew = String(err).includes('Duplicate key "shared"');
+    }
+    expect(dupThrew).toBe(true);
+  });
 });

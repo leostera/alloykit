@@ -1,0 +1,131 @@
+// Soundness of Zod v4 modifier extraction in @alloykit/schema:
+//   1. `z.xor([A, B])` sets `def.inclusive = false` on a `union` def; it MUST bail
+//      to fallback rather than silently compiling as an inclusive `z.union`.
+//   2. `z.codec(...)` / `z.stringbool()` attach `def.transform` on a `pipe` def; they
+//      MUST bail rather than dropping the transform and rejecting valid inputs.
+//   3. `z.exactOptional()` carries the `$ZodExactOptional` trait on an `optional` def;
+//      it MUST emit `exact: true` so missing keys pass while explicit `undefined` fails.
+//   4. `z.looseRecord(k, v)` sets `def.mode = "loose"` on a `record` def; it MUST bail
+//      rather than rejecting unmatched keys that Zod v4 passes through untouched.
+//
+// Code: packages/alloykit-schema/src/zod.ts (visitV4, buildV4Node).
+
+const GUARD_XOR_INCLUSIVE: Bool;
+const GUARD_CODEC_TRANSFORM: Bool;
+const DISTINGUISH_EXACT_OPTIONAL: Bool;
+const GUARD_LOOSE_RECORD: Bool;
+
+type SchemaKind =
+    | PlainUnion
+    | XorExclusive
+    | CodecOrStringbool
+    | ExactOptionalExplicitUndef
+    | LooseRecordUnmatchedKey
+
+type Phase = | Start | Done
+
+struct State {
+    kind: SchemaKind,
+    phase: Phase,
+    silent_parity_violation: Bool,
+    compiled_plain_union: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any k: SchemaKind {
+            State {
+                kind: k,
+                phase: Start,
+                silent_parity_violation: false,
+                compiled_plain_union: false,
+            }
+        }
+    }
+
+    action extract(self) -> State {
+        require self.phase == Start;
+        let bad_xor = self.kind == XorExclusive && !GUARD_XOR_INCLUSIVE;
+        let bad_codec = self.kind == CodecOrStringbool && !GUARD_CODEC_TRANSFORM;
+        let bad_exact = self.kind == ExactOptionalExplicitUndef && !DISTINGUISH_EXACT_OPTIONAL;
+        let bad_loose = self.kind == LooseRecordUnmatchedKey && !GUARD_LOOSE_RECORD;
+        Self {
+            ..self,
+            phase: Done,
+            silent_parity_violation: bad_xor || bad_codec || bad_exact || bad_loose,
+            compiled_plain_union: self.kind == PlainUnion,
+        }
+    }
+
+    action next(self) -> State { self.extract() }
+
+    fn zero_silent_parity_violations(self) -> Bool {
+        !self.silent_parity_violation
+    }
+
+    fn compiles_plain_unions(self) -> Bool {
+        !(self.phase == Done && self.kind == PlainUnion) || self.compiled_plain_union
+    }
+}
+
+model fixed {
+    const GUARD_XOR_INCLUSIVE = true;
+    const GUARD_CODEC_TRANSFORM = true;
+    const DISTINGUISH_EXACT_OPTIONAL = true;
+    const GUARD_LOOSE_RECORD = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::zero_silent_parity_violations,
+        State::compiles_plain_unions,
+    ];
+    deadlock = false;
+}
+
+model xor_compiled_as_union_bug {
+    const GUARD_XOR_INCLUSIVE = false;
+    const GUARD_CODEC_TRANSFORM = true;
+    const DISTINGUISH_EXACT_OPTIONAL = true;
+    const GUARD_LOOSE_RECORD = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::zero_silent_parity_violations];
+    deadlock = false;
+    expect = invariant;
+}
+
+model codec_transform_dropped_bug {
+    const GUARD_XOR_INCLUSIVE = true;
+    const GUARD_CODEC_TRANSFORM = false;
+    const DISTINGUISH_EXACT_OPTIONAL = true;
+    const GUARD_LOOSE_RECORD = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::zero_silent_parity_violations];
+    deadlock = false;
+    expect = invariant;
+}
+
+model exact_optional_accepts_undef_bug {
+    const GUARD_XOR_INCLUSIVE = true;
+    const GUARD_CODEC_TRANSFORM = true;
+    const DISTINGUISH_EXACT_OPTIONAL = false;
+    const GUARD_LOOSE_RECORD = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::zero_silent_parity_violations];
+    deadlock = false;
+    expect = invariant;
+}
+
+model loose_record_rejects_unmatched_bug {
+    const GUARD_XOR_INCLUSIVE = true;
+    const GUARD_CODEC_TRANSFORM = true;
+    const DISTINGUISH_EXACT_OPTIONAL = true;
+    const GUARD_LOOSE_RECORD = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::zero_silent_parity_violations];
+    deadlock = false;
+    expect = invariant;
+}

@@ -778,25 +778,32 @@ function analyzeScopeStatements(
     }
   }
 
-  // Sub-router parent-context guard: if an app reads c.get(...) / c.var without ANY local c.set(...)
-  // across its routes/middlewares, it is a mounted sub-router expecting a parent Hono app's middleware context.
+  // Sub-router parent-context guard: if an exported app reads <ctxParam>.get(...) / <ctxParam>.var
+  // without ANY local <ctxParam>.set(...) across its routes/middlewares, it is a mounted sub-router
+  // expecting a parent Hono app's middleware context.
   for (const app of apps.values()) {
     if (app.unsupportedReason || app.mountedIntoParent) continue;
     let readsCtxVar = false;
     let writesCtxVar = false;
     for (const e of app.entries) {
       for (const h of e.handlers) {
-        if (/\.\s*(?:get\s*\(|var\b)/.test(h.rawFnSource)) readsCtxVar = true;
-        if (/\.\s*set\s*\(/.test(h.rawFnSource)) writesCtxVar = true;
+        const mParam = /^(?:async\s+)?(?:function\s*\(\s*|\(\s*)([A-Za-z_$][A-Za-z0-9_$]*)|^(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*=>/.exec(h.rawFnSource.trim());
+        const pName = mParam?.[1] ?? mParam?.[2];
+        if (!pName) continue;
+        const esc = pName.replace(/\$/g, "\\$");
+        if (new RegExp(`\\b${esc}\\s*\\.\\s*(?:get\\s*\\(|var\\b)`).test(h.rawFnSource)) readsCtxVar = true;
+        if (new RegExp(`\\b${esc}\\s*\\.\\s*set\\s*\\(`).test(h.rawFnSource)) writesCtxVar = true;
       }
     }
     if (readsCtxVar && !writesCtxVar && app.entries.length > 0) {
-      // Only bail if this app is exported or returned (standalone tests sometimes test c.get('missing') === undefined)
       const isExportedDecl = isExportedStatement(app.declStmt);
       const isExportedElsewhere = stmts.some(
         (s) =>
           (ts.isExportAssignment(s) && !s.isExportEquals && ts.isIdentifier(unwrapParens(s.expression)) && unwrapParens(s.expression).getText(sf) === app.varName) ||
-          ts.isExportDeclaration(s),
+          (ts.isExportDeclaration(s) &&
+            s.exportClause !== undefined &&
+            ts.isNamedExports(s.exportClause) &&
+            s.exportClause.elements.some((el) => (el.propertyName ?? el.name).text === app.varName)),
       );
       if (inExportedFn || isExportedDecl || isExportedElsewhere) {
         app.unsupportedReason = `Hono sub-router ${app.varName} reads parent context vars without local c.set()`;

@@ -65,15 +65,13 @@ export function transformXStateSource(
   const rejected = [...analyzed.rejected];
 
   const loweredMachines: Array<{ readonly machine: AnalyzedMachine; readonly fsm: FlatFsmIR }> = [];
-  const loweredVars = new Set<string>();
-  const loweredCalls = new Set<ts.CallExpression>();
+  const loweredIds = new Set<number>();
 
   for (const m of analyzed.machines) {
     try {
       const fsm = lowerMachineToFlatFsm(m.ir);
       loweredMachines.push({ machine: m, fsm });
-      if (m.varName) loweredVars.add(m.varName);
-      loweredCalls.add(m.callExpr);
+      loweredIds.add(m.id);
     } catch (err) {
       if (err instanceof AlloyXStateUnsupportedError) {
         rejected.push({
@@ -134,10 +132,7 @@ export function transformXStateSource(
 
   let compiledActors = 0;
   for (const ac of analyzed.actorCalls) {
-    const isCompiled =
-      (ac.machineVarName !== undefined && loweredVars.has(ac.machineVarName)) ||
-      (ac.inlineMachineCall !== undefined && loweredCalls.has(ac.inlineMachineCall));
-    if (!isCompiled) continue;
+    if (!loweredIds.has(ac.machineId)) continue;
 
     usedRuntime.add("createActor");
     edits.push({

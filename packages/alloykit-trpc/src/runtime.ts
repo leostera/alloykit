@@ -84,6 +84,7 @@ export class _TRPCError extends Error {
   readonly code: string;
   override readonly cause?: unknown;
   _allow?: string;
+  _procType?: "query" | "mutation" | "unknown";
 
   constructor(opts: TRPCErrorInit) {
     const msg =
@@ -107,7 +108,14 @@ export function _toTRPCError(err: unknown): _TRPCError {
     (err as { name?: unknown }).name === "TRPCError" &&
     typeof (err as { code?: unknown }).code === "string"
   ) {
-    const e = err as { code: string; message?: string; cause?: unknown; stack?: string; _allow?: string };
+    const e = err as {
+      code: string;
+      message?: string;
+      cause?: unknown;
+      stack?: string;
+      _allow?: string;
+      _procType?: "query" | "mutation" | "unknown";
+    };
     const wrapped = new _TRPCError({
       code: e.code,
       ...(e.message !== undefined ? { message: e.message } : {}),
@@ -115,6 +123,7 @@ export function _toTRPCError(err: unknown): _TRPCError {
     });
     if (typeof e.stack === "string") wrapped.stack = e.stack;
     if (typeof e._allow === "string") wrapped._allow = e._allow;
+    if (e._procType !== undefined) wrapped._procType = e._procType;
     return wrapped;
   }
   if (err instanceof Error) {
@@ -139,14 +148,17 @@ export function _methodError(method: string, procKind: "query" | "mutation", pat
     message: `Unsupported ${method}-request to ${procKind} procedure at path "${path}"`,
   });
   err._allow = procKind === "query" ? "GET" : "POST";
+  err._procType = procKind;
   return err;
 }
 
 export function _notFoundError(path: string): _TRPCError {
-  return new _TRPCError({
+  const err = new _TRPCError({
     code: "NOT_FOUND",
     message: `No procedure found on path "${path}"`,
   });
+  err._procType = "unknown";
+  return err;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -306,7 +318,8 @@ export async function _runStages(
         next: (nextOpts?: { ctx?: unknown; input?: unknown }) => {
           let nextCtx = ctx;
           if (nextOpts && "ctx" in nextOpts && nextOpts.ctx !== undefined) {
-            if (isPlainObject(ctx) && isPlainObject(nextOpts.ctx)) {
+            // Shallow-spread both plain objects AND class instances (matches native `{ ...ctx, ...opts.ctx }`)
+            if (ctx !== null && typeof ctx === "object" && nextOpts.ctx !== null && typeof nextOpts.ctx === "object") {
               nextCtx = Object.assign({}, ctx, nextOpts.ctx);
             } else {
               nextCtx = nextOpts.ctx;
@@ -318,10 +331,20 @@ export async function _runStages(
         },
       });
 
-      if (result !== null && typeof result === "object" && "ok" in result) {
+      // Enforce tRPC v11 middleware marker: returning without `next()` is an INTERNAL_SERVER_ERROR
+      if (
+        result !== null &&
+        typeof result === "object" &&
+        "ok" in result &&
+        (result as { marker?: unknown }).marker === _MARKER
+      ) {
         return result as MiddlewareResult;
       }
-      return { ok: true, data: result, marker: _MARKER };
+      return {
+        ok: false,
+        error: new _TRPCError({ code: "INTERNAL_SERVER_ERROR" }),
+        marker: _MARKER,
+      };
     } catch (err) {
       return { ok: false, error: _toTRPCError(err), marker: _MARKER };
     }
@@ -388,8 +411,9 @@ function formatJsonRpcError(
     };
   };
 } {
-  const httpStatus = _HTTP_STATUS[err.code] ?? 500;
-  const jsonRpcCode = _ERROR_CODES[err.code] ?? -32603;
+  // Use Object.hasOwn to prevent prototype-key lookup (e.g. code="toString" / "constructor")
+  const httpStatus = Object.hasOwn(_HTTP_STATUS, err.code) ? _HTTP_STATUS[err.code]! : 500;
+  const jsonRpcCode = Object.hasOwn(_ERROR_CODES, err.code) ? _ERROR_CODES[err.code]! : -32603;
   const data: Record<string, unknown> = {
     code: err.code,
     httpStatus,
@@ -421,6 +445,10 @@ function extractProcedurePath(pathname: string, endpoint: string): string {
   if (rest.startsWith("/")) {
     rest = rest.slice(1);
   }
+  // Match @trpc/server v11: strip a single trailing slash from the procedure path
+  if (rest.endsWith("/")) {
+    rest = rest.slice(0, -1);
+  }
   return rest;
 }
 
@@ -448,12 +476,15 @@ function buildJsonResponse(body: unknown, status: number, resHeaders: Headers | 
 }
 
 function fastParseUrl(rawUrl: string): { readonly pathname: string; readonly query: string } {
-  const protoEnd = rawUrl.indexOf("://");
-  const pathStart = protoEnd === -1 ? 0 : rawUrl.indexOf("/", protoEnd + 3);
+  // Strip any URL #fragment before parsing pathname & query string
+  const hashIdx = rawUrl.indexOf("#");
+  const noHash = hashIdx === -1 ? rawUrl : rawUrl.slice(0, hashIdx);
+  const protoEnd = noHash.indexOf("://");
+  const pathStart = protoEnd === -1 ? 0 : noHash.indexOf("/", protoEnd + 3);
   if (pathStart === -1) return { pathname: "/", query: "" };
-  const qIdx = rawUrl.indexOf("?", pathStart);
-  if (qIdx === -1) return { pathname: rawUrl.slice(pathStart), query: "" };
-  return { pathname: rawUrl.slice(pathStart, qIdx), query: rawUrl.slice(qIdx + 1) };
+  const qIdx = noHash.indexOf("?", pathStart);
+  if (qIdx === -1) return { pathname: noHash.slice(pathStart), query: "" };
+  return { pathname: noHash.slice(pathStart, qIdx), query: noHash.slice(qIdx + 1) };
 }
 
 function getQueryParam(query: string, key: string): string | null {
@@ -495,6 +526,7 @@ export async function _handleFetch(
       code: "BAD_REQUEST",
       message: "Batching is not enabled on the server",
     });
+    opts.onError?.({ error: err, type: "unknown", path: undefined, input: undefined, ctx: undefined, req });
     const formatted = formatJsonRpcError(err, undefined, isDev);
     return buildJsonResponse(formatted.payload, formatted.httpStatus, null);
   }
@@ -507,6 +539,7 @@ export async function _handleFetch(
         code: "UNSUPPORTED_MEDIA_TYPE",
         message: "Missing content-type header",
       });
+      opts.onError?.({ error: err, type: "unknown", path: undefined, input: undefined, ctx: undefined, req });
       const formatted = formatJsonRpcError(err, undefined, isDev);
       return buildJsonResponse(formatted.payload, formatted.httpStatus, null);
     }
@@ -514,8 +547,9 @@ export async function _handleFetch(
     if (!lowerCt.includes("application/json")) {
       const err = new _TRPCError({
         code: "UNSUPPORTED_MEDIA_TYPE",
-        message: `Unsupported content-type "${ct}"`,
+        message: `Unsupported content-type "${ct}`,
       });
+      opts.onError?.({ error: err, type: "unknown", path: undefined, input: undefined, ctx: undefined, req });
       const formatted = formatJsonRpcError(err, undefined, isDev);
       return buildJsonResponse(formatted.payload, formatted.httpStatus, null);
     }
@@ -596,7 +630,7 @@ export async function _handleFetch(
       const tErr = _toTRPCError(err);
       opts.onError?.({
         error: tErr,
-        type: method === "GET" ? "query" : "mutation",
+        type: tErr._procType ?? (method === "GET" ? "query" : method === "POST" ? "mutation" : "unknown"),
         path: procPath,
         input: parsedBodySnapshot,
         ctx,
@@ -613,10 +647,17 @@ export async function _handleFetch(
     paths.map(async (procPath, idx) => {
       const getCallInput = async (): Promise<unknown> => {
         const container = await loadParsedContainer();
-        if (container !== null && typeof container === "object") {
-          return (container as Record<string, unknown>)[String(idx)];
+        if (container === undefined) return undefined;
+        if (container === null || typeof container !== "object" || Array.isArray(container)) {
+          throw new _TRPCError({
+            code: "BAD_REQUEST",
+            message: '"input" needs to be an object when doing a batch call',
+          });
         }
-        return undefined;
+        const key = String(idx);
+        return Object.hasOwn(container, key)
+          ? (container as Record<string, unknown>)[key]
+          : undefined;
       };
       try {
         const data = await dispatch(procPath, ctx, getCallInput, method);
@@ -626,7 +667,7 @@ export async function _handleFetch(
         if (tErr._allow && !allowHeader) allowHeader = tErr._allow;
         opts.onError?.({
           error: tErr,
-          type: method === "GET" ? "query" : "mutation",
+          type: tErr._procType ?? (method === "GET" ? "query" : method === "POST" ? "mutation" : "unknown"),
           path: procPath,
           input: undefined,
           ctx,
@@ -647,27 +688,41 @@ export async function _handleFetch(
   return buildJsonResponse(payloads, finalStatus, resHeaders, allowHeader);
 }
 
+function makeRawCallerThunk(rawInput: unknown): () => Promise<unknown> {
+  return () => Promise.resolve(rawInput);
+}
+
 export function _makeCallerFactory(
   dispatch: TrpcDispatchFn,
   pathList: ReadonlyArray<ReadonlyArray<string>>,
 ): (ctx: unknown) => Record<string, unknown> {
   return (ctx: unknown) => {
-    const root: Record<string, unknown> = {};
+    // Use null-prototype objects so router keys like "constructor"/"toString"/"__proto__" never pollute/collide
+    const root: Record<string, unknown> = Object.create(null);
     for (const segs of pathList) {
       let cur = root;
       for (let i = 0; i < segs.length - 1; i++) {
         const key = segs[i]!;
-        let next = cur[key];
+        let next = Object.hasOwn(cur, key) ? cur[key] : undefined;
         if (next === undefined || typeof next !== "object" || next === null) {
-          next = {};
-          cur[key] = next;
+          next = Object.create(null);
+          Object.defineProperty(cur, key, {
+            value: next,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
         }
         cur = next as Record<string, unknown>;
       }
       const leaf = segs[segs.length - 1]!;
       const fullPath = segs.join(".");
-      cur[leaf] = (rawInput?: unknown) =>
-        dispatch(fullPath, ctx, () => Promise.resolve(rawInput), null);
+      Object.defineProperty(cur, leaf, {
+        value: (rawInput?: unknown) => dispatch(fullPath, ctx, makeRawCallerThunk(rawInput), null),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return root;
   };

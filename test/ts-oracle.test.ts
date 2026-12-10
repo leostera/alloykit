@@ -524,6 +524,20 @@ export function handle(method: string, id: string) {
         }
         return sum;
       }
+
+      // 8. Object.fromEntries([["__proto__", ...]]) MUST define own data property, NOT mutate [[Prototype]]!
+      export function fromEntriesProto(pairs: Array<[string, { polluted: number }]>) {
+        const obj = Object.fromEntries(pairs.map(([k, v]) => [k, v]));
+        return {
+          hasOwnProto: Object.prototype.hasOwnProperty.call(obj, "__proto__"),
+          pollutedProp: (obj as any).polluted ?? null,
+        };
+      }
+
+      // 9. Array.prototype.join(sep) when sep === undefined MUST default to "," (not "undefined")!
+      export function joinMaybeSep(xs: number[], sep?: string): string {
+        return xs.map((x) => x * 2).join(sep);
+      }
     `;
 
     const pair = await buildTsPair(src);
@@ -535,6 +549,11 @@ export function handle(method: string, id: string) {
       expect(pair.compiledMod.lexicalHygiene()).toBe(15);
       expect(pair.compiledMod.sparseMapJoin()).toBe("A,,B");
       expect(pair.compiledMod.labelledForOf([-1, 1, 2, 3, 4])).toBe(7);
+      const protoArg: Array<[string, { polluted: number }]> = [["__proto__", { polluted: 42 }]];
+      expect(pair.compiledMod.fromEntriesProto(protoArg)).toEqual(pair.nativeMod.fromEntriesProto(protoArg));
+      expect(pair.compiledMod.fromEntriesProto(protoArg)).toEqual({ hasOwnProto: true, pollutedProp: null });
+      expect(pair.compiledMod.joinMaybeSep([1, 2, 3], undefined)).toBe("2,4,6");
+      expect(pair.compiledMod.joinMaybeSep([1, 2, 3], "-")).toBe("2-4-6");
     } finally {
       await pair.cleanup();
     }

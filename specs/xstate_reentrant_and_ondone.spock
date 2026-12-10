@@ -1,0 +1,154 @@
+// Soundness of @alloykit/xstate re-entrant send() FIFO queue, single-shot nested
+// onDone delivery, and top-level final state completion exit ordering.
+//
+// Proves:
+//   1. Re-entrant `actor.send(B)` from inside subscriber 1 during delivery of A
+//      is queued in FIFO order so subscriber 2 sees A BEFORE either subscriber sees B.
+//   2. Nested final `onDone` fires ONLY when the final state was just entered
+//      (`__entered === 1`), never re-firing on a later unrelated event.
+//   3. Reaching a top-level `type: "final"` state computes `output` first and
+//      then runs `exit` on the final state and root bottom-up.
+//
+// Code: packages/alloykit-xstate/src/runtime.ts (_XActor.send, _drainQueue),
+//       packages/alloykit-xstate/src/codegen.ts (__ak_m*_drain __entered, emitFinalCompletionStmts).
+
+const QUEUE_REENTRANT_SEND: Bool;
+const ONDONE_REQUIRES_ENTRY: Bool;
+const RUN_FINAL_EXIT_AFTER_OUTPUT: Bool;
+
+type Scenario = | ReentrantSub | GuardedOnDone | TopLevelFinal
+type Phase = | Start | Step1 | Done
+
+struct State {
+    scen: Scenario,
+    phase: Phase,
+    sub_order_broken: Bool,
+    ondone_refired: Bool,
+    output_val: Int,
+    final_ctx_val: Int,
+    final_exit_ran: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any sc: Scenario {
+            State {
+                scen: sc,
+                phase: Start,
+                sub_order_broken: false,
+                ondone_refired: false,
+                output_val: 0,
+                final_ctx_val: 0,
+                final_exit_ran: false,
+            }
+        }
+    }
+
+    action step_reentrant_a(self) -> State {
+        require self.phase == Start && self.scen == ReentrantSub;
+        if QUEUE_REENTRANT_SEND {
+            // Sub1 sees s1 & enqueues B -> Sub2 sees s1 -> queue runs B -> Sub1, Sub2 see s2
+            Self { ..self, phase: Done, sub_order_broken: false }
+        } else {
+            // Bug: synchronous re-entrant send delivers s2 to Sub2 before s1!
+            Self { ..self, phase: Done, sub_order_broken: true }
+        }
+    }
+
+    action step_ondone_enter(self) -> State {
+        require self.phase == Start && self.scen == GuardedOnDone;
+        // Enters nested final with guard=false; stays in nested final.
+        Self { ..self, phase: Step1 }
+    }
+
+    action step_ondone_later_event(self) -> State {
+        require self.phase == Step1 && self.scen == GuardedOnDone;
+        // Later unrelated event flips guard=true without re-entering nested final.
+        if ONDONE_REQUIRES_ENTRY {
+            Self { ..self, phase: Done, ondone_refired: false }
+        } else {
+            // Bug: drain re-checks onDone without __entered flag!
+            Self { ..self, phase: Done, ondone_refired: true }
+        }
+    }
+
+    action step_top_final(self) -> State {
+        require self.phase == Start && self.scen == TopLevelFinal;
+        if RUN_FINAL_EXIT_AFTER_OUTPUT {
+            // entry (+10 => 11) -> output=11 -> final+root exit (+100 => 111)
+            Self { ..self, phase: Done, output_val: 11, final_ctx_val: 111, final_exit_ran: true }
+        } else {
+            // Bug: skips exit actions on top-level final completion!
+            Self { ..self, phase: Done, output_val: 11, final_ctx_val: 11, final_exit_ran: false }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.step_reentrant_a(),
+            self.step_ondone_enter(),
+            self.step_ondone_later_event(),
+            self.step_top_final(),
+        }
+    }
+
+    fn fifo_reentrant_subscribers(self) -> Bool {
+        !self.sub_order_broken
+    }
+
+    fn ondone_fires_only_on_entry(self) -> Bool {
+        !self.ondone_refired
+    }
+
+    fn top_final_runs_exit_after_output(self) -> Bool {
+        !(self.phase == Done && self.scen == TopLevelFinal)
+            || (self.output_val == 11 && self.final_ctx_val == 111 && self.final_exit_ran)
+    }
+}
+
+model fixed {
+    const QUEUE_REENTRANT_SEND = true;
+    const ONDONE_REQUIRES_ENTRY = true;
+    const RUN_FINAL_EXIT_AFTER_OUTPUT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::fifo_reentrant_subscribers,
+        State::ondone_fires_only_on_entry,
+        State::top_final_runs_exit_after_output,
+    ];
+    deadlock = false;
+}
+
+model sync_reentrant_send_bug {
+    const QUEUE_REENTRANT_SEND = false;
+    const ONDONE_REQUIRES_ENTRY = true;
+    const RUN_FINAL_EXIT_AFTER_OUTPUT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::fifo_reentrant_subscribers];
+    deadlock = false;
+    expect = invariant;
+}
+
+model refire_ondone_on_unrelated_event_bug {
+    const QUEUE_REENTRANT_SEND = true;
+    const ONDONE_REQUIRES_ENTRY = false;
+    const RUN_FINAL_EXIT_AFTER_OUTPUT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::ondone_fires_only_on_entry];
+    deadlock = false;
+    expect = invariant;
+}
+
+model skip_final_exit_bug {
+    const QUEUE_REENTRANT_SEND = true;
+    const ONDONE_REQUIRES_ENTRY = true;
+    const RUN_FINAL_EXIT_AFTER_OUTPUT = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::top_final_runs_exit_after_output];
+    deadlock = false;
+    expect = invariant;
+}

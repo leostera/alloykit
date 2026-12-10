@@ -1,0 +1,152 @@
+// Soundness of lexical shadowing & Drizzle v0.36+ constructor forms in @alloykit/drizzle:
+//   1. Enclosing lexical shadowing: when `const db = drizzle(client)` is declared inside
+//      a function or nested block whose parameters/outer bindings shadow a top-level table
+//      or filter operator (`function f(users, eq)`), `visitScope` MUST inherit `initialShadowed`
+//      so shadowed identifiers are NEVER miscompiled as top-level Drizzle tables/operators.
+//   2. Constructor forms: `drizzle(":memory:")` (string URL) or `drizzle({ connection })`
+//      or `drizzle(client, { logger: true })` MUST fall back instead of passing a non-client
+//      value to `db.prepare()`.
+//   3. Shorthand `{ client }` preservation on partial fallback: rewriting `drizzle({ client })`
+//      when `db` stays alive MUST emit `{ client: __ak_dr_c0 }` (not `{ __ak_dr_c0 }`).
+//
+// Code: packages/alloykit-drizzle/src/analyze.ts (initialShadowed, extractDrizzleClientExpr),
+//       packages/alloykit-drizzle/src/transform.ts (isShorthandClient guard).
+
+const INHERIT_ENCLOSING_SHADOWS: Bool;
+const VALIDATE_CTOR_SHAPE: Bool;
+const PRESERVE_SHORTHAND_CLIENT_KEY: Bool;
+
+type ScopeKind = | CleanScope | ShadowedTableParam
+type CtorKind = | DirectClient | ShorthandObjClient | UrlStringCtor
+type Phase = | Start | Analyzed | Emitted
+
+struct State {
+    scope: ScopeKind,
+    ctor: CtorKind,
+    phase: Phase,
+    compiled: Bool,
+    miscompiled_shadow: Bool,
+    runtime_ctor_crash: Bool,
+    corrupted_shorthand_key: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any sc: ScopeKind {
+            any ct: CtorKind {
+                State {
+                    scope: sc,
+                    ctor: ct,
+                    phase: Start,
+                    compiled: false,
+                    miscompiled_shadow: false,
+                    runtime_ctor_crash: false,
+                    corrupted_shorthand_key: false,
+                }
+            }
+        }
+    }
+
+    action analyze_ctor_and_scope(self) -> State {
+        require self.phase == Start;
+        let ctor_ok = self.ctor != UrlStringCtor || !VALIDATE_CTOR_SHAPE;
+        let scope_ok = self.scope == CleanScope || !INHERIT_ENCLOSING_SHADOWS;
+        if ctor_ok && scope_ok {
+            Self {
+                ..self,
+                phase: Analyzed,
+                compiled: true,
+                miscompiled_shadow: self.scope == ShadowedTableParam,
+                runtime_ctor_crash: self.ctor == UrlStringCtor,
+            }
+        } else {
+            Self {
+                ..self,
+                phase: Analyzed,
+                compiled: false,
+            }
+        }
+    }
+
+    action emit_partial_fallback(self) -> State {
+        require self.phase == Analyzed;
+        let bad_key = self.compiled && self.ctor == ShorthandObjClient && !PRESERVE_SHORTHAND_CLIENT_KEY;
+        Self {
+            ..self,
+            phase: Emitted,
+            corrupted_shorthand_key: bad_key,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.analyze_ctor_and_scope(),
+            self.emit_partial_fallback(),
+        }
+    }
+
+    fn never_miscompile_shadowed_table(self) -> Bool {
+        !self.miscompiled_shadow
+    }
+
+    fn never_crash_on_url_ctor(self) -> Bool {
+        !self.runtime_ctor_crash
+    }
+
+    fn never_corrupt_shorthand_client_key(self) -> Bool {
+        !self.corrupted_shorthand_key
+    }
+
+    fn clean_client_ctors_compile(self) -> Bool {
+        let valid = self.scope == CleanScope && self.ctor != UrlStringCtor;
+        !(self.phase == Emitted && valid) || self.compiled
+    }
+}
+
+model fixed {
+    const INHERIT_ENCLOSING_SHADOWS = true;
+    const VALIDATE_CTOR_SHAPE = true;
+    const PRESERVE_SHORTHAND_CLIENT_KEY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_miscompile_shadowed_table,
+        State::never_crash_on_url_ctor,
+        State::never_corrupt_shorthand_client_key,
+        State::clean_client_ctors_compile,
+    ];
+    deadlock = false;
+}
+
+model missing_enclosing_shadow_bug {
+    const INHERIT_ENCLOSING_SHADOWS = false;
+    const VALIDATE_CTOR_SHAPE = true;
+    const PRESERVE_SHORTHAND_CLIENT_KEY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_miscompile_shadowed_table];
+    deadlock = false;
+    expect = invariant;
+}
+
+model raw_string_ctor_crash_bug {
+    const INHERIT_ENCLOSING_SHADOWS = true;
+    const VALIDATE_CTOR_SHAPE = false;
+    const PRESERVE_SHORTHAND_CLIENT_KEY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_crash_on_url_ctor];
+    deadlock = false;
+    expect = invariant;
+}
+
+model shorthand_client_key_corruption_bug {
+    const INHERIT_ENCLOSING_SHADOWS = true;
+    const VALIDATE_CTOR_SHAPE = true;
+    const PRESERVE_SHORTHAND_CLIENT_KEY = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_corrupt_shorthand_client_key];
+    deadlock = false;
+    expect = invariant;
+}

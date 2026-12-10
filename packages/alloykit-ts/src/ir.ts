@@ -193,8 +193,10 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number): string {
     }
 
     case "join": {
+      const sepRaw = `__ak_sr${id}`;
       const sepVar = `__ak_sep${id}`;
-      prologue.push(`const ${sepVar} = ${ir.terminal.sepExpr};`);
+      prologue.push(`const ${sepRaw} = ${ir.terminal.sepExpr};`);
+      prologue.push(`const ${sepVar} = ${sepRaw} === undefined ? "," : String(${sepRaw});`);
       prologue.push(`let ${outVar} = "";`);
       prologue.push(`let ${firstVar} = true;`);
       leafEmitter = (v) => [
@@ -268,13 +270,19 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number): string {
 
     case "toObject": {
       const t = ir.terminal;
+      const pk = `__ak_ok${id}`;
+      const pv = `__ak_ov${id}`;
       prologue.push(`const ${outVar} = {};`);
       if (t.keyExpr !== undefined && t.valExpr !== undefined) {
         leafEmitter = (v) => [
-          `${outVar}[${t.keyExpr!.replaceAll("__AK_PAIR_ITEM__", v)}] = ${t.valExpr!.replaceAll("__AK_PAIR_ITEM__", v)};`,
+          `const ${pk} = ${t.keyExpr!.replaceAll("__AK_PAIR_ITEM__", v)}, ${pv} = ${t.valExpr!.replaceAll("__AK_PAIR_ITEM__", v)};`,
+          `if (${pk} === "__proto__") Object.defineProperty(${outVar}, "__proto__", { value: ${pv}, enumerable: true, writable: true, configurable: true }); else ${outVar}[${pk}] = ${pv};`,
         ];
       } else {
-        leafEmitter = (v) => [`${outVar}[${v}[0]] = ${v}[1];`];
+        leafEmitter = (v) => [
+          `const ${pk} = ${v}[0], ${pv} = ${v}[1];`,
+          `if (${pk} === "__proto__") Object.defineProperty(${outVar}, "__proto__", { value: ${pv}, enumerable: true, writable: true, configurable: true }); else ${outVar}[${pk}] = ${pv};`,
+        ];
       }
       epilogue.push(`return ${outVar};`);
       break;
@@ -435,18 +443,22 @@ export function emitFusedObjectEntries(ir: ObjectEntriesFusionIR, id: number): s
       prologue = `let ${outVar} = 0;`;
       leaf = `${outVar}++;`;
       break;
-    case "toObject":
+    case "toObject": {
+      const pk = `__ak_eok${id}`;
+      const pv = `__ak_eov${id}`;
       prologue = `const ${outVar} = {};`;
+      const setProp = `if (${pk} === "__proto__") Object.defineProperty(${outVar}, "__proto__", { value: ${pv}, enumerable: true, writable: true, configurable: true }); else ${outVar}[${pk}] = ${pv};`;
       if (ir.terminal.keyExpr !== undefined && ir.terminal.valExpr !== undefined) {
         const ke = ir.terminal.keyExpr.replaceAll("__AK_EK__", keyVar).replaceAll("__AK_EV__", valVar);
         const ve = ir.terminal.valExpr.replaceAll("__AK_EK__", keyVar).replaceAll("__AK_EV__", valVar);
-        leaf = `${outVar}[${ke}] = ${ve};`;
+        leaf = `const ${pk} = ${ke}, ${pv} = ${ve}; ${setProp}`;
       } else if (isTupleDirect) {
-        leaf = `${outVar}[${keyVar}] = ${valVar};`;
+        leaf = `const ${pk} = ${keyVar}, ${pv} = ${valVar}; ${setProp}`;
       } else {
-        leaf = `${outVar}[${curExpr}[0]] = ${curExpr}[1];`;
+        leaf = `const ${pk} = ${curExpr}[0], ${pv} = ${curExpr}[1]; ${setProp}`;
       }
       break;
+    }
     case "toMap":
       prologue = `const ${outVar} = new Map();`;
       if (ir.terminal.keyExpr !== undefined && ir.terminal.valExpr !== undefined) {

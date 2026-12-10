@@ -1,0 +1,171 @@
+// Soundness of @alloykit/xstate module escape analysis, lexical scope disambiguation,
+// dynamic callable invocation, and context factory actor-API validation.
+//
+// Proves:
+//   1. Exported machines (`export const m`), `let` machines, or machines passed to
+//      non-`createActor` callees fall back so native XState callers never receive
+//      an internal `_XMachineDesc`.
+//   2. Same-named machine variables across distinct lexical scopes (one compiled,
+//      one native fallback) bind each `createActor(m)` to its exact lexical target.
+//   3. Function identifiers in `assign({ k: fn })`, `context: fn`, `output: fn`,
+//      and `params: fn` are checked dynamically (`typeof v === "function"`) and invoked.
+//   4. `context: ({ spawn }) => ...` falls back safely rather than calling `undefined`.
+//
+// Code: packages/alloykit-xstate/src/analyze.ts (checkMachineEscape, findNearestDecl,
+//       isDefinitelyNonCallable, parseFnExpr on context factory),
+//       packages/alloykit-xstate/src/codegen.ts (dynamic typeof guards).
+
+const CHECK_MACHINE_ESCAPE: Bool;
+const LEXICAL_ACTOR_BINDING: Bool;
+const DYNAMIC_CALLABLE_CHECK: Bool;
+const VALIDATE_CONTEXT_FACTORY: Bool;
+
+type Case =
+    | ExportedMachine
+    | ShadowedSameNameFallback
+    | AssignFnIdentifier
+    | ContextSpawnFactory
+
+type Phase = | Start | Done
+
+struct State {
+    kind: Case,
+    phase: Phase,
+    abi_mismatch: Bool,
+    uncalled_fn_bug: Bool,
+    spawn_crash: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any k: Case {
+            State {
+                kind: k,
+                phase: Start,
+                abi_mismatch: false,
+                uncalled_fn_bug: false,
+                spawn_crash: false,
+            }
+        }
+    }
+
+    action run_exported(self) -> State {
+        require self.phase == Start && self.kind == ExportedMachine;
+        if CHECK_MACHINE_ESCAPE {
+            Self { ..self, phase: Done, abi_mismatch: false }
+        } else {
+            Self { ..self, phase: Done, abi_mismatch: true }
+        }
+    }
+
+    action run_shadowed(self) -> State {
+        require self.phase == Start && self.kind == ShadowedSameNameFallback;
+        if LEXICAL_ACTOR_BINDING {
+            Self { ..self, phase: Done, abi_mismatch: false }
+        } else {
+            Self { ..self, phase: Done, abi_mismatch: true }
+        }
+    }
+
+    action run_assign_fn_id(self) -> State {
+        require self.phase == Start && self.kind == AssignFnIdentifier;
+        if DYNAMIC_CALLABLE_CHECK {
+            Self { ..self, phase: Done, uncalled_fn_bug: false }
+        } else {
+            Self { ..self, phase: Done, uncalled_fn_bug: true }
+        }
+    }
+
+    action run_context_spawn(self) -> State {
+        require self.phase == Start && self.kind == ContextSpawnFactory;
+        if VALIDATE_CONTEXT_FACTORY {
+            Self { ..self, phase: Done, spawn_crash: false }
+        } else {
+            Self { ..self, phase: Done, spawn_crash: true }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.run_exported(),
+            self.run_shadowed(),
+            self.run_assign_fn_id(),
+            self.run_context_spawn(),
+        }
+    }
+
+    fn no_machine_actor_abi_mismatch(self) -> Bool {
+        !self.abi_mismatch
+    }
+
+    fn dynamic_callable_invoked(self) -> Bool {
+        !self.uncalled_fn_bug
+    }
+
+    fn context_spawn_never_crashes(self) -> Bool {
+        !self.spawn_crash
+    }
+}
+
+model fixed {
+    const CHECK_MACHINE_ESCAPE = true;
+    const LEXICAL_ACTOR_BINDING = true;
+    const DYNAMIC_CALLABLE_CHECK = true;
+    const VALIDATE_CONTEXT_FACTORY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_machine_actor_abi_mismatch,
+        State::dynamic_callable_invoked,
+        State::context_spawn_never_crashes,
+    ];
+    deadlock = false;
+}
+
+model compile_exported_machine_bug {
+    const CHECK_MACHINE_ESCAPE = false;
+    const LEXICAL_ACTOR_BINDING = true;
+    const DYNAMIC_CALLABLE_CHECK = true;
+    const VALIDATE_CONTEXT_FACTORY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_machine_actor_abi_mismatch];
+    deadlock = false;
+    expect = invariant;
+}
+
+model shadowed_same_name_mismatch_bug {
+    const CHECK_MACHINE_ESCAPE = true;
+    const LEXICAL_ACTOR_BINDING = false;
+    const DYNAMIC_CALLABLE_CHECK = true;
+    const VALIDATE_CONTEXT_FACTORY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_machine_actor_abi_mismatch];
+    deadlock = false;
+    expect = invariant;
+}
+
+model store_assign_fn_uncalled_bug {
+    const CHECK_MACHINE_ESCAPE = true;
+    const LEXICAL_ACTOR_BINDING = true;
+    const DYNAMIC_CALLABLE_CHECK = false;
+    const VALIDATE_CONTEXT_FACTORY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::dynamic_callable_invoked];
+    deadlock = false;
+    expect = invariant;
+}
+
+model missing_context_spawn_guard_bug {
+    const CHECK_MACHINE_ESCAPE = true;
+    const LEXICAL_ACTOR_BINDING = true;
+    const DYNAMIC_CALLABLE_CHECK = true;
+    const VALIDATE_CONTEXT_FACTORY = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::context_spawn_never_crashes];
+    deadlock = false;
+    expect = invariant;
+}

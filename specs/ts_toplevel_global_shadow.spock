@@ -1,0 +1,105 @@
+// Soundness of top-level global builtin shadowing in @alloykit/ts.
+//
+// Models two real soundness bugs caught by Formal Audit #2 of
+// `packages/alloykit-ts/src/transform.ts` (`visit(sf, new Set(), constEnv)`):
+//   1. `empty_toplevel_shadow_bug`: because `SourceFile` top-level declarations
+//      (`const URL = ...`, `const Math = ...`, `const JSON = ...`, `const TextEncoder = ...`,
+//      `const parseInt = ...`, `const encodeURIComponent = ...`, `import { URL } from "node:url"`)
+//      are NOT recorded in `globalShadowed`, static folding bypasses the local shadowing binding!
+//   2. `shadowed_output_ctor_bug`: emitting `new Uint8Array([...bytes])` for
+//      `new TextEncoder().encode("hi")` when `const Uint8Array = ...` is declared at top level
+//      captures the user's `Uint8Array` instead of the intrinsic!
+
+const TRACK_TOPLEVEL_GLOBAL_SHADOW: Bool;
+const CHECK_EMITTED_CTOR_SHADOW: Bool;
+
+type ModuleCase =
+    | UnshadowedGlobal
+    | TopLevelShadowedCallee
+    | TopLevelShadowedOutputCtor
+
+type Phase = | Start | Done
+
+struct State {
+    kind: ModuleCase,
+    phase: Phase,
+    folded: Bool,
+    captured_or_bypassed: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any k: ModuleCase {
+            State {
+                kind: k,
+                phase: Start,
+                folded: false,
+                captured_or_bypassed: false,
+            }
+        }
+    }
+
+    action fold_builtin(self) -> State {
+        require self.phase == Start;
+        if self.kind == UnshadowedGlobal {
+            Self { ..self, phase: Done, folded: true }
+        } else if self.kind == TopLevelShadowedCallee {
+            if TRACK_TOPLEVEL_GLOBAL_SHADOW {
+                Self { ..self, phase: Done, folded: false }
+            } else {
+                Self { ..self, phase: Done, folded: true, captured_or_bypassed: true }
+            }
+        } else {
+            // TopLevelShadowedOutputCtor (e.g. `const Uint8Array = ...` at top level)
+            if TRACK_TOPLEVEL_GLOBAL_SHADOW && CHECK_EMITTED_CTOR_SHADOW {
+                Self { ..self, phase: Done, folded: false }
+            } else {
+                Self { ..self, phase: Done, folded: true, captured_or_bypassed: true }
+            }
+        }
+    }
+
+    action next(self) -> State {
+        self.fold_builtin()
+    }
+
+    fn respects_toplevel_global_shadowing(self) -> Bool {
+        !self.captured_or_bypassed
+    }
+
+    fn folds_unshadowed_globals(self) -> Bool {
+        !(self.phase == Done && self.kind == UnshadowedGlobal) || self.folded
+    }
+}
+
+model fixed {
+    const TRACK_TOPLEVEL_GLOBAL_SHADOW = true;
+    const CHECK_EMITTED_CTOR_SHADOW = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::respects_toplevel_global_shadowing,
+        State::folds_unshadowed_globals,
+    ];
+    deadlock = false;
+}
+
+model empty_toplevel_shadow_bug {
+    const TRACK_TOPLEVEL_GLOBAL_SHADOW = false;
+    const CHECK_EMITTED_CTOR_SHADOW = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::respects_toplevel_global_shadowing];
+    deadlock = false;
+    expect = invariant;
+}
+
+model shadowed_output_ctor_bug {
+    const TRACK_TOPLEVEL_GLOBAL_SHADOW = true;
+    const CHECK_EMITTED_CTOR_SHADOW = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::respects_toplevel_global_shadowing];
+    deadlock = false;
+    expect = invariant;
+}

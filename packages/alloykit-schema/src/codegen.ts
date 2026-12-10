@@ -1330,7 +1330,7 @@ class SchemaCodeEmitter {
       for (const prop of node.properties) {
         const keyLit = jsString(prop.key);
         lines.push(
-          `    if (Object.hasOwn(v, ${keyLit}) && !Object.hasOwn(_o, ${keyLit})) { ${jsPropAssign("_o", prop.key, jsPropAccess("v", prop.key))} }`,
+          `    if (Object.hasOwn(v, ${keyLit}) && !Object.hasOwn(_o, ${keyLit})) { const _d = Object.getOwnPropertyDescriptor(v, ${keyLit}); if (_d) Object.defineProperty(_o, ${keyLit}, _d); }`,
         );
       }
       lines.push(`  }`);

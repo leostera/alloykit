@@ -21,6 +21,7 @@ import {
   type DrizzleDriver,
   type DrizzleQueryIR,
   type InsertRowIR,
+  type InsertValueIR,
   type JoinIR,
   type OrderByItemIR,
   type ParamExprIR,
@@ -128,7 +129,9 @@ export function collectDrizzleImports(
     // Normalize custom test specifiers ending with a known drizzle-orm subpath
     const normSpec = normalizeDrizzleSubpath(b.moduleSpecifier);
 
-    const driverInfo = DRIVER_SPECIFIER_MAP[normSpec];
+    const driverInfo = Object.hasOwn(DRIVER_SPECIFIER_MAP, normSpec)
+      ? DRIVER_SPECIFIER_MAP[normSpec]
+      : undefined;
     if (driverInfo && b.importedName === "drizzle") {
       drizzleFns.set(localName, driverInfo);
       continue;
@@ -186,6 +189,10 @@ function unwrapParens(expr: ts.Expression): ts.Expression {
 function getPropertyKeyName(name: ts.PropertyName): string | null {
   if (ts.isIdentifier(name)) return name.text;
   if (ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) return name.text;
+  if (ts.isComputedPropertyName(name)) {
+    const inner = unwrapParens(name.expression);
+    if (ts.isStringLiteral(inner) || ts.isNoSubstitutionTemplateLiteral(inner)) return inner.text;
+  }
   return null;
 }
 
@@ -239,6 +246,7 @@ function analyzeColumnBuilder(
   let hasStaticDefault = false;
   let staticDefaultJs: string | undefined;
   let hasDynamicDefault = false;
+  let hasOnUpdate = false;
 
   // Unwrap chained modifiers like .primaryKey().notNull().default("x").$type<...>()
   while (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
@@ -259,12 +267,13 @@ function analyzeColumnBuilder(
     } else if (
       method === "$default" ||
       method === "$defaultFn" ||
-      method === "$onUpdate" ||
-      method === "$onUpdateFn" ||
       method === "defaultNow" ||
       method === "defaultRandom"
     ) {
       hasDynamicDefault = true;
+    } else if (method === "$onUpdate" || method === "$onUpdateFn") {
+      hasDynamicDefault = true;
+      hasOnUpdate = true;
     } else if (method === "unique" || method === "references" || method === "$type") {
       // DDL / type-only modifiers; do not alter runtime SQL query semantics
     } else {
@@ -299,12 +308,23 @@ function analyzeColumnBuilder(
       if (mode === "boolean") codec = "sqlite_boolean";
       else if (mode === "timestamp") codec = "sqlite_timestamp";
       else if (mode === "timestamp_ms") codec = "sqlite_timestamp_ms";
+      else if (mode !== null && mode !== "number") return null;
     } else if (colInfo.canonical === "text") {
       if (mode === "json") codec = "json";
+      else if (mode !== null && mode !== "text") return null;
+    } else if (colInfo.canonical === "blob") {
+      if (mode !== null && mode !== "buffer") return null;
     }
   } else {
+    const mode = optsArg ? extractStringOption(optsArg, "mode") : null;
     if (colInfo.canonical === "json" || colInfo.canonical === "jsonb") {
       codec = "json";
+    } else if (colInfo.canonical === "timestamp") {
+      if (mode === null || mode === "date") codec = "pg_timestamp";
+      else if (mode === "string") codec = "identity";
+      else return null;
+    } else if (colInfo.canonical === "bigint") {
+      if (mode === "bigint") return null;
     }
   }
 
@@ -317,6 +337,7 @@ function analyzeColumnBuilder(
     hasStaticDefault,
     ...(staticDefaultJs !== undefined ? { staticDefaultJs } : {}),
     hasDynamicDefault,
+    hasOnUpdate,
   };
 }
 
@@ -398,6 +419,7 @@ export interface AnalyzedDbBinding {
   readonly drizzleCall: ts.CallExpression;
   readonly clientExpr: ts.Expression;
   readonly scopeNode: ts.Node;
+  readonly initialShadowed: ReadonlySet<string>;
   readonly isTopLevel: boolean;
   readonly isExported: boolean;
   readonly canEliminateDrizzleCall: boolean;
@@ -435,6 +457,48 @@ function isSimpleDrizzleOptions(arg: ts.Expression): boolean {
     if (key !== "schema") return false;
   }
   return true;
+}
+
+/**
+ * Extract the raw driver client expression from `drizzle(...)`:
+ *   - `drizzle(client)` or `drizzle(client, { schema })` -> `client`
+ *   - `drizzle({ client })` or `drizzle({ client, schema })` -> `client`
+ *   - Rejects string URLs/paths (`drizzle(":memory:")`), `{ connection: ... }`,
+ *     or config objects with `logger`, `cache`, `casing`, or spreads.
+ */
+function extractDrizzleClientExpr(init: ts.CallExpression): ts.Expression | null {
+  if (init.arguments.length < 1 || init.arguments.length > 2) return null;
+  const first = unwrapParens(init.arguments[0]!);
+
+  if (
+    ts.isStringLiteral(first) ||
+    ts.isNoSubstitutionTemplateLiteral(first) ||
+    ts.isTemplateExpression(first)
+  ) {
+    return null;
+  }
+
+  if (ts.isObjectLiteralExpression(first)) {
+    if (init.arguments.length !== 1) return null;
+    let clientExpr: ts.Expression | null = null;
+    for (const prop of first.properties) {
+      if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) return null;
+      const key = ts.isPropertyAssignment(prop) ? getPropertyKeyName(prop.name) : prop.name.text;
+      if (key === "client") {
+        clientExpr = ts.isPropertyAssignment(prop) ? prop.initializer : prop.name;
+      } else if (key === "schema") {
+        // schema-only option does not alter SQL builder output
+      } else {
+        return null;
+      }
+    }
+    return clientExpr;
+  }
+
+  if (init.arguments.length === 2 && !isSimpleDrizzleOptions(init.arguments[1]!)) {
+    return null;
+  }
+  return init.arguments[0]!;
 }
 
 function findEnclosingScope(node: ts.Node): ts.Node {
@@ -499,6 +563,14 @@ function resolveColumnRef(
   return { tableSqlName: table.sqlName, tableVarName: table.varName, col };
 }
 
+function safeExprSlice(expr: ts.Expression, sf: ts.SourceFile, source: string): string {
+  const raw = source.slice(expr.getStart(sf), expr.getEnd());
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+    return `(${raw})`;
+  }
+  return raw;
+}
+
 function parseParamExpr(
   expr: ts.Expression,
   codec: ColumnCodec,
@@ -512,7 +584,7 @@ function parseParamExpr(
   if (unsafe) {
     throw new AlloyDrizzleUnsupportedError(`Dynamic or unsafe expression in parameter: ${unsafe}`);
   }
-  return { exprJs: source.slice(expr.getStart(sf), expr.getEnd()), codec };
+  return { exprJs: safeExprSlice(expr, sf, source), codec };
 }
 
 function parseWhereExpr(
@@ -537,7 +609,7 @@ function parseWhereExpr(
     throw new AlloyDrizzleUnsupportedError(`Unsupported WHERE operator: ${fnName}`);
   }
 
-  const binOp = BINARY_OP_MAP[canonical];
+  const binOp = Object.hasOwn(BINARY_OP_MAP, canonical) ? BINARY_OP_MAP[canonical] : undefined;
   if (binOp) {
     if (n.arguments.length !== 2) {
       throw new AlloyDrizzleUnsupportedError(`${canonical}() requires 2 arguments`);
@@ -630,12 +702,28 @@ function parseWhereExpr(
   throw new AlloyDrizzleUnsupportedError(`Unsupported WHERE operator: ${canonical}`);
 }
 
+function allLeavesNullable(
+  nodes: ReadonlyArray<ProjectionNodeIR>,
+  nullableTables: ReadonlySet<string>,
+): boolean {
+  if (nodes.length === 0) return false;
+  for (const n of nodes) {
+    if (n.kind === "column") {
+      if (!nullableTables.has(n.colRef.tableVarName)) return false;
+    } else if (!allLeavesNullable(n.fields, nullableTables)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function parseProjectionObject(
   obj: ts.ObjectLiteralExpression,
   expectedDialect: DrizzleDialect,
   tables: ReadonlyMap<string, TableSchemaIR>,
   shadowed: ReadonlySet<string>,
   tableQualified: boolean,
+  nullableTables: ReadonlySet<string>,
 ): ProjectionIR {
   const flatColumns: Array<{ readonly colRef: ColumnRefIR }> = [];
 
@@ -675,7 +763,8 @@ function parseProjectionObject(
             flatColumns.push({ colRef: cRef });
             fields.push({ kind: "column", outKey: col.jsName, colRef: cRef, flatIndex });
           }
-          nodes.push({ kind: "nested", outKey, fields });
+          const nullableGroup = nullableTables.has(tbl.varName);
+          nodes.push({ kind: "nested", outKey, fields, ...(nullableGroup ? { nullableGroup: true } : {}) });
           continue;
         }
       }
@@ -683,7 +772,8 @@ function parseProjectionObject(
       // 3. Nested object literal: `{ profile: { id: users.id, email: users.email } }`
       if (ts.isObjectLiteralExpression(valExpr)) {
         const fields = parseNodes(valExpr);
-        nodes.push({ kind: "nested", outKey, fields });
+        const nullableGroup = allLeavesNullable(fields, nullableTables);
+        nodes.push({ kind: "nested", outKey, fields, ...(nullableGroup ? { nullableGroup: true } : {}) });
         continue;
       }
 
@@ -708,7 +798,7 @@ function parseInsertRowObject(
   sf: ts.SourceFile,
   source: string,
 ): InsertRowIR {
-  const valuesByJsName = new Map<string, string>();
+  const valuesByJsName = new Map<string, InsertValueIR>();
   for (const prop of obj.properties) {
     if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) {
       throw new AlloyDrizzleUnsupportedError("Dynamic spread in insert().values()");
@@ -730,7 +820,10 @@ function parseInsertRowObject(
     if (unsafe) {
       throw new AlloyDrizzleUnsupportedError(`Dynamic SQL in insert().values() for "${key}": ${unsafe}`);
     }
-    valuesByJsName.set(key, source.slice(valExpr.getStart(sf), valExpr.getEnd()));
+    valuesByJsName.set(key, {
+      exprJs: safeExprSlice(valExpr, sf, source),
+      isLiteral: isStaticScalarLiteral(valExpr),
+    });
   }
   return { valuesByJsName };
 }
@@ -916,8 +1009,8 @@ function parseQueryChain(
           break;
         }
         case "orderBy": {
-          if (step.call.arguments.length === 0) {
-            throw new AlloyDrizzleUnsupportedError("Empty .orderBy()");
+          if (orderBy.length > 0 || step.call.arguments.length === 0) {
+            throw new AlloyDrizzleUnsupportedError("Invalid or duplicate .orderBy()");
           }
           for (const arg of step.call.arguments) {
             const u = unwrapParens(arg);
@@ -963,9 +1056,22 @@ function parseQueryChain(
     if (!fromTable) {
       throw new AlloyDrizzleUnsupportedError("select() missing .from()");
     }
+    const nullableTables = new Set<string>();
+    const seenTables = [fromTable.varName];
+    for (const j of joins) {
+      if (j.kind === "left") {
+        nullableTables.add(j.table.varName);
+      } else if (j.kind === "right") {
+        for (const t of seenTables) nullableTables.add(t);
+      } else if (j.kind === "full") {
+        for (const t of seenTables) nullableTables.add(t);
+        nullableTables.add(j.table.varName);
+      }
+      seenTables.push(j.table.varName);
+    }
     const isTableQualified = joins.length > 0;
     const projection = projArg
-      ? parseProjectionObject(projArg, db.dialect, tables, shadowed, isTableQualified)
+      ? parseProjectionObject(projArg, db.dialect, tables, shadowed, isTableQualified, nullableTables)
       : joins.length === 0
         ? buildFullTableProjection(fromTable, false)
         : (() => {
@@ -1046,7 +1152,7 @@ function parseQueryChain(
             if (!ts.isObjectLiteralExpression(pArg)) {
               throw new AlloyDrizzleUnsupportedError(".returning() requires static object literal");
             }
-            returning = parseProjectionObject(pArg, db.dialect, tables, shadowed, false);
+            returning = parseProjectionObject(pArg, db.dialect, tables, shadowed, false, new Set());
           }
           break;
         }
@@ -1105,7 +1211,7 @@ function parseQueryChain(
             if (unsafe) {
               throw new AlloyDrizzleUnsupportedError(`Dynamic SQL in update().set() for "${key}": ${unsafe}`);
             }
-            assignments.push({ col, valueJs: source.slice(valExpr.getStart(sf), valExpr.getEnd()) });
+            assignments.push({ col, valueJs: safeExprSlice(valExpr, sf, source) });
           }
           if (assignments.length === 0) {
             throw new AlloyDrizzleUnsupportedError("Empty update().set({})");
@@ -1130,7 +1236,7 @@ function parseQueryChain(
             if (!ts.isObjectLiteralExpression(pArg)) {
               throw new AlloyDrizzleUnsupportedError(".returning() requires static object literal");
             }
-            returning = parseProjectionObject(pArg, db.dialect, tables, shadowed, false);
+            returning = parseProjectionObject(pArg, db.dialect, tables, shadowed, false, new Set());
           }
           break;
         }
@@ -1182,7 +1288,7 @@ function parseQueryChain(
             if (!ts.isObjectLiteralExpression(pArg)) {
               throw new AlloyDrizzleUnsupportedError(".returning() requires static object literal");
             }
-            returning = parseProjectionObject(pArg, db.dialect, tables, shadowed, false);
+            returning = parseProjectionObject(pArg, db.dialect, tables, shadowed, false, new Set());
           }
           break;
         }
@@ -1230,11 +1336,13 @@ export function analyzeDrizzleModule(
         if (nextShadow.has(fnName)) continue;
         const driverInfo = imports.drizzleFns.get(fnName);
         if (!driverInfo) continue;
-        if (init.arguments.length < 1 || init.arguments.length > 2) continue;
-        if (init.arguments.length === 2 && !isSimpleDrizzleOptions(init.arguments[1]!)) continue;
+        const clientExpr = extractDrizzleClientExpr(init);
+        if (!clientExpr) continue;
 
         const id = nextDbId++;
         const scopeNode = findEnclosingScope(node);
+        const initialShadowed = new Set(nextShadow);
+        initialShadowed.delete(decl.name.text);
         rawBindings.push({
           id,
           varName: decl.name.text,
@@ -1244,8 +1352,9 @@ export function analyzeDrizzleModule(
           declStmt: node,
           decl,
           drizzleCall: init,
-          clientExpr: init.arguments[0]!,
+          clientExpr,
           scopeNode,
+          initialShadowed,
           isTopLevel: scopeNode === sf,
           isExported: isExportedStatement(node),
         });
@@ -1291,7 +1400,7 @@ export function analyzeDrizzleModule(
       }
       ts.forEachChild(node, (child) => visitScope(child, nextShadow));
     };
-    visitScope(rawDb.scopeNode, new Set());
+    visitScope(rawDb.scopeNode, rawDb.initialShadowed);
 
     let compiledCount = 0;
     let escapedOrFallback = rawDb.isExported;

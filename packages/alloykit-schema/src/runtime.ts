@@ -869,8 +869,42 @@ export function compile<T = unknown>(schema: unknown): CompiledParser<T> {
         },
       };
     }
+    const valibotRun = Reflect.get(schema, "~run");
+    if (Reflect.get(schema, "kind") === "schema" && typeof valibotRun === "function") {
+      const runValibot = (input: unknown) =>
+        Reflect.apply(valibotRun, schema, [{ typed: false, value: input }, {}]) as {
+          typed: boolean;
+          value: T;
+          issues?: ReadonlyArray<{ message?: string }>;
+        };
+      return {
+        parse(input: unknown): T {
+          const ds = runValibot(input);
+          if (ds.issues && ds.issues.length > 0) {
+            throw new AlloySchemaError("$", ds.issues[0]?.message ?? "validation failed");
+          }
+          return ds.value;
+        },
+        safeParse(input: unknown): ParseResult<T> {
+          const ds = runValibot(input);
+          if (ds.issues && ds.issues.length > 0) {
+            return {
+              ok: false,
+              path: "$",
+              message: ds.issues[0]?.message ?? "validation failed",
+              cause: ds.issues,
+            };
+          }
+          return { ok: true, value: ds.value };
+        },
+        is(input: unknown): input is T {
+          const ds = runValibot(input);
+          return !ds.issues || ds.issues.length === 0;
+        },
+      };
+    }
   }
-  throw new AlloySchemaError("$", "compile() fallback requires a Zod, ArkType, or Yup schema object");
+  throw new AlloySchemaError("$", "compile() fallback requires a Zod, Valibot, ArkType, or Yup schema object");
 }
 
 /** Dev/fallback `compileJson(schema)` macro: JSON.parse + compile(schema). */

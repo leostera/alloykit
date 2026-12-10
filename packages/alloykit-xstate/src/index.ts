@@ -19,6 +19,8 @@ export {
   type FlatTransitionIR,
   type GuardIR,
   type MachineIR,
+  type OutputSpecIR,
+  type ParamsMode,
   type RawTransitionIR,
   type ResolvedActionIR,
   type ResolvedGuardIR,

@@ -1,0 +1,177 @@
+// Soundness of outer-join null collapsing, `$onUpdate` hooks, Postgres duplicate SQL
+// column detection, and runtime `undefined` normalization on Cloudflare D1 / SQLite:
+//   1. Outer joins (`leftJoin`/`rightJoin`/`fullJoin`) with nested/whole-table projections
+//      MUST collapse an all-null outer-joined group to `null` (matching Drizzle `mapResultRow`),
+//      never `{ id: null, title: null }`.
+//   2. Tables declaring `.$onUpdate` / `.$onUpdateFn` MUST fall back on `update()` when the
+//      hook column is omitted so the update hook is never silently skipped.
+//   3. Postgres object-mode hydration MUST fall back when a projection contains duplicate
+//      SQL column names (`users.id` + `posts.id`), preventing silent key overwrite.
+//   4. Runtime `undefined` passed to SQLite/D1 `insert().values({ col: dynVar })` MUST be
+//      normalized via `_def(expr, defaultOrNull)` so D1 `.bind()` never throws `D1_TYPE_ERROR`.
+//
+// Code: packages/alloykit-drizzle/src/ir.ts (compileQueryToSql, nullableGroup, undefFallbackJs),
+//       packages/alloykit-drizzle/src/codegen.ts (hasDuplicateSqlNames, emitProjectionObject),
+//       packages/alloykit-drizzle/src/runtime.ts (_def).
+
+const COLLAPSE_OUTER_JOIN_NULLS: Bool;
+const FALLBACK_ON_UPDATE_HOOK: Bool;
+const REJECT_PG_DUP_SQL_COLS: Bool;
+const NORMALIZE_INSERT_UNDEF: Bool;
+
+type CaseKind =
+    | OuterJoinUnmatchedNested
+    | UpdateWithOnUpdateHook
+    | PgJoinDuplicateSqlCol
+    | D1InsertRuntimeUndef
+
+type Phase = | Start | Done
+
+struct State {
+    kind: CaseKind,
+    phase: Phase,
+    outer_join_mismatch: Bool,
+    skipped_on_update: Bool,
+    pg_col_overwritten: Bool,
+    d1_undef_bind_crash: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any k: CaseKind {
+            State {
+                kind: k,
+                phase: Start,
+                outer_join_mismatch: false,
+                skipped_on_update: false,
+                pg_col_overwritten: false,
+                d1_undef_bind_crash: false,
+            }
+        }
+    }
+
+    action run_outer_join(self) -> State {
+        require self.phase == Start && self.kind == OuterJoinUnmatchedNested;
+        Self {
+            ..self,
+            phase: Done,
+            outer_join_mismatch: !COLLAPSE_OUTER_JOIN_NULLS,
+        }
+    }
+
+    action run_update_hook(self) -> State {
+        require self.phase == Start && self.kind == UpdateWithOnUpdateHook;
+        Self {
+            ..self,
+            phase: Done,
+            skipped_on_update: !FALLBACK_ON_UPDATE_HOOK,
+        }
+    }
+
+    action run_pg_dup_col(self) -> State {
+        require self.phase == Start && self.kind == PgJoinDuplicateSqlCol;
+        Self {
+            ..self,
+            phase: Done,
+            pg_col_overwritten: !REJECT_PG_DUP_SQL_COLS,
+        }
+    }
+
+    action run_d1_insert_undef(self) -> State {
+        require self.phase == Start && self.kind == D1InsertRuntimeUndef;
+        Self {
+            ..self,
+            phase: Done,
+            d1_undef_bind_crash: !NORMALIZE_INSERT_UNDEF,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.run_outer_join(),
+            self.run_update_hook(),
+            self.run_pg_dup_col(),
+            self.run_d1_insert_undef(),
+        }
+    }
+
+    fn outer_join_null_matches_drizzle(self) -> Bool {
+        !self.outer_join_mismatch
+    }
+
+    fn on_update_hook_never_skipped(self) -> Bool {
+        !self.skipped_on_update
+    }
+
+    fn pg_duplicate_col_never_overwritten(self) -> Bool {
+        !self.pg_col_overwritten
+    }
+
+    fn d1_bind_never_receives_undefined(self) -> Bool {
+        !self.d1_undef_bind_crash
+    }
+}
+
+model fixed {
+    const COLLAPSE_OUTER_JOIN_NULLS = true;
+    const FALLBACK_ON_UPDATE_HOOK = true;
+    const REJECT_PG_DUP_SQL_COLS = true;
+    const NORMALIZE_INSERT_UNDEF = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::outer_join_null_matches_drizzle,
+        State::on_update_hook_never_skipped,
+        State::pg_duplicate_col_never_overwritten,
+        State::d1_bind_never_receives_undefined,
+    ];
+    deadlock = false;
+}
+
+model uncollapsed_outer_join_null_bug {
+    const COLLAPSE_OUTER_JOIN_NULLS = false;
+    const FALLBACK_ON_UPDATE_HOOK = true;
+    const REJECT_PG_DUP_SQL_COLS = true;
+    const NORMALIZE_INSERT_UNDEF = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::outer_join_null_matches_drizzle];
+    deadlock = false;
+    expect = invariant;
+}
+
+model dropped_on_update_hook_bug {
+    const COLLAPSE_OUTER_JOIN_NULLS = true;
+    const FALLBACK_ON_UPDATE_HOOK = false;
+    const REJECT_PG_DUP_SQL_COLS = true;
+    const NORMALIZE_INSERT_UNDEF = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::on_update_hook_never_skipped];
+    deadlock = false;
+    expect = invariant;
+}
+
+model pg_duplicate_col_collision_bug {
+    const COLLAPSE_OUTER_JOIN_NULLS = true;
+    const FALLBACK_ON_UPDATE_HOOK = true;
+    const REJECT_PG_DUP_SQL_COLS = false;
+    const NORMALIZE_INSERT_UNDEF = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::pg_duplicate_col_never_overwritten];
+    deadlock = false;
+    expect = invariant;
+}
+
+model d1_undefined_bind_crash_bug {
+    const COLLAPSE_OUTER_JOIN_NULLS = true;
+    const FALLBACK_ON_UPDATE_HOOK = true;
+    const REJECT_PG_DUP_SQL_COLS = true;
+    const NORMALIZE_INSERT_UNDEF = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::d1_bind_never_receives_undefined];
+    deadlock = false;
+    expect = invariant;
+}

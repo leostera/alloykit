@@ -1,0 +1,69 @@
+// Soundness of @alloykit/ts Object.fromEntries fusion (__proto__ own-data property)
+// and Array.prototype.join(sep) fusion (undefined sep defaults to ","):
+//   1. Object.fromEntries([["__proto__", v]]) MUST use Object.defineProperty so "__proto__"
+//      is an own data property rather than mutating [[Prototype]].
+//   2. xs.map(f).join(sep) when sep === undefined MUST default to "," (not "undefined").
+//
+// Code: packages/alloykit-ts/src/ir.ts (emitFusedPipeline, emitFusedObjectEntries)
+
+const DEFINE_PROP_ON_PROTO: Bool;
+const COERCE_UNDEF_JOIN_SEP: Bool;
+
+type CaseKind = | FromEntriesProtoKey | JoinUndefSep | Normal
+type Phase = | Start | Done
+
+struct State {
+    kind: CaseKind,
+    phase: Phase,
+    parity_bug: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any k: CaseKind {
+            State { kind: k, phase: Start, parity_bug: false }
+        }
+    }
+
+    action emit(self) -> State {
+        require self.phase == Start;
+        let proto_bug = self.kind == FromEntriesProtoKey && !DEFINE_PROP_ON_PROTO;
+        let join_bug = self.kind == JoinUndefSep && !COERCE_UNDEF_JOIN_SEP;
+        Self { ..self, phase: Done, parity_bug: proto_bug || join_bug }
+    }
+
+    action next(self) -> State { self.emit() }
+
+    fn preserves_ecma262_semantics(self) -> Bool {
+        !self.parity_bug
+    }
+}
+
+model fixed {
+    const DEFINE_PROP_ON_PROTO = true;
+    const COERCE_UNDEF_JOIN_SEP = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_ecma262_semantics];
+    deadlock = false;
+}
+
+model proto_assign_bug {
+    const DEFINE_PROP_ON_PROTO = false;
+    const COERCE_UNDEF_JOIN_SEP = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_ecma262_semantics];
+    deadlock = false;
+    expect = invariant;
+}
+
+model join_undef_sep_bug {
+    const DEFINE_PROP_ON_PROTO = true;
+    const COERCE_UNDEF_JOIN_SEP = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_ecma262_semantics];
+    deadlock = false;
+    expect = invariant;
+}

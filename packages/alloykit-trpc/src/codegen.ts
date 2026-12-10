@@ -25,16 +25,24 @@ export interface EmittedTrpcDispatch {
 function emitProcedureCase(
   proc: ProcedureIR,
   refs: TrpcRuntimeRefs,
+  prefix: string,
   used: Set<keyof TrpcRuntimeRefs>,
 ): string {
   const pathLit = JSON.stringify(proc.path);
   const kindLit = JSON.stringify(proc.kind);
   const expectedMethod = proc.kind === "query" ? "GET" : "POST";
 
+  const vCtx = `${prefix}_ctx`;
+  const vGetRaw = `${prefix}_getRaw`;
+  const vMethod = `${prefix}_method`;
+  const vRaw = `${prefix}_raw`;
+  const vIn = `${prefix}_in`;
+  const vOut = `${prefix}_out`;
+
   used.add("methodError");
   const lines: string[] = [
     `    case ${pathLit}: {`,
-    `      if (__ak_method !== null && __ak_method !== "${expectedMethod}") throw ${refs.methodError}(__ak_method, ${kindLit}, ${pathLit});`,
+    `      if (${vMethod} !== null && ${vMethod} !== "${expectedMethod}") throw ${refs.methodError}(${vMethod}, ${kindLit}, ${pathLit});`,
   ];
 
   if (!proc.hasMiddleware) {
@@ -45,40 +53,40 @@ function emitProcedureCase(
     if (inputStages.length === 0) {
       if (outputStages.length === 0) {
         lines.push(
-          `      return await (${proc.resolverExprSrc})({ ctx: __ak_ctx, input: undefined, path: ${pathLit}, type: ${kindLit} });`,
+          `      return await (${proc.resolverExprSrc})({ ctx: ${vCtx}, input: undefined, path: ${pathLit}, type: ${kindLit} });`,
         );
       } else {
         used.add("parseOutput");
         lines.push(
-          `      let __ak_out = await (${proc.resolverExprSrc})({ ctx: __ak_ctx, input: undefined, path: ${pathLit}, type: ${kindLit} });`,
+          `      let ${vOut} = await (${proc.resolverExprSrc})({ ctx: ${vCtx}, input: undefined, path: ${pathLit}, type: ${kindLit} });`,
         );
         for (const os of outputStages) {
-          lines.push(`      __ak_out = await ${refs.parseOutput}((${os.schemaExprSrc}), __ak_out);`);
+          lines.push(`      ${vOut} = await ${refs.parseOutput}((${os.schemaExprSrc}), ${vOut});`);
         }
-        lines.push(`      return __ak_out;`);
+        lines.push(`      return ${vOut};`);
       }
     } else {
       used.add("parseInput");
-      lines.push(`      const __ak_raw = await __ak_getRawInput();`);
-      lines.push(`      let __ak_in = await ${refs.parseInput}((${inputStages[0]!.schemaExprSrc}), __ak_raw);`);
+      lines.push(`      const ${vRaw} = await ${vGetRaw}();`);
+      lines.push(`      let ${vIn} = await ${refs.parseInput}((${inputStages[0]!.schemaExprSrc}), ${vRaw});`);
       for (let i = 1; i < inputStages.length; i++) {
         lines.push(
-          `      __ak_in = await ${refs.parseInput}((${inputStages[i]!.schemaExprSrc}), __ak_raw, __ak_in);`,
+          `      ${vIn} = await ${refs.parseInput}((${inputStages[i]!.schemaExprSrc}), ${vRaw}, ${vIn});`,
         );
       }
       if (outputStages.length === 0) {
         lines.push(
-          `      return await (${proc.resolverExprSrc})({ ctx: __ak_ctx, input: __ak_in, path: ${pathLit}, type: ${kindLit} });`,
+          `      return await (${proc.resolverExprSrc})({ ctx: ${vCtx}, input: ${vIn}, path: ${pathLit}, type: ${kindLit} });`,
         );
       } else {
         used.add("parseOutput");
         lines.push(
-          `      let __ak_out = await (${proc.resolverExprSrc})({ ctx: __ak_ctx, input: __ak_in, path: ${pathLit}, type: ${kindLit} });`,
+          `      let ${vOut} = await (${proc.resolverExprSrc})({ ctx: ${vCtx}, input: ${vIn}, path: ${pathLit}, type: ${kindLit} });`,
         );
         for (const os of outputStages) {
-          lines.push(`      __ak_out = await ${refs.parseOutput}((${os.schemaExprSrc}), __ak_out);`);
+          lines.push(`      ${vOut} = await ${refs.parseOutput}((${os.schemaExprSrc}), ${vOut});`);
         }
-        lines.push(`      return __ak_out;`);
+        lines.push(`      return ${vOut};`);
       }
     }
   } else {
@@ -89,7 +97,7 @@ function emitProcedureCase(
       return `["o", (${stage.schemaExprSrc})]`;
     });
     lines.push(
-      `      return await ${refs.runStages}([${stageExprs.join(", ")}], (${proc.resolverExprSrc}), __ak_ctx, __ak_getRawInput, ${pathLit}, ${kindLit});`,
+      `      return await ${refs.runStages}([${stageExprs.join(", ")}], (${proc.resolverExprSrc}), ${vCtx}, ${vGetRaw}, ${pathLit}, ${kindLit});`,
     );
   }
 
@@ -102,17 +110,23 @@ export function emitTrpcDispatch(
   ir: TrpcRouterIR,
   fnName: string,
   refs: TrpcRuntimeRefs,
+  safePrefix = "__ak_trpc",
 ): EmittedTrpcDispatch {
   const used = new Set<keyof TrpcRuntimeRefs>();
   used.add("notFoundError");
 
-  const cases = ir.procedures.map((proc) => emitProcedureCase(proc, refs, used));
+  const vPath = `${safePrefix}_path`;
+  const vCtx = `${safePrefix}_ctx`;
+  const vGetRaw = `${safePrefix}_getRaw`;
+  const vMethod = `${safePrefix}_method`;
+
+  const cases = ir.procedures.map((proc) => emitProcedureCase(proc, refs, safePrefix, used));
   const dispatchFnDecl = [
-    `async function ${fnName}(__ak_path, __ak_ctx, __ak_getRawInput, __ak_method) {`,
-    `  switch (__ak_path) {`,
+    `async function ${fnName}(${vPath}, ${vCtx}, ${vGetRaw}, ${vMethod}) {`,
+    `  switch (${vPath}) {`,
     ...cases,
     `    default:`,
-    `      throw ${refs.notFoundError}(__ak_path);`,
+    `      throw ${refs.notFoundError}(${vPath});`,
     `  }`,
     `}`,
   ].join("\n");

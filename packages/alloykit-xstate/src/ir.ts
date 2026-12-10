@@ -33,11 +33,14 @@ export type CompiledFnExpr =
       readonly fnJs: string;
     };
 
+export type ParamsMode = "expr" | "fn" | "dynamic";
+
 export interface AssignEntryIR {
   readonly key: string;
   readonly value:
     | { readonly kind: "expr"; readonly exprJs: string }
-    | { readonly kind: "fn"; readonly fn: CompiledFnExpr };
+    | { readonly kind: "fn"; readonly fn: CompiledFnExpr }
+    | { readonly kind: "dynamic"; readonly exprJs: string };
 }
 
 export type ActionIR =
@@ -45,25 +48,25 @@ export type ActionIR =
       readonly kind: "assignObject";
       readonly entries: ReadonlyArray<AssignEntryIR>;
       readonly paramsJs?: string;
-      readonly paramsIsFn?: boolean;
+      readonly paramsMode?: ParamsMode;
     }
   | {
       readonly kind: "assignFn";
       readonly fn: CompiledFnExpr;
       readonly paramsJs?: string;
-      readonly paramsIsFn?: boolean;
+      readonly paramsMode?: ParamsMode;
     }
   | {
       readonly kind: "effectFn";
       readonly fn: CompiledFnExpr;
       readonly paramsJs?: string;
-      readonly paramsIsFn?: boolean;
+      readonly paramsMode?: ParamsMode;
     }
   | {
       readonly kind: "namedAction";
       readonly name: string;
       readonly paramsJs?: string;
-      readonly paramsIsFn?: boolean;
+      readonly paramsMode?: ParamsMode;
     };
 
 export type ResolvedActionIR = Exclude<ActionIR, { readonly kind: "namedAction" }>;
@@ -73,13 +76,13 @@ export type GuardIR =
       readonly kind: "fn";
       readonly fn: CompiledFnExpr;
       readonly paramsJs?: string;
-      readonly paramsIsFn?: boolean;
+      readonly paramsMode?: ParamsMode;
     }
   | {
       readonly kind: "named";
       readonly name: string;
       readonly paramsJs?: string;
-      readonly paramsIsFn?: boolean;
+      readonly paramsMode?: ParamsMode;
     }
   | { readonly kind: "not"; readonly guard: GuardIR }
   | { readonly kind: "and"; readonly guards: ReadonlyArray<GuardIR> }
@@ -90,7 +93,7 @@ export type ResolvedGuardIR =
       readonly kind: "fn";
       readonly fn: CompiledFnExpr;
       readonly paramsJs?: string;
-      readonly paramsIsFn?: boolean;
+      readonly paramsMode?: ParamsMode;
     }
   | { readonly kind: "not"; readonly guard: ResolvedGuardIR }
   | { readonly kind: "and"; readonly guards: ReadonlyArray<ResolvedGuardIR> }
@@ -108,6 +111,11 @@ export interface EventTransitionGroupIR {
   readonly transitions: ReadonlyArray<RawTransitionIR>;
 }
 
+export type OutputSpecIR =
+  | { readonly kind: "expr"; readonly exprJs: string }
+  | { readonly kind: "fn"; readonly fn: CompiledFnExpr }
+  | { readonly kind: "dynamic"; readonly exprJs: string };
+
 export interface StateNodeIR {
   readonly key: string;
   readonly path: ReadonlyArray<string>;
@@ -120,24 +128,21 @@ export interface StateNodeIR {
   readonly always: ReadonlyArray<RawTransitionIR>;
   readonly onDone: ReadonlyArray<RawTransitionIR>;
   readonly tags: ReadonlyArray<string>;
-  readonly output?:
-    | { readonly kind: "expr"; readonly exprJs: string }
-    | { readonly kind: "fn"; readonly fn: CompiledFnExpr };
+  readonly output?: OutputSpecIR;
   readonly states: ReadonlyArray<StateNodeIR>;
 }
 
 export type ContextInitIR =
   | { readonly kind: "none" }
   | { readonly kind: "expr"; readonly exprJs: string }
-  | { readonly kind: "factory"; readonly fnJs: string };
+  | { readonly kind: "factory"; readonly fnJs: string }
+  | { readonly kind: "dynamic"; readonly exprJs: string };
 
 export interface MachineIR {
   readonly id: string;
   readonly varName: string;
   readonly contextInit: ContextInitIR;
-  readonly output?:
-    | { readonly kind: "expr"; readonly exprJs: string }
-    | { readonly kind: "fn"; readonly fn: CompiledFnExpr };
+  readonly output?: OutputSpecIR;
   readonly namedGuards: ReadonlyMap<string, CompiledFnExpr>;
   readonly namedActions: ReadonlyMap<string, ActionIR>;
   readonly root: StateNodeIR;
@@ -151,6 +156,8 @@ export interface FlatTransitionIR {
   readonly entryActions: ReadonlyArray<ResolvedActionIR>;
   readonly targetStateId: number;
   readonly isTargetless: boolean;
+  /** True iff the transition actually enters the target leaf state (triggers nested onDone). */
+  readonly entersTargetLeaf: boolean;
 }
 
 export interface FlatEventCaseIR {
@@ -160,9 +167,7 @@ export interface FlatEventCaseIR {
 
 export interface FlatOnDoneIR {
   readonly doneEventType: string;
-  readonly output?:
-    | { readonly kind: "expr"; readonly exprJs: string }
-    | { readonly kind: "fn"; readonly fn: CompiledFnExpr };
+  readonly output?: OutputSpecIR;
   readonly branches: ReadonlyArray<FlatTransitionIR>;
 }
 
@@ -175,9 +180,9 @@ export interface FlatStateIR {
   readonly matchPaths: ReadonlyArray<string>;
   readonly tags: ReadonlyArray<string>;
   readonly isTopLevelFinal: boolean;
-  readonly finalOutput?:
-    | { readonly kind: "expr"; readonly exprJs: string }
-    | { readonly kind: "fn"; readonly fn: CompiledFnExpr };
+  readonly finalOutput?: OutputSpecIR;
+  /** Exit actions executed bottom-up (final leaf -> root) upon reaching a top-level final state. */
+  readonly finalExitActions: ReadonlyArray<ResolvedActionIR>;
   readonly eventCases: ReadonlyArray<FlatEventCaseIR>;
   readonly wildcardBranches: ReadonlyArray<FlatTransitionIR>;
   readonly alwaysBranches: ReadonlyArray<FlatTransitionIR>;
@@ -187,9 +192,7 @@ export interface FlatStateIR {
 export interface FlatFsmIR {
   readonly id: string;
   readonly contextInit: ContextInitIR;
-  readonly machineOutput?:
-    | { readonly kind: "expr"; readonly exprJs: string }
-    | { readonly kind: "fn"; readonly fn: CompiledFnExpr };
+  readonly machineOutput?: OutputSpecIR;
   readonly initialStateId: number;
   readonly initialEntryActions: ReadonlyArray<ResolvedActionIR>;
   readonly states: ReadonlyArray<FlatStateIR>;
@@ -263,7 +266,7 @@ function resolveGuard(
         kind: "fn",
         fn,
         ...(guard.paramsJs !== undefined ? { paramsJs: guard.paramsJs } : {}),
-        ...(guard.paramsIsFn !== undefined ? { paramsIsFn: guard.paramsIsFn } : {}),
+        ...(guard.paramsMode !== undefined ? { paramsMode: guard.paramsMode } : {}),
       };
     }
     case "not":
@@ -293,7 +296,7 @@ function resolveAction(
   return {
     ...resolved,
     paramsJs: action.paramsJs,
-    ...(action.paramsIsFn !== undefined ? { paramsIsFn: action.paramsIsFn } : {}),
+    ...(action.paramsMode !== undefined ? { paramsMode: action.paramsMode } : {}),
   };
 }
 
@@ -320,6 +323,9 @@ export function lowerMachineToFlatFsm(machine: MachineIR): FlatFsmIR {
   const leaves: TreeNode[] = [];
 
   function buildTree(nodeIr: StateNodeIR, parent: TreeNode | null, depth: number): TreeNode {
+    if (nodeIr.key === "__proto__") {
+      throw new AlloyXStateUnsupportedError('State key "__proto__" is unsupported');
+    }
     const fullId =
       nodeIr.path.length === 0 ? machine.id : `${machine.id}.${nodeIr.path.join(".")}`;
     const ancestorsTopDown = parent ? [...parent.ancestorsTopDown] : [];
@@ -444,6 +450,7 @@ export function lowerMachineToFlatFsm(machine: MachineIR): FlatFsmIR {
         entryActions: [],
         targetStateId: activeLeaf.leafId,
         isTargetless: true,
+        entersTargetLeaf: false,
       };
     }
 
@@ -520,6 +527,7 @@ export function lowerMachineToFlatFsm(machine: MachineIR): FlatFsmIR {
       entryActions,
       targetStateId: targetLeaf.leafId,
       isTargetless: false,
+      entersTargetLeaf: enterSet.has(targetLeaf),
     };
   }
 
@@ -620,6 +628,17 @@ export function lowerMachineToFlatFsm(machine: MachineIR): FlatFsmIR {
 
     // Nested final state -> triggers parent's `onDone`
     const isTopLevelFinal = leaf.ir.kind === "final" && leaf.parent === root;
+    const finalExitActions: ResolvedActionIR[] = [];
+    if (isTopLevelFinal) {
+      // Upon reaching a top-level final state, XState v5 executes exit actions bottom-up (leaf -> root)
+      for (let i = leaf.ancestorsTopDown.length - 1; i >= 0; i--) {
+        const anc = leaf.ancestorsTopDown[i];
+        if (!anc) continue;
+        for (const a of resolveActions(anc.ir.exit, machine.namedActions)) {
+          finalExitActions.push(a);
+        }
+      }
+    }
     let onDone: FlatOnDoneIR | undefined;
     if (leaf.ir.kind === "final" && leaf.parent !== null && leaf.parent !== root) {
       const parent = leaf.parent;
@@ -652,6 +671,7 @@ export function lowerMachineToFlatFsm(machine: MachineIR): FlatFsmIR {
       tags: [...tagSet],
       isTopLevelFinal,
       ...(leaf.ir.output !== undefined ? { finalOutput: leaf.ir.output } : {}),
+      finalExitActions,
       eventCases,
       wildcardBranches,
       alwaysBranches,

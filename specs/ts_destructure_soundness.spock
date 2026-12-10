@@ -1,0 +1,152 @@
+// Soundness of @alloykit/ts destructuring scalarization (`ts:destructure`).
+//
+// Models four real soundness bugs caught by Formal Audit #2 of
+// `packages/alloykit-ts/src/transform.ts` (`tryScalarizeDestructuring`):
+//   1. `eval_order_inversion_bug`: `const { a, b } = { b: x++, a: x * 10 }` emitted in
+//      binding-pattern order (`a = x * 10, b = x++`) instead of RHS literal order!
+//   2. `duplicate_key_drop_bug`: `const { a } = { a: ++side, a: 42 }` overwrites `a` in
+//      `propExprs` Map and drops `++side` without checking purity!
+//   3. `proto_key_undef_bug`: `const { toString } = {}` or `const { toString } = CFG`
+//      emits `toString = undefined` instead of `Object.prototype.toString`!
+//   4. `default_before_rhs_bug`: `const { a = (log.push("defA"), 1), b } = { a: (log.push("rhsA"), undefined), b: (log.push("rhsB"), 2) }`
+//      (and array equivalent) runs `defA` BEFORE `rhsB` instead of after RHS completes!
+
+const CHECK_RHS_ORDER_OR_PURITY: Bool;
+const REJECT_IMPURE_DUP_KEY: Bool;
+const REJECT_PROTO_MISSING_KEY: Bool;
+const GUARD_DEFAULT_BEFORE_IMPURE_RHS: Bool;
+
+type DestructureCase =
+    | PureInOrder
+    | ReorderedImpureObj
+    | DupKeyImpureObj
+    | MissingProtoKey
+    | ImpureDefaultBeforeImpureRhs
+
+type Phase = | Start | Done
+
+struct State {
+    case_kind: DestructureCase,
+    phase: Phase,
+    scalarized: Bool,
+    semantics_broken: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any c: DestructureCase {
+            State {
+                case_kind: c,
+                phase: Start,
+                scalarized: false,
+                semantics_broken: false,
+            }
+        }
+    }
+
+    action lower(self) -> State {
+        require self.phase == Start;
+        if self.case_kind == PureInOrder {
+            Self { ..self, phase: Done, scalarized: true }
+        } else if self.case_kind == ReorderedImpureObj {
+            if CHECK_RHS_ORDER_OR_PURITY {
+                Self { ..self, phase: Done, scalarized: false }
+            } else {
+                Self { ..self, phase: Done, scalarized: true, semantics_broken: true }
+            }
+        } else if self.case_kind == DupKeyImpureObj {
+            if REJECT_IMPURE_DUP_KEY {
+                Self { ..self, phase: Done, scalarized: false }
+            } else {
+                Self { ..self, phase: Done, scalarized: true, semantics_broken: true }
+            }
+        } else if self.case_kind == MissingProtoKey {
+            if REJECT_PROTO_MISSING_KEY {
+                Self { ..self, phase: Done, scalarized: false }
+            } else {
+                Self { ..self, phase: Done, scalarized: true, semantics_broken: true }
+            }
+        } else {
+            // ImpureDefaultBeforeImpureRhs
+            if GUARD_DEFAULT_BEFORE_IMPURE_RHS {
+                Self { ..self, phase: Done, scalarized: false }
+            } else {
+                Self { ..self, phase: Done, scalarized: true, semantics_broken: true }
+            }
+        }
+    }
+
+    action next(self) -> State {
+        self.lower()
+    }
+
+    fn preserves_destructuring_semantics(self) -> Bool {
+        !self.semantics_broken
+    }
+
+    fn scalarizes_pure_in_order(self) -> Bool {
+        !(self.phase == Done && self.case_kind == PureInOrder) || self.scalarized
+    }
+}
+
+model fixed {
+    const CHECK_RHS_ORDER_OR_PURITY = true;
+    const REJECT_IMPURE_DUP_KEY = true;
+    const REJECT_PROTO_MISSING_KEY = true;
+    const GUARD_DEFAULT_BEFORE_IMPURE_RHS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::preserves_destructuring_semantics,
+        State::scalarizes_pure_in_order,
+    ];
+    deadlock = false;
+}
+
+model eval_order_inversion_bug {
+    const CHECK_RHS_ORDER_OR_PURITY = false;
+    const REJECT_IMPURE_DUP_KEY = true;
+    const REJECT_PROTO_MISSING_KEY = true;
+    const GUARD_DEFAULT_BEFORE_IMPURE_RHS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_destructuring_semantics];
+    deadlock = false;
+    expect = invariant;
+}
+
+model duplicate_key_drop_bug {
+    const CHECK_RHS_ORDER_OR_PURITY = true;
+    const REJECT_IMPURE_DUP_KEY = false;
+    const REJECT_PROTO_MISSING_KEY = true;
+    const GUARD_DEFAULT_BEFORE_IMPURE_RHS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_destructuring_semantics];
+    deadlock = false;
+    expect = invariant;
+}
+
+model proto_key_undef_bug {
+    const CHECK_RHS_ORDER_OR_PURITY = true;
+    const REJECT_IMPURE_DUP_KEY = true;
+    const REJECT_PROTO_MISSING_KEY = false;
+    const GUARD_DEFAULT_BEFORE_IMPURE_RHS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_destructuring_semantics];
+    deadlock = false;
+    expect = invariant;
+}
+
+model default_before_rhs_bug {
+    const CHECK_RHS_ORDER_OR_PURITY = true;
+    const REJECT_IMPURE_DUP_KEY = true;
+    const REJECT_PROTO_MISSING_KEY = true;
+    const GUARD_DEFAULT_BEFORE_IMPURE_RHS = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_destructuring_semantics];
+    deadlock = false;
+    expect = invariant;
+}

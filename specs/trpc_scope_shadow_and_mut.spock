@@ -1,0 +1,140 @@
+// Soundness of lexical shadowing, mutable `let` router rejection, and middleware marker checks.
+//
+// Models three subtle compiler/runtime soundness guards in @alloykit/trpc:
+//   1. Shadowed router parameter (`function f(appRouter) { fetchRequestHandler({ router: appRouter }) }`):
+//      must NOT alias the outer top-level `appRouter`; must fall back to dynamic dispatch.
+//   2. Mutable `let appRouter` reassigned conditionally:
+//      must NOT compile the stale initial binding; must fall back cleanly.
+//   3. Middleware returning a raw value without calling `next()` (missing `_MARKER`):
+//      must fail with HTTP 500 INTERNAL_SERVER_ERROR, never 200 OK.
+//
+// Code: packages/alloykit-trpc/src/analyze.ts (visitConsumers shadowing, isConst check),
+//       packages/alloykit-trpc/src/runtime.ts (_runStages marker check).
+
+const CHECK_LEXICAL_SHADOWING: Bool;
+const REQUIRE_CONST_BINDING: Bool;
+const CHECK_MIDDLEWARE_MARKER: Bool;
+
+type Scenario =
+    | StaticConstValid
+    | ShadowedRouterParam
+    | MutableLetReassigned
+    | MwReturnsWithoutNext
+
+type Phase = | Start | Compiled | Executed
+
+struct State {
+    scenario: Scenario,
+    phase: Phase,
+    fell_back: Bool,
+    dispatched_target: Int, // 0=none, 1=outer/initial, 2=inner/reassigned
+    http_status: Int,
+}
+
+impl State {
+    action init() -> State {
+        any sc: Scenario {
+            State {
+                scenario: sc,
+                phase: Start,
+                fell_back: false,
+                dispatched_target: 0,
+                http_status: 0,
+            }
+        }
+    }
+
+    action compile(self) -> State {
+        require self.phase == Start;
+        if self.scenario == ShadowedRouterParam && CHECK_LEXICAL_SHADOWING {
+            Self { ..self, phase: Compiled, fell_back: true }
+        } else if self.scenario == MutableLetReassigned && REQUIRE_CONST_BINDING {
+            Self { ..self, phase: Compiled, fell_back: true }
+        } else {
+            Self { ..self, phase: Compiled, fell_back: false }
+        }
+    }
+
+    action execute(self) -> State {
+        require self.phase == Compiled;
+        let is_fallback_target = self.fell_back;
+        let is_mw_bug = !self.fell_back && self.scenario == MwReturnsWithoutNext;
+        let target = if is_fallback_target { 2 } else { 1 };
+        let status = if is_mw_bug && CHECK_MIDDLEWARE_MARKER { 500 } else { 200 };
+        Self {
+            ..self,
+            phase: Executed,
+            dispatched_target: target,
+            http_status: status,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.compile(),
+            self.execute(),
+        }
+    }
+
+    fn shadowed_router_never_aliased(self) -> Bool {
+        !(self.phase == Executed && self.scenario == ShadowedRouterParam)
+            || (self.fell_back && self.dispatched_target == 2)
+    }
+
+    fn mutable_let_never_stale(self) -> Bool {
+        !(self.phase == Executed && self.scenario == MutableLetReassigned)
+            || (self.fell_back && self.dispatched_target == 2)
+    }
+
+    fn mw_without_next_fails_500(self) -> Bool {
+        !(self.phase == Executed && self.scenario == MwReturnsWithoutNext)
+            || (self.http_status == 500)
+    }
+}
+
+model fixed {
+    const CHECK_LEXICAL_SHADOWING = true;
+    const REQUIRE_CONST_BINDING = true;
+    const CHECK_MIDDLEWARE_MARKER = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::shadowed_router_never_aliased,
+        State::mutable_let_never_stale,
+        State::mw_without_next_fails_500,
+    ];
+    deadlock = false;
+}
+
+model buggy_ignore_shadowing {
+    const CHECK_LEXICAL_SHADOWING = false;
+    const REQUIRE_CONST_BINDING = true;
+    const CHECK_MIDDLEWARE_MARKER = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::shadowed_router_never_aliased];
+    deadlock = false;
+    expect = invariant;
+}
+
+model buggy_compile_let_router {
+    const CHECK_LEXICAL_SHADOWING = true;
+    const REQUIRE_CONST_BINDING = false;
+    const CHECK_MIDDLEWARE_MARKER = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::mutable_let_never_stale];
+    deadlock = false;
+    expect = invariant;
+}
+
+model buggy_skip_mw_marker {
+    const CHECK_LEXICAL_SHADOWING = true;
+    const REQUIRE_CONST_BINDING = true;
+    const CHECK_MIDDLEWARE_MARKER = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::mw_without_next_fails_500];
+    deadlock = false;
+    expect = invariant;
+}

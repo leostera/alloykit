@@ -12,6 +12,8 @@ import type {
   FlatFsmIR,
   FlatStateIR,
   FlatTransitionIR,
+  OutputSpecIR,
+  ParamsMode,
   ResolvedActionIR,
   ResolvedGuardIR,
 } from "./ir.js";
@@ -94,12 +96,15 @@ function emitCall(
 
 function emitParamsExpr(
   paramsJs: string,
-  paramsIsFn: boolean | undefined,
+  paramsMode: ParamsMode | undefined,
   ctxVar: string,
   evVar: string,
 ): string {
-  if (paramsIsFn) {
+  if (paramsMode === "fn") {
     return `(${paramsJs})({ context: ${ctxVar}, event: ${evVar} })`;
+  }
+  if (paramsMode === "dynamic") {
+    return `((__pv) => typeof __pv === "function" ? __pv({ context: ${ctxVar}, event: ${evVar} }) : __pv)(${paramsJs})`;
   }
   return `(${paramsJs})`;
 }
@@ -114,7 +119,7 @@ function emitGuardExpr(
     case "fn": {
       const pExpr =
         guard.paramsJs !== undefined
-          ? emitParamsExpr(guard.paramsJs, guard.paramsIsFn, ctxVar, evVar)
+          ? emitParamsExpr(guard.paramsJs, guard.paramsMode, ctxVar, evVar)
           : undefined;
       return `Boolean(${emitCall(pool, guard.fn, ctxVar, evVar, pExpr)})`;
     }
@@ -142,7 +147,7 @@ function emitActionStmts(
     let pVar: string | undefined;
     if (act.paramsJs !== undefined) {
       pVar = `__p${tmpCounter.n++}`;
-      const pExpr = emitParamsExpr(act.paramsJs, act.paramsIsFn, ctxVar, evVar);
+      const pExpr = emitParamsExpr(act.paramsJs, act.paramsMode, ctxVar, evVar);
       out.push(`const ${pVar} = ${pExpr};`);
     }
 
@@ -151,6 +156,13 @@ function emitActionStmts(
         const keyStr = safePropKey(entry.key);
         if (entry.value.kind === "expr") {
           return `${keyStr}: (${entry.value.exprJs})`;
+        }
+        if (entry.value.kind === "dynamic") {
+          const callArgs =
+            pVar !== undefined
+              ? `{ context: ${ctxVar}, event: ${evVar} }, ${pVar}`
+              : `{ context: ${ctxVar}, event: ${evVar} }`;
+          return `${keyStr}: ((__av) => typeof __av === "function" ? __av(${callArgs}) : __av)(${entry.value.exprJs})`;
         }
         return `${keyStr}: ${emitCall(pool, entry.value.fn, ctxVar, evVar, pVar)}`;
       });
@@ -180,19 +192,38 @@ function emitActionStmts(
   return out;
 }
 
-function emitFinalOutputAssign(
+function emitOutputValueExpr(
+  pool: FnPool,
+  outSpec: OutputSpecIR | undefined,
+  ctxVar: string,
+  evVar: string,
+): string {
+  if (!outSpec) return "undefined";
+  if (outSpec.kind === "expr") return `(${outSpec.exprJs})`;
+  if (outSpec.kind === "dynamic") {
+    return `((__ov) => typeof __ov === "function" ? __ov({ context: ${ctxVar}, event: ${evVar} }) : __ov)(${outSpec.exprJs})`;
+  }
+  return emitCall(pool, outSpec.fn, ctxVar, evVar);
+}
+
+function emitFinalCompletionStmts(
   pool: FnPool,
   fsm: FlatFsmIR,
   targetState: FlatStateIR,
   ctxVar: string,
   evVar: string,
-): string {
+  mode: "direct" | "initDefer" | "maybeDefer",
+  tmpCounter: { n: number },
+): string[] {
+  const lines: string[] = [];
   const outSpec = fsm.machineOutput ?? targetState.finalOutput;
-  if (!outSpec) return "a._out = undefined;";
-  if (outSpec.kind === "expr") {
-    return `a._out = (${outSpec.exprJs});`;
+  lines.push("a._st = 1;");
+  lines.push(`a._out = ${emitOutputValueExpr(pool, outSpec, ctxVar, evVar)};`);
+  if (targetState.finalExitActions.length > 0) {
+    lines.push(...emitActionStmts(pool, targetState.finalExitActions, ctxVar, evVar, mode, tmpCounter));
+    lines.push(`a._c = ${ctxVar};`);
   }
-  return `a._out = ${emitCall(pool, outSpec.fn, ctxVar, evVar)};`;
+  return lines;
 }
 
 function emitTransitionBody(
@@ -219,10 +250,11 @@ function emitTransitionBody(
   lines.push(`a._c = ${ctxVar};`);
 
   if (!tr.isTargetless && targetState && targetState.isTopLevelFinal) {
-    lines.push("a._st = 1;");
-    lines.push(emitFinalOutputAssign(pool, fsm, targetState, ctxVar, evVar));
-  } else if (!isInsideDrain && drainFnName !== null) {
-    lines.push(`${drainFnName}(a, ${evVar});`);
+    lines.push(...emitFinalCompletionStmts(pool, fsm, targetState, ctxVar, evVar, mode, tmpCounter));
+  } else if (isInsideDrain) {
+    lines.push(`__entered = ${tr.entersTargetLeaf ? 1 : 0};`);
+  } else if (drainFnName !== null) {
+    lines.push(`${drainFnName}(a, ${evVar}, ${tr.entersTargetLeaf ? 1 : 0});`);
   }
   return lines;
 }
@@ -277,14 +309,17 @@ function emitBranchList(
 function emitCanExpr(
   pool: FnPool,
   branches: ReadonlyArray<FlatTransitionIR>,
+  idx = 0,
 ): string {
-  if (branches.length === 0) return "false";
-  const exprs: string[] = [];
-  for (const b of branches) {
-    if (b.guard === undefined) return "true";
-    exprs.push(emitGuardExpr(pool, b.guard, "ctx", "ev"));
-  }
-  return exprs.join(" || ");
+  const b = branches[idx];
+  if (!b) return "false";
+  const effectful = !b.isTargetless || b.transitionActions.length > 0;
+  const matchedStr = effectful ? "true" : "false";
+  if (b.guard === undefined) return matchedStr;
+  const gExpr = emitGuardExpr(pool, b.guard, "ctx", "ev");
+  const restStr = emitCanExpr(pool, branches, idx + 1);
+  if (effectful && restStr === "false") return gExpr;
+  return `(${gExpr} ? ${matchedStr} : ${restStr})`;
 }
 
 /**
@@ -316,14 +351,11 @@ export function emitFlatFsm(
       caseLines.push(`      case ${st.id}: { /* ${st.path.join(".")} */`);
 
       if (od) {
-        const outExpr =
-          od.output === undefined
-            ? "undefined"
-            : od.output.kind === "expr"
-              ? `(${od.output.exprJs})`
-              : emitCall(pool, od.output.fn, "ctx", "ev");
+        const outExpr = emitOutputValueExpr(pool, od.output, "ctx", "ev");
+        caseLines.push("        if (__entered) {");
+        caseLines.push("          __entered = 0;");
         caseLines.push(
-          `        const __doneEv = { type: ${JSON.stringify(od.doneEventType)}, output: ${outExpr} };`,
+          `          const __doneEv = { type: ${JSON.stringify(od.doneEventType)}, output: ${outExpr} };`,
         );
         caseLines.push(
           emitBranchList(
@@ -337,9 +369,10 @@ export function emitFlatFsm(
             true,
             "__prog = 1; break;",
             tmpCounter,
-            "        ",
+            "          ",
           ),
         );
+        caseLines.push("        }");
       }
 
       if (hasAlways) {
@@ -370,7 +403,7 @@ export function emitFlatFsm(
       drainCases.push(caseLines.join("\n"));
     }
 
-    drainDecl = `function ${drainName}(a, ev) {
+    drainDecl = `function ${drainName}(a, ev, __entered) {
   for (let __iter = 0; __iter < 1000 && a._st === 0; __iter++) {
     const __prevS = a._s;
     const __prevC = a._c;
@@ -391,8 +424,12 @@ ${drainCases.join("\n")}
     initLines.push("  let ctx = undefined;");
   } else if (fsm.contextInit.kind === "expr") {
     initLines.push(`  let ctx = (${fsm.contextInit.exprJs});`);
-  } else {
+  } else if (fsm.contextInit.kind === "factory") {
     initLines.push(`  let ctx = (${fsm.contextInit.fnJs})({ input });`);
+  } else {
+    initLines.push(
+      `  const __ci = (${fsm.contextInit.exprJs});\n  let ctx = typeof __ci === "function" ? __ci({ input }) : __ci;`,
+    );
   }
   initLines.push(`  a._s = ${fsm.initialStateId};`);
   initLines.push("  a._c = ctx;");
@@ -409,10 +446,11 @@ ${drainCases.join("\n")}
 
   const initState = fsm.states[fsm.initialStateId];
   if (initState && initState.isTopLevelFinal) {
-    initLines.push("  a._st = 1;");
-    initLines.push(`  ${emitFinalOutputAssign(pool, fsm, initState, "ctx", "ev")}`);
+    for (const l of emitFinalCompletionStmts(pool, fsm, initState, "ctx", "ev", "initDefer", tmpCounter)) {
+      initLines.push(`  ${l}`);
+    }
   } else if (drainName !== null) {
-    initLines.push(`  ${drainName}(a, ev);`);
+    initLines.push(`  ${drainName}(a, ev, 1);`);
   }
 
   const initDecl = `function ${initName}(a, input) {\n${initLines.join("\n")}\n}`;
@@ -421,9 +459,9 @@ ${drainCases.join("\n")}
   const stepStateCases: string[] = [];
   for (const st of fsm.states) {
     if (st.eventCases.length === 0 && st.wildcardBranches.length === 0) {
-      if (drainName !== null && (st.alwaysBranches.length > 0 || st.onDone !== undefined)) {
+      if (drainName !== null && st.alwaysBranches.length > 0) {
         stepStateCases.push(
-          `    case ${st.id}: /* ${st.path.join(".")} */\n      ${drainName}(a, ev);\n      return 0;`,
+          `    case ${st.id}: /* ${st.path.join(".")} */\n      ${drainName}(a, ev, 0);\n      return 0;`,
         );
       }
       continue;
@@ -464,7 +502,7 @@ ${drainCases.join("\n")}
       evCases.push(`        default: {\n${wildCode}\n          break;\n        }`);
     }
 
-    const postNoMatch = drainName !== null ? `\n      ${drainName}(a, ev);` : "";
+    const postNoMatch = drainName !== null ? `\n      ${drainName}(a, ev, 0);` : "";
     stepStateCases.push(
       `    case ${st.id}: /* ${st.path.join(".")} */\n      switch (ev.type) {\n${evCases.join("\n")}\n      }${postNoMatch}\n      return 0;`,
     );

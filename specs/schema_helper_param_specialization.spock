@@ -2,22 +2,41 @@
 //   When a local helper `parseJsonBody(c, schema)` wraps `v.safeParse(schema, raw)`:
 //     1. Specialization MUST be atomic across ALL call sites of `parseJsonBody`: if even
 //        one call site passes an uncompilable dynamic schema, NEITHER the helper body nor
-//        any call site may be rewritten!
-//     2. If `parseJsonBody` escapes as a bare value (e.g. exported or passed to another fn),
-//        it MUST NOT be specialized (an external caller might pass a native Valibot schema!).
+//        any call site may be rewritten.
+//     2. If `parseJsonBody` escapes (exported, re-exported via `export { fn }`, or passed
+//        as a bare value), it MUST NOT be specialized.
+//     3. Self-recursive calls inside `parseJsonBody` MUST NOT be shadowed by its own name,
+//        so recursive schema args are tracked and compiled (or force rollback).
+//     4. `schema` MUST NOT be observed outside direct parse calls (no sibling default
+//        initializer `kind = schema.type`, no `var schema` redeclaration, no `arguments`
+//        access, no optional chaining `schema?.parse`).
+//     5. Call-site schemas MUST match the helper's frontend style (e.g. Valibot helper
+//        MUST NOT compile a Zod schema).
 //
-// Code: packages/alloykit-schema/src/transform.ts (collectSchemaHelperCandidates)
+// Code: packages/alloykit-schema/src/transform.ts (collectSchemaHelperCandidates).
 
 const REQUIRE_ALL_CALLS_COMPILE: Bool;
 const CHECK_HELPER_ESCAPE: Bool;
+const CHECK_NAMED_REEXPORT: Bool;
+const TRACK_RECURSIVE_SELF_CALL: Bool;
+const SCAN_SIBLING_DEFAULTS_AND_VAR_ARGS: Bool;
+const CHECK_FRONTEND_MATCH: Bool;
 
-type HelperCase = | AllStaticClosed | MixedStaticAndDynamic | HelperEscapes
+type HelperCase =
+    | AllStaticClosed
+    | MixedStaticAndDynamic
+    | HelperEscapes
+    | NamedReexportEscape
+    | RecursiveNativeCall
+    | SiblingDefaultOrVarOrArgs
+    | FrontendMismatch
+
 type Phase = | Start | Done
 
 struct State {
     kind: HelperCase,
     phase: Phase,
-    mismatched_caller_crash: Bool,
+    runtime_crash_or_wrong_result: Bool,
     stripped_library_cleanly: Bool,
 }
 
@@ -27,7 +46,7 @@ impl State {
             State {
                 kind: k,
                 phase: Start,
-                mismatched_caller_crash: false,
+                runtime_crash_or_wrong_result: false,
                 stripped_library_cleanly: false,
             }
         }
@@ -37,19 +56,23 @@ impl State {
         require self.phase == Start;
         let calls_ok = self.kind != MixedStaticAndDynamic || !REQUIRE_ALL_CALLS_COMPILE;
         let esc_ok = self.kind != HelperEscapes || !CHECK_HELPER_ESCAPE;
-        let do_spec = calls_ok && esc_ok;
+        let reexport_ok = self.kind != NamedReexportEscape || !CHECK_NAMED_REEXPORT;
+        let rec_ok = self.kind != RecursiveNativeCall || !TRACK_RECURSIVE_SELF_CALL;
+        let body_ok = self.kind != SiblingDefaultOrVarOrArgs || !SCAN_SIBLING_DEFAULTS_AND_VAR_ARGS;
+        let fe_ok = self.kind != FrontendMismatch || !CHECK_FRONTEND_MATCH;
+        let do_spec = calls_ok && esc_ok && reexport_ok && rec_ok && body_ok && fe_ok;
         Self {
             ..self,
             phase: Done,
-            mismatched_caller_crash: do_spec && self.kind != AllStaticClosed,
+            runtime_crash_or_wrong_result: do_spec && self.kind != AllStaticClosed,
             stripped_library_cleanly: do_spec && self.kind == AllStaticClosed,
         }
     }
 
     action next(self) -> State { self.specialize() }
 
-    fn never_crash_dynamic_or_external_caller(self) -> Bool {
-        !self.mismatched_caller_crash
+    fn never_crash_or_miscompile_helper(self) -> Bool {
+        !self.runtime_crash_or_wrong_result
     }
 
     fn specializes_closed_all_static_helper(self) -> Bool {
@@ -60,10 +83,14 @@ impl State {
 model fixed {
     const REQUIRE_ALL_CALLS_COMPILE = true;
     const CHECK_HELPER_ESCAPE = true;
+    const CHECK_NAMED_REEXPORT = true;
+    const TRACK_RECURSIVE_SELF_CALL = true;
+    const SCAN_SIBLING_DEFAULTS_AND_VAR_ARGS = true;
+    const CHECK_FRONTEND_MATCH = true;
     init = State::init;
     next = State::next;
     invariants = [
-        State::never_crash_dynamic_or_external_caller,
+        State::never_crash_or_miscompile_helper,
         State::specializes_closed_all_static_helper,
     ];
     deadlock = false;
@@ -72,9 +99,13 @@ model fixed {
 model partial_specialize_bug {
     const REQUIRE_ALL_CALLS_COMPILE = false;
     const CHECK_HELPER_ESCAPE = true;
+    const CHECK_NAMED_REEXPORT = true;
+    const TRACK_RECURSIVE_SELF_CALL = true;
+    const SCAN_SIBLING_DEFAULTS_AND_VAR_ARGS = true;
+    const CHECK_FRONTEND_MATCH = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_crash_dynamic_or_external_caller];
+    invariants = [State::never_crash_or_miscompile_helper];
     deadlock = false;
     expect = invariant;
 }
@@ -82,9 +113,69 @@ model partial_specialize_bug {
 model escaped_helper_bug {
     const REQUIRE_ALL_CALLS_COMPILE = true;
     const CHECK_HELPER_ESCAPE = false;
+    const CHECK_NAMED_REEXPORT = true;
+    const TRACK_RECURSIVE_SELF_CALL = true;
+    const SCAN_SIBLING_DEFAULTS_AND_VAR_ARGS = true;
+    const CHECK_FRONTEND_MATCH = true;
     init = State::init;
     next = State::next;
-    invariants = [State::never_crash_dynamic_or_external_caller];
+    invariants = [State::never_crash_or_miscompile_helper];
+    deadlock = false;
+    expect = invariant;
+}
+
+model named_reexport_escape_bug {
+    const REQUIRE_ALL_CALLS_COMPILE = true;
+    const CHECK_HELPER_ESCAPE = true;
+    const CHECK_NAMED_REEXPORT = false;
+    const TRACK_RECURSIVE_SELF_CALL = true;
+    const SCAN_SIBLING_DEFAULTS_AND_VAR_ARGS = true;
+    const CHECK_FRONTEND_MATCH = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_crash_or_miscompile_helper];
+    deadlock = false;
+    expect = invariant;
+}
+
+model recursive_self_shadow_bug {
+    const REQUIRE_ALL_CALLS_COMPILE = true;
+    const CHECK_HELPER_ESCAPE = true;
+    const CHECK_NAMED_REEXPORT = true;
+    const TRACK_RECURSIVE_SELF_CALL = false;
+    const SCAN_SIBLING_DEFAULTS_AND_VAR_ARGS = true;
+    const CHECK_FRONTEND_MATCH = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_crash_or_miscompile_helper];
+    deadlock = false;
+    expect = invariant;
+}
+
+model sibling_default_var_args_bug {
+    const REQUIRE_ALL_CALLS_COMPILE = true;
+    const CHECK_HELPER_ESCAPE = true;
+    const CHECK_NAMED_REEXPORT = true;
+    const TRACK_RECURSIVE_SELF_CALL = true;
+    const SCAN_SIBLING_DEFAULTS_AND_VAR_ARGS = false;
+    const CHECK_FRONTEND_MATCH = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_crash_or_miscompile_helper];
+    deadlock = false;
+    expect = invariant;
+}
+
+model cross_frontend_mismatch_bug {
+    const REQUIRE_ALL_CALLS_COMPILE = true;
+    const CHECK_HELPER_ESCAPE = true;
+    const CHECK_NAMED_REEXPORT = true;
+    const TRACK_RECURSIVE_SELF_CALL = true;
+    const SCAN_SIBLING_DEFAULTS_AND_VAR_ARGS = true;
+    const CHECK_FRONTEND_MATCH = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_crash_or_miscompile_helper];
     deadlock = false;
     expect = invariant;
 }

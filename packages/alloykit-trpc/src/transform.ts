@@ -3,7 +3,13 @@
  */
 
 import ts from "typescript";
-import { applyTextEdits, pruneDeadCode, type AlloyKitAdapter, type TextEdit } from "@alloykit/core";
+import {
+  applyTextEdits,
+  pickSafePrefix,
+  pruneDeadCode,
+  type AlloyKitAdapter,
+  type TextEdit,
+} from "@alloykit/core";
 import { analyzeTrpcModule, collectTrpcImports, isTrpcModuleSpecifier } from "./analyze.js";
 import {
   emitTrpcCallerFactory,
@@ -31,16 +37,18 @@ export interface TrpcTransformResult {
   readonly compiledConsumers: number;
 }
 
-const RUNTIME_REF_MAP: TrpcRuntimeRefs = {
-  TRPCError: "__ak_trpc_Err",
-  methodError: "__ak_trpc_methodErr",
-  notFoundError: "__ak_trpc_notFound",
-  parseInput: "__ak_trpc_parseInput",
-  parseOutput: "__ak_trpc_parseOutput",
-  runStages: "__ak_trpc_runStages",
-  handleFetch: "__ak_trpc_handleFetch",
-  makeCallerFactory: "__ak_trpc_makeCaller",
-};
+function makeRuntimeRefMap(prefix: string): TrpcRuntimeRefs {
+  return {
+    TRPCError: `${prefix}_Err`,
+    methodError: `${prefix}_methodErr`,
+    notFoundError: `${prefix}_notFound`,
+    parseInput: `${prefix}_parseInput`,
+    parseOutput: `${prefix}_parseOutput`,
+    runStages: `${prefix}_runStages`,
+    handleFetch: `${prefix}_handleFetch`,
+    makeCallerFactory: `${prefix}_makeCaller`,
+  };
+}
 
 const RUNTIME_EXPORT_NAME: Record<keyof TrpcRuntimeRefs, string> = {
   TRPCError: "_TRPCError",
@@ -76,7 +84,9 @@ export function transformTrpcSource(
     return null;
   }
 
-  const analyzed = analyzeTrpcModule(sf, source, imports, RUNTIME_REF_MAP.TRPCError);
+  const safePrefix = pickSafePrefix(source, "__ak_trpc");
+  const runtimeRefs = makeRuntimeRefMap(safePrefix);
+  const analyzed = analyzeTrpcModule(sf, source, imports, runtimeRefs.TRPCError, safePrefix);
 
   if (analyzed.unsupportedReasons.length > 0) {
     const reason = analyzed.unsupportedReasons.join("; ");
@@ -106,15 +116,36 @@ export function transformTrpcSource(
   let dispatchIdx = 0;
 
   for (const [routerVarName, routerIr] of analyzed.routers.entries()) {
-    const fnName = `__ak_trpc_dispatch_${dispatchIdx++}`;
+    const fnName = `${safePrefix}_dispatch_${dispatchIdx++}`;
     dispatchFnNames.set(routerVarName, fnName);
-    const emitted = emitTrpcDispatch(routerIr, fnName, RUNTIME_REF_MAP);
+    const emitted = emitTrpcDispatch(routerIr, fnName, runtimeRefs, safePrefix);
     helperDecls.push(emitted.dispatchFnDecl);
     for (const r of emitted.usedRuntime) allUsedRuntime.add(r);
     options.onDiagnostic?.({
       filePath,
       kind: "compiled",
       site: `tRPC:${routerVarName}(${routerIr.procedures.length} procs)`,
+    });
+  }
+
+  // Insert only hoisted module-init bindings referenced by compiled dispatchers,
+  // grouped at their original top-level declaration offset (preserving evaluation order & zero TDZ).
+  const allHelpersText = helperDecls.join("\n\n");
+  const hoistedByOffset = new Map<number, string[]>();
+  for (const hd of analyzed.hoistedDecls) {
+    if (!allHelpersText.includes(hd.varName)) continue;
+    let bucket = hoistedByOffset.get(hd.insertAt);
+    if (!bucket) {
+      bucket = [];
+      hoistedByOffset.set(hd.insertAt, bucket);
+    }
+    bucket.push(`const ${hd.varName} = (${hd.exprSrc});`);
+  }
+  for (const [offset, decls] of hoistedByOffset.entries()) {
+    edits.push({
+      start: offset,
+      end: offset,
+      replacement: `${decls.join("\n")}\n`,
     });
   }
 
@@ -126,7 +157,7 @@ export function transformTrpcSource(
         consumer.optsWithoutRouterSrc,
         fnName,
         consumer.routerIr.isDev,
-        RUNTIME_REF_MAP,
+        runtimeRefs,
       );
       edits.push({
         start: consumer.callNode.getStart(sf),
@@ -135,7 +166,7 @@ export function transformTrpcSource(
       });
     } else {
       allUsedRuntime.add("makeCallerFactory");
-      const replacement = emitTrpcCallerFactory(consumer.routerIr, fnName, RUNTIME_REF_MAP);
+      const replacement = emitTrpcCallerFactory(consumer.routerIr, fnName, runtimeRefs);
       edits.push({
         start: consumer.callNode.getStart(sf),
         end: consumer.callNode.getEnd(),
@@ -148,23 +179,23 @@ export function transformTrpcSource(
     edits.push({
       start,
       end,
-      replacement: RUNTIME_REF_MAP.TRPCError,
+      replacement: runtimeRefs.TRPCError,
     });
   }
 
   let transformed = applyTextEdits(source, edits);
   if (helperDecls.length > 0) {
-    transformed = `${transformed}\n\n${helperDecls.join("\n\n")}\n`;
+    transformed = `${transformed}\n\n${allHelpersText}\n`;
   }
 
-  if (analyzed.canStripTrpc && transformed.includes(RUNTIME_REF_MAP.TRPCError)) {
+  if (analyzed.canStripTrpc && transformed.includes(runtimeRefs.TRPCError)) {
     allUsedRuntime.add("TRPCError");
   }
 
   const runtimeMod = options.runtimeModule ?? "@alloykit/trpc/runtime";
   const specifiers = [...allUsedRuntime]
-    .sort()
-    .map((k) => `${RUNTIME_EXPORT_NAME[k]} as ${RUNTIME_REF_MAP[k]}`)
+    .sort((a, b) => a.localeCompare(b))
+    .map((k) => `${RUNTIME_EXPORT_NAME[k]} as ${runtimeRefs[k]}`)
     .join(", ");
 
   if (specifiers.length > 0) {

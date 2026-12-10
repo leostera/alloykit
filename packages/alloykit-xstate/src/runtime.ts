@@ -41,21 +41,17 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object";
 }
 
-function matchesObj(paths: ReadonlyArray<string>, obj: Record<string, unknown>, prefix: string): boolean {
-  const keys = Object.keys(obj);
-  if (keys.length === 0) {
-    return prefix === "" ? true : paths.includes(prefix);
+function matchesStruct(val: unknown, query: unknown): boolean {
+  if (typeof query === "string") {
+    if (typeof val === "string") return val === query;
+    if (isPlainObject(val)) return Object.prototype.hasOwnProperty.call(val, query);
+    return false;
   }
+  if (!isPlainObject(query) || !isPlainObject(val)) return false;
+  const keys = Object.keys(query);
   for (const k of keys) {
-    const v = obj[k];
-    const nextPrefix = prefix === "" ? k : `${prefix}.${k}`;
-    if (typeof v === "string") {
-      if (!paths.includes(`${nextPrefix}.${v}`)) return false;
-    } else if (isPlainObject(v)) {
-      if (!matchesObj(paths, v, nextPrefix)) return false;
-    } else {
-      return false;
-    }
+    if (!Object.prototype.hasOwnProperty.call(val, k)) return false;
+    if (!matchesStruct(val[k], query[k])) return false;
   }
   return true;
 }
@@ -97,10 +93,7 @@ export class _XSnap {
     if (typeof stateValue === "string") {
       return paths.includes(stateValue);
     }
-    if (stateValue !== null && typeof stateValue === "object") {
-      return matchesObj(paths, stateValue, "");
-    }
-    return false;
+    return matchesStruct(this.value, stateValue);
   }
 
   can(ev: _XEvent): boolean {
@@ -124,6 +117,8 @@ export class _XActor {
   _started = false;
   _pending: Array<() => void> | null = null;
   private _subs: Set<_XSubscriber> | null = null;
+  private _busy = false;
+  private _q: _XEvent[] | null = null;
   private _snap: _XSnap | null = null;
   private _snapS = -1;
   private _snapC: unknown = undefined;
@@ -154,16 +149,49 @@ export class _XActor {
       }
     }
     if (this._subs !== null) {
-      this._notify();
+      this._busy = true;
+      try {
+        this._notify();
+      } finally {
+        this._busy = false;
+      }
+      this._drainQueue();
     }
     return this;
   }
 
   send(ev: _XEvent): void {
     if (!this._started || this._st !== 0) return;
-    this._m.step(this, ev);
-    if (this._subs !== null) {
+    if (this._busy) {
+      if (this._q === null) this._q = [];
+      this._q.push(ev);
+      return;
+    }
+    if (this._subs === null) {
+      this._m.step(this, ev);
+      return;
+    }
+    this._busy = true;
+    try {
+      this._m.step(this, ev);
       this._notify();
+    } finally {
+      this._busy = false;
+    }
+    this._drainQueue();
+  }
+
+  private _drainQueue(): void {
+    while (this._q !== null && this._q.length > 0 && this._st === 0) {
+      const nextEv = this._q.shift();
+      if (!nextEv) break;
+      this._busy = true;
+      try {
+        this._m.step(this, nextEv);
+        if (this._subs !== null) this._notify();
+      } finally {
+        this._busy = false;
+      }
     }
   }
 
@@ -193,6 +221,10 @@ export class _XActor {
   }
 
   subscribe(sub: _XSubscriber): _XSubscription {
+    if (this._st === 1) {
+      if (typeof sub !== "function") sub.complete?.();
+      return { unsubscribe() {} };
+    }
     if (this._subs === null) this._subs = new Set();
     this._subs.add(sub);
     return {

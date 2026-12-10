@@ -4,6 +4,7 @@
  */
 
 import {
+  AlloyDrizzleUnsupportedError,
   compileQueryToSql,
   type ColumnCodec,
   type CompiledSql,
@@ -30,8 +31,11 @@ export interface DrizzleRuntimeRefs {
   readonly decTs: string;
   readonly encTsMs: string;
   readonly decTsMs: string;
+  readonly encPgTs: string;
+  readonly decPgTs: string;
   readonly encJson: string;
   readonly decJson: string;
+  readonly def: string;
 }
 
 export interface EmittedQuery {
@@ -43,6 +47,7 @@ export interface EmittedQuery {
 const VALID_JS_IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
 function propKey(name: string): string {
+  if (name === "__proto__") return '["__proto__"]';
   return VALID_JS_IDENT.test(name) ? name : JSON.stringify(name);
 }
 
@@ -51,28 +56,36 @@ function encodeParamExpr(
   refs: DrizzleRuntimeRefs,
   used: Set<keyof DrizzleRuntimeRefs>,
 ): string {
-  const trimmed = param.exprJs.trim();
+  let rawExpr = param.exprJs.trim();
+  if (param.undefFallbackJs !== undefined) {
+    used.add("def");
+    rawExpr = `${refs.def}(${rawExpr}, ${param.undefFallbackJs})`;
+  }
   switch (param.codec) {
     case "identity":
-      return trimmed;
+      return rawExpr;
     case "sqlite_boolean":
-      if (trimmed === "true") return "1";
-      if (trimmed === "false") return "0";
-      if (trimmed === "null") return "null";
+      if (rawExpr === "true") return "1";
+      if (rawExpr === "false") return "0";
+      if (rawExpr === "null") return "null";
       used.add("encBool");
-      return `${refs.encBool}(${trimmed})`;
+      return `${refs.encBool}(${rawExpr})`;
     case "sqlite_timestamp":
-      if (trimmed === "null") return "null";
+      if (rawExpr === "null") return "null";
       used.add("encTs");
-      return `${refs.encTs}(${trimmed})`;
+      return `${refs.encTs}(${rawExpr})`;
     case "sqlite_timestamp_ms":
-      if (trimmed === "null") return "null";
+      if (rawExpr === "null") return "null";
       used.add("encTsMs");
-      return `${refs.encTsMs}(${trimmed})`;
+      return `${refs.encTsMs}(${rawExpr})`;
+    case "pg_timestamp":
+      if (rawExpr === "null") return "null";
+      used.add("encPgTs");
+      return `${refs.encPgTs}(${rawExpr})`;
     case "json":
-      if (trimmed === "null") return "null";
+      if (rawExpr === "null") return "null";
       used.add("encJson");
-      return `${refs.encJson}(${trimmed})`;
+      return `${refs.encJson}(${rawExpr})`;
   }
 }
 
@@ -94,10 +107,41 @@ function decodeColExpr(
     case "sqlite_timestamp_ms":
       used.add("decTsMs");
       return `${refs.decTsMs}(${accessJs})`;
+    case "pg_timestamp":
+      used.add("decPgTs");
+      return `${refs.decPgTs}(${accessJs})`;
     case "json":
       used.add("decJson");
       return `${refs.decJson}(${accessJs})`;
   }
+}
+
+function collectLeafAccesses(
+  nodes: ReadonlyArray<ProjectionNodeIR>,
+  mode: "pos" | "obj",
+  rowVar: string,
+  out: string[],
+): void {
+  for (const node of nodes) {
+    if (node.kind === "column") {
+      out.push(
+        mode === "pos"
+          ? `${rowVar}[${node.flatIndex}]`
+          : `${rowVar}[${JSON.stringify(node.colRef.col.sqlName)}]`,
+      );
+    } else {
+      collectLeafAccesses(node.fields, mode, rowVar, out);
+    }
+  }
+}
+
+function hasDuplicateSqlNames(proj: ProjectionIR): boolean {
+  const seen = new Set<string>();
+  for (const fc of proj.flatColumns) {
+    if (seen.has(fc.colRef.col.sqlName)) return true;
+    seen.add(fc.colRef.col.sqlName);
+  }
+  return false;
 }
 
 function emitProjectionObject(
@@ -117,6 +161,12 @@ function emitProjectionObject(
       return `${propKey(node.outKey)}: ${decoded}`;
     }
     const inner = emitProjectionObject(node.fields, mode, rowVar, refs, used);
+    if (node.nullableGroup) {
+      const leaves: string[] = [];
+      collectLeafAccesses(node.fields, mode, rowVar, leaves);
+      const allNullCond = leaves.map((a) => `${a} === null`).join(" && ");
+      return `${propKey(node.outKey)}: (${allNullCond} ? null : ${inner})`;
+    }
     return `${propKey(node.outKey)}: ${inner}`;
   });
   return `{ ${entries.join(", ")} }`;
@@ -264,6 +314,11 @@ export function emitDrizzleQuery(
       compiled,
       usedRuntime: used,
     };
+  }
+  if (hasDuplicateSqlNames(proj)) {
+    throw new AlloyDrizzleUnsupportedError(
+      "Postgres projection has duplicate SQL column names (object hydration would collide); falling back",
+    );
   }
   const hydrateObj = emitHydrator(proj, "obj", refs, used);
   used.add("pgAll");

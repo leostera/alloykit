@@ -224,3 +224,19 @@ export function _decJson(v: unknown): unknown {
   if (v == null) return null;
   return typeof v === "string" ? JSON.parse(v) : v;
 }
+
+export function _encPgTs(v: unknown): string | null {
+  if (v == null) return null;
+  if (v instanceof Date) return v.toISOString();
+  return String(v);
+}
+
+export function _decPgTs(v: unknown): Date | null {
+  if (v == null) return null;
+  if (v instanceof Date) return v;
+  return new Date(String(v));
+}
+
+export function _def<T>(v: T | undefined, fallback: T): T {
+  return v === undefined ? fallback : v;
+}

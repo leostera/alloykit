@@ -83,17 +83,20 @@ interface RawV4Def {
   keyType?: unknown;
   valueType?: unknown;
   partial?: boolean;
+  mode?: string;
   innerType?: unknown;
   defaultValue?: unknown;
   catchValue?: (ctx: unknown) => unknown;
   options?: ReadonlyArray<unknown>;
   discriminator?: string;
+  inclusive?: boolean;
   left?: unknown;
   right?: unknown;
   in?: unknown;
   out?: unknown;
   getter?: () => unknown;
   transform?: unknown;
+  reverseTransform?: unknown;
   [k: string]: unknown;
 }
 
@@ -155,6 +158,14 @@ function getV4Def(value: unknown): RawV4Def | null {
   const def = (zod as { def?: unknown }).def;
   if (typeof def !== "object" || def === null || !("type" in def)) return null;
   return typeof (def as { type?: unknown }).type === "string" ? (def as RawV4Def) : null;
+}
+
+function getV4Traits(value: unknown): ReadonlySet<string> | null {
+  if (typeof value !== "object" || value === null || !("_zod" in value)) return null;
+  const zod = (value as { _zod?: unknown })._zod;
+  if (typeof zod !== "object" || zod === null || !("traits" in zod)) return null;
+  const traits = (zod as { traits?: unknown }).traits;
+  return traits instanceof Set ? (traits as ReadonlySet<string>) : null;
 }
 
 function getV3Def(value: unknown): RawV3Def | null {
@@ -606,7 +617,7 @@ export function extractZodIR(schema: unknown): CompiledIR {
       const existingTargetId = seen.get(target);
       if (existingTargetId === undefined) {
         seen.set(target, id);
-        nodes[id] = buildV4Node(targetDef, path);
+        nodes[id] = buildV4Node(target, targetDef, path);
         return id;
       }
       const targetNode = nodes[existingTargetId];
@@ -615,7 +626,11 @@ export function extractZodIR(schema: unknown): CompiledIR {
       return id;
     }
 
-    if (def.type === "pipe") {
+    if (
+      def.type === "pipe" &&
+      typeof def.transform !== "function" &&
+      typeof def.reverseTransform !== "function"
+    ) {
       const outDef = getV4Def(def.out);
       if (outDef?.type === "transform" && isIdentityTransform(outDef.transform)) {
         assertNoUnsupportedV4Checks(def, path);
@@ -629,11 +644,11 @@ export function extractZodIR(schema: unknown): CompiledIR {
     const id = nodes.length;
     nodes.push(undefined);
     seen.set(raw, id);
-    nodes[id] = buildV4Node(def, path);
+    nodes[id] = buildV4Node(raw, def, path);
     return id;
   }
 
-  function buildV4Node(def: RawV4Def, path: string): IRNode {
+  function buildV4Node(raw: object, def: RawV4Def, path: string): IRNode {
     switch (def.type) {
       case "string":
         return { kind: "string", coerce: Boolean(def.coerce), checks: extractV4StringChecks(def, path) };
@@ -722,6 +737,9 @@ export function extractZodIR(schema: unknown): CompiledIR {
       }
       case "record": {
         assertNoUnsupportedV4Checks(def, path);
+        if (def.mode === "loose") {
+          fail(path, "z.looseRecord() is not supported AOT");
+        }
         const key = visit(def.keyType, `${path}.<key>`);
         const value = visit(def.valueType, `${path}.<value>`);
         const partial = Boolean(def.partial);
@@ -737,9 +755,14 @@ export function extractZodIR(schema: unknown): CompiledIR {
           value: visit(def.valueType, `${path}.<mapValue>`),
           checks: extractV4SizeChecks(def, path),
         };
-      case "optional":
+      case "optional": {
         assertNoUnsupportedV4Checks(def, path);
-        return { kind: "optional", inner: visit(def.innerType, path) };
+        const traits = getV4Traits(raw);
+        const isExact = Boolean(traits?.has("$ZodExactOptional") || traits?.has("ZodExactOptional"));
+        return isExact
+          ? { kind: "optional", inner: visit(def.innerType, path), exact: true }
+          : { kind: "optional", inner: visit(def.innerType, path) };
+      }
       case "nullable":
         assertNoUnsupportedV4Checks(def, path);
         return { kind: "nullable", inner: visit(def.innerType, path) };
@@ -767,6 +790,14 @@ export function extractZodIR(schema: unknown): CompiledIR {
       }
       case "union": {
         assertNoUnsupportedV4Checks(def, path);
+        const traits = getV4Traits(raw);
+        if (
+          traits?.has("$ZodXor") ||
+          traits?.has("ZodXor") ||
+          (def.inclusive === false && !def.discriminator)
+        ) {
+          fail(path, "z.xor() exclusive union is not supported AOT");
+        }
         const optionIds = (def.options ?? []).map((opt, i) => visit(opt, `${path}|[${i}]`));
         const discriminator = tryBuildDiscriminator(nodes, optionIds, def.discriminator);
         return { kind: "union", options: optionIds, discriminator };
@@ -776,6 +807,9 @@ export function extractZodIR(schema: unknown): CompiledIR {
         return { kind: "intersection", left: visit(def.left, `${path}&L`), right: visit(def.right, `${path}&R`) };
       case "pipe":
         assertNoUnsupportedV4Checks(def, path);
+        if (typeof def.transform === "function" || typeof def.reverseTransform === "function") {
+          fail(path, "z.codec() / z.stringbool() transform pipes cannot be compiled AOT");
+        }
         return { kind: "pipe", in: visit(def.in, `${path}(in)`), out: visit(def.out, `${path}(out)`) };
       default:
         fail(path, `unsupported Zod v4 schema type '${def.type}'`);
