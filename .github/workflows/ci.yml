@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Build packages (tsc -b)
+        run: bun run build
+      - name: Typecheck
+        run: bun run check
+      - name: Run local oracle tests (effect, hono, ts, equivalence)
+        run: bun test --timeout 15000 test/oracle.test.ts test/equivalence.test.ts test/fuzz.test.ts test/hono-oracle.test.ts test/ts-oracle.test.ts
+      - name: Dry-run package publish tarballs
+        run: bun run publish:all --dry-run
+
+  lean-proofs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan & Lean 4
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Cache Lean build
+        uses: actions/cache@v4
+        with:
+          path: formal/.lake
+          key: lean-${{ runner.os }}-${{ hashFiles('formal/lean-toolchain', 'formal/lakefile.toml', 'formal/**/*.lean') }}
+          restore-keys: |
+            lean-${{ runner.os }}-
+      - name: Verify Lean 4 proofs (0 sorry, 0 axiom)
+        run: |
+          cd formal
+          lake build

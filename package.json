@@ -20,8 +20,9 @@
     "test:external": "bun scripts/external-oracle.ts",
     "paper": "cd paper && tectonic capability-guided-effect-lowering.tex",
     "bench:multi": "bun bench/multi-runtime.ts",
-    "release:dry-run": "bun scripts/release.ts --dry-run",
-    "release": "bun scripts/release.ts"
+    "publish:all": "bun scripts/publish-all.ts",
+    "release:dry-run": "bun scripts/publish-all.ts --dry-run",
+    "release": "bun scripts/publish-all.ts"
   },
   "devDependencies": {
     "@alloykit/bun": "workspace:*",
