@@ -1105,4 +1105,89 @@ export function process(nums: number[]) {
       await pair.cleanup();
     }
   });
+
+  test("Flambda + ReScript Phase 1: self-tail-call elimination (stack-safe 100k + parallel swap + closure guard), uncurried arity specialization, return-IIFE flattening, & LICM TextEncoder hoisting", async () => {
+    const src = `
+      // 1. ReScript js_pass_tailcall_inline: deep recursion (100k frames!) + parallel swap (fibTail) + inner loop tail call + closure capture guard
+      export function sumTail(n: number, acc: number): number {
+        if (n <= 0) return acc;
+        return sumTail(n - 1, acc + n);
+      }
+
+      export function fibTail(n: number, a: number, b: number): number {
+        return n <= 0 ? a : fibTail(n - 1, b, a + b);
+      }
+
+      export function findInLoopTail(arr: number[], idx: number): number {
+        for (let i = idx; i < arr.length; i++) {
+          if (arr[i] === 7) return i;
+          if (arr[i] === 0) return findInLoopTail(arr, i + 1);
+        }
+        return -1;
+      }
+
+      // Closure captures parameter n -> MUST NOT lower to TCO mutation!
+      export function capturedParamTail(n: number, fns: Array<() => number>): number[] {
+        if (n <= 0) return fns.map((f) => f());
+        fns.push(() => n);
+        return capturedParamTail(n - 1, fns);
+      }
+
+      // 2. ReScript lam_arity: curried 2-stage & 3-stage functions specialized to flat uncurried calls!
+      const mulAdd = (a: number) => (b: number) => (c: number) => a * b + c;
+      const makeAdder = (a: number) => (b: number) => a + b;
+      export function uncurryDemo(x: number, y: number) {
+        const partial = makeAdder(10); // unsaturated -> keeps curried closure!
+        return {
+          sat3: mulAdd(x)(y)(5),
+          sat2: makeAdder(x)(y),
+          part: partial(y),
+        };
+      }
+
+      // 3. ReScript js_pass_flatten: return-IIFE flattening on fused pipelines + implicit-undefined fallthrough guard!
+      export function flatPipeline(nums: number[]): number {
+        return nums.filter((n) => n > 0).map((n) => n * 2).reduce((a, b) => a + b, 0);
+      }
+
+      export function flatImplicitUndef(cond: boolean, v: number): number | undefined {
+        if (cond) return ((x: number) => { if (x > 0) return x; })(v);
+        return 99;
+      }
+
+      // 4. Flambda LICM + /*#__PURE__*/: hoist stateless new TextEncoder() out of handler
+      export function encodeDyn(s: string): number[] {
+        return Array.from(new TextEncoder().encode(s));
+      }
+    `;
+
+    const pair = await buildTsPair(src);
+    try {
+      // Verify TCO lowered to labeled while (true) and survives 100,000 iterations without stack overflow!
+      expect(pair.compiledCode).toContain("while (true)");
+      expect(pair.compiledMod.sumTail(100_000, 0)).toBe(5000050000);
+      expect(pair.compiledMod.fibTail(20, 0, 1)).toBe(pair.nativeMod.fibTail(20, 0, 1));
+      expect(pair.compiledMod.findInLoopTail([1, 0, 2, 7], 0)).toBe(3);
+      // Closure capture guard preserved!
+      expect(pair.compiledMod.capturedParamTail(3, [])).toEqual([3, 2, 1]);
+
+      // Verify uncurried specialization + fixpoint inlining erased mulAdd completely to x * y + 5!
+      expect(pair.compiledCode).not.toContain("mulAdd");
+      expect(pair.compiledCode).toContain("x * y + 5");
+      expect(pair.compiledMod.uncurryDemo(3, 4)).toEqual(pair.nativeMod.uncurryDemo(3, 4));
+
+      // Verify return-IIFE flattened directly into function block (zero wrapper arrow!)
+      expect(pair.compiledCode).not.toContain("return ((__ak_a");
+      expect(pair.compiledMod.flatPipeline([-2, 3, 4])).toBe(14);
+      expect(pair.compiledMod.flatImplicitUndef(true, -1)).toBeUndefined();
+      expect(pair.compiledMod.flatImplicitUndef(true, 5)).toBe(5);
+      expect(pair.compiledMod.flatImplicitUndef(false, -1)).toBe(99);
+
+      // Verify LICM hoisted TextEncoder once at module top level!
+      expect(pair.compiledCode).toContain("__ak_te");
+      expect(pair.compiledMod.encodeDyn("hello")).toEqual(pair.nativeMod.encodeDyn("hello"));
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

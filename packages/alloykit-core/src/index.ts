@@ -10,6 +10,15 @@ export {
 export { evaluateExpressionSlice, evaluateExpressionSlices, sliceExpressionSource, type BatchedSliceOutcome } from "./eval-slice.js";
 export { pruneDeadCode, type PruneOptions } from "./pruning.js";
 export {
+  getModuleSummary,
+  getSharedSourceFile,
+  readCachedSourceFile,
+  resolveRelativeModulePath,
+  type ExportedFnSummary,
+  type ModuleSummary,
+  type ReturnValueShape,
+} from "./module-summary.js";
+export {
   runAlloyKitAdapters,
   type AlloyKitAdapter,
   type AlloyKitAdapterContext,

@@ -29,12 +29,19 @@ import {
   applyTextEdits,
   evaluateExpressionSlice,
   extendShadowedScope,
+  getSharedSourceFile,
   isExportedStatement,
   isValueIdentifierReference,
   pruneDeadCode,
   type AlloyKitAdapter,
   type TextEdit,
 } from "@alloykit/core";
+import {
+  collectUncurryPlan,
+  isHoistableNewTextEncoder,
+  tryEliminateSelfTailCall,
+  tryFlattenReturnIife,
+} from "./flambda-rescript.js";
 import {
   AlloyTsUnsupportedError,
   emitFusedObjectEntries,
@@ -1398,7 +1405,7 @@ async function runTsPass(
   options: TsTransformOptions,
   passIndex: number,
 ): Promise<{ readonly code: string; readonly sites: number } | null> {
-  const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true);
+  const sf = getSharedSourceFile(filePath, source);
 
   // Detect `import { comptime } from "@alloykit/comptime"` or `"@alloykit/ts"`
   const comptimeNames = new Set<string>();
@@ -1424,13 +1431,54 @@ async function runTsPass(
   const comptimeCalls: Array<{ readonly node: ts.CallExpression; readonly fnArg: ts.Expression }> = [];
   let uid = passIndex * 1000;
   let sites = 0;
+  let sharedTextEncoderVar: string | null = null;
+
+  // Phase 1 Pass B (ReScript lam_arity): Uncurried arity specialization (runs cleanly before expression walk)
+  const uncurryPlan = collectUncurryPlan(sf, source);
+  const uncurriedSpans: Array<{ readonly start: number; readonly end: number }> = [];
+  if (uncurryPlan.edits.length > 0) {
+    for (const e of uncurryPlan.edits) {
+      edits.push(e);
+      uncurriedSpans.push({ start: e.start, end: e.end });
+    }
+    for (const h of uncurryPlan.hoistedDecls) hoistedDecls.push(h);
+    for (const p of uncurryPlan.prunableNames) prunableBindings.add(p);
+    sites += uncurryPlan.edits.length;
+    options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:uncurry" });
+  }
 
   const visit = (
     node: ts.Node,
     shadowed: ReadonlySet<string>,
     localConsts: ReadonlyMap<string, StaticConstValue>,
+    inFunction = false,
   ): void => {
     if (ts.isTypeNode(node)) return;
+    const nodeStart = node.getStart(sf);
+    const nodeEnd = node.getEnd();
+    if (uncurriedSpans.some((sp) => nodeStart >= sp.start && nodeEnd <= sp.end)) return;
+
+    // Phase 1 Pass A (ReScript js_pass_tailcall_inline): Self-tail-call elimination -> while (true)
+    if (ts.isFunctionDeclaration(node) && node.name && node.body) {
+      const tcoRepl = tryEliminateSelfTailCall(node, sf, source, uid++);
+      if (tcoRepl !== null) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: tcoRepl });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:tailCallElim" });
+        return;
+      }
+    }
+
+    // Phase 1 Pass C (ReScript js_pass_flatten): Statement-level return-IIFE flattening (zero wrapper closure!)
+    if (ts.isReturnStatement(node) && inFunction) {
+      const flatRepl = tryFlattenReturnIife(node, sf, source);
+      if (flatRepl !== null) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: flatRepl });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:flattenIife" });
+        return;
+      }
+    }
 
     // Block-level lexical immutable primitive `const` propagation + Wave 7 unreachable-code pruning!
     if (ts.isBlock(node)) {
@@ -1452,7 +1500,7 @@ async function runTsPass(
         }
       }
       for (const stmt of node.statements) {
-        visit(stmt, blockShadow, blockConsts);
+        visit(stmt, blockShadow, blockConsts, inFunction);
         if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
           for (const d of stmt.declarationList.declarations) {
             if (ts.isIdentifier(d.name) && d.initializer) {
@@ -1791,6 +1839,18 @@ async function runTsPass(
             return;
           }
         }
+      }
+
+      // Phase 1 Pass D (Flambda LICM + /*#__PURE__*/): hoist stateless `new TextEncoder()` out of handlers/loops
+      if (isHoistableNewTextEncoder(node, shadowed, inFunction)) {
+        if (!sharedTextEncoderVar) {
+          sharedTextEncoderVar = `__ak_te${uid++}`;
+          hoistedDecls.push(`const ${sharedTextEncoderVar} = /*#__PURE__*/ new TextEncoder();`);
+        }
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: sharedTextEncoderVar });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:licmTextEncoder" });
+        return;
       }
 
       // `new RegExp("^[a-z]+$", "i")` -> /^[a-z]+$/i (stateless validated literal!)
@@ -2409,7 +2469,8 @@ async function runTsPass(
       }
     }
 
-    ts.forEachChild(node, (child) => visit(child, nextShadow, nextConsts));
+    const nextInFn = inFunction || ts.isFunctionLike(node);
+    ts.forEachChild(node, (child) => visit(child, nextShadow, nextConsts, nextInFn));
   };
 
   // Seed initial `shadowed` with any top-level declarations/imports that shadow JS/Web global builtins

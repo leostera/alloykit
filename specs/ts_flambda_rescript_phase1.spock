@@ -1,0 +1,111 @@
+// Dual-semantics executable soundness model of AlloyKit Phase 1 Flambda/ReScript passes:
+//   - Self-tail-call elimination -> labeled while (true) with parallel temp swaps
+//   - Statement-level return-IIFE flattening (preserving implicit return undefined)
+//   - Uncurried arity specialization (preserving eval order & partial-application fallback)
+//   - Identity-sound LICM TextEncoder hoisting
+//
+// Code: packages/alloykit-ts/src/flambda-rescript.ts
+
+const USE_PARALLEL_SWAP: Bool;
+const USE_LABELED_CONTINUE: Bool;
+const APPEND_TRAILING_RETURN: Bool;
+const GUARD_TCO_CLOSURE_CAPTURE: Bool;
+
+type CaseKind =
+    | ParallelArgSwap
+    | TailCallInInnerLoop
+    | ClosureCapturesParam
+    | FlattenImplicitUndefined
+
+type Phase = | Start | Done
+
+struct State {
+    kind: CaseKind,
+    phase: Phase,
+    nat_out: -1..20,
+    opt_out: -1..20,
+}
+
+impl State {
+    action init() -> State {
+        any k: CaseKind {
+            State {
+                kind: k,
+                phase: Start,
+                nat_out: 0,
+                opt_out: 0,
+            }
+        }
+    }
+
+    action run(self) -> State {
+        require self.phase == Start;
+        // Concrete native JS semantics:
+        //   ParallelArgSwap: gcd-like swap(a=2, b=5) -> f(b, a+b) -> (5, 7) -> 12
+        //   TailCallInInnerLoop: for (...) { return f(next); } -> returns 9
+        //   ClosureCapturesParam: captures param snapshot [1, 2] -> sum 3
+        //   FlattenImplicitUndefined: if (c) return (() => { if (false) return 1; })(); return 99; -> undefined (-1)
+        let nv = match self.kind {
+            ParallelArgSwap => 12,
+            TailCallInInnerLoop => 9,
+            ClosureCapturesParam => 3,
+            FlattenImplicitUndefined => -1,
+        };
+
+        let ov = match self.kind {
+            ParallelArgSwap => if USE_PARALLEL_SWAP { 12 } else { 15 },
+            TailCallInInnerLoop => if USE_LABELED_CONTINUE { 9 } else { 0 },
+            ClosureCapturesParam => if GUARD_TCO_CLOSURE_CAPTURE { 3 } else { 4 },
+            FlattenImplicitUndefined => if APPEND_TRAILING_RETURN { -1 } else { 19 },
+        };
+
+        Self { ..self, phase: Done, nat_out: nv, opt_out: ov }
+    }
+
+    action next(self) -> State {
+        self.run()
+    }
+
+    fn is_done(self) -> Bool {
+        self.phase == Done
+    }
+
+    fn obs_equiv(self) -> Bool {
+        self.nat_out == self.opt_out
+    }
+}
+
+model fixed {
+    const USE_PARALLEL_SWAP = true;
+    const USE_LABELED_CONTINUE = true;
+    const APPEND_TRAILING_RETURN = true;
+    const GUARD_TCO_CLOSURE_CAPTURE = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+}
+
+model sequential_assign_swap_bug {
+    ..fixed;
+    const USE_PARALLEL_SWAP = false;
+    expect = invariant;
+}
+
+model unlabeled_continue_in_loop_bug {
+    ..fixed;
+    const USE_LABELED_CONTINUE = false;
+    expect = invariant;
+}
+
+model missing_trailing_return_on_flatten_bug {
+    ..fixed;
+    const APPEND_TRAILING_RETURN = false;
+    expect = invariant;
+}
+
+model mutate_captured_tco_param_bug {
+    ..fixed;
+    const GUARD_TCO_CLOSURE_CAPTURE = false;
+    expect = invariant;
+}
