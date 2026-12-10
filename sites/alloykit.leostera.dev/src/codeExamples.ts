@@ -374,15 +374,15 @@ export const ARCHITECTURE_TABS: readonly ArchitectureTab[] = [
       "Standard Schema v1 (~standard), Hono sValidator/zValidator/vValidator + c.req.valid() fusion, tRPC .input()/.output() fusion, and 0 ms build-time JSON Schema folding (MCP / AI SDK / OpenAPI).",
       "Lean 4 & Spock run strictly offline in AlloyKit's own repo to verify our compiler's rewrite rules — user builds run only pure TypeScript inside Vite, esbuild, or Bun with zero Lean dependency.",
     ],
-    traceTitle: "offline compiler verification · main (7,107 checks)",
+    traceTitle: "offline compiler verification · main (7,129 checks)",
     traceLines: [
       { kind: "dim", text: "offline formal & upstream oracle suite · 12 packages (zero Lean in user builds)" },
       { kind: "pass", text: "  pass  Effect-TS/effect@4.2.1 + 3 repos     4,133 / 4,133" },
       { kind: "pass", text: "  pass  honojs/hono@5.0.0 (19 suites, AOT)     619 / 619" },
-      { kind: "pass", text: "  pass  Local oracle + fuzz (67/67 suites)   2,355 / 2,355" },
+      { kind: "pass", text: "  pass  Local oracle + fuzz (68/68 suites)   2,377 / 2,377" },
       { kind: "pass", text: "  pass  CF Workflows (22 Vite 8 Workers)     2,850+ / 0 regr." },
       { kind: "pass", text: "  pass  Lean 4.36.0 (offline) & Spock        11/11 · 210/210" },
-      { kind: "accent", text: "total   7,107 core checks · 2,850+ CF Workflows · 0 semguard errors" },
+      { kind: "accent", text: "total   7,129 core checks · 2,850+ CF Workflows · 0 semguard errors" },
     ],
   },
 ];
