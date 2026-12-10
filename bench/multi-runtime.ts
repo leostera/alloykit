@@ -168,17 +168,58 @@ ${names.map((n) => `const worker${n} :Workerd.Worker = (
   };
 }
 
+async function measureJsImportStartupAndMem(
+  runtimeCmd: string[],
+  modPath: string,
+  runs = 5,
+): Promise<{ readonly importMs: number; readonly heapKb: number; readonly rssKb: number }> {
+  const script = `
+    const t0 = Number(process.hrtime.bigint());
+    await import(${JSON.stringify(pathToFileURL(modPath).href)});
+    const importMs = (Number(process.hrtime.bigint()) - t0) / 1e6;
+    const mem = process.memoryUsage();
+    console.log(JSON.stringify({ importMs, heapKb: mem.heapUsed / 1024, rssKb: mem.rss / 1024 }));
+  `;
+  const msSamples: number[] = [];
+  const heapSamples: number[] = [];
+  const rssSamples: number[] = [];
+  for (let i = 0; i < runs; i++) {
+    const proc = Bun.spawn([...runtimeCmd, "--input-type=module", "-e", script], { stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (code !== 0) throw new Error(`Startup probe failed on ${runtimeCmd.join(" ")}: ${err}`);
+    const sample = JSON.parse(out.trim()) as { importMs: number; heapKb: number; rssKb: number };
+    msSamples.push(sample.importMs);
+    heapSamples.push(sample.heapKb);
+    rssSamples.push(sample.rssKb);
+  }
+  return {
+    importMs: median(msSamples),
+    heapKb: median(heapSamples),
+    rssKb: median(rssSamples),
+  };
+}
+
 async function runJsRuntimeBench(
   runtimeCmd: string[],
+  emptyPath: string,
   nativePath: string,
   compiledPath: string,
-): Promise<{
-  readonly runtimeVersion: string;
-  readonly valid: { native: number; compiled: number; speedup: number };
-  readonly typedErr: { native: number; compiled: number; speedup: number };
-  readonly schemaReject: { native: number; compiled: number; speedup: number };
-  readonly asyncValid: { native: number; compiled: number; speedup: number };
-}> {
+) {
+  const [emptyInit, nativeInit, compiledInit] = await Promise.all([
+    measureJsImportStartupAndMem(runtimeCmd, emptyPath),
+    measureJsImportStartupAndMem(runtimeCmd, nativePath),
+    measureJsImportStartupAndMem(runtimeCmd, compiledPath),
+  ]);
+  const startupNativeMs = +Math.max(0.05, nativeInit.importMs - emptyInit.importMs).toFixed(2);
+  const startupCompiledMs = +Math.max(0.05, compiledInit.importMs - emptyInit.importMs).toFixed(2);
+  const heapNativeKb = +Math.max(1, nativeInit.heapKb - emptyInit.heapKb).toFixed(1);
+  const heapCompiledKb = +Math.max(1, compiledInit.heapKb - emptyInit.heapKb).toFixed(1);
+  const rssNativeKb = +Math.max(1, nativeInit.rssKb - emptyInit.rssKb).toFixed(1);
+  const rssCompiledKb = +Math.max(1, compiledInit.rssKb - emptyInit.rssKb).toFixed(1);
   const script = `
     import * as nativeMod from ${JSON.stringify(pathToFileURL(nativePath).href)};
     import * as compiledMod from ${JSON.stringify(pathToFileURL(compiledPath).href)};
@@ -238,7 +279,13 @@ async function runJsRuntimeBench(
   if (code !== 0) {
     throw new Error(`Runtime ${runtimeCmd.join(" ")} failed (exit ${code}): ${err}`);
   }
-  return JSON.parse(out.trim());
+  const perf = JSON.parse(out.trim()) as Record<string, unknown>;
+  return {
+    ...perf,
+    coldHeapDeltaKb: { native: heapNativeKb, compiled: heapCompiledKb, ratio: +(heapNativeKb / heapCompiledKb).toFixed(1) },
+    rssDeltaKb: { native: rssNativeKb, compiled: rssCompiledKb, ratio: +(rssNativeKb / rssCompiledKb).toFixed(1) },
+    coldStartupDeltaMs: { native: startupNativeMs, compiled: startupCompiledMs, speedup: +(startupNativeMs / startupCompiledMs).toFixed(1) },
+  };
 }
 
 // ── Main ──
@@ -281,9 +328,10 @@ try {
 
   // 1. Bun (JSC) & Node (V8) benchmarks
   console.log("Running Bun (JSC) and Node (V8) benchmarks...");
+  const emptyPath = join(dir, "empty.mjs");
   const [bunBench, nodeBench] = await Promise.all([
-    runJsRuntimeBench(["bun"], nativePath, compiledPath),
-    runJsRuntimeBench(["node"], nativePath, compiledPath),
+    runJsRuntimeBench(["bun"], emptyPath, nativePath, compiledPath),
+    runJsRuntimeBench(["node"], emptyPath, nativePath, compiledPath),
   ]);
 
   // 2. Native workerd V8 benchmark (heap, 16-isolate boot/RSS, HTTP throughput)

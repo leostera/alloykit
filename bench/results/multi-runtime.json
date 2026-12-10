@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-10T02:33:52.169Z",
+  "timestamp": "2026-12-10T02:36:16.775Z",
   "machine": {
     "platform": "darwin",
     "arch": "arm64",
@@ -8,11 +8,11 @@
   "effectVersion": "4.2.1",
   "bundle": {
     "nativeMinBytes": 373844,
-    "compiledMinBytes": 6019,
-    "minRatio": 62.1,
+    "compiledMinBytes": 6343,
+    "minRatio": 58.9,
     "nativeGzBytes": 124347,
-    "compiledGzBytes": 1499,
-    "gzRatio": 83,
+    "compiledGzBytes": 1599,
+    "gzRatio": 77.8,
     "hasEval": false,
     "effectStripped": true
   },
@@ -20,84 +20,114 @@
     "bun": {
       "runtimeVersion": "Bun 1.4.5",
       "valid": {
-        "native": 15375.6,
-        "compiled": 332.3,
-        "speedup": 46.3
+        "native": 14775.3,
+        "compiled": 316.9,
+        "speedup": 46.6
       },
       "typedErr": {
-        "native": 12573.2,
-        "compiled": 939.4,
-        "speedup": 13.4
+        "native": 11510.9,
+        "compiled": 685.5,
+        "speedup": 16.8
       },
       "schemaReject": {
-        "native": 10785.4,
-        "compiled": 555,
-        "speedup": 19.4
+        "native": 10404.3,
+        "compiled": 266.3,
+        "speedup": 39.1
       },
       "asyncValid": {
-        "native": 15128.5,
-        "compiled": 1362.3,
-        "speedup": 11.1
+        "native": 15400.8,
+        "compiled": 1443.8,
+        "speedup": 10.7
+      },
+      "coldHeapDeltaKb": {
+        "native": 2549,
+        "compiled": 48,
+        "ratio": 53.1
+      },
+      "rssDeltaKb": {
+        "native": 8176,
+        "compiled": 1,
+        "ratio": 8176
+      },
+      "coldStartupDeltaMs": {
+        "native": 24.49,
+        "compiled": 0.37,
+        "speedup": 66.2
       }
     },
     "node": {
       "runtimeVersion": "Node v26.14.0",
       "valid": {
-        "native": 13600.7,
-        "compiled": 154.8,
-        "speedup": 87.9
+        "native": 13400.1,
+        "compiled": 148.5,
+        "speedup": 90.2
       },
       "typedErr": {
-        "native": 17259.9,
-        "compiled": 2107.3,
-        "speedup": 8.2
+        "native": 17004.1,
+        "compiled": 177.3,
+        "speedup": 95.9
       },
       "schemaReject": {
-        "native": 13066.7,
-        "compiled": 2015.2,
-        "speedup": 6.5
+        "native": 13015.2,
+        "compiled": 138.5,
+        "speedup": 94
       },
       "asyncValid": {
-        "native": 13452.7,
-        "compiled": 583.2,
-        "speedup": 23.1
+        "native": 13152.2,
+        "compiled": 563.2,
+        "speedup": 23.4
+      },
+      "coldHeapDeltaKb": {
+        "native": 2591.5,
+        "compiled": 24.3,
+        "ratio": 106.6
+      },
+      "rssDeltaKb": {
+        "native": 12208.6,
+        "compiled": 160,
+        "ratio": 76.3
+      },
+      "coldStartupDeltaMs": {
+        "native": 20.87,
+        "compiled": 0.23,
+        "speedup": 90.7
       }
     },
     "workerd": {
       "coldHeapDeltaKb": {
         "native": 1971.1,
-        "compiled": 18.5,
-        "ratio": 106.5
+        "compiled": 19.7,
+        "ratio": 100.1
       },
       "rssDeltaPerIsolateKb": {
-        "native": 5728,
-        "compiled": 34,
-        "ratio": 168.5
+        "native": 5732,
+        "compiled": 19,
+        "ratio": 301.7
       },
       "coldBootDeltaPerIsolateMs": {
-        "native": 27.24,
-        "compiled": 0.56,
-        "speedup": 48.6
+        "native": 28.31,
+        "compiled": 0.66,
+        "speedup": 42.9
       },
       "valid": {
-        "native": 10556,
-        "compiled": 106.9,
-        "speedup": 98.7
+        "native": 10350.2,
+        "compiled": 103,
+        "speedup": 100.5
       },
       "typedErr": {
-        "native": 16046,
-        "compiled": 2679.9,
-        "speedup": 6
+        "native": 15295.6,
+        "compiled": 148.5,
+        "speedup": 103
       },
       "schemaReject": {
-        "native": 14684.6,
-        "compiled": 3046.4,
-        "speedup": 4.8
+        "native": 14229,
+        "compiled": 96.4,
+        "speedup": 147.6
       },
       "asyncValid": {
-        "native": 11169,
-        "compiled": 532.7,
-        "speedup": 21
+        "native": 10983.2,
+        "compiled": 575.1,
+        "speedup": 19.1
       }
     }
   }

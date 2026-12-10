@@ -115,33 +115,58 @@ export async function _runPromiseExit<A, E = unknown>(
   return { _tag: "Success", value: r };
 }
 
-export function _taggedError<Tag extends string>(tag: Tag): new (props?: Record<string, unknown>) => Error & { readonly _tag: Tag } {
-  return class extends Error {
-    readonly _tag: Tag = tag;
-    constructor(props?: Record<string, unknown>) {
-      super(props && typeof props.message === "string" ? props.message : undefined);
-      this.name = tag;
-      if (props) Object.assign(this, props);
-    }
-  };
+export function _taggedError<Tag extends string>(
+  tag: Tag,
+): new (props?: Record<string, unknown>) => Error & { readonly _tag: Tag } {
+  function Tagged(this: unknown, props?: Record<string, unknown>) {
+    const self = Object.create(new.target.prototype);
+    self._tag = tag;
+    self.name = tag;
+    self.message = props && typeof props.message === "string" ? props.message : "";
+    if (props) Object.assign(self, props);
+    return self;
+  }
+  Tagged.prototype = Object.create(Error.prototype, {
+    constructor: { value: Tagged, writable: true, configurable: true },
+    stack: {
+      get(this: { message?: string }) {
+        return new Error(this.message).stack;
+      },
+      configurable: true,
+    },
+  });
+  return Tagged as unknown as new (props?: Record<string, unknown>) => Error & { readonly _tag: Tag };
 }
 
-export class _ParseError extends Error {
-  readonly _tag = "SchemaError" as const;
+export interface _ParseErrorShape extends Error {
+  readonly _tag: "SchemaError";
   readonly path: string;
-  constructor(path: string, message: string) {
-    super(path === "$" ? message : `${path}: ${message}`);
-    this.name = "SchemaError";
-    this.path = path;
-  }
+}
+
+const _ParseErrorProto = Object.create(Error.prototype, {
+  name: { value: "SchemaError", enumerable: false, configurable: true },
+  stack: {
+    get(this: { message?: string }) {
+      return new Error(this.message).stack;
+    },
+    configurable: true,
+  },
+});
+
+export function _makeParseError(path: string, message: string): _ParseErrorShape {
+  const err = Object.create(_ParseErrorProto);
+  err._tag = "SchemaError";
+  err.path = path;
+  err.message = path === "$" ? message : `${path}: ${message}`;
+  return err;
 }
 
 export function _schemaFail(path: string, message: string): _Fail {
-  return new _Fail(new _ParseError(path, message));
+  return new _Fail(_makeParseError(path, message));
 }
 
 export function _schemaThrow(path: string, message: string): never {
-  throw new _ParseError(path, message);
+  throw _makeParseError(path, message);
 }
 
 export function _exitIsSuccess<A, E>(exit: CompiledExit<A, E>): exit is CompiledExitSuccess<A> {

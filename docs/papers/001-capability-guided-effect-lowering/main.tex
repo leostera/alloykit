@@ -42,11 +42,14 @@ runtime. We mechanize semantic preservation (observational bisimulation over
 outcomes and side-effect traces) in Lean~4 with zero \texttt{sorry}, model-check
 channel unwinding, diamond layer memoization, and AST pruning invariants in
 Spock, and validate against both a differential AST fuzzer and Effect~4.2.1's
-upstream test suite (526/526 passing, zero regressions). On a representative
-Effect~4.2.1 worker application, \texttt{@alloykit/effect} reduces minified
-bundle size by $127.6\times$ ($363.6\text{ KB} \to 2.85\text{ KB}$), gzipped
-size by $114.3\times$ ($121.1\text{ KB} \to 1.06\text{ KB}$), and valid
-request latency by $60.7\times$ ($9{,}608\text{ ns} \to 158\text{ ns}$).
+upstream test suite (526/526 passing, zero regressions). Across native Cloudflare \texttt{workerd} V8, Node~v26 V8, and Bun~1.4.5
+JSC on a representative Effect~4.2.1 worker application,
+\texttt{@alloykit/effect} reduces gzipped bundle size by $77.8\times$
+($121.4\text{ KB} \to 1.56\text{ KB}$), \texttt{workerd} cold V8 heap by
+$100.1\times$ ($1{,}971\text{ KB} \to 19.7\text{ KB}$), isolate cold boot
+by $42.9\times$ ($28.31\text{ ms} \to 0.66\text{ ms}$), and request latency
+by $100.5\times$ on valid requests ($10{,}350\text{ ns} \to 103.0\text{ ns}$),
+$103.0\times$ on typed errors, and $147.6\times$ on schema rejections.
 \end{abstract}
 
 \section{Introduction}
@@ -172,28 +175,35 @@ We run two automated oracles against real \texttt{effect@4.2.1}:
   \item \textbf{Upstream Effect~4.2.1 Vitest oracle} (\texttt{scripts/upstream-oracle.ts}): 7 core upstream suites (\texttt{Context}, \texttt{Data}, \texttt{Effect}, \texttt{EffectEager}, \texttt{Exit}, \texttt{Layer}, \texttt{Match}) executed baseline vs. \texttt{@alloykit/vite} with \texttt{it.effect} bridging: \textbf{526/526 passing, 0 regressions}. Running the upstream oracle directly surfaced three subtle soundness bugs (TS \texttt{ExpressionWithTypeArguments} pruning, ambient \texttt{Fiber.getCurrent()} inside \texttt{Effect.map}, and parameter names literally equal to \texttt{"\_"}), all fixed and codified in Spock specs.
 \end{itemize}
 
-\subsection{Bundle Size \& Latency (\texttt{bench/results/effect-v4.json})}
-Measured on Bun~1.4.5 with esbuild~0.27.7 against identical TypeScript source
-(\texttt{Context.Service}, diamond \texttt{Layer}, \texttt{Effect.fn},
-\texttt{Effect.gen}, \texttt{Schema.decodeUnknownEffect},
-\texttt{Data.TaggedError}, \texttt{Effect.catchTags}, \texttt{Effect.provide}):
+\subsection{Multi-Runtime Evaluation (\texttt{bench/results/multi-runtime.json})}
+We evaluate all five core metrics---correctness ($1{,}387$ local differential
+assertions including $256$ adversarial payloads and $800$ randomized
+\texttt{(program, args)} pairs, plus $526/526$ upstream tests), performance,
+bundle size ($365.1\text{ KB} \to 6.19\text{ KB}$ minified,
+$121.4\text{ KB} \to 1.56\text{ KB}$ gzipped, zero \texttt{eval},
+\texttt{effect} 100\% stripped), memory usage, and cold startup---across
+native \texttt{workerd} V8, Node~v26 V8, and Bun~1.4.5 JSC. Prototype-linked
+\texttt{\_taggedError} and \texttt{\_ParseError} objects defer V8 stack
+capture to a lazy \texttt{.stack} getter while preserving \texttt{instanceof Error},
+cutting V8 typed-error and schema-rejection paths by $18\times$--$31\times$.
 
-\begin{table}[h]
+\begin{table*}[t]
 \centering
 \footnotesize
 \begin{tabular}{@{}lrrr@{}}
 \toprule
-Metric & Native \texttt{4.2.1} & \texttt{@alloykit/effect} & Improvement \\
+Metric (Native \texttt{effect@4.2.1} $\to$ \texttt{@alloykit/effect}) & \texttt{workerd} (V8) & Node v26 (V8) & Bun 1.4.5 (JSC) \\
 \midrule
-Minified bundle & 363.6 KB & 2.85 KB & 127.6$\times$ smaller \\
-Gzipped bundle  & 121.1 KB & 1.06 KB & 114.3$\times$ smaller \\
-Valid request   & 9,608 ns & 158.3 ns & 60.7$\times$ faster \\
-Typed error     & 10,472 ns & 492.2 ns & 21.3$\times$ faster \\
-Schema reject   & 9,885 ns & 440.7 ns & 22.4$\times$ faster \\
+Cold heap $\Delta$ (KB)         & $1{,}971 \to 19.7$ ($100.1\times$) & $2{,}592 \to 24.3$ ($106.6\times$) & $2{,}549 \to 48.0$ ($53.1\times$) \\
+Cold startup $\Delta$ (ms)      & $28.31 \to 0.66$ ($42.9\times$)   & $20.87 \to 0.23$ ($90.7\times$)    & $24.49 \to 0.37$ ($66.2\times$) \\
+Valid sync (ns/op)               & $10{,}350 \to 103.0$ ($100.5\times$) & $13{,}400 \to 148.5$ ($90.2\times$) & $14{,}775 \to 316.9$ ($46.6\times$) \\
+Typed error \texttt{NotFound} (ns) & $15{,}296 \to 148.5$ ($103.0\times$) & $17{,}004 \to 177.3$ ($95.9\times$) & $11{,}511 \to 685.5$ ($16.8\times$) \\
+Schema reject (ns/op)            & $14{,}229 \to 96.4$ ($147.6\times$)  & $13{,}015 \to 138.5$ ($94.0\times$) & $10{,}404 \to 266.3$ ($39.1\times$) \\
+Async Promise (ns/op)            & $10{,}983 \to 575.1$ ($19.1\times$)  & $13{,}152 \to 563.2$ ($23.4\times$) & $15{,}401 \to 1{,}444$ ($10.7\times$) \\
 \bottomrule
 \end{tabular}
-\caption{Native \texttt{effect@4.2.1} vs. \texttt{@alloykit/effect} (zero code changes, zero \texttt{eval}, \texttt{effect} 100\% tree-shaken).}
-\end{table}
+\caption{Five-metric multi-runtime comparison on identical Effect~4.2.1 Worker source (zero code changes, zero \texttt{eval}).}
+\end{table*}
 
 \section{Explicit Tradeoffs \& Future Work}
 Compiled production bundles intentionally trade four fiber-VM features that
