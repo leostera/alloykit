@@ -20,6 +20,7 @@ export interface RuntimeNames {
   readonly schemaFail: string;
   readonly schemaThrow: string;
   readonly unknownError: string;
+  readonly makeStandardSchema: string;
 }
 
 export interface CodegenContext {

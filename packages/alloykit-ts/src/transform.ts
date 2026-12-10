@@ -52,11 +52,14 @@ import { collectFuelPureFunctions, tryFuelEvaluateExpr } from "./fuel-eval.js";
 import {
   collectDeadPrivateMemberEdits,
   collectSwitchMergeEdits,
+  collectUnreachableAfterTermEdits,
   tryFoldArrayConcat,
+  tryFoldArrayOf,
   tryFoldOptionalChain,
   tryFoldPartialArrayJoin,
   tryInlineIife,
   tryLowerLargeJsonLiteral,
+  trySimplifyBooleanContext,
   tryStripUnusedRestParam,
 } from "./wave6.js";
 import {
@@ -1429,8 +1432,15 @@ async function runTsPass(
   ): void => {
     if (ts.isTypeNode(node)) return;
 
-    // Block-level lexical immutable primitive `const` propagation!
+    // Block-level lexical immutable primitive `const` propagation + Wave 7 unreachable-code pruning!
     if (ts.isBlock(node)) {
+      const deadTailEdits = collectUnreachableAfterTermEdits(node);
+      if (deadTailEdits.length > 0) {
+        for (const e of deadTailEdits) edits.push(e);
+        sites += deadTailEdits.length;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:deadAfterReturn" });
+        return;
+      }
       const blockShadow = new Set(extendShadowedScope(node, shadowed));
       const blockConsts = new Map(localConsts);
       // Remove any shadowed outer const names first
@@ -1526,11 +1536,19 @@ async function runTsPass(
       }
     }
 
-    // Wave 6 Pass 1 (Oxc chain.rs): Optional-chain folding
-    if (
-      (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isCallExpression(node)) &&
-      node.questionDotToken
-    ) {
+    // Wave 7 Pass B (Oxc): Boolean-context simplification
+    if (ts.isExpression(node)) {
+      const boolSimp = trySimplifyBooleanContext(node, sf, source, shadowed);
+      if (boolSimp !== null) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: boolSimp });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:boolContext" });
+        return;
+      }
+    }
+
+    // Wave 6 Pass 1 (Oxc chain.rs): Optional-chain folding (incl. full nullish chains)
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isCallExpression(node)) {
       const foldedChain = tryFoldOptionalChain(node, sf, source, localConsts, shadowed);
       if (foldedChain !== null) {
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: foldedChain });
@@ -1947,6 +1965,14 @@ async function runTsPass(
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: concatRepl });
         sites++;
         options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:concatFold" });
+        return;
+      }
+
+      const arrayOfRepl = tryFoldArrayOf(node, sf, source, shadowed);
+      if (arrayOfRepl !== null) {
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: arrayOfRepl });
+        sites++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:arrayOfFold" });
         return;
       }
 

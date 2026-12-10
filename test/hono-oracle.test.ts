@@ -568,6 +568,58 @@ describe("@alloykit/hono differential oracle", () => {
       expect(await tr1.json()).toEqual({ result: { data: { greeting: "Hello Leo" } } });
       const tr2 = await tMod.handle(new Request("http://localhost/trpc/greet?input=" + encodeURIComponent(JSON.stringify({ name: "" }))));
       expect(tr2.status).toBe(400);
+
+      // 3) 3-Way Fusion: Hono ⋈ sValidator ⋈ Effect v4 Schema.toStandardSchemaV1 strips hono, @hono/standard-validator, AND effect 100%!
+      const effHonoSrc = `
+        import { Hono } from "hono";
+        import { sValidator } from "@hono/standard-validator";
+        import { Schema } from "effect";
+
+        const ItemStd = Schema.toStandardSchemaV1(
+          Schema.Struct({ sku: Schema.String, qty: Schema.Number }),
+        );
+        const app = new Hono();
+        app.post("/items", sValidator("json", ItemStd), (c) => {
+          const item = c.req.valid("json");
+          return c.json({ ok: true, sku: item.sku, qty: item.qty }, 201);
+        });
+        export default app;
+      `;
+      const effEntry = join(dir, "hono-effect-std.ts");
+      const effOut = join(dir, "hono-effect-std.mjs");
+      await writeFile(effEntry, effHonoSrc, "utf8");
+      await esbuild.build({
+        entryPoints: [effEntry],
+        bundle: true,
+        format: "esm",
+        platform: "neutral",
+        outfile: effOut,
+        nodePaths: [join(process.cwd(), "node_modules")],
+        plugins: [
+          alloykitEsbuild({
+            runtimeSpecifier: resolve(process.cwd(), "packages/alloykit-effect/dist/runtime.js"),
+            honoRuntimeModule: resolve(process.cwd(), "packages/alloykit-hono/dist/runtime.js"),
+          }),
+        ],
+      });
+      const effCode = await readFile(effOut, "utf8");
+      assertHonoStrippedAndSafe(effCode);
+      expect(effCode).not.toContain("node_modules/effect");
+      expect(effCode).not.toContain("@hono/standard-validator");
+      const effApp = ((await import(pathToFileURL(effOut).href)) as { default: { fetch: (r: Request) => Promise<Response> | Response } }).default;
+      const er1 = await effApp.fetch(new Request("http://localhost/items", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sku: "bolt", qty: 4 }),
+      }));
+      expect(er1.status).toBe(201);
+      expect(await er1.json()).toEqual({ ok: true, sku: "bolt", qty: 4 });
+      const er2 = await effApp.fetch(new Request("http://localhost/items", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sku: 123, qty: "bad" }),
+      }));
+      expect(er2.status).toBe(400);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

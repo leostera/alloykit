@@ -148,6 +148,7 @@ export async function transformEffectSource(
     schemaFail: `${prefix}schemaFail`,
     schemaThrow: `${prefix}schemaThrow`,
     unknownError: `${prefix}unknownError`,
+    makeStandardSchema: `${prefix}makeStandardSchema`,
   };
   const exitIsSuccessName = `${prefix}exitIsSuccess`;
   const exitIsFailureName = `${prefix}exitIsFailure`;
@@ -442,7 +443,7 @@ export async function transformEffectSource(
   // ── Pass 2: Walk AST to find & rewrite boundary call sites ──
 
   const pendingCalls: Array<{
-    readonly kind: "runSync" | "runSyncExit" | "runPromise" | "runPromiseExit" | "mrtRunSync" | "mrtRunSyncExit" | "mrtRunPromise" | "mrtRunPromiseExit" | "exitIsSuccess" | "exitIsFailure" | "match" | "schemaDecodeSync" | "schemaIs" | "bridgeTestEffect" | "fusedGen" | "fusedFnUntraced";
+    readonly kind: "runSync" | "runSyncExit" | "runPromise" | "runPromiseExit" | "mrtRunSync" | "mrtRunSyncExit" | "mrtRunPromise" | "mrtRunPromiseExit" | "exitIsSuccess" | "exitIsFailure" | "match" | "schemaDecodeSync" | "schemaIs" | "schemaStandardV1" | "bridgeTestEffect" | "fusedGen" | "fusedFnUntraced";
     readonly node: ts.CallExpression;
     readonly shadowed: ReadonlySet<string>;
     readonly bridgeExpr?: ts.Expression;
@@ -510,6 +511,13 @@ export async function transformEffectSource(
       }
       if (isNsMember(node.expression, "Exit", "isFailure", ctx, shadowed) && node.arguments.length === 1) {
         pendingCalls.push({ kind: "exitIsFailure", node, shadowed });
+        coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
+        return;
+      }
+
+      // Standalone Schema.toStandardSchemaV1(S) -> zero-dep Standard Schema v1 (~standard)!
+      if (isNsMember(node.expression, "Schema", "toStandardSchemaV1", ctx, shadowed) && node.arguments.length === 1) {
+        pendingCalls.push({ kind: "schemaStandardV1", node, shadowed });
         coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
         return;
       }
@@ -849,6 +857,25 @@ export async function transformEffectSource(
         continue;
       }
 
+      if (call.kind === "schemaStandardV1") {
+        let validator: string;
+        try {
+          const liveSchema = await evaluateExpressionSlice(sf, source, filePath, call.node.arguments[0]!);
+          validator = compileEffectV4Schema(liveSchema, schemaHelpers);
+        } catch (err) {
+          throw new AlloyEffectUnsupportedError(`Schema.toStandardSchemaV1 compile fallback: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        usedRuntime.add("makeStandardSchema");
+        edits.push({
+          start: call.node.getStart(sf),
+          end: call.node.getEnd(),
+          replacement: `${rt.makeStandardSchema}(${validator})`,
+        });
+        compiledCount++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: call.kind });
+        continue;
+      }
+
       if (call.kind === "schemaIs") {
         const outer = unwrapParens(call.node.expression) as ts.CallExpression;
         let validator: string;
@@ -1088,6 +1115,7 @@ export async function transformEffectSource(
     schemaFail: "_schemaFail",
     schemaThrow: "_schemaThrow",
     unknownError: "_unknownError",
+    makeStandardSchema: "_makeStandardSchema",
   };
   for (const key of usedRuntime) {
     rtImports.push(`${runtimeKeyToExport[key]} as ${rt[key]}`);

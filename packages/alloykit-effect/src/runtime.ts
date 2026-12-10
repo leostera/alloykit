@@ -195,3 +195,65 @@ export function _exitIsSuccess<A, E>(exit: CompiledExit<A, E>): exit is Compiled
 export function _exitIsFailure<A, E>(exit: CompiledExit<A, E>): exit is CompiledExitFailure<E> {
   return exit._tag === "Failure";
 }
+
+function _parseStdPath(raw: string): Array<PropertyKey> {
+  if (!raw || raw === "$") return [];
+  const out: Array<PropertyKey> = [];
+  let i = raw.startsWith("$") ? 1 : 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === ".") {
+      i++;
+      const start = i;
+      while (i < raw.length && raw[i] !== "." && raw[i] !== "[") i++;
+      if (i > start) out.push(raw.slice(start, i));
+    } else if (ch === "[") {
+      i++;
+      const end = raw.indexOf("]", i);
+      if (end === -1) break;
+      const inner = raw.slice(i, end);
+      if (inner.startsWith('"') && inner.endsWith('"')) {
+        try { out.push(JSON.parse(inner) as string); } catch { out.push(inner.slice(1, -1)); }
+      } else {
+        const n = Number(inner);
+        out.push(Number.isInteger(n) && String(n) === inner ? n : inner);
+      }
+      i = end + 1;
+    } else {
+      const start = i;
+      while (i < raw.length && raw[i] !== "." && raw[i] !== "[") i++;
+      if (i > start) out.push(raw.slice(start, i));
+    }
+  }
+  return out;
+}
+
+/** Zero-dependency Standard Schema v1 wrapper for compiled Effect v4 schemas. */
+export function _makeStandardSchema<A>(
+  validateFn: (input: unknown) => A | _Fail,
+): {
+  readonly "~standard": {
+    readonly version: 1;
+    readonly vendor: "effect";
+    readonly validate: (value: unknown) =>
+      | { readonly value: A; readonly issues?: undefined }
+      | { readonly issues: ReadonlyArray<{ readonly message: string; readonly path?: ReadonlyArray<PropertyKey> }> };
+  };
+} {
+  return {
+    "~standard": {
+      version: 1,
+      vendor: "effect",
+      validate(value: unknown) {
+        const res = validateFn(value);
+        if (res instanceof _Fail) {
+          const err = res.e as { readonly path?: string; readonly message?: string };
+          const path = _parseStdPath(typeof err?.path === "string" ? err.path : "$");
+          const message = typeof err?.message === "string" ? err.message : "Validation failed";
+          return { issues: [path.length > 0 ? { message, path } : { message }] };
+        }
+        return { value: res };
+      },
+    },
+  };
+}

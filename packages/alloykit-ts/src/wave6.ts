@@ -85,6 +85,25 @@ function isPureStaticNullishExpr(
  *   - `null?.a?.b` / `STATIC_NULL?.x()` -> `undefined`
  *   - `KNOWN_OBJ?.a` / `({ a: 1 })?.a` -> `KNOWN_OBJ.a`
  */
+function hasNullishOptionalChainRoot(
+  node: ts.Expression,
+  constEnv: ReadonlyMap<string, StaticConstValue>,
+  shadowed: ReadonlySet<string>,
+): boolean {
+  let cur: ts.Expression = node;
+  while (
+    ts.isPropertyAccessExpression(cur) ||
+    ts.isElementAccessExpression(cur) ||
+    ts.isCallExpression(cur)
+  ) {
+    if (cur.questionDotToken && isPureStaticNullishExpr(cur.expression, constEnv, shadowed)) {
+      return true;
+    }
+    cur = cur.expression;
+  }
+  return false;
+}
+
 export function tryFoldOptionalChain(
   node: ts.PropertyAccessExpression | ts.ElementAccessExpression | ts.CallExpression,
   sf: ts.SourceFile,
@@ -92,19 +111,20 @@ export function tryFoldOptionalChain(
   constEnv: ReadonlyMap<string, StaticConstValue>,
   shadowed: ReadonlySet<string>,
 ): string | null {
-  if (!node.questionDotToken) return null;
   if (ts.isDeleteExpression(node.parent)) return null;
 
+  const p = node.parent;
+  const isInnerChain =
+    (ts.isPropertyAccessExpression(p) && p.expression === node) ||
+    (ts.isElementAccessExpression(p) && p.expression === node) ||
+    (ts.isCallExpression(p) && p.expression === node);
+  if (!isInnerChain && hasNullishOptionalChainRoot(node, constEnv, shadowed)) {
+    return "undefined";
+  }
+
+  if (!node.questionDotToken) return null;
   const base = node.expression;
   if (isPureStaticNullishExpr(base, constEnv, shadowed)) {
-    const p = node.parent;
-    const isInnerChain =
-      (ts.isPropertyAccessExpression(p) && p.expression === node) ||
-      (ts.isElementAccessExpression(p) && p.expression === node) ||
-      (ts.isCallExpression(p) && p.expression === node);
-    if (!isInnerChain) {
-      return "undefined";
-    }
     return null;
   }
 
@@ -460,7 +480,10 @@ export function tryStripUnusedRestParam(
   if (usedOrUnsafe) return null;
 
   if (fn.parameters.length === 1) {
-    return { start: last.getStart(sf), end: last.getEnd(), replacement: "" };
+    const after = source.slice(last.getEnd());
+    const trailingCommaMatch = after.match(/^\s*,/);
+    const end = trailingCommaMatch ? last.getEnd() + trailingCommaMatch[0].length : last.getEnd();
+    return { start: last.getStart(sf), end, replacement: "" };
   }
   const prev = fn.parameters[fn.parameters.length - 2]!;
   const slice = source.slice(prev.getEnd(), last.getEnd());
@@ -612,6 +635,134 @@ export function collectSwitchMergeEdits(sw: ts.SwitchStatement, sf: ts.SourceFil
   }
 
   return edits;
+}
+
+/**
+ * Wave 7 Pass A (Oxc replace_known_methods.rs): Array.of(a, b) -> [a, b].
+ */
+export function tryFoldArrayOf(
+  call: ts.CallExpression,
+  sf: ts.SourceFile,
+  source: string,
+  shadowed: ReadonlySet<string>,
+): string | null {
+  if (shadowed.has("Array")) return null;
+  if (!ts.isPropertyAccessExpression(call.expression)) return null;
+  if (!ts.isIdentifier(call.expression.expression) || call.expression.expression.text !== "Array") return null;
+  if (call.expression.name.text !== "of") return null;
+  const args = call.arguments.map((a) => source.slice(a.getStart(sf), a.getEnd())).join(", ");
+  return `[${args}]`;
+}
+
+/**
+ * Wave 7 Pass B (Oxc minimize_expression_in_boolean_context.rs):
+ *   - In boolean conditions (if/while/ternary): Boolean(x) -> x, !!x -> x
+ *   - Anywhere: !Boolean(x) -> !(x)
+ */
+export function trySimplifyBooleanContext(
+  node: ts.Expression,
+  sf: ts.SourceFile,
+  source: string,
+  shadowed: ReadonlySet<string>,
+): string | null {
+  const u = unwrapParens(node);
+  if (
+    ts.isPrefixUnaryExpression(u) &&
+    u.operator === ts.SyntaxKind.ExclamationToken &&
+    !shadowed.has("Boolean")
+  ) {
+    const inner = unwrapParens(u.operand);
+    if (
+      ts.isCallExpression(inner) &&
+      ts.isIdentifier(inner.expression) &&
+      inner.expression.text === "Boolean" &&
+      inner.arguments.length === 1 &&
+      !ts.isSpreadElement(inner.arguments[0]!)
+    ) {
+      return `!(${source.slice(inner.arguments[0]!.getStart(sf), inner.arguments[0]!.getEnd())})`;
+    }
+  }
+
+  const p = node.parent;
+  const isBoolCond =
+    (ts.isIfStatement(p) && p.expression === node) ||
+    (ts.isWhileStatement(p) && p.expression === node) ||
+    (ts.isConditionalExpression(p) && p.condition === node);
+  if (!isBoolCond) return null;
+
+  if (
+    ts.isPrefixUnaryExpression(u) &&
+    u.operator === ts.SyntaxKind.ExclamationToken &&
+    ts.isPrefixUnaryExpression(unwrapParens(u.operand)) &&
+    (unwrapParens(u.operand) as ts.PrefixUnaryExpression).operator === ts.SyntaxKind.ExclamationToken
+  ) {
+    const inner = (unwrapParens(u.operand) as ts.PrefixUnaryExpression).operand;
+    return `(${source.slice(inner.getStart(sf), inner.getEnd())})`;
+  }
+
+  if (
+    !shadowed.has("Boolean") &&
+    ts.isCallExpression(u) &&
+    ts.isIdentifier(u.expression) &&
+    u.expression.text === "Boolean" &&
+    u.arguments.length === 1 &&
+    !ts.isSpreadElement(u.arguments[0]!)
+  ) {
+    return `(${source.slice(u.arguments[0]!.getStart(sf), u.arguments[0]!.getEnd())})`;
+  }
+
+  return null;
+}
+
+/**
+ * Wave 7 Pass C (Oxc remove_dead_code.rs + keep_var.rs):
+ *   Remove unreachable trailing statements after return/throw/break/continue,
+ *   ONLY when none contain hoisted var or function declarations.
+ */
+export function collectUnreachableAfterTermEdits(block: ts.Block): TextEdit[] {
+  const stmts = block.statements;
+  if (stmts.length < 2) return [];
+  let termIdx = -1;
+  for (let i = 0; i < stmts.length - 1; i++) {
+    const st = stmts[i]!;
+    if (
+      ts.isReturnStatement(st) ||
+      ts.isThrowStatement(st) ||
+      ts.isBreakStatement(st) ||
+      ts.isContinueStatement(st)
+    ) {
+      termIdx = i;
+      break;
+    }
+  }
+  if (termIdx === -1) return [];
+
+  let hasHoisted = false;
+  const checkHoist = (n: ts.Node): void => {
+    if (hasHoisted) return;
+    if (ts.isFunctionLike(n)) {
+      if (ts.isFunctionDeclaration(n)) hasHoisted = true;
+      return;
+    }
+    if (
+      ts.isVariableStatement(n) &&
+      (n.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0
+    ) {
+      hasHoisted = true;
+      return;
+    }
+    ts.forEachChild(n, checkHoist);
+  };
+  for (let i = termIdx + 1; i < stmts.length; i++) {
+    checkHoist(stmts[i]!);
+  }
+  if (hasHoisted) return [];
+
+  return [{
+    start: stmts[termIdx + 1]!.getFullStart(),
+    end: stmts[stmts.length - 1]!.getEnd(),
+    replacement: "",
+  }];
 }
 
 function tokenizeNormalized(code: string): string {

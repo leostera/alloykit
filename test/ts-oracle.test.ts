@@ -1043,4 +1043,66 @@ export function process(nums: number[]) {
       await pair.cleanup();
     }
   });
+
+  test("Wave 7: Object.freeze const folding, Array.of, Boolean-context simplification, unreachable dead code after return (with hoisted var/fn guards), full nullish chain collapse, & trailing-comma rest param", async () => {
+    const src = `
+      const ROLES = Object.freeze({ admin: 100, editor: 50, viewer: 10 });
+      const ALLOWED = Object.freeze(["GET", "POST", "PUT"]);
+
+      export function checkFrozen(m: string) {
+        return {
+          admin: ROLES.admin,
+          ok: ALLOWED.includes(m),
+          merged: { ...ROLES, guest: 1 },
+        };
+      }
+
+      export function wave7Exprs(x: unknown) {
+        const arr = Array.of(1, 2, 3);
+        let flag = 0;
+        if (Boolean(x)) flag += 1;
+        if (!!x) flag += 2;
+        const neg = !Boolean(x);
+        let side = 0;
+        const shortNull = (null as any)?.a.b(++side);
+        return { arr, flag, neg, side, shortNull };
+      }
+
+      export function deadAfterReturn() {
+        return "FAST_RETURN";
+        const dead = "DEAD_AFTER_RETURN_SENTINEL";
+        return dead;
+      }
+
+      export function hoistedVarAfterReturn(): string {
+        const v = typeof hoistedVar;
+        return v + ":" + hoistedFn();
+        var hoistedVar = 1;
+        function hoistedFn() { return "HOISTED_OK"; }
+      }
+
+      export function singleRestOnly(...unused: unknown[]) {
+        return 42;
+      }
+    `;
+
+    const pair = await buildTsPair(src);
+    try {
+      expect(pair.compiledCode).not.toContain("Array.of(");
+      expect(pair.compiledCode).not.toContain("Boolean(");
+      expect(pair.compiledCode).not.toContain("DEAD_AFTER_RETURN_SENTINEL");
+      expect(pair.compiledCode).toContain("HOISTED_OK");
+      expect(pair.compiledCode).not.toContain("unused");
+
+      expect(pair.compiledMod.checkFrozen("POST")).toEqual(pair.nativeMod.checkFrozen("POST"));
+      expect(pair.compiledMod.checkFrozen("DELETE")).toEqual(pair.nativeMod.checkFrozen("DELETE"));
+      expect(pair.compiledMod.wave7Exprs("hi")).toEqual(pair.nativeMod.wave7Exprs("hi"));
+      expect(pair.compiledMod.wave7Exprs(0)).toEqual(pair.nativeMod.wave7Exprs(0));
+      expect(pair.compiledMod.deadAfterReturn()).toBe("FAST_RETURN");
+      expect(pair.compiledMod.hoistedVarAfterReturn()).toBe("undefined:HOISTED_OK");
+      expect(pair.compiledMod.singleRestOnly(1, 2, 3)).toBe(42);
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });
