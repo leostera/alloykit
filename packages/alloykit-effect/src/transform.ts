@@ -42,6 +42,13 @@ import {
 import { AlloyEffectUnsupportedError, type EffectIR } from "./ir.js";
 import { compileEffectV4Schema } from "./schema-v4.js";
 
+export interface EffectDiagnostic {
+  readonly filePath: string;
+  readonly kind: "compiled" | "fallback";
+  readonly site: string;
+  readonly reason?: string;
+}
+
 export interface EffectTransformOptions {
   /** Optimization preset (default: "balanced"). */
   readonly optimize?: OptimizePreset;
@@ -54,6 +61,14 @@ export interface EffectTransformOptions {
   readonly onUnsupported?: UnsupportedBehavior;
   /** Runtime specifier emitted in compiled output (default: "@alloykit/effect/runtime"). */
   readonly runtimeSpecifier?: string;
+  /** Optional telemetry callback invoked for every compiled or fallback site. */
+  readonly onDiagnostic?: (diag: EffectDiagnostic) => void;
+  /**
+   * When true, also compile fiber-free Effect expressions returned from `it.effect(...)` /
+   * `it.live(...)` callbacks and bridge the compiled result back into `Effect.suspend` so
+   * upstream Effect test suites exercise the AOT compiler directly.
+   */
+  readonly bridgeTestEffects?: boolean;
 }
 
 export interface TransformResult {
@@ -365,9 +380,10 @@ export async function transformEffectSource(
   // ── Pass 2: Walk AST to find & rewrite boundary call sites ──
 
   const pendingCalls: Array<{
-    readonly kind: "runSync" | "runSyncExit" | "runPromise" | "runPromiseExit" | "exitIsSuccess" | "exitIsFailure" | "match" | "schemaDecodeSync" | "schemaIs";
+    readonly kind: "runSync" | "runSyncExit" | "runPromise" | "runPromiseExit" | "exitIsSuccess" | "exitIsFailure" | "match" | "schemaDecodeSync" | "schemaIs" | "bridgeTestEffect";
     readonly node: ts.CallExpression;
     readonly shadowed: ReadonlySet<string>;
+    readonly bridgeExpr?: ts.Expression;
   }> = [];
 
   const coveredSpans: Array<{ start: number; end: number }> = [];
@@ -436,6 +452,40 @@ export async function transformEffectSource(
         coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
         return;
       }
+
+      // Optional upstream test oracle bridge: it.effect("...", () => <Effect>) / it.live("...", () => <Effect>)
+      if (
+        options.bridgeTestEffects &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        ts.isIdentifier(node.expression.expression) &&
+        node.expression.expression.text === "it" &&
+        (node.expression.name.text === "effect" || node.expression.name.text === "live") &&
+        node.arguments.length >= 2
+      ) {
+        const fnArg = unwrapParens(node.arguments[1]!);
+        if ((ts.isArrowFunction(fnArg) || ts.isFunctionExpression(fnArg)) && !fnArg.asteriskToken) {
+          let bodyExpr: ts.Expression | null = null;
+          if (!ts.isBlock(fnArg.body)) {
+            bodyExpr = fnArg.body;
+          } else if (
+            fnArg.body.statements.length === 1 &&
+            ts.isReturnStatement(fnArg.body.statements[0]!) &&
+            fnArg.body.statements[0]!.expression
+          ) {
+            bodyExpr = fnArg.body.statements[0]!.expression;
+          }
+          if (bodyExpr) {
+            pendingCalls.push({
+              kind: "bridgeTestEffect",
+              node,
+              shadowed: extendShadowedScope(fnArg, shadowed),
+              bridgeExpr: bodyExpr,
+            });
+            coveredSpans.push({ start: bodyExpr.getStart(sf), end: bodyExpr.getEnd() });
+            return;
+          }
+        }
+      }
     }
 
     let nextShadowed = extendShadowedScope(node, shadowed);
@@ -454,6 +504,43 @@ export async function transformEffectSource(
 
   for (const call of pendingCalls) {
     try {
+      if (call.kind === "bridgeTestEffect") {
+        if (!call.bridgeExpr) continue;
+        const effIr = await analyzeEffectExpr(call.bridgeExpr, ctx, call.shadowed, new Map(), {
+          emitEffectBodyFn: emitBodyFn,
+        });
+        if (effIr.caps.services.size > 0) {
+          throw new AlloyEffectUnsupportedError(
+            `Unprovided Effect service(s) in bridged test: ${[...effIr.caps.services].join(", ")}`,
+          );
+        }
+        // Find local binding name for Effect namespace
+        let effectNsName: string | null = null;
+        for (const [loc, ns] of imports.bindings) {
+          if (ns === "Effect") {
+            effectNsName = loc;
+            break;
+          }
+        }
+        if (!effectNsName) {
+          throw new AlloyEffectUnsupportedError("No Effect binding available for bridge");
+        }
+        usedRuntime.add("isFail");
+        usedRuntime.add("unwrapDie");
+        const thunkJs = emitEffectThunk(effIr, cgCtx, false);
+        const bridged = effIr.caps.isAsync
+          ? `${effectNsName}.suspend(() => ${effectNsName}.flatMap(${effectNsName}.promise(() => (${thunkJs})().then((_r) => (${rt.isFail}(_r) ? { _k: 1, v: _r.e } : { _k: 0, v: _r }), (_d) => ({ _k: 2, v: ${rt.unwrapDie}(_d) }))), (_x) => (_x._k === 0 ? ${effectNsName}.succeed(_x.v) : _x._k === 1 ? ${effectNsName}.fail(_x.v) : ${effectNsName}.die(_x.v))))`
+          : `${effectNsName}.suspend(() => { try { const _r = (${thunkJs})(); return ${rt.isFail}(_r) ? ${effectNsName}.fail(_r.e) : ${effectNsName}.succeed(_r); } catch (_d) { return ${effectNsName}.die(${rt.unwrapDie}(_d)); } })`;
+        edits.push({
+          start: call.bridgeExpr.getStart(sf),
+          end: call.bridgeExpr.getEnd(),
+          replacement: bridged,
+        });
+        compiledCount++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: "bridgeTestEffect" });
+        continue;
+      }
+
       if (call.kind === "exitIsSuccess") {
         usedExitIsSuccess = true;
         const argText = source.slice(call.node.arguments[0]!.getStart(sf), call.node.arguments[0]!.getEnd());
@@ -463,6 +550,7 @@ export async function transformEffectSource(
           replacement: `${exitIsSuccessName}(${argText})`,
         });
         compiledCount++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: call.kind });
         continue;
       }
 
@@ -486,6 +574,7 @@ export async function transformEffectSource(
           replacement: emitMatchExpr(matchIr, cgCtx),
         });
         compiledCount++;
+        options.onDiagnostic?.({ filePath, kind: "compiled", site: call.kind });
         continue;
       }
 
@@ -551,9 +640,11 @@ export async function transformEffectSource(
         replacement: `${rt[runnerKey]}(${thunkJs})`,
       });
       compiledCount++;
+      options.onDiagnostic?.({ filePath, kind: "compiled", site: call.kind });
     } catch (err) {
       if (err instanceof AlloyEffectUnsupportedError) {
         fallbackCount++;
+        options.onDiagnostic?.({ filePath, kind: "fallback", site: call.kind, reason: err.message });
         if (onUnsupported === "error") throw err;
         if (onUnsupported === "warn") {
           console.warn(`[alloykit/effect] ${filePath}: fallback to native effect (${err.message})`);

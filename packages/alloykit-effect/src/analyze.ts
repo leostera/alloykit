@@ -47,8 +47,22 @@ export type EffectNamespace =
 export interface EffectImportMap {
   /** local identifier -> canonical Effect namespace or `pipe` */
   readonly bindings: Map<string, EffectNamespace>;
+  /** Local identifiers bound to ambient fiber/runtime namespaces (Fiber, Clock, Scheduler, etc.) */
+  readonly fiberAmbientBindings: Set<string>;
   readonly hasEffectImports: boolean;
 }
+
+const FIBER_AMBIENT_EXPORTS = new Set<string>([
+  "Fiber",
+  "Scheduler",
+  "Supervisor",
+  "Clock",
+  "Random",
+  "Tracer",
+  "Logger",
+  "References",
+  "TestClock",
+]);
 
 const SUBPATH_TO_NS: Record<string, EffectNamespace> = {
   "effect/Effect": "Effect",
@@ -78,13 +92,15 @@ const NAMED_TO_NS: Record<string, EffectNamespace> = {
 export function collectEffectImports(sf: ts.SourceFile): EffectImportMap {
   const raw = collectImportBindings(sf);
   const bindings = new Map<string, EffectNamespace>();
+  const fiberAmbientBindings = new Set<string>();
   let hasEffectImports = false;
 
   for (const [localName, b] of raw.entries()) {
-    if (b.moduleSpecifier === "effect") {
+    if (b.moduleSpecifier === "effect" || b.moduleSpecifier === "effect/testing") {
       hasEffectImports = true;
       const mapped = NAMED_TO_NS[b.importedName];
       if (mapped) bindings.set(localName, mapped);
+      if (FIBER_AMBIENT_EXPORTS.has(b.importedName)) fiberAmbientBindings.add(localName);
     } else if (b.moduleSpecifier === "effect/Function") {
       hasEffectImports = true;
       if (b.importedName === "pipe") bindings.set(localName, "pipe");
@@ -95,10 +111,12 @@ export function collectEffectImports(sf: ts.SourceFile): EffectImportMap {
       }
     } else if (b.moduleSpecifier.startsWith("effect/")) {
       hasEffectImports = true;
+      const sub = b.moduleSpecifier.slice("effect/".length);
+      if (FIBER_AMBIENT_EXPORTS.has(sub)) fiberAmbientBindings.add(localName);
     }
   }
 
-  return { bindings, hasEffectImports };
+  return { bindings, fiberAmbientBindings, hasEffectImports };
 }
 
 export interface CompiledServiceMethodInfo {
@@ -250,13 +268,13 @@ export function matchTaggedErrorClass(
 function extractCallback(
   node: ts.Expression,
   ctx: ModuleAnalysisContext,
-): { readonly param: string; readonly body: ts.ConciseBody; readonly fnNode: ts.ArrowFunction | ts.FunctionExpression } | null {
+): { readonly param: string | null; readonly body: ts.ConciseBody; readonly fnNode: ts.ArrowFunction | ts.FunctionExpression } | null {
   const u = unwrapParens(node);
   if (!ts.isArrowFunction(u) && !ts.isFunctionExpression(u)) return null;
   if (u.asteriskToken || u.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return null;
   if (u.parameters.length > 1) return null;
   const p = u.parameters[0];
-  const param = p ? exprText(ctx, p.name) : "_";
+  const param = p ? exprText(ctx, p.name) : null;
   return { param, body: u.body, fnNode: u };
 }
 
@@ -310,7 +328,7 @@ export function tryAnalyzeMatchExpr(
   if (!valueNode) return null;
 
   const cases: MatchCaseIR[] = [];
-  let defaultCase: { readonly param: string; readonly bodyExpr: string } | null = null;
+  let defaultCase: { readonly param: string | null; readonly bodyExpr: string } | null = null;
   let closed = false;
 
   for (const arg of pipeArgs) {
@@ -549,6 +567,22 @@ export interface AnalyzeEffectExtra {
  * Analyze an Effect expression into EffectIR + static EffectCaps.
  * Throws `AlloyEffectUnsupportedError` on any unsupported/fiber construct.
  */
+function assertNoFiberAmbientRefs(node: ts.Node, ctx: ModuleAnalysisContext, shadowed: ReadonlySet<string>): void {
+  if (ctx.imports.fiberAmbientBindings.size === 0) return;
+  const visit = (n: ts.Node, curShadowed: ReadonlySet<string>) => {
+    if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return;
+    if (ts.isIdentifier(n) && !curShadowed.has(n.text) && ctx.imports.fiberAmbientBindings.has(n.text)) {
+      const parent = n.parent;
+      if (!(parent && ts.isPropertyAccessExpression(parent) && parent.name === n)) {
+        throw new AlloyEffectUnsupportedError(`References ambient fiber/runtime namespace: ${n.text}`);
+      }
+    }
+    const nextShadowed = extendShadowedScope(n, curShadowed);
+    ts.forEachChild(n, (c) => visit(c, nextShadowed));
+  };
+  visit(node, shadowed);
+}
+
 export async function analyzeEffectExpr(
   node: ts.Expression,
   ctx: ModuleAnalysisContext,
@@ -556,6 +590,7 @@ export async function analyzeEffectExpr(
   localServiceVars: ReadonlyMap<string, string>,
   extra?: AnalyzeEffectExtra,
 ): Promise<EffectIR> {
+  assertNoFiberAmbientRefs(node, ctx, shadowed);
   const u = unwrapParens(node);
 
   // 1. Direct service tag yield: `yield* Db`
@@ -903,7 +938,7 @@ async function applyEffectOp(
         return {
           kind: "FlatMap",
           inner: target,
-          param: "_",
+          param: null,
           body: bodyIr,
           caps: mergeCaps(target.caps, bodyIr.caps),
         };
@@ -961,7 +996,7 @@ async function applyEffectOp(
       if (args.length !== 1) throw new AlloyEffectUnsupportedError("Effect.catchTags expects 1 object arg");
       const obj = unwrapParens(args[0]!);
       if (!ts.isObjectLiteralExpression(obj)) throw new AlloyEffectUnsupportedError("Effect.catchTags expects object literal");
-      const cases: Array<{ readonly tag: string; readonly param: string; readonly handler: EffectIR }> = [];
+      const cases: Array<{ readonly tag: string; readonly param: string | null; readonly handler: EffectIR }> = [];
       let caps = target.caps;
       for (const p of obj.properties) {
         if (!ts.isPropertyAssignment(p)) throw new AlloyEffectUnsupportedError("Unsupported catchTags property");

@@ -17,6 +17,10 @@ import { collectBindingNames, isValueIdentifierReference } from "./scope.js";
 
 function collectFreeIdentifiers(node: ts.Node, out: Set<string>): void {
   const visit = (n: ts.Node) => {
+    if (ts.isExpressionWithTypeArguments(n)) {
+      visit(n.expression);
+      return;
+    }
     if (ts.isTypeNode(n)) return;
     if (ts.isIdentifier(n) && isValueIdentifierReference(n)) {
       out.add(n.text);

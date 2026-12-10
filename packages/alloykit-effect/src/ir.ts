@@ -78,13 +78,13 @@ export type EffectIR =
   | { readonly kind: "TryPromise"; readonly tryExpr: string; readonly catchExpr: string | null; readonly caps: EffectCaps }
   | { readonly kind: "Suspend"; readonly body: EffectIR; readonly caps: EffectCaps }
   | { readonly kind: "Map"; readonly inner: EffectIR; readonly fnExpr: string; readonly caps: EffectCaps }
-  | { readonly kind: "FlatMap"; readonly inner: EffectIR; readonly param: string; readonly body: EffectIR; readonly caps: EffectCaps }
-  | { readonly kind: "Tap"; readonly inner: EffectIR; readonly param: string; readonly body: EffectIR; readonly caps: EffectCaps }
+  | { readonly kind: "FlatMap"; readonly inner: EffectIR; readonly param: string | null; readonly body: EffectIR; readonly caps: EffectCaps }
+  | { readonly kind: "Tap"; readonly inner: EffectIR; readonly param: string | null; readonly body: EffectIR; readonly caps: EffectCaps }
   | { readonly kind: "MapError"; readonly inner: EffectIR; readonly fnExpr: string; readonly caps: EffectCaps }
-  | { readonly kind: "CatchAll"; readonly inner: EffectIR; readonly param: string; readonly handler: EffectIR; readonly caps: EffectCaps }
-  | { readonly kind: "CatchTag"; readonly inner: EffectIR; readonly tag: string; readonly param: string; readonly handler: EffectIR; readonly caps: EffectCaps }
-  | { readonly kind: "CatchTags"; readonly inner: EffectIR; readonly cases: ReadonlyArray<{ readonly tag: string; readonly param: string; readonly handler: EffectIR }>; readonly caps: EffectCaps }
-  | { readonly kind: "CatchDefect"; readonly inner: EffectIR; readonly param: string; readonly handler: EffectIR; readonly caps: EffectCaps }
+  | { readonly kind: "CatchAll"; readonly inner: EffectIR; readonly param: string | null; readonly handler: EffectIR; readonly caps: EffectCaps }
+  | { readonly kind: "CatchTag"; readonly inner: EffectIR; readonly tag: string; readonly param: string | null; readonly handler: EffectIR; readonly caps: EffectCaps }
+  | { readonly kind: "CatchTags"; readonly inner: EffectIR; readonly cases: ReadonlyArray<{ readonly tag: string; readonly param: string | null; readonly handler: EffectIR }>; readonly caps: EffectCaps }
+  | { readonly kind: "CatchDefect"; readonly inner: EffectIR; readonly param: string | null; readonly handler: EffectIR; readonly caps: EffectCaps }
   | { readonly kind: "Ensuring"; readonly inner: EffectIR; readonly finalizer: EffectIR; readonly caps: EffectCaps }
   | { readonly kind: "All"; readonly items: ReadonlyArray<EffectIR>; readonly concurrent: boolean; readonly caps: EffectCaps }
   | { readonly kind: "Gen"; readonly steps: ReadonlyArray<GenStep>; readonly caps: EffectCaps }
@@ -97,14 +97,14 @@ export type EffectIR =
 
 export interface MatchCaseIR {
   readonly tag: string;
-  readonly param: string;
+  readonly param: string | null;
   readonly bodyExpr: string;
 }
 
 export interface MatchIR {
   readonly valueExpr: string;
   readonly cases: ReadonlyArray<MatchCaseIR>;
-  readonly defaultCase: { readonly param: string; readonly bodyExpr: string } | null;
+  readonly defaultCase: { readonly param: string | null; readonly bodyExpr: string } | null;
 }
 
 /** Collect all service tags directly provided by a LayerIR. */

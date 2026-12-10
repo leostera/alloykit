@@ -45,11 +45,13 @@ export interface CompiledExitSuccess<A> {
 export interface CompiledCauseFail<E> {
   readonly _tag: "Fail";
   readonly error: E;
+  readonly reasons: ReadonlyArray<{ readonly _tag: "Fail"; readonly error: E }>;
 }
 
 export interface CompiledCauseDie {
   readonly _tag: "Die";
   readonly defect: unknown;
+  readonly reasons: ReadonlyArray<{ readonly _tag: "Die"; readonly defect: unknown }>;
 }
 
 export interface CompiledExitFailure<E> {
@@ -75,10 +77,12 @@ export function _runSyncExit<A, E = unknown>(thunk: () => A | _Fail): CompiledEx
   try {
     r = thunk();
   } catch (err) {
-    return { _tag: "Failure", cause: { _tag: "Die", defect: err instanceof _Die ? err.d : err } };
+    const defect = err instanceof _Die ? err.d : err;
+    return { _tag: "Failure", cause: { _tag: "Die", defect, reasons: [{ _tag: "Die", defect }] } };
   }
   if (r instanceof _Fail) {
-    return { _tag: "Failure", cause: { _tag: "Fail", error: r.e as E } };
+    const error = r.e as E;
+    return { _tag: "Failure", cause: { _tag: "Fail", error, reasons: [{ _tag: "Fail", error }] } };
   }
   return { _tag: "Success", value: r };
 }
@@ -101,10 +105,12 @@ export async function _runPromiseExit<A, E = unknown>(
   try {
     r = await thunk();
   } catch (err) {
-    return { _tag: "Failure", cause: { _tag: "Die", defect: err instanceof _Die ? err.d : err } };
+    const defect = err instanceof _Die ? err.d : err;
+    return { _tag: "Failure", cause: { _tag: "Die", defect, reasons: [{ _tag: "Die", defect }] } };
   }
   if (r instanceof _Fail) {
-    return { _tag: "Failure", cause: { _tag: "Fail", error: r.e as E } };
+    const error = r.e as E;
+    return { _tag: "Failure", cause: { _tag: "Fail", error, reasons: [{ _tag: "Fail", error }] } };
   }
   return { _tag: "Success", value: r };
 }

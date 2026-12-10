@@ -20,6 +20,12 @@ function collectReferencedIdentifiers(
   for (const stmt of sf.statements) {
     if (excludedStmts.has(stmt)) continue;
     const visit = (n: ts.Node) => {
+      // ExpressionWithTypeArguments (e.g. `class X extends Data.TaggedError("A")<{}>`) is a TypeNode
+      // in TS's AST, but its `.expression` IS a live runtime value reference!
+      if (ts.isExpressionWithTypeArguments(n)) {
+        visit(n.expression);
+        return;
+      }
       if (ts.isTypeNode(n)) return;
       if (ts.isIdentifier(n) && isValueIdentifierReference(n)) {
         refs.add(n.text);

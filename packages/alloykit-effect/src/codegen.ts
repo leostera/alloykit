@@ -207,7 +207,7 @@ function emitReturn(ir: EffectIR, ctx: CodegenContext): string {
     case "FlatMap": {
       const tmp = freshVar(ctx, "_r");
       const evalInner = emitEvalInto(ir.inner, tmp, ctx);
-      const bindLine = ir.param !== "_" ? `const ${ir.param} = ${tmp};\n` : "";
+      const bindLine = ir.param !== null ? `const ${ir.param} = ${tmp};\n` : "";
       const bodyCode = emitReturn(ir.body, ctx);
       if (!ir.inner.caps.canFail) {
         return `${evalInner}\n${bindLine}${bodyCode}`;
@@ -219,7 +219,7 @@ function emitReturn(ir: EffectIR, ctx: CodegenContext): string {
       const tmp = freshVar(ctx, "_r");
       const tapRes = freshVar(ctx, "_t");
       const evalInner = emitEvalInto(ir.inner, tmp, ctx);
-      const bindLine = ir.param !== "_" ? `const ${ir.param} = ${tmp};\n` : "";
+      const bindLine = ir.param !== null ? `const ${ir.param} = ${tmp};\n` : "";
       const evalBody = emitEvalInto(ir.body, tapRes, ctx);
       const failInner = ir.inner.caps.canFail ? `if (${isFail()}(${tmp})) return ${tmp};\n` : "";
       const failTap = ir.body.caps.canFail ? `if (${isFail()}(${tapRes})) return ${tapRes};\n` : "";
@@ -241,7 +241,7 @@ function emitReturn(ir: EffectIR, ctx: CodegenContext): string {
       if (!ir.inner.caps.canFail) {
         return `${evalInner}\nreturn ${tmp};`;
       }
-      const bindLine = ir.param !== "_" ? `const ${ir.param} = ${tmp}.e;\n` : "";
+      const bindLine = ir.param !== null ? `const ${ir.param} = ${tmp}.e;\n` : "";
       const handlerCode = emitReturn(ir.handler, ctx);
       return `${evalInner}\nif (${isFail()}(${tmp})) {\n${bindLine}${handlerCode}\n}\nreturn ${tmp};`;
     }
@@ -252,7 +252,7 @@ function emitReturn(ir: EffectIR, ctx: CodegenContext): string {
       if (!ir.inner.caps.canFail) {
         return `${evalInner}\nreturn ${tmp};`;
       }
-      const bindLine = ir.param !== "_" ? `const ${ir.param} = ${tmp}.e;\n` : "";
+      const bindLine = ir.param !== null ? `const ${ir.param} = ${tmp}.e;\n` : "";
       const handlerCode = emitReturn(ir.handler, ctx);
       return (
         `${evalInner}\n` +
@@ -268,7 +268,7 @@ function emitReturn(ir: EffectIR, ctx: CodegenContext): string {
         return `${evalInner}\nreturn ${tmp};`;
       }
       const branches = ir.cases.map((c) => {
-        const bindLine = c.param !== "_" ? `const ${c.param} = ${tmp}.e;\n` : "";
+        const bindLine = c.param !== null ? `const ${c.param} = ${tmp}.e;\n` : "";
         return `  case ${JSON.stringify(c.tag)}: {\n${bindLine}${emitReturn(c.handler, ctx)}\n  }`;
       }).join("\n");
       return (
@@ -283,7 +283,7 @@ function emitReturn(ir: EffectIR, ctx: CodegenContext): string {
       const innerAsync = ir.inner.caps.isAsync ? "async " : "";
       const innerAwait = ir.inner.caps.isAsync ? "await " : "";
       const innerBody = emitReturn(ir.inner, ctx);
-      const bindLine = ir.param !== "_" ? `const ${ir.param} = ${useRt(ctx, "unwrapDie")}(${errVar});\n` : "";
+      const bindLine = ir.param !== null ? `const ${ir.param} = ${useRt(ctx, "unwrapDie")}(${errVar});\n` : "";
       const handlerCode = emitReturn(ir.handler, ctx);
       return (
         `try {\n  return ${innerAwait}(${innerAsync}() => {\n${innerBody}\n  })();\n} catch (${errVar}) {\n` +
@@ -506,11 +506,11 @@ function emitGenSteps(steps: ReadonlyArray<GenStep>, ctx: CodegenContext): strin
 export function emitMatchExpr(m: MatchIR, ctx: CodegenContext): string {
   const mv = freshVar(ctx, "_m");
   const cases = m.cases.map((c) => {
-    const bind = c.param !== "_" ? `const ${c.param} = ${mv}; ` : "";
+    const bind = c.param !== null ? `const ${c.param} = ${mv}; ` : "";
     return `case ${JSON.stringify(c.tag)}: { ${bind}return (${c.bodyExpr}); }`;
   }).join("\n  ");
   const defBranch = m.defaultCase
-    ? `default: { ${m.defaultCase.param !== "_" ? `const ${m.defaultCase.param} = ${mv}; ` : ""}return (${m.defaultCase.bodyExpr}); }`
+    ? `default: { ${m.defaultCase.param !== null ? `const ${m.defaultCase.param} = ${mv}; ` : ""}return (${m.defaultCase.bodyExpr}); }`
     : `default: throw new Error("Match non-exhaustive: " + String(${mv}?._tag));`;
   return `(() => {\n  const ${mv} = (${m.valueExpr});\n  switch (${mv}._tag) {\n  ${cases}\n  ${defBranch}\n  }\n})()`;
 }
