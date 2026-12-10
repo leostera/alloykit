@@ -1,0 +1,104 @@
+// Soundness of Tier-2 CPS Generator Erasure (cps.ts + transform.ts):
+//   1. Effect.fnUntracedEager executes sync effects EAGERLY at call time, whereas
+//      Effect.fnUntraced is LAZY (wrapped in Effect.suspend). Lowering fnUntracedEager
+//      via lazy CPS breaks eager semantics (caught on upstream EffectEager.test.ts!).
+//   2. A non-tail `if/else` with an early `return` must NOT execute the join-point
+//      continuation `k()`; a falling-through branch MUST execute `k()` once.
+//
+// Code: packages/alloykit-effect/src/transform.ts (fusedFnUntraced),
+//       packages/alloykit-effect/src/cps.ts (emitStmts join-point continuation).
+
+const EXCLUDE_EAGER_FROM_LAZY_CPS: Bool;
+const EARLY_RETURN_SKIPS_JOIN: Bool;
+
+type FnKind = | LazyFnUntraced | EagerFnUntraced
+type BranchAction = | EarlyReturn | FallThrough
+type Phase = | Start | Done
+
+struct State {
+    fn_kind: FnKind,
+    branch: BranchAction,
+    phase: Phase,
+    rewritten_lazy: Bool,
+    eager_semantics_broken: Bool,
+    join_runs: Int,
+}
+
+impl State {
+    action init() -> State {
+        any fk: FnKind {
+            any br: BranchAction {
+                State {
+                    fn_kind: fk,
+                    branch: br,
+                    phase: Start,
+                    rewritten_lazy: false,
+                    eager_semantics_broken: false,
+                    join_runs: 0,
+                }
+            }
+        }
+    }
+
+    action lower_and_run(self) -> State {
+        require self.phase == Start;
+        if self.fn_kind == EagerFnUntraced && EXCLUDE_EAGER_FROM_LAZY_CPS {
+            // Left on native Effect.fnUntracedEager
+            let jr = if self.branch == EarlyReturn { 0 } else { 1 };
+            Self { ..self, phase: Done, rewritten_lazy: false, eager_semantics_broken: false, join_runs: jr }
+        } else {
+            let broken = self.fn_kind == EagerFnUntraced;
+            let jr = if self.branch == EarlyReturn && EARLY_RETURN_SKIPS_JOIN { 0 } else { 1 };
+            Self { ..self, phase: Done, rewritten_lazy: true, eager_semantics_broken: broken, join_runs: jr }
+        }
+    }
+
+    action next(self) -> State {
+        self.lower_and_run()
+    }
+
+    fn preserves_eager_semantics(self) -> Bool {
+        !self.eager_semantics_broken
+    }
+
+    fn early_return_skips_join_cont(self) -> Bool {
+        !(self.phase == Done && self.branch == EarlyReturn) || self.join_runs == 0
+    }
+
+    fn fallthrough_runs_join_cont_once(self) -> Bool {
+        !(self.phase == Done && self.branch == FallThrough) || self.join_runs == 1
+    }
+}
+
+model fixed {
+    const EXCLUDE_EAGER_FROM_LAZY_CPS = true;
+    const EARLY_RETURN_SKIPS_JOIN = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::preserves_eager_semantics,
+        State::early_return_skips_join_cont,
+        State::fallthrough_runs_join_cont_once,
+    ];
+    deadlock = false;
+}
+
+model eager_wrapped_lazy_bug {
+    const EXCLUDE_EAGER_FROM_LAZY_CPS = false;
+    const EARLY_RETURN_SKIPS_JOIN = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserves_eager_semantics];
+    deadlock = false;
+    expect = invariant;
+}
+
+model join_runs_after_early_return_bug {
+    const EXCLUDE_EAGER_FROM_LAZY_CPS = true;
+    const EARLY_RETURN_SKIPS_JOIN = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::early_return_skips_join_cont];
+    deadlock = false;
+    expect = invariant;
+}

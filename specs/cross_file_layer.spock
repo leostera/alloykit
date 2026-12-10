@@ -1,0 +1,95 @@
+// Soundness of cross-file Layer specialization (module-graph.ts):
+//   1. An exported Layer that captures an unexported module-private binding MUST
+//      NOT be inlined into an importing module (would produce ReferenceError).
+//   2. Layer.provideMerge exposes BOTH target and dep tags, while Layer.provide
+//      exposes only target tags.
+//
+// Code: packages/alloykit-effect/src/module-graph.ts (hasUnsafeFreeRefs),
+//       packages/alloykit-effect/src/ir.ts (layerProvidedTags).
+
+const CHECK_FREE_REFS: Bool;
+const MERGE_EXPOSES_DEP: Bool;
+
+type OpKind = | Provide | ProvideMerge
+type Phase = | Start | Done
+
+struct State {
+    op: OpKind,
+    captures_private: Bool,
+    phase: Phase,
+    inlined: Bool,
+    reference_error: Bool,
+    exposes_dep: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any op: OpKind {
+            any priv: Bool {
+                State {
+                    op: op,
+                    captures_private: priv,
+                    phase: Start,
+                    inlined: false,
+                    reference_error: false,
+                    exposes_dep: false,
+                }
+            }
+        }
+    }
+
+    action specialize(self) -> State {
+        require self.phase == Start;
+        if self.captures_private && CHECK_FREE_REFS {
+            Self { ..self, phase: Done, inlined: false, reference_error: false, exposes_dep: false }
+        } else {
+            let exp_dep = if self.op == ProvideMerge { MERGE_EXPOSES_DEP } else { false };
+            Self {
+                ..self,
+                phase: Done,
+                inlined: true,
+                reference_error: self.captures_private,
+                exposes_dep: exp_dep,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        self.specialize()
+    }
+
+    fn no_private_capture_reference_error(self) -> Bool {
+        !self.reference_error
+    }
+
+    fn provide_merge_exposes_dep(self) -> Bool {
+        !(self.phase == Done && self.inlined && self.op == ProvideMerge) || self.exposes_dep
+    }
+
+    fn provide_hides_dep(self) -> Bool {
+        !(self.phase == Done && self.inlined && self.op == Provide) || !self.exposes_dep
+    }
+}
+
+model fixed {
+    const CHECK_FREE_REFS = true;
+    const MERGE_EXPOSES_DEP = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_private_capture_reference_error,
+        State::provide_merge_exposes_dep,
+        State::provide_hides_dep,
+    ];
+    deadlock = false;
+}
+
+model unsafe_private_capture_bug {
+    const CHECK_FREE_REFS = false;
+    const MERGE_EXPOSES_DEP = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_private_capture_reference_error];
+    deadlock = false;
+    expect = invariant;
+}

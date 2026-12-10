@@ -1,0 +1,152 @@
+// Soundness of lexical Effect.scoped lowering (acquireRelease + addFinalizer).
+//
+// Models acquiring resource A, optionally failing/dying before resource B,
+// and running finalizers in LIFO order. Also models the real bug caught by
+// upstream Effect.test.ts:3691 ("scoped combines usage and finalizer failures"):
+// if a finalizer itself calls Effect.die while the body fails, Effect's native
+// Cause.combine merges both causes — so the compiler MUST fall back to native
+// Effect when a finalizer can explicitly Die.
+//
+// Code: packages/alloykit-effect/src/analyze.ts (AcquireRelease, AddFinalizer),
+//       packages/alloykit-effect/src/codegen.ts (Scoped, AcquireRelease, AddFinalizer).
+
+const GUARD_DIE_IN_FINALIZER: Bool;
+const DRAIN_LIFO: Bool;
+
+type BodyOutcome = | Ok | FailBeforeB | FailAfterB
+type Phase = | Start | Analyzed | AcqA | AcqB | Draining | Done
+
+struct State {
+    outcome: BodyOutcome,
+    fin_dies: Bool,
+    phase: Phase,
+    compiled: Bool,
+    acquired_a: Bool,
+    acquired_b: Bool,
+    rel_a: Bool,
+    rel_b: Bool,
+    first_released_is_b: Bool,
+    cause_combine_mismatch: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any o: BodyOutcome {
+            any fd: Bool {
+                State {
+                    outcome: o,
+                    fin_dies: fd,
+                    phase: Start,
+                    compiled: false,
+                    acquired_a: false,
+                    acquired_b: false,
+                    rel_a: false,
+                    rel_b: false,
+                    first_released_is_b: false,
+                    cause_combine_mismatch: false,
+                }
+            }
+        }
+    }
+
+    action analyze(self) -> State {
+        require self.phase == Start;
+        if self.fin_dies && GUARD_DIE_IN_FINALIZER {
+            Self { ..self, phase: Done, compiled: false }
+        } else {
+            Self { ..self, phase: Analyzed, compiled: true }
+        }
+    }
+
+    action acquire_a(self) -> State {
+        require self.phase == Analyzed;
+        if self.outcome == FailBeforeB {
+            Self { ..self, phase: Draining, acquired_a: true }
+        } else {
+            Self { ..self, phase: AcqA, acquired_a: true }
+        }
+    }
+
+    action acquire_b(self) -> State {
+        require self.phase == AcqA;
+        Self { ..self, phase: Draining, acquired_b: true }
+    }
+
+    action drain(self) -> State {
+        require self.phase == Draining;
+        let mismatch = self.fin_dies && self.outcome != Ok;
+        if self.acquired_b {
+            Self {
+                ..self,
+                phase: Done,
+                rel_a: true,
+                rel_b: true,
+                first_released_is_b: DRAIN_LIFO,
+                cause_combine_mismatch: mismatch,
+            }
+        } else {
+            Self {
+                ..self,
+                phase: Done,
+                rel_a: true,
+                rel_b: false,
+                first_released_is_b: false,
+                cause_combine_mismatch: mismatch,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.analyze(),
+            self.acquire_a(),
+            self.acquire_b(),
+            self.drain(),
+        }
+    }
+
+    fn lifo_when_both_acquired(self) -> Bool {
+        !(self.phase == Done && self.compiled && self.acquired_b) || self.first_released_is_b
+    }
+
+    fn unacquired_never_released(self) -> Bool {
+        !(self.phase == Done && self.compiled && !self.acquired_b) || !self.rel_b
+    }
+
+    fn no_cause_combine_mismatch(self) -> Bool {
+        !self.cause_combine_mismatch
+    }
+}
+
+model fixed {
+    const GUARD_DIE_IN_FINALIZER = true;
+    const DRAIN_LIFO = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::lifo_when_both_acquired,
+        State::unacquired_never_released,
+        State::no_cause_combine_mismatch,
+    ];
+    deadlock = false;
+}
+
+model unguarded_finalizer_die_bug {
+    const GUARD_DIE_IN_FINALIZER = false;
+    const DRAIN_LIFO = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_cause_combine_mismatch];
+    deadlock = false;
+    expect = invariant;
+}
+
+model fifo_order_bug {
+    const GUARD_DIE_IN_FINALIZER = true;
+    const DRAIN_LIFO = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::lifo_when_both_acquired];
+    deadlock = false;
+    expect = invariant;
+}

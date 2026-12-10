@@ -1,0 +1,88 @@
+// Soundness of Data.TaggedError lowering in the presence of Effect v4 yieldable
+// errors (`yield* new MyError()`).
+//
+// In Effect v4, `Data.TaggedError` subclasses implement `Symbol.iterator` so they
+// can be directly yielded inside native `Effect.gen` bodies. Replacing a
+// `Data.TaggedError` class with a lightweight prototype-linked `_taggedError`
+// strips `Symbol.iterator` — which is ONLY sound when:
+//   (a) the error class is non-exported, AND
+//   (b) zero fallback sites exist, AND
+//   (c) post-pruning AST inspection proves zero native `Effect` references remain.
+//
+// Caught on real third-party Effect v4 libraries: `effetch` and `effect-machine`.
+// Code: packages/alloykit-effect/src/transform.ts (canLowerTaggedErrors).
+
+const CHECK_NO_SURVIVING_NATIVE_EFFECT: Bool;
+const CHECK_NON_EXPORTED: Bool;
+
+type Phase = | Start | Done
+
+struct State {
+    is_exported: Bool,
+    native_effect_survives: Bool,
+    phase: Phase,
+    lowered_tagged_error: Bool,
+    yield_crash: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any exp: Bool {
+            any nat: Bool {
+                State {
+                    is_exported: exp,
+                    native_effect_survives: nat,
+                    phase: Start,
+                    lowered_tagged_error: false,
+                    yield_crash: false,
+                }
+            }
+        }
+    }
+
+    action transform(self) -> State {
+        require self.phase == Start;
+        let ok_export = !self.is_exported || !CHECK_NON_EXPORTED;
+        let ok_native = !self.native_effect_survives || !CHECK_NO_SURVIVING_NATIVE_EFFECT;
+        if ok_export && ok_native {
+            let crashes = self.is_exported || self.native_effect_survives;
+            Self { ..self, phase: Done, lowered_tagged_error: true, yield_crash: crashes }
+        } else {
+            Self { ..self, phase: Done, lowered_tagged_error: false, yield_crash: false }
+        }
+    }
+
+    action next(self) -> State {
+        self.transform()
+    }
+
+    fn no_yield_crash(self) -> Bool {
+        !self.yield_crash
+    }
+
+    fn lowers_when_fully_erased_private(self) -> Bool {
+        !(self.phase == Done && !self.is_exported && !self.native_effect_survives) || self.lowered_tagged_error
+    }
+}
+
+model fixed {
+    const CHECK_NO_SURVIVING_NATIVE_EFFECT = true;
+    const CHECK_NON_EXPORTED = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_yield_crash,
+        State::lowers_when_fully_erased_private,
+    ];
+    deadlock = false;
+}
+
+model surviving_native_effect_bug {
+    const CHECK_NO_SURVIVING_NATIVE_EFFECT = false;
+    const CHECK_NON_EXPORTED = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_yield_crash];
+    deadlock = false;
+    expect = invariant;
+}

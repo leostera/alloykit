@@ -1,0 +1,303 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=0.92in,top=0.88in,bottom=0.92in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{mathpazo}
+\usepackage[scaled=0.86]{inconsolata}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm,stmaryrd}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds,calc}
+\usepackage[colorlinks=true,linkcolor=accent,citecolor=accent,urlcolor=accent]{hyperref}
+
+\emergencystretch=2.5em
+\setlength{\parskip}{4pt plus 1.5pt minus 1pt}
+\setlength{\parindent}{1.2em}
+
+\renewcommand{\topfraction}{0.90}
+\renewcommand{\bottomfraction}{0.80}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.78}
+\setcounter{topnumber}{3}
+\setcounter{totalnumber}{5}
+
+\definecolor{ink}{HTML}{111827}
+\definecolor{slate}{HTML}{475569}
+\definecolor{accent}{HTML}{0F5C6E}
+\definecolor{accentlight}{HTML}{E6F2F5}
+\definecolor{navy}{HTML}{1E3A5F}
+\definecolor{amber}{HTML}{B45309}
+\definecolor{amberbg}{HTML}{FEF3C7}
+\definecolor{crimson}{HTML}{991B1B}
+\definecolor{emerald}{HTML}{065F46}
+\definecolor{codebg}{HTML}{F8FAFC}
+\definecolor{coderule}{HTML}{CBD5E1}
+\definecolor{codekw}{HTML}{0F5C6E}
+\definecolor{codestr}{HTML}{9A3412}
+\definecolor{codecmt}{HTML}{64748B}
+\definecolor{codetype}{HTML}{1E3A5F}
+
+\pagestyle{fancy}
+\setlength{\headheight}{22pt}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\color{slate}\textsc{Cross-Library Bundle-Time Staging in TypeScript}}
+\fancyhead[R]{\footnotesize\color{slate}\textsc{L. Ostera}}
+\fancyfoot[C]{\footnotesize\color{slate}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{coderule}\leaders\hrule height \headrulewidth\hfill}}
+
+\titleformat{\section}{\large\bfseries\color{ink}}{\thesection}{0.65em}{}[\vspace{2pt}{\color{coderule}\titlerule[0.5pt]}]
+\titleformat{\subsection}{\normalsize\bfseries\color{accent}}{\thesubsection}{0.55em}{}
+\titleformat{\subsubsection}{\normalsize\itshape\color{navy}}{\thesubsubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{14pt plus 3pt minus 2pt}{6pt plus 1pt}
+\titlespacing*{\subsection}{0pt}{10pt plus 2pt minus 1pt}{4pt plus 1pt}
+\titlespacing*{\subsubsection}{0pt}{7pt plus 1pt minus 1pt}{2pt plus 1pt}
+
+\captionsetup{font=small,labelfont={bf,color=ink},textfont={color=ink},skip=6pt}
+
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}[section]
+\theoremstyle{plain}
+\newtheorem{theorem}[definition]{Theorem}
+\newtheorem{lemma}[definition]{Lemma}
+\newtheorem{invariant}[definition]{Invariant}
+\theoremstyle{remark}
+\newtheorem{remark}[definition]{Remark}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\kw}[1]{\mathsf{#1}}
+\newcommand{\caps}[1]{\langle #1 \rangle}
+\newcommand{\sem}[1]{\llbracket #1 \rrbracket}
+\newcommand{\Ok}{\mathsf{Ok}}
+\newcommand{\Fail}{\mathsf{Fail}}
+\newcommand{\Die}{\mathsf{Die}}
+\newcommand{\inferrule}[3]{%
+  \begin{array}{@{}c@{}}
+    \textsc{\scriptsize #1}\\[1pt]
+    \dfrac{\displaystyle #2}{\displaystyle #3}
+  \end{array}%
+}
+
+\lstdefinelanguage{TSJS}{
+  morekeywords={import,export,from,const,let,var,function,return,if,else,switch,case,default,break,for,of,in,while,try,catch,finally,throw,new,class,extends,async,await,yield,typeof,instanceof,readonly,unknown,number,string,boolean,void,true,false,null,undefined},
+  morekeywords=[2]{Effect,Layer,Context,ManagedRuntime,Data,Match,Schema,Exit,Cause,Hono,Promise,Error,Object,Array,Number,Response,Request,URL},
+  sensitive=true,
+  morecomment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]',
+  morestring=[b]`
+}
+
+\lstset{
+  language=TSJS,
+  basicstyle=\ttfamily\footnotesize\color{ink},
+  keywordstyle=\bfseries\color{codekw},
+  keywordstyle=[2]\bfseries\color{codetype},
+  stringstyle=\color{codestr},
+  commentstyle=\itshape\color{codecmt},
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{coderule},
+  framesep=5pt,
+  xleftmargin=6pt,
+  xrightmargin=6pt,
+  aboveskip=7pt,
+  belowskip=7pt,
+  showstringspaces=false,
+  breaklines=true,
+  tabsize=2,
+  columns=fullflexible,
+  keepspaces=true,
+  upquote=true
+}
+
+
+\title{\Large\bfseries\color{ink} Cross-Library Bundle-Time Staging in TypeScript: Composing Effect, Schema, and HTTP-Router Partial Evaluators}
+\author{Leandro Ostera \\ \small Cloudflare \\ \small \texttt{leandro@ostera.io}}
+\date{\small AlloyKit Technical Report \#4 (Architecture \& Composition Draft) \quad---\quad \today}
+
+\begin{document}
+\maketitle
+\thispagestyle{plain}
+
+\begin{abstract}
+Modern TypeScript backend and edge applications rarely depend on a single high-level abstraction: a typical Cloudflare Worker stacks an HTTP router (e.g., Hono), a runtime schema validator (Effect Schema or Zod), an algebraic effect and dependency-injection layer (Effect v4), and a typed query builder (Drizzle). Optimizing each library in isolation leaves substantial glue overhead at the seams---allocating intermediate \code{Context} wrappers, parsing JSON into untyped objects only to re-validate them, constructing \code{Exit} envelopes just to unwrap them into HTTP status codes, and retaining multiple runtime dispatchers in the final bundle.
+
+We present the \textbf{AlloyKit} multi-adapter bundle-time staging architecture (\code{@alloykit/core} + library adapters + esbuild/Vite/Bun plugins) and formulate a capability-indexed \emph{staged adapter composition algebra} that fuses independent domain partial evaluators across library boundaries without coupling their internal IRs. We characterize the exact interface contract---\emph{boundary ABI}, \emph{capability lattice}, \emph{pure declaration slice}, and \emph{fixpoint pruner}---that allows adapters to compose. We ground the design in our fully implemented and measured two-library fusion (\code{@alloykit/effect} $+$ Effect Schema v4, achieving $211.3\times$ request speedup and $78.0\times$ gzipped bundle reduction on Cloudflare \code{workerd}) and specify the concrete lowering contracts for Adapter~\#2 (\code{@alloykit/hono}) and Adapter~\#3 (\code{@alloykit/drizzle}) toward single-function, zero-runtime edge Workers.
+\end{abstract}
+
+\section{Introduction: The Multi-Library Seam Tax}
+Consider a realistic TypeScript Cloudflare Worker written with idiomatic libraries: Hono for routing and middleware, Effect Schema v4 for request decoding, and Effect v4 for typed errors and service injection:
+\begin{lstlisting}[caption={Idiomatic multi-library Worker: three distinct runtime interpreters execute per request.}]
+const app = new Hono();
+app.use("*", requestIdMiddleware);
+app.post("/orders/:tenant", async (c) => {
+  const raw = await c.req.json();
+  const exit = await rt.runPromiseExit(handleOrder(c.req.param("tenant"), raw));
+  return Exit.isSuccess(exit)
+    ? c.json(exit.value, 200)
+    : c.json({ error: exit.cause }, 400);
+});
+export default app;
+\end{lstlisting}
+Even if an isolated optimizer erases Hono's \code{RegExpRouter} or erases Effect's fiber loop separately, three seam taxes remain:
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Cross-library wrapper allocation:} Hono allocates a \code{Context} object and middleware \code{next()} closure chain; Effect allocates an \code{Exit} envelope on \code{runPromiseExit}; Schema allocates a \code{SchemaError} tree that Effect wraps into a \code{Cause} only for the HTTP handler to unwrap it back to JSON.
+  \item \textbf{Cross-module opacity:} Services, Layers, and Schemas live in separate files from route definitions; single-file compilers cannot specialize across relative imports.
+  \item \textbf{Residual runtime retention:} If any single library seam retains a live runtime reference, the bundler must ship that library's entire dispatch machinery into every isolate.
+\end{enumerate}
+
+AlloyKit addresses this with a shared bundle-time meta-optimization substrate (\code{@alloykit/core}) and composable library adapters. Rather than building one monolithic compiler per stack, each adapter exposes a narrow \emph{staged lowering contract} that lets upstream adapters consume downstream adapters' zero-allocation ABIs directly.
+
+\paragraph{Status of Implementation vs.\ Design.}
+To maintain strict scientific honesty, we explicitly distinguish implemented, verified components from planned adapter extensions throughout this draft:
+\begin{itemize}[leftmargin=1.6em,itemsep=1pt]
+  \item \textbf{Implemented, formally verified, and benchmarked:} \code{@alloykit/core} (AST edit engine, scope tracking, build-time slice evaluator, iterative heritage-aware pruner), bundler plugins (\code{@alloykit/esbuild}, \code{@alloykit/vite}, \code{@alloykit/bun}), cross-file module specialization (\code{module-graph.ts}), and the fused \textbf{Effect v4 $+$ Effect Schema v4} adapter (\code{@alloykit/effect}), verified with Lean~4.36.0 (4 modules, 0 \code{sorry}), Spock (17/17 models), and 4,133 upstream/third-party tests.
+  \item \textbf{Architectural specification (next adapters):} \code{@alloykit/hono} (static route/middleware lowering into a flat Worker \code{fetch} handler) and \code{@alloykit/drizzle} (prepared SQL AST specialization), designed here against the exact \code{@alloykit/core} adapter contract.
+\end{itemize}
+
+\section{The AlloyKit Adapter Architecture}
+\label{sec:arch}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=5mm and 6mm,
+  core/.style={draw=navy,fill=codebg,rounded corners=3pt,minimum height=9mm,align=center,font=\footnotesize\bfseries,inner sep=5pt},
+  adap/.style={draw=accent,fill=accentlight,rounded corners=3pt,minimum height=9mm,align=center,font=\footnotesize,inner sep=5pt},
+  plan/.style={draw=amber,fill=amberbg,dashed,rounded corners=3pt,minimum height=9mm,align=center,font=\footnotesize,inner sep=5pt},
+  plug/.style={draw=coderule,fill=white,rounded corners=3pt,minimum height=8mm,align=center,font=\footnotesize,inner sep=4pt},
+  arrow/.style={-{Stealth[length=2.2mm]},thick,color=slate}
+]
+  \node[plug] (esb) {\code{@alloykit/esbuild}};
+  \node[plug,right=of esb] (vit) {\code{@alloykit/vite}};
+  \node[plug,right=of vit] (bun) {\code{@alloykit/bun}};
+
+  \node[core,below=7mm of vit,minimum width=102mm] (core) {\code{@alloykit/core}: Scope $\cdot$ Cross-File Graph $\cdot$ Slice Eval $\cdot$ Edit Engine $\cdot$ Fixpoint Pruner};
+
+  \node[adap,below left=8mm and -22mm of core] (eff) {\textbf{\code{@alloykit/effect}}\\Effect v4 + Layers + Scope\\(Implemented \& Verified)};
+  \node[adap,below=8mm of core] (sch) {\textbf{Schema v4 Compiler}\\Zero-\code{eval} AST Lowering\\(Fused into Effect ABI)};
+  \node[plan,below right=8mm and -22mm of core] (hon) {\textbf{\code{@alloykit/hono}}\\Static Router + Middleware\\(Adapter \#2 Spec)};
+
+  \draw[arrow] (esb.south) -- (core.north -| esb.south);
+  \draw[arrow] (vit.south) -- (core.north);
+  \draw[arrow] (bun.south) -- (core.north -| bun.south);
+  \draw[arrow] (core.south -| eff.north) -- (eff.north);
+  \draw[arrow] (core.south) -- (sch.north);
+  \draw[arrow] (core.south -| hon.north) -- (hon.north);
+  \draw[arrow,color=accent,thick,<->] (eff.east) -- (sch.west);
+  \draw[arrow,color=amber,dashed,<->] (sch.east) -- (hon.west);
+\end{tikzpicture}
+\caption{AlloyKit meta-optimizer architecture. Bundler plugins delegate to \code{@alloykit/core}; library adapters compose through shared zero-allocation calling conventions and fixpoint dead-code pruning.}
+\label{fig:alloykit-arch}
+\end{figure}
+
+Every AlloyKit adapter \(\mathcal{A}\) implements a four-component contract over a TypeScript module \(M\):
+\begin{definition}[Staged Library Adapter Contract]
+An adapter \(\mathcal{A} = (\mathcal{M}_\mathcal{A}, \mathcal{K}_\mathcal{A}, \mathcal{L}_\mathcal{A}, \mathcal{P}_\mathcal{A})\) consists of:
+\begin{enumerate}[leftmargin=1.6em,itemsep=1pt]
+  \item \textbf{Module Ownership (\(\mathcal{M}_\mathcal{A}\)):} predicate identifying library import specifiers eligible for pruning (e.g., \code{"effect"}, \code{"effect/*"}, \code{"hono"}).
+  \item \textbf{Capability Summary (\(\mathcal{K}_\mathcal{A}\)):} a bounded join-semilattice characterizing runtime requirements of lowered fragments (for Effect: \(\kappa = (a, f, d, S, \sigma) \in \mathbb{B}^3 \times \mathcal{P}(\mathsf{Tag}) \times \mathbb{B}\); for Hono: static route table vs.\ dynamic middleware escape).
+  \item \textbf{Lowering Pass (\(\mathcal{L}_\mathcal{A}\)):} a source-to-source edit generator emitting pure JavaScript with explicit \emph{graceful fallback} (\code{onUnsupported: "fallback"}) whenever an expression exceeds the static fragment.
+  \item \textbf{Pure Declaration Set (\(\mathcal{P}_\mathcal{A}\)):} non-exported top-level bindings whose definitions are observationally pure once all call sites are lowered, handed to \code{@alloykit/core}'s fixpoint pruner.
+\end{enumerate}
+\end{definition}
+
+\section{The Staged Composition Algebra}
+\label{sec:algebra}
+
+Why does composing two AlloyKit adapters outperform running them sequentially as opaque black boxes? Because an outer adapter can \emph{request an inner adapter's unboxed ABI} rather than its public JS wrapper!
+
+\subsection{Case Study 1 (Implemented): Effect $\bowtie$ Schema v4 Fusion}
+When Effect Schema v4 is used standalone, \code{Schema.decodeUnknownSync(S)(x)} throws on failure; inside Effect, \code{Schema.decodeUnknownEffect(S)(x)} normally allocates an \code{Effect} interpreter node. In AlloyKit's fused composition (\code{analyze.ts} + \code{schema-v4.ts}), the Effect adapter calls \code{compileSchemaV4} parameterized by \code{CompiledSchemaHelpers}:
+\[
+\mathsf{failExpr}(p, m) = \text{\code{"\_fail(\_ParseError("}} + p + \text{\code{", "}} + m + \text{\code{"))"}}
+\]
+The schema validator therefore returns directly into Effect's zero-allocation 3-channel ABI (raw \code{v} on success, \code{\_Fail(\_ParseError)} on failure). No intermediate \code{Effect} node, no \code{try/catch} wrapper, and no \code{Exit} box is ever allocated between validation and business logic.
+
+\subsection{Cross-File Specialization as Composition Glue}
+Real multi-library applications separate service/schema definitions (\code{services.ts}) from handlers (\code{entry.ts}). AlloyKit's \code{module-graph.ts} resolves static relative ES imports at bundle time, extracting exported \code{Context.Service} tags, self-contained \code{Layer} DAGs (using globally unique module-qualified IDs for cross-file diamond memoization), and \code{serviceMethods}, guarded by a free-identifier escape check (\code{hasUnsafeFreeRefs}, model-checked in \code{specs/cross\_file\_layer.spock}). Adding the specialized relative specifier to \code{prunableModules} allows bundlers to erase both \code{effect} \emph{and} the imported service module completely when all call sites compile.
+
+\subsection{Case Study 2 (Adapter \#2 Spec): Hono $\bowtie$ Effect $\bowtie$ Schema Fusion}
+Applying the exact same unboxed-ABI composition principle to Hono yields a three-way fusion for static Cloudflare Workers:
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Static Route Graph Extraction:} collect top-level \code{app.get/post/put/delete(path, handler)} and \code{app.use(prefix, mw)} registrations when no dynamic route registration escapes. Partition routes by HTTP method and static prefix into a zero-allocation \code{switch (req.method)} + prefix/segment tree (eliminating \code{RegExpRouter} compilation at cold boot).
+  \item \textbf{Context Scalarization:} track which \code{Context} accessors each handler uses (\code{c.req.param}, \code{c.req.json}, \code{c.json}). Instead of allocating a Hono \code{Context} object per request, bind extracted path segments to local variables and lower \code{c.json(v, 200)} directly to a static \code{Response} with shared JSON headers.
+  \item \textbf{Direct ABI Handoff to \code{@alloykit/effect}:} when a Hono route handler calls \code{rt.runPromiseExit(eff)} or \code{Effect.runSyncExit(eff)}, fuse the \code{Exit} match directly into the HTTP response branches---bypassing \code{CompiledExit} object allocation entirely and returning raw \code{Response} objects from the \(\Ok\) and \(\Fail\) channels!
+\end{enumerate}
+
+\begin{lstlisting}[caption={Target fused Cloudflare Worker output for Hono $\bowtie$ Effect $\bowtie$ Schema: zero router, zero fiber runtime, zero \code{Context} or \code{Exit} wrapper allocation.}]
+export default {
+  async fetch(req) {
+    const url = req.url;
+    const pStart = url.indexOf("/", 8);
+    if (req.method === "POST" && url.startsWith("/orders/", pStart)) {
+      const tenant = url.slice(pStart + 8);
+      const raw = await req.json();
+      const env = __ak_mrt_rt.e ?? __ak_mrt_rt.g();
+      const res = await __ak_handleOrder(tenant, raw, env);
+      if (_isFail(res)) {
+        return new Response(
+          JSON.stringify({ error: res.e._tag }),
+          { status: 400, headers: _JH },
+        );
+      }
+      return new Response(JSON.stringify(res), { status: 200, headers: _JH });
+    }
+    return new Response("Not Found", { status: 404 });
+  }
+};
+\end{lstlisting}
+
+\subsection{Case Study 3 (Adapter \#3 Spec): Drizzle $\bowtie$ Effect Fusion}
+Typed query builders like Drizzle construct immutable SQL AST chains (such as \code{db.select().from(users)}) and serialize them into parameterized SQL strings on every query. Under the same \code{@alloykit/core} slice-evaluation contract, static query shapes with dynamic bind parameters can be partially evaluated at bundle time into constant SQL templates (\code{"SELECT id, email FROM users WHERE id = ?1"}) plus direct D1/Postgres prepared-statement binding, feeding directly into Effect's async \code{tryPromise} lowering without retaining Drizzle's AST builder on hot read paths.
+
+\section{Empirical Baseline: Two-Library Staged Fusion Today}
+\label{sec:baseline}
+
+Table~\ref{tab:staged-baseline} summarizes our currently verified two-library fusion (\code{@alloykit/effect} $\bowtie$ Effect Schema v4, including cross-file specialization and lazy-hoisted \code{ManagedRuntime}) on Cloudflare \code{workerd}, establishing the empirical baseline that Adapters \#2 and \#3 will extend across the full HTTP-to-DB request path.
+
+\begin{table}[t]
+\centering
+\caption{Measured Two-Library Fusion Baseline (Effect v4 $+$ Effect Schema v4 on \code{workerd} V8, commit \code{99e1d32}).}
+\label{tab:staged-baseline}
+\footnotesize
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Dimension (5 Core Metrics)} & \textbf{Native Stack} & \textbf{AlloyKit Fused} & \textbf{Gain} \\
+\midrule
+1. Correctness (local + upstream + 3rd-party libs) & 4,133 tests & 4,133 / 0 regress & 100\% parity \\
+2. Latency (\code{Effect.provide} / \code{ManagedRuntime}) & 10,902\,ns / 3,641\,ns & 51.6\,ns / 33.5\,ns & \textbf{211.3$\times$ / 108.7$\times$} \\
+3. Bundle size (min / gzip, zero \code{eval}) & 367.4\,KB / 122.2\,KB & 5.67\,KB / 1.57\,KB & \textbf{64.8$\times$ / 78.0$\times$} \\
+4. Memory per isolate (cold heap $\Delta$ / RSS $\Delta$) & 1,985\,KB / 5,746\,KB & 19.5\,KB / 16.0\,KB & \textbf{101.8$\times$ / 359.1$\times$} \\
+5. Cold isolate boot $\Delta$ (\code{workerd} V8) & 27.41\,ms & 0.88\,ms & \textbf{31.1$\times$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Formal Foundation and Roadmap}
+Each adapter composition invariant rests on mechanized proofs in \code{formal/AlloyKit/} (Lean~4.36.0, 0 \code{sorry}): \code{EffectLowering.lean} (3-channel ABI bisimulation), \code{ScopedAndLayers.lean} (lexical LIFO scopes and cross-file Layer DAG diamond memoization), \code{CpsGeneratorErasure.lean} (Tier-2 library generator erasure), and \code{SchemaElision.lean} (\code{rejectsUndefined} and \code{ObjectEmitHints} soundness), backed by 17 Spock counterexample models in \code{specs/}.
+
+The next milestone is implementing \code{@alloykit/hono} against the exact adapter contract defined in \S\ref{sec:arch}--\S\ref{sec:algebra}, mechanizing static route-tree dispatch equivalence in Lean~4, and benchmarking end-to-end three-library fusion (Hono $\bowtie$ Effect $\bowtie$ Schema) on real \code{workerd} HTTP requests.
+
+\begin{thebibliography}{9}
+\bibitem{lms} T. Rompf and M. Odersky. Lightweight Modular Staging: A Pragmatic Approach to Runtime Code Generation and Compiled DSLs. \emph{GPCE}, 2010.
+\bibitem{futamura} Y. Futamura. Partial Evaluation of Computation Process---An Approach to a Compiler-Compiler. \emph{Systems, Computers, Controls}, 1971.
+\bibitem{koka} N. Xie and D. Leijen. Generalized Evidence Passing for Effect Handlers. \emph{ICFP}, 2021.
+\end{thebibliography}
+
+\end{document}
