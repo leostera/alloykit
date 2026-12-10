@@ -1431,7 +1431,7 @@ async function runTsPass(
 
     // Block-level lexical immutable primitive `const` propagation!
     if (ts.isBlock(node)) {
-      const blockShadow = extendShadowedScope(node, shadowed);
+      const blockShadow = new Set(extendShadowedScope(node, shadowed));
       const blockConsts = new Map(localConsts);
       // Remove any shadowed outer const names first
       for (const stmt of node.statements) {
@@ -1449,6 +1449,9 @@ async function runTsPass(
               const v = evalStaticExpr(d.initializer, blockConsts, blockShadow);
               if (v && v.kind === "prim") {
                 blockConsts.set(d.name.text, v);
+                if (!TOP_LEVEL_BUILTINS.has(d.name.text)) {
+                  blockShadow.delete(d.name.text);
+                }
               }
             }
           }
