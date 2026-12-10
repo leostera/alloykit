@@ -12,7 +12,7 @@ export const PLAYGROUND_EXAMPLES: readonly PlaygroundExample[] = [
     title: "Your Code (Plain TS + comptime)",
     fileName: "metrics.ts",
     blurb: "Zero frameworks: pipeline fusion, static Map/TextEncoder/JSON folding, and comptime()",
-    code: `import { comptime } from "@alloykit/ts";
+    code: `import { comptime } from "@alloykit/comptime";
 
 const CONFIG = { debug: false, maxLimit: 100, version: "4.2" };
 const ALLOWED_ROLES = ["admin", "editor", "member"];
@@ -21,7 +21,7 @@ function clamp(x: number, min: number, max: number): number {
   return x < min ? min : x > max ? max : x;
 }
 
-// Evaluated once at bundle time -> static literal, @alloykit/ts pruned
+// Evaluated once at bundle time -> static literal, @alloykit/comptime pruned
 export const STATUS_TABLE = comptime(() =>
   Object.fromEntries([200, 201, 400, 404].map((s) => [s, "HTTP_" + s])),
 );
@@ -58,6 +58,12 @@ export function checkRole(role: string) {
 export function encodePing() {
   return new TextEncoder().encode("event: ping\\ndata: ok\\n\\n");
 }
+
+// Wave 6 fuel-bounded pure evaluator folds recursive functions at build time
+function factorial(n: number): number {
+  return n <= 1 ? 1 : n * factorial(n - 1);
+}
+export const FACT_10 = factorial(10);
 `,
   },
   {

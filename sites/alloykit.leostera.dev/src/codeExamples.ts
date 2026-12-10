@@ -197,7 +197,7 @@ export default {
     label: "Plain TS & comptime()",
     leftTitle: "metrics.ts",
     leftTag: "Plain TypeScript (default-on)",
-    leftCode: `import { comptime } from "@alloykit/ts";
+    leftCode: `import { comptime } from "@alloykit/comptime";
 
 // Evaluated once at bundle time -> static literal, import stripped
 export const ALLOWED_ROLES = comptime(() =>
@@ -217,7 +217,7 @@ export function sumEvenSquares(nums: number[]): number {
 }`,
     rightTitle: "metrics.compiled.js",
     rightTag: "Zero-alloc loop · 0 eval",
-    rightCode: `// @alloykit/ts completely pruned from the bundle
+    rightCode: `// @alloykit/comptime completely pruned from the bundle
 export const ALLOWED_ROLES = ["ADMIN", "EDITOR", "VIEWER"];
 
 export const isAdult = (x) => x >= 18;
@@ -238,7 +238,7 @@ export function sumEvenSquares(nums) {
   return _acc;
 }`,
     footnote:
-      "Enabled by default in Vite, esbuild, and Bun even with zero Effect or Hono imports (opt-out with ts: false). Verified in Lean 4 (TsFusion.lean) & Spock.",
+      "Enabled by default in Vite, esbuild, and Bun even with zero frameworks (plus standalone @alloykit/comptime). Wave 6 also folds optional chains, IIFEs, dead #private/rest bindings, recursive functions, and function* generators at build time.",
   },
   {
     id: "bundler",
@@ -370,19 +370,19 @@ export const ARCHITECTURE_TABS: readonly ArchitectureTab[] = [
     summary:
       "All 7 built-in adapters compose in one pass — Effect, Schema (Zod/Valibot/ArkType/Yup), Drizzle, XState, tRPC, Hono, and default-on @alloykit/ts (up to 125.9× faster on plain TS) — plus custom user AlloyKitAdapter[] plugins.",
     points: [
-      "Sparse-hole, Array.isArray, CBV single-eval, prototype-safe lookup, and escape/mutation guards preserve exact JS semantics.",
-      "Plug custom DSL or library compilers directly into adapters?: AlloyKitAdapter[] on Vite, esbuild, and Bun.",
-      "Standard Schema v1 (~standard), Hono sValidator/zValidator/vValidator + c.req.valid() fusion, tRPC .input()/.output() fusion, and 0 ms build-time JSON Schema folding (MCP / AI SDK / OpenAPI) — mechanized across 11/11 Lean 4.36.0 modules (3,839 LOC, 97 theorems + 11 witnesses, 0 sorry) and 56 dual-semantics Spock specs (200/200 obs_equiv models).",
+      "Standalone @alloykit/comptime + @alloykit/ts Wave 6 (optional-chain folding, IIFE inlining, large JSON.parse, dead #private/...rest stripping, and fuel-bounded pure recursive & function* generator folding).",
+      "Standard Schema v1 (~standard), Hono sValidator/zValidator/vValidator + c.req.valid() fusion, tRPC .input()/.output() fusion, and 0 ms build-time JSON Schema folding (MCP / AI SDK / OpenAPI).",
+      "Lean 4 & Spock run strictly offline in AlloyKit's own repo to verify our compiler's rewrite rules — user builds run only pure TypeScript inside Vite, esbuild, or Bun with zero Lean dependency.",
     ],
-    traceTitle: "verification oracle · main (7,078 checks)",
+    traceTitle: "offline compiler verification · main (7,107 checks)",
     traceLines: [
-      { kind: "dim", text: "formal & upstream equivalence suite · 11 packages" },
+      { kind: "dim", text: "offline formal & upstream oracle suite · 12 packages (zero Lean in user builds)" },
       { kind: "pass", text: "  pass  Effect-TS/effect@4.2.1 + 3 repos     4,133 / 4,133" },
       { kind: "pass", text: "  pass  honojs/hono@5.0.0 (19 suites, AOT)     619 / 619" },
-      { kind: "pass", text: "  pass  Local oracle + fuzz (66/66 suites)   2,326 / 2,326" },
+      { kind: "pass", text: "  pass  Local oracle + fuzz (67/67 suites)   2,355 / 2,355" },
       { kind: "pass", text: "  pass  CF Workflows (22 Vite 8 Workers)     2,850+ / 0 regr." },
-      { kind: "pass", text: "  pass  Lean 4.36.0 (0 sorry) & Spock        11/11 · 200/200" },
-      { kind: "accent", text: "total   7,078 core checks · 2,850+ CF Workflows · 0 semguard errors" },
+      { kind: "pass", text: "  pass  Lean 4.36.0 (offline) & Spock        11/11 · 210/210" },
+      { kind: "accent", text: "total   7,107 core checks · 2,850+ CF Workflows · 0 semguard errors" },
     ],
   },
 ];

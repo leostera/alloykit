@@ -112,6 +112,7 @@ const SANDBOX_MODULES: Record<string, unknown> = {
   effect: { ...effectPkg, default: effectPkg },
   "effect/Schema": effectPkg.Schema,
   "@alloykit/ts": { comptime: <T>(fn: () => T) => fn() },
+  "@alloykit/comptime": { comptime: <T>(fn: () => T) => fn() },
 };
 
 const evalCache = new Map<string, unknown>();
