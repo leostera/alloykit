@@ -226,7 +226,7 @@ function emitNode(ctx: EmitCtx, ast: RawAst, v: string, pathExpr: string): strin
         const propPath = `${pathExpr} + "." + ${keyLit}`;
         const propCheck = emitNode(ctx, prop.type, propVar, propPath);
         if (isOpt) {
-          code += `if (Object.prototype.hasOwnProperty.call(${v}, ${keyLit})) {\n`;
+          code += `if (${keyLit} in ${v}) {\n`;
           code += `  let ${propVar} = ${v}[${keyLit}];\n`;
           code += `  if (${propVar} !== undefined) {\n`;
           code += propCheck;
@@ -234,7 +234,7 @@ function emitNode(ctx: EmitCtx, ast: RawAst, v: string, pathExpr: string): strin
           code += `  ${outVar}[${keyLit}] = ${propVar};\n`;
           code += `}\n`;
         } else {
-          code += `if (!Object.prototype.hasOwnProperty.call(${v}, ${keyLit})) ${failStmt(ctx, propPath, "missing required property")}\n`;
+          code += `if (!(${keyLit} in ${v})) ${failStmt(ctx, propPath, "missing required property")}\n`;
           code += `let ${propVar} = ${v}[${keyLit}];\n`;
           code += propCheck;
           code += `${outVar}[${keyLit}] = ${propVar};\n`;

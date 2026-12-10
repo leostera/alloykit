@@ -1,0 +1,104 @@
+{
+  "timestamp": "2026-12-10T02:33:52.169Z",
+  "machine": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpu": "Apple M4 Pro"
+  },
+  "effectVersion": "4.2.1",
+  "bundle": {
+    "nativeMinBytes": 373844,
+    "compiledMinBytes": 6019,
+    "minRatio": 62.1,
+    "nativeGzBytes": 124347,
+    "compiledGzBytes": 1499,
+    "gzRatio": 83,
+    "hasEval": false,
+    "effectStripped": true
+  },
+  "runtimes": {
+    "bun": {
+      "runtimeVersion": "Bun 1.4.5",
+      "valid": {
+        "native": 15375.6,
+        "compiled": 332.3,
+        "speedup": 46.3
+      },
+      "typedErr": {
+        "native": 12573.2,
+        "compiled": 939.4,
+        "speedup": 13.4
+      },
+      "schemaReject": {
+        "native": 10785.4,
+        "compiled": 555,
+        "speedup": 19.4
+      },
+      "asyncValid": {
+        "native": 15128.5,
+        "compiled": 1362.3,
+        "speedup": 11.1
+      }
+    },
+    "node": {
+      "runtimeVersion": "Node v26.14.0",
+      "valid": {
+        "native": 13600.7,
+        "compiled": 154.8,
+        "speedup": 87.9
+      },
+      "typedErr": {
+        "native": 17259.9,
+        "compiled": 2107.3,
+        "speedup": 8.2
+      },
+      "schemaReject": {
+        "native": 13066.7,
+        "compiled": 2015.2,
+        "speedup": 6.5
+      },
+      "asyncValid": {
+        "native": 13452.7,
+        "compiled": 583.2,
+        "speedup": 23.1
+      }
+    },
+    "workerd": {
+      "coldHeapDeltaKb": {
+        "native": 1971.1,
+        "compiled": 18.5,
+        "ratio": 106.5
+      },
+      "rssDeltaPerIsolateKb": {
+        "native": 5728,
+        "compiled": 34,
+        "ratio": 168.5
+      },
+      "coldBootDeltaPerIsolateMs": {
+        "native": 27.24,
+        "compiled": 0.56,
+        "speedup": 48.6
+      },
+      "valid": {
+        "native": 10556,
+        "compiled": 106.9,
+        "speedup": 98.7
+      },
+      "typedErr": {
+        "native": 16046,
+        "compiled": 2679.9,
+        "speedup": 6
+      },
+      "schemaReject": {
+        "native": 14684.6,
+        "compiled": 3046.4,
+        "speedup": 4.8
+      },
+      "asyncValid": {
+        "native": 11169,
+        "compiled": 532.7,
+        "speedup": 21
+      }
+    }
+  }
+}
