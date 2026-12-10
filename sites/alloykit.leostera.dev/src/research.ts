@@ -17,7 +17,7 @@ export const RESEARCH_PAPERS: readonly ResearchPaper[] = [
     author: "Leandro Ostera",
     company: "Cloudflare",
     description:
-      "The unified AlloyKit technical report presenting the shared compiler kernel (@alloykit/core), default plain-TypeScript optimizer (@alloykit/ts), and six composable library staging adapters (@alloykit/effect, @alloykit/schema for Zod/Valibot/ArkType/Yup, @alloykit/hono, @alloykit/drizzle, @alloykit/xstate, and @alloykit/trpc) across Vite, esbuild, and Bun — anchored by 11 zero-sorry Lean 4.36.0 modules (2,971 LOC, 0 axiom), 52 Spock specs (173/173 models), and 6,890 zero-regression differential checks (validated on real-world KeystoneDB & mcpfs-server Workers).",
+      "The unified AlloyKit technical report presenting the shared compiler kernel (@alloykit/core), default plain-TypeScript optimizer (@alloykit/ts), and six composable library staging adapters (@alloykit/effect, @alloykit/schema for Zod/Valibot/ArkType/Yup, @alloykit/hono, @alloykit/drizzle, @alloykit/xstate, and @alloykit/trpc) across Vite, esbuild, and Bun — anchored by 11 zero-sorry Lean 4.36.0 modules (3,081 LOC, 0 axiom), 53 Spock specs (178/178 models), 6,926 core zero-regression checks, and 2,850+ real Cloudflare Workflows workerd tests across 22 Vite 8 Workers.",
     pdfUrl: "/papers/alloykit-technical-report.pdf",
     bibtex: `@techreport{ostera2026alloykit,
   title       = {AlloyKit: Capability-Guided Bundle-Time Staging for TypeScript},

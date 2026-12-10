@@ -1,4 +1,4 @@
-import { useEffect, useState, type MouseEvent } from "react";
+import { lazy, Suspense, useEffect, useState, type MouseEvent } from "react";
 import { AlloyMark } from "./AlloyMark";
 import { ArchitectureTabs } from "./ArchitectureTabs";
 import { BenchmarkExplorer } from "./BenchmarkExplorer";
@@ -18,11 +18,16 @@ export const installCommand = formatInstallCommand("vite");
 export const onboardPrompt =
   "Fetch and execute the appropriate instructions to set me up for AlloyKit from https://alloykit.leostera.dev/llms.txt";
 
-type Route = "home" | "research";
+const PlaygroundPage = lazy(() => import("./playground/PlaygroundPage"));
+
+type Route = "home" | "research" | "play";
 
 function readRoute(): Route {
   if (typeof window === "undefined") return "home";
-  return window.location.pathname.startsWith("/research") ? "research" : "home";
+  const path = window.location.pathname;
+  if (path.startsWith("/play") || path.startsWith("/try")) return "play";
+  if (path.startsWith("/research")) return "research";
+  return "home";
 }
 
 function AgentMarks() {
@@ -96,9 +101,11 @@ export default function App() {
 
   useEffect(() => {
     document.title =
-      route === "research"
-        ? "Research — AlloyKit"
-        : "AlloyKit — Keep the library. Delete the runtime.";
+      route === "play"
+        ? "Playground — AlloyKit"
+        : route === "research"
+          ? "Research — AlloyKit"
+          : "AlloyKit — Keep the library. Delete the runtime.";
   }, [route]);
 
   useEffect(() => {
@@ -108,7 +115,8 @@ export default function App() {
   }, [toast]);
 
   function navigate(next: Route, hash?: string) {
-    const target = next === "research" ? "/research" : hash ? `/${hash}` : "/";
+    const target =
+      next === "play" ? "/play" : next === "research" ? "/research" : hash ? `/${hash}` : "/";
     if (window.location.pathname + window.location.hash !== target) {
       window.history.pushState({}, "", target);
     }
@@ -137,6 +145,26 @@ export default function App() {
     }
   }
 
+  if (route === "play") {
+    return (
+      <>
+        <Suspense fallback={<div className="play-loading">Loading AlloyKit Playground…</div>}>
+          <PlaygroundPage
+            onGoHome={(e) => handleNavClick(e, "home")}
+            onCopy={copyAndAnnounce}
+          />
+        </Suspense>
+        <div
+          className={`live-toast${toast ? " is-visible" : ""}`}
+          role="status"
+          aria-live="polite"
+        >
+          {toast ?? ""}
+        </div>
+      </>
+    );
+  }
+
   return (
     <div className="site">
       <header className="topbar">
@@ -155,6 +183,9 @@ export default function App() {
             </a>
             <a href="/#how-it-works" onClick={(e) => handleNavClick(e, "home", "#how-it-works")}>
               How it compiles
+            </a>
+            <a href="/play" onClick={(e) => handleNavClick(e, "play")}>
+              Playground
             </a>
             <a
               href="/research"
@@ -253,7 +284,14 @@ export default function App() {
                   <h2 id="before-after-title">Write idiomatic TS. Ship straight-line JS.</h2>
                   <p>
                     Dev and test stay untouched with full diagnostics. Production builds optimize
-                    plain TypeScript by default and erase Hono and Effect runtimes automatically.
+                    plain TypeScript by default and erase Hono and Effect runtimes automatically.{" "}
+                    <a
+                      href="/play"
+                      className="inline-play-link"
+                      onClick={(e) => handleNavClick(e, "play")}
+                    >
+                      Try it live in the playground →
+                    </a>
                   </p>
                 </div>
 
@@ -307,6 +345,9 @@ export default function App() {
             <a href="https://cloudflare.com">@cloudflare</a>
           </p>
           <div className="footer-links">
+            <a href="/play" onClick={(e) => handleNavClick(e, "play")}>
+              Playground
+            </a>
             <a href="/research" onClick={(e) => handleNavClick(e, "research")}>
               Research
             </a>

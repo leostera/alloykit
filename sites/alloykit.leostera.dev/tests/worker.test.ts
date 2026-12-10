@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import ts from "typescript";
 import rawBench from "../../../bench/results/multi-runtime.json";
+import { evaluateExpressionSlice } from "../src/playground/evalSliceBrowser.ts";
+import { PLAYGROUND_EXAMPLES } from "../src/playground/examples.ts";
 import {
   BENCH_META,
   BUNDLE_METRICS,
@@ -182,5 +185,45 @@ describe("alloykit.leostera.dev worker", () => {
     const spinHalf = sampleIdleMove("spin", IDLE_MOVE_DURATION_MS.spin * 0.5, 1);
     expect(spinHalf.angleDelta).toBeCloseTo(Math.PI, 4);
     expect(spinHalf.happyBoost).toBeGreaterThan(0.5);
+  });
+
+  test("Playground examples and browser expression evaluator work across all bundled libraries", async () => {
+    expect(PLAYGROUND_EXAMPLES.length).toBeGreaterThanOrEqual(8);
+    const ids = new Set(PLAYGROUND_EXAMPLES.map((e) => e.id));
+    expect(ids.size).toBe(PLAYGROUND_EXAMPLES.length);
+
+    const probeSource = `
+      import { z } from "zod";
+      import * as v from "valibot";
+      import { Schema } from "effect";
+      import { comptime } from "@alloykit/ts";
+      const zS = z.object({ a: z.string() });
+      const vS = v.object({ b: v.number() });
+      const eS = Schema.Struct({ c: Schema.String });
+      const ct = comptime(() => [1, 2, 3].map((x) => x * 10));
+    `;
+    const sf = ts.createSourceFile("/playground/probe.ts", probeSource, ts.ScriptTarget.ES2022, true);
+    const vars: Record<string, ts.Expression> = {};
+    for (const stmt of sf.statements) {
+      if (ts.isVariableStatement(stmt)) {
+        for (const d of stmt.declarationList.declarations) {
+          if (ts.isIdentifier(d.name) && d.initializer) {
+            vars[d.name.text] = d.initializer;
+          }
+        }
+      }
+    }
+
+    const zVal = await evaluateExpressionSlice(sf, probeSource, "/playground/probe.ts", vars.zS!);
+    expect(typeof (zVal as { safeParse?: unknown })?.safeParse).toBe("function");
+
+    const vVal = await evaluateExpressionSlice(sf, probeSource, "/playground/probe.ts", vars.vS!);
+    expect((vVal as { type?: unknown })?.type).toBe("object");
+
+    const eVal = await evaluateExpressionSlice(sf, probeSource, "/playground/probe.ts", vars.eS!);
+    expect(eVal).toBeTruthy();
+
+    const ctVal = await evaluateExpressionSlice(sf, probeSource, "/playground/probe.ts", vars.ct!);
+    expect(ctVal).toEqual([10, 20, 30]);
   });
 });

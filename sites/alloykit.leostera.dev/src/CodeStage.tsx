@@ -56,7 +56,7 @@ const API_TYPES = new Set([
 const TOKEN_RE =
   /(\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_$][A-Za-z0-9_$]*\b)/g;
 
-function highlightLine(line: string): ReactNode[] {
+export function highlightLine(line: string): ReactNode[] {
   const nodes: ReactNode[] = [];
   let last = 0;
   let key = 0;

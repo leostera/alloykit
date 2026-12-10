@@ -11,7 +11,18 @@
     "resolveJsonModule": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
-    "types": ["vite/client", "bun", "@cloudflare/workers-types"]
+    "types": ["vite/client", "bun", "@cloudflare/workers-types"],
+    "paths": {
+      "@alloykit/core": ["../../packages/alloykit-core/dist/index.d.ts"],
+      "@alloykit/ts": ["../../packages/alloykit-ts/dist/index.d.ts"],
+      "@alloykit/ts/compiler": ["../../packages/alloykit-ts/dist/compiler.d.ts"],
+      "@alloykit/effect": ["../../packages/alloykit-effect/dist/index.d.ts"],
+      "@alloykit/schema": ["../../packages/alloykit-schema/dist/index.d.ts"],
+      "@alloykit/hono": ["../../packages/alloykit-hono/dist/index.d.ts"],
+      "@alloykit/drizzle": ["../../packages/alloykit-drizzle/dist/index.d.ts"],
+      "@alloykit/xstate": ["../../packages/alloykit-xstate/dist/index.d.ts"],
+      "@alloykit/trpc": ["../../packages/alloykit-trpc/dist/index.d.ts"]
+    }
   },
   "include": ["src", "tests", "vite.config.ts", "cloudflare.config.ts"]
 }
