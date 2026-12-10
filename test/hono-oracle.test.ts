@@ -286,7 +286,7 @@ describe("@alloykit/hono differential oracle", () => {
       assertHonoStrippedAndSafe(pair.compiledCode);
       expect(pair.compiledCode).not.toContain("FiberRuntime");
       expect(pair.compiledCode).not.toContain("EffectPrimitive");
-      expect(pair.compiledCode).not.toContain("effect/dist");
+      expect(pair.compiledCode).not.toContain("node_modules/effect");
 
       const reqs = [
         new Request("http://localhost/health"),

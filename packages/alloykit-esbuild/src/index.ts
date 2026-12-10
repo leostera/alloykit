@@ -6,6 +6,30 @@
  */
 
 import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const ALLOYKIT_RUNTIME_SPECIFIERS = new Set([
+  "@alloykit/effect/runtime",
+  "@alloykit/schema/runtime",
+  "@alloykit/drizzle/runtime",
+  "@alloykit/xstate/runtime",
+  "@alloykit/trpc/runtime",
+  "@alloykit/hono/runtime",
+]);
+
+function resolveAlloyKitRuntime(id: string): string | null {
+  if (!ALLOYKIT_RUNTIME_SPECIFIERS.has(id)) return null;
+  try {
+    return fileURLToPath(import.meta.resolve(id));
+  } catch {
+    try {
+      return createRequire(import.meta.url).resolve(id);
+    } catch {
+      return null;
+    }
+  }
+}
 import type { Plugin } from "esbuild";
 import { runAlloyKitAdapters, type AlloyKitAdapter } from "@alloykit/core";
 import { transformEffectSource, type EffectTransformOptions } from "@alloykit/effect";
@@ -56,6 +80,11 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
   return {
     name: "alloykit",
     setup(build) {
+      build.onResolve({ filter: /^@alloykit\/[a-z]+\/runtime$/ }, (args) => {
+        const resolved = resolveAlloyKitRuntime(args.path);
+        return resolved ? { path: resolved } : null;
+      });
+
       build.onLoad({ filter }, async (args) => {
         if (args.path.includes("node_modules")) return null;
         let current = await readFile(args.path, "utf8");

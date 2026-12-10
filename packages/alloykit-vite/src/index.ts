@@ -3,6 +3,30 @@
  * Runs Effect -> Schema -> Drizzle -> XState -> tRPC -> Hono -> custom adapters -> default @alloykit/ts.
  */
 
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const ALLOYKIT_RUNTIME_SPECIFIERS = new Set([
+  "@alloykit/effect/runtime",
+  "@alloykit/schema/runtime",
+  "@alloykit/drizzle/runtime",
+  "@alloykit/xstate/runtime",
+  "@alloykit/trpc/runtime",
+  "@alloykit/hono/runtime",
+]);
+
+function resolveAlloyKitRuntime(id: string): string | null {
+  if (!ALLOYKIT_RUNTIME_SPECIFIERS.has(id)) return null;
+  try {
+    return fileURLToPath(import.meta.resolve(id));
+  } catch {
+    try {
+      return createRequire(import.meta.url).resolve(id);
+    } catch {
+      return null;
+    }
+  }
+}
 import type { Plugin } from "vite";
 import { runAlloyKitAdapters, type AlloyKitAdapter } from "@alloykit/core";
 import { transformEffectSource, type EffectTransformOptions } from "@alloykit/effect";
@@ -57,6 +81,10 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
     name: "alloykit",
     enforce: "pre",
     ...(options.dev ? {} : { apply: "build" as const }),
+
+    resolveId(id) {
+      return resolveAlloyKitRuntime(id);
+    },
 
     async transform(code, id) {
       const qIdx = id.indexOf("?");
