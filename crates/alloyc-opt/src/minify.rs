@@ -1022,6 +1022,28 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
         walk::walk_object_property(self, prop);
     }
 
+    fn visit_simple_assignment_target(
+        &mut self,
+        it: &oxc_ast::ast::SimpleAssignmentTarget<'a>,
+    ) {
+        if matches!(
+            it,
+            oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(_)
+        ) {
+            return;
+        }
+        walk::walk_simple_assignment_target(self, it);
+    }
+
+    fn visit_assignment_target_property_identifier(
+        &mut self,
+        it: &oxc_ast::ast::AssignmentTargetPropertyIdentifier<'a>,
+    ) {
+        if let Some(init) = &it.init {
+            self.visit_expression(init);
+        }
+    }
+
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
         if self.is_tdz_hazard(it.name.as_str(), it.span.start) {
             self.hazards.push(TdzHazard {

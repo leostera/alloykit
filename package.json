@@ -18,6 +18,7 @@
     "test:oracle:full": "bun scripts/correctness-pipeline.ts --with-upstream",
     "test:oracle:rust:full": "bun scripts/correctness-pipeline.ts --with-upstream",
     "bench:workerd": "bun bench/multi-runtime.ts",
+    "bench:browser": "bun bench/frontend-browser.ts",
     "test:upstream": "bun scripts/upstream-oracle.ts",
     "test:upstream:rust": "bun scripts/upstream-oracle.ts",
     "test:hono": "bun scripts/hono-upstream-oracle.ts",

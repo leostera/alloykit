@@ -187,6 +187,29 @@ export function a8_3_tdzShorthand() {
     .expect("compile_bundle should succeed");
     assert!(res.code.contains("try") && res.code.contains("catch"), "TDZ try/catch lost:\n{}", res.code);
 
+    // Regression (shadcn-admin React bundle): hoisted functions writing to a lexical `let`
+    // declared later must NEVER wrap assignment/destructuring/update LHS targets in `__ak_tdz(x)`.
+    let assign_target_src = r#"
+export function run() {
+  function init(o, arr) {
+    state = 1;
+    state++;
+    ({ state } = o);
+    for (state of arr) {}
+    return state;
+  }
+  const hook = () => init({ state: 2 }, [3]);
+  let state;
+  return hook();
+}
+"#;
+    let min_assign = minify_js(assign_target_src, true)
+        .expect("minify_js must not wrap assignment targets in TDZ guards");
+    assert!(
+        !min_assign.contains("__ak_tdz(") || min_assign.contains("function"),
+        "unexpected output:\n{min_assign}"
+    );
+
     // Normal mutually-recursive module helpers must NOT trigger TDZ guard overhead!
     let normal_src = r#"
 const a = (n) => (n <= 0 ? 1 : b(n - 1));
