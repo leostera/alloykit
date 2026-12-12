@@ -167,25 +167,36 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-async function runSchema(schema: unknown, raw: unknown): Promise<unknown> {
+function isThenable(v: unknown): v is PromiseLike<unknown> {
+  return (
+    v !== null &&
+    (typeof v === "object" || typeof v === "function") &&
+    typeof (v as PromiseLike<unknown>).then === "function"
+  );
+}
+
+function finishStdValidate(res: unknown): unknown {
+  if (res !== null && typeof res === "object" && "issues" in res && (res as { issues?: unknown }).issues) {
+    const issues = (res as { issues: unknown }).issues;
+    throw new Error(typeof issues === "string" ? issues : JSON.stringify(issues, null, 2));
+  }
+  return (res as { value: unknown }).value;
+}
+
+/** Sync-first schema runner: returns synchronously with ZERO Promise allocation for sync schemas! */
+function runSchema(schema: unknown, raw: unknown): unknown {
   if (typeof schema === "function") {
-    const out = (schema as (v: unknown) => unknown)(raw);
-    return out && typeof (out as PromiseLike<unknown>).then === "function" ? await out : out;
+    return (schema as (v: unknown) => unknown)(raw);
   }
   if (schema !== null && typeof schema === "object") {
     const obj = schema as Record<string, unknown>;
     const std = obj["~standard"];
     if (std !== null && typeof std === "object" && typeof (std as { validate?: unknown }).validate === "function") {
       const maybeRes = (std as { validate: (v: unknown) => unknown }).validate(raw);
-      const res = maybeRes && typeof (maybeRes as PromiseLike<unknown>).then === "function" ? await maybeRes : maybeRes;
-      if (res !== null && typeof res === "object" && "issues" in res && (res as { issues?: unknown }).issues) {
-        const issues = (res as { issues: unknown }).issues;
-        throw new Error(typeof issues === "string" ? issues : JSON.stringify(issues, null, 2));
-      }
-      return (res as { value: unknown }).value;
+      return isThenable(maybeRes) ? maybeRes.then(finishStdValidate) : finishStdValidate(maybeRes);
     }
     if (typeof obj.parseAsync === "function") {
-      return await (obj.parseAsync as (v: unknown) => unknown)(raw);
+      return (obj.parseAsync as (v: unknown) => unknown)(raw);
     }
     if (typeof obj.parse === "function") {
       return (obj.parse as (v: unknown) => unknown)(raw);
@@ -479,15 +490,18 @@ function extractProcedurePath(pathname: string, endpoint: string): string {
   return rest;
 }
 
+const TRPC_JSON_HDRS = {
+  "content-type": "application/json",
+  vary: "trpc-accept, accept",
+};
+const TRPC_JSON_INIT_200 = { status: 200, headers: TRPC_JSON_HDRS };
+
 function buildJsonResponse(body: unknown, status: number, resHeaders: Headers | null, allow?: string): Response {
   if (resHeaders === null && !allow) {
-    return new Response(JSON.stringify(body), {
-      status,
-      headers: {
-        "content-type": "application/json",
-        vary: "trpc-accept, accept",
-      },
-    });
+    return new Response(
+      JSON.stringify(body),
+      status === 200 ? TRPC_JSON_INIT_200 : { status, headers: TRPC_JSON_HDRS },
+    );
   }
   const headers = resHeaders ?? new Headers();
   if (!headers.has("content-type")) {
@@ -500,18 +514,6 @@ function buildJsonResponse(body: unknown, status: number, resHeaders: Headers | 
     headers.set("allow", allow);
   }
   return new Response(JSON.stringify(body), { status, headers });
-}
-
-function fastParseUrl(rawUrl: string): { readonly pathname: string; readonly query: string } {
-  // Strip any URL #fragment before parsing pathname & query string
-  const hashIdx = rawUrl.indexOf("#");
-  const noHash = hashIdx === -1 ? rawUrl : rawUrl.slice(0, hashIdx);
-  const protoEnd = noHash.indexOf("://");
-  const pathStart = protoEnd === -1 ? 0 : noHash.indexOf("/", protoEnd + 3);
-  if (pathStart === -1) return { pathname: "/", query: "" };
-  const qIdx = noHash.indexOf("?", pathStart);
-  if (qIdx === -1) return { pathname: noHash.slice(pathStart), query: "" };
-  return { pathname: noHash.slice(pathStart, qIdx), query: noHash.slice(qIdx + 1) };
 }
 
 function getQueryParam(query: string, key: string): string | null {
@@ -533,6 +535,56 @@ function getQueryParam(query: string, key: string): string | null {
   return null;
 }
 
+class _TrpcCtxOpts {
+  readonly req: Request;
+  _resHeaders: Headers | null = null;
+  private _info: {
+    readonly isBatchCall: boolean;
+    readonly calls: string[];
+    readonly accept: "application/jsonl";
+    readonly type: "query" | "mutation" | "unknown";
+    readonly connectionParams: null;
+    readonly signal: AbortSignal;
+    readonly url: URL;
+  } | null = null;
+  private readonly _isBatch: boolean;
+  private readonly _rawPath: string;
+  private readonly _paths: string[] | null;
+  private readonly _method: string;
+
+  constructor(req: Request, isBatch: boolean, rawPath: string, paths: string[] | null, method: string) {
+    this.req = req;
+    this._isBatch = isBatch;
+    this._rawPath = rawPath;
+    this._paths = paths;
+    this._method = method;
+  }
+
+  get resHeaders(): Headers {
+    return (this._resHeaders ??= new Headers());
+  }
+
+  get info() {
+    if (!this._info) {
+      const req = this.req;
+      let cachedUrl: URL | null = null;
+      this._info = {
+        isBatchCall: this._isBatch,
+        calls: this._paths ?? [this._rawPath],
+        accept: "application/jsonl",
+        type: this._method === "GET" ? "query" : this._method === "POST" ? "mutation" : "unknown",
+        connectionParams: null,
+        signal: req.signal,
+        get url() {
+          if (!cachedUrl) cachedUrl = new URL(req.url);
+          return cachedUrl;
+        },
+      };
+    }
+    return this._info;
+  }
+}
+
 export async function _handleFetch(
   opts: FetchHandlerOptions,
   dispatch: TrpcDispatchFn,
@@ -543,7 +595,22 @@ export async function _handleFetch(
   if (method === "HEAD") {
     return new Response(null, { status: 204 });
   }
-  const { pathname, query } = fastParseUrl(req.url);
+  const rawUrl = req.url;
+  const hashIdx = rawUrl.indexOf("#");
+  const urlEnd = hashIdx === -1 ? rawUrl.length : hashIdx;
+  const protoEnd = rawUrl.indexOf("://");
+  const pathStart = protoEnd === -1 ? 0 : rawUrl.indexOf("/", protoEnd + 3);
+  let pathname = "/";
+  let query = "";
+  if (pathStart !== -1 && pathStart < urlEnd) {
+    const qIdx = rawUrl.indexOf("?", pathStart);
+    if (qIdx === -1 || qIdx >= urlEnd) {
+      pathname = rawUrl.slice(pathStart, urlEnd);
+    } else {
+      pathname = rawUrl.slice(pathStart, qIdx);
+      query = rawUrl.slice(qIdx + 1, urlEnd);
+    }
+  }
   const rawPath = extractProcedurePath(pathname, opts.endpoint);
   const isBatch = query.length > 0 && getQueryParam(query, "batch") === "1";
   const isDev = resolveIsDev(isDevMode);
@@ -582,96 +649,101 @@ export async function _handleFetch(
     }
   }
 
-  const paths = isBatch ? rawPath.split(",") : [rawPath];
+  const paths = isBatch ? rawPath.split(",") : null;
 
-  let resHeaders: Headers | null = null;
+  let ctxOpts: _TrpcCtxOpts | null = null;
   let ctx: unknown = {};
   if (opts.createContext) {
-    resHeaders = new Headers();
-    let cachedUrl: URL | null = null;
+    ctxOpts = new _TrpcCtxOpts(req, isBatch, rawPath, paths, method);
     try {
-      ctx = await opts.createContext({
-        req,
-        resHeaders,
-        info: {
-          isBatchCall: isBatch,
-          calls: paths,
-          accept: "application/jsonl",
-          type: method === "GET" ? "query" : method === "POST" ? "mutation" : "unknown",
-          connectionParams: null,
-          signal: req.signal,
-          get url() {
-            if (!cachedUrl) cachedUrl = new URL(req.url);
-            return cachedUrl;
-          },
-        },
-      });
+      const maybeCtx = opts.createContext(ctxOpts);
+      ctx = isThenable(maybeCtx) ? await maybeCtx : maybeCtx;
     } catch (err) {
       const tErr = _toTRPCError(err);
       opts.onError?.({ error: tErr, type: "unknown", path: undefined, input: undefined, ctx, req });
       const formatted = formatJsonRpcError(tErr, undefined, isDev);
       return buildJsonResponse(
-        isBatch ? paths.map(() => formatted.payload) : formatted.payload,
+        paths ? paths.map(() => formatted.payload) : formatted.payload,
         formatted.httpStatus,
-        resHeaders,
+        ctxOpts._resHeaders,
       );
     }
   }
+  const resHeaders = ctxOpts ? ctxOpts._resHeaders : null;
 
-  // Lazily parse raw input once (sharing the in-flight Promise across concurrent batch calls)
+  // Lazily parse raw input once (sync fast-path on GET eliminates 2 closures + 2 Promises/req!)
+  let parsedBodyLoaded = false;
   let parsedBodyPromise: Promise<unknown> | null = null;
   let parsedBodySnapshot: unknown = undefined;
 
-  function loadParsedContainer(): Promise<unknown> {
+  function loadParsedContainer(): unknown {
+    if (parsedBodyLoaded) return parsedBodySnapshot;
+    if (method === "GET") {
+      try {
+        const inputParam = getQueryParam(query, "input");
+        parsedBodySnapshot = inputParam === null || inputParam.length === 0 ? undefined : JSON.parse(inputParam);
+        parsedBodyLoaded = true;
+        return parsedBodySnapshot;
+      } catch (err) {
+        throw new _TRPCError({
+          code: "BAD_REQUEST",
+          message: err instanceof Error ? err.message : "Unable to parse JSON input",
+          cause: err,
+        });
+      }
+    }
     if (!parsedBodyPromise) {
-      parsedBodyPromise = (async () => {
-        try {
-          let val: unknown;
-          if (method === "GET") {
-            const inputParam = getQueryParam(query, "input");
-            val = inputParam === null || inputParam.length === 0 ? undefined : JSON.parse(inputParam);
-          } else {
-            const text = await req.text();
-            val = text.length === 0 ? undefined : JSON.parse(text);
+      parsedBodyPromise = req.text().then(
+        (text) => {
+          try {
+            parsedBodySnapshot = text.length === 0 ? undefined : JSON.parse(text);
+            parsedBodyLoaded = true;
+            return parsedBodySnapshot;
+          } catch (err) {
+            throw new _TRPCError({
+              code: "BAD_REQUEST",
+              message: err instanceof Error ? err.message : "Unable to parse JSON input",
+              cause: err,
+            });
           }
-          parsedBodySnapshot = val;
-          return val;
-        } catch (err) {
+        },
+        (err) => {
           throw new _TRPCError({
             code: "BAD_REQUEST",
             message: err instanceof Error ? err.message : "Unable to parse JSON input",
             cause: err,
           });
-        }
-      })();
+        },
+      );
     }
     return parsedBodyPromise;
   }
 
   if (!isBatch) {
-    const procPath = paths[0] ?? "";
     try {
-      const data = await dispatch(procPath, ctx, loadParsedContainer, method);
+      const maybeData = dispatch(rawPath, ctx, loadParsedContainer as () => Promise<unknown>, method);
+      const data = isThenable(maybeData) ? await maybeData : maybeData;
       return buildJsonResponse({ result: { data } }, 200, resHeaders);
     } catch (err) {
       const tErr = _toTRPCError(err);
       opts.onError?.({
         error: tErr,
         type: tErr._procType ?? (method === "GET" ? "query" : method === "POST" ? "mutation" : "unknown"),
-        path: procPath,
+        path: rawPath,
         input: parsedBodySnapshot,
         ctx,
         req,
       });
-      const formatted = formatJsonRpcError(tErr, procPath, isDev);
+      const formatted = formatJsonRpcError(tErr, rawPath, isDev);
       return buildJsonResponse(formatted.payload, formatted.httpStatus, resHeaders, tErr._allow);
     }
   }
 
   // Batch request (?batch=1): execute all procedures concurrently
   let allowHeader: string | undefined;
+  const batchPaths = paths!;
   const results = await Promise.all(
-    paths.map(async (procPath, idx) => {
+    batchPaths.map(async (procPath, idx) => {
       const getCallInput = async (): Promise<unknown> => {
         const container = await loadParsedContainer();
         if (container === undefined) return undefined;

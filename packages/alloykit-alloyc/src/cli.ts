@@ -8,9 +8,9 @@
  *          [--optimize speed|balanced|size] [--target es2022] [--stats] [--json]
  */
 
-import { existsSync, realpathSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
-import { basename, resolve } from "node:path";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { readdir, readFile, writeFile } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AlloyKitTargetInput, OptimizePreset } from "@alloykit/core";
 import { compileBundle } from "./pipeline.js";
@@ -37,7 +37,11 @@ interface ParsedArgs {
 const HELP_TEXT = `alloyc — AlloyKit standalone post-bundle optimizing compiler
 
 Usage:
-  alloyc <input.js> [options]
+  alloyc <input.js | wrangler-outdir> [options]
+
+Wrangler workflow (zero Vite required):
+  wrangler deploy --dry-run --outdir dist
+  alloyc dist --target cloudflare-workerd-v8 --stats
 
 Options:
   -o, --out <file>          Write optimized bundle to <file> (default: stdout)
@@ -149,7 +153,25 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
     return args.help ? 0 : 1;
   }
 
-  const absInput = resolve(args.inputPath);
+  let absInput = resolve(args.inputPath);
+  let implicitOutPath: string | undefined;
+
+  // Support Wrangler dry-run output directories directly (`wrangler deploy --dry-run --outdir dist && alloyc dist`)
+  if (existsSync(absInput) && statSync(absInput).isDirectory()) {
+    const entries = await readdir(absInput);
+    const jsFiles = entries.filter(
+      (f) => /\.[cm]?js$/.test(f) && !f.endsWith(".opt.js") && !f.endsWith(".opt.mjs"),
+    );
+    if (jsFiles.length === 0) {
+      throw new Error(`No .js/.mjs bundle found in directory: ${absInput}`);
+    }
+    const preferred =
+      jsFiles.find((f) => f === "index.js" || f === "index.mjs") ??
+      jsFiles.sort((a, b) => statSync(join(absInput, b)).size - statSync(join(absInput, a)).size)[0]!;
+    absInput = join(absInput, preferred);
+    if (!args.outputPath) implicitOutPath = absInput;
+  }
+
   const inputCode = await readFile(absInput, "utf8");
 
   let inputMapJson: string | undefined;
@@ -176,8 +198,9 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
     esTarget: args.esTarget,
   });
 
-  if (args.outputPath) {
-    const absOut = resolve(args.outputPath);
+  const effectiveOutputPath = args.outputPath ?? implicitOutPath;
+  if (effectiveOutputPath) {
+    const absOut = resolve(effectiveOutputPath);
     let finalCode = res.code;
     if (res.map) {
       const mapPath = `${absOut}.map`;
@@ -195,7 +218,7 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
     const s = res.stats;
     const t = res.timings;
     const lines = [
-      `alloyc ${basename(absInput)} -> ${args.outputPath ? basename(args.outputPath) : "stdout"} [${res.targetProfile.triple}] (${t.totalMs} ms)`,
+      `alloyc ${basename(absInput)} -> ${effectiveOutputPath ? basename(effectiveOutputPath) : "stdout"} [${res.targetProfile.triple}] (${t.totalMs} ms)`,
       `  size   : ${fmtKB(s.inputBytes)} -> ${fmtKB(s.outputBytes)} (${fmtPct(s.inputBytes, s.outputBytes)}) | gzip: ${fmtKB(s.inputGzipBytes)} -> ${fmtKB(s.outputGzipBytes)} (${fmtPct(s.inputGzipBytes, s.outputGzipBytes)})`,
       `  aot    : schemas=${s.schemasCompiled}, hono=${s.honoAppsCompiled}, trpc=${s.trpcRoutersCompiled}, xstate=${s.xstateMachinesCompiled}/${s.xstateActorsCompiled}, ts=${s.tsSitesCompiled}`,
       `  erased : ${s.erasedPackages.length > 0 ? s.erasedPackages.join(", ") : "(none)"} (${s.deletedLibraryStatements} statements)`,

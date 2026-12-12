@@ -71,24 +71,33 @@ function emitProcedureCase(
       }
     } else {
       used.add("parseInput");
-      lines.push(`      const ${vRaw} = await ${vGetRaw}();`);
-      lines.push(`      let ${vIn} = await ${refs.parseInput}((${inputStages[0]!.schemaExprSrc}), ${vRaw});`);
+      const vR0 = `${prefix}_r0`;
+      const vI0 = `${prefix}_i0`;
+      lines.push(`      const ${vR0} = ${vGetRaw}();`);
+      lines.push(`      const ${vRaw} = ${vR0} && typeof ${vR0}.then === "function" ? await ${vR0} : ${vR0};`);
+      lines.push(`      const ${vI0} = ${refs.parseInput}((${inputStages[0]!.schemaExprSrc}), ${vRaw});`);
+      lines.push(`      let ${vIn} = ${vI0} && typeof ${vI0}.then === "function" ? await ${vI0} : ${vI0};`);
       for (let i = 1; i < inputStages.length; i++) {
-        lines.push(
-          `      ${vIn} = await ${refs.parseInput}((${inputStages[i]!.schemaExprSrc}), ${vRaw}, ${vIn});`,
-        );
+        const vIk = `${prefix}_i${i}`;
+        lines.push(`      const ${vIk} = ${refs.parseInput}((${inputStages[i]!.schemaExprSrc}), ${vRaw}, ${vIn});`);
+        lines.push(`      ${vIn} = ${vIk} && typeof ${vIk}.then === "function" ? await ${vIk} : ${vIk};`);
       }
       if (outputStages.length === 0) {
         lines.push(
-          `      return await (${proc.resolverExprSrc})({ ctx: ${vCtx}, input: ${vIn}, path: ${pathLit}, type: ${kindLit} });`,
+          `      return (${proc.resolverExprSrc})({ ctx: ${vCtx}, input: ${vIn}, path: ${pathLit}, type: ${kindLit} });`,
         );
       } else {
         used.add("parseOutput");
+        const vO0 = `${prefix}_o0`;
         lines.push(
-          `      let ${vOut} = await (${proc.resolverExprSrc})({ ctx: ${vCtx}, input: ${vIn}, path: ${pathLit}, type: ${kindLit} });`,
+          `      const ${vO0} = (${proc.resolverExprSrc})({ ctx: ${vCtx}, input: ${vIn}, path: ${pathLit}, type: ${kindLit} });`,
         );
-        for (const os of outputStages) {
-          lines.push(`      ${vOut} = await ${refs.parseOutput}((${os.schemaExprSrc}), ${vOut});`);
+        lines.push(`      let ${vOut} = ${vO0} && typeof ${vO0}.then === "function" ? await ${vO0} : ${vO0};`);
+        for (let oi = 0; oi < outputStages.length; oi++) {
+          const os = outputStages[oi]!;
+          const vOk = `${prefix}_os${oi}`;
+          lines.push(`      const ${vOk} = ${refs.parseOutput}((${os.schemaExprSrc}), ${vOut});`);
+          lines.push(`      ${vOut} = ${vOk} && typeof ${vOk}.then === "function" ? await ${vOk} : ${vOk};`);
         }
         lines.push(`      return ${vOut};`);
       }

@@ -46,6 +46,12 @@ import { transformXStateSource } from "@alloykit/xstate";
 import { transformTrpcSource } from "@alloykit/trpc";
 import { transformHonoSource } from "@alloykit/hono";
 import { runPreStagingConstFold, transformTsSource } from "@alloykit/ts/compiler";
+import { compileBundle, type CompileBundleOptions } from "@alloykit/alloyc";
+
+export type AlloyKitPostBundleOptions = Omit<
+  CompileBundleOptions,
+  "filePath" | "sourceMap" | "target" | "optimize"
+>;
 
 export interface AlloyKitViteOptions extends Omit<EffectTransformOptions, "onDiagnostic"> {
   /** Diagnostic hook invoked per compiled or fallback site with `adapter` populated. */
@@ -79,6 +85,12 @@ export interface AlloyKitViteOptions extends Omit<EffectTransformOptions, "onDia
   readonly target?: AlloyKitTargetInput;
   /** Restrict Vite Environment API execution to specific environments (e.g. ["ssr", "worker"]). */
   readonly environments?: ReadonlyArray<string>;
+  /**
+   * Run AlloyKit's whole-program post-bundle compiler (`@alloykit/alloyc`) in `generateBundle`
+   * with automatic `minify: true` and chained Source Map V3 (ideal 1-line drop-in for
+   * `@cloudflare/vite-plugin` where Vite SSR/Worker builds default to `minify: false`).
+   */
+  readonly postBundle?: boolean | AlloyKitPostBundleOptions;
   /** Additional custom AlloyKit adapters to run in the pipeline. */
   readonly adapters?: ReadonlyArray<AlloyKitAdapter>;
 }
@@ -223,6 +235,61 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
         return null;
       }
     },
+
+    ...(options.postBundle
+      ? {
+          async generateBundle(
+            _outputOptions: unknown,
+            bundle: Record<string, { type: string; isEntry?: boolean; code?: string; map?: unknown; source?: string | Uint8Array }>,
+          ) {
+            const pbOpts: AlloyKitPostBundleOptions =
+              typeof options.postBundle === "object" ? options.postBundle : {};
+            const emitMap = options.sourcemap !== false;
+            for (const [fileName, item] of Object.entries(bundle)) {
+              if (item.type !== "chunk" || !item.isEntry || typeof item.code !== "string") continue;
+              if (!/\.[cm]?js$/.test(fileName)) continue;
+
+              const mapFileName = `${fileName}.map`;
+              const mapAsset = bundle[mapFileName];
+              let inputMap: string | undefined;
+              if (mapAsset && mapAsset.type === "asset" && typeof mapAsset.source === "string") {
+                inputMap = mapAsset.source;
+              } else if (item.map && typeof item.map === "object") {
+                inputMap = JSON.stringify(item.map);
+              }
+
+              try {
+                const res = await compileBundle(item.code, {
+                  filePath: fileName,
+                  ...(inputMap !== undefined ? { sourceMap: inputMap } : {}),
+                  ...(options.target !== undefined ? { target: options.target } : {}),
+                  ...(options.optimize !== undefined ? { optimize: options.optimize } : {}),
+                  minify: pbOpts.minify ?? true,
+                  frameworks: pbOpts.frameworks ?? true,
+                  tsOptimize: pbOpts.tsOptimize ?? true,
+                  ...(pbOpts.autoFreeBuffers !== undefined ? { autoFreeBuffers: pbOpts.autoFreeBuffers } : {}),
+                  ...(pbOpts.autoFreeMinBytes !== undefined ? { autoFreeMinBytes: pbOpts.autoFreeMinBytes } : {}),
+                  ...(pbOpts.esTarget !== undefined ? { esTarget: pbOpts.esTarget } : {}),
+                  emitSourceMap: pbOpts.emitSourceMap ?? (emitMap && inputMap !== undefined),
+                });
+                item.code = res.code;
+                if (res.map && mapAsset && mapAsset.type === "asset") {
+                  mapAsset.source = JSON.stringify(res.map);
+                }
+              } catch (err) {
+                if (options.onUnsupported === "error") throw err;
+                options.onDiagnostic?.({
+                  adapter: "alloyc",
+                  filePath: fileName,
+                  kind: "fallback",
+                  site: "alloykit:vite:postBundle",
+                  reason: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
+          },
+        }
+      : {}),
   };
 }
 

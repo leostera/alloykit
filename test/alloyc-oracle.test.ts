@@ -810,4 +810,142 @@ export default {
       expect(await or.text()).toBe(await nr.text());
     }
   });
+
+  test("Post-bundle @hono/zod-validator (zValidator) + wrangler-outdir CLI + @alloykit/vite postBundle: true erase hono & zod 100%", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "alloyc-zval-"));
+    tempDirs.push(dir);
+    // Realistic bundled @hono/zod-validator shim using real `hono/validator`
+    await writeFile(
+      join(dir, "zval.ts"),
+      `
+      import { validator } from "hono/validator";
+      export const zValidator = (target: any, schema: any, hook?: any) =>
+        validator(target, async (value: any, c: any) => {
+          const result = await schema.safeParseAsync(value);
+          if (hook) {
+            const hr = await hook({ ...result, target }, c);
+            if (hr instanceof Response) return hr;
+          }
+          if (!result.success) {
+            return c.json({ success: false, error: result.error, data: value, target }, 400);
+          }
+          return result.data;
+        });
+      `,
+    );
+    await writeFile(
+      join(dir, "entry.ts"),
+      `
+      import { Hono } from "hono";
+      import { z } from "zod";
+      import { zValidator } from "./zval";
+      const CreateUser = z.object({ name: z.string().min(2), age: z.number().int() });
+      const app = new Hono();
+      app.post("/users", zValidator("json", CreateUser), (c) => {
+        const body = c.req.valid("json");
+        return c.json({ created: body.name, age: body.age }, 201);
+      });
+      app.get("/search", zValidator("query", z.object({ q: z.string().min(1) })), (c) => {
+        const q = c.req.valid("query");
+        return c.json({ found: q.q });
+      });
+      export default app;
+      `,
+    );
+
+    const outDir = join(dir, "wrangler-dist");
+    await mkdtemp(join(tmpdir(), "alloyc-zval-unused-")).then((d) => tempDirs.push(d));
+    const bundlePath = join(outDir, "index.mjs");
+    await esbuild.build({
+      entryPoints: [join(dir, "entry.ts")],
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      mainFields: ["module", "main"],
+      target: "es2022",
+      minify: true,
+      sourcemap: true,
+      outfile: bundlePath,
+      nodePaths: [resolve(REPO_ROOT, "node_modules")],
+    });
+    const origBundle = await readFile(bundlePath, "utf8");
+    const origMap = await readFile(`${bundlePath}.map`, "utf8");
+
+    // 1. Direct compileBundle check
+    const res = await compileBundle(origBundle, {
+      filePath: bundlePath,
+      sourceMap: origMap,
+      target: "cloudflare-workerd-v8",
+      minify: true,
+    });
+    expect(res.stats.honoAppsCompiled).toBe(1);
+    expect(res.stats.schemasCompiled).toBe(2);
+    expect(res.stats.erasedPackages).toContain("hono");
+    expect(res.stats.erasedPackages).toContain("zod");
+    expect(res.code).not.toContain("SmartRouter");
+    expect(res.code).not.toContain("ZodObject");
+
+    // Verify HTTP parity (valid & invalid JSON + query)
+    const optPath = join(dir, "zval.opt.mjs");
+    await writeFile(optPath, res.code);
+    const [natMod, optMod] = (await Promise.all([
+      import(pathToFileURL(bundlePath).href + "?t=" + Date.now()),
+      import(pathToFileURL(optPath).href + "?t=" + Date.now()),
+    ])) as Array<{ default: { fetch: (r: Request) => Promise<Response> | Response } }>;
+
+    const r1n = await natMod!.default.fetch(
+      new Request("http://localhost/users", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "Ada", age: 36 }),
+      }),
+    );
+    const r1o = await optMod!.default.fetch(
+      new Request("http://localhost/users", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "Ada", age: 36 }),
+      }),
+    );
+    expect(r1o.status).toBe(201);
+    expect(await r1o.json()).toEqual(await r1n.json());
+
+    const r2o = await optMod!.default.fetch(
+      new Request("http://localhost/users", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "A", age: "bad" }),
+      }),
+    );
+    expect(r2o.status).toBe(400);
+
+    const r3n = await natMod!.default.fetch(new Request("http://localhost/search?q=alloy"));
+    const r3o = await optMod!.default.fetch(new Request("http://localhost/search?q=alloy"));
+    expect(r3o.status).toBe(200);
+    expect(await r3o.json()).toEqual(await r3n.json());
+
+    const r4o = await optMod!.default.fetch(new Request("http://localhost/search?q="));
+    expect(r4o.status).toBe(400);
+
+    // 2. Verify @alloykit/vite `postBundle: true` generateBundle hook
+    const { alloykit } = await import("../packages/alloykit-vite/src/index.ts");
+    const plugin = alloykit({ postBundle: true, target: "cloudflare-workerd-v8" }) as unknown as {
+      generateBundle?: (opts: unknown, bundle: Record<string, unknown>) => Promise<void>;
+    };
+    expect(typeof plugin.generateBundle).toBe("function");
+    const fakeBundle: Record<string, { type: string; isEntry?: boolean; code?: string; source?: string }> = {
+      "worker.js": { type: "chunk", isEntry: true, code: origBundle },
+      "worker.js.map": { type: "asset", source: origMap },
+    };
+    await plugin.generateBundle!({}, fakeBundle);
+    expect(fakeBundle["worker.js"]!.code!.length).toBeLessThan(origBundle.length / 5);
+    expect(fakeBundle["worker.js"]!.code!).not.toContain("ZodObject");
+
+    // 3. Verify Wrangler outdir directory mode (`alloyc <wrangler-dist>`) optimizes in-place!
+    const exitCode = await runCli([outDir, "--target", "cloudflare-workerd-v8"]);
+    expect(exitCode).toBe(0);
+    const inPlace = await readFile(bundlePath, "utf8");
+    expect(inPlace.length).toBeLessThan(origBundle.length / 5);
+    expect(inPlace).not.toContain("SmartRouter");
+  });
 });

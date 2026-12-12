@@ -93,6 +93,47 @@ function extractIRFromLiveValue(
   return null;
 }
 
+interface HonoValidatorSchemaSite {
+  readonly schemaExpr: ts.Expression;
+  readonly style: "standard" | "zod" | "valibot";
+}
+
+function findHonoValidatorSchemaSites(
+  sf: ts.SourceFile,
+  fp: BundleFingerprint,
+): {
+  readonly varNames: Set<string>;
+  readonly inlineSites: HonoValidatorSchemaSite[];
+} {
+  const varNames = new Set<string>();
+  const inlineSites: HonoValidatorSchemaSite[] = [];
+  if (fp.honoValidators.size === 0) return { varNames, inlineSites };
+
+  const visit = (n: ts.Node): void => {
+    if (
+      ts.isCallExpression(n) &&
+      ts.isIdentifier(n.expression) &&
+      n.arguments.length >= 2 &&
+      ts.isStringLiteralLike(n.arguments[0]!)
+    ) {
+      const style = fp.honoValidators.get(n.expression.text);
+      if (style) {
+        let sExpr = n.arguments[1]!;
+        while (ts.isParenthesizedExpression(sExpr)) sExpr = sExpr.expression;
+        if (ts.isIdentifier(sExpr) && fp.declInits.has(sExpr.text)) {
+          varNames.add(sExpr.text);
+        } else {
+          inlineSites.push({ schemaExpr: sExpr, style });
+        }
+        return;
+      }
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return { varNames, inlineSites };
+}
+
 /**
  * Compile all detected bundled schemas in `sf` and return exact `TextEdit[]`
  * (including prepend edit at offset 0 for hoisted helpers and virtual runtime import).
@@ -104,9 +145,11 @@ export async function compileBundledSchemas(
   target: TargetProfile = GENERIC_ES_ANY,
 ): Promise<PostBundleSchemaResult> {
   const valibotCalls = findValibotCallSites(sf, fp);
+  const honoValSites = findHonoValidatorSchemaSites(sf, fp);
+  const allMethodVars = new Set<string>([...fp.schemaMethodVars, ...honoValSites.varNames]);
   const targets: Array<{ readonly key: string; readonly expr: ts.Expression }> = [];
 
-  for (const varName of fp.schemaMethodVars) {
+  for (const varName of allMethodVars) {
     const info = fp.declInits.get(varName);
     if (info) {
       targets.push({ key: `var:${varName}`, expr: info.init });
@@ -114,6 +157,9 @@ export async function compileBundledSchemas(
   }
   valibotCalls.forEach((vc, idx) => {
     targets.push({ key: `valibot:${idx}`, expr: vc.schemaExpr });
+  });
+  honoValSites.inlineSites.forEach((hv, idx) => {
+    targets.push({ key: `hval:${idx}`, expr: hv.schemaExpr });
   });
 
   if (targets.length === 0) {
@@ -137,8 +183,8 @@ export async function compileBundledSchemas(
   let compiledCount = 0;
   let schemaIdx = 0;
 
-  // 1. Method-style schemas (Zod / Yup / ArkType): replace top-level initializer with compiled parser
-  for (const varName of fp.schemaMethodVars) {
+  // 1. Method-style schemas (Zod / Yup / ArkType) + top-level schemas passed to zValidator/sValidator/vValidator
+  for (const varName of allMethodVars) {
     const outcome = outcomes[`var:${varName}`];
     if (!outcome || !outcome.ok) continue;
     const extracted = extractIRFromLiveValue(outcome.value);
@@ -165,6 +211,33 @@ export async function compileBundledSchemas(
     erasedPackages.add(extracted.pkg);
     compiledCount++;
   }
+
+  // 1b. Inline Hono validator schema arguments (`zValidator("json", z.object(...))`, `sValidator`, `vValidator`)
+  honoValSites.inlineSites.forEach((hv, idx) => {
+    const outcome = outcomes[`hval:${idx}`];
+    if (!outcome || !outcome.ok) return;
+    const extracted = extractIRFromLiveValue(outcome.value);
+    if (!extracted) return;
+
+    const emitted = emitInlineParser(extracted.ir, {
+      prefix: `${basePrefix}_hv${schemaIdx++}_`,
+      rtPrefix,
+      kind: "parser",
+      resultStyle: extracted.style,
+      sharedRegistry: reg,
+      target,
+    });
+    for (const r of emitted.usedRuntime) allUsedRuntime.add(r);
+    if (emitted.decls.trim()) helperDecls.push(emitted.decls);
+
+    edits.push({
+      start: hv.schemaExpr.getStart(sf),
+      end: hv.schemaExpr.getEnd(),
+      replacement: emitted.expr,
+    });
+    erasedPackages.add(extracted.pkg);
+    compiledCount++;
+  });
 
   // 2. Valibot call-site compilation (`safeParse(schema, input)` / `parse` / `is`)
   valibotCalls.forEach((vc, idx) => {

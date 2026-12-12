@@ -32,6 +32,7 @@ const RUNTIME_EXPORT_NAME: Record<keyof HonoRuntimeRefs, string> = {
   EMPTY_PARAMS: "_EMPTY_PARAMS",
   makeApp: "_makeApp",
   validate: "_validate",
+  runChain: "_runChain",
 };
 
 function makeRuntimeRefMap(prefix: string): HonoRuntimeRefs {
@@ -52,6 +53,7 @@ function makeRuntimeRefMap(prefix: string): HonoRuntimeRefs {
     EMPTY_PARAMS: `${prefix}_ep`,
     makeApp: `${prefix}_makeApp`,
     validate: `${prefix}_validate`,
+    runChain: `${prefix}_runChain`,
   };
 }
 
@@ -184,6 +186,7 @@ export function compileBundledHono(
   source: string,
   honoClasses: ReadonlySet<string>,
   target: TargetProfile = GENERIC_ES_ANY,
+  honoValidators: ReadonlyMap<string, "standard" | "zod" | "valibot"> = new Map(),
 ): PostBundleHonoResult {
   if (honoClasses.size === 0) return { edits: [], compiledApps: 0 };
 
@@ -192,7 +195,7 @@ export function compileBundledHono(
   const analyzed = analyzeHonoModule(
     sf,
     source,
-    { honoClassNames: new Set(honoClasses), validatorHelpers: new Map() },
+    { honoClassNames: new Set(honoClasses), validatorHelpers: new Map(honoValidators) },
     rtMap,
   );
   if (analyzed.length === 0) return { edits: [], compiledApps: 0 };

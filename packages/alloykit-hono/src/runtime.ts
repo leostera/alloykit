@@ -619,6 +619,65 @@ export function _validate(
       ? ((schema as Record<string, unknown>)["safeParse"] as (v: unknown) => Record<string, unknown>).bind(schema)
       : null;
 
+  const finishValidated = (
+    c: _HonoCtx,
+    next: () => Promise<void>,
+    raw: unknown,
+    out: { value?: unknown; issues?: ReadonlyArray<unknown> } | undefined,
+  ): Response | void | Promise<Response | void> => {
+    const hasIssues = Boolean(out && out.issues);
+    if (!hook) {
+      if (hasIssues) {
+        const errBody =
+          style === "zod"
+            ? { success: false, error: { issues: out!.issues }, data: raw, target }
+            : style === "valibot"
+              ? { typed: false, success: false, output: raw, issues: out!.issues, target }
+              : { success: false, error: out!.issues, data: raw };
+        return c.json(errBody, 400);
+      }
+      c.req.addValidatedData(target, out ? out.value : undefined);
+      return next();
+    }
+
+    const result: Record<string, unknown> = hasIssues
+      ? style === "zod"
+        ? { success: false, error: { issues: out!.issues }, data: raw, target }
+        : style === "valibot"
+          ? { typed: false, success: false, output: raw, issues: out!.issues, target }
+          : { success: false, error: out!.issues, data: raw, target }
+      : style === "valibot"
+        ? { typed: true, success: true, output: out ? out.value : undefined, issues: undefined, data: out ? out.value : undefined, target }
+        : { success: true, data: out ? out.value : undefined, target };
+
+    const hr = hook(result, c);
+    const afterHook = (resolvedHr: unknown): Response | void | Promise<Response | void> => {
+      if (resolvedHr instanceof Response) return resolvedHr;
+      if (!result.success) {
+        if (style === "standard") {
+          return c.json({ success: false, error: result.error, data: result.data }, 400);
+        }
+        return c.json(result, 400);
+      }
+      c.req.addValidatedData(target, "data" in result ? result.data : result.output);
+      return next();
+    };
+    return _isThenable(hr) ? (hr as Promise<unknown>).then(afterHook) : afterHook(hr);
+  };
+
+  // Sync-first middleware for query/param/header targets (zero async Promise frame when sync!)
+  if (stdValidate && (target === "query" || target === "param" || target === "header")) {
+    return ((c: _HonoCtx, next: () => Promise<void>) => {
+      const raw = target === "query" ? c.req.query() : target === "param" ? c.req.param() : c.req.header();
+      const maybeOut = stdValidate(raw) as { value?: unknown; issues?: ReadonlyArray<unknown>; then?: unknown };
+      return _isThenable(maybeOut)
+        ? (maybeOut as Promise<{ value?: unknown; issues?: ReadonlyArray<unknown> }>).then((o) =>
+            finishValidated(c, next, raw, o),
+          )
+        : finishValidated(c, next, raw, maybeOut);
+    }) as (c: _HonoCtx, next: () => Promise<void>) => Promise<Response | void>;
+  }
+
   return async (c: _HonoCtx, next: () => Promise<void>) => {
     let raw: unknown;
     if (target === "json") {
@@ -639,46 +698,10 @@ export function _validate(
 
     if (stdValidate) {
       const maybeOut = stdValidate(raw) as { value?: unknown; issues?: ReadonlyArray<unknown>; then?: unknown };
-      const out = (maybeOut && typeof maybeOut.then === "function" ? await (maybeOut as Promise<{ value?: unknown; issues?: ReadonlyArray<unknown> }>) : maybeOut);
-      const hasIssues = Boolean(out && out.issues);
-
-      // Fast path when no custom hook is present (zero intermediate wrapper object on valid requests!)
-      if (!hook) {
-        if (hasIssues) {
-          const errBody =
-            style === "zod"
-              ? { success: false, error: { issues: out.issues }, data: raw, target }
-              : style === "valibot"
-                ? { typed: false, success: false, output: raw, issues: out.issues, target }
-                : { success: false, error: out.issues, data: raw };
-          return c.json(errBody, 400);
-        }
-        c.req.addValidatedData(target, out ? out.value : undefined);
-        await next();
-        return;
-      }
-
-      const result: Record<string, unknown> = hasIssues
-        ? style === "zod"
-          ? { success: false, error: { issues: out.issues }, data: raw, target }
-          : style === "valibot"
-            ? { typed: false, success: false, output: raw, issues: out.issues, target }
-            : { success: false, error: out.issues, data: raw, target }
-        : style === "valibot"
-          ? { typed: true, success: true, output: out ? out.value : undefined, issues: undefined, data: out ? out.value : undefined, target }
-          : { success: true, data: out ? out.value : undefined, target };
-
-      const hr = await hook(result, c);
-      if (hr instanceof Response) return hr;
-      if (!result.success) {
-        if (style === "standard") {
-          return c.json({ success: false, error: result.error, data: result.data }, 400);
-        }
-        return c.json(result, 400);
-      }
-      c.req.addValidatedData(target, "data" in result ? result.data : result.output);
-      await next();
-      return;
+      const out = _isThenable(maybeOut)
+        ? await (maybeOut as Promise<{ value?: unknown; issues?: ReadonlyArray<unknown> }>)
+        : maybeOut;
+      return finishValidated(c, next, raw, out);
     }
 
     if (safeParseFn) {
@@ -696,6 +719,123 @@ export function _validate(
 
     throw new Error("Unsupported validator schema in @alloykit/hono");
   };
+}
+
+const _RESOLVED_VOID = Promise.resolve();
+
+function _isThenable(v: unknown): v is PromiseLike<unknown> {
+  return (
+    v !== null &&
+    (typeof v === "object" || typeof v === "function") &&
+    typeof (v as PromiseLike<unknown>).then === "function"
+  );
+}
+
+/**
+ * Monomorphic, sync-first Hono middleware onion runner.
+ * Eliminates per-request closure/Promise.resolve() churn under high concurrency
+ * (preventing V8 Old-Space pretenuring and STW GC p99 spikes in workerd!).
+ */
+export function _runChain(
+  chain: ReadonlyArray<unknown>,
+  c: _HonoCtx,
+  isHead: boolean,
+  customNotFound?: (c: _HonoCtx) => unknown,
+  customOnError?: (err: Error, c: _HonoCtx) => unknown,
+): Response | Promise<Response> {
+  let reachedEnd = false;
+
+  const finishRes = (): Response => (isHead ? _head(c.res) : c.res);
+
+  const handleErr = (e: unknown): void | Promise<void> => {
+    const errObj = customOnError ? _toError(e) : e;
+    if (errObj instanceof Error) c.error = errObj;
+    const er = customOnError ? customOnError(errObj as Error, c) : _onError(e);
+    if (_isThenable(er)) {
+      return er.then((r) => {
+        if (r instanceof Response) c.res = r;
+      }) as Promise<void>;
+    }
+    if (er instanceof Response) c.res = er;
+  };
+
+  const runNotFound = (): void | Promise<void> => {
+    if (customNotFound) {
+      let nfr: unknown;
+      try {
+        nfr = customNotFound(c);
+      } catch (e) {
+        return handleErr(e);
+      }
+      if (_isThenable(nfr)) {
+        return nfr.then((r) => {
+          if (r instanceof Response) c.res = r;
+        }, handleErr) as Promise<void>;
+      }
+      if (nfr instanceof Response) c.res = nfr;
+      return;
+    }
+    c.res = _notFound();
+  };
+
+  const step = (i: number): void | Promise<void> => {
+    if (i >= chain.length) {
+      reachedEnd = true;
+      return c.finalized ? undefined : runNotFound();
+    }
+    const fn = chain[i] as (ctx: _HonoCtx, next: () => Promise<void>) => unknown;
+    const ep = chain[i + 1] as Record<string, string>;
+    const prevP = c._params;
+    c._params = ep;
+    let called = false;
+    const next = (): Promise<void> => {
+      if (called) return Promise.reject(new Error("next() called multiple times"));
+      called = true;
+      const nr = step(i + 2);
+      return _isThenable(nr) ? (nr as Promise<void>) : _RESOLVED_VOID;
+    };
+    let out: unknown;
+    try {
+      out = fn(c, next);
+    } catch (e) {
+      c._params = prevP;
+      return handleErr(e);
+    }
+    if (_isThenable(out)) {
+      return out.then(
+        (r) => {
+          c._params = prevP;
+          if (r instanceof Response && !c.finalized) c.res = r;
+        },
+        (e) => {
+          c._params = prevP;
+          return handleErr(e);
+        },
+      ) as Promise<void>;
+    }
+    c._params = prevP;
+    if (out instanceof Response && !c.finalized) c.res = out;
+  };
+
+  const finalize = (): Response | Promise<Response> => {
+    if (!c.finalized) {
+      const fr =
+        !reachedEnd && chain.length > 2
+          ? handleErr(new Error("Context is not finalized. Did you forget to return a Response object or await next()?"))
+          : runNotFound();
+      if (_isThenable(fr)) return (fr as Promise<void>).then(finishRes);
+    }
+    return finishRes();
+  };
+
+  const first = step(0);
+  if (_isThenable(first)) {
+    return first.then(finalize, (err) => {
+      const hr = handleErr(err);
+      return _isThenable(hr) ? (hr as Promise<void>).then(finishRes) : finishRes();
+    }) as Promise<Response>;
+  }
+  return finalize();
 }
 
 export function _makeApp(

@@ -24,6 +24,7 @@ export interface HonoRuntimeRefs {
   readonly EMPTY_PARAMS: string;
   readonly makeApp: string;
   readonly validate: string;
+  readonly runChain: string;
 }
 
 export interface EmitHonoResult {
@@ -454,7 +455,6 @@ ${nf.scalarBodyJs}
   lines.push(`  const __ak_method = __ak_req.method;`);
   lines.push(`  const __ak_isHead = __ak_method === "HEAD";`);
   lines.push(`  const __ak_chain = [];`);
-  lines.push(`  let __ak_reachedEnd = false;`);
   lines.push(`  try {`);
 
   // Split app.entries into:
@@ -633,68 +633,19 @@ ${nf.scalarBodyJs}
   }
 
   // Graal PEA Allocation Sinking: when zero middlewares/routes matched (404), return immediately
-  // without allocating _HonoCtx, _HonoReq, or the 3 dispatch closures!
+  // without allocating _HonoCtx, _HonoReq, or entering the onion runner!
   if (!hasCustomNotFound) {
     lines.push(`    if (__ak_chain.length === 0) { const __ak_nf0 = ${rt.notFound}(); return __ak_isHead ? ${rt.head}(__ak_nf0) : __ak_nf0; }`);
   }
+  used.add("runChain");
   const nfArg = hasCustomNotFound ? `, ${hoistedNotFound!}` : "";
   lines.push(`    const __ak_c = new ${rt.HonoCtx}(__ak_req, __ak_path, ${rt.EMPTY_PARAMS}, __ak_env, __ak_ctx${nfArg});`);
-  lines.push(`    const __ak_handleErr = (__ak_e) => {`);
-  lines.push(`      const __ak_errObj = ${hasCustomOnError ? `${rt.toError}(__ak_e)` : "__ak_e"};`);
-  lines.push(`      if (__ak_errObj instanceof Error) __ak_c.error = __ak_errObj;`);
-  lines.push(`      const __ak_er = ${hasCustomOnError ? `(${hoistedOnError!})(__ak_errObj, __ak_c)` : `${rt.onError}(__ak_e)`};`);
-  lines.push(`      if (__ak_er && typeof __ak_er.then === "function") return __ak_er.then((r) => { if (r instanceof Response) __ak_c.res = r; });`);
-  lines.push(`      if (__ak_er instanceof Response) __ak_c.res = __ak_er;`);
-  lines.push(`      return Promise.resolve();`);
-  lines.push(`    };`);
-  lines.push(`    const __ak_runNotFound = () => {`);
-  if (hasCustomNotFound) {
-    lines.push(`      let __ak_nfr;`);
-    lines.push(`      try { __ak_nfr = (${hoistedNotFound!})(__ak_c); } catch (__ak_e) { return __ak_handleErr(__ak_e); }`);
-    lines.push(`      if (__ak_nfr && typeof __ak_nfr.then === "function") return __ak_nfr.then((r) => { if (r instanceof Response) __ak_c.res = r; }, __ak_handleErr);`);
-    lines.push(`      if (__ak_nfr instanceof Response) __ak_c.res = __ak_nfr;`);
-    lines.push(`      return Promise.resolve();`);
-  } else {
-    lines.push(`      __ak_c.res = ${rt.notFound}();`);
-    lines.push(`      return Promise.resolve();`);
-  }
-  lines.push(`    };`);
-  lines.push(`    const __ak_dispatch = (i) => {`);
-  lines.push(`      if (i >= __ak_chain.length) {`);
-  lines.push(`        __ak_reachedEnd = true;`);
-  lines.push(`        return __ak_c.finalized ? Promise.resolve() : __ak_runNotFound();`);
-  lines.push(`      }`);
-  lines.push(`      const __ak_fn = __ak_chain[i];`);
-  lines.push(`      const __ak_ep = __ak_chain[i + 1];`);
-  lines.push(`      const __ak_prevP = __ak_c._params;`);
-  lines.push(`      __ak_c._params = __ak_ep;`);
-  lines.push(`      let __ak_called = false;`);
-  lines.push(`      const __ak_next = () => {`);
-  lines.push(`        if (__ak_called) return Promise.reject(new Error("next() called multiple times"));`);
-  lines.push(`        __ak_called = true;`);
-  lines.push(`        return __ak_dispatch(i + 2);`);
-  lines.push(`      };`);
-  lines.push(`      let __ak_out;`);
-  lines.push(`      try { __ak_out = __ak_fn(__ak_c, __ak_next); } catch (__ak_e) { __ak_c._params = __ak_prevP; return __ak_handleErr(__ak_e); }`);
-  lines.push(`      if (__ak_out && typeof __ak_out.then === "function") {`);
-  lines.push(`        return __ak_out.then((r) => { __ak_c._params = __ak_prevP; if (r instanceof Response && !__ak_c.finalized) __ak_c.res = r; }, (e) => { __ak_c._params = __ak_prevP; return __ak_handleErr(e); });`);
-  lines.push(`      }`);
-  lines.push(`      __ak_c._params = __ak_prevP;`);
-  lines.push(`      if (__ak_out instanceof Response && !__ak_c.finalized) __ak_c.res = __ak_out;`);
-  lines.push(`      return Promise.resolve();`);
-  lines.push(`    };`);
-  lines.push(`    return __ak_dispatch(0).then(() => {`);
-  lines.push(`      if (!__ak_c.finalized) {`);
-  lines.push(`        if (!__ak_reachedEnd && __ak_chain.length > 2) {`);
-  lines.push(`          return __ak_handleErr(new Error("Context is not finalized. Did you forget to return a Response object or await next()?")).then(() => (__ak_isHead ? ${rt.head}(__ak_c.res) : __ak_c.res));`);
-  lines.push(`        }`);
-  lines.push(`        return __ak_runNotFound().then(() => (__ak_isHead ? ${rt.head}(__ak_c.res) : __ak_c.res));`);
-  lines.push(`      }`);
-  lines.push(`      const __ak_res = __ak_c.res;`);
-  lines.push(`      return __ak_isHead ? ${rt.head}(__ak_res) : __ak_res;`);
-  lines.push(`    }).catch((__ak_err) => {`);
-  lines.push(`      return __ak_handleErr(__ak_err).then(() => (__ak_isHead ? ${rt.head}(__ak_c.res) : __ak_c.res));`);
-  lines.push(`    });`);
+  const chainArgs = hasCustomOnError
+    ? `__ak_chain, __ak_c, __ak_isHead, ${hasCustomNotFound ? hoistedNotFound! : "undefined"}, ${hoistedOnError!}`
+    : hasCustomNotFound
+      ? `__ak_chain, __ak_c, __ak_isHead, ${hoistedNotFound!}`
+      : `__ak_chain, __ak_c, __ak_isHead`;
+  lines.push(`    return ${rt.runChain}(${chainArgs});`);
   lines.push(`  } catch (__ak_err) {`);
   lines.push(`    return ${errorCall("__ak_err")};`);
   lines.push(`  }`);

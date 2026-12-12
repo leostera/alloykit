@@ -156,7 +156,7 @@ function computePromoteTopLevelVarEdits(sf: ts.SourceFile, source: string): Text
   });
 
 const FRAMEWORK_VAR_HINT_RE =
-  /\b(?:new\s+|initTRPC|createMachine|createActor|setup\s*\(|router\s*\(|procedure|mergeRouters|Hono|object\s*\(|strictObject\s*\(|safeParse|parse\s*\(|validate|type\s*\()/;
+  /\b(?:new\s+|initTRPC|createMachine|createActor|setup\s*\(|router\s*\(|procedure|mergeRouters|Hono|zValidator|sValidator|vValidator|z\.|v\.|object\s*\(|strictObject\s*\(|safeParse|parse\s*\(|validate|type\s*\()/;
 
   const edits: TextEdit[] = [];
   sf.statements.forEach((stmt, stmtIdx) => {
@@ -287,11 +287,16 @@ export async function compileBundle(
       if (unfoldEdits.length > 0) {
         applyStageEdits(unfoldEdits);
       }
-      const honoRes = compileBundledHono(getSf(), code, fp.honoClasses, targetProfile);
+      const honoRes = compileBundledHono(getSf(), code, fp.honoClasses, targetProfile, fp.honoValidators);
       if (honoRes.edits.length > 0) {
         applyStageEdits(honoRes.edits);
         honoAppsCompiled = honoRes.compiledApps;
         erasedPackages.add("hono");
+        for (const style of fp.honoValidators.values()) {
+          if (style === "zod") erasedPackages.add("@hono/zod-validator");
+          else if (style === "standard") erasedPackages.add("@hono/standard-validator");
+          else if (style === "valibot") erasedPackages.add("@hono/valibot-validator");
+        }
         needsVirtualRuntimeBundle = true;
       }
     }

@@ -34,6 +34,8 @@ export interface DetectedXStateBinding {
 export interface BundleFingerprint {
   /** Bundled Hono / HonoBase constructor identifier names (e.g. `Hono3`, `Io`, `ze`). */
   readonly honoClasses: Set<string>;
+  /** Bundled `@hono/*-validator` helpers (`zValidator`, `sValidator`, `vValidator`) -> style. */
+  readonly honoValidators: Map<string, "standard" | "zod" | "valibot">;
   /** Top-level variable names initialized to candidate Zod/Yup/ArkType schemas. */
   readonly schemaMethodVars: Set<string>;
   /** Candidate Valibot `safeParse` / `parse` / `is` bindings. */
@@ -66,6 +68,7 @@ export function fingerprintBundle(
   provenance?: BundleProvenanceIndex,
 ): BundleFingerprint {
   const honoClasses = new Set<string>();
+  const honoValidators = new Map<string, "standard" | "zod" | "valibot">();
   const schemaMethodVars = new Set<string>();
   const valibot: DetectedValibotBinding = {
     safeParseFns: new Set(),
@@ -112,6 +115,12 @@ export function fingerprintBundle(
 
       if (loc.pkg === "hono" && (orig === "Hono" || orig === "HonoBase")) {
         honoClasses.add(name);
+      } else if (loc.pkg === "@hono/zod-validator" && orig === "zValidator") {
+        honoValidators.set(name, "zod");
+      } else if (loc.pkg === "@hono/standard-validator" && orig === "sValidator") {
+        honoValidators.set(name, "standard");
+      } else if (loc.pkg === "@hono/valibot-validator" && orig === "vValidator") {
+        honoValidators.set(name, "valibot");
       } else if (loc.pkg === "valibot") {
         if (orig === "safeParse") valibot.safeParseFns.add(name);
         else if (orig === "parse") valibot.parseFns.add(name);
@@ -184,6 +193,41 @@ export function fingerprintBundle(
     }
   }
 
+  // --- 1b. Hono validator middleware fingerprinting (@hono/zod-validator, @hono/standard-validator, @hono/valibot-validator) ---
+  if (source.includes("addValidatedData")) {
+    const honoValidatorCoreFns = new Set<string>();
+    for (const [name, node] of allDecls) {
+      const text = source.slice(node.getStart(sf), node.getEnd());
+      if (text.includes(".addValidatedData(") && text.includes("instanceof Response")) {
+        honoValidatorCoreFns.add(name);
+      }
+    }
+    if (honoValidatorCoreFns.size > 0) {
+      for (const [name, node] of allDecls) {
+        if (honoValidators.has(name)) continue;
+        const text = source.slice(node.getStart(sf), node.getEnd());
+        let callsCore = false;
+        for (const coreFn of honoValidatorCoreFns) {
+          if (new RegExp(`\\b${coreFn}\\s*\\(`).test(text)) {
+            callsCore = true;
+            break;
+          }
+        }
+        if (!callsCore) continue;
+        if (text.includes("safeParseAsync") || text.includes(".safeParse(")) {
+          // Distinguish @hono/valibot-validator (`safeParseAsync(schema, value)`) from @hono/zod-validator (`schema.safeParseAsync(value)`)
+          if (/\.\s*safeParse(?:Async)?\s*\(/.test(text)) {
+            honoValidators.set(name, "zod");
+          } else {
+            honoValidators.set(name, "valibot");
+          }
+        } else if (text.includes("~standard")) {
+          honoValidators.set(name, "standard");
+        }
+      }
+    }
+  }
+
   // --- 2. ZOD / YUP / ARKTYPE structural fingerprinting ---
   const hasSchemaMethodLib =
     source.includes("_zod") ||
@@ -203,7 +247,9 @@ export function fingerprintBundle(
         const method = n.expression.name.text;
         if (
           method === "safeParse" ||
+          method === "safeParseAsync" ||
           method === "parse" ||
+          method === "parseAsync" ||
           method === "validateSync" ||
           method === "isValidSync" ||
           method === "allows"
@@ -332,6 +378,7 @@ export function fingerprintBundle(
 
   return {
     honoClasses,
+    honoValidators,
     schemaMethodVars,
     valibot,
     trpc,

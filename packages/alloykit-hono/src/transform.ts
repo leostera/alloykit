@@ -43,6 +43,7 @@ const RUNTIME_REF_MAP: HonoRuntimeRefs = {
   EMPTY_PARAMS: "__ak_h_ep",
   makeApp: "__ak_h_makeApp",
   validate: "__ak_h_validate",
+  runChain: "__ak_h_runChain",
 };
 
 const RUNTIME_EXPORT_NAME: Record<keyof HonoRuntimeRefs, string> = {
@@ -62,6 +63,7 @@ const RUNTIME_EXPORT_NAME: Record<keyof HonoRuntimeRefs, string> = {
   EMPTY_PARAMS: "_EMPTY_PARAMS",
   makeApp: "_makeApp",
   validate: "_validate",
+  runChain: "_runChain",
 };
 
 export function transformHonoSource(
