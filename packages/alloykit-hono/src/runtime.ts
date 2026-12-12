@@ -839,7 +839,7 @@ export function _runChain(
     if (!c.finalized) {
       const fr =
         !reachedEnd && chain.length > 2
-          ? handleErr(new Error("Context is not finalized. Did you forget to return a Response object or await next()?"))
+          ? handleErr(new Error("Context is not finalized. Did you forget to return a Response object or `await next()`?"))
           : runNotFound();
       if (_isThenable(fr)) return (fr as Promise<void>).then(finishRes);
     }

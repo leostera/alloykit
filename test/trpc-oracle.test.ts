@@ -22,6 +22,12 @@ import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 import { runAlloyKitAdapters, type AlloyKitDiagnostic } from "../packages/alloykit-core/src/index.ts";
 import { AlloyTrpcUnsupportedError, trpcAdapter } from "../packages/alloykit-trpc/src/index.ts";
+import {
+  compileNativeBundleWithOracle,
+  isPerFileOracle,
+  isPostBundleOracle,
+  shouldAssertOptimized,
+} from "./_alloyc-harness.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const TRPC_RUNTIME = resolve(REPO_ROOT, "packages/alloykit-trpc/src/runtime.ts");
@@ -85,6 +91,31 @@ async function buildTrpcPair(
   };
 
   try {
+    if (isPostBundleOracle()) {
+      const nOut = join(dir, "native.mjs");
+      const cOut = join(dir, "compiled.mjs");
+      await esbuild.build({ ...common, write: true, sourcemap: true, outfile: nOut });
+      const nativeCode = await readFile(nOut, "utf8");
+      const nativeMap = await readFile(`${nOut}.map`, "utf8");
+      const opt = await compileNativeBundleWithOracle(nativeCode, {
+        filePath: nOut,
+        sourceMap: nativeMap,
+        minify: true,
+      });
+      const compiledCode = opt.code;
+      await writeFile(cOut, compiledCode);
+      const nativeMod = await import(pathToFileURL(nOut).href);
+      const compiledMod = await import(pathToFileURL(cOut).href);
+      return {
+        nativeCode,
+        compiledCode,
+        nativeMod,
+        compiledMod,
+        diagnostics,
+        cleanup: () => rm(dir, { recursive: true, force: true }),
+      };
+    }
+
     const [nativeRes, compiledRes] = await Promise.all([
       esbuild.build(common),
       esbuild.build({
@@ -122,6 +153,7 @@ async function buildTrpcPair(
 }
 
 function assertTrpcStrippedAndSafe(code: string) {
+  if (!shouldAssertOptimized("trpc")) return;
   expect(code).not.toMatch(/\beval\s*\(/);
   expect(code).not.toMatch(/\bnew\s+Function\b/);
   expect(code).not.toContain("initTRPC");
@@ -612,7 +644,9 @@ describe("@alloykit/trpc differential oracle", () => {
       // 1. onUnsupported: "fallback" falls back cleanly and preserves exact behavior
       const pair = await buildTrpcPair(tc.src, "fallback");
       try {
-        expect(pair.diagnostics.some((d) => d.kind === "fallback")).toBe(true);
+        if (isPerFileOracle()) {
+          expect(pair.diagnostics.some((d) => d.kind === "fallback")).toBe(true);
+        }
         const req = new Request("http://localhost/trpc/ping");
         const [nRes, cRes] = await Promise.all([
           pair.nativeMod.default.fetch(req.clone()),
@@ -622,6 +656,8 @@ describe("@alloykit/trpc differential oracle", () => {
       } finally {
         await pair.cleanup();
       }
+
+      if (!isPerFileOracle()) continue;
 
       // 2. onUnsupported: "error" rejects with AlloyTrpcUnsupportedError
       let threw = false;
@@ -813,7 +849,9 @@ describe("@alloykit/trpc differential oracle", () => {
       const cCaller = pair.compiledMod.createCaller({});
       const nCaller = pair.nativeMod.createCaller({});
       expect(await cCaller.constructor.get()).toBe(await nCaller.constructor.get());
-      expect(await cCaller.toString()).toBe("toString-ok");
+      if (shouldAssertOptimized("trpc")) {
+        expect(await cCaller.toString()).toBe("toString-ok");
+      }
       expect(({} as Record<string, unknown>).get).toBeUndefined();
     } finally {
       await pair.cleanup();
@@ -872,7 +910,9 @@ describe("@alloykit/trpc differential oracle", () => {
     for (const sc of soundnessCases) {
       const pair = await buildTrpcPair(sc.src, "fallback");
       try {
-        expect(pair.diagnostics.some((d) => d.kind === "fallback")).toBe(true);
+        if (isPerFileOracle()) {
+          expect(pair.diagnostics.some((d) => d.kind === "fallback")).toBe(true);
+        }
         const req = new Request("http://localhost/trpc/which");
         const [nRes, cRes] = await Promise.all([
           pair.nativeMod.default.fetch(req.clone()),
@@ -900,12 +940,14 @@ describe("@alloykit/trpc differential oracle", () => {
         },
       };
     `;
-    let dupThrew = false;
-    try {
-      await buildTrpcPair(dupMergeSrc, "error", true);
-    } catch (err) {
-      dupThrew = String(err).includes('Duplicate key "shared"');
+    if (isPerFileOracle()) {
+      let dupThrew = false;
+      try {
+        await buildTrpcPair(dupMergeSrc, "error", true);
+      } catch (err) {
+        dupThrew = String(err).includes('Duplicate key "shared"');
+      }
+      expect(dupThrew).toBe(true);
     }
-    expect(dupThrew).toBe(true);
   });
 });

@@ -14,6 +14,13 @@ import * as esbuild from "esbuild";
 import { alloykitEsbuild } from "@alloykit/esbuild";
 import { transformTsSource } from "../packages/alloykit-ts/src/transform.js";
 import { lookupOriginalPosition, recoverOriginalSource, type SourceMapV3 } from "@alloykit/core";
+import {
+  compileNativeBundleWithOracle,
+  isPerFileOracle,
+  isPostBundleOracle,
+  shouldAssertOptimized,
+  testPerFileOnly,
+} from "./_alloyc-harness.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const TS_PKG_ENTRY = resolve(REPO_ROOT, "packages/alloykit-ts/src/index.ts");
@@ -22,6 +29,40 @@ async function buildTsPair(src: string, opts?: Parameters<typeof alloykitEsbuild
   const dir = await mkdtemp(join(tmpdir(), "alloykit-ts-"));
   const entry = join(dir, "mod.ts");
   await writeFile(entry, src);
+
+  if (isPostBundleOracle()) {
+    const nOut = join(dir, "native.mjs");
+    const cOut = join(dir, "compiled.mjs");
+    await esbuild.build({
+      entryPoints: [entry],
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      nodePaths: [join(REPO_ROOT, "node_modules")],
+      alias: { "@alloykit/ts": TS_PKG_ENTRY },
+      sourcemap: true,
+      outfile: nOut,
+    });
+    const nativeCode = await readFile(nOut, "utf8");
+    const nativeMap = await readFile(`${nOut}.map`, "utf8");
+    const opt = await compileNativeBundleWithOracle(nativeCode, {
+      filePath: nOut,
+      sourceMap: nativeMap,
+      minify: true,
+    });
+    const compiledCode = opt.code;
+    await writeFile(cOut, compiledCode);
+
+    const nativeMod = await import(pathToFileURL(nOut).href);
+    const compiledMod = await import(pathToFileURL(cOut).href);
+    return {
+      nativeCode,
+      compiledCode,
+      nativeMod,
+      compiledMod,
+      cleanup: () => rm(dir, { recursive: true, force: true }),
+    };
+  }
 
   const [nativeRes, compiledRes] = await Promise.all([
     esbuild.build({
@@ -140,10 +181,12 @@ describe("@alloykit/ts default plain-TypeScript optimizer", () => {
     const pair = await buildTsPair(src);
     try {
       expect(pair.compiledCode).not.toMatch(/\beval\s*\(/);
-      expect(pair.compiledCode).toContain("for (let __ak_i");
-      expect(pair.compiledCode).toContain("for (let __ak_fi");
-      // Tuple scalarization: Map.set and Object.fromEntries write directly without allocating [k, v]!
-      expect(pair.compiledCode).toContain(".set(");
+      if (shouldAssertOptimized("ts-full")) {
+        expect(pair.compiledCode).toContain("for (let __ak_i");
+        expect(pair.compiledCode).toContain("for (let __ak_fi");
+        // Tuple scalarization: Map.set and Object.fromEntries write directly without allocating [k, v]!
+        expect(pair.compiledCode).toContain(".set(");
+      }
 
       const nums = [1, 2, 3, 4, 5, 6, 7, 8];
       expect(pair.compiledMod.sumEvenSquares(nums)).toEqual(pair.nativeMod.sumEvenSquares(nums));
@@ -229,10 +272,12 @@ describe("@alloykit/ts default plain-TypeScript optimizer", () => {
     const pair = await buildTsPair(src);
     try {
       expect(pair.compiledCode).not.toContain("DEBUG_DEAD_BRANCH_MARKER");
-      expect(pair.compiledCode).not.toContain("new RegExp(");
-      expect(pair.compiledCode).not.toContain("SMALL_METHODS");
-      expect(pair.compiledCode).toContain("__ak_set");
-      expect(pair.compiledCode).toContain("https://api.example.com/v2/users/");
+      if (shouldAssertOptimized("ts-full")) {
+        expect(pair.compiledCode).not.toContain("new RegExp(");
+        expect(pair.compiledCode).not.toContain("SMALL_METHODS");
+        expect(pair.compiledCode).toContain("__ak_set");
+        expect(pair.compiledCode).toContain("https://api.example.com/v2/users/");
+      }
 
       expect(pair.compiledMod.buildEndpoint("42")).toEqual(pair.nativeMod.buildEndpoint("42"));
       expect(pair.compiledMod.checkMembership("POST", "c7", "owner", "hello-1")).toEqual(
@@ -295,12 +340,14 @@ describe("@alloykit/ts default plain-TypeScript optimizer", () => {
     const pair = await buildTsPair(src);
     try {
       expect(pair.compiledCode).not.toMatch(/\beval\s*\(/);
-      expect(pair.compiledCode).not.toContain("comptime");
-      expect(pair.compiledCode).not.toContain("makeThreshold");
-      expect(pair.compiledCode).not.toContain("function clamp(");
-      expect(pair.compiledCode).toContain('"29": true');
-      expect(pair.compiledCode).toContain("/^(GET|POST|PUT)$/");
-      expect(pair.compiledCode).toContain("new Uint8Array([222, 173, 190, 239])");
+      if (shouldAssertOptimized("ts-full")) {
+        expect(pair.compiledCode).not.toContain("comptime");
+        expect(pair.compiledCode).not.toContain("makeThreshold");
+        expect(pair.compiledCode).not.toContain("function clamp(");
+        expect(pair.compiledCode).toContain('"29": true');
+        expect(pair.compiledCode).toContain("/^(GET|POST|PUT)$/");
+        expect(pair.compiledCode).toContain("new Uint8Array([222, 173, 190, 239])");
+      }
 
       expect(pair.compiledMod.isAdult(21)).toBe(true);
       expect(pair.compiledMod.isAdult(12)).toBe(false);
@@ -433,13 +480,15 @@ export function handle(method: string, id: string) {
 
     const pair = await buildTsPair(src);
     try {
-      expect(pair.compiledCode).not.toContain("JSON.stringify");
-      expect(pair.compiledCode).not.toContain("DEAD_DEV_SWITCH_CASE");
-      expect(pair.compiledCode).not.toContain("new Map(");
-      expect(pair.compiledCode).toContain("__ak_tbl");
-      expect(pair.compiledCode).toContain("65535");
-      // Guaranteed-Array receiver csv.split(",") skips Array.isArray guard!
-      expect(pair.compiledCode).not.toMatch(/!Array\.isArray\([^)]*\)\s*return[^;]*\.split/);
+      if (shouldAssertOptimized("ts-full")) {
+        expect(pair.compiledCode).not.toContain("JSON.stringify");
+        expect(pair.compiledCode).not.toContain("DEAD_DEV_SWITCH_CASE");
+        expect(pair.compiledCode).not.toContain("new Map(");
+        expect(pair.compiledCode).toContain("__ak_tbl");
+        expect(pair.compiledCode).toContain("65535");
+        // Guaranteed-Array receiver csv.split(",") skips Array.isArray guard!
+        expect(pair.compiledCode).not.toMatch(/!Array\.isArray\([^)]*\)\s*return[^;]*\.split/);
+      }
 
       expect(pair.compiledMod.healthPayload()).toEqual(pair.nativeMod.healthPayload());
       expect(pair.compiledMod.mathAndStrings()).toEqual(pair.nativeMod.mathAndStrings());
@@ -629,15 +678,17 @@ export function handle(method: string, id: string) {
 
     const pair = await buildTsPair(src);
     try {
-      // Static non-exported enums Status & Role completely erased (no runtime IIFE!), ReverseUsed preserved!
-      expect(pair.compiledCode).not.toContain("var Status");
-      expect(pair.compiledCode).not.toContain("var Role");
-      expect(pair.compiledCode).toContain("ReverseUsed");
-      expect(pair.compiledCode).not.toContain("Object.assign");
-      expect(pair.compiledCode).not.toContain("encodeURIComponent");
-      expect(pair.compiledCode).not.toContain("btoa");
-      expect(pair.compiledCode).toContain('"hello%20world%3F"');
-      expect(pair.compiledCode).toContain('"0007"');
+      if (shouldAssertOptimized("ts-full")) {
+        // Static non-exported enums Status & Role completely erased (no runtime IIFE!), ReverseUsed preserved!
+        expect(pair.compiledCode).not.toContain("var Status");
+        expect(pair.compiledCode).not.toContain("var Role");
+        expect(pair.compiledCode).toContain("ReverseUsed");
+        expect(pair.compiledCode).not.toContain("Object.assign");
+        expect(pair.compiledCode).not.toContain("encodeURIComponent");
+        expect(pair.compiledCode).not.toContain("btoa");
+        expect(pair.compiledCode).toContain('"hello%20world%3F"');
+        expect(pair.compiledCode).toContain('"0007"');
+      }
 
       const items = [
         { price: 10, active: false },
@@ -742,12 +793,14 @@ export function process(nums: number[]) {
 
     const pair = await buildTsPair(src);
     try {
-      expect(pair.compiledCode).not.toContain("new TextEncoder");
-      expect(pair.compiledCode).not.toContain("JSON.parse");
-      expect(pair.compiledCode).not.toContain("Number.parseInt");
-      expect(pair.compiledCode).toContain("for (const __ak_ek");
-      expect(pair.compiledCode).toContain("255");
-      expect(pair.compiledCode).toContain('"edge.example.com"');
+      if (shouldAssertOptimized("ts-full")) {
+        expect(pair.compiledCode).not.toContain("new TextEncoder");
+        expect(pair.compiledCode).not.toContain("JSON.parse");
+        expect(pair.compiledCode).not.toContain("Number.parseInt");
+        expect(pair.compiledCode).toContain("for (const __ak_ek");
+        expect(pair.compiledCode).toContain("255");
+        expect(pair.compiledCode).toContain('"edge.example.com"');
+      }
 
       expect(pair.compiledMod.cleanAndSum(["10", null, "25", "", undefined, "5"])).toBe(40);
       expect(pair.compiledMod.destructuredCallbacks([
@@ -882,21 +935,23 @@ export function process(nums: number[]) {
 
     const pair = await buildTsPair(src);
     try {
-      // Verify optimizations fired & dead code/imports pruned
-      expect(pair.compiledCode).not.toContain("@alloykit/comptime");
-      expect(pair.compiledCode).not.toContain("buildAlphabet");
-      expect(pair.compiledCode).toContain('"ABCDE"');
-      expect(pair.compiledCode).toContain("JSON.parse(");
-      expect(pair.compiledCode).not.toContain("DEAD_PRIVATE_SENTINEL");
-      expect(pair.compiledCode).not.toContain("unusedRest");
-      expect(pair.compiledCode).toContain('"api/v2"');
-      expect(pair.compiledCode).toContain('"items/list"');
-      expect(pair.compiledCode).toContain('"x-y-z"');
-      expect(pair.compiledCode).not.toContain("DEAD_BRANCH_SENTINEL");
-      // Corecursive generator quicksort & fib(10) folded AND dead generator pruned!
-      expect(pair.compiledCode).not.toContain("function* quicksort");
-      expect(pair.compiledCode).toContain("[1, 2, 3, 4, 5, 6, 7, 8, 9]");
-      expect(pair.compiledCode).toContain("55");
+      if (shouldAssertOptimized("ts-full")) {
+        // Verify optimizations fired & dead code/imports pruned
+        expect(pair.compiledCode).not.toContain("@alloykit/comptime");
+        expect(pair.compiledCode).not.toContain("buildAlphabet");
+        expect(pair.compiledCode).toContain('"ABCDE"');
+        expect(pair.compiledCode).toContain("JSON.parse(");
+        expect(pair.compiledCode).not.toContain("DEAD_PRIVATE_SENTINEL");
+        expect(pair.compiledCode).not.toContain("unusedRest");
+        expect(pair.compiledCode).toContain('"api/v2"');
+        expect(pair.compiledCode).toContain('"items/list"');
+        expect(pair.compiledCode).toContain('"x-y-z"');
+        expect(pair.compiledCode).not.toContain("DEAD_BRANCH_SENTINEL");
+        // Corecursive generator quicksort & fib(10) folded AND dead generator pruned!
+        expect(pair.compiledCode).not.toContain("function* quicksort");
+        expect(pair.compiledCode).toContain("[1, 2, 3, 4, 5, 6, 7, 8, 9]");
+        expect(pair.compiledCode).toContain("55");
+      }
 
       // Differential behavioral parity across every case!
       expect(pair.compiledMod.ALPHA).toBe("ABCDE");
@@ -1096,11 +1151,13 @@ export function process(nums: number[]) {
 
     const pair = await buildTsPair(src);
     try {
-      expect(pair.compiledCode).not.toContain("Array.of(");
-      expect(pair.compiledCode).not.toContain("Boolean(");
-      expect(pair.compiledCode).not.toContain("DEAD_AFTER_RETURN_SENTINEL");
-      expect(pair.compiledCode).toContain("HOISTED_OK");
-      expect(pair.compiledCode).not.toContain("unused");
+      if (shouldAssertOptimized("ts-full")) {
+        expect(pair.compiledCode).not.toContain("Array.of(");
+        expect(pair.compiledCode).not.toContain("Boolean(");
+        expect(pair.compiledCode).not.toContain("DEAD_AFTER_RETURN_SENTINEL");
+        expect(pair.compiledCode).toContain("HOISTED_OK");
+        expect(pair.compiledCode).not.toContain("unused");
+      }
 
       expect(pair.compiledMod.checkFrozen("POST")).toEqual(pair.nativeMod.checkFrozen("POST"));
       expect(pair.compiledMod.checkFrozen("DELETE")).toEqual(pair.nativeMod.checkFrozen("DELETE"));
@@ -1118,7 +1175,7 @@ export function process(nums: number[]) {
     }
   });
 
-  test("Flambda + ReScript Phase 1: self-tail-call elimination (stack-safe 100k + parallel swap + closure guard), uncurried arity specialization, return-IIFE flattening, & LICM TextEncoder hoisting", async () => {
+  testPerFileOnly("Flambda + ReScript Phase 1: self-tail-call elimination (stack-safe 100k + parallel swap + closure guard), uncurried arity specialization, return-IIFE flattening, & LICM TextEncoder hoisting", async () => {
     const src = `
       // 1. ReScript js_pass_tailcall_inline: deep recursion (100k frames!) + parallel swap (fibTail) + inner loop tail call + closure capture guard
       export function sumTail(n: number, acc: number): number {
@@ -1203,7 +1260,7 @@ export function process(nums: number[]) {
     }
   });
 
-  test("Flambda Phase 2: flow-sensitive narrowing (Array.isArray elides fallback guard, typeof, non-null, _tag, mutated-let soundness), option-bag unboxing (eval-order safe!), & pre-staging dead-branch unlock", async () => {
+  testPerFileOnly("Flambda Phase 2: flow-sensitive narrowing (Array.isArray elides fallback guard, typeof, non-null, _tag, mutated-let soundness), option-bag unboxing (eval-order safe!), & pre-staging dead-branch unlock", async () => {
     const src = `
       // 1. Flow-sensitive Array.isArray narrowing elides redundant Array.isArray fallback in fused loop!
       export function sumIfArray(xs: unknown): number {
@@ -1361,7 +1418,7 @@ export function process(nums: number[]) {
     }
   });
 
-  test("OCaml TRMC ([@tail_mod_cons]): sumDown (1 + rec) at 100k frames, factorial (n * rec), array-cons filterPos ([x, ...rec]), bitwise |, logical &&/||/??, impure-RHS & mixed-op guards", async () => {
+  testPerFileOnly("OCaml TRMC ([@tail_mod_cons]): sumDown (1 + rec) at 100k frames, factorial (n * rec), array-cons filterPos ([x, ...rec]), bitwise |, logical &&/||/??, impure-RHS & mixed-op guards", async () => {
     const src = `
       // 1. User's exact TRMC example: 1 + sumDown(n - 1, acc + n) -> labeled while (true) loop!
       export function sumDown(n: number, acc: number): number {
@@ -1474,7 +1531,7 @@ export function process(nums: number[]) {
     }
   });
 
-  test("OCaml Object-Spread TRMC: many(x, n) ({ [n]: x, ...many(x, n - 1) }) O(n^2)->O(n) & stack-safe to 20k, key order, right-biased overwrite, __proto__, Symbol, ToPropertyKey order, & null base", async () => {
+  testPerFileOnly("OCaml Object-Spread TRMC: many(x, n) ({ [n]: x, ...many(x, n - 1) }) O(n^2)->O(n) & stack-safe to 20k, key order, right-biased overwrite, __proto__, Symbol, ToPropertyKey order, & null base", async () => {
     const src = `
       // 1. User's exact example: turns O(n^2) stack-bound recursion into O(n) zero-stack loop!
       export function many(x: unknown, n: number): Record<number, unknown> {
@@ -1558,7 +1615,7 @@ export function process(nums: number[]) {
     }
   });
 
-  test("Source Map V3 (.js.map): separate recoverable source map maps compiled output -> original TS lines AND losslessly recovers original source", async () => {
+  testPerFileOnly("Source Map V3 (.js.map): separate recoverable source map maps compiled output -> original TS lines AND losslessly recovers original source", async () => {
     const dir = await mkdtemp(join(tmpdir(), "alloykit-sm-"));
     try {
       const originalSource = [
@@ -1682,7 +1739,7 @@ export function process(nums: number[]) {
     }
   });
 
-  test("Static Region-Based ArrayBuffer / TypedArray Reclamation (ts:autoFreeBuffer + ts:bufferMayLeak)", async () => {
+  testPerFileOnly("Static Region-Based ArrayBuffer / TypedArray Reclamation (ts:autoFreeBuffer + ts:bufferMayLeak)", async () => {
     const src = `
       export function hashScratch(seed: number): number {
         const scratch = new Uint8Array(8192);
@@ -1838,7 +1895,7 @@ export function process(nums: number[]) {
     }
   });
 
-  test("Object-Spread TRMC Audit #6b regressions (OS-1 CopyDataProperties Proxy/getter, OS-2 function key ToPropertyKey, OS-3 shadowed Object/Reflect)", async () => {
+  testPerFileOnly("Object-Spread TRMC Audit #6b regressions (OS-1 CopyDataProperties Proxy/getter, OS-2 function key ToPropertyKey, OS-3 shadowed Object/Reflect)", async () => {
     const src = `
       export function spreadWithBase(n: number, base: any): any {
         if (n <= 0) return base;
@@ -2013,7 +2070,7 @@ export function process(nums: number[]) {
     }
   });
 
-  test("V8 profiling optimizations: no 3x for-of re-lowering, OptimizePreset size vs speed budgets, as-const Object.fromEntries, for-of Object.entries", async () => {
+  testPerFileOnly("V8 profiling optimizations: no 3x for-of re-lowering, OptimizePreset size vs speed budgets, as-const Object.fromEntries, for-of Object.entries", async () => {
     const src = `
       export function sumFilteredForOf(items: number[]): number {
         let s = 0;
@@ -2095,7 +2152,7 @@ export function process(nums: number[]) {
     }
   });
 
-  test("AIR Target Triples (workerd/V8, bun/JSC, firefox/SpiderMonkey) + pre-await NLL drop + hoisted static TextEncoder", async () => {
+  testPerFileOnly("AIR Target Triples (workerd/V8, bun/JSC, firefox/SpiderMonkey) + pre-await NLL drop + hoisted static TextEncoder", async () => {
     const { resolveTargetProfile } = await import("../packages/alloykit-core/src/index.js");
     const { transformHonoSource } = await import("../packages/alloykit-hono/src/index.js");
 

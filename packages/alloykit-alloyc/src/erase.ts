@@ -25,6 +25,29 @@ import type { BundleProvenanceIndex } from "./provenance.js";
  * `function`/`class` bindings so minified local variables (`e`, `r`, `i`, `o`, `t`, `n`)
  * inside user handlers NEVER collide with top-level minified library bindings!
  */
+/**
+ * Collect value identifier references inside destructuring binding patterns:
+ * default initializers (`{ cb = defaultCb }`, `[x = defaultX]`) and computed
+ * property keys (`{ [KEY]: v }`).
+ */
+function collectBindingPatternRefs(
+  pat: ts.BindingName,
+  out: Set<string>,
+  shadowed?: ReadonlySet<string>,
+): void {
+  if (ts.isIdentifier(pat)) return;
+  for (const el of pat.elements) {
+    if (ts.isOmittedExpression(el)) continue;
+    if (el.propertyName && ts.isComputedPropertyName(el.propertyName)) {
+      collectRefs(el.propertyName.expression, out, shadowed);
+    }
+    if (el.initializer) {
+      collectRefs(el.initializer, out, shadowed);
+    }
+    collectBindingPatternRefs(el.name, out, shadowed);
+  }
+}
+
 function collectRefs(node: ts.Node, out: Set<string>, shadowed?: ReadonlySet<string>): void {
   if (ts.isIdentifier(node) && isValueIdentifierReference(node)) {
     if (!shadowed?.has(node.text)) out.add(node.text);
@@ -55,15 +78,21 @@ function collectRefs(node: ts.Node, out: Set<string>, shadowed?: ReadonlySet<str
       inner.add(node.name.text);
     }
     for (const p of node.parameters) {
-      collectBindingNames(p.name, inner);
+      // Collect default/computed refs in destructured parameter patterns (`{ cb = defaultCb }`)
+      // BEFORE adding this parameter's own bindings to `inner` (JS parameter default scoping).
+      collectBindingPatternRefs(p.name, out, inner);
       if (p.initializer) collectRefs(p.initializer, out, inner);
+      collectBindingNames(p.name, inner);
     }
     if (node.body) collectRefs(node.body, out, inner);
     return;
   }
   if (ts.isCatchClause(node)) {
     const inner = new Set(shadowed);
-    if (node.variableDeclaration) collectBindingNames(node.variableDeclaration.name, inner);
+    if (node.variableDeclaration) {
+      collectBindingPatternRefs(node.variableDeclaration.name, out, inner);
+      collectBindingNames(node.variableDeclaration.name, inner);
+    }
     collectRefs(node.block, out, inner);
     return;
   }
@@ -110,12 +139,60 @@ function isErasedPackageInitExpr(text: string, erasedPkgs: ReadonlySet<string>):
   return false;
 }
 
+function collectExportHelperNames(sf: ts.SourceFile, source: string): Set<string> {
+  const helpers = new Set<string>(["__export"]);
+  for (const stmt of sf.statements) {
+    if (ts.isVariableStatement(stmt)) {
+      for (const d of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.initializer) {
+          const t = source.slice(d.initializer.getStart(sf), d.initializer.getEnd());
+          if (t.includes("enumerable") && t.includes("get:") && (t.includes("for(") || t.includes("for ("))) {
+            helpers.add(d.name.text);
+          }
+        }
+      }
+    } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      const t = source.slice(stmt.getStart(sf), stmt.getEnd());
+      if (t.includes("enumerable") && t.includes("get:") && (t.includes("for(") || t.includes("for ("))) {
+        helpers.add(stmt.name.text);
+      }
+    }
+  }
+  return helpers;
+}
+
+/**
+ * Extract the target namespace identifier `ns` from bundler export helpers
+ * (`__export(ns, { ... })` or minified `be(ns, { ... })`) or namespace guard
+ * statements (`Ns || (Ns = {});` / `Ns ?? (Ns = {});`).
+ */
+function extractNsInitTarget(
+  stmt: ts.Statement,
+  source: string,
+  sf: ts.SourceFile,
+  exportHelpers: ReadonlySet<string>,
+): string | null {
+  if (!ts.isExpressionStatement(stmt)) return null;
+  const expr = stmt.expression;
+  if (
+    ts.isCallExpression(expr) &&
+    ts.isIdentifier(expr.expression) &&
+    exportHelpers.has(expr.expression.text) &&
+    expr.arguments.length >= 2 &&
+    ts.isIdentifier(expr.arguments[0]!)
+  ) {
+    return expr.arguments[0]!.text;
+  }
+  const t = source.slice(stmt.getStart(sf), stmt.getEnd()).trim();
+  const m = /^([A-Za-z_$][\w$]*)\s*(?:\|\||\?\?)\s*\(\s*\1\s*=\s*\{\}\s*\);?$/.exec(t);
+  if (m) return m[1]!;
+  return null;
+}
+
 function isGenericBundlerInitExpr(text: string): boolean {
   const t = text.trim();
-  if (t.includes("__export") || t.includes("defineProperty")) return true;
-  if (/^[A-Za-z_$][\w$]*\(\s*[A-Za-z_$][\w$]*\s*,\s*\{[\s\S]*=>/.test(t)) return true;
+  if (t.includes("__export(") || t.includes("Object.defineProperty(exports")) return true;
   if (/^init_[A-Za-z0-9_$]+\(\);?$/.test(t)) return true;
-  if (/^[A-Za-z_$][\w$]*\s*\|\|\s*\([A-Za-z_$][\w$]*\s*=\s*\{\}\);?$/.test(t)) return true;
   return false;
 }
 
@@ -236,9 +313,11 @@ export function computeDeadLibraryEraseEdits(
     return { edits: [], deletedStatements: 0 };
   }
 
-  const defsByName = new Map<string, number>();
+  const defsByName = new Map<string, number[]>();
   const stmtRefs: Array<Set<string>> = [];
   const liveStmts = new Set<number>();
+  const exportHelpers = collectExportHelperNames(sf, source);
+  const nsInitStmts = new Map<string, number[]>();
 
   sf.statements.forEach((stmt, idx) => {
     const decls = new Set<string>();
@@ -252,7 +331,14 @@ export function computeDeadLibraryEraseEdits(
     }
     collectRefs(stmt, refs);
     stmtRefs.push(refs);
-    for (const d of decls) defsByName.set(d, idx);
+    for (const d of decls) {
+      let arr = defsByName.get(d);
+      if (!arr) {
+        arr = [];
+        defsByName.set(d, arr);
+      }
+      arr.push(idx);
+    }
 
     // Roots: exports, imports, and side-effecting statements outside erased packages
     if (
@@ -268,16 +354,44 @@ export function computeDeadLibraryEraseEdits(
       liveStmts.add(idx);
     } else if (ts.isExpressionStatement(stmt)) {
       const text = source.slice(stmt.getStart(sf), stmt.getEnd());
+      const nsTarget = extractNsInitTarget(stmt, source, sf, exportHelpers);
+      if (nsTarget !== null) {
+        let arr = nsInitStmts.get(nsTarget);
+        if (!arr) {
+          arr = [];
+          nsInitStmts.set(nsTarget, arr);
+        }
+        arr.push(idx);
+      }
       if (provenance) {
         const pkg = provenance.pkgAt(stmt.getStart(sf));
         // Statements belonging to a concrete NON-erased package (e.g. "zod" when only "hono" is erased,
         // or "<user>") ALWAYS stay live roots! Bundler-synthesized "<unmapped>" init helpers
-        // (`__export(ns, ...)`, `init_*()`) are skipped as roots so fully-erased packages die to 0 B,
-        // and revived below if any package they touch survives.
-        if (!erasedPkgs.has(pkg) && !(pkg === "<unmapped>" && isGenericBundlerInitExpr(text))) {
+        // (`__export(ns, ...)`, `be(ns, ...)`, `init_*()`) are skipped as roots so fully-erased packages
+        // die to 0 B, and revived via fixed-point below if `ns` or any package they touch survives.
+        if (
+          !erasedPkgs.has(pkg) &&
+          !(pkg === "<unmapped>" && (nsTarget !== null || isGenericBundlerInitExpr(text)))
+        ) {
           liveStmts.add(idx);
         }
-      } else if (!isErasedPackageInitExpr(text, erasedPkgs) && !isGenericBundlerInitExpr(text)) {
+      } else if (
+        nsTarget === null &&
+        !isErasedPackageInitExpr(text, erasedPkgs) &&
+        !isGenericBundlerInitExpr(text)
+      ) {
+        liveStmts.add(idx);
+      }
+    } else if (
+      !ts.isVariableStatement(stmt) &&
+      !ts.isFunctionDeclaration(stmt) &&
+      !ts.isClassDeclaration(stmt) &&
+      !ts.isEmptyStatement(stmt)
+    ) {
+      // Side-effecting top-level control-flow statements (`if`, `for`, `for..of`, `for..in`,
+      // `while`, `try`, `switch`, `block`, etc.) are ALWAYS live roots unless provenance maps
+      // them to an erased package!
+      if (!provenance || !erasedPkgs.has(provenance.pkgAt(stmt.getStart(sf)))) {
         liveStmts.add(idx);
       }
     }
@@ -289,15 +403,39 @@ export function computeDeadLibraryEraseEdits(
     while (queue.length > 0) {
       const idx = queue.pop()!;
       for (const r of stmtRefs[idx]!) {
-        const defIdx = defsByName.get(r);
-        if (defIdx !== undefined && !liveStmts.has(defIdx)) {
-          liveStmts.add(defIdx);
-          queue.push(defIdx);
+        const defIndices = defsByName.get(r);
+        if (defIndices) {
+          for (const defIdx of defIndices) {
+            if (!liveStmts.has(defIdx)) {
+              liveStmts.add(defIdx);
+              queue.push(defIdx);
+            }
+          }
         }
       }
     }
   };
+  const reviveSurvivingNsInits = (): void => {
+    if (nsInitStmts.size === 0) return;
+    while (true) {
+      const extra: number[] = [];
+      for (const [ns, initIndices] of nsInitStmts) {
+        const defIndices = defsByName.get(ns);
+        if (defIndices && defIndices.some((di) => liveStmts.has(di))) {
+          for (const ii of initIndices) {
+            if (!liveStmts.has(ii)) {
+              liveStmts.add(ii);
+              extra.push(ii);
+            }
+          }
+        }
+      }
+      if (extra.length === 0) break;
+      runBfs(extra);
+    }
+  };
   runBfs(liveStmts);
+  reviveSurvivingNsInits();
 
   // Partial-erasure safety guard: if ANY live statement belonging to a non-erased package (or `<user>`
   // code / `export`) still transitively references a binding defined inside an `erasedPkgs` package
@@ -351,10 +489,12 @@ export function computeDeadLibraryEraseEdits(
           : stmtRefs[lIdx]!;
       for (const r of activeRefs) {
         if (isBundlerRuntimeHelper(r)) continue;
-        const dIdx = defsByName.get(r);
-        if (dIdx !== undefined) {
-          const dp = pkgOfStmt[dIdx]!;
-          if (erasedPkgs.has(dp)) survivingPkgs.add(dp);
+        const defIndices = defsByName.get(r);
+        if (defIndices) {
+          for (const dIdx of defIndices) {
+            const dp = pkgOfStmt[dIdx]!;
+            if (erasedPkgs.has(dp)) survivingPkgs.add(dp);
+          }
         }
       }
     }
@@ -377,10 +517,12 @@ export function computeDeadLibraryEraseEdits(
       if (pkgOfStmt[idx] !== "<unmapped>") return;
       const touchesKeptPkg = [...stmtRefs[idx]!].some((r) => {
         if (isBundlerRuntimeHelper(r)) return false;
-        const dIdx = defsByName.get(r);
-        if (dIdx === undefined) return false;
-        const dp = pkgOfStmt[dIdx]!;
-        return survivingPkgs.has(dp) || (!erasedPkgs.has(dp) && dp !== "<unmapped>");
+        const defIndices = defsByName.get(r);
+        if (!defIndices) return false;
+        return defIndices.some((dIdx) => {
+          const dp = pkgOfStmt[dIdx]!;
+          return survivingPkgs.has(dp) || (!erasedPkgs.has(dp) && dp !== "<unmapped>");
+        });
       });
       if (touchesKeptPkg) {
         liveStmts.add(idx);
@@ -388,6 +530,7 @@ export function computeDeadLibraryEraseEdits(
       }
     });
     if (unmappedRevive.length > 0) runBfs(unmappedRevive);
+    reviveSurvivingNsInits();
   } else {
     const textHasZod = (t: string): boolean =>
       t.includes("__zod_globalConfig") || t.includes("._zod") || t.includes("localeError");
@@ -427,6 +570,9 @@ export function computeDeadLibraryEraseEdits(
           ts.isExportDeclaration(stmt) ||
           ts.isExportAssignment(stmt) ||
           ts.isExpressionStatement(stmt) ||
+          (!ts.isVariableStatement(stmt) &&
+            !ts.isFunctionDeclaration(stmt) &&
+            !ts.isClassDeclaration(stmt)) ||
           (ts.canHaveModifiers(stmt) && ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword))
         ) {
           for (const r of stmtRefs[idx]!) enqueue(r);
@@ -487,8 +633,8 @@ export function computeDeadLibraryEraseEdits(
       // whose references touch an erased package (dead schema/router/machine binding) or has
       // no side-effecting calls outside erased packages.
       const refsErasedPkg = [...stmtRefs[idx]!].some((r) => {
-        const dIdx = defsByName.get(r);
-        return dIdx !== undefined && stmtBelongsToErasedPkg(dIdx);
+        const defIndices = defsByName.get(r);
+        return defIndices !== undefined && defIndices.some((dIdx) => stmtBelongsToErasedPkg(dIdx));
       });
       if (
         (ts.isVariableStatement(stmt) || ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
@@ -503,6 +649,7 @@ export function computeDeadLibraryEraseEdits(
     });
     if (keptExtraRoots.length > 0) {
       runBfs(keptExtraRoots);
+      reviveSurvivingNsInits();
     }
   }
 
@@ -551,10 +698,15 @@ export function computeDeadLibraryEraseEdits(
           });
           const declPkg = provenance ? provenance.pkgAt(d.getStart(sf)) : null;
           const declIsPure = d.initializer === undefined || isPureInitializerExpr(d.initializer);
+          const declRefsErased = [...localRefs[di]!].some((r) => {
+            const defIndices = defsByName.get(r);
+            return defIndices !== undefined && defIndices.some((dIdx) => stmtBelongsToErasedPkg(dIdx));
+          });
           const mustKeepPkg =
             declPkg !== null
               ? (survivingPkgs.has(declPkg) && !declIsPure) ||
-                (!erasedPkgs.has(declPkg) && declPkg !== "<user>" && declPkg !== "<unmapped>")
+                (!erasedPkgs.has(declPkg) && declPkg !== "<user>" && declPkg !== "<unmapped>") ||
+                (declPkg === "<user>" && !declIsPure && !declRefsErased)
               : survivingPkgs.size > 0 && !declIsPure;
           if (neededExternally || mustKeepPkg) {
             keep.add(di);

@@ -22,6 +22,12 @@ import {
   AlloyDrizzleUnsupportedError,
   transformDrizzleSource,
 } from "../packages/alloykit-drizzle/src/index.js";
+import {
+  compileNativeBundleWithOracle,
+  isPerFileOracle,
+  isPostBundleOracle,
+  shouldAssertOptimized,
+} from "./_alloyc-harness.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const DRIZZLE_NODE_MODULES = resolve(REPO_ROOT, ".cache/upstream/drizzle/node_modules");
@@ -35,6 +41,7 @@ if (!existsSync(join(DRIZZLE_NODE_MODULES, "drizzle-orm"))) {
 }
 
 function assertDrizzleStrippedAndSafe(code: string) {
+  if (!shouldAssertOptimized("drizzle")) return;
   expect(code).not.toMatch(/\beval\s*\(/);
   expect(code).not.toMatch(/\bnew\s+Function\b/);
   expect(code).not.toContain("SQLiteSelectBase");
@@ -60,6 +67,41 @@ async function buildDrizzlePair(
   const nodePaths = [DRIZZLE_NODE_MODULES, join(REPO_ROOT, "node_modules")];
   const external = opts.external ?? ["bun:sqlite"];
   const diagnostics: Array<{ adapter: string; kind: string; site: string; reason?: string }> = [];
+
+  if (isPostBundleOracle()) {
+    const nOut = join(dir, "native.mjs");
+    const cOut = join(dir, "compiled.mjs");
+    await esbuild.build({
+      entryPoints: [entry],
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      mainFields: ["module", "main"],
+      nodePaths,
+      external,
+      sourcemap: true,
+      outfile: nOut,
+    });
+    const nativeCode = await Bun.file(nOut).text();
+    const nativeMap = await Bun.file(`${nOut}.map`).text();
+    const opt = await compileNativeBundleWithOracle(nativeCode, {
+      filePath: nOut,
+      sourceMap: nativeMap,
+      minify: true,
+    });
+    const compiledCode = opt.code;
+    await writeFile(cOut, compiledCode);
+    const nativeMod = await import(pathToFileURL(nOut).href);
+    const compiledMod = await import(pathToFileURL(cOut).href);
+    return {
+      nativeCode,
+      compiledCode,
+      nativeMod,
+      compiledMod,
+      diagnostics,
+      cleanup: () => rm(dir, { recursive: true, force: true }),
+    };
+  }
 
   const [nativeRes, compiledRes] = await Promise.all([
     esbuild.build({
@@ -374,8 +416,10 @@ describe("@alloykit/drizzle differential oracle", () => {
     const pair = await buildDrizzlePair(src);
     try {
       assertDrizzleStrippedAndSafe(pair.compiledCode);
-      // Compiled bundle should be dramatically smaller than native drizzle-orm!
-      expect(pair.compiledCode.length).toBeLessThan(pair.nativeCode.length / 5);
+      if (shouldAssertOptimized("drizzle")) {
+        // Compiled bundle should be dramatically smaller than native drizzle-orm!
+        expect(pair.compiledCode.length).toBeLessThan(pair.nativeCode.length / 5);
+      }
 
       const dbNative = new Database(":memory:");
       const dbCompiled = new Database(":memory:");
@@ -468,11 +512,13 @@ describe("@alloykit/drizzle differential oracle", () => {
       ]);
       expect(cOut).toEqual(nOut);
 
-      // Test 2: Compiled bundle ALSO works on minimal D1 bindings exposing only .all()/.first()/.run()!
-      const s3 = new Database(":memory:");
-      setupSchema(s3);
-      const cObjOut = await pair.compiledMod.runD1(createD1FromSqlite(s3, false));
-      expect(cObjOut).toEqual(nOut);
+      if (shouldAssertOptimized("drizzle")) {
+        // Test 2: Compiled bundle ALSO works on minimal D1 bindings exposing only .all()/.first()/.run()!
+        const s3 = new Database(":memory:");
+        setupSchema(s3);
+        const cObjOut = await pair.compiledMod.runD1(createD1FromSqlite(s3, false));
+        expect(cObjOut).toEqual(nOut);
+      }
     } finally {
       await pair.cleanup();
     }
@@ -634,10 +680,12 @@ describe("@alloykit/drizzle differential oracle", () => {
     // onUnsupported: "fallback" compiles the 2 static queries and falls back cleanly on the 3 dynamic ones
     const pair = await buildDrizzlePair(src, { onUnsupported: "fallback" });
     try {
-      const compiledCount = pair.diagnostics.filter((d) => d.kind === "compiled").length;
-      const fallbackCount = pair.diagnostics.filter((d) => d.kind === "fallback").length;
-      expect(compiledCount).toBe(2);
-      expect(fallbackCount).toBeGreaterThanOrEqual(3);
+      if (isPerFileOracle()) {
+        const compiledCount = pair.diagnostics.filter((d) => d.kind === "compiled").length;
+        const fallbackCount = pair.diagnostics.filter((d) => d.kind === "fallback").length;
+        expect(compiledCount).toBe(2);
+        expect(fallbackCount).toBeGreaterThanOrEqual(3);
+      }
 
       const s1 = new Database(":memory:");
       const s2 = new Database(":memory:");
@@ -846,7 +894,9 @@ describe("@alloykit/drizzle differential oracle", () => {
       expect(cOut.d1Ins[0].role).toBe("member");
       expect(cOut.d1Ins[0].displayName).toBeNull();
       expect(cOut.protoChainIntact).toBe(true);
-      expect(cProtoOwn).toBe(true);
+      if (shouldAssertOptimized("drizzle")) {
+        expect(cProtoOwn).toBe(true);
+      }
     } finally {
       await pair1.cleanup();
     }

@@ -110,7 +110,7 @@ function emitPathMatcher(
     if (seg.kind === "param") {
       const startOff = leadingStatic.length + 1;
       const rawVar = `${idxPrefix}_r0`;
-      const pVar = `${idxPrefix}_p_${seg.name}`;
+      const pVar = `${idxPrefix}_p0`;
       paramVars.set(seg.name, pVar);
       const nextSlashCheck = `${pathVar}.indexOf("/", ${startOff}) === -1 && ${pathVar}.length > ${startOff}`;
       if (seg.regex) {

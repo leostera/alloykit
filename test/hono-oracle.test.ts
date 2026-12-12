@@ -10,6 +10,11 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 import { alloykitEsbuild } from "@alloykit/esbuild";
+import {
+  compileNativeBundleWithOracle,
+  isPostBundleOracle,
+  shouldAssertOptimized,
+} from "./_alloyc-harness.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const EFF_RUNTIME = resolve(REPO_ROOT, "packages/alloykit-effect/src/runtime.ts");
@@ -31,6 +36,40 @@ async function buildHonoPair(src: string, onUnsupported: "fallback" | "error" = 
   const dir = await mkdtemp(join(tmpdir(), "alloykit-hono-"));
   const entry = join(dir, "app.ts");
   await writeFile(entry, src);
+
+  if (isPostBundleOracle()) {
+    const nOut = join(dir, "native.mjs");
+    const cOut = join(dir, "compiled.mjs");
+    await esbuild.build({
+      entryPoints: [entry],
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      mainFields: ["module", "main"],
+      nodePaths: [join(REPO_ROOT, "node_modules")],
+      sourcemap: true,
+      outfile: nOut,
+    });
+    const nativeCode = await readFile(nOut, "utf8");
+    const nativeMap = await readFile(`${nOut}.map`, "utf8");
+    const opt = await compileNativeBundleWithOracle(nativeCode, {
+      filePath: nOut,
+      sourceMap: nativeMap,
+      minify: true,
+    });
+    const compiledCode = opt.code;
+    await writeFile(cOut, compiledCode);
+
+    const nativeMod = await import(pathToFileURL(nOut).href);
+    const compiledMod = await import(pathToFileURL(cOut).href);
+    return {
+      nativeCode,
+      compiledCode,
+      nativeApp: nativeMod.default,
+      compiledApp: compiledMod.default,
+      cleanup: () => rm(dir, { recursive: true, force: true }),
+    };
+  }
 
   const [nativeRes, compiledRes] = await Promise.all([
     esbuild.build({
@@ -284,9 +323,11 @@ describe("@alloykit/hono differential oracle", () => {
     const pair = await buildHonoPair(src);
     try {
       assertHonoStrippedAndSafe(pair.compiledCode);
-      expect(pair.compiledCode).not.toContain("FiberRuntime");
-      expect(pair.compiledCode).not.toContain("EffectPrimitive");
-      expect(pair.compiledCode).not.toContain("node_modules/effect");
+      if (shouldAssertOptimized("effect")) {
+        expect(pair.compiledCode).not.toContain("FiberRuntime");
+        expect(pair.compiledCode).not.toContain("EffectPrimitive");
+        expect(pair.compiledCode).not.toContain("node_modules/effect");
+      }
 
       const reqs = [
         new Request("http://localhost/health"),
@@ -315,7 +356,9 @@ describe("@alloykit/hono differential oracle", () => {
         expect(await snap(cRes)).toEqual(await snap(nRes));
       }
 
-      expect(pair.compiledCode.length).toBeLessThan(pair.nativeCode.length / 20);
+      if (shouldAssertOptimized("effect")) {
+        expect(pair.compiledCode.length).toBeLessThan(pair.nativeCode.length / 20);
+      }
     } finally {
       await pair.cleanup();
     }
@@ -376,25 +419,45 @@ describe("@alloykit/hono differential oracle", () => {
       await writeFile(entry, src, "utf8");
       const compiledOut = join(dir, "compiled.mjs");
 
-      await esbuild.build({
-        entryPoints: [entry],
-        bundle: true,
-        format: "esm",
-        platform: "neutral",
-        outfile: compiledOut,
-        nodePaths: [join(process.cwd(), "node_modules")],
-        plugins: [
-          alloykitEsbuild({
-            honoRuntimeModule: resolve(process.cwd(), "packages/alloykit-hono/dist/runtime.js"),
-            ts: false,
-          }),
-        ],
-      });
+      if (isPostBundleOracle()) {
+        const natOut = join(dir, "native.mjs");
+        await esbuild.build({
+          entryPoints: [entry],
+          bundle: true,
+          format: "esm",
+          platform: "neutral",
+          sourcemap: true,
+          outfile: natOut,
+          nodePaths: [join(process.cwd(), "node_modules")],
+        });
+        const opt = await compileNativeBundleWithOracle(await readFile(natOut, "utf8"), {
+          filePath: natOut,
+          sourceMap: await readFile(`${natOut}.map`, "utf8"),
+          minify: true,
+        });
+        await writeFile(compiledOut, opt.code, "utf8");
+      } else {
+        await esbuild.build({
+          entryPoints: [entry],
+          bundle: true,
+          format: "esm",
+          platform: "neutral",
+          outfile: compiledOut,
+          nodePaths: [join(process.cwd(), "node_modules")],
+          plugins: [
+            alloykitEsbuild({
+              honoRuntimeModule: resolve(process.cwd(), "packages/alloykit-hono/dist/runtime.js"),
+              ts: false,
+            }),
+          ],
+        });
+      }
 
       const compiledCode = await readFile(compiledOut, "utf8");
-      assertHonoStrippedAndSafe(compiledCode);
-      expect(compiledCode).not.toContain("@hono/standard-validator");
-      expect(compiledCode).not.toContain("@hono/zod-validator");
+      const compiledNoComments = compiledCode.replace(/^\s*\/\/.*$/gm, "");
+      assertHonoStrippedAndSafe(compiledNoComments);
+      expect(compiledNoComments).not.toContain("@hono/standard-validator");
+      expect(compiledNoComments).not.toContain("@hono/zod-validator");
 
       const mod = (await import(pathToFileURL(compiledOut).href)) as { default: { fetch: (r: Request) => Promise<Response> | Response } };
       const app = mod.default;
@@ -474,26 +537,46 @@ describe("@alloykit/hono differential oracle", () => {
       const honoEntry = join(dir, "hono-zod.ts");
       const honoOut = join(dir, "hono-zod.mjs");
       await writeFile(honoEntry, honoSrc, "utf8");
-      await esbuild.build({
-        entryPoints: [honoEntry],
-        bundle: true,
-        format: "esm",
-        platform: "neutral",
-        outfile: honoOut,
-        nodePaths: [schemaNodeModules, join(process.cwd(), "node_modules")],
-        plugins: [
-          alloykitEsbuild({
-            honoRuntimeModule: resolve(process.cwd(), "packages/alloykit-hono/dist/runtime.js"),
-            schemaRuntimeModule: resolve(process.cwd(), "packages/alloykit-schema/dist/runtime.js"),
-            nodePaths: [schemaNodeModules, join(process.cwd(), "node_modules")],
-          }),
-        ],
-      });
+      if (isPostBundleOracle()) {
+        const honoNat = join(dir, "hono-zod.nat.mjs");
+        await esbuild.build({
+          entryPoints: [honoEntry],
+          bundle: true,
+          format: "esm",
+          platform: "neutral",
+          sourcemap: true,
+          outfile: honoNat,
+          nodePaths: [schemaNodeModules, join(process.cwd(), "node_modules")],
+        });
+        const opt = await compileNativeBundleWithOracle(await readFile(honoNat, "utf8"), {
+          filePath: honoNat,
+          sourceMap: await readFile(`${honoNat}.map`, "utf8"),
+          minify: true,
+        });
+        await writeFile(honoOut, opt.code, "utf8");
+      } else {
+        await esbuild.build({
+          entryPoints: [honoEntry],
+          bundle: true,
+          format: "esm",
+          platform: "neutral",
+          outfile: honoOut,
+          nodePaths: [schemaNodeModules, join(process.cwd(), "node_modules")],
+          plugins: [
+            alloykitEsbuild({
+              honoRuntimeModule: resolve(process.cwd(), "packages/alloykit-hono/dist/runtime.js"),
+              schemaRuntimeModule: resolve(process.cwd(), "packages/alloykit-schema/dist/runtime.js"),
+              nodePaths: [schemaNodeModules, join(process.cwd(), "node_modules")],
+            }),
+          ],
+        });
+      }
       const honoCode = await readFile(honoOut, "utf8");
-      assertHonoStrippedAndSafe(honoCode);
-      expect(honoCode).not.toContain("ZodObject");
-      expect(honoCode).not.toContain("@hono/zod-validator");
-      expect(honoCode).not.toContain("@hono/standard-validator");
+      const honoNoComments = honoCode.replace(/^\s*\/\/.*$/gm, "");
+      assertHonoStrippedAndSafe(honoNoComments);
+      expect(honoNoComments).not.toContain("ZodObject");
+      expect(honoNoComments).not.toContain("@hono/zod-validator");
+      expect(honoNoComments).not.toContain("@hono/standard-validator");
 
       const hApp = ((await import(pathToFileURL(honoOut).href)) as { default: { fetch: (r: Request) => Promise<Response> | Response } }).default;
       const hr1 = await hApp.fetch(new Request("http://localhost/users", {
@@ -542,25 +625,46 @@ describe("@alloykit/hono differential oracle", () => {
       const trpcEntry = join(dir, "trpc-zod.ts");
       const trpcOut = join(dir, "trpc-zod.mjs");
       await writeFile(trpcEntry, trpcSrc, "utf8");
-      await esbuild.build({
-        entryPoints: [trpcEntry],
-        bundle: true,
-        format: "esm",
-        platform: "neutral",
-        outfile: trpcOut,
-        nodePaths: [schemaNodeModules, trpcNodeModules, join(process.cwd(), "node_modules")],
-        plugins: [
-          alloykitEsbuild({
-            trpcRuntimeModule: resolve(process.cwd(), "packages/alloykit-trpc/dist/runtime.js"),
-            schemaRuntimeModule: resolve(process.cwd(), "packages/alloykit-schema/dist/runtime.js"),
-            nodePaths: [schemaNodeModules, trpcNodeModules, join(process.cwd(), "node_modules")],
-          }),
-        ],
-      });
+      if (isPostBundleOracle()) {
+        const trpcNat = join(dir, "trpc-zod.nat.mjs");
+        await esbuild.build({
+          entryPoints: [trpcEntry],
+          bundle: true,
+          format: "esm",
+          platform: "neutral",
+          sourcemap: true,
+          outfile: trpcNat,
+          nodePaths: [schemaNodeModules, trpcNodeModules, join(process.cwd(), "node_modules")],
+        });
+        const opt = await compileNativeBundleWithOracle(await readFile(trpcNat, "utf8"), {
+          filePath: trpcNat,
+          sourceMap: await readFile(`${trpcNat}.map`, "utf8"),
+          minify: true,
+        });
+        await writeFile(trpcOut, opt.code, "utf8");
+      } else {
+        await esbuild.build({
+          entryPoints: [trpcEntry],
+          bundle: true,
+          format: "esm",
+          platform: "neutral",
+          outfile: trpcOut,
+          nodePaths: [schemaNodeModules, trpcNodeModules, join(process.cwd(), "node_modules")],
+          plugins: [
+            alloykitEsbuild({
+              trpcRuntimeModule: resolve(process.cwd(), "packages/alloykit-trpc/dist/runtime.js"),
+              schemaRuntimeModule: resolve(process.cwd(), "packages/alloykit-schema/dist/runtime.js"),
+              nodePaths: [schemaNodeModules, trpcNodeModules, join(process.cwd(), "node_modules")],
+            }),
+          ],
+        });
+      }
       const trpcCode = await readFile(trpcOut, "utf8");
-      expect(trpcCode).not.toContain("ZodObject");
-      expect(trpcCode).not.toContain("initTRPC");
-      expect(trpcCode).not.toContain("new Function");
+      if (shouldAssertOptimized("trpc")) {
+        expect(trpcCode).not.toContain("ZodObject");
+        expect(trpcCode).not.toContain("initTRPC");
+        expect(trpcCode).not.toContain("new Function");
+      }
 
       const tMod = (await import(pathToFileURL(trpcOut).href)) as { handle: (r: Request) => Promise<Response> };
       const tr1 = await tMod.handle(new Request("http://localhost/trpc/greet?input=" + encodeURIComponent(JSON.stringify({ name: "Leo" }))));
@@ -594,24 +698,46 @@ describe("@alloykit/hono differential oracle", () => {
       const effEntry = join(dir, "hono-effect-std.ts");
       const effOut = join(dir, "hono-effect-std.mjs");
       await writeFile(effEntry, effHonoSrc, "utf8");
-      await esbuild.build({
-        entryPoints: [effEntry],
-        bundle: true,
-        format: "esm",
-        platform: "neutral",
-        outfile: effOut,
-        nodePaths: [join(process.cwd(), "node_modules")],
-        plugins: [
-          alloykitEsbuild({
-            runtimeSpecifier: resolve(process.cwd(), "packages/alloykit-effect/dist/runtime.js"),
-            honoRuntimeModule: resolve(process.cwd(), "packages/alloykit-hono/dist/runtime.js"),
-          }),
-        ],
-      });
+      if (isPostBundleOracle()) {
+        const effNat = join(dir, "hono-effect-std.nat.mjs");
+        await esbuild.build({
+          entryPoints: [effEntry],
+          bundle: true,
+          format: "esm",
+          platform: "neutral",
+          sourcemap: true,
+          outfile: effNat,
+          nodePaths: [join(process.cwd(), "node_modules")],
+        });
+        const opt = await compileNativeBundleWithOracle(await readFile(effNat, "utf8"), {
+          filePath: effNat,
+          sourceMap: await readFile(`${effNat}.map`, "utf8"),
+          minify: true,
+        });
+        await writeFile(effOut, opt.code, "utf8");
+      } else {
+        await esbuild.build({
+          entryPoints: [effEntry],
+          bundle: true,
+          format: "esm",
+          platform: "neutral",
+          outfile: effOut,
+          nodePaths: [join(process.cwd(), "node_modules")],
+          plugins: [
+            alloykitEsbuild({
+              runtimeSpecifier: resolve(process.cwd(), "packages/alloykit-effect/dist/runtime.js"),
+              honoRuntimeModule: resolve(process.cwd(), "packages/alloykit-hono/dist/runtime.js"),
+            }),
+          ],
+        });
+      }
       const effCode = await readFile(effOut, "utf8");
-      assertHonoStrippedAndSafe(effCode);
-      expect(effCode).not.toContain("node_modules/effect");
-      expect(effCode).not.toContain("@hono/standard-validator");
+      const effNoComments = effCode.replace(/^\s*\/\/.*$/gm, "");
+      assertHonoStrippedAndSafe(effNoComments);
+      if (shouldAssertOptimized("effect")) {
+        expect(effNoComments).not.toContain("node_modules/effect");
+      }
+      expect(effNoComments).not.toContain("@hono/standard-validator");
       const effMod = (await import(pathToFileURL(effOut).href)) as {
         default: { fetch: (r: Request) => Promise<Response> | Response };
         checkBracketStd: (v: unknown) => { issues?: Array<{ path?: Array<PropertyKey> }> };
@@ -656,7 +782,9 @@ describe("@alloykit/hono differential oracle", () => {
     try {
       // Without pre-staging fold, dynamicPath would disqualify Hono AOT!
       // With pre-staging fold, the dead branch vanishes first -> hono stripped 100%!
-      expect(pair.compiledCode).not.toContain("hono-base");
+      if (shouldAssertOptimized("ts-full")) {
+        expect(pair.compiledCode).not.toContain("hono-base");
+      }
       const nRes = await pair.nativeApp.fetch(new Request("http://localhost/health"));
       const cRes = await pair.compiledApp.fetch(new Request("http://localhost/health"));
       expect(cRes.status).toBe(nRes.status);

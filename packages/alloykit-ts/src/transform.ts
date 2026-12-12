@@ -927,7 +927,15 @@ function collectFreeVars(node: ts.Node, bound: ReadonlySet<string>): Set<string>
   const free = new Set<string>();
   const walk = (n: ts.Node, localBound: ReadonlySet<string>): void => {
     if (ts.isTypeNode(n)) return;
-    const next = ts.isFunctionLike(n) || ts.isBlock(n) ? extendShadowedScope(n, localBound) : localBound;
+    const next =
+      ts.isFunctionLike(n) ||
+      ts.isBlock(n) ||
+      ts.isCatchClause(n) ||
+      ts.isForStatement(n) ||
+      ts.isForOfStatement(n) ||
+      ts.isForInStatement(n)
+        ? extendShadowedScope(n, localBound)
+        : localBound;
     if (ts.isIdentifier(n) && isValueIdentifierReference(n) && !localBound.has(n.text)) {
       free.add(n.text);
       return;
@@ -2249,10 +2257,16 @@ async function runTsPass(
       }
     }
 
-    const nextShadow =
-      ts.isFunctionLike(node) || ts.isBlock(node) ? extendShadowedScope(node, shadowed) : shadowed;
+    const isScopeNode =
+      ts.isFunctionLike(node) ||
+      ts.isBlock(node) ||
+      ts.isCatchClause(node) ||
+      ts.isForStatement(node) ||
+      ts.isForOfStatement(node) ||
+      ts.isForInStatement(node);
+    const nextShadow = isScopeNode ? extendShadowedScope(node, shadowed) : shadowed;
     let nextConsts = localConsts;
-    if (ts.isFunctionLike(node)) {
+    if (isScopeNode && nextShadow !== shadowed) {
       const fnConsts = new Map(localConsts);
       for (const s of extendShadowedScope(node, new Set())) fnConsts.delete(s);
       nextConsts = fnConsts;
@@ -2574,7 +2588,7 @@ async function runTsPass(
           staticItems = extractStaticPrimitiveList(recv.arguments[0]!, localConsts, shadowed);
         }
 
-        if (staticItems) {
+        if (staticItems && !ts.isSpreadElement(node.arguments[0]!)) {
           const targetArg = node.arguments[0]!;
           const targetSrc = source.slice(targetArg.getStart(sf), targetArg.getEnd());
           const id = uid++;
@@ -2964,7 +2978,15 @@ export function runPreStagingConstFold(source: string, filePath: string): string
         }
       }
     }
-    const nextSh = ts.isFunctionLike(node) || ts.isBlock(node) ? extendShadowedScope(node, shadowed) : shadowed;
+    const nextSh =
+      ts.isFunctionLike(node) ||
+      ts.isBlock(node) ||
+      ts.isCatchClause(node) ||
+      ts.isForStatement(node) ||
+      ts.isForOfStatement(node) ||
+      ts.isForInStatement(node)
+        ? extendShadowedScope(node, shadowed)
+        : shadowed;
     ts.forEachChild(node, (c) => visit(c, nextSh));
   };
   visit(sf, new Set());

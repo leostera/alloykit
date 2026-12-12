@@ -17,6 +17,12 @@ import {
   transformXStateSource,
   xstateAdapter,
 } from "../packages/alloykit-xstate/src/index.js";
+import {
+  compileNativeBundleWithOracle,
+  isPerFileOracle,
+  isPostBundleOracle,
+  shouldAssertOptimized,
+} from "./_alloyc-harness.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const XSTATE_NODE_MODULES = resolve(REPO_ROOT, ".cache/upstream/xstate/node_modules");
@@ -31,6 +37,39 @@ async function buildXStatePair(
   await writeFile(entry, src);
 
   const nodePaths = [XSTATE_NODE_MODULES, join(REPO_ROOT, "node_modules")];
+
+  if (isPostBundleOracle()) {
+    const nOut = join(dir, "native.mjs");
+    const cOut = join(dir, "compiled.mjs");
+    await esbuild.build({
+      entryPoints: [entry],
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      mainFields: ["module", "main"],
+      nodePaths,
+      sourcemap: true,
+      outfile: nOut,
+    });
+    const nativeCode = await Bun.file(nOut).text();
+    const nativeMap = await Bun.file(`${nOut}.map`).text();
+    const opt = await compileNativeBundleWithOracle(nativeCode, {
+      filePath: nOut,
+      sourceMap: nativeMap,
+      minify: true,
+    });
+    const compiledCode = opt.code;
+    await writeFile(cOut, compiledCode);
+    const nativeMod = await import(pathToFileURL(nOut).href);
+    const compiledMod = await import(pathToFileURL(cOut).href);
+    return {
+      nativeCode,
+      compiledCode,
+      nativeMod,
+      compiledMod,
+      cleanup: () => rm(dir, { recursive: true, force: true }),
+    };
+  }
 
   const [nativeRes, compiledRes] = await Promise.all([
     esbuild.build({
@@ -83,6 +122,7 @@ async function buildXStatePair(
 }
 
 function assertXStateStrippedAndSafe(code: string) {
+  if (!shouldAssertOptimized("xstate")) return;
   expect(code).not.toMatch(/\beval\s*\(/);
   expect(code).not.toMatch(/\bnew\s+Function\b/);
   expect(code).not.toContain("StateNode");
@@ -758,9 +798,11 @@ describe("@alloykit/xstate differential oracle", () => {
     const pair = await buildXStatePair(src, "fallback");
     try {
       expect(pair.compiledMod.runMixed()).toEqual(pair.nativeMod.runMixed());
-      // Verify the supported toggleMachine WAS compiled while unsupported ones fell back
-      expect(pair.compiledCode).toContain("_makeMachine");
-      expect(pair.compiledCode).toContain("_createActor");
+      if (isPerFileOracle()) {
+        // Verify the supported toggleMachine WAS compiled while unsupported ones fell back
+        expect(pair.compiledCode).toContain("_makeMachine");
+        expect(pair.compiledCode).toContain("_createActor");
+      }
     } finally {
       await pair.cleanup();
     }
@@ -1187,9 +1229,11 @@ describe("@alloykit/xstate differential oracle", () => {
       expect(pair.compiledMod.runAllEscapeChecks()).toEqual(
         pair.nativeMod.runAllEscapeChecks(),
       );
-      // Verify the non-escaping `runCompiledScope` machine WAS still compiled!
-      expect(pair.compiledCode).toContain("_makeMachine");
-      expect(pair.compiledCode).toContain("_createActor");
+      if (isPerFileOracle()) {
+        // Verify the non-escaping `runCompiledScope` machine WAS still compiled!
+        expect(pair.compiledCode).toContain("_makeMachine");
+        expect(pair.compiledCode).toContain("_createActor");
+      }
     } finally {
       await pair.cleanup();
     }

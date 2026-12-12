@@ -15,6 +15,11 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 import { alloykitEsbuild } from "@alloykit/esbuild";
+import {
+  compileNativeBundleWithOracle,
+  isPostBundleOracle,
+  shouldAssertOptimized,
+} from "./_alloyc-harness.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const RUNTIME_ENTRY = resolve(REPO_ROOT, "packages/alloykit-effect/src/runtime.ts");
@@ -48,17 +53,28 @@ async function buildAndLoadPair(
   const nativeOut = join(dir, "native.mjs");
   const compiledOut = join(dir, "compiled.mjs");
 
-  await esbuild.build({ ...common, outfile: nativeOut });
-  await esbuild.build({
-    ...common,
-    outfile: compiledOut,
-    plugins: [
-      alloykitEsbuild({
-        onUnsupported: options.onUnsupported ?? "error",
-        runtimeSpecifier: RUNTIME_ENTRY,
-      }),
-    ],
-  });
+  await esbuild.build({ ...common, sourcemap: isPostBundleOracle(), outfile: nativeOut });
+  if (isPostBundleOracle()) {
+    const nativeCode = await Bun.file(nativeOut).text();
+    const nativeMap = await Bun.file(`${nativeOut}.map`).text();
+    const opt = await compileNativeBundleWithOracle(nativeCode, {
+      filePath: nativeOut,
+      sourceMap: nativeMap,
+      minify: true,
+    });
+    await writeFile(compiledOut, opt.code, "utf8");
+  } else {
+    await esbuild.build({
+      ...common,
+      outfile: compiledOut,
+      plugins: [
+        alloykitEsbuild({
+          onUnsupported: options.onUnsupported ?? "error",
+          runtimeSpecifier: RUNTIME_ENTRY,
+        }),
+      ],
+    });
+  }
 
   const [nativeCode, compiledCode] = await Promise.all([
     Bun.file(nativeOut).text(),
@@ -80,6 +96,7 @@ async function buildAndLoadPair(
 }
 
 function assertEffectStrippedAndSafe(compiledCode: string) {
+  if (!shouldAssertOptimized("effect")) return;
   expect(compiledCode).not.toContain("effect/Fiber");
   expect(compiledCode).not.toContain("effect/Effect");
   expect(compiledCode).not.toMatch(/\bnew Function\b/);
@@ -185,8 +202,10 @@ describe("@alloykit/effect differential oracle", () => {
     const pair = await buildAndLoadPair(src);
     try {
       assertEffectStrippedAndSafe(pair.compiledCode);
-      // Compiled bundle should be dramatically smaller than native Effect bundle
-      expect(pair.compiledCode.length).toBeLessThan(pair.nativeCode.length / 10);
+      if (shouldAssertOptimized("effect")) {
+        // Compiled bundle should be dramatically smaller than native Effect bundle
+        expect(pair.compiledCode.length).toBeLessThan(pair.nativeCode.length / 10);
+      }
       expect(pair.compiledMod.runAll()).toEqual(pair.nativeMod.runAll());
     } finally {
       await pair.cleanup();
@@ -280,7 +299,9 @@ describe("@alloykit/effect differential oracle", () => {
     const pair = await buildAndLoadPair(src);
     try {
       assertEffectStrippedAndSafe(pair.compiledCode);
-      expect(pair.compiledCode.length).toBeLessThan(pair.nativeCode.length / 10);
+      if (shouldAssertOptimized("effect")) {
+        expect(pair.compiledCode.length).toBeLessThan(pair.nativeCode.length / 10);
+      }
 
       for (const id of ["1", "999"]) {
         const nativeRes = await pair.nativeMod.runServiceScenario(id);
@@ -329,7 +350,9 @@ describe("@alloykit/effect differential oracle", () => {
     const pair = await buildAndLoadPair(src);
     try {
       assertEffectStrippedAndSafe(pair.compiledCode);
-      expect(pair.compiledCode.length).toBeLessThan(pair.nativeCode.length / 10);
+      if (shouldAssertOptimized("effect")) {
+        expect(pair.compiledCode.length).toBeLessThan(pair.nativeCode.length / 10);
+      }
 
       const inputs: unknown[] = [
         { type: "join", user: "leo", tags: ["cf", "ts"] },

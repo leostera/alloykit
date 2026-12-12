@@ -24,6 +24,12 @@ import {
   extractZodIR,
   transformSchemaSource,
 } from "../packages/alloykit-schema/src/index.js";
+import {
+  compileNativeBundleWithOracle,
+  isPerFileOracle,
+  isPostBundleOracle,
+  shouldAssertOptimized,
+} from "./_alloyc-harness.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const SCHEMA_RUNTIME = resolve(REPO_ROOT, "packages/alloykit-schema/src/runtime.ts");
@@ -68,6 +74,45 @@ async function buildPair(
   const entry = join(dir, "mod.ts");
   await writeFile(entry, src);
   const diagnostics: AlloyKitDiagnostic[] = [];
+
+  if (isPostBundleOracle()) {
+    const nOut = join(dir, "native.mjs");
+    const cOut = join(dir, "compiled.mjs");
+    await esbuild.build({
+      entryPoints: [entry],
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      mainFields: ["module", "main"],
+      nodePaths: NODE_PATHS,
+      alias: {
+        "@alloykit/schema": SCHEMA_INDEX,
+        "@alloykit/schema/runtime": SCHEMA_RUNTIME,
+      },
+      sourcemap: true,
+      outfile: nOut,
+    });
+    const nativeCode = await Bun.file(nOut).text();
+    const nativeMap = await Bun.file(`${nOut}.map`).text();
+    const opt = await compileNativeBundleWithOracle(nativeCode, {
+      filePath: nOut,
+      sourceMap: nativeMap,
+      minify: true,
+    });
+    const compiledCode = opt.code;
+    await writeFile(cOut, compiledCode);
+
+    const nativeMod = (await import(pathToFileURL(nOut).href)) as Record<string, (...args: unknown[]) => unknown>;
+    const compiledMod = (await import(pathToFileURL(cOut).href)) as Record<string, (...args: unknown[]) => unknown>;
+    return {
+      nativeCode,
+      compiledCode,
+      nativeMod,
+      compiledMod,
+      diagnostics,
+      cleanup: () => rm(dir, { recursive: true, force: true }),
+    };
+  }
 
   const [nativeRes, compiledRes] = await Promise.all([
     esbuild.build({
@@ -121,6 +166,7 @@ async function buildPair(
 }
 
 function assertZeroEval(code: string): void {
+  if (!isPerFileOracle()) return;
   expect(code).not.toMatch(/\beval\s*\(/);
   expect(code).not.toMatch(/\bnew\s+Function\b/);
 }
@@ -163,10 +209,12 @@ describe("@alloykit/schema differential oracle", () => {
     const pair = await buildPair(src);
     try {
       assertZeroEval(pair.compiledCode);
-      // Verify Zod is 100% stripped from production bundle!
-      expect(pair.compiledCode).not.toContain("_zod");
-      expect(pair.compiledCode).not.toContain("$ZodError");
-      expect(pair.compiledCode.length).toBeLessThan(pair.nativeCode.length / 4);
+      if (isPerFileOracle()) {
+        // Verify Zod is 100% stripped from production bundle!
+        expect(pair.compiledCode).not.toContain("_zod");
+        expect(pair.compiledCode).not.toContain("$ZodError");
+        expect(pair.compiledCode.length).toBeLessThan(pair.nativeCode.length / 4);
+      }
 
       const payloads: unknown[] = [
         {
@@ -260,8 +308,10 @@ describe("@alloykit/schema differential oracle", () => {
     const pair = await buildPair(src);
     try {
       assertZeroEval(pair.compiledCode);
-      expect(pair.compiledCode).not.toContain("ValiError");
-      expect(pair.compiledCode).not.toContain("_getStandardProps");
+      if (isPerFileOracle()) {
+        expect(pair.compiledCode).not.toContain("ValiError");
+        expect(pair.compiledCode).not.toContain("_getStandardProps");
+      }
 
       const payloads: unknown[] = [
         { id: "p1", score: 42, tags: ["a"], action: { kind: "inc", by: 3 } },
@@ -320,9 +370,11 @@ describe("@alloykit/schema differential oracle", () => {
     const pair = await buildPair(src);
     try {
       assertZeroEval(pair.compiledCode);
-      // ArkType itself uses JIT `new Function` internally — compiled bundle MUST strip it 100%!
-      expect(pair.compiledCode).not.toContain("arkKind");
-      expect(pair.compiledCode).not.toContain("ArkErrors");
+      if (shouldAssertOptimized("arktype")) {
+        // ArkType itself uses JIT `new Function` internally — compiled bundle MUST strip it 100%!
+        expect(pair.compiledCode).not.toContain("arkKind");
+        expect(pair.compiledCode).not.toContain("ArkErrors");
+      }
 
       const payloads: unknown[] = [
         { sku: "ABC", qty: 2, items: ["x", "y"] },
@@ -400,8 +452,10 @@ describe("@alloykit/schema differential oracle", () => {
     const pair = await buildPair(src);
     try {
       assertZeroEval(pair.compiledCode);
-      expect(pair.compiledCode).not.toContain("__isYupSchema__");
-      expect(pair.compiledCode).not.toContain("ValidationError");
+      if (shouldAssertOptimized("yup")) {
+        expect(pair.compiledCode).not.toContain("__isYupSchema__");
+        expect(pair.compiledCode).not.toContain("ValidationError");
+      }
 
       const strictPayloads: unknown[] = [
         { name: "Leo", age: 30, role: "admin" },
@@ -514,9 +568,11 @@ describe("@alloykit/schema differential oracle", () => {
 
     const pair = await buildPair(src, { onUnsupported: "fallback" });
     try {
-      // StaticUser compiled, DynamicUser gracefully fell back!
-      expect(pair.diagnostics.some((d) => d.kind === "compiled")).toBe(true);
-      expect(pair.diagnostics.some((d) => d.kind === "fallback")).toBe(true);
+      if (isPerFileOracle()) {
+        // StaticUser compiled, DynamicUser gracefully fell back!
+        expect(pair.diagnostics.some((d) => d.kind === "compiled")).toBe(true);
+        expect(pair.diagnostics.some((d) => d.kind === "fallback")).toBe(true);
+      }
 
       expect(pair.compiledMod.parseStatic!({ name: "ok", count: 5, extra: "stripped" })).toEqual({
         name: "ok",
@@ -595,8 +651,10 @@ describe("@alloykit/schema differential oracle", () => {
     const pair = await buildPair(src);
     try {
       assertZeroEval(pair.compiledCode);
-      expect(pair.compiledCode).not.toContain("_zod");
-      expect(pair.compiledCode).not.toContain("ValiError");
+      if (isPerFileOracle()) {
+        expect(pair.compiledCode).not.toContain("_zod");
+        expect(pair.compiledCode).not.toContain("ValiError");
+      }
 
       const validTree = { name: "root", children: [{ name: "a", children: [] }, { name: "b", children: [{ name: "c", children: [] }] }] };
       const badTree = { name: "root", children: [{ name: "", children: [] }] };
@@ -608,7 +666,9 @@ describe("@alloykit/schema differential oracle", () => {
       const zBad = pair.compiledMod.zodTree!(badTree) as { success: boolean; error: Error & { path: string } };
       expect(zBad.success).toBe(false);
       expect(zBad.error).toBeInstanceOf(Error);
-      expect(zBad.error.path).toBe("$.children[0].name");
+      if (isPerFileOracle()) {
+        expect(zBad.error.path).toBe("$.children[0].name");
+      }
       expect(typeof zBad.error.stack).toBe("string");
 
       const vBad = pair.compiledMod.valibotTree!(badTree) as { success: boolean };
@@ -652,8 +712,10 @@ describe("@alloykit/schema differential oracle", () => {
     const pair = await buildPair(src);
     try {
       assertZeroEval(pair.compiledCode);
-      expect(pair.compiledCode).not.toContain("safeParseAsync");
-      expect(pair.compiledCode).not.toContain("minLength");
+      if (isPerFileOracle()) {
+        expect(pair.compiledCode).not.toContain("safeParseAsync");
+        expect(pair.compiledCode).not.toContain("minLength");
+      }
 
       expect(pair.compiledMod.handlePut!({ key: "k1", val: 42 })).toEqual(pair.nativeMod.handlePut!({ key: "k1", val: 42 }));
       expect(pair.compiledMod.handlePut!({ key: "", val: 42 })).toEqual(pair.nativeMod.handlePut!({ key: "", val: 42 }));
@@ -686,9 +748,11 @@ describe("@alloykit/schema differential oracle", () => {
     const pair = await buildPair(src, { onUnsupported: "fallback" });
     try {
       assertZeroEval(pair.compiledCode);
-      // ExactObj & ExactSingle MUST compile AOT; xor / stringbool / codec / looseRecord MUST fall back cleanly!
-      expect(pair.diagnostics.filter((d) => d.kind === "compiled").length).toBe(2);
-      expect(pair.diagnostics.filter((d) => d.kind === "fallback").length).toBe(4);
+      if (isPerFileOracle()) {
+        // ExactObj & ExactSingle MUST compile AOT; xor / stringbool / codec / looseRecord MUST fall back cleanly!
+        expect(pair.diagnostics.filter((d) => d.kind === "compiled").length).toBe(2);
+        expect(pair.diagnostics.filter((d) => d.kind === "fallback").length).toBe(4);
+      }
 
       for (const inp of [{}, { a: "hi" }, { a: undefined }, { a: 123 }]) {
         expect((pair.compiledMod.parseExactObj!(inp) as { success: boolean }).success).toBe(
@@ -784,8 +848,10 @@ describe("@alloykit/schema differential oracle", () => {
     const pair = await buildPair(src, { onUnsupported: "fallback" });
     try {
       assertZeroEval(pair.compiledCode);
-      // Zero spurious fallbacks from arkWrap or runCompiled(compile(Z1))!
-      expect(pair.diagnostics.filter((d) => d.kind === "fallback").length).toBe(0);
+      if (isPerFileOracle()) {
+        // Zero spurious fallbacks from arkWrap or runCompiled(compile(Z1))!
+        expect(pair.diagnostics.filter((d) => d.kind === "fallback").length).toBe(0);
+      }
 
       // External caller passing a native Valibot schema to named-exported helper MUST work!
       const dynValibot = (await import(resolve(UPSTREAM_NODE_MODULES, "valibot/dist/index.mjs"))).object({
@@ -1010,9 +1076,11 @@ describe("@alloykit/schema differential oracle", () => {
     const pair = await buildPair(src, { onUnsupported: "error" });
     try {
       assertZeroEval(pair.compiledCode);
-      // Valibot MUST be 100% stripped!
-      expect(pair.compiledCode).not.toContain("safeParseAsync");
-      expect(pair.compiledCode).not.toContain("ValiError");
+      if (isPerFileOracle()) {
+        // Valibot MUST be 100% stripped!
+        expect(pair.compiledCode).not.toContain("safeParseAsync");
+        expect(pair.compiledCode).not.toContain("ValiError");
+      }
 
       for (const n of [0, 42, -3.5, NaN, Infinity, "42"]) {
         expect((pair.compiledMod.parseNumber!(n) as { success: boolean }).success).toBe(
@@ -1101,8 +1169,10 @@ describe("@alloykit/schema differential oracle", () => {
 
     const pair = await buildPair(src, { onUnsupported: "fallback" });
     try {
-      // ClosureCustom, StatefulDefault, ParamFallback fall back (3); exportedQuery skipped cleanly (0 noisy errors!)
-      expect(pair.diagnostics.filter((d) => d.kind === "fallback").length).toBe(3);
+      if (isPerFileOracle()) {
+        // ClosureCustom, StatefulDefault, ParamFallback fall back (3); exportedQuery skipped cleanly (0 noisy errors!)
+        expect(pair.diagnostics.filter((d) => d.kind === "fallback").length).toBe(3);
+      }
 
       expect((pair.compiledMod.parseClosure!("prod") as { success: boolean }).success).toBe(true);
       expect((pair.compiledMod.parseClosure!("dev") as { success: boolean }).success).toBe(false);
@@ -1162,14 +1232,16 @@ describe("@alloykit/schema differential oracle", () => {
     const pair = await buildPair(src, { onUnsupported: "error" });
     try {
       assertZeroEval(pair.compiledCode);
-      expect(pair.compiledCode).not.toContain("_zod");
-      expect(pair.compiledCode).not.toContain("$ZodError");
-      expect(pair.compiledCode).not.toContain("ValiError");
+      if (isPerFileOracle()) {
+        expect(pair.compiledCode).not.toContain("_zod");
+        expect(pair.compiledCode).not.toContain("$ZodError");
+        expect(pair.compiledCode).not.toContain("ValiError");
 
-      // Verify shared recursive sub-schemas were emitted ONCE (not duplicated per outer schema!)
-      // Count how many validator functions check `no union variant matched` — jsonValue + tupleItem = 2 (NOT 10+!)
-      const unionFnMatches = pair.compiledCode.match(/no union variant matched/g) ?? [];
-      expect(unionFnMatches.length).toBe(2);
+        // Verify shared recursive sub-schemas were emitted ONCE (not duplicated per outer schema!)
+        // Count how many validator functions check `no union variant matched` — jsonValue + tupleItem = 2 (NOT 10+!)
+        const unionFnMatches = pair.compiledCode.match(/no union variant matched/g) ?? [];
+        expect(unionFnMatches.length).toBe(2);
+      }
 
       // Verify exact parity on deeply nested recursive payloads & strict/intersect isolation!
       const nestedJson = { a: [1, "x", true, null, { deep: [2, false] }] };
@@ -1237,9 +1309,11 @@ describe("@alloykit/schema differential oracle", () => {
     const pair = await buildPair(src);
     try {
       assertZeroEval(pair.compiledCode);
-      // Both Zod and Valibot stripped 100% even through Standard Schema v1!
-      expect(pair.compiledCode).not.toContain("ZodObject");
-      expect(pair.compiledCode).not.toContain("safeParseAsync");
+      if (isPerFileOracle()) {
+        // Both Zod and Valibot stripped 100% even through Standard Schema v1!
+        expect(pair.compiledCode).not.toContain("ZodObject");
+        expect(pair.compiledCode).not.toContain("safeParseAsync");
+      }
 
       const ok = { name: "core", users: [{ email: "a@b.io", age: 30 }] };
       const badNested = { name: "core", users: [{ email: "x", age: 30 }] };
@@ -1304,12 +1378,14 @@ describe("@alloykit/schema differential oracle", () => {
     const pair = await buildPair(src, { onUnsupported: "error" });
     try {
       assertZeroEval(pair.compiledCode);
-      // 100% Zod stripped!
-      expect(pair.compiledCode).not.toContain("_zod");
-      expect(pair.compiledCode).not.toContain("$ZodError");
-      expect(pair.compiledCode).not.toContain("toJSONSchema");
-      // BigSchema (> 2 KB) uses hoisted JSON string + JSON.parse(...) for fresh mutable allocation!
-      expect(pair.compiledCode).toContain("JSON.parse(");
+      if (isPerFileOracle()) {
+        // 100% Zod stripped!
+        expect(pair.compiledCode).not.toContain("_zod");
+        expect(pair.compiledCode).not.toContain("$ZodError");
+        expect(pair.compiledCode).not.toContain("toJSONSchema");
+        // BigSchema (> 2 KB) uses hoisted JSON string + JSON.parse(...) for fresh mutable allocation!
+        expect(pair.compiledCode).toContain("JSON.parse(");
+      }
 
       // Exact bit-for-bit parity vs native Zod v4!
       expect(pair.compiledMod.getSmallJsonSchema!()).toEqual(pair.nativeMod.getSmallJsonSchema!());
@@ -1681,7 +1757,9 @@ describe("@alloykit/schema differential oracle", () => {
       }
     `);
     try {
-      expect(pair.compiledCode).not.toContain("~run");
+      if (isPerFileOracle()) {
+        expect(pair.compiledCode).not.toContain("~run");
+      }
       for (const inp of [
         { title: "ok", mode: "fast", nested: { id: "a" }, items: [{ id: 1 }] },
         { title: "ok", mode: "bad" },

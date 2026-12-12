@@ -33,9 +33,19 @@ const DEFAULT_TARGETS: ReadonlyArray<TargetSpec> = [
   { label: "effect-machine", dir: path.join(repoRoot, "tests/external/effect-machine"), extraArgs: [] },
 ];
 
-const cliTarget = process.argv[2];
+let oracleEngine = (process.env.ALLOYKIT_ORACLE_ENGINE ?? "ts").trim().toLowerCase();
+const rawArgs: string[] = [];
+for (const a of process.argv.slice(2)) {
+  if (a.startsWith("--engine=")) {
+    oracleEngine = a.slice("--engine=".length).trim().toLowerCase();
+  } else {
+    rawArgs.push(a);
+  }
+}
+
+const cliTarget = rawArgs[0];
 const targets: ReadonlyArray<TargetSpec> = cliTarget
-  ? [{ label: cliTarget, dir: path.resolve(repoRoot, cliTarget), extraArgs: process.argv.slice(3) }]
+  ? [{ label: cliTarget, dir: path.resolve(repoRoot, cliTarget), extraArgs: rawArgs.slice(1) }]
   : DEFAULT_TARGETS;
 
 interface VitestAssertion {
@@ -107,9 +117,11 @@ function runTarget(spec: TargetSpec): SummaryRow {
   const wrapperConfigPath = path.join(tmpDir, "vitest.alloykit.config.mjs");
   const alloykitViteDist = path.join(repoRoot, "packages/alloykit-vite/dist/index.js");
   const alloykitRuntimeDist = path.join(repoRoot, "packages/alloykit-effect/dist/runtime.js");
+  const napiAddonPath = path.join(repoRoot, "target/release/alloyc.node");
 
   const wrapperConfig = `
 import * as fs from "node:fs";
+import { createRequire } from "node:module";
 import * as path from "node:path";
 import { alloykit } from ${JSON.stringify(alloykitViteDist)};
 
@@ -121,6 +133,7 @@ const baseCfg = typeof origMod === "function" ? await origMod({ mode: "test", co
 }
 
 const enabled = process.env.ALLOYKIT_FUSE === "1";
+const engine = (process.env.ALLOYKIT_ORACLE_ENGINE ?? "ts").trim().toLowerCase();
 const statsFile = process.env.ALLOYKIT_STATS_FILE;
 
 const existingAliases = baseCfg.resolve?.alias;
@@ -139,18 +152,41 @@ if (Array.isArray(existingAliases)) {
 
 const plugins = [...(baseCfg.plugins ?? [])];
 if (enabled) {
-  plugins.push(
-    alloykit({
-      dev: true,
-      onUnsupported: "fallback",
-      bridgeTestEffects: true,
-      onDiagnostic(d) {
-        if (statsFile) {
-          fs.appendFileSync(statsFile, JSON.stringify(d) + "\\n");
+  if (engine === "rust") {
+    const req = createRequire(import.meta.url);
+    const napi = req(${JSON.stringify(napiAddonPath)});
+    plugins.push({
+      name: "alloykit-oracle-rust-post",
+      enforce: "post",
+      transform(code, id) {
+        const cleanId = id.split("?")[0];
+        if (cleanId.includes("node_modules") || !/\\.(?:[cm]?ts|[cm]?js)$/.test(cleanId)) return null;
+        const res = napi.compileBundleSync(code, {
+          filePath: cleanId,
+          target: "cloudflare-workerd-v8",
+          minify: false,
+        });
+        if (statsFile && (res.stats.adapterSites > 0 || res.stats.constFoldSites > 0)) {
+          fs.appendFileSync(statsFile, JSON.stringify({ filePath: cleanId, kind: "compiled", site: "rust:alloyc" }) + "\\n");
         }
+        if (res.code === code) return null;
+        return { code: res.code, map: null };
       },
-    }),
-  );
+    });
+  } else {
+    plugins.push(
+      alloykit({
+        dev: true,
+        onUnsupported: "fallback",
+        bridgeTestEffects: true,
+        onDiagnostic(d) {
+          if (statsFile) {
+            fs.appendFileSync(statsFile, JSON.stringify(d) + "\\n");
+          }
+        },
+      }),
+    );
+  }
 }
 
 export default {
@@ -192,6 +228,7 @@ export default {
         env: {
           ...process.env,
           ALLOYKIT_FUSE: fuse ? "1" : "0",
+          ALLOYKIT_ORACLE_ENGINE: oracleEngine,
           ...(statsPath ? { ALLOYKIT_STATS_FILE: statsPath } : {}),
         },
         encoding: "utf8",
@@ -208,7 +245,7 @@ export default {
   }
 
   try {
-    console.log(`\n=== External Effect Library Oracle: ${spec.label} ===`);
+    console.log(`\n=== External Effect Library Oracle (${oracleEngine}): ${spec.label} ===`);
     const base = execVitest(false);
     const fused = execVitest(true);
 

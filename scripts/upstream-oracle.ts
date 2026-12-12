@@ -10,6 +10,7 @@
  *
  * Usage:
  *   bun scripts/upstream-oracle.ts [test files...]
+ *   bun scripts/upstream-oracle.ts --engine=rust [test files...]
  *   bun scripts/upstream-oracle.ts Effect.test.ts Layer.test.ts Match.test.ts Data.test.ts Context.test.ts Exit.test.ts
  */
 
@@ -29,8 +30,17 @@ const defaultSuites = [
   "Match.test.ts",
 ];
 
-const args = process.argv.slice(2);
-const targets = (args.length > 0 ? args : defaultSuites).map((f) =>
+let engine = (process.env.ALLOYKIT_ORACLE_ENGINE ?? "ts").trim().toLowerCase();
+const positional: string[] = [];
+for (const arg of process.argv.slice(2)) {
+  if (arg.startsWith("--engine=")) {
+    engine = arg.slice("--engine=".length).trim().toLowerCase();
+  } else {
+    positional.push(arg);
+  }
+}
+
+const targets = (positional.length > 0 ? positional : defaultSuites).map((f) =>
   f.startsWith("/") || f.startsWith(".") ? f : join(UPSTREAM_TEST_DIR, f),
 );
 
@@ -71,6 +81,7 @@ async function runVitest(mode: "baseline" | "fused", diagLog?: string): Promise<
       env: {
         ...process.env,
         ALLOYKIT_FUSE: mode === "fused" ? "1" : "0",
+        ALLOYKIT_ORACLE_ENGINE: engine,
         ...(diagLog ? { ALLOYKIT_DIAG_LOG: diagLog } : {}),
       },
       stdout: "pipe",
@@ -99,7 +110,7 @@ async function runVitest(mode: "baseline" | "fused", diagLog?: string): Promise<
 const diagLog = join(tmpdir(), `alloykit-diag-${process.pid}.jsonl`);
 if (existsSync(diagLog)) rmSync(diagLog);
 
-console.log(`Running ${targets.length} upstream Effect@4.2.1 test file(s): baseline vs @alloykit/effect...\n`);
+console.log(`Running ${targets.length} upstream Effect@4.2.1 test file(s): baseline vs engine=${engine}...\n`);
 const baseline = await runVitest("baseline");
 const fused = await runVitest("fused", diagLog);
 

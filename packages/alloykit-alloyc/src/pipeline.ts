@@ -17,6 +17,7 @@ import {
   applyTextEdits,
   composeSourceMaps,
   generateSourceMapFromEdits,
+  isValueIdentifierReference,
   resolveTargetProfile,
   type AlloyKitTargetInput,
   type OptimizePreset,
@@ -167,14 +168,39 @@ const FRAMEWORK_VAR_HINT_RE =
     // esbuild `var`-as-`const` natively in Stage 4!).
     const stmtText = source.slice(stmt.getStart(sf), stmt.getEnd());
     if (!FRAMEWORK_VAR_HINT_RE.test(stmtText)) return;
-    const safe = stmt.declarationList.declarations.every(
-      (d) =>
+    const decls = stmt.declarationList.declarations;
+    const stmtDeclNames = new Map<string, number>();
+    for (let di = 0; di < decls.length; di++) {
+      const dn = decls[di]!.name;
+      if (ts.isIdentifier(dn)) stmtDeclNames.set(dn.text, di);
+    }
+    const initHasSelfOrForwardRef = (init: ts.Expression, di: number): boolean => {
+      let found = false;
+      const check = (n: ts.Node): void => {
+        if (found) return;
+        if (ts.isIdentifier(n) && isValueIdentifierReference(n)) {
+          const targetIdx = stmtDeclNames.get(n.text);
+          if (targetIdx !== undefined && targetIdx >= di) {
+            found = true;
+            return;
+          }
+        }
+        ts.forEachChild(n, check);
+      };
+      check(init);
+      return found;
+    };
+    const safe = decls.every(
+      (d, di) =>
         ts.isIdentifier(d.name) &&
         d.initializer !== undefined &&
         (declCount.get(d.name.text) ?? 0) === 1 &&
         !mutated.has(d.name.text) &&
-        // TDZ guard: never promote a `var` referenced by any earlier statement!
-        (firstRefStmtIdx.get(d.name.text) ?? stmtIdx) >= stmtIdx,
+        // TDZ guard: never promote a `var` referenced by any earlier statement
+        // OR self-referenced / forward-referenced in its own declarator list
+        // (e.g. esbuild TS enum IIFE `var A = class {}, B = (e => ...)(B || {});`)!
+        (firstRefStmtIdx.get(d.name.text) ?? stmtIdx) >= stmtIdx &&
+        !initHasSelfOrForwardRef(d.initializer, di),
     );
     if (safe) {
       const start = stmt.declarationList.getStart(sf);

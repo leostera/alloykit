@@ -20,6 +20,7 @@ import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 import { alloykitEsbuild } from "@alloykit/esbuild";
 import { EFFECT_WORKER_APP_SRC } from "../bench/effect-worker-app.ts";
+import { compileNativeBundleWithOracle, isPostBundleOracle } from "./_alloyc-harness.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const RUNTIME_ENTRY = resolve(REPO_ROOT, "packages/alloykit-effect/src/runtime.ts");
@@ -41,12 +42,23 @@ async function compileAndLoadPair(source: string) {
   const nativeOut = join(dir, "native.mjs");
   const compiledOut = join(dir, "compiled.mjs");
 
-  await esbuild.build({ ...common, outfile: nativeOut });
-  await esbuild.build({
-    ...common,
-    outfile: compiledOut,
-    plugins: [alloykitEsbuild({ onUnsupported: "error", runtimeSpecifier: RUNTIME_ENTRY })],
-  });
+  await esbuild.build({ ...common, sourcemap: isPostBundleOracle(), outfile: nativeOut });
+  if (isPostBundleOracle()) {
+    const nativeCode = await Bun.file(nativeOut).text();
+    const nativeMap = await Bun.file(`${nativeOut}.map`).text();
+    const opt = await compileNativeBundleWithOracle(nativeCode, {
+      filePath: nativeOut,
+      sourceMap: nativeMap,
+      minify: true,
+    });
+    await writeFile(compiledOut, opt.code, "utf8");
+  } else {
+    await esbuild.build({
+      ...common,
+      outfile: compiledOut,
+      plugins: [alloykitEsbuild({ onUnsupported: "error", runtimeSpecifier: RUNTIME_ENTRY })],
+    });
+  }
 
   const [nativeMod, compiledMod] = await Promise.all([
     import(pathToFileURL(nativeOut).href),

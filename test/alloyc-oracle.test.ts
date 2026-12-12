@@ -23,6 +23,7 @@ import {
 } from "@alloykit/core";
 import { compileBundle } from "@alloykit/alloyc";
 import { runCli } from "@alloykit/alloyc/cli";
+import { isRustOracle } from "./_alloyc-harness.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const ROOT_NODE_MODULES = join(REPO_ROOT, "node_modules");
@@ -1278,6 +1279,126 @@ export default {
       const bn = await rn.text();
       expect(await rt.text()).toBe(bn);
       expect(await rr.text()).toBe(bn);
+    }
+  });
+
+  test("TS & Rust alloyc preserve enum IIFEs, destructured param defaults, top-level if/for-of, namespace IIFEs, & live __export", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "alloyc-soundness-repros-"));
+    tempDirs.push(dir);
+
+    const src = `
+      import * as v from "valibot";
+
+      // 3. TS enum IIFE (must NOT hit TDZ from var -> const promotion!)
+      class Holder { tag = "h"; }
+      enum Status { Foo = 0, Bar = 1 }
+
+      // 4a. Destructured parameter default value
+      const defaultCb = () => "default-cb-ok";
+      class Cache {
+        cb: () => string;
+        constructor({ cb = defaultCb }: { cb?: () => string } = {}) {
+          this.cb = cb;
+        }
+      }
+
+      // 4b. Top-level if initializing a live var
+      var RuntimeClass: { new (): { ok: boolean } };
+      if (typeof globalThis !== "undefined") {
+        RuntimeClass = class { ok = true; };
+      }
+      function checkInstance(x: unknown) {
+        return x instanceof RuntimeClass;
+      }
+
+      // 4c. Top-level side-effect for..of copying prototype descriptors
+      class Base { greet() { return "hello-from-base"; } }
+      class Sub {}
+      for (const k of Object.getOwnPropertyNames(Base.prototype)) {
+        if (k !== "constructor") {
+          Object.defineProperty(Sub.prototype, k, Object.getOwnPropertyDescriptor(Base.prototype, k)!);
+        }
+      }
+
+      // 4d. Uninitialized var Ns before TS namespace IIFE
+      namespace Ns {
+        export const answer = 42;
+      }
+
+      // Trigger Valibot erasure so erase.ts runs on both TS & Rust engines
+      const InputSchema = v.object({ name: v.string() });
+      export function run(input: unknown) {
+        const parsed = v.safeParse(InputSchema, input);
+        const h = new Holder();
+        const c = new Cache();
+        const inst = new RuntimeClass();
+        const sub = new Sub() as unknown as { greet(): string };
+        return {
+          ok: parsed.success,
+          name: parsed.success ? parsed.output.name : null,
+          holder: h.tag,
+          status: Status.Foo,
+          statusName: Status[0],
+          cb: c.cb(),
+          isInst: checkInstance(inst),
+          greet: sub.greet(),
+          ns: Ns.answer,
+        };
+      }
+    `;
+
+    const entry = join(dir, "entry.ts");
+    await writeFile(entry, src);
+
+    for (const minify of [false, true]) {
+      const bundlePath = join(dir, minify ? "bundle.min.mjs" : "bundle.mjs");
+      await esbuild.build({
+        entryPoints: [entry],
+        bundle: true,
+        format: "esm",
+        platform: "neutral",
+        mainFields: ["module", "main"],
+        target: "es2022",
+        minify,
+        sourcemap: true,
+        outfile: bundlePath,
+        nodePaths: [resolve(REPO_ROOT, "node_modules")],
+      });
+      const origCode = await readFile(bundlePath, "utf8");
+      const origMap = await readFile(`${bundlePath}.map`, "utf8");
+
+      // TS engine
+      const tsRes = await compileBundle(origCode, {
+        filePath: bundlePath,
+        sourceMap: origMap,
+        target: "cloudflare-workerd-v8",
+        minify: true,
+      });
+      const tsOut = join(dir, minify ? "ts.min.opt.mjs" : "ts.opt.mjs");
+      await writeFile(tsOut, tsRes.code);
+
+      const [natMod, tsMod] = (await Promise.all([
+        import(pathToFileURL(bundlePath).href + "?t=" + Math.random()),
+        import(pathToFileURL(tsOut).href + "?t=" + Math.random()),
+      ])) as Array<{ run: (x: unknown) => unknown }>;
+
+      let rsMod: { run: (x: unknown) => unknown } | undefined;
+      if (isRustOracle()) {
+        const rsOut = join(dir, minify ? "rs.min.opt.mjs" : "rs.opt.mjs");
+        const exit = await runCli([bundlePath, "-o", rsOut, "--target", "cloudflare-workerd-v8"]);
+        expect(exit).toBe(0);
+        rsMod = (await import(pathToFileURL(rsOut).href + "?t=" + Math.random())) as {
+          run: (x: unknown) => unknown;
+        };
+      }
+
+      for (const payload of [{ name: "alloy" }, { name: 123 }]) {
+        const expected = natMod!.run(payload);
+        expect(tsMod!.run(payload)).toEqual(expected);
+        if (rsMod) {
+          expect(rsMod.run(payload)).toEqual(expected);
+        }
+      }
     }
   });
 });
