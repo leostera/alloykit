@@ -1,0 +1,337 @@
+use alloyc_mir::TextEdit;
+use oxc_sourcemap::{OwnedSourceMap, SourceMap, SourceMapBuilder};
+
+/// Single contiguous mapping segment produced by one `apply_text_edits` pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EditSegment {
+    /// Start byte offset in the post-edit text.
+    new_start: usize,
+    /// Exclusive end byte offset in the post-edit text.
+    new_end: usize,
+    /// Anchor byte offset in the pre-edit text.
+    old_start: usize,
+    /// True if bytes were copied verbatim (`old_offset = old_start + (new_offset - new_start)`),
+    /// false if bytes were replaced (`old_offset = old_start`).
+    verbatim: bool,
+}
+
+/// Byte-offset reverse map for a single `apply_text_edits` pass (`post -> pre`).
+#[derive(Debug, Clone)]
+pub struct EditOffsetPass {
+    segments: Vec<EditSegment>,
+    old_len: usize,
+}
+
+impl EditOffsetPass {
+    /// Build a reverse offset map matching `alloyc_mir::apply_text_edits(source, edits)`.
+    pub fn from_edits(source: &str, edits: &[TextEdit]) -> Self {
+        let mut sorted: Vec<&TextEdit> = edits.iter().collect();
+        sorted.sort_by_key(|e| (e.start, e.end));
+
+        let mut segments = Vec::with_capacity(sorted.len() * 2 + 1);
+        let mut old_cursor = 0usize;
+        let mut new_cursor = 0usize;
+
+        for edit in sorted {
+            if edit.start < old_cursor {
+                continue;
+            }
+            if edit.start > old_cursor {
+                let len = edit.start - old_cursor;
+                segments.push(EditSegment {
+                    new_start: new_cursor,
+                    new_end: new_cursor + len,
+                    old_start: old_cursor,
+                    verbatim: true,
+                });
+                new_cursor += len;
+            }
+            let rep_len = edit.replacement.len();
+            if rep_len > 0 {
+                segments.push(EditSegment {
+                    new_start: new_cursor,
+                    new_end: new_cursor + rep_len,
+                    old_start: edit.start,
+                    verbatim: false,
+                });
+                new_cursor += rep_len;
+            }
+            old_cursor = edit.end;
+        }
+
+        if old_cursor < source.len() {
+            let len = source.len() - old_cursor;
+            segments.push(EditSegment {
+                new_start: new_cursor,
+                new_end: new_cursor + len,
+                old_start: old_cursor,
+                verbatim: true,
+            });
+        }
+
+        Self {
+            segments,
+            old_len: source.len(),
+        }
+    }
+
+    /// Map a byte offset in the post-edit text back to its byte offset in the pre-edit text.
+    pub fn map_to_prev(&self, new_offset: usize) -> usize {
+        if self.segments.is_empty() {
+            return new_offset.min(self.old_len);
+        }
+        let idx = match self
+            .segments
+            .binary_search_by_key(&new_offset, |s| s.new_start)
+        {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        };
+        let seg = self.segments[idx];
+        if new_offset < seg.new_end {
+            if seg.verbatim {
+                seg.old_start + (new_offset - seg.new_start)
+            } else {
+                seg.old_start
+            }
+        } else if seg.verbatim {
+            (seg.old_start + (seg.new_end - seg.new_start)).min(self.old_len)
+        } else {
+            seg.old_start.min(self.old_len)
+        }
+    }
+}
+
+/// Multi-pass reverse byte-offset chain (`final pre-minify text -> original input bundle`).
+#[derive(Debug, Default, Clone)]
+pub struct EditOffsetChain {
+    passes: Vec<EditOffsetPass>,
+}
+
+impl EditOffsetChain {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_pass(&mut self, prev_source: &str, edits: &[TextEdit]) {
+        if !edits.is_empty() {
+            self.passes.push(EditOffsetPass::from_edits(prev_source, edits));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.passes.is_empty()
+    }
+
+    /// Map a byte offset in the current edited buffer all the way back to the original bundle.
+    pub fn map_to_original(&self, mut offset: usize) -> usize {
+        for pass in self.passes.iter().rev() {
+            offset = pass.map_to_prev(offset);
+        }
+        offset
+    }
+}
+
+/// Context needed to translate `oxc_codegen`'s post-edit `(line, col)` back through
+/// `EditOffsetChain` to the original bundle's `(line, col)` before composing with `in_map`.
+#[derive(Debug)]
+pub struct ChainedSourceContext<'a> {
+    pub original_bundle: &'a str,
+    pub post_edit_code: &'a str,
+    pub chain: &'a EditOffsetChain,
+}
+
+struct LineTable<'a> {
+    source: &'a str,
+    line_starts: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Utf16LineCol {
+    line: u32,
+    col: u32,
+}
+
+impl<'a> LineTable<'a> {
+    fn new(source: &'a str) -> Self {
+        let mut line_starts = vec![0usize];
+        for (i, b) in source.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(i + 1);
+            }
+        }
+        Self {
+            source,
+            line_starts,
+        }
+    }
+
+    /// Convert 0-based `(line, utf16_col)` to UTF-8 byte offset.
+    fn line_col_to_byte(&self, line: u32, utf16_col: u32) -> usize {
+        let line_idx = (line as usize).min(self.line_starts.len().saturating_sub(1));
+        let start = self.line_starts[line_idx];
+        let end = self
+            .line_starts
+            .get(line_idx + 1)
+            .copied()
+            .unwrap_or(self.source.len());
+        let slice = &self.source[start..end];
+        if slice.is_ascii() {
+            return start + (utf16_col as usize).min(slice.len());
+        }
+        let mut units = 0u32;
+        for (rel_byte, ch) in slice.char_indices() {
+            if units >= utf16_col {
+                return start + rel_byte;
+            }
+            units += ch.len_utf16() as u32;
+        }
+        end
+    }
+
+    /// Convert UTF-8 byte offset to 0-based `(line, utf16_col)`.
+    fn byte_to_line_col(&self, offset: usize) -> Utf16LineCol {
+        let clamped = offset.min(self.source.len());
+        let line_idx = match self.line_starts.binary_search(&clamped) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let start = self.line_starts[line_idx];
+        let mut end = clamped;
+        while end > start && !self.source.is_char_boundary(end) {
+            end -= 1;
+        }
+        let prefix = &self.source[start..end];
+        let col = if prefix.is_ascii() {
+            prefix.len() as u32
+        } else {
+            prefix.encode_utf16().count() as u32
+        };
+        Utf16LineCol {
+            line: line_idx as u32,
+            col,
+        }
+    }
+}
+
+/// Compose `in_map` (original TS -> bundled JS) with `gen_map` (post-edit JS -> optimized JS),
+/// translating through `chain_ctx` whenever pre-minify text edits shifted line/column offsets,
+/// and preserving original `sources`, `sourcesContent`, and `names`.
+pub fn compose_source_maps(
+    in_map: &OwnedSourceMap,
+    gen_map: &SourceMap,
+    file_path: &str,
+    chain_ctx: Option<&ChainedSourceContext<'_>>,
+) -> String {
+    let lookup = in_map.generate_lookup_table();
+    let mut builder = SourceMapBuilder::default();
+    builder.set_file(file_path);
+
+    let mut source_id_map: Vec<Option<u32>> = Vec::new();
+    for (idx, src_opt) in in_map.get_sources().enumerate() {
+        let mapped = src_opt.map(|src_name| {
+            let content = in_map.get_source_content(idx as u32);
+            builder.add_source_and_content(src_name, content.unwrap_or(""))
+        });
+        source_id_map.push(mapped);
+    }
+    let mut name_id_map: Vec<u32> = Vec::new();
+    for name in in_map.get_names() {
+        name_id_map.push(builder.add_name(name));
+    }
+
+    let tables = chain_ctx
+        .filter(|ctx| !ctx.chain.is_empty())
+        .map(|ctx| (LineTable::new(ctx.post_edit_code), LineTable::new(ctx.original_bundle), ctx.chain));
+
+    for tok in gen_map.get_tokens() {
+        let dst_line = tok.get_dst_line();
+        let dst_col = tok.get_dst_col();
+        let lookup_pos = match &tables {
+            Some((post_tbl, orig_tbl, chain)) => {
+                let post_byte = post_tbl.line_col_to_byte(tok.get_src_line(), tok.get_src_col());
+                let orig_byte = chain.map_to_original(post_byte);
+                orig_tbl.byte_to_line_col(orig_byte)
+            }
+            None => Utf16LineCol {
+                line: tok.get_src_line(),
+                col: tok.get_src_col(),
+            },
+        };
+
+        if let Some(orig) = in_map.lookup_token(&lookup, lookup_pos.line, lookup_pos.col) {
+            let mapped_src = orig
+                .get_source_id()
+                .and_then(|sid| source_id_map.get(sid as usize).copied().flatten());
+            let mapped_name = orig
+                .get_name_id()
+                .and_then(|nid| name_id_map.get(nid as usize).copied());
+            builder.add_token(
+                dst_line,
+                dst_col,
+                orig.get_src_line(),
+                orig.get_src_col(),
+                mapped_src,
+                mapped_name,
+            );
+        }
+    }
+
+    builder.into_sourcemap().to_json_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloyc_mir::apply_text_edits;
+
+    #[test]
+    fn edit_offset_chain_tracks_deletion_and_inline_replacement() {
+        let orig = "const LIB = 1;\nconst CFG = { v: '1' };\nexport function run() { return CFG.v + '!'; }\n";
+        let lib_end = "const LIB = 1;\n".len();
+        let edit1 = vec![TextEdit::delete(0, lib_end)];
+        let after1 = apply_text_edits(orig, &edit1);
+
+        let mut chain = EditOffsetChain::new();
+        chain.record_pass(orig, &edit1);
+
+        let cfg_v_pos = after1.find("CFG.v").expect("CFG.v present");
+        let edit2 = vec![TextEdit::new(cfg_v_pos, cfg_v_pos + "CFG.v".len(), "'1'")];
+        let after2 = apply_text_edits(&after1, &edit2);
+        chain.record_pass(&after1, &edit2);
+
+        // `export function run` moved up by `lib_end` bytes
+        let run_in_after2 = after2.find("export function run").expect("run present");
+        let run_in_orig = orig.find("export function run").expect("run in orig");
+        assert_eq!(chain.map_to_original(run_in_after2), run_in_orig);
+
+        // Replacement `'1'` maps back to `CFG.v` in `orig`
+        let folded_in_after2 = after2.find("return '1'").expect("folded present") + "return ".len();
+        let cfg_v_in_orig = orig.find("CFG.v").expect("CFG.v in orig");
+        assert_eq!(chain.map_to_original(folded_in_after2), cfg_v_in_orig);
+
+        // Trailing `+ '!'` after inline replacement shifts back accurately to `orig`
+        let bang_in_after2 = after2.find("+ '!'").expect("bang present");
+        let bang_in_orig = orig.find("+ '!'").expect("bang in orig");
+        assert_eq!(chain.map_to_original(bang_in_after2), bang_in_orig);
+    }
+
+    #[test]
+    fn line_table_handles_utf16_columns_accurately() {
+        // U+1F680 is 4 UTF-8 bytes and 2 UTF-16 code units (surrogate pair).
+        let src = "const s = \"\u{1F680}\";\nconst x = 1;\n";
+        let tbl = LineTable::new(src);
+        let semi_byte = src.find(';').expect("semicolon");
+        let pos = tbl.byte_to_line_col(semi_byte);
+        assert_eq!(pos, Utf16LineCol { line: 0, col: 14 });
+        assert_eq!(tbl.line_col_to_byte(pos.line, pos.col), semi_byte);
+
+        let x_byte = src.find("const x").expect("const x");
+        assert_eq!(
+            tbl.byte_to_line_col(x_byte),
+            Utf16LineCol { line: 1, col: 0 }
+        );
+        assert_eq!(tbl.line_col_to_byte(1, 0), x_byte);
+    }
+}

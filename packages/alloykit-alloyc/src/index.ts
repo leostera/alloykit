@@ -51,4 +51,5 @@ export {
   type NativeAlloycStats,
   type NativeCompileOptions,
   type NativeCompileResult,
+  type NativeDiagnostic,
 } from "./native.js";

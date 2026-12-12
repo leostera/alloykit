@@ -16,4 +16,10 @@ alloyc-adapter-schema = { path = "../alloyc-adapter-schema" }
 alloyc-air = { path = "../alloyc-air" }
 alloyc-opt = { path = "../alloyc-opt" }
 clap = { version = "4.6", features = ["derive"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+oxc_sourcemap = "11.0"

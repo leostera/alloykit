@@ -7,8 +7,10 @@ use oxc_ast::ast::Program;
 use provenance::BundleProvenanceIndex;
 use rustc_hash::FxHashSet;
 
-pub use diagnostic::{Diagnostic, DiagnosticKind};
-pub use provenance::{classify_source_path, BundleProvenanceIndex as ProvenanceIndex};
+pub use diagnostic::{Diagnostic, DiagnosticKind, LineCol, SourceLineIndex};
+pub use provenance::{
+    classify_source_path, BundleProvenanceIndex as ProvenanceIndex, ProvenanceError,
+};
 
 /// Output produced by a single post-bundle framework adapter pass.
 #[derive(Debug, Default)]
@@ -28,6 +30,7 @@ pub struct AdapterResult {
 }
 
 /// Shared read-only context passed to every `BundleAdapter`.
+#[derive(Debug)]
 pub struct AdapterContext<'a> {
     pub source: &'a str,
     pub program: &'a Program<'a>,

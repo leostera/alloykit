@@ -56,6 +56,17 @@ export interface NativeCompileOptions {
   readonly binaryPath?: string;
 }
 
+export interface NativeDiagnostic {
+  readonly source: string;
+  readonly kind: "compiled" | "fallback" | "warning" | string;
+  readonly code: string;
+  readonly message: string;
+  readonly span_start?: number;
+  readonly span_end?: number;
+  readonly line?: number;
+  readonly col?: number;
+}
+
 export interface NativeCompileResult {
   readonly code: string;
   readonly map?: SourceMapV3;
@@ -63,6 +74,7 @@ export interface NativeCompileResult {
   readonly transport: "napi" | "cli";
   readonly binaryPath: string;
   readonly stats: NativeAlloycStats;
+  readonly diagnostics?: ReadonlyArray<NativeDiagnostic>;
 }
 
 export interface CompileBundleAutoOptions extends CompileBundleOptions {
@@ -86,7 +98,19 @@ export interface CompileBundleAutoResult {
   readonly transport?: "napi" | "cli";
   readonly binaryPath?: string;
   readonly nativeStats?: NativeAlloycStats;
+  readonly nativeDiagnostics?: ReadonlyArray<NativeDiagnostic>;
   readonly tsResult?: CompileBundleResult;
+}
+
+interface LoadedNapiDiagnostic {
+  source: string;
+  kind: string;
+  code: string;
+  message: string;
+  spanStart?: number;
+  spanEnd?: number;
+  line?: number;
+  col?: number;
 }
 
 interface LoadedNapiAddon {
@@ -123,6 +147,7 @@ interface LoadedNapiAddon {
       constFoldMs: number;
       minifyMs: number;
     };
+    diagnostics?: LoadedNapiDiagnostic[];
   };
 }
 
@@ -345,6 +370,16 @@ export function compileBundleNapi(
 
   const s = raw.stats;
   const map = raw.sourceMap ? (JSON.parse(raw.sourceMap) as SourceMapV3) : undefined;
+  const diagnostics: NativeDiagnostic[] | undefined = raw.diagnostics?.map((d) => ({
+    source: d.source,
+    kind: d.kind,
+    code: d.code,
+    message: d.message,
+    ...(d.spanStart !== undefined ? { span_start: d.spanStart } : {}),
+    ...(d.spanEnd !== undefined ? { span_end: d.spanEnd } : {}),
+    ...(d.line !== undefined ? { line: d.line } : {}),
+    ...(d.col !== undefined ? { col: d.col } : {}),
+  }));
   return {
     code: raw.code,
     ...(map ? { map } : {}),
@@ -370,6 +405,7 @@ export function compileBundleNapi(
       const_fold_ms: s.constFoldMs,
       minify_ms: s.minifyMs,
     },
+    ...(diagnostics ? { diagnostics } : {}),
   };
 }
 
@@ -478,6 +514,7 @@ export async function compileBundleAuto(
       transport: res.transport,
       binaryPath: res.binaryPath,
       nativeStats: res.stats,
+      ...(res.diagnostics ? { nativeDiagnostics: res.diagnostics } : {}),
     };
   }
 
@@ -504,6 +541,7 @@ export async function compileBundleAuto(
           transport: res.transport,
           binaryPath: res.binaryPath,
           nativeStats: res.stats,
+          ...(res.diagnostics ? { nativeDiagnostics: res.diagnostics } : {}),
         };
       } catch {
         // Fall through to TS pipeline if native Rust bails out on an edge case

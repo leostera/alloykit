@@ -9,6 +9,7 @@ use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+#[derive(Debug)]
 pub struct ConstFoldOutput {
     pub edits: Vec<TextEdit>,
     pub compiled_sites: usize,
@@ -393,6 +394,19 @@ impl<'a> Visit<'a> for MutationAndEscapeScan<'a> {
         }
         walk::walk_block_statement(self, block);
         self.scope.pop_to(mark);
+    }
+
+    fn visit_export_named_declaration(
+        &mut self,
+        decl: &oxc_ast::ast::ExportNamedDeclaration<'a>,
+    ) {
+        for spec in &decl.specifiers {
+            let name = spec.local.name().as_str();
+            if self.candidates.contains(name) && !self.scope.is_shadowed(name) {
+                self.container_escaped.insert(name.to_string());
+            }
+        }
+        walk::walk_export_named_declaration(self, decl);
     }
 
     fn visit_assignment_expression(&mut self, it: &oxc_ast::ast::AssignmentExpression<'a>) {
