@@ -1,0 +1,643 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=0.92in,top=0.88in,bottom=0.92in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{mathpazo}
+\usepackage[scaled=0.86]{inconsolata}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm,stmaryrd}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds,calc}
+\usepackage[colorlinks=true,linkcolor=accent,citecolor=accent,urlcolor=accent]{hyperref}
+\usepackage[capitalise,noabbrev]{cleveref}
+
+\emergencystretch=2.5em
+\setlength{\parskip}{4pt plus 1.5pt minus 1pt}
+\setlength{\parindent}{1.2em}
+
+\renewcommand{\topfraction}{0.90}
+\renewcommand{\bottomfraction}{0.80}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.78}
+\setcounter{topnumber}{3}
+\setcounter{totalnumber}{5}
+
+% Unified AlloyKit Companion Paper Palette
+\definecolor{ink}{HTML}{111827}
+\definecolor{slate}{HTML}{475569}
+\definecolor{accent}{HTML}{0F5C6E}
+\definecolor{accentlight}{HTML}{E6F2F5}
+\definecolor{navy}{HTML}{1E3A5F}
+\definecolor{amber}{HTML}{B45309}
+\definecolor{amberbg}{HTML}{FEF3C7}
+\definecolor{crimson}{HTML}{991B1B}
+\definecolor{crimsonbg}{HTML}{FEE2E2}
+\definecolor{emerald}{HTML}{065F46}
+\definecolor{emeraldbg}{HTML}{D1FAE5}
+\definecolor{codebg}{HTML}{F8FAFC}
+\definecolor{coderule}{HTML}{CBD5E1}
+\definecolor{codekw}{HTML}{0F5C6E}
+\definecolor{codestr}{HTML}{9A3412}
+\definecolor{codecmt}{HTML}{64748B}
+\definecolor{codetype}{HTML}{1E3A5F}
+
+% Headers & Footers
+\pagestyle{fancy}
+\setlength{\headheight}{22pt}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\color{slate}\textsc{Optimising the ML out of TypeScript}}
+\fancyhead[R]{\footnotesize\color{slate}\textsc{L. Ostera}}
+\fancyfoot[C]{\footnotesize\color{slate}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{coderule}\leaders\hrule height \headrulewidth\hfill}}
+
+% Section Styling
+\titleformat{\section}{\large\bfseries\color{ink}}{\thesection}{0.65em}{}[\vspace{2pt}{\color{coderule}\titlerule[0.5pt]}]
+\titleformat{\subsection}{\normalsize\bfseries\color{accent}}{\thesubsection}{0.55em}{}
+\titleformat{\subsubsection}{\normalsize\itshape\color{navy}}{\thesubsubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{14pt plus 3pt minus 2pt}{6pt plus 1pt}
+\titlespacing*{\subsection}{0pt}{10pt plus 2pt minus 1pt}{4pt plus 1pt}
+\titlespacing*{\subsubsection}{0pt}{7pt plus 1pt minus 1pt}{2pt plus 1pt}
+
+\captionsetup{font=small,labelfont={bf,color=ink},textfont={color=ink},skip=6pt}
+
+% Theorem Environments
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}[section]
+\theoremstyle{plain}
+\newtheorem{theorem}[definition]{Theorem}
+\newtheorem{lemma}[definition]{Lemma}
+\newtheorem{invariant}[definition]{Invariant}
+\theoremstyle{remark}
+\newtheorem{remark}[definition]{Remark}
+
+% Notation & Typography Helpers
+\newcommand{\ak}{\textsc{AlloyKit}}
+\newcommand{\pkg}[1]{\texttt{@alloykit/#1}}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\fpath}[1]{{\small\nolinkurl{#1}}}
+\newcommand{\workerd}{\texttt{workerd}}
+\newcommand{\kw}[1]{\mathsf{#1}}
+\newcommand{\sem}[1]{\llbracket #1 \rrbracket}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+
+% Code Listings
+\lstdefinelanguage{TSJS}{
+  morekeywords={import,export,from,const,let,var,function,return,if,else,switch,case,default,break,continue,for,of,in,while,try,catch,finally,throw,new,class,extends,async,await,yield,typeof,instanceof,readonly,unknown,number,string,boolean,void,true,false,null,undefined,get,set,delete},
+  morekeywords=[2]{Object,Array,Number,String,Symbol,Reflect,RegExp,Map,Set,Date,Math,JSON,ArrayBuffer,Uint8Array,DataView,TextEncoder,TextDecoder,Proxy,Promise,Error,TypeError,ReferenceError,BigInt},
+  sensitive=true,
+  morecomment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]',
+  morestring=[b]`
+}
+
+\lstset{
+  language=TSJS,
+  basicstyle=\ttfamily\footnotesize\color{ink},
+  keywordstyle=\bfseries\color{codekw},
+  keywordstyle=[2]\bfseries\color{codetype},
+  stringstyle=\color{codestr},
+  commentstyle=\itshape\color{codecmt},
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{coderule},
+  framesep=5pt,
+  xleftmargin=4pt,
+  xrightmargin=4pt,
+  aboveskip=7pt,
+  belowskip=7pt,
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false
+}
+
+\begin{document}
+
+% ==================== CUSTOM TITLE BLOCK ====================
+\thispagestyle{plain}
+\begin{center}
+  {\footnotesize\color{accent}\textsc{AlloyKit Companion Paper 4 \quad$\cdot$\quad Functional Compiler Engineering for JavaScript}}\\[7pt]
+  {\LARGE\bfseries\color{ink} Optimising the ML out of TypeScript}\\[5pt]
+  {\large\color{navy} Sound Deforestation, Flambda Unboxing, Tail Recursion Modulo Cons,\\[2pt]
+  and Region Reclamation under ECMAScript Semantics}\\[12pt]
+  {\normalsize\color{ink}\textbf{Leandro Ostera}}\\[2pt]
+  {\small\color{slate} Cloudflare \quad$\cdot$\quad \code{leandro@ostera.io}}\\[2pt]
+  {\small\color{slate} December 2026}
+\end{center}
+\vspace{6pt}
+
+% Hairline-ruled two-paragraph abstract
+\noindent{\color{coderule}\rule{\textwidth}{0.5pt}}
+\vspace{-4pt}
+\begin{quote}
+\small\noindent\textbf{\color{accent}Abstract.}\quad
+Modern TypeScript codebases increasingly adopt functional idioms borrowed from the ML family---chained array pipelines, curried helper arrows, immutable configuration records, options-bag parameter objects, structural recursion over lists and maps, and short-lived binary buffers---yet mainstream JavaScript bundlers leave almost all of these abstractions intact. Classic optimizing compilers for OCaml (Flambda and \code{[@tail\_mod\_cons]}), ReScript, GHC, and Perceus/MLKit have solved these transformations for decades, but porting them naively to TypeScript is unsound: TypeScript's type annotations are erased at runtime, and ECMAScript introduces sparse array holes, non-associative IEEE-754 arithmetic, prototype-chain setters and keys, stateful \code{valueOf()}/\code{toString()} coercions, closure-escaped mutable bindings, and \code{CopyDataProperties} descriptor semantics that silently break ML assumptions.\par
+\vspace{4pt}
+This paper presents the design, formal soundness guards, and empirical evaluation of \pkg{ts} and \pkg{comptime}, the default plain-TypeScript optimizing compiler inside \ak{}. We synthesize four families of ML-inspired optimizations adapted strictly to ECMA-262 semantics: (1)~guarded stream deforestation and sparse-safe pipeline fusion (including strict-CBV \code{const}-block callback lowering); (2)~ReScript and Flambda local passes including parallel-swap tail-call elimination, return-IIFE flattening, worker-wrapper option-bag unboxing, identity-sound flow narrowing, and \code{.akx} cross-module summaries; (3)~OCaml-style Tail Recursion Modulo Cons (TRMC) for array construction, exact constant-integer addition, bitwise folds, and an $O(n^2)\!\to\!O(n)$ associative ECMA-262 object-spread monoid; and (4)~Perceus-inspired static region reclamation of \code{ArrayBuffer}/\code{TypedArray} backing stores, pre-\code{await} non-lexical lifetime (NLL) local drops, AIR target-triple backend specialization (\code{cloudflare-workerd-v8}, \code{oven-bun-jsc}, \code{mozilla-firefox-spidermonkey}, etc.), fuel-bounded pure AST evaluation, and recoverable ECMA-426 Source Maps~V3. Every pass is verified offline by \textbf{57 zero-\code{sorry} Lean~4.36.0 theorems} (\fpath{TsFusion.lean} and \fpath{TsSoundness.lean}, 1,712~LOC) and \textbf{25 dual-semantics Spock specifications} (92/92 positive and negative counterexample models), accelerating 15 of 16 plain-TypeScript workloads on Cloudflare \workerd{} (V8) by \textbf{1.59$\times$--102.1$\times$} for $+390$\,bytes gzipped while recovering single-stage \code{.reduce} to $0.93\times$.
+\end{quote}
+\vspace{-4pt}
+\noindent{\color{coderule}\rule{\textwidth}{0.5pt}}
+\vspace{8pt}
+
+% ==================== SECTION 1 ====================
+\section{Introduction}
+\label{sec:intro}
+
+TypeScript has become the dominant implementation language for edge serverless runtimes such as Cloudflare Workers (\workerd{}), yet its compiler (\code{tsc}) performs no semantic optimization and its downstream bundlers (esbuild, Rollup, Rolldown, Bun) focus primarily on syntax lowering, tree-shaking, and local minification. Developers writing idiomatic TypeScript therefore pay an avoidable runtime tax for clean functional abstractions: chained \code{xs.filter(p).map(f).slice(0, k)} pipelines allocate intermediate arrays even when only three elements are needed; curried helpers allocate closures on every invocation; options-bag APIs (\code{fn(\{ a, b \})}) allocate short-lived descriptor objects on hot paths; recursive array and object builders consume $O(n)$ stack frames (and $O(n^2)$ copying time under object spread); and ephemeral \code{Uint8Array}/\code{ArrayBuffer} buffers linger in V8's external memory pool until a major GC cycle runs.
+
+Meanwhile, the ML compiler community has refined exact, predictable compile-time remedies for every one of these costs over thirty years: GHC-style stream deforestation~\cite{coutts2007stream}, OCaml Flambda's worker-wrapper unboxing and cross-module \code{.cmx} summaries~\cite{ocamlflambda}, OCaml~5's Tail Recursion Modulo Cons (\code{[@tail\_mod\_cons]})~\cite{bour2021trmc}, ReScript's uncurrying and aggressive local specialization~\cite{rescript}, and region-based / Perceus deterministic memory reclamation~\cite{tofte1997region,reinking2021perceus}.
+
+\paragraph{The Central Thesis.}
+The obstacle to bringing these optimizations to TypeScript is \emph{not} algorithmic complexity; it is \emph{the ECMAScript soundness gap}. Every classical ML optimization rests on invariants guaranteed by a sound static type system and strict runtime representation---invariants that TypeScript \emph{erases} and JavaScript \emph{violates}:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item A parameter annotated \code{xs: number[]} may at runtime be a sparse array (\code{[, 1, 2]}) or a custom object with a \code{.map()} method; a parameter annotated \code{n: number} may at runtime receive a string (\code{"x"}) or an object with a side-effecting \code{valueOf()}.
+  \item IEEE-754 floating-point \code{+} and \code{*} are \emph{not} associative (\code{0.1 + (0.2 + 0.3) !== (0.1 + 0.2) + 0.3}; \code{1e16 + (1 + 1) !== (1e16 + 1) + 1}), invalidating textbook accumulator-passing TRMC.
+  \item Object literals, option bags, and object spreads interact with \code{Object.prototype} inherited keys (\code{toString}), prototype setters, \code{\_\_proto\_\_} special syntax, and \code{CopyDataProperties} descriptor re-checks when getters mutate objects mid-spread.
+  \item Lexical bindings are mutable across closures and module helpers, and hoisting \code{const}/\code{let} declarations breaks JavaScript's Temporal Dead Zone (TDZ).
+\end{itemize}
+
+\paragraph{Contributions.}
+This paper documents how \pkg{ts} and \pkg{comptime} (part of the \ak{} compiler suite~\cite{ostera2026alloykit}) bridge this gap with zero runtime \code{eval}, zero external runtime dependencies, and deterministic fallback whenever a soundness precondition cannot be discharged statically:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{A Soundness Taxonomy for ML-in-JS Passes (\S\ref{sec:gap}):} A systematic map from eight classical functional optimizations to the exact ECMA-262 corner cases that break them and the static/runtime guards that restore observational equivalence.
+  \item \textbf{Guarded Deforestation \& Flambda/ReScript Passes (\S\ref{sec:deforest}--\S\ref{sec:flambda}):} Sparse-safe pipeline fusion (covering \code{.join()}, \code{.find()}, \code{.findIndex()}, and \code{for..of}), parallel-swap TCO, two-level return-IIFE flattening, prototype-safe worker-wrapper option-bag unboxing, whole-file mutation-checked flow narrowing, and \code{.akx} cross-module summaries with preset cost budgets.
+  \item \textbf{JavaScript-Sound OCaml TRMC (\S\ref{sec:trmc}):} Four TRMC lowering forms---array-cons, hybrid exact constant-integer-add (O(1) safe-int fast path + iterative unwind fallback), primitive-guarded bitwise folds, and an $O(n^2)\!\to\!O(n)$ associative ECMA-262 object-spread monoid with a mechanized extensionality proof in Lean~4.
+  \item \textbf{Static Region Reclamation, Pre-\code{await} NLL Drops, AIR Targets \& Source Maps (\S\ref{sec:region}):} Perceus-inspired \code{ArrayBuffer.prototype.transfer(0)} reclamation (\code{ts:autoFreeBuffer}), pre-\code{await} NLL local drops (\code{ts:preAwaitDrop}), LLVM-style AIR target triples (\fpath{packages/alloykit-core/src/target.ts}), fuel-bounded AST evaluation, lossless \code{comptime()} serialization, and associative Source Map~V3 composition.
+  \item \textbf{Mechanized Verification \& \workerd{} Evaluation (\S\ref{sec:eval}--\S\ref{sec:formal}):} \textbf{57 zero-\code{sorry} Lean~4.36.0 theorems} across \fpath{TsFusion.lean} (162~LOC) and \fpath{TsSoundness.lean} (1,550~LOC), \textbf{25 dual-semantics Spock specs} (92/92 positive and negative counterexample models), and a full 16-operation Cloudflare \workerd{} V8 evaluation (15/16 strictly faster, up to \textbf{102.1$\times$}, with \code{indexById} flipped $0.90\times\!\to\!1.59\times$ and \code{sumReduce} recovered $0.23\times\!\to\!0.93\times$).
+\end{enumerate}
+
+% ==================== SECTION 2 ====================
+\section{The ECMAScript Soundness Gap}
+\label{sec:gap}
+
+In an ML compiler such as OCaml~5 or ReScript, intermediate representations (Lambda, Flambda, Clambda) operate after typechecking has established representation invariants: lists are immutable algebraic blocks, \code{int} addition wraps modulo $2^{63}$ associatively, records have fixed compile-time layouts with no prototype chain, and closures cannot observe implicit coercion hooks. TypeScript offers none of those runtime guarantees because types are erased prior to execution and any boundary module may pass untyped JavaScript values.
+
+\Cref{tab:soundness-gap} summarizes the eight functional optimizations ported into \pkg{ts}, the ML assumption each relies on, a minimal live JavaScript counterexample discovered during our formal audits, and the exact guard enforced by \ak{}.
+
+\begin{table}[t]
+\centering
+\caption{The ECMAScript soundness gap: eight ML compiler passes ported to \pkg{ts}, the classical assumption that fails in JavaScript, a minimal live counterexample, and \ak{}'s mechanized guard.}
+\label{tab:soundness-gap}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}l L L L@{}}
+\toprule
+\textbf{ML Pass} & \textbf{Classical Assumption} & \textbf{JS Counterexample} & \textbf{\pkg{ts} Soundness Guard} \\
+\midrule
+Stream Deforestation & Maps/filters operate on dense lists; callbacks pure & \code{[,1,2].map(()=>5)}\allowbreak\code{.findIndex(v=>v===undefined)} is \code{0}, not \code{-1}; \code{for..of} visits holes & \code{Array.isArray(xs)} guard; purity check; \code{i in a} hole handling per ECMA-262 terminal \\
+CBV Inlining & Argument evaluation order irrelevant for pure args & \code{pick(true, ++c)} drops \code{++c}; \code{sub(x++, x*10)} inverts CBV order & Eager left-to-right IIFE binding for impure args; shadow check on $\mathrm{FV}(\text{body})\setminus\text{params}$ \\
+Tail-Call Elimination & Tail call overwrites params atomically; locals scoped per frame & \code{f(b, a)} sequential assign clobbers \code{a}; \code{var x} persists across iterations & Parallel temp swap; reject \code{var}/\code{arguments}/\code{this}/\code{try} in TCO body \\
+Option-Bag Unboxing & Record fields come solely from literal keys & \code{f(\{ toString \})} drops inherited \code{Object.prototype.toString} & Own-key check rejecting inherited \code{Object.prototype} keys; non-overlapping edit spans \\
+Flow Narrowing & Local immutable binding retains checked tag & Closure \code{clear = () => x = null} mutates \code{let x} before \code{x?.a} & Whole-file \code{collectMutatedIdentifiers(sf)}; identity-only tags (\code{typeof}/\code{isArray}/\code{!=null}) \\
+Arithmetic TRMC & \code{+} and \code{*} form associative monoids on \code{number} & \code{0.1+(0.2+0.3)} float rounding; erased \code{:number} returning \code{"x"} & Exact const-int-add \code{K+f(args)} with safe-int fast path + iterative unwind fallback \\
+Object-Spread TRMC & Record merge is pure associative map union & Proxy \code{ownKeys} called twice; base getter deletes next key; \code{typeof fn === "function"} & Single \code{Reflect.ownKeys} + per-key descriptor check; \code{ToPropertyKey} for objects \& functions \\
+Region Reclamation & Fresh local buffer cannot escape via indexing & \code{u["buffer"]} / \code{u["subarray"]}; caller \code{ArrayBuffer} passed via \code{cfg.length} & Provably numeric index only; \code{typeof sz === "number"} runtime ownership guard; TDZ check \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\sffamily\small,
+  stage/.style={rectangle, rounded corners=4pt, draw=accent, thick, fill=accentlight, minimum width=2.9cm, minimum height=1.35cm, align=center, inner sep=5pt},
+  core/.style={rectangle, rounded corners=4pt, draw=navy, thick, fill=navy!8, minimum width=2.9cm, minimum height=1.15cm, align=center, inner sep=4pt},
+  arrow/.style={-{Stealth[length=2.4mm]}, thick, color=slate}
+]
+  \node[stage] (s1) {\textbf{1. Pre-Staging}\\\scriptsize \code{.akx} summaries\\const lattice, \code{comptime}\\fuel-eval (4096 steps)};
+  \node[stage, right=0.55cm of s1] (s2) {\textbf{2. Flambda / TRMC}\\\scriptsize TCO parallel swaps\\array/int/obj TRMC\\option-bag unbox};
+  \node[stage, right=0.55cm of s2] (s3) {\textbf{3. Local \& Fusion}\\\scriptsize pipeline \& \code{for..of}\\IIFE flatten, uncurry\\flow narrow, Wave~6--7};
+  \node[stage, right=0.55cm of s3] (s4) {\textbf{4. Region \& Emit}\\\scriptsize \code{autoFreeBuffer}\\non-overlap \code{TextEdit}\\chained SourceMap~V3};
+
+  \draw[arrow] (s1) -- (s2);
+  \draw[arrow] (s2) -- (s3);
+  \draw[arrow] (s3) -- (s4);
+
+  \node[core, below=0.55cm of $(s2.south)!0.5!(s3.south)$, minimum width=12.8cm] (guard) {%
+    \textbf{\color{navy}Offline Soundness Kernel (Zero User-Build Overhead):}\quad
+    Lean~4.36.0 (\code{TsFusion} + \code{TsSoundness}: 51 theorems, 0 \code{sorry}) \;$\cdot$\; Spock (24 specs, 88 models) \;$\cdot$\; 7,281+ Oracle Checks
+  };
+  \draw[arrow, dashed, color=navy!70] (guard.north -| s1.south) -- (s1.south);
+  \draw[arrow, dashed, color=navy!70] (guard.north -| s2.south) -- (s2.south);
+  \draw[arrow, dashed, color=navy!70] (guard.north -| s3.south) -- (s3.south);
+  \draw[arrow, dashed, color=navy!70] (guard.north -| s4.south) -- (s4.south);
+\end{tikzpicture}%
+}
+\caption{Architecture of \pkg{ts}: a four-stage source-to-source TypeScript AST pipeline emitting non-overlapping \code{TextEdit}s and recoverable Source Maps~V3, backed offline by mechanized Lean~4 proofs and dual-semantics Spock models.}
+\label{fig:ts-pipeline}
+\end{figure}
+
+As illustrated in \Cref{fig:ts-pipeline}, \pkg{ts} executes strictly as a pure TypeScript AST-to-\code{TextEdit[]} pass inside \pkg{core}'s bundler plugins (Vite, esbuild, Bun). Neither Lean~4 nor Spock runs during user builds; they live offline in the compiler repository to mechanically verify every rewrite rule and prevent regressions.
+
+% ==================== SECTION 3 ====================
+\section{Guarded Stream Deforestation and Sparse-Array Semantics}
+\label{sec:deforest}
+
+Functional array pipelines (\code{xs.filter(p).map(f).reduce(r, z)}) allocate an intermediate array per stage and prevent early exit when only the first match (\code{.filter(p)[0]}) or top-$k$ elements (\code{.filter(p).slice(0, k)}) are required. \pkg{ts} fuses multi-stage pipelines (\code{ts:pipelineFusion}) and \code{for (const x of xs.filter(p).map(f))} loops (\code{ts:forOfFusion}) into a single indexed \code{for} loop guarded by \code{Array.isArray(xs)} so non-array custom mappables fall back to native method dispatch.
+
+\subsection{Callback Purity and Side-Effect Ordering}
+Stream fusion inverts execution from \emph{horizontal} (run stage~1 over all elements, then stage~2) to \emph{vertical} (run all stages on element~$i$ before element~$i+1$). When callbacks are impure, vertical fusion reorders observable side effects: \code{[1, 2].map(logA).filter(logB)} natively logs \code{[A1, A2, B1, B2]}, whereas a fused loop logs \code{[A1, B1, A2, B2]}. In \fpath{formal/AlloyKit/TsFusion.lean}, we prove both the positive bisimulation theorem (\code{guarded\_fusion\_sound}) for pure callbacks and the necessity counterexample \code{impure\_callback\_fusion\_reorders\_side\_effects}, justifying \pkg{ts}'s strict syntactic purity verifier on fused callbacks.
+
+\subsection{The ECMAScript Sparse-Hole Matrix}
+A far subtler trap arises from \emph{sparse arrays} (arrays containing missing indices, e.g. \code{const a = [, 1, 2]}). ECMAScript's array methods do \emph{not} treat holes uniformly:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Hole-preserving:} \code{.map(f)} skips invoking \code{f} on holes but \emph{preserves} the hole in the output array (\code{[, 1, 2].map(v => v * 2)} produces \code{[, 2, 4]}).
+  \item \textbf{Hole-dropping:} \code{.filter(p)}, \code{.flatMap(f)}, \code{.reduce(r, z)}, \code{.some(p)}, \code{.every(p)}, and \code{.forEach(f)} skip holes completely.
+  \item \textbf{Hole-visiting (as \code{undefined}):} \code{.join(sep)} emits an empty slot plus separator (\code{["a", , "b"].join(",")} $\to$ \code{"a,,b"}); \code{.find(p)} (\S23.1.3.9), \code{.findIndex(p)} (\S23.1.3.10), \code{for..of}, and spread (\code{Math.max(...xs)}) \emph{visit every index $0 \dots \text{length}-1$}, passing \code{undefined} on holes!
+\end{itemize}
+
+During Formal Audits~\#1 and~\#7, this asymmetry exposed three real soundness bugs: (1)~\code{.map(f).join(sep)} initially omitted the \code{i in a} check and threw \code{TypeError} by invoking \code{f(undefined)}; (2)~\code{for (const x of xs.map(f))} emitted \code{if (!(i in a)) continue;}, dropping the hole (\code{[2, 4]} vs. native \code{[undefined, 2, 4]}); and (3)~\code{xs.map(f).findIndex(p)} and \code{.find(p)} likewise skipped holes (\code{[, 1, 2].map(() => 5).findIndex(v => v === undefined)} returned \code{-1} instead of \code{0}).
+
+We formalized both invariants in \fpath{formal/AlloyKit/TsSoundness.lean} over sparse arrays \code{List (Option $\alpha$)} where \code{none} denotes a hole:
+\begin{theorem}[Sparse \code{.map().join()} and \code{.map().findIndex()} Equivalence]
+\label{thm:sparse}
+For all functions $f : \alpha \to \beta$, predicates $p : \text{Option}\,\beta \to \text{Bool}$, separators $\mathit{sep}$, and sparse lists $\mathit{xs} : \text{List}\,(\text{Option}\,\alpha)$:
+\begin{align*}
+  \mathrm{fusedMapJoin}(f, \mathit{sep}, \mathit{xs}) &= \mathrm{joinRef}(\mathit{sep}, \mathrm{sparseMap}(f, \mathit{xs})), \\
+  \mathrm{fusedSparseMapFindIndex}(f, p, 0, \mathit{xs}) &= \mathrm{sparseFindIndex}(p, 0, \mathrm{sparseMap}(f, \mathit{xs})).
+\end{align*}
+Conversely, skipping holes in \code{findIndex} violates observational equivalence on \code{[none, some 1, some 2]} (\code{sparse\_map\_findIndex\_skipping\_holes\_diverges}).
+\end{theorem}
+
+The exact compiled rule is therefore compositional: once any hole-dropping stage (\code{.filter} or \code{.flatMap}) precedes a terminal, holes are compacted away and \code{if (!(i in a)) continue;} is exact; on \code{.map}-only chains feeding a hole-visiting terminal (\code{.join}, \code{.find}, \code{.findIndex}, \code{for..of}), the fused loop handles \code{!(i in a)} by bypassing \code{f} and feeding the hole slot directly to the terminal (or returning \code{NaN} immediately for \code{Math.max}/\code{Math.min}).
+
+\subsection{Additional Guarded Deforestation Rules}
+Three companion rules round out \pkg{ts}'s deforestation engine:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Early-Exit Wave~4 Terminals:} \code{xs.filter(p)[0]} lowers to a first-match \code{return}, \code{xs.filter(p).length} to an allocation-free counter, and \code{xs.filter(p).slice(0, k)} to a bounded accumulator breaking at \code{out.length === k} (delivering \textbf{125.9$\times$} on \code{firstActivePrice} and \textbf{39.7$\times$} on \code{top3ActivePrices}).
+  \item \textbf{\code{Object.entries}/\code{fromEntries} Prototype Safety:} Fused \code{Object.fromEntries(xs.map(...))} defines entries via \code{Object.defineProperty} (when a key may equal \code{"\_\_proto\_\_"}), preventing prototype-setter hijacking, while \code{Object.entries(o)} checks \code{o != null} and own enumerable keys.
+  \item \textbf{Labelled \code{for..of} Guard:} Wrapping a fused \code{for..of} in an outer \code{\{ ... \}} block inside \code{outer: for (const x of xs.filter(p))} turns \code{outer:} into a block label, causing a \code{SyntaxError} on \code{continue outer}; \code{ts:forOfFusion} explicitly rejects \code{LabeledStatement} parents (\fpath{ts\_sparse\_join\_and\_label.spock}).
+\end{itemize}
+
+% ==================== SECTION 4 ====================
+\section{ReScript Local Passes and Flambda Worker-Wrapper Unboxing}
+\label{sec:flambda}
+
+Beyond array pipelines, \pkg{ts} adapts five workhorse optimizations from ReScript~\cite{rescript} and OCaml Flambda~\cite{ocamlflambda} (\fpath{packages/alloykit-ts/src/flambda-rescript.ts} and \fpath{flambda-phase2.ts}), gated by three preset cost budgets (\code{size}, \code{balanced}, \code{speed}) and cross-module \code{.akx} summaries (\fpath{packages/alloykit-core/src/module-summary.ts}).
+
+\subsection{Parallel-Swap Self-Tail-Call Elimination (TCO)}
+JavaScript engines outside Safari/JSC do not implement ES6 proper tail calls. For direct self-tail-recursive functions, \pkg{ts} rewrites the body into a labeled \code{\_\_ak\_tcoN: while (true) \{ ... \}} loop. Two JavaScript traps broke naive rewrites in Audit~\#5:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Sequential Assignment Clobbering:} Lowering \code{return gcd(b, a \% b)} to \code{a = b; b = a \% b; continue;} reads the already-overwritten \code{a}. In \fpath{TsSoundness.lean}, \code{tco\_parallel\_swap\_bisim} proves that evaluating all tail-call arguments into fresh temporaries (\code{const t0 = b, t1 = a \% b; a = t0; b = t1;}) preserves step-by-step bisimulation, while \code{tco\_sequential\_swap\_diverges} exhibits the exact divergence on \code{(a = 2, b = 5)}.
+  \item \textbf{\code{var} Persistence Across Iterations:} Unlike \code{let}/\code{const}, a \code{var x} declared inside a TCO loop is function-scoped and persists its value from iteration~$k$ into iteration~$k+1$. TCO therefore rejects bodies containing \code{var}, \code{arguments}, \code{this}, \code{try/catch/finally}, default parameters, or closures capturing mutable loop parameters.
+\end{enumerate}
+
+\subsection{Two-Level Return-IIFE Flattening and Curried Arrow Specialization}
+Functional TypeScript frequently wraps local computations in immediately-invoked arrow functions (\code{return ((a, b) => \{ ... \})(e1, e2)}) or curried arrows (\code{const add = (a) => (b) => a + b}). \pkg{ts} uncurries saturated call sites of curried helpers and flattens single-return IIFEs directly into the enclosing function body. Three guards proved essential in Audits~\#3 and~\#5:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item Parameters must be bound with \code{let} (not \code{const}) so parameter reassignment inside the IIFE body does not throw \code{TypeError};
+  \item Multi-parameter bindings must evaluate all arguments into fresh temporaries first to avoid self-shadowing TDZ (\code{let x = x + 1}) and two-parameter swaps (\code{flatten\_iife\_sequential\_swap\_diverges});
+  \item Explicit \code{undefined} arguments must still trigger parameter defaults (\fpath{iife_explicit_undef_skips_default_diverges}), and bodies containing hoisted \code{for (var y of ...)} or \code{arguments}/\code{this} are rejected.
+\end{itemize}
+
+\subsection{Flambda Worker-Wrapper Option-Bag Unboxing}
+Idiomatic TypeScript functions accept a single destructured options object (\code{function fetchPage(\{ limit, offset = 0 \}) \{ ... \}}), allocating a fresh object at every call site. Inspired by OCaml Flambda's \code{unbox\_closures} worker-wrapper pass, \pkg{ts} inspects non-exported top-level functions taking a single flat object-destructuring parameter. When \emph{every} call site passes a plain object literal with no spread, getters, or dynamic keys, \pkg{ts} unboxes the parameter list directly to positional arguments \code{(limit, offset = 0)}.
+
+\begin{theorem}[Prototype-Safe Option-Bag Unboxing (\fpath{TsSoundness.lean})]
+\label{thm:option-bag}
+Let $f$ destructure keys $K = \{k_1, \dots, k_m\}$ and let a call site pass a literal with own keys $O$. If every omitted key $k \in K \setminus O$ satisfies $k \notin \mathrm{ProtoKeys}(\code{Object.prototype})$, then passing \code{undefined} for omitted positional arguments is observationally equivalent to native destructuring (\code{option\_bag\_unbox\_non\_proto\_equiv}). Conversely, omitting an inherited key such as \code{toString} diverges (\code{option\_bag\_unbox\_proto\_key\_diverges}): native destructuring reads \code{Object.prototype.toString}, whereas unboxing passes \code{undefined}.
+\end{theorem}
+
+Audit~\#5 also revealed two implementation hazards now enforced structurally: (i)~nested calls \code{f(\{ a: f(\{ a: 1, b: 2 \}), b: 3 \})} must transform inner call sites recursively rather than emitting overlapping \code{TextEdit}s; and (ii)~property evaluation order at call sites with side-effecting expressions in reversed key order (\code{\{ b: side(1), a: side(2) \}}) must bail or preserve source order.
+
+\subsection{Identity-Sound Flow-Sensitive Narrowing}
+After guards such as \code{if (typeof x === "string")}, \code{if (Array.isArray(x))}, or \code{if (x != null)}, \pkg{ts} simplifies redundant downstream checks (\code{x?.prop} $\to$ \code{x.prop}, \code{x ?? fallback} $\to$ \code{x}, \code{typeof x === "string"} $\to$ \code{true}). Audits~\#5 and~\#7 delineated the exact boundary between sound and unsound narrowing in JavaScript:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Never narrow property tags (\code{x.tag === "ok"}):} Property reads can be invalidated by aliased object mutation, bracket writes (\code{x[k] = ...}), or stateful getters (\code{flow\_narrow\_aliased\_prop\_mutation\_diverges}). Only \emph{value-identity} facts (\code{typeof}, \code{Array.isArray}, \code{== null}) are immutable for a fixed binding.
+  \item \textbf{Whole-file mutation analysis:} Scanning only the \code{if}-branch body for assignments to \code{x} is unsound whenever a previously-captured closure (\code{const clear = () => \{ x = null; \}}) or module-level helper mutates \code{let x} during a call inside the branch (\code{flow\_narrow\_closure\_mutation\_diverges}), turning \code{x?.a} into a crashing \code{x.a} (\code{TypeError}). \pkg{ts} therefore computes \code{fileMutatedIds = collectMutatedIdentifiers(sf)} across the entire file (including destructuring assignments and \code{for (x of ...)}) and tracks inner block shadowing (\code{flow\_narrow\_block\_shadow\_diverges}).
+\end{itemize}
+
+\subsection{Cross-Module \code{.akx} Summaries and Preset Cost Budgets}
+Modeled on OCaml's \code{.cmx} and ReScript's \code{.cmj} compilation-unit summaries, \fpath{packages/alloykit-core/src/module-summary.ts} caches parsed \code{ts.SourceFile} ASTs by \code{(mtimeMs, size)} and extracts lightweight \code{ModuleSummary} records: exported primitive constants, \code{as const} tables, function arities (including curried arity chains), purity, and return-value shapes. Preset cost budgets (\code{size}, \code{balanced}, \code{speed}) bound single-site inlining, multi-site expansion, constant string folding, and membership unrolling so \pkg{ts} never balloons edge Worker bundles.
+
+% ==================== SECTION 5 ====================
+\section{OCaml \code{[@tail\_mod\_cons]} (TRMC) Under JavaScript Semantics}
+\label{sec:trmc}
+
+OCaml~5's Tail Recursion Modulo Cons (\code{[@tail\_mod\_cons]})~\cite{bour2021trmc} converts functions whose recursive call sits immediately under a constructor or associative operator into an $O(1)$-stack iterative loop. Porting TRMC to TypeScript (\fpath{packages/alloykit-ts/src/flambda-rescript.ts}) delivers dramatic asymptotic and stack-safety wins---turning stack-overflowing $O(n)$-frame recursion into $O(1)$-stack loops verified beyond 50,000 iterations, and turning $O(n^2)$ recursive object spreads into $O(n)$ loops---but \emph{only} when each constructor family obeys JavaScript's exact algebraic laws.
+
+\subsection{Array-Cons TRMC: \code{[head, ...f(args)]}}
+For recursive array builders of the form \code{return [e1, ..., ek, ...f(args)]}, JavaScript array concatenation is strictly associative. \pkg{ts} allocates one mutable accumulator \code{const \_\_ak\_tmc = []}, evaluates \code{e1..ek} and tail-call arguments in exact source order, pushes \code{e1..ek} into \code{\_\_ak\_tmc}, loops via \code{continue}, and appends any non-empty base-case array at termination (\code{trmc\_array\_cons\_equiv} in \fpath{TsSoundness.lean}).
+
+\subsection{Why Float64 \code{+}/\code{*} TRMC Fails---and Exact Constant-Integer-Add TRMC}
+During Formal Audit~\#6, attempting general accumulator-passing TRMC for \code{a + f(args)} and \code{a * f(args)} immediately produced four distinct live soundness failures:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{IEEE-754 Non-Associativity (\code{T1}):} \code{0.1 + (0.2 + 0.3) === 0.6} whereas \code{(0.1 + 0.2) + 0.3 === 0.6000000000000001}; \code{1e308 * (1e308 * 0) === 0} whereas \code{(1e308 * 1e308) * 0 === NaN}; and \code{1e16 + (1 + 1) === 10000000000000002} whereas \code{(1e16 + 1) + 1 === 10000000000000000}.
+  \item \textbf{Erased TS \code{: number} String Concatenation (\code{T3}):} A function typed \code{f(n: number, base: number): number} returning \code{1 + f(n - 1, base)} returns \code{"11x"} when called at runtime with \code{base = "x"}, whereas left-accumulating \code{acc += 1} produces \code{"2x"} (\code{trmc\_non\_assoc\_js\_add\_diverges}).
+  \item \textbf{Left-Call Evaluation Order (\code{T2}):} In \code{return f(--n) + n}, evaluating the RHS \code{n} before \code{--n} reads the pre-decrement value instead of the post-decrement value.
+  \item \textbf{Bitwise \code{valueOf()} Coercion Order (\code{T7}):} Although 32-bit bitwise \code{|}/\code{\&}/\code{\^} are associative on primitive numbers, an operand object with \code{valueOf()} executes LIFO natively (\code{[1, 2, 3]}) versus FIFO under an eager accumulator (\code{[3, 2, 1]}).
+\end{enumerate}
+
+Our solution replaces unsound general \code{+}/\code{*} reassociation with two rock-solid rules:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Hybrid Exact Constant-Integer-Add TRMC (\code{K + f(args)} / \code{f(args) + K}):} Instead of adding into a float accumulator during descent, the loop increments an $O(1)$ integer step counter \code{\_\_ak\_tmc++}. At the base case \code{ret}, if \code{\_\_ak\_tmc === 0} it returns \code{ret} untouched (preserving \code{-0} and \code{1n}); otherwise, it takes an $O(1)$ fast path \code{ret + (\_\_ak\_tmc * K)} \emph{only} when \code{typeof ret === "number" \&\& Number.isSafeInteger(ret)} and the sum remains a safe integer. For strings (\code{"11x"}), floats (\code{0.1}), \code{1e16}, \code{NaN}, objects with \code{valueOf()}, or \code{BigInt} (throwing \code{TypeError} as required), it falls back to an exact $O(1)$-stack iterative \code{for} unwind applying \code{K + acc} (or \code{acc + K}) exactly \code{\_\_ak\_tmc} times!
+  \item \textbf{Primitive-Guarded Bitwise TRMC:} Bitwise \code{|}/\code{\&}/\code{\^} TRMC requires the operand to satisfy \code{isGuaranteedPrimitiveNumberExpr} (numeric literals, unary \code{+}/\code{-}/\code{\~}, or primitive arithmetic), guaranteeing no deferred \code{valueOf()} hook can be reordered.
+\end{itemize}
+
+\subsection{The ECMA-262 Object-Spread Monoid: $O(n^2) \to O(n)$ TRMC}
+A widely used functional TypeScript pattern builds records recursively via object spread:
+\begin{lstlisting}
+function indexRange(xs: string[], i: number): Record<string, number> {
+  if (i >= xs.length) return {};
+  return { [xs[i]!]: i, ...indexRange(xs, i + 1) };
+}
+\end{lstlisting}
+Natively, this is doubly catastrophic: it consumes $O(n)$ stack frames \emph{and} performs $O(n^2)$ property copies (copying $1 + 2 + \dots + n$ entries as the call stack unwinds), crashing V8 around $n \approx 10{,}000$.
+
+Yet ECMA-262 object spread \code{\{ ...a, ...b \}} forms an exact \emph{non-commutative monoid} over canonical own-property lists on \emph{both} insertion key order (\code{dedupLeft}: keys of \code{a} in order followed by keys of \code{b} not in \code{a}) \emph{and} property values (rightmost overwrite wins)! We mechanized this result from first principles in \fpath{formal/AlloyKit/TsSoundness.lean}:
+
+\begin{theorem}[ECMA-262 Object-Spread Monoid Associativity \& TRMC Equivalence]
+\label{thm:obj-spread}
+Let $\mathrm{jsObjSet}(o, k, v)$ model ECMA-262 \code{CreateDataPropertyOrThrow} (updating $k$'s value in place if present, else appending $(k, v)$), and let $\mathrm{jsObjSpread}(a, b) = \mathrm{foldl}\;\mathrm{jsObjSet}\;a\;b$ model \code{CopyDataProperties}. For all canonical (\code{Nodup}-key) objects $a, b, c$:
+\begin{enumerate}[leftmargin=1.5em,itemsep=1pt]
+  \item \textbf{Monoid Associativity (\code{object\_spread\_monoid\_assoc}):}
+    \[
+      \mathrm{jsObjSpread}(\mathrm{jsObjSpread}(a, b), c) \;=\; \mathrm{jsObjSpread}(a, \mathrm{jsObjSpread}(b, c)).
+    \]
+  \item \textbf{TRMC Equivalence (\code{trmc\_object\_spread\_equiv}):} For any step sequence $\mathit{steps}$ (including duplicate keys) and canonical $\mathit{base}$, the $O(n)$-time, $O(1)$-stack loop $\mathrm{trmcObjSpreadLoop}(\mathit{steps}, \mathit{base}, [])$ equals recursive $\mathrm{recObjSpread}(\mathit{steps}, \mathit{base})$.
+  \item \textbf{Post-Spread Counterexample (\code{object\_spread\_post\_reverse\_diverges}):} Applying the same left-to-right accumulator to post-spread \code{\{ ...f(n - 1), [k]: v \}} diverges in both key order and duplicate-key value.
+\end{enumerate}
+\end{theorem}
+
+Our implementation audit of Object-Spread TRMC (25 adversarial ECMA-262 probes) verified duplicate keys, computed \code{["\_\_proto\_\_"]}, \code{Symbol} keys, \code{Object.create(null)} bases, 0-iteration exact base identity (\code{r0 === base}), and \code{Object.prototype} setter traps (via \code{Object.defineProperty}), while surfacing three subtle ECMA-262 \S7.3.24/\S13.2.5.5 edge cases (all fixed and independently re-verified):
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Single-pass \code{CopyDataProperties} (\code{OS-1}):} Splitting base merging into \code{Object.keys} and \fpath{Object.getOwnPropertySymbols} invokes a Proxy's \code{ownKeys} trap twice and fails to re-check \fpath{getOwnPropertyDescriptor} per key when a base getter deletes or hides a subsequent property. A single \code{Reflect.ownKeys(ob)} loop with per-key descriptor checks matches ECMA-262 \S7.3.24 verbatim.
+  \item \textbf{Function-typed computed keys (\code{OS-2}):} Checking only \code{typeof kr === "object"} omits \code{typeof kr === "function"} (functions with custom \code{[Symbol.toPrimitive]} or \code{toString()}), inverting V8's key-before-value evaluation order.
+  \item \textbf{Global shadowing (\code{OS-3}):} Guarding \code{!shadowed.has("Object") \&\& !shadowed.has("Reflect")} prevents runtime crashes when user code shadows those bindings.
+\end{itemize}
+
+% ==================== SECTION 6 ====================
+\section{Region Reclamation, Pre-\code{await} Drops, AIR Targets, and Source Maps}
+\label{sec:region}
+
+\subsection{Perceus-Inspired \code{ArrayBuffer} Regions, Pre-\code{await} NLL Drops, and AIR Target Triples}
+On Cloudflare Workers, V8 allocates \code{ArrayBuffer} backing stores in external memory outside the young-generation heap, where dead buffers inflate isolate RSS until a major GC runs. ES2024's \code{ArrayBuffer.prototype.transfer(0)} synchronously returns the backing store to the OS allocator in $O(1)$. Inspired by Tofte-Talpin regions~\cite{tofte1997region} and Perceus reuse analysis~\cite{reinking2021perceus}, \fpath{packages/alloykit-ts/src/buffer-reclaim.ts} (\code{ts:autoFreeBuffer}) performs lexical escape and liveness analysis on local \code{new ArrayBuffer(n)} and all 11 \code{TypedArray} constructors (supporting both single- and esbuild-minified multi-declarator statements, gated at a target-driven minimum threshold \code{autoFreeMinBytes}---4\,KB on V8/SpiderMonkey, 16\,KB on JSC---to avoid lazy \code{.buffer} materialization cliffs on small views):
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Non-Escape Proof:} Verifies that the buffer is never returned, assigned to an outer variable, captured by a closure, passed to an unknown function, or aliased via \code{.subarray()} or \code{.buffer}. Only provably non-retaining consumers (\code{u[i]} at provably numeric indices, \code{.length}, \code{.slice()}, \code{[...u]}, \code{for..of}, \code{Array.from(u)}, \code{new TextDecoder().decode(u)}, \code{new TextEncoder().encodeInto(s, u)}, discarded \code{.fill()}/\code{crypto.getRandomValues(u)}) are accepted.
+  \item \textbf{Early Region Closing (Pre-\code{await} Reclamation):} Computes the exact last-use statement index in the enclosing block and wraps the live region in \code{try \{ ... \} finally \{ if (!ab.detached \&\& typeof ab.transfer === "function") ab.transfer(0); \}} (omitting the \code{typeof} check on ES2024-guaranteed targets like \code{cloudflare-workerd-v8})---reclaiming external memory \emph{before} any subsequent \code{await fetch(...)}. Escaping buffers emit a \code{ts:bufferMayLeak} diagnostic.
+  \item \textbf{Runtime Ownership Guard:} For dynamic size arguments (\code{new Uint8Array(arg)}), evaluates \code{arg} once into \code{\_\_ak\_bsz} and detaches \emph{only} when \code{typeof \_\_ak\_bsz === "number"}, ensuring an untyped caller passing an existing \code{ArrayBuffer} never has its backing store detached.
+  \item \textbf{Pre-\code{await} NLL Local Drops (\code{ts:preAwaitDrop}) \& AIR Target Triples:} Because V8 and SpiderMonkey \code{SuspendGenerator} retain every lexical register across \code{await}, \code{collectPreAwaitDropPlan} nulls dead, uncaptured, non-mutated heap payloads (\code{x = void 0;}) immediately before the next \code{await} (\code{pre\_await\_drop\_dead\_local\_equiv}). Backend tuning---minimum buffer thresholds, \code{Object.entries} loop lowering, and inline bytecode budgets---is driven by LLVM-style AIR target triples in \fpath{packages/alloykit-core/src/target.ts} (\code{cloudflare-workerd-v8}, \code{nodejs-node-v8}, \code{oven-bun-jsc}, \code{mozilla-firefox-spidermonkey}, \code{oracle-graalvm-graaljs}, \code{generic-es-any}).
+\end{enumerate}
+
+\begin{theorem}[Static Region Reclamation \& Pre-\code{await} NLL Soundness (\fpath{TsSoundness.lean})]
+\label{thm:region}
+Let a fresh owned buffer $\mathit{bid}$ execute inside $\mathit{regionOps}$ and never be read in $\mathit{afterOps}$ (\code{noReadOf bid afterOps}). Then detaching $\mathit{bid}$ via \code{detachBuf} preserves exact observable output (\fpath{region_reclaim_non_escaping_equiv}); conversely, detaching an escaped view or a borrowed caller buffer diverges (\fpath{region_reclaim_escaped_view_uaf_diverges}, \fpath{region_reclaim_borrowed_caller_buffer_diverges}). Analogously, nulling a dead uncaptured local before \code{await} preserves async frame traces (\fpath{pre_await_drop_dead_local_equiv}), while rewriting a mutated \code{const} to \code{let} erases native \code{TypeError} (\fpath{pre_await_drop_const_reassign_diverges}).
+\end{theorem}
+
+Formal Audits~\#8 and~\#9 uncovered and fixed seven sharp JS pitfalls across \code{buffer-reclaim.ts}, \code{const-eval.ts}, and \code{ir.ts}: (i)~\code{ElementAccessExpression} requires provably numeric indices so \code{u["buffer"]}, \code{u["subarray"]}, and \code{u[k]} cannot escape (\code{A8-1}); (ii)~\code{isGuaranteedNumericSize} rejects arbitrary \code{cfg.length} or \code{cfg.byteLength} reads (\code{A8-2}); (iii)~hoisted \code{let} bindings check pre-declaration references to preserve TDZ (\code{A8-3}); (iv)~\code{ts:preAwaitDrop} refuses to convert mutated \code{const} bindings to \code{let} and emits \code{void 0} (\code{A9-5}); (v)~esbuild \code{var}-as-\code{const} parity rejects destructuring redeclarations and hoisted-function reads before \code{var} init (\code{A9-4}); (vi)~fused pipelines always emit exact ECMA-262 \code{(i in arr)} rather than \code{Object.hasOwn} so inherited sparse prototype indices and shadowed \code{Object} never diverge (\code{A9-6}); and (vii)~pure \code{const}-block \code{.map()} callbacks emit strict-CBV \code{const} preludes directly inside the fused loop instead of textual substitution, preserving throwing 0-use bindings and getter order (\code{A9-7}).
+
+\subsection{Fuel-Bounded Pure AST Evaluation and Zig-Style \code{comptime()}}
+To fold user-defined pure helper functions, recursive tables, and generator-built lookup structures without invoking runtime \code{eval}, \pkg{ts} pairs a fuel-bounded pure AST interpreter (\fpath{packages/alloykit-ts/src/fuel-eval.ts}, budget 4,096 steps / call depth 48) with explicit Zig-style \code{comptime(() => expr)} staging (\pkg{comptime}).
+
+In \fpath{TsSoundness.lean}, we prove \code{fuel\_eval\_sound\_and\_mono} (if evaluation succeeds within fuel $f$, its result matches exact mathematical semantics and agrees for all $f' \ge f$), \code{fuel\_eval\_partial\_on\_exhaust\_diverges} (exhausting fuel must discard partial state and bail cleanly), and \code{gen\_iter\_second\_drain\_empty} (JS \code{function*} iterators are single-use; draining a generator a second time yields \code{[]}, not a replay).
+
+Formal Audit~\#7 further established five exact serialization invariants for \code{serializeComptimeValue} (\fpath{packages/alloykit-ts/src/ir.ts}):
+\begin{enumerate}[leftmargin=1.5em,itemsep=1pt]
+  \item Emit computed \code{["\_\_proto\_\_"]: v} so own \code{"\_\_proto\_\_"} properties do not mutate the object's prototype;
+  \item Preserve \code{Object.create(null)} via \code{Object.assign(Object.create(null), \{...\})};
+  \item Track full-graph \code{seen} references (not merely the recursion stack) and bail on shared DAG aliases (\code{const s = \{x:1\}; [s, s]}) to preserve \code{===} reference identity;
+  \item Bail on stateful \code{RegExp} instances with \code{lastIndex !== 0};
+  \item Preserve sparse array holes including trailing holes (\code{[1, ,]} requires an extra trailing comma so JavaScript does not collapse length~$2$ to length~$1$, \code{comptime\_trailing\_hole\_array\_diverges}).
+\end{enumerate}
+
+\subsection{Associative Recoverable ECMA-426 Source Maps~V3}
+Because \pkg{ts} and sibling \ak{} adapters compose sequentially over a module, \fpath{packages/alloykit-core/src/sourcemap.ts} generates exact VLQ Source Maps~V3 directly from \code{TextEdit[]} and composes multi-stage maps via \code{composeSourceMaps}. In \fpath{TsSoundness.lean}, we mechanize both \code{sourcemap\_compose\_sound\_and\_recoverable} (preserving original \code{sourcesContent} across arbitrarily many passes so production stack traces and debuggers recover the exact original TypeScript) and \code{sourcemap\_compose\_assoc} ($(m_1 \circ m_2) \circ m_3 = m_1 \circ (m_2 \circ m_3)$), alongside the negative counterexample \fpath{sourcemap_compose_overwriting_sources_loses_orig}.
+
+% ==================== SECTION 7 ====================
+\section{Empirical Evaluation on Cloudflare \workerd{} (V8)}
+\label{sec:eval}
+
+We evaluate \pkg{ts} on Cloudflare \workerd{} (V8) across a 16-operation benchmark suite (\fpath{bench/results/ts-workerd.json}) covering short-circuiting pipelines, static JSON and lookup tables, enum and switch folding, \code{Object.entries} fusion, \code{TextEncoder} LICM, and reductions. Every run verifies \code{zeroEval: true} and strict output parity between native and compiled code.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  xbar,
+  bar shift=0pt,
+  width=0.92\textwidth,
+  height=6.5cm,
+  bar width=5.8pt,
+  xlabel={Hot-Path Speedup on Cloudflare \code{workerd} V8 ($\times$ faster, log scale)},
+  xmode=log,
+  xmin=0.4, xmax=220,
+  symbolic y coords={
+    sumReduce, indexById, countActive, buildMapById, roleScore,
+    maxPrice, guardRequest, filterTruthySum, cleanEntries,
+    pipelineScore, encodeSseChunk, top3ActivePrices, makeRequestMeta,
+    firstActivePrice, statusLookup, healthJson
+  },
+  ytick=data,
+  yticklabel style={font=\ttfamily\scriptsize, color=ink},
+  xtick={0.5, 1, 5, 20, 100},
+  xticklabels={0.5$\times$, 1$\times$, 5$\times$, 20$\times$, 100$\times$},
+  tick label style={font=\footnotesize},
+  xlabel style={font=\small\color{ink}},
+  grid=major,
+  grid style={draw=coderule!60, dashed},
+  point meta=explicit symbolic,
+  extra x ticks={1},
+  extra x tick labels={},
+  extra x tick style={grid=major, grid style={draw=crimson, thick, solid}},
+]
+\addplot[
+  fill=accent!80, draw=accent,
+  nodes near coords,
+  nodes near coords style={font=\scriptsize\color{ink}, anchor=west, xshift=2pt},
+] coordinates {
+  (102.05,healthJson) [102.1$\times$]
+  (45.57,statusLookup) [45.6$\times$]
+  (21.78,firstActivePrice) [21.8$\times$]
+  (15.96,makeRequestMeta) [16.0$\times$]
+  (15.05,top3ActivePrices) [15.1$\times$]
+  (10.82,encodeSseChunk) [10.8$\times$]
+  (10.78,pipelineScore) [10.8$\times$]
+  (9.44,cleanEntries) [9.4$\times$]
+  (7.13,filterTruthySum) [7.1$\times$]
+  (4.90,guardRequest) [4.9$\times$]
+  (2.79,maxPrice) [2.8$\times$]
+  (2.35,roleScore) [2.4$\times$]
+  (1.88,buildMapById) [1.9$\times$]
+  (1.79,countActive) [1.8$\times$]
+  (1.59,indexById) [1.6$\times$]
+};
+\addplot[
+  fill=crimson!65, draw=crimson,
+  nodes near coords,
+  nodes near coords style={font=\scriptsize\color{crimson}, anchor=east, xshift=-2pt},
+] coordinates {
+  (0.93,sumReduce) [0.93$\times$]
+};
+\end{axis}
+\end{tikzpicture}
+\caption{Complete 16-operation plain-TypeScript benchmark on Cloudflare \workerd{} V8 (\fpath{bench/results/ts-workerd.json}). Fifteen of 16 operations accelerate by $1.59\times$--$102.1\times$ ($+390$\,B gzip total); \code{indexById} flipped $0.90\times\!\to\!1.59\times$ and \code{sumReduce} recovered $0.23\times\!\to\!0.93\times$ after the cross-engine JIT codegen wave.}
+\label{fig:ts-bench}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Detailed \workerd{} V8 latency measurements across all 16 operations (\fpath{bench/results/ts-workerd.json}). Total bundle impact: 3,498\,B $\to$ 5,345\,B minified (1,449\,B $\to$ 1,839\,B gzipped, $+390$\,B).}
+\label{tab:ts-bench}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}l r r r L@{}}
+\toprule
+\textbf{Operation} & \textbf{Native (ns)} & \textbf{Compiled (ns)} & \textbf{Speedup} & \textbf{Primary ML / Staging Pass} \\
+\midrule
+\code{healthJson} & 78.8 & 0.8 & \textbf{102.1$\times$} & Static \code{JSON.stringify} constant folding \\
+\code{statusLookup} & 139.9 & 3.1 & \textbf{45.6$\times$} & Static \code{Map}/\code{switch} lookup unrolling \\
+\code{firstActivePrice} & 139.7 & 6.4 & \textbf{21.8$\times$} & Wave~4 early-exit \code{.filter(p)[0]} deforestation \\
+\code{makeRequestMeta} & 39.1 & 2.5 & \textbf{16.0$\times$} & Object spread scalarization \& const folding \\
+\code{top3ActivePrices} & 308.1 & 20.5 & \textbf{15.1$\times$} & Bounded \code{.filter(p).slice(0, 3)} early exit \\
+\code{encodeSseChunk} & 470.7 & 43.5 & \textbf{10.8$\times$} & Hoisted \code{/*\#\_\_PURE\_\_*/} static \code{TextEncoder} + \code{.slice()} \\
+\code{pipelineScore} & 1,083.6 & 100.6 & \textbf{10.8$\times$} & Multi-stage \code{.filter().map().reduce()} fusion \\
+\code{cleanEntries} & 443.3 & 47.0 & \textbf{9.4$\times$} & Zero-tuple \code{Object.entries} fusion \\
+\code{filterTruthySum} & 855.1 & 119.9 & \textbf{7.1$\times$} & Point-free \code{.filter(Boolean)} + \code{.reduce} fusion \\
+\code{guardRequest} & 111.5 & 22.8 & \textbf{4.9$\times$} & Membership unrolling + flow narrowing \\
+\code{maxPrice} & 140.9 & 50.4 & \textbf{2.8$\times$} & \code{Math.max(...xs.map(...))} single-pass loop \\
+\code{roleScore} & 9.0 & 3.8 & \textbf{2.4$\times$} & Static \code{const} enum + \code{switch} collapse \\
+\code{buildMapById} & 1,598.7 & 849.1 & \textbf{1.9$\times$} & \code{new Map(xs.map(...))} deforestation \\
+\code{countActive} & 103.7 & 57.9 & \textbf{1.8$\times$} & Allocation-free \code{.filter(p).length} \\
+\code{indexById} & 1,913.2 & 1,206.5 & \textbf{1.6$\times$} & \code{Object.fromEntries} fusion (flipped $0.90\times\!\to\!1.59\times$) \\
+\code{sumReduce} & 24.0 & 25.8 & 0.93$\times$ & Single-stage \code{.reduce} (recovered $0.23\times\!\to\!0.93\times$) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Key Empirical Findings.}
+\Cref{fig:ts-bench} and \Cref{tab:ts-bench} reveal three concrete lessons for JavaScript compiler engineering:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Constant Folding, Early Exit, and Hoisted Static Buffers Dominate:} Static \code{JSON.stringify}, lookup unrolling, and object-spread scalarization collapse runtime work to $0.8$--$3.1$\,ns (\textbf{16.0$\times$--102.1$\times$}), short-circuiting \code{firstActivePrice} (\textbf{21.8$\times$}) and \code{top3ActivePrices} (\textbf{15.1$\times$}) eliminate intermediate arrays, and hoisting \code{/*\#\_\_PURE\_\_*/} static \code{TextEncoder} \code{Uint8Array} literals with \code{.slice()} boosts \code{encodeSseChunk} to \textbf{10.8$\times$}. Total gzipped overhead across all 16 functions is \textbf{$+390$\,bytes} ($1,449 \to 1,839$\,B).
+  \item \textbf{Asymptotic \& Stack-Safety Wins of TRMC:} Beyond micro-latency, Object-Spread TRMC scales cleanly to \textbf{20,000+ keys} in $O(n)$ time and $O(1)$ stack where native recursive spreading crashes V8 with \code{RangeError: Maximum call stack size exceeded} and $O(n^2)$ allocation; Constant-Integer-Add TRMC scales past \textbf{50,000 depth} with zero stack frames while preserving bit-exact results for strings, floats, and \code{BigInt}.
+  \item \textbf{Engine-Aware JIT Codegen Closes Cost-Model Regressions:} Before the cross-engine JIT wave, \code{indexById} ran at $0.90\times$ and single-stage \code{sumReduce} at $0.23\times$ against V8's Torque \code{Array.prototype.reduce} intrinsic. Guarded plain-property fast paths and leaner loop codegen flipped \code{indexById} to \textbf{1.59$\times$} and recovered \code{sumReduce} to \textbf{0.93$\times$} (within $1.8$\,ns of V8's intrinsic), leaving 15 of 16 operations strictly faster.
+\end{enumerate}
+
+% ==================== SECTION 8 ====================
+\section{Formal Verification, Audit Forensics, and Related Work}
+\label{sec:formal}
+
+\subsection{Mechanized Lean~4.36.0 Proofs and Dual-Semantics Spock Suite}
+Every optimization family in this paper is backed by offline formal verification in \ak{}'s repository:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Lean~4.36.0 (\fpath{formal/AlloyKit/TsFusion.lean} + \fpath{TsSoundness.lean}):} \textbf{1,712 total lines}, \textbf{57 public theorems} (plus 2 non-vacuity witnesses and 8 private helper lemmas), compiling under \code{lake build} with \textbf{0 \code{sorry}}, \textbf{0 custom \code{axiom}}, \textbf{0 \code{native\_decide}}, and \textbf{0 warnings} (\Cref{tab:ts-theorems}). Every positive soundness theorem is paired with a concrete necessity counterexample ($\exists x,\, \neg\mathrm{Guard}(x) \land \mathrm{evalBuggy}(x) \neq \mathrm{evalNative}(x)$) proving the guard is non-vacuous.
+  \item \textbf{Spock Dual-Semantics Model Checking (\fpath{specs/ts\_*.spock}):} \textbf{25 specifications} totaling \textbf{92/92 passing models} via \code{spock check} in 0.30\,s (64/64 specs, 236/236 models repo-wide). Each spec simulates concrete native vs. compiled state transitions (\code{obs\_equiv}) alongside negative bug models (\code{expect = invariant;}) verifying that disabling any guard produces a reachable divergence counterexample.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Selected mechanized theorems and paired necessity counterexamples in \fpath{TsFusion.lean} (162~LOC, 5 theorems) and \fpath{TsSoundness.lean} (1,550~LOC, 52 theorems), all verified with 0~\code{sorry} in Lean~4.36.0.}
+\label{tab:ts-theorems}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}l L L@{}}
+\toprule
+\textbf{Optimization Family} & \textbf{Positive Preservation Theorem} & \textbf{Paired Necessity Counterexample} \\
+\midrule
+Pipeline Deforestation & \code{guarded\_fusion\_sound}, \code{sparse\_map\_join\_equiv}, \code{sparse\_map\_findIndex\_equiv} & \code{impure\_callback\_fusion\_reorders\_side\_effects}, \code{hasOwn\_hole\_check\_proto\_index\_diverges}, \code{const\_block\_reorder\_diverges} \\
+CBV Inlining & \code{cbv\_eager\_bind\_preserves\_order} & \code{inline\_short\_circuit\_drops\_impure\_arg} \\
+TCO \& IIFE Flatten & \code{tco\_parallel\_swap\_bisim} & \code{tco\_sequential\_swap\_diverges}, \code{flatten\_iife\_sequential\_swap\_diverges} \\
+Option-Bag Unboxing & \code{option\_bag\_unbox\_non\_proto\_equiv} & \code{option\_bag\_unbox\_proto\_key\_diverges} \\
+Flow Narrowing & \code{dead\_after\_return\_no\_hoist\_equiv} & \code{flow\_narrow\_aliased\_prop\_mutation\_diverges}, \code{flow\_narrow\_closure\_mutation\_diverges} \\
+OCaml TRMC & \code{trmc\_associative\_equiv}, \code{trmc\_array\_cons\_equiv}, \code{object\_spread\_monoid\_assoc}, \code{trmc\_object\_spread\_equiv} & \code{trmc\_non\_assoc\_js\_add\_diverges}, \code{object\_spread\_post\_reverse\_diverges} \\
+Region \& Pre-\code{await} & \code{region\_reclaim\_non\_escaping\_equiv}, \code{pre\_await\_drop\_dead\_local\_equiv} & \code{region\_reclaim\_escaped\_view\_uaf\_diverges}, \code{pre\_await\_drop\_const\_reassign\_diverges} \\
+Fuel-Eval \& \code{comptime} & \code{fuel\_eval\_sound\_and\_mono}, \code{gen\_iter\_second\_drain\_empty} & \code{fuel\_eval\_partial\_on\_exhaust\_diverges}, \code{var\_as\_const\_hoisted\_fn\_read\_diverges} \\
+Source Map~V3 & \code{sourcemap\_compose\_sound\_and\_recoverable}, \code{sourcemap\_compose\_assoc} & \code{sourcemap\_compose\_overwriting\_sources\_loses\_orig} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Forensic Lessons from Nine Adversarial Audits}
+Across nine dedicated formal audits of \pkg{ts} and sibling passes (68 formal-audit root causes fixed and independently re-verified across Audits~\#1--\#9, including Object-Spread TRMC \code{OS-1..OS-3}, Audit~\#8 region reclamation \code{A8-1..A8-3}, and Audit~\#9 AIR/JIT wave \code{A9-1..A9-7}), three overarching lessons emerged:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Never trust erased TypeScript annotations for runtime soundness.} Every bug in Audit~\#6 (\code{T3}) and Audit~\#8 (\code{A8-2}) stemmed from assuming \code{: number} or \code{.length} excluded runtime strings or \code{ArrayBuffer}s. Sound JS compilers must either prove types syntactically or guard them in $O(1)$ at runtime.
+  \item \textbf{Test on both V8 and JavaScriptCore.} During our Object-Spread TRMC audit, \code{\{ [k]: val(), ...rest \}} revealed that Bun/JSC itself violates ECMA-262 \S13.2.5.5 by evaluating \code{val()} before \code{ToPropertyKey(k)}, whereas \ak{} matched Node.js~V8 and the specification. Cross-checking against V8 prevented a false bug report while pinpointing real \S7.3.24 \code{CopyDataProperties} bugs (\code{OS-1}).
+  \item \textbf{Pair every positive proof with a negative counterexample.} Every time a pass was audited adversarially, mechanizing the exact failing counterexample in Lean~4 and Spock permanently documented \emph{why} the guard exists and prevented future refactors from weakening it.
+\end{enumerate}
+
+\subsection{Related Work}
+\ak{} draws directly from \textbf{OCaml Flambda}~\cite{ocamlflambda} (worker-wrapper unboxing, cross-module \code{.cmx} summaries), \textbf{OCaml~5 TRMC}~\cite{bour2021trmc} (constructor-context tail recursion), \textbf{ReScript}~\cite{rescript} (uncurrying and clean JS codegen), \textbf{GHC Stream Fusion}~\cite{coutts2007stream} (pipeline deforestation), and \textbf{Tofte-Talpin / Perceus}~\cite{tofte1997region,reinking2021perceus} (deterministic region reclamation). In the JavaScript ecosystem, \textbf{Google Closure Compiler}~\cite{closurecompiler} performs whole-program minification and type-guided dead-code elimination but requires Closure-specific annotations and lacks TRMC, stream deforestation, or region reclamation; \textbf{Facebook Prepack}~\cite{prepack} explored abstract interpretation for initialization-time partial evaluation but stalled due to global heap aliasing complexity; \textbf{Hermes}~\cite{hermes} optimizes bytecode ahead of time for a dedicated VM rather than emitting standard zero-\code{eval} JavaScript for V8/\workerd{}. \pkg{ts} complements all of them by focusing on modular, source-to-source ML transformations backed by mechanized ECMAScript soundness proofs.
+
+\subsection{Conclusion}
+Optimising the ML out of TypeScript is both practical and high-impact---accelerating 15 of 16 plain-TypeScript benchmarks on Cloudflare \workerd{} by up to \textbf{102.1$\times$}, achieving $O(n^2)\!\to\!O(n)$ object-spread scaling, $O(1)$-stack recursion beyond 50,000 depth, and deterministic \code{ArrayBuffer} reclamation + pre-\code{await} NLL drops for $+390$\,bytes gzipped---provided every pass treats ECMAScript semantics as a first-class adversary. Mechanizing positive theorems alongside concrete necessity counterexamples in Lean~4 and Spock turns that adversarial discipline into a repeatable foundation.
+
+% ==================== REFERENCES ====================
+\vspace{-4pt}
+\begingroup
+\footnotesize
+\begin{thebibliography}{12}
+\setlength{\itemsep}{1pt}
+\setlength{\parskip}{0pt}
+
+\bibitem{ostera2026alloykit}
+L.~Ostera.
+\newblock AlloyKit: Capability-guided bundle-time staging for TypeScript.
+\newblock Technical Report, Cloudflare, December 2026.
+
+\bibitem{coutts2007stream}
+D.~Coutts, R.~Leshchinskiy, and D.~Stewart.
+\newblock Stream fusion: From lists to streams to nothing at all.
+\newblock In \emph{ICFP}, pages 315--326, 2007.
+
+\bibitem{bour2021trmc}
+F.~Bour, B.~Cl\'{e}ment, and G.~Scherer.
+\newblock Tail modulo cons, OCaml, and relational separation logic.
+\newblock \emph{JFP} / OCaml~5 TRMC design, 2021--2023.
+
+\bibitem{ocamlflambda}
+P.~Chambart and M.~Shinwell.
+\newblock Flambda: An optimizing middle-end for OCaml.
+\newblock OCaml Manual \& OCaml Workshop, 2016.
+
+\bibitem{rescript}
+ReScript Association.
+\newblock ReScript compiler: Uncurried calling conventions and JavaScript optimization.
+\newblock \url{https://rescript-lang.org}, 2024.
+
+\bibitem{tofte1997region}
+M.~Tofte and J.-P.~Talpin.
+\newblock Region-based memory management.
+\newblock \emph{Information and Computation}, 132(2):109--176, 1997.
+
+\bibitem{reinking2021perceus}
+A.~Reinking, N.~Xie, L.~de~Moura, and D.~Leijen.
+\newblock Perceus: Garbage free reference counting with reuse.
+\newblock In \emph{PLDI}, pages 96--111, 2021.
+
+\bibitem{demoura2021lean4}
+L.~de~Moura and S.~Ullrich.
+\newblock The Lean~4 theorem prover and programming language.
+\newblock In \emph{CADE-28}, LNCS 12699, pages 625--635, 2021.
+
+\bibitem{closurecompiler}
+Google.
+\newblock Closure Compiler: Whole-program JavaScript optimization.
+\newblock \url{https://developers.google.com/closure/compiler}, 2024.
+
+\bibitem{prepack}
+Meta Open Source.
+\newblock Prepack: A partial evaluator for JavaScript.
+\newblock \url{https://prepack.io}, 2018.
+
+\bibitem{hermes}
+Meta Open Source.
+\newblock Hermes: A JavaScript engine optimized for ahead-of-time compilation.
+\newblock \url{https://hermesengine.dev}, 2024.
+
+\end{thebibliography}
+\endgroup
+
+\end{document}

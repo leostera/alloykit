@@ -90,3 +90,15 @@ references:
     institution:
       name: Cloudflare
     url: "https://github.com/leostera/alloykit/blob/main/paper/cross-library-bundle-time-staging.pdf"
+  - type: report
+    title: "Optimising the ML out of TypeScript: Sound Deforestation, Flambda Unboxing, Tail Recursion Modulo Cons, and Region Reclamation under ECMAScript Semantics"
+    authors:
+      - family-names: Ostera
+        given-names: Leandro
+        email: leandro@ostera.io
+        affiliation: Cloudflare
+    year: 2026
+    month: 12
+    institution:
+      name: Cloudflare
+    url: "https://github.com/leostera/alloykit/blob/main/paper/optimising-the-ml-out-of-typescript.pdf"

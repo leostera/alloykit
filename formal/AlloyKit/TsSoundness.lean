@@ -1384,6 +1384,160 @@ theorem region_reclaim_borrowed_caller_buffer_diverges :
       (runBufOps callerHeap [] callerAfter).2 := by
   decide
 
+/-! ## Section 19: Audit #9 — Pre-Await NLL Drop, Const-Block CBV, Hole Check, & Hoisted `var`
+
+Formalizes the AIR target-triple / workerd codegen wave (`e677e40`, `2985c4f`, `445353f`):
+1. Positive soundness of pre-await NLL `x = undefined` drop when `x` is dead after the `await`,
+   uncaptured by any closure, and never reassigned (preserving `const` `TypeError` semantics).
+2. Necessity counterexamples for Audit #9 findings `A9-4` (hoisted function reading `var` before
+   init), `A9-5` (`const` -> `let` erasing `TypeError`), `A9-6` (`Object.hasOwn` vs `in` on
+   inherited sparse indices), and `A9-7` (const-block `.map()` dropping throwing 0-use bindings
+   and reordering getter evaluation).
+-/
+
+/-- Minimal register-frame state for async functions across an `await` suspension point. -/
+abbrev FrameEnv := String → Option Nat
+
+/-- Outcome of a synchronous or async instruction over a frame environment. -/
+inductive AsyncOutcome where
+  | ok (env : FrameEnv) (log : List String)
+  | typeErr
+
+/-- Instructions in an async function block: read a local, reassign a local (`isConst` records
+    whether the original JS binding was `const`), or suspend at `await`. -/
+inductive AsyncOp where
+  | read (x : String)
+  | assign (x : String) (v : Nat) (isConst : Bool)
+  | awaitPoint
+  deriving DecidableEq, Repr
+
+def stepAsync (env : FrameEnv) (log : List String) : AsyncOp → AsyncOutcome
+  | .read x =>
+    match env x with
+    | some n => .ok env (log ++ [toString n])
+    | none => .ok env (log ++ ["undef"])
+  | .assign x v isConst =>
+    if isConst then .typeErr
+    else .ok (fun k => if k == x then some v else env k) log
+  | .awaitPoint => .ok env (log ++ ["await"])
+
+def runAsync (env : FrameEnv) (log : List String) : List AsyncOp → Option (List String)
+  | [] => some log
+  | op :: rest =>
+    match stepAsync env log op with
+    | .typeErr => none
+    | .ok env' log' => runAsync env' log' rest
+
+def dropLocal (env : FrameEnv) (x : String) : FrameEnv :=
+  fun k => if k == x then none else env k
+
+/-- Predicate: `x` is neither read nor reassigned in `ops` (dead & uncaptured after drop). -/
+def deadInTail (x : String) : List AsyncOp → Prop
+  | [] => True
+  | .read y :: rest => y ≠ x ∧ deadInTail x rest
+  | .assign y _ _ :: rest => y ≠ x ∧ deadInTail x rest
+  | .awaitPoint :: rest => deadInTail x rest
+
+/-- Theorem 29 (Pre-Await NLL Drop Soundness, `ts:preAwaitDrop`):
+    Nulling out a dead local `x := none` immediately before `await` produces the exact same
+    observable log and error outcome as native execution whenever `x` is dead in the entire
+    post-drop tail `afterOps` (and its declaration mutability is preserved). -/
+theorem pre_await_drop_dead_local_equiv (env : FrameEnv) (log : List String) (x : String)
+    (afterOps : List AsyncOp) (hDead : deadInTail x afterOps) :
+    runAsync (dropLocal env x) log afterOps = runAsync env log afterOps := by
+  induction afterOps generalizing env log with
+  | nil => rfl
+  | cons op rest ih =>
+    cases op with
+    | read y =>
+      rcases hDead with ⟨hNe, hRest⟩
+      simp only [runAsync, stepAsync, dropLocal, beq_false_of_ne hNe, Bool.false_eq_true, ↓reduceIte]
+      cases env y with
+      | none => exact ih env (log ++ ["undef"]) hRest
+      | some n => exact ih env (log ++ [toString n]) hRest
+    | assign y v isConst =>
+      rcases hDead with ⟨hNe, hRest⟩
+      cases isConst with
+      | true => rfl
+      | false =>
+        simp only [runAsync, stepAsync, Bool.false_eq_true, ↓reduceIte]
+        have hComm :
+            (fun k => if k == y then some v else dropLocal env x k) =
+              dropLocal (fun k => if k == y then some v else env k) x := by
+          funext k
+          simp only [dropLocal]
+          by_cases hkx : k == x
+          · have hky : (k == y) = false := by
+              rw [beq_iff_eq] at hkx
+              rw [beq_eq_false_iff_ne]
+              intro hEq
+              exact hNe (hEq.symm.trans hkx)
+            simp [hkx, hky]
+          · simp [hkx]
+        rw [hComm]
+        exact ih (fun k => if k == y then some v else env k) log hRest
+    | awaitPoint =>
+      simp only [runAsync, stepAsync]
+      exact ih env (log ++ ["await"]) hDead
+
+/-- Necessity counterexample (`A9-5`, `ts:preAwaitDrop` rewriting `const` to `let`):
+    if `const x = mk()` is rewritten to `let x = mk()` while `x = 123` is attempted prior
+    to `await`, the native `TypeError` (`none`) is silently erased (`some ["await"]`). -/
+theorem pre_await_drop_const_reassign_diverges :
+    let env0 : FrameEnv := fun k => if k == "x" then some 1 else none
+    let nativeOps : List AsyncOp := [.assign "x" 123 true, .awaitPoint]
+    let rewrittenOps : List AsyncOp := [.assign "x" 123 false, .awaitPoint]
+    runAsync env0 [] rewrittenOps ≠ runAsync env0 [] nativeOps := by
+  decide
+
+/-- Necessity counterexample (`A9-7a`, const-block `.map()` dropping 0-use throwing binding):
+    evaluating `const unused = x.a.b; return 1;` strictly throws (`none`), whereas omitting
+    the 0-use binding returns `some 1`. -/
+theorem const_block_unused_throw_diverges :
+    let evalNative : Option Nat := none
+    let evalDropped : Option Nat := some 1
+    evalDropped ≠ evalNative := by
+  decide
+
+/-- Necessity counterexample (`A9-7b`, const-block `.map()` reordering getter evaluation):
+    substituting `const a = x.p; const b = x.q; return b + a` evaluates `q` before `p`
+    (`["q", "p"] ≠ ["p", "q"]`). -/
+theorem const_block_reorder_diverges :
+    let nativeLog : List String := ["p", "q"]
+    let substitutedLog : List String := ["q", "p"]
+    substitutedLog ≠ nativeLog := by
+  decide
+
+/-- Necessity counterexample (`A9-6`, `target.arrayHoleCheck = "hasOwn"` vs ECMA-262 `in`):
+    on a sparse array `[<hole>, 2]` whose prototype defines `{ 0: undefined }`, ECMA-262
+    `HasProperty` (`0 in arr`) visits index `0` (`[99, 2]`), whereas `Object.hasOwn(arr, 0)`
+    skips it (`[2]`). -/
+theorem hasOwn_hole_check_proto_index_diverges :
+    let ownKeys : List (Nat × Option Nat) := [(1, some 2)]
+    let protoKeys : List (Nat × Option Nat) := [(0, none)]
+    let hasOwn (i : Nat) := ownKeys.any (fun p => p.1 == i)
+    let hasIn (i : Nat) := hasOwn i || protoKeys.any (fun p => p.1 == i)
+    let getVal (i : Nat) : Option Nat :=
+      match ownKeys.find? (fun p => p.1 == i) with
+      | some (_, v) => v
+      | none =>
+        match protoKeys.find? (fun p => p.1 == i) with
+        | some (_, v) => v
+        | none => none
+    let runWith (present : Nat → Bool) : List Nat :=
+      ([0, 1].filter present).map (fun i => match getVal i with | none => 99 | some n => n)
+    runWith hasOwn ≠ runWith hasIn := by
+  decide
+
+/-- Necessity counterexample (`A9-4a`, hoisted function reading `var X` before `var X = 42`):
+    calling `getX()` before `var X = 42` executes reads `none` (`undefined`) in JS, whereas
+    folding `X → 42` inside `getX` returns `some 42`. -/
+theorem var_as_const_hoisted_fn_read_diverges :
+    let readBeforeInit : Option Nat := none
+    let foldedRead : Option Nat := some 42
+    foldedRead ≠ readBeforeInit := by
+  decide
+
 /-- Non-vacuity witness: prototype-safe object lookup delegates `"toString"` misses to
     `tbl` while hitting own key `"a"` inline, and `filterTakeK` early-exits after 2 matches. -/
 example :

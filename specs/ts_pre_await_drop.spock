@@ -1,0 +1,181 @@
+// Dual-semantics executable Spock v0.15.0 model for Pre-Await Non-Lexical Lifetime
+// (NLL) Local Drop (`ts:preAwaitDrop`, packages/alloykit-ts/src/buffer-reclaim.ts).
+//
+// Models an async function frame across Init -> PreAwait -> Drop -> Await -> Post -> Done:
+//   1. Sound guard (`GUARD_CONST_MUT`, `GUARD_CLOSURE`, `GUARD_LIVENESS`):
+//      drops dead uncaptured payloads (`x = undefined`) right before `await`, freeing
+//      the heap register across suspension while preserving exact native outcomes.
+//   2. Three negative counterexamples (`expect = invariant`) prove every guard is necessary:
+//      - `buggy_drop_const_reassign` (Audit #9 A9-5): rewriting `const` to `let` erases
+//        native `TypeError: Assignment to constant variable`.
+//      - `buggy_drop_closure_captured`: dropping a variable captured by an escaping closure
+//        causes the post-await closure invocation to read `undefined` instead of the payload.
+//      - `buggy_drop_live_after_await`: dropping a variable still read after `await` diverges.
+
+const GUARD_CONST_MUT: Bool;
+const GUARD_CLOSURE: Bool;
+const GUARD_LIVENESS: Bool;
+
+type Scenario =
+    | SafeDeadBeforeAwait
+    | ConstReassignAttempt
+    | ClosureCaptured
+    | ReadAfterAwait
+
+type Pc = | Init | PreAwait | Drop | Await | Post | Done
+
+type Outcome = | Running | Ok | TypeErr
+
+struct State {
+    scenario: Scenario,
+    pc: Pc,
+    // Native async frame semantics (payload remains live in register across await)
+    nat_val: 0..20,
+    nat_out: Outcome,
+    nat_res: 0..20,
+    // Optimized AlloyKit semantics (const->let + x = undefined before await)
+    opt_val: 0..20,
+    opt_out: Outcome,
+    opt_res: 0..20,
+    opt_rewrote_const_to_let: Bool,
+    opt_dropped_at_await: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any sc: Scenario {
+            State {
+                scenario: sc,
+                pc: Init,
+                nat_val: 0,
+                nat_out: Running,
+                nat_res: 0,
+                opt_val: 0,
+                opt_out: Running,
+                opt_res: 0,
+                opt_rewrote_const_to_let: false,
+                opt_dropped_at_await: false,
+            }
+        }
+    }
+
+    action step(self) -> State {
+        require self.pc != Done;
+        if self.pc == Init {
+            let will_drop =
+                self.scenario == SafeDeadBeforeAwait
+                || (!GUARD_CONST_MUT && self.scenario == ConstReassignAttempt)
+                || (!GUARD_CLOSURE && self.scenario == ClosureCaptured)
+                || (!GUARD_LIVENESS && self.scenario == ReadAfterAwait);
+            State {
+                ..self,
+                pc: PreAwait,
+                nat_val: 7,
+                opt_val: 7,
+                opt_rewrote_const_to_let: will_drop,
+            }
+        } else if self.pc == PreAwait {
+            if self.scenario == ConstReassignAttempt {
+                // Native `const x = mk(); x = 12;` ALWAYS throws TypeError.
+                // Rewriting `const` -> `let` without checking mutation silently succeeds!
+                let opt_o = if self.opt_rewrote_const_to_let { Running } else { TypeErr };
+                let opt_v = if self.opt_rewrote_const_to_let { 12 } else { self.opt_val };
+                State {
+                    ..self,
+                    pc: Drop,
+                    nat_out: TypeErr,
+                    opt_out: opt_o,
+                    opt_val: opt_v,
+                }
+            } else {
+                State {
+                    ..self,
+                    pc: Drop,
+                    nat_res: self.nat_val,
+                    opt_res: self.opt_val,
+                }
+            }
+        } else if self.pc == Drop {
+            if self.opt_rewrote_const_to_let && self.opt_out == Running {
+                // Emit `x = undefined;` (modeled as 0) right before `await`
+                State { ..self, pc: Await, opt_val: 0, opt_dropped_at_await: true }
+            } else {
+                State { ..self, pc: Await }
+            }
+        } else if self.pc == Await {
+            State { ..self, pc: Post }
+        } else {
+            // Post-await reads & completion
+            if self.scenario == ClosureCaptured || self.scenario == ReadAfterAwait {
+                State {
+                    ..self,
+                    pc: Done,
+                    nat_out: Ok,
+                    opt_out: Ok,
+                    nat_res: self.nat_val,
+                    opt_res: self.opt_val,
+                }
+            } else if self.scenario == ConstReassignAttempt {
+                let opt_final = if self.opt_out == Running { Ok } else { self.opt_out };
+                State { ..self, pc: Done, opt_out: opt_final }
+            } else {
+                State { ..self, pc: Done, nat_out: Ok, opt_out: Ok }
+            }
+        }
+    }
+
+    fn is_done(self) -> Bool {
+        self.pc == Done
+    }
+
+    fn obs_equiv(self) -> Bool {
+        !self.is_done() || (self.nat_out == self.opt_out && self.nat_res == self.opt_res)
+    }
+
+    fn drops_dead_payload_before_await(self) -> Bool {
+        !self.is_done() || self.scenario != SafeDeadBeforeAwait || self.opt_dropped_at_await
+    }
+}
+
+model sound_pre_await_drop {
+    const GUARD_CONST_MUT = true;
+    const GUARD_CLOSURE = true;
+    const GUARD_LIVENESS = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv, State::drops_dead_payload_before_await];
+}
+
+model buggy_drop_const_reassign {
+    const GUARD_CONST_MUT = false;
+    const GUARD_CLOSURE = true;
+    const GUARD_LIVENESS = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_drop_closure_captured {
+    const GUARD_CONST_MUT = true;
+    const GUARD_CLOSURE = false;
+    const GUARD_LIVENESS = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_drop_live_after_await {
+    const GUARD_CONST_MUT = true;
+    const GUARD_CLOSURE = true;
+    const GUARD_LIVENESS = false;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
