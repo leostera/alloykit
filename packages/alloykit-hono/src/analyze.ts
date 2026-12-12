@@ -811,8 +811,48 @@ function analyzeScopeStatements(
       for (const s of app.registrationStmts) regStmtSet.add(s);
     }
 
+    // Recognize bundler default-export aliases (esbuild/Rolldown lower `export default app` to
+    // `var entry_default = app; export { entry_default as default };`): if `alias` is ONLY ever
+    // referenced in an `export { alias as default }` specifier, `app` does NOT escape dynamically!
+    const defaultExportAliasStmts = new Set<ts.Statement>();
+    if (isTopLevel) {
+      const defaultExportedNames = new Set<string>();
+      for (const s of stmts) {
+        if (ts.isExportDeclaration(s) && !s.moduleSpecifier && s.exportClause && ts.isNamedExports(s.exportClause)) {
+          for (const el of s.exportClause.elements) {
+            if (el.name.text === "default") defaultExportedNames.add((el.propertyName ?? el.name).text);
+          }
+        }
+      }
+      for (const s of stmts) {
+        if (!ts.isVariableStatement(s) || isExportedStatement(s)) continue;
+        if (s.declarationList.declarations.length !== 1) continue;
+        const d = s.declarationList.declarations[0]!;
+        if (!ts.isIdentifier(d.name) || !d.initializer) continue;
+        const initId = unwrapParens(d.initializer);
+        if (!ts.isIdentifier(initId) || !apps.has(initId.text)) continue;
+        const alias = d.name.text;
+        if (!defaultExportedNames.has(alias)) continue;
+        // Verify `alias` is NOT referenced as a value anywhere else in `stmts` (outside its own decl & export specifier)
+        let usedElsewhere = false;
+        const scanAlias = (n: ts.Node): void => {
+          if (usedElsewhere || ts.isTypeNode(n)) return;
+          if (ts.isIdentifier(n) && n.text === alias && n !== d.name && isValueIdentifierReference(n)) {
+            usedElsewhere = true;
+            return;
+          }
+          ts.forEachChild(n, scanAlias);
+        };
+        for (const other of stmts) {
+          if (other === s || ts.isExportDeclaration(other)) continue;
+          scanAlias(other);
+        }
+        if (!usedElsewhere) defaultExportAliasStmts.add(s);
+      }
+    }
+
     for (const stmt of stmts) {
-      if (regStmtSet.has(stmt)) continue;
+      if (regStmtSet.has(stmt) || defaultExportAliasStmts.has(stmt)) continue;
 
       if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && ts.isIdentifier(unwrapParens(stmt.expression))) {
         continue;
@@ -878,6 +918,31 @@ function analyzeScopeStatements(
       if (inExportedFn || isExportedDecl || isExportedElsewhere) {
         app.unsupportedReason = `Hono sub-router ${app.varName} reads parent context vars without local c.set()`;
       }
+    }
+  }
+
+  // Named-exported Hono apps (`export const subApp = new Hono()` or `export { subApp }`) can be
+  // imported by another module and passed to real Hono's `parent.route(prefix, subApp)`, which reads
+  // `subApp.routes.map(...)`! Only `export default app` (or `export { app as default }`) is guaranteed
+  // to act as a standalone `{ fetch, request }` entrypoint.
+  for (const app of apps.values()) {
+    if (app.unsupportedReason) continue;
+    const isNamedExportDecl = isTopLevel && isExportedStatement(app.declStmt);
+    const isNamedExportSpec =
+      isTopLevel &&
+      stmts.some(
+        (s) =>
+          ts.isExportDeclaration(s) &&
+          !s.moduleSpecifier &&
+          s.exportClause !== undefined &&
+          ts.isNamedExports(s.exportClause) &&
+          s.exportClause.elements.some(
+            (el) => (el.propertyName ?? el.name).text === app.varName && el.name.text !== "default",
+          ),
+      );
+    if (isNamedExportDecl || isNamedExportSpec) {
+      app.escaped = true;
+      app.unsupportedReason = `Hono app ${app.varName} is named-exported and may be mounted via parent.route()`;
     }
   }
 
