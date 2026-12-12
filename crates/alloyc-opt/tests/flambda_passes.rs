@@ -137,3 +137,44 @@ export function shadowed() {
         "shadowed TextEncoder must NOT be hoisted:\n{code}"
     );
 }
+
+#[test]
+fn trmc_lowers_object_spread_and_enforces_audit6b_guards() {
+    let src = r#"
+export function many(x, n) {
+  if (n <= 0) return {};
+  return { [n]: x, ...many(x, n - 1) };
+}
+export function shadowedObjSpread(n) {
+  const Object = null;
+  const Reflect = null;
+  function inner(k) {
+    if (k <= 0) return { end: Object === null && Reflect === null };
+    return { ["x" + k]: k, ...inner(k - 1) };
+  }
+  return inner(n);
+}
+export function nonComputedProto(n) {
+  if (n <= 0) return {};
+  return { __proto__: null, a: n, ...nonComputedProto(n - 1) };
+}
+"#;
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, src, SourceType::mjs()).parse();
+    let out = run_trmc_pass(&parsed.program, src);
+    let code = apply_text_edits(src, &out.edits);
+    parse_and_verify(&code);
+
+    assert_eq!(
+        out.compiled_sites, 1,
+        "only `many` should lower; shadowed Object/Reflect & non-computed __proto__ must bail:\n{code}"
+    );
+    assert!(
+        code.contains("Object.defineProperty"),
+        "must use CreateDataPropertyOrThrow:\n{code}"
+    );
+    assert!(
+        code.contains("Reflect.ownKeys"),
+        "must preserve ToPropertyKey order:\n{code}"
+    );
+}

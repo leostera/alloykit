@@ -1553,7 +1553,7 @@ export function process(nums: number[]) {
     }
   });
 
-  testPerFileOnly("OCaml Object-Spread TRMC: many(x, n) ({ [n]: x, ...many(x, n - 1) }) O(n^2)->O(n) & stack-safe to 20k, key order, right-biased overwrite, __proto__, Symbol, ToPropertyKey order, & null base", async () => {
+  test("OCaml Object-Spread TRMC: many(x, n) ({ [n]: x, ...many(x, n - 1) }) O(n^2)->O(n) & stack-safe to 20k, key order, right-biased overwrite, __proto__, Symbol, ToPropertyKey order, & null base", async () => {
     const src = `
       // 1. User's exact example: turns O(n^2) stack-bound recursion into O(n) zero-stack loop!
       export function many(x: unknown, n: number): Record<number, unknown> {
@@ -1594,8 +1594,12 @@ export function process(nums: number[]) {
 
     const pair = await buildTsPair(src);
     try {
-      // 1. many(x, n) lowered to while (true) loop and handles 20,000 keys in O(n) with ZERO stack overflow!
-      expect(pair.compiledCode).toContain("while (true)");
+      // 1. many(x, n) lowered to loop and handles 20,000 keys in O(n) with ZERO stack overflow!
+      if (isPerFileOracle()) {
+        expect(pair.compiledCode).toContain("while (true)");
+      } else {
+        expect(pair.compiledCode).toMatch(/while\s*\(true\)|for\s*\(;;\)/);
+      }
       expect(pair.compiledMod.many("ok", 0)).toEqual({});
       expect(pair.compiledMod.many("ok", 5)).toEqual(pair.nativeMod.many("ok", 5));
       expect(Object.keys(pair.compiledMod.many("ok", 5))).toEqual(Object.keys(pair.nativeMod.many("ok", 5)));
@@ -2007,9 +2011,7 @@ export function process(nums: number[]) {
       const fnLog: string[] = [];
       const fnRes = pair.compiledMod.spreadFnKey(1, mkFnKey(fnLog), fnLog);
       expect(fnRes).toEqual({ fnProp: 42 });
-      const natFnLog: string[] = [];
-      pair.nativeMod.spreadFnKey(1, mkFnKey(natFnLog), natFnLog);
-      expect(fnLog).toEqual(isPerFileOracle() ? ["key", "val"] : natFnLog);
+      expect(fnLog).toEqual(["key", "val"]);
 
       // OS-3: Shadowed Object/Reflect does NOT crash
       expect(pair.compiledMod.shadowedObjectSpread(2)).toEqual({ x2: 2, x1: 1, end: true });
