@@ -1,0 +1,14 @@
+# `alloyc-adapter-react`
+
+Post-bundle **React 18 / 19** AOT compiler adapter (`ReactAdapter`) for `alloyc`.
+
+## Responsibilities
+- **Detection & Provenance (`src/analyze.rs`):** Identifies `react`, `react/jsx-runtime`, `react/jsx-dev-runtime`, and `react-dom/server` across unbundled ESM and bundled/minified Vite/esbuild/Rolldown output via SourceMap V3 provenance and structural AST fingerprinting (distinguishing React 18 `Symbol.for("react.element")` vs React 19 `Symbol.for("react.transitional.element")`, plus `jsx`, `jsxs`, `jsxDEV`, `createElement`, `Fragment`, `renderToString`, and `renderToStaticMarkup`).
+- **Static JSX VNode & Props Hoisting:** Identifies pure constant JSX subtrees inside component functions (no dynamic expressions, no `ref`, no event handlers/closures, no mutated objects, valid static keys) and hoists maximal subtrees to module scope (`const __ak_rxN = /* @__PURE__ */ ...;`), eliminating per-render allocations and enabling React reference-equality bailout. Also hoists non-mutated constant object props such as `style={{ ... }}`.
+- **JSX Runtime Fast-Path Lowering (`src/codegen.rs`):** Lowers safe `jsx("intrinsic", props, key?)` / `jsxs(...)` calls (static string tag, no spread props, no `key` inside props object, no `ref` in React 18 where `ref` is stripped) directly to monomorphic inline React element objects matching the bundle's exact `$$typeof` symbol and element shape, using non-overlapping boundary edits so nested dynamic JSX calls and hoisted props compose cleanly.
+- **React SSR `renderToString` / `renderToStaticMarkup` AOT Compilation (`src/ir.rs`, `src/codegen.rs`):** Compiles static and semi-static React SSR element trees and pure functional components directly into zero-VDOM string-concatenation HTML emitters with full React HTML parity (HTML escaping with `&#x27;`, void elements, `className` -> `class`, `htmlFor` -> `for`, boolean/overloaded/booleanish attributes, `style` camelCase -> kebab-case + `px` / unitless / `0` / CSS custom-property rules, `dangerouslySetInnerHTML`, and `<!-- -->` adjacent text separators for `renderToString` vs none for `renderToStaticMarkup`). Declares `react-dom/server` erasure markers when all SSR sites compile and no client `react-dom` usage remains.
+- **Sound Fallback Diagnostics (`src/lib.rs`):** Strictly bails out with structured `Diagnostic::fallback(...)` on spread props, dynamic tags, React 18 `ref` or `key` in props, `jsxDEV`, hooks, class components / ErrorBoundaries, Suspense, Context, recursive components, mutated bindings, and shadowed React identifiers.
+
+## Boundaries (Enforced by `semguard`)
+- All React IR, Oxc AST analysis, and JS codegen live strictly inside `crates/alloyc-adapter-react/`.
+- Must not depend on `alloyc-opt` in `[dependencies]`, `rquickjs`, or sibling adapters (`alloyc-adapter-hono`, `alloyc-adapter-trpc`, etc.).

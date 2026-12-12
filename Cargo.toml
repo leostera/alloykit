@@ -15,6 +15,7 @@ members = [
     "crates/alloyc-adapter-effect",
     "crates/alloyc-adapter-trpc",
     "crates/alloyc-adapter-xstate",
+    "crates/alloyc-adapter-react",
     "crates/alloyc-opt",
     "crates/alloyc-cli",
     "crates/alloyc-napi",

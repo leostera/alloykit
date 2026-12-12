@@ -5,6 +5,7 @@ use alloyc_adapter::BundleAdapter;
 use alloyc_adapter_drizzle::DrizzleAdapter;
 use alloyc_adapter_effect::EffectAdapter;
 use alloyc_adapter_hono::HonoAdapter;
+use alloyc_adapter_react::ReactAdapter;
 use alloyc_adapter_schema::SchemaAdapter;
 use alloyc_adapter_trpc::TrpcAdapter;
 use alloyc_adapter_xstate::XStateAdapter;
@@ -170,7 +171,8 @@ fn run_single_file(cli: &Cli, input_path: &Path, out_path: Option<&Path>) -> Res
     let drizzle = DrizzleAdapter;
     let xstate = XStateAdapter;
     let effect = EffectAdapter;
-    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &trpc, &drizzle, &xstate, &effect];
+    let react = ReactAdapter;
+    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &trpc, &drizzle, &xstate, &effect, &react];
     let file_str = input_path.to_string_lossy();
 
     let res = compile_bundle(
