@@ -82,4 +82,22 @@ export const RESEARCH_PAPERS: readonly ResearchPaper[] = [
   url         = {https://alloykit.leostera.dev/papers/cross-library-bundle-time-staging.pdf}
 }`,
   },
+  {
+    id: "optimising-the-ml-out-of-typescript",
+    title: "Optimising the ML out of TypeScript: Sound Deforestation, Flambda Unboxing, Tail Recursion Modulo Cons, and Region Reclamation under ECMAScript Semantics",
+    date: "December 2026",
+    author: "Leandro Ostera",
+    company: "Cloudflare",
+    description:
+      "Presents eight ML compiler optimization passes ported to plain TypeScript in @alloykit/ts under exact ECMAScript semantics: sparse-safe stream deforestation, Flambda worker-wrapper option-bag unboxing and flow-sensitive shape narrowing, ReScript uncurrying/TCO/enum folding, OCaml 5 array/int/object-spread TRMC ([@tail_mod_cons]), Perceus-inspired ArrayBuffer region reclamation, fuel-bounded pure evaluation and @alloykit/comptime, and chained recoverable ECMA-426 Source Maps V3. Verified across 51 zero-sorry Lean 4.36.0 theorems and 24 dual-semantics Spock specs (88 models), delivering up to 125.9× speedup on Cloudflare workerd V8 (+299 B gzipped) alongside a candid cost-model analysis.",
+    pdfUrl: "/papers/optimising-the-ml-out-of-typescript.pdf",
+    bibtex: `@techreport{ostera2026optimisingmlts,
+  title       = {Optimising the ML out of TypeScript: Sound Deforestation, Flambda Unboxing, Tail Recursion Modulo Cons, and Region Reclamation under ECMAScript Semantics},
+  author      = {Ostera, Leandro},
+  institution = {Cloudflare},
+  year        = {2026},
+  month       = dec,
+  url         = {https://alloykit.leostera.dev/papers/optimising-the-ml-out-of-typescript.pdf}
+}`,
+  },
 ];

@@ -115,7 +115,7 @@ describe("alloykit.leostera.dev worker", () => {
       }
     }
 
-    expect(RESEARCH_PAPERS).toHaveLength(4);
+    expect(RESEARCH_PAPERS).toHaveLength(5);
     for (const paper of RESEARCH_PAPERS) {
       expect(paper.pdfUrl).toMatch(/^\/papers\/.*\.pdf$/);
       expect(paper.bibtex).toContain("@techreport");
