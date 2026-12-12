@@ -21,6 +21,51 @@ use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
+use thiserror::Error;
+
+/// Typed error describing why a Hono app or route call falls back to the native runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum HonoFallbackError {
+    #[error("non-static member call on Hono app")]
+    NonStaticMemberCall,
+    #[error("{method}() expects {expected}")]
+    InvalidArity {
+        method: &'static str,
+        expected: &'static str,
+    },
+    #[error("dynamic {detail} in .{method}()")]
+    DynamicArgument {
+        method: String,
+        detail: &'static str,
+    },
+    #[error("spread {detail} in {method}()")]
+    SpreadArgument {
+        method: &'static str,
+        detail: &'static str,
+    },
+    #[error(".{method}() missing arguments")]
+    MissingArguments { method: String },
+    #[error(".{method}() missing handler")]
+    MissingHandler { method: String },
+    #[error("unsupported spread/handler in .{method}()")]
+    UnsupportedHandler { method: String },
+    #[error(".{method}() has no runnable handler")]
+    NoRunnableHandler { method: String },
+    #[error("unrecognized sub-app in route()")]
+    UnrecognizedSubApp,
+    #[error("unsupported HTTP method `{method}` in on()")]
+    UnsupportedHttpMethod { method: String },
+    #[error("unsupported Hono method `.{method}()`")]
+    UnsupportedHonoMethod { method: String },
+    #[error("named-exported Hono app may be mounted via parent.route()")]
+    NamedExportedApp,
+    #[error("Hono app variable is reassigned")]
+    ReassignedApp,
+    #[error("Hono app escapes to dynamic expression or uncompiled parent.route()")]
+    EscapedApp,
+    #[error("mutated factory sub-app alias cannot be compiled standalone")]
+    MutatedFactorySubAppAlias,
+}
 
 #[derive(Debug, Default)]
 pub struct HonoAdapter;
@@ -1232,7 +1277,7 @@ fn apply_hono_calls<'a>(
     env: &CallApplyEnv<'a>,
     base_prefix: &str,
     target: &mut CallApplyTarget,
-) -> Result<(), String> {
+) -> Result<(), HonoFallbackError> {
     let mut cur_prefix = base_prefix.to_string();
     let mut chained_path: Option<String> = None;
 
@@ -1243,18 +1288,24 @@ fn apply_hono_calls<'a>(
             .and_then(MemberExpression::static_property_name)
             .and_then(|s| s.as_str())
         else {
-            return Err("non-static member call on Hono app".to_string());
+            return Err(HonoFallbackError::NonStaticMemberCall);
         };
 
         if method_name == "basePath" {
             if call.arguments.len() != 1 {
-                return Err("basePath() expects 1 argument".to_string());
+                return Err(HonoFallbackError::InvalidArity {
+                    method: "basePath",
+                    expected: "1 argument",
+                });
             }
             let Some(p) = call.arguments[0]
                 .as_expression()
                 .and_then(get_static_string)
             else {
-                return Err("dynamic basePath() argument".to_string());
+                return Err(HonoFallbackError::DynamicArgument {
+                    method: "basePath".to_string(),
+                    detail: "argument",
+                });
             };
             cur_prefix = join_hono_paths(&cur_prefix, &p);
             continue;
@@ -1262,10 +1313,16 @@ fn apply_hono_calls<'a>(
 
         if method_name == "onError" {
             if call.arguments.len() != 1 {
-                return Err("onError() expects 1 argument".to_string());
+                return Err(HonoFallbackError::InvalidArity {
+                    method: "onError",
+                    expected: "1 argument",
+                });
             }
             let Some(e) = call.arguments[0].as_expression() else {
-                return Err("spread argument in onError()".to_string());
+                return Err(HonoFallbackError::SpreadArgument {
+                    method: "onError",
+                    detail: "argument",
+                });
             };
             let s = e.span();
             target.on_error = Some(env.source[s.start as usize..s.end as usize].to_string());
@@ -1274,10 +1331,16 @@ fn apply_hono_calls<'a>(
 
         if method_name == "notFound" {
             if call.arguments.len() != 1 {
-                return Err("notFound() expects 1 argument".to_string());
+                return Err(HonoFallbackError::InvalidArity {
+                    method: "notFound",
+                    expected: "1 argument",
+                });
             }
             let Some(e) = call.arguments[0].as_expression() else {
-                return Err("spread argument in notFound()".to_string());
+                return Err(HonoFallbackError::SpreadArgument {
+                    method: "notFound",
+                    detail: "argument",
+                });
             };
             let s = e.span();
             target.not_found = Some(env.source[s.start as usize..s.end as usize].to_string());
@@ -1286,7 +1349,9 @@ fn apply_hono_calls<'a>(
 
         if method_name == "use" {
             if call.arguments.is_empty() {
-                return Err("use() missing arguments".to_string());
+                return Err(HonoFallbackError::MissingArguments {
+                    method: "use".to_string(),
+                });
             }
             let (raw_path, start_idx) = if let Some(p) = call.arguments[0]
                 .as_expression()
@@ -1297,7 +1362,9 @@ fn apply_hono_calls<'a>(
                 ("*".to_string(), 0)
             };
             if start_idx >= call.arguments.len() {
-                return Err("use() missing middleware handler".to_string());
+                return Err(HonoFallbackError::MissingHandler {
+                    method: "use".to_string(),
+                });
             }
             let full_path = if raw_path == "*" || raw_path == "/*" {
                 if cur_prefix.is_empty() || cur_prefix == "/" {
@@ -1316,7 +1383,9 @@ fn apply_hono_calls<'a>(
                 env.openapi,
                 &mut target.elided_openapi,
             ) else {
-                return Err("unsupported spread/handler in use()".to_string());
+                return Err(HonoFallbackError::UnsupportedHandler {
+                    method: "use".to_string(),
+                });
             };
             if exprs.is_empty() {
                 continue;
@@ -1347,16 +1416,25 @@ fn apply_hono_calls<'a>(
 
         if method_name == "route" {
             if call.arguments.len() != 2 {
-                return Err("route() expects 2 arguments".to_string());
+                return Err(HonoFallbackError::InvalidArity {
+                    method: "route",
+                    expected: "2 arguments",
+                });
             }
             let Some(sub_prefix) = call.arguments[0]
                 .as_expression()
                 .and_then(get_static_string)
             else {
-                return Err("dynamic prefix in route()".to_string());
+                return Err(HonoFallbackError::DynamicArgument {
+                    method: "route".to_string(),
+                    detail: "prefix",
+                });
             };
             let Some(sub_arg) = call.arguments[1].as_expression() else {
-                return Err("spread argument in route()".to_string());
+                return Err(HonoFallbackError::SpreadArgument {
+                    method: "route",
+                    detail: "argument",
+                });
             };
             let joined_prefix = join_hono_paths(&cur_prefix, &sub_prefix);
 
@@ -1393,40 +1471,55 @@ fn apply_hono_calls<'a>(
                             );
                             continue;
                         }
-            return Err("unrecognized sub-app in route()".to_string());
+            return Err(HonoFallbackError::UnrecognizedSubApp);
         }
 
         if method_name == "on" {
             if call.arguments.len() < 3 {
-                return Err("on() expects at least 3 arguments".to_string());
+                return Err(HonoFallbackError::InvalidArity {
+                    method: "on",
+                    expected: "at least 3 arguments",
+                });
             }
             let Some(m_arg) = call.arguments[0].as_expression() else {
-                return Err("spread method in on()".to_string());
+                return Err(HonoFallbackError::SpreadArgument {
+                    method: "on",
+                    detail: "method",
+                });
             };
             let mut methods = Vec::new();
             if let Some(ms) = get_static_string(m_arg) {
                 let Some(hm) = HttpMethod::from_hono_method(&ms) else {
-                    return Err(format!("unsupported HTTP method `{ms}` in on()"));
+                    return Err(HonoFallbackError::UnsupportedHttpMethod { method: ms });
                 };
                 methods.push(hm);
             } else if let Expression::ArrayExpression(arr) = unwrap_parens(m_arg) {
                 for el in &arr.elements {
                     let Some(ms) = el.as_expression().and_then(get_static_string) else {
-                        return Err("dynamic method array element in on()".to_string());
+                        return Err(HonoFallbackError::DynamicArgument {
+                            method: "on".to_string(),
+                            detail: "method array element",
+                        });
                     };
                     let Some(hm) = HttpMethod::from_hono_method(&ms) else {
-                        return Err(format!("unsupported HTTP method `{ms}` in on()"));
+                        return Err(HonoFallbackError::UnsupportedHttpMethod { method: ms });
                     };
                     methods.push(hm);
                 }
             } else {
-                return Err("dynamic method in on()".to_string());
+                return Err(HonoFallbackError::DynamicArgument {
+                    method: "on".to_string(),
+                    detail: "method",
+                });
             }
             let Some(raw_path) = call.arguments[1]
                 .as_expression()
                 .and_then(get_static_string)
             else {
-                return Err("dynamic path in on()".to_string());
+                return Err(HonoFallbackError::DynamicArgument {
+                    method: "on".to_string(),
+                    detail: "path",
+                });
             };
             let full_path = join_hono_paths(&cur_prefix, &raw_path);
             let Some(exprs) = expand_handler_args(
@@ -1437,10 +1530,14 @@ fn apply_hono_calls<'a>(
                 env.openapi,
                 &mut target.elided_openapi,
             ) else {
-                return Err("unsupported spread/handler in on()".to_string());
+                return Err(HonoFallbackError::UnsupportedHandler {
+                    method: "on".to_string(),
+                });
             };
             if exprs.is_empty() {
-                return Err("on() missing handler".to_string());
+                return Err(HonoFallbackError::MissingHandler {
+                    method: "on".to_string(),
+                });
             }
             let handlers: Vec<CompiledHandlerIr> = exprs
                 .into_iter()
@@ -1470,10 +1567,14 @@ fn apply_hono_calls<'a>(
 
         // Standard HTTP methods: get/post/put/delete/patch/options/head/all
         let Some(http_method) = HttpMethod::from_hono_method(method_name) else {
-            return Err(format!("unsupported Hono method `.{method_name}()`"));
+            return Err(HonoFallbackError::UnsupportedHonoMethod {
+                method: method_name.to_string(),
+            });
         };
         if call.arguments.is_empty() {
-            return Err(format!(".{method_name}() missing arguments"));
+            return Err(HonoFallbackError::MissingArguments {
+                method: method_name.to_string(),
+            });
         }
         let (full_path, handler_slice) = if let Some(raw_path) = call.arguments[0]
             .as_expression()
@@ -1502,7 +1603,10 @@ fn apply_hono_calls<'a>(
                 }),
             };
             if !arg0_is_handler {
-                return Err(format!("dynamic path argument in .{method_name}()"));
+                return Err(HonoFallbackError::DynamicArgument {
+                    method: method_name.to_string(),
+                    detail: "path argument",
+                });
             }
             if let Some(prev) = &chained_path {
                 (prev.clone(), &call.arguments[..])
@@ -1513,7 +1617,9 @@ fn apply_hono_calls<'a>(
             }
         };
         if handler_slice.is_empty() {
-            return Err(format!(".{method_name}() missing handler"));
+            return Err(HonoFallbackError::MissingHandler {
+                method: method_name.to_string(),
+            });
         }
         let parsed_path = parse_hono_path(&full_path);
         let Some(exprs) = expand_handler_args(
@@ -1524,10 +1630,14 @@ fn apply_hono_calls<'a>(
             env.openapi,
             &mut target.elided_openapi,
         ) else {
-            return Err(format!("unsupported spread/handler in .{method_name}()"));
+            return Err(HonoFallbackError::UnsupportedHandler {
+                method: method_name.to_string(),
+            });
         };
         if exprs.is_empty() {
-            return Err(format!(".{method_name}() has no runnable handler"));
+            return Err(HonoFallbackError::NoRunnableHandler {
+                method: method_name.to_string(),
+            });
         }
         let single_handler = exprs.len() == 1;
         let handlers = exprs
@@ -1989,7 +2099,7 @@ struct AppState {
     mounted_arg_spans: Vec<(usize, usize)>,
     mounted_subs: Vec<String>,
     used_runtime: BTreeSet<&'static str>,
-    fallback_reason: Option<String>,
+    fallback_reason: Option<HonoFallbackError>,
     is_factory_alias: bool,
     elided_openapi: bool,
 }
@@ -2179,10 +2289,8 @@ fn pass1_collect_scope<'a>(
                     if apps.get(root_name).is_some_and(AppState::is_supported) {
                         if apps.get(root_name).is_some_and(|a| a.is_factory_alias) {
                             if let Some(app) = apps.get_mut(root_name) {
-                                app.fallback_reason = Some(
-                                    "mutated factory sub-app alias cannot be compiled standalone"
-                                        .to_string(),
-                                );
+                                app.fallback_reason =
+                                    Some(HonoFallbackError::MutatedFactorySubAppAlias);
                             }
                             continue;
                         }
@@ -2267,8 +2375,7 @@ fn run_fixpoint_escape_check(
     if is_top_level {
         for (name, app) in apps.iter_mut() {
             if app.is_supported() && named_exported_names.contains(name) {
-                app.fallback_reason =
-                    Some("named-exported Hono app may be mounted via parent.route()".to_string());
+                app.fallback_reason = Some(HonoFallbackError::NamedExportedApp);
             }
         }
     }
@@ -2291,7 +2398,7 @@ fn run_fixpoint_escape_check(
         for name in rc.reassigned {
             if let Some(app) = apps.get_mut(&name)
                 && app.is_supported() {
-                    app.fallback_reason = Some("Hono app variable is reassigned".to_string());
+                    app.fallback_reason = Some(HonoFallbackError::ReassignedApp);
                 }
         }
     }
@@ -2340,10 +2447,7 @@ fn run_fixpoint_escape_check(
             for esc_name in checker.escaped {
                 if let Some(app) = apps.get_mut(&esc_name)
                     && app.is_supported() {
-                        app.fallback_reason = Some(
-                            "Hono app escapes to dynamic expression or uncompiled parent.route()"
-                                .to_string(),
-                        );
+                        app.fallback_reason = Some(HonoFallbackError::EscapedApp);
                         changed = true;
                     }
             }

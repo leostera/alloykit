@@ -15,6 +15,22 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
+use thiserror::Error;
+
+/// Typed errors emitted while sandboxing and decoding schema definitions inside QuickJS.
+#[derive(Debug, Error)]
+pub enum SchemaEvalError {
+    #[error("quickjs runtime init failed: {0}")]
+    RuntimeInit(#[source] rquickjs::Error),
+    #[error("quickjs context init failed: {0}")]
+    ContextInit(#[source] rquickjs::Error),
+    #[error("quickjs inspector bootstrap failed: {0}")]
+    Bootstrap(#[source] rquickjs::Error),
+    #[error("quickjs eval failed: {0}")]
+    Eval(#[source] rquickjs::Error),
+    #[error("schema IR decode failed: {0}")]
+    IrDecode(#[from] serde_json::Error),
+}
 
 #[derive(Debug)]
 pub struct SchemaAdapter;
@@ -525,16 +541,19 @@ function __ak_inspect_any(s) {
 }
 "#;
 
+#[derive(Debug)]
 struct InspectedSchema {
     vendor: String,
     ir: SchemaIr,
 }
 
+#[derive(Debug)]
 struct FallbackSchema {
     vendor: String,
     reason: String,
 }
 
+#[derive(Debug)]
 struct QuickJsInspection {
     compiled: FxHashMap<String, InspectedSchema>,
     fallbacks: FxHashMap<String, FallbackSchema>,
@@ -887,6 +906,7 @@ impl BundleAdapter for SchemaAdapter {
             }
         }
 
+        let mut diagnostics: Vec<Diagnostic> = Vec::new();
         if !fallback_targets.is_empty() {
             fallback_roots.sort();
             fallback_roots.dedup();
@@ -895,17 +915,26 @@ impl BundleAdapter for SchemaAdapter {
             for (tmp, expr_src) in &fallback_extras {
                 full_slice.push_str(&format!("const {tmp} = ({expr_src});\n"));
             }
-            if let Ok(qjs_res) = eval_schemas_in_quickjs(&full_slice, &fallback_targets) {
-                for (k, v) in qjs_res.compiled {
-                    inspected_map.entry(k).or_insert(v);
+            match eval_schemas_in_quickjs(&full_slice, &fallback_targets) {
+                Ok(qjs_res) => {
+                    for (k, v) in qjs_res.compiled {
+                        inspected_map.entry(k).or_insert(v);
+                    }
+                    for (k, fb) in qjs_res.fallbacks {
+                        fallback_reasons.entry(k).or_insert(fb);
+                    }
                 }
-                for (k, fb) in qjs_res.fallbacks {
-                    fallback_reasons.entry(k).or_insert(fb);
+                Err(err) => {
+                    diagnostics.push(Diagnostic::warning(
+                        "schema",
+                        "schema.quickjs.eval_error",
+                        err.to_string(),
+                        None,
+                    ));
                 }
             }
         }
 
-        let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let mut fallback_vendors: FxHashSet<String> = FxHashSet::default();
         for (k, fb) in &fallback_reasons {
             fallback_vendors.insert(fb.vendor.clone());
@@ -1822,8 +1851,8 @@ struct PooledQuickJs {
 }
 
 impl PooledQuickJs {
-    fn new() -> Result<Self, String> {
-        let rt = Runtime::new().map_err(|e| format!("quickjs runtime init failed: {e}"))?;
+    fn new() -> Result<Self, SchemaEvalError> {
+        let rt = Runtime::new().map_err(SchemaEvalError::RuntimeInit)?;
         rt.set_memory_limit(QJS_MEMORY_LIMIT_BYTES);
         let deadline_ns = Arc::new(AtomicU64::new(u64::MAX));
         let deadline_ref = Arc::clone(&deadline_ns);
@@ -1832,7 +1861,7 @@ impl PooledQuickJs {
             limit != u64::MAX && monotonic_nanos() > limit
         })));
 
-        let ctx = Context::full(&rt).map_err(|e| format!("quickjs context init failed: {e}"))?;
+        let ctx = Context::full(&rt).map_err(SchemaEvalError::ContextInit)?;
         let bootstrap = format!(
             "{SCHEMA_INSPECTOR_JS}\n\
             const __ak_base_globals = new Set(Object.getOwnPropertyNames(globalThis));\n\
@@ -1845,7 +1874,7 @@ impl PooledQuickJs {
             }}\n"
         );
         ctx.with(|c| c.eval::<(), _>(bootstrap))
-            .map_err(|e| format!("quickjs inspector bootstrap failed: {e}"))?;
+            .map_err(SchemaEvalError::Bootstrap)?;
 
         Ok(Self {
             rt,
@@ -1855,13 +1884,13 @@ impl PooledQuickJs {
         })
     }
 
-    fn eval_script(&mut self, script: &str) -> Result<String, String> {
+    fn eval_script(&mut self, script: &str) -> Result<String, SchemaEvalError> {
         let limit = monotonic_nanos().saturating_add(QJS_EVAL_TIMEOUT_NS);
         self.deadline_ns.store(limit, Ordering::Relaxed);
         let result = self
             .ctx
             .with(|c| c.eval::<String, _>(script))
-            .map_err(|e| format!("quickjs eval failed: {e}"));
+            .map_err(SchemaEvalError::Eval);
         self.deadline_ns.store(u64::MAX, Ordering::Relaxed);
 
         self.evals = self.evals.wrapping_add(1);
@@ -1882,7 +1911,7 @@ thread_local! {
 fn eval_schemas_in_quickjs(
     slice_js: &str,
     target_vars: &[String],
-) -> Result<QuickJsInspection, String> {
+) -> Result<QuickJsInspection, SchemaEvalError> {
     let entries: Vec<String> = target_vars
         .iter()
         .map(|v| {
@@ -1911,8 +1940,7 @@ fn eval_schemas_in_quickjs(
         res
     })?;
 
-    let raw_map: FxHashMap<String, serde_json::Value> =
-        serde_json::from_str(&json_str).map_err(|e| format!("schema ir decode failed: {e}"))?;
+    let raw_map: FxHashMap<String, serde_json::Value> = serde_json::from_str(&json_str)?;
     let mut compiled: FxHashMap<String, InspectedSchema> = FxHashMap::default();
     let mut fallbacks: FxHashMap<String, FallbackSchema> = FxHashMap::default();
     for (k, v) in raw_map {
@@ -2231,5 +2259,14 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
             r2.compiled.get("S2").map(|s| &s.ir),
             Some(SchemaIr::Number { .. })
         ));
+    }
+
+    #[test]
+    fn quickjs_eval_failure_returns_typed_schema_eval_error() {
+        let err = eval_schemas_in_quickjs("const broken = ;", &["broken".to_string()])
+            .expect_err("invalid JS slice must return SchemaEvalError::Eval");
+        assert!(matches!(err, SchemaEvalError::Eval(_)));
+        assert!(std::error::Error::source(&err).is_some());
+        assert!(err.to_string().contains("quickjs eval failed"));
     }
 }

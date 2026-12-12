@@ -1,22 +1,12 @@
 use std::fmt;
+use thiserror::Error;
 
 /// Typed configuration error for Cloudflare Workers target settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum WorkerdConfigError {
+    #[error("invalid workerd compatibility_date (expected YYYY-MM-DD): {0}")]
     InvalidCompatibilityDate(String),
 }
-
-impl fmt::Display for WorkerdConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidCompatibilityDate(raw) => {
-                write!(f, "invalid workerd compatibility_date (expected YYYY-MM-DD): {raw}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for WorkerdConfigError {}
 
 /// Validated Cloudflare Workers `compatibility_date` (`YYYY-MM-DD`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

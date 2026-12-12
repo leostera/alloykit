@@ -6,7 +6,7 @@ use alloyc_adapter_hono::HonoAdapter;
 use alloyc_air::target::CLOUDFLARE_WORKERD_V8;
 use alloyc_mir::TextEdit;
 use alloyc_opt::{
-    compile_bundle, minify_js, minify_js_with_map, CompileError, CompileOptions,
+    compile_bundle, minify_js, minify_js_with_map, CompileError, CompileOptions, CompileStage,
 };
 use oxc_sourcemap::{OwnedSourceMap, SourceMapBuilder};
 
@@ -303,15 +303,27 @@ fn typed_errors_for_invalid_sourcemap_and_syntax() {
         CompileError::Provenance(ProvenanceError::SourceMapParse(_))
     ));
 
-    // 2. Invalid JS syntax in minify_js -> CompileError::Parse
+    // 2. Invalid JS syntax in minify_js -> CompileError::Parse with typed OxcDiagnostic source
     let parse_err = minify_js("export const = ;", true).expect_err("invalid JS should error");
     assert!(matches!(
         parse_err,
         CompileError::Parse {
-            stage: "minify",
+            stage: CompileStage::Minify,
             ..
         }
     ));
+    assert!(std::error::Error::source(&parse_err).is_some());
+
+    let parse_err_no_mangle =
+        minify_js("export const = ;", false).expect_err("invalid JS should error");
+    assert!(matches!(
+        parse_err_no_mangle,
+        CompileError::Parse {
+            stage: CompileStage::Minify,
+            ..
+        }
+    ));
+    assert!(std::error::Error::source(&parse_err_no_mangle).is_some());
 
     // 3. Invalid source map directly in minify_js_with_map -> CompileError::SourceMapParse
     let map_err = minify_js_with_map("export const x = 1;", "a.mjs", true, Some("{bad"))
