@@ -176,7 +176,7 @@ export const FACT_10 = 3628800;`,
           items: [
             "**`.akx` cross-module summary + shared AST cache (`@alloykit/core`):** Caches per-module exports, constants, purity flags, and parsed ASTs across passes instead of reparsing source text repeatedly.",
             "**Pre-staging const & dead-branch fold:** Runs before library adapters in Vite, esbuild, and Bun so dead `if (ENABLE_DEBUG) { app.get(dynamicPath, ...); }` blocks vanish *before* `@alloykit/hono` runs — unlocking 100% runtime stripping.",
-            "**Self-tail-call elimination & OCaml TRMC (`[@tail_mod_cons]`):** Lowers both self-tail recursion and tail-modulo-constructor recursion (`return n + sum(n - 1)`, `return [v, ...filterPos(arr, i + 1)]`, bitwise `|`/`&`/`^`, and short-circuit `&&`/`||`/`??`) into zero-stack labeled `while (true)` loops — verified to 100,000+ frames with zero stack overflow.",
+            "**Self-tail-call elimination & OCaml TRMC (`[@tail_mod_cons]`):** Lowers both self-tail recursion and tail-modulo-constructor recursion (`return n + sum(n - 1)`, array spread `[v, ...filterPos(arr, i + 1)]`, **object-spread TRMC** `{ [n]: x, ...many(x, n - 1) }` turning O(n²) into O(n) with full ECMA-262 key-order/Symbol/`__proto__` parity, bitwise `|`/`&`/`^`, and short-circuit `&&`/`||`/`??`) into zero-stack labeled `while (true)` loops — verified to 100,000+ frames with zero stack overflow.",
             "**Uncurried arity specialization:** Lowers multi-arg curried helpers (`mulAdd(x)(y)(5)`) directly into uncurried calls and composes with fixpoint inlining straight into `x * y + 5`.",
             "**Flambda worker-wrapper option-bag unboxing:** Rewrites private `function formatUrl({ host, port = 443, tls = true })` into flat positional arguments `function formatUrl(host, port = 443, tls = true)` with zero per-call object allocation (preserving exact JS evaluation order).",
             "**Two-level lexical return-IIFE flattening & flow-sensitive shape narrowing:** Flattens pipeline IIFEs into enclosing statements and tracks proven `Array.isArray`, `typeof`, `!= null`, and `_tag` facts (with mutated-`let` guards) so redundant `Array.isArray` fallbacks disappear inside guarded branches.",
@@ -334,13 +334,13 @@ const pos = lookupOriginalPosition(res.map, /* compiledLine */ 4, /* compiledCol
             ],
             [
               "**Local differential & fuzz oracles**",
-              "75 test suites across all 12 packages",
-              "**2,476 / 2,476 assertions**",
+              "76 test suites across all 12 packages",
+              "**2,507 / 2,507 assertions**",
             ],
             [
               "**Upstream Effect & Hono suites**",
               "`effect@4.2.1` (1,379) + 3 Effect libs (2,754) + `hono@5.0.0` (619)",
-              "**4,752 / 4,752 passing** (7,228 core checks)",
+              "**4,752 / 4,752 passing** (7,259 core checks)",
             ],
             [
               "**Cloudflare Workflows** (production)",

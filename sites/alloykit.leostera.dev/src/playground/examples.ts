@@ -19,6 +19,12 @@ export function filterPos(arr: number[], i: number): number[] {
   return v > 0 ? [v, ...filterPos(arr, i + 1)] : filterPos(arr, i + 1);
 }
 
+// 1b. Object-Spread TRMC: O(n^2) -> O(n) zero-stack while(true)
+export function makeKeys(v: string, n: number): Record<number, string> {
+  if (n <= 0) return {};
+  return { [n]: v, ...makeKeys(v, n - 1) };
+}
+
 // 2. ReScript uncurried arity specialization + fixpoint inlining -> x * y + 5
 const mulAdd = (a: number) => (b: number) => (c: number) => a * b + c;
 export function linear(x: number, y: number): number {

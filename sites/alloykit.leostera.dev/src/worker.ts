@@ -54,7 +54,7 @@ export const onboarding = [
   "- Zero eval or new Function — safe under strict Cloudflare Workers CSP.",
   "- Note: Lean 4 & Spock run strictly offline in AlloyKit's own repo to verify our compiler's rewrite rules —",
   "  user builds run only pure TypeScript inside Vite/esbuild/Bun with zero Lean dependency.",
-  "- Verified across 7,228 zero-regression checks (75/75 local suites / 2,476 assertions + upstream Effect & Hono),",
+  "- Verified across 7,259 zero-regression checks (76/76 local suites / 2,507 assertions + upstream Effect & Hono),",
   "  11/11 offline Lean 4.36.0 proof modules (4,136 LOC, 111 theorems + 11 non-vacuity witnesses, 0 sorry, 0 axiom), 62 dual-semantics Spock specs (228/228 models),",
   "  2,850+ real Cloudflare Workflows workerd tests across 22 Vite 8 Workers (24/24 Valibot sites lowered),",
   "  KeystoneDB Worker (2.26x faster writes, -15.5% gzip, 427 ms Vite build, 12/12 workerd) & mcpfs-server (163/163), and 0 Semguard errors.",
