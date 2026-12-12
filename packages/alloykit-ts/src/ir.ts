@@ -193,10 +193,18 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number): string {
     }
 
     case "join": {
-      const sepRaw = `__ak_sr${id}`;
       const sepVar = `__ak_sep${id}`;
-      prologue.push(`const ${sepRaw} = ${ir.terminal.sepExpr};`);
-      prologue.push(`const ${sepVar} = ${sepRaw} === undefined ? "," : String(${sepRaw});`);
+      const sepTrim = ir.terminal.sepExpr.trim();
+      const isStrLit = (sepTrim.startsWith('"') && sepTrim.endsWith('"')) || (sepTrim.startsWith("'") && sepTrim.endsWith("'"));
+      if (isStrLit) {
+        prologue.push(`const ${sepVar} = ${sepTrim};`);
+      } else if (sepTrim === "undefined") {
+        prologue.push(`const ${sepVar} = ",";`);
+      } else {
+        const sepRaw = `__ak_sr${id}`;
+        prologue.push(`const ${sepRaw} = ${ir.terminal.sepExpr};`);
+        prologue.push(`const ${sepVar} = ${sepRaw} === undefined ? "," : String(${sepRaw});`);
+      }
       prologue.push(`let ${outVar} = "";`);
       prologue.push(`let ${firstVar} = true;`);
       leafEmitter = (v) => [

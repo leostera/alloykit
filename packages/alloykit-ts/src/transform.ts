@@ -503,9 +503,10 @@ function matchObjectEntriesPipeline(
     // Only pure filter stages may precede a final map stage (once mapped to non-tuple, bail)
     if (stages.some((s) => s.kind === "map")) return null;
 
-    // Tuple scalarization on final map `([k, v]) => [newK, newV]` into Object.fromEntries / new Map!
+    // Tuple scalarization on final map `([k, v]) => [newK, newV]` (incl. `as const` / `satisfies`) into Object.fromEntries / new Map!
     if (isLast && step.method === "map" && (terminal.kind === "toObject" || terminal.kind === "toMap")) {
-      const raw = unwrapParens(bodyExpr);
+      let raw = unwrapParens(bodyExpr);
+      while (ts.isAsExpression(raw) || ts.isSatisfiesExpression(raw)) raw = unwrapParens(raw.expression);
       if (
         ts.isArrayLiteralExpression(raw) &&
         raw.elements.length === 2 &&
@@ -631,9 +632,10 @@ function matchArrayPipeline(
       const cb = extractPureUnaryCallback(args[0], sf, source, `__AK_P${i}__`);
       if (!cb) return null;
 
-      // Tuple scalarization for `new Map(xs.map(x => [k, v]))` and `Object.fromEntries(xs.map(x => [k, v]))`!
+      // Tuple scalarization for `new Map(xs.map(x => [k, v]))` and `Object.fromEntries(xs.map(x => [k, v] as const))`!
       if (isLast && (containerKind === "toMap" || containerKind === "toObject") && step.method === "map" && cb.rawBody && cb.paramName) {
-        const raw = unwrapParens(cb.rawBody);
+        let raw = unwrapParens(cb.rawBody);
+        while (ts.isAsExpression(raw) || ts.isSatisfiesExpression(raw)) raw = unwrapParens(raw.expression);
         if (ts.isArrayLiteralExpression(raw) && raw.elements.length === 2 &&
             !ts.isSpreadElement(raw.elements[0]!) && !ts.isSpreadElement(raw.elements[1]!) &&
             !ts.isOmittedExpression(raw.elements[0]!) && !ts.isOmittedExpression(raw.elements[1]!)) {
@@ -1775,7 +1777,7 @@ async function runTsPass(
         hoistedDecls.push(`const ${tblVar} = ${primObj.literal};`);
         const keySrc = source.slice(node.argumentExpression.getStart(sf), node.argumentExpression.getEnd());
         const repl =
-          primObj.entries.length <= 8
+          primObj.entries.length <= budgets.maxUnrollMembership
             ? emitStaticObjLookupFastPath(primObj.entries, tblVar, keySrc, ts.isIdentifier(unwrapParens(node.argumentExpression)), id)
             : `${tblVar}[${keySrc}]`;
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: repl });
@@ -1820,6 +1822,71 @@ async function runTsPass(
     if (ts.isForOfStatement(node) && !node.awaitModifier && !ts.isLabeledStatement(node.parent)) {
       const init = node.initializer;
       const expr = unwrapParens(node.expression);
+
+      // 2b-i. `for (const [k, v] of Object.entries(obj)) { body }` -> own-property for..in loop (zero [[k,v]] allocs!)
+      // Guarded against body mutating `obj` (delete/add keys mid-loop would diverge from Object.entries snapshot!)
+      if (
+        options.optimize !== "size" &&
+        !shadowed.has("Object") &&
+        ts.isVariableDeclarationList(init) &&
+        init.declarations.length === 1 &&
+        ts.isArrayBindingPattern(init.declarations[0]!.name) &&
+        ts.isCallExpression(expr) &&
+        ts.isPropertyAccessExpression(expr.expression) &&
+        ts.isIdentifier(expr.expression.expression) &&
+        expr.expression.expression.text === "Object" &&
+        expr.expression.name.text === "entries" &&
+        expr.arguments.length === 1 &&
+        !ts.isSpreadElement(expr.arguments[0]!)
+      ) {
+        const pat = init.declarations[0]!.name;
+        const elems = pat.elements;
+        if (
+          elems.length === 2 &&
+          !ts.isOmittedExpression(elems[0]!) &&
+          !elems[0]!.dotDotDotToken &&
+          !elems[0]!.initializer &&
+          ts.isIdentifier(elems[0]!.name) &&
+          !ts.isOmittedExpression(elems[1]!) &&
+          !elems[1]!.dotDotDotToken &&
+          !elems[1]!.initializer &&
+          ts.isIdentifier(elems[1]!.name)
+        ) {
+          const kName = elems[0]!.name.text;
+          const vName = elems[1]!.name.text;
+          const arg0 = unwrapParens(expr.arguments[0]!);
+          let bodyTouchesObjOrMutates = false;
+          if (ts.isIdentifier(arg0)) {
+            const objIdent = arg0.text;
+            const checkBody = (n: ts.Node): void => {
+              if (bodyTouchesObjOrMutates) return;
+              if (ts.isDeleteExpression(n)) { bodyTouchesObjOrMutates = true; return; }
+              if (ts.isIdentifier(n) && n.text === objIdent && isValueIdentifierReference(n)) {
+                bodyTouchesObjOrMutates = true;
+                return;
+              }
+              ts.forEachChild(n, checkBody);
+            };
+            checkBody(node.statement);
+          } else if (!ts.isObjectLiteralExpression(arg0)) {
+            bodyTouchesObjOrMutates = true;
+          }
+          if (kName !== vName && !bodyTouchesObjOrMutates) {
+            const id = uid++;
+            const oVar = `__ak_oe${id}`;
+            const kVar = `__ak_ok${id}`;
+            const declKw = (init.flags & ts.NodeFlags.Const) !== 0 ? "const" : "let";
+            const objSrc = source.slice(expr.arguments[0]!.getStart(sf), expr.arguments[0]!.getEnd());
+            const bodySrc = source.slice(node.statement.getStart(sf), node.statement.getEnd());
+            const replacement = `{ const ${oVar} = ${objSrc}; if (${oVar} == null) Object.entries(${oVar}); for (const ${kVar} in ${oVar}) { if (!Object.prototype.hasOwnProperty.call(${oVar}, ${kVar})) continue; ${declKw} ${kName} = ${kVar}, ${vName} = ${oVar}[${kVar}]; ${bodySrc} } }`;
+            edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement });
+            sites++;
+            options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:forOfObjectEntries" });
+            return;
+          }
+        }
+      }
+
       if (
         ts.isVariableDeclarationList(init) &&
         init.declarations.length === 1 &&
@@ -1827,7 +1894,15 @@ async function runTsPass(
         ts.isCallExpression(expr)
       ) {
         const pipeIr = matchArrayPipeline(expr, sf, source, 1, undefined, undefined, flowEnv);
-        if (pipeIr && pipeIr.terminal.kind === "collect" && !pipeIr.stages.some((s) => s.kind === "flatMap")) {
+        // Never re-lower the generated `else { for (const x of __ak_faN.filter(...)) }` fallback branch across fixpoint passes!
+        // Under optimize: "size", only emit for-of fusion when receiver is a known Array (avoids else-fallback bloat).
+        if (
+          pipeIr &&
+          !pipeIr.receiverExpr.startsWith("__ak_fa") &&
+          (options.optimize !== "size" || pipeIr.receiverIsKnownArray) &&
+          pipeIr.terminal.kind === "collect" &&
+          !pipeIr.stages.some((s) => s.kind === "flatMap")
+        ) {
           const id = uid++;
           const arrVar = `__ak_fa${id}`;
           const idxVar = `__ak_fi${id}`;
@@ -2381,7 +2456,7 @@ async function runTsPass(
             const id = uid++;
             if (method === "has") {
               const keys = mapEntries.map(([k]) => k);
-              if (keys.length <= 8) {
+              if (keys.length <= budgets.maxUnrollMembership) {
                 edits.push({
                   start: node.getStart(sf),
                   end: node.getEnd(),
@@ -2392,7 +2467,7 @@ async function runTsPass(
                 hoistedDecls.push(`const ${setVar} = /*#__PURE__*/ new Set([${keys.join(", ")}]);`);
                 edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: `${setVar}.has(${targetSrc})` });
               }
-            } else if (mapEntries.length <= 8) {
+            } else if (mapEntries.length <= budgets.maxUnrollMembership) {
               edits.push({
                 start: node.getStart(sf),
                 end: node.getEnd(),
@@ -2426,7 +2501,7 @@ async function runTsPass(
           const targetArg = node.arguments[0]!;
           const targetSrc = source.slice(targetArg.getStart(sf), targetArg.getEnd());
           const id = uid++;
-          if (staticItems.length <= 8) {
+          if (staticItems.length <= budgets.maxUnrollMembership) {
             const replacement = emitStaticIncludesUnroll(
               staticItems,
               targetSrc,
@@ -2470,7 +2545,12 @@ async function runTsPass(
       const isSingleReduce =
         ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "reduce";
       const pipeIr = matchArrayPipeline(node, sf, source, isSingleReduce ? 1 : 2, undefined, undefined, flowEnv);
-      if (pipeIr && !typedArrayBindings.has(pipeIr.receiverExpr)) {
+      // Under optimize: "size", skip code-expanding fallback array pipelines unless receiver is proven Array!
+      if (
+        pipeIr &&
+        !typedArrayBindings.has(pipeIr.receiverExpr) &&
+        (options.optimize !== "size" || pipeIr.receiverIsKnownArray)
+      ) {
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
         sites++;
         options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:arrayPipeline" });

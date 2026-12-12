@@ -39,6 +39,7 @@ const RUNTIME_REF_MAP: HonoRuntimeRefs = {
   toError: "__ak_h_toError",
   head: "__ak_h_head",
   HonoCtx: "__ak_h_Ctx",
+  EMPTY_PARAMS: "__ak_h_ep",
   makeApp: "__ak_h_makeApp",
   validate: "__ak_h_validate",
 };
@@ -57,6 +58,7 @@ const RUNTIME_EXPORT_NAME: Record<keyof HonoRuntimeRefs, string> = {
   toError: "_toError",
   head: "_head",
   HonoCtx: "_HonoCtx",
+  EMPTY_PARAMS: "_EMPTY_PARAMS",
   makeApp: "_makeApp",
   validate: "_validate",
 };

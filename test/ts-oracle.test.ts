@@ -2001,4 +2001,70 @@ export function process(nums: number[]) {
       await pair.cleanup();
     }
   });
+
+  test("V8 profiling optimizations: no 3x for-of re-lowering, OptimizePreset size vs speed budgets, as-const Object.fromEntries, for-of Object.entries", async () => {
+    const src = `
+      export function sumFilteredForOf(items: number[]): number {
+        let s = 0;
+        for (const x of items.filter((n) => n > 0).map((n) => n * 2)) {
+          s += x;
+        }
+        return s;
+      }
+
+      export function asConstFromEntries(xs: Array<{ id: string; v: number }>) {
+        return Object.fromEntries(xs.filter((x) => x.v > 0).map((x) => [x.id, x.v * 2] as const));
+      }
+
+      export function sumObjectEntries(rec: Record<string, number>): number {
+        let total = 0;
+        for (const [k, v] of Object.entries(rec)) {
+          total += k.length + v;
+        }
+        return total;
+      }
+
+      export function mutatingObjectEntries(rec: Record<string, number>): number {
+        let total = 0;
+        for (const [k, v] of Object.entries(rec)) {
+          total += v;
+          delete rec.b;
+        }
+        return total;
+      }
+
+      const ROLES = ["a", "b", "c", "d", "e", "f"];
+      export function isRole(r: string): boolean {
+        return ROLES.includes(r);
+      }
+    `;
+
+    const balanced = await transformTsSource(src, "prof-opts.ts", { optimize: "balanced" });
+    const sizeMode = await transformTsSource(src, "prof-opts.ts", { optimize: "size" });
+    expect(balanced).not.toBeNull();
+    expect(sizeMode).not.toBeNull();
+
+    // No 3x fixpoint re-lowering: __ak_fa appears only ONCE for sumFilteredForOf (not nested 3x!)
+    const faCount = (balanced!.code.match(/const __ak_fa\d+/g) ?? []).length;
+    expect(faCount).toBe(1);
+
+    // optimize: "size" is strictly smaller than "balanced" (wires maxUnrollMembership=4 & skips unknown-receiver fallback bloat)
+    expect(sizeMode!.code.length).toBeLessThan(balanced!.code.length);
+
+    // for-of Object.entries fused for sumObjectEntries (not mutatingObjectEntries!)
+    expect(balanced!.code).toContain("hasOwnProperty.call");
+
+    const pair = await buildTsPair(src);
+    try {
+      expect(pair.compiledMod.sumFilteredForOf([-1, 2, 3])).toBe(10);
+      expect(pair.compiledMod.asConstFromEntries([{ id: "a", v: 3 }, { id: "b", v: 0 }])).toEqual({ a: 6 });
+      expect(pair.compiledMod.sumObjectEntries({ aa: 10, b: 5 })).toBe(18);
+      // mutatingObjectEntries MUST preserve Object.entries snapshot semantics (visits b even after deleting it on iteration 1!)
+      expect(pair.compiledMod.mutatingObjectEntries({ a: 1, b: 2 })).toBe(3);
+      expect(pair.compiledMod.isRole("c")).toBe(true);
+      expect(pair.compiledMod.isRole("z")).toBe(false);
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

@@ -169,13 +169,15 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 
 async function runSchema(schema: unknown, raw: unknown): Promise<unknown> {
   if (typeof schema === "function") {
-    return await (schema as (v: unknown) => unknown)(raw);
+    const out = (schema as (v: unknown) => unknown)(raw);
+    return out && typeof (out as PromiseLike<unknown>).then === "function" ? await out : out;
   }
   if (schema !== null && typeof schema === "object") {
     const obj = schema as Record<string, unknown>;
     const std = obj["~standard"];
     if (std !== null && typeof std === "object" && typeof (std as { validate?: unknown }).validate === "function") {
-      const res = await (std as { validate: (v: unknown) => unknown }).validate(raw);
+      const maybeRes = (std as { validate: (v: unknown) => unknown }).validate(raw);
+      const res = maybeRes && typeof (maybeRes as PromiseLike<unknown>).then === "function" ? await maybeRes : maybeRes;
       if (res !== null && typeof res === "object" && "issues" in res && (res as { issues?: unknown }).issues) {
         const issues = (res as { issues: unknown }).issues;
         throw new Error(typeof issues === "string" ? issues : JSON.stringify(issues, null, 2));

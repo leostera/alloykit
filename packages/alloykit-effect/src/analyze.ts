@@ -148,6 +148,7 @@ export interface ModuleAnalysisContext {
   readonly filePath: string;
   readonly imports: EffectImportMap;
   readonly schemaHelpers: CompiledSchemaHelpers;
+  readonly nodePaths?: ReadonlyArray<string>;
   /** Service class ident -> canonical service tag string */
   readonly services: Map<string, string>;
   /** Service tag -> method name -> compiled method info (from Layer.succeed/sync/effect) */
@@ -723,7 +724,7 @@ export async function analyzeEffectExpr(
     ) {
       let validatorCode: string;
       try {
-        const liveSchema = await evaluateExpressionSlice(ctx.sf, ctx.source, ctx.filePath, outer.arguments[0]!);
+        const liveSchema = await evaluateExpressionSlice(ctx.sf, ctx.source, ctx.filePath, outer.arguments[0]!, ctx.nodePaths);
         validatorCode = compileEffectV4Schema(liveSchema, ctx.schemaHelpers);
       } catch (err) {
         throw new AlloyEffectUnsupportedError(`Schema decode fallback: ${err instanceof Error ? err.message : String(err)}`);

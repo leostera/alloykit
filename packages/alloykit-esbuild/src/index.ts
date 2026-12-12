@@ -107,15 +107,19 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
           if (preFolded !== null) { sm?.recordStage(current, preFolded); current = preFolded; changed = true; }
         }
 
+        const nodePaths = options.nodePaths ?? build.initialOptions.nodePaths;
+
         // 1. Effect v4 + Effect Schema v4
         if (options.effect !== false) {
-          const effRes = await transformEffectSource(current, args.path, options);
+          const effRes = await transformEffectSource(current, args.path, {
+            ...options,
+            ...(nodePaths ? { nodePaths } : {}),
+          });
           if (effRes) { sm?.recordStage(current, effRes.code); current = effRes.code; changed = true; }
         }
 
         // 2. Standalone Schema (Zod / Valibot / ArkType / Yup)
         if (options.schema !== false) {
-          const nodePaths = options.nodePaths ?? build.initialOptions.nodePaths;
           const schemaRes = await transformSchemaSource(current, args.path, {
             ...baseOpts,
             ...(options.schemaRuntimeModule ? { runtimeModule: options.schemaRuntimeModule } : {}),

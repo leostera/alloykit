@@ -27,6 +27,8 @@ function emitProcedureCase(
   refs: TrpcRuntimeRefs,
   prefix: string,
   used: Set<keyof TrpcRuntimeRefs>,
+  hoistedStageDecls: string[],
+  procIdx: number,
 ): string {
   const pathLit = JSON.stringify(proc.path);
   const kindLit = JSON.stringify(proc.kind);
@@ -96,8 +98,11 @@ function emitProcedureCase(
       if (stage.kind === "input") return `["i", (${stage.schemaExprSrc})]`;
       return `["o", (${stage.schemaExprSrc})]`;
     });
+    // Cache stage array once per procedure (lazy-init avoids TDZ while eliminating per-request nested array allocs!)
+    const stVar = `${prefix}_st${procIdx}`;
+    hoistedStageDecls.push(`let ${stVar};`);
     lines.push(
-      `      return await ${refs.runStages}([${stageExprs.join(", ")}], (${proc.resolverExprSrc}), ${vCtx}, ${vGetRaw}, ${pathLit}, ${kindLit});`,
+      `      return await ${refs.runStages}(${stVar} ?? (${stVar} = [${stageExprs.join(", ")}]), (${proc.resolverExprSrc}), ${vCtx}, ${vGetRaw}, ${pathLit}, ${kindLit});`,
     );
   }
 
@@ -120,8 +125,12 @@ export function emitTrpcDispatch(
   const vGetRaw = `${safePrefix}_getRaw`;
   const vMethod = `${safePrefix}_method`;
 
-  const cases = ir.procedures.map((proc) => emitProcedureCase(proc, refs, safePrefix, used));
+  const hoistedStageDecls: string[] = [];
+  const cases = ir.procedures.map((proc, idx) =>
+    emitProcedureCase(proc, refs, safePrefix, used, hoistedStageDecls, idx),
+  );
   const dispatchFnDecl = [
+    ...hoistedStageDecls,
     `async function ${fnName}(${vPath}, ${vCtx}, ${vGetRaw}, ${vMethod}) {`,
     `  switch (${vPath}) {`,
     ...cases,

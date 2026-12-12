@@ -55,6 +55,8 @@ export interface EffectDiagnostic {
 export interface EffectTransformOptions {
   /** Optimization preset (default: "balanced"). */
   readonly optimize?: OptimizePreset;
+  /** Extra module resolution paths forwarded to build-time Effect Schema evaluation. */
+  readonly nodePaths?: ReadonlyArray<string>;
   /**
    * How to handle Effect sites that require fiber runtime or unsupported ops:
    * - "fallback" (default): keep that call site on native `effect`
@@ -189,6 +191,7 @@ export async function transformEffectSource(
     filePath,
     imports,
     schemaHelpers,
+    ...(options.nodePaths ? { nodePaths: options.nodePaths } : {}),
     services: new Map(),
     serviceMethods: new Map(),
     layers: new Map(),
@@ -731,7 +734,7 @@ export async function transformEffectSource(
         const outer = unwrapParens(call.node.expression) as ts.CallExpression;
         let validator: string;
         try {
-          const liveSchema = await evaluateExpressionSlice(sf, source, filePath, outer.arguments[0]!);
+          const liveSchema = await evaluateExpressionSlice(sf, source, filePath, outer.arguments[0]!, options.nodePaths);
           validator = compileEffectV4Schema(liveSchema, {
             failExpr: (pathExpr, msgLit) => {
               usedRuntime.add("schemaThrow");
@@ -861,7 +864,7 @@ export async function transformEffectSource(
       if (call.kind === "schemaStandardV1") {
         let validator: string;
         try {
-          const liveSchema = await evaluateExpressionSlice(sf, source, filePath, call.node.arguments[0]!);
+          const liveSchema = await evaluateExpressionSlice(sf, source, filePath, call.node.arguments[0]!, options.nodePaths);
           validator = compileEffectV4Schema(liveSchema, schemaHelpers);
         } catch (err) {
           throw new AlloyEffectUnsupportedError(`Schema.toStandardSchemaV1 compile fallback: ${err instanceof Error ? err.message : String(err)}`);
@@ -881,7 +884,7 @@ export async function transformEffectSource(
         const outer = unwrapParens(call.node.expression) as ts.CallExpression;
         let validator: string;
         try {
-          const liveSchema = await evaluateExpressionSlice(sf, source, filePath, outer.arguments[0]!);
+          const liveSchema = await evaluateExpressionSlice(sf, source, filePath, outer.arguments[0]!, options.nodePaths);
           validator = compileEffectV4Schema(liveSchema, schemaHelpers);
         } catch (err) {
           throw new AlloyEffectUnsupportedError(`Schema.is compile fallback: ${err instanceof Error ? err.message : String(err)}`);

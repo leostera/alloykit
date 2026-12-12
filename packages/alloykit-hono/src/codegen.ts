@@ -20,6 +20,7 @@ export interface HonoRuntimeRefs {
   readonly toError: string;
   readonly head: string;
   readonly HonoCtx: string;
+  readonly EMPTY_PARAMS: string;
   readonly makeApp: string;
   readonly validate: string;
 }
@@ -219,8 +220,9 @@ export function emitHonoFetch(
   const errorCall = (errVar: string): string => {
     if (hasCustomOnError) {
       used.add("HonoCtx");
+      used.add("EMPTY_PARAMS");
       used.add("toError");
-      return `(() => { const __ak_e2 = ${rt.toError}(${errVar}); const __ak_ec = new ${rt.HonoCtx}(__ak_req, __ak_path, {}, __ak_env, __ak_ctx); __ak_ec.error = __ak_e2; return (${hoistedOnError!})(__ak_e2, __ak_ec); })()`;
+      return `(() => { const __ak_e2 = ${rt.toError}(${errVar}); const __ak_ec = new ${rt.HonoCtx}(__ak_req, __ak_path, ${rt.EMPTY_PARAMS}, __ak_env, __ak_ctx); __ak_ec.error = __ak_e2; return (${hoistedOnError!})(__ak_e2, __ak_ec); })()`;
     }
     return `${rt.onError}(${errVar})`;
   };
@@ -234,7 +236,8 @@ ${nf.scalarBodyJs}
 })()`;
       }
       used.add("HonoCtx");
-      return `(${hoistedNotFound!})(new ${rt.HonoCtx}(__ak_req, __ak_path, {}, __ak_env, __ak_ctx))`;
+      used.add("EMPTY_PARAMS");
+      return `(${hoistedNotFound!})(new ${rt.HonoCtx}(__ak_req, __ak_path, ${rt.EMPTY_PARAMS}, __ak_env, __ak_ctx))`;
     }
     return `${rt.notFound}()`;
   };
@@ -392,7 +395,10 @@ ${nf.scalarBodyJs}
   }
 
   // ── GENERAL PATH (with Middleware onion dispatch — still 100% zero Hono router!) ──
+  // Uses flat stride-2 __ak_chain [fn0, params0, fn1, params1, ...] + shared _EMPTY_PARAMS
+  // + O(1) switch(__ak_path) coalescing for contiguous static routes (zero tuple/empty-obj allocs!).
   used.add("HonoCtx");
+  used.add("EMPTY_PARAMS");
   if (hasCustomOnError) used.add("toError");
   const lines: string[] = [];
   lines.push(`function ${fnName}(__ak_req, __ak_env, __ak_ctx) {`);
@@ -405,7 +411,46 @@ ${nf.scalarBodyJs}
   lines.push(`  try {`);
 
   let matchIdx = 0;
-  for (const entry of app.entries) {
+  let ei = 0;
+  while (ei < app.entries.length) {
+    const entry = app.entries[ei]!;
+    // Coalesce contiguous exact-static routes with the same single HTTP method into O(1) switch(__ak_path)!
+    if (entry.path.isStatic && entry.methods.length === 1 && !entry.methods.includes("ALL")) {
+      const method = entry.methods[0]!;
+      const byPath = new Map<string, Array<{ readonly hRef: string }>>();
+      let ej = ei;
+      while (
+        ej < app.entries.length &&
+        app.entries[ej]!.path.isStatic &&
+        app.entries[ej]!.methods.length === 1 &&
+        app.entries[ej]!.methods[0] === method
+      ) {
+        const cur = app.entries[ej]!;
+        let list = byPath.get(cur.path.raw);
+        if (!list) {
+          list = [];
+          byPath.set(cur.path.raw, list);
+        }
+        for (const h of cur.handlers) {
+          list.push({ hRef: hoistFn(h.rawFnSource, cur.stmtIdx ?? -1) });
+        }
+        ej++;
+      }
+      if (byPath.size >= 2) {
+        const mCond = method === "GET" ? `__ak_method === "GET" || __ak_isHead` : `__ak_method === ${JSON.stringify(method)}`;
+        lines.push(`    if (${mCond}) {`);
+        lines.push(`      switch (__ak_path) {`);
+        for (const [p, hs] of byPath) {
+          const pushArgs = hs.map((x) => `${x.hRef}, ${rt.EMPTY_PARAMS}`).join(", ");
+          lines.push(`        case ${JSON.stringify(p)}: __ak_chain.push(${pushArgs}); break;`);
+        }
+        lines.push(`      }`);
+        lines.push(`    }`);
+        ei = ej;
+        continue;
+      }
+    }
+
     const id = `__ak_e${matchIdx++}`;
     const mCond = methodCondExpr(entry.methods, "__ak_method");
     if (!entry.path.isStatic && entry.path.paramNames.length > 0) used.add("dec");
@@ -417,16 +462,19 @@ ${nf.scalarBodyJs}
     if (matcher.setup) {
       for (const sl of matcher.setup.split("\n")) lines.push(`      ${sl}`);
     }
-    const entryParams = buildParamsObject(matcher.paramVars);
-    for (const h of entry.handlers) {
-      const hRef = hoistFn(h.rawFnSource, entry.stmtIdx ?? -1);
-      lines.push(`      __ak_chain.push([${hRef}, ${entryParams}]);`);
+    const entryParams = matcher.paramVars.size === 0 ? rt.EMPTY_PARAMS : buildParamsObject(matcher.paramVars);
+    const pushArgs = entry.handlers
+      .map((h) => `${hoistFn(h.rawFnSource, entry.stmtIdx ?? -1)}, ${entryParams}`)
+      .join(", ");
+    if (pushArgs.length > 0) {
+      lines.push(`      __ak_chain.push(${pushArgs});`);
     }
     lines.push(`    }`);
+    ei++;
   }
 
   const nfArg = hasCustomNotFound ? `, ${hoistedNotFound!}` : "";
-  lines.push(`    const __ak_c = new ${rt.HonoCtx}(__ak_req, __ak_path, {}, __ak_env, __ak_ctx${nfArg});`);
+  lines.push(`    const __ak_c = new ${rt.HonoCtx}(__ak_req, __ak_path, ${rt.EMPTY_PARAMS}, __ak_env, __ak_ctx${nfArg});`);
   lines.push(`    const __ak_handleErr = (__ak_e) => {`);
   lines.push(`      const __ak_errObj = ${hasCustomOnError ? `${rt.toError}(__ak_e)` : "__ak_e"};`);
   lines.push(`      if (__ak_errObj instanceof Error) __ak_c.error = __ak_errObj;`);
@@ -452,14 +500,15 @@ ${nf.scalarBodyJs}
   lines.push(`        __ak_reachedEnd = true;`);
   lines.push(`        return __ak_c.finalized ? Promise.resolve() : __ak_runNotFound();`);
   lines.push(`      }`);
-  lines.push(`      const [__ak_fn, __ak_ep] = __ak_chain[i];`);
+  lines.push(`      const __ak_fn = __ak_chain[i];`);
+  lines.push(`      const __ak_ep = __ak_chain[i + 1];`);
   lines.push(`      const __ak_prevP = __ak_c._params;`);
   lines.push(`      __ak_c._params = __ak_ep;`);
   lines.push(`      let __ak_called = false;`);
   lines.push(`      const __ak_next = () => {`);
   lines.push(`        if (__ak_called) return Promise.reject(new Error("next() called multiple times"));`);
   lines.push(`        __ak_called = true;`);
-  lines.push(`        return __ak_dispatch(i + 1);`);
+  lines.push(`        return __ak_dispatch(i + 2);`);
   lines.push(`      };`);
   lines.push(`      let __ak_out;`);
   lines.push(`      try { __ak_out = __ak_fn(__ak_c, __ak_next); } catch (__ak_e) { __ak_c._params = __ak_prevP; return __ak_handleErr(__ak_e); }`);
@@ -472,7 +521,7 @@ ${nf.scalarBodyJs}
   lines.push(`    };`);
   lines.push(`    return __ak_dispatch(0).then(() => {`);
   lines.push(`      if (!__ak_c.finalized) {`);
-  lines.push(`        if (!__ak_reachedEnd && __ak_chain.length > 1) {`);
+  lines.push(`        if (!__ak_reachedEnd && __ak_chain.length > 2) {`);
   lines.push(`          return __ak_handleErr(new Error("Context is not finalized. Did you forget to return a Response object or await next()?")).then(() => (__ak_isHead ? ${rt.head}(__ak_c.res) : __ak_c.res));`);
   lines.push(`        }`);
   lines.push(`        return __ak_runNotFound().then(() => (__ak_isHead ? ${rt.head}(__ak_c.res) : __ak_c.res));`);

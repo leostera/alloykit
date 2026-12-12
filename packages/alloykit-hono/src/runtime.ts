@@ -227,26 +227,102 @@ export function _head(res: Response): Response {
   return new Response(null, { status: res.status, headers: res.headers });
 }
 
+/** Shared frozen empty params object (zero per-request/per-stage {} allocation). */
+export const _EMPTY_PARAMS: Record<string, string> = Object.freeze(Object.create(null));
+
+/** Prototype-backed HonoRequest wrapper (zero per-request closure allocations). */
+class _HonoReq {
+  raw: Request;
+  readonly url: string;
+  readonly method: string;
+  readonly path: string;
+  private readonly _ctx: _HonoCtx;
+  private _bodyCache: Record<string, Promise<unknown>> | null = null;
+  private _valid: Record<string, unknown> | null = null;
+
+  constructor(raw: Request, path: string, ctx: _HonoCtx) {
+    this.raw = raw;
+    this.url = raw.url;
+    this.method = raw.method;
+    this.path = path;
+    this._ctx = ctx;
+  }
+
+  param(key?: string): unknown {
+    return key === undefined ? this._ctx._params : this._ctx._params[key];
+  }
+
+  query(key?: string): unknown {
+    return _query(this.url, key);
+  }
+
+  queries(key?: string): unknown {
+    return _queries(this.url, key);
+  }
+
+  header(name?: string): unknown {
+    const hdrs = this.raw.headers;
+    if (name !== undefined) return hdrs.get(name) ?? undefined;
+    const out: Record<string, string> = {};
+    hdrs.forEach((v, k) => {
+      out[k.toLowerCase()] = v;
+    });
+    return out;
+  }
+
+  // Audit #7 D7-11: Memoize body parsing promises identically to HonoRequest.bodyCache
+  // so zValidator("json", S) / middleware + handler `await c.req.json()` never throws ERR_BODY_ALREADY_USED!
+  json(): Promise<any> {
+    if (!this._bodyCache) this._bodyCache = Object.create(null);
+    return (this._bodyCache!["json"] ??= this.raw.json()) as Promise<any>;
+  }
+
+  text(): Promise<string> {
+    if (!this._bodyCache) this._bodyCache = Object.create(null);
+    return (this._bodyCache!["text"] ??= this.raw.text()) as Promise<string>;
+  }
+
+  arrayBuffer(): Promise<ArrayBuffer> {
+    if (!this._bodyCache) this._bodyCache = Object.create(null);
+    return (this._bodyCache!["arrayBuffer"] ??= this.raw.arrayBuffer()) as Promise<ArrayBuffer>;
+  }
+
+  blob(): Promise<Blob> {
+    if (!this._bodyCache) this._bodyCache = Object.create(null);
+    return (this._bodyCache!["blob"] ??= this.raw.blob()) as Promise<Blob>;
+  }
+
+  formData(): Promise<FormData> {
+    if (!this._bodyCache) this._bodyCache = Object.create(null);
+    return (this._bodyCache!["formData"] ??= this.raw.formData()) as Promise<FormData>;
+  }
+
+  async parseBody(): Promise<Record<string, unknown>> {
+    const ct = (this.raw.headers.get("content-type") ?? "").toLowerCase();
+    if (ct.includes("multipart/form-data") || ct.includes("application/x-www-form-urlencoded")) {
+      const fd = await this.formData();
+      const out: Record<string, unknown> = {};
+      fd.forEach((v, k) => {
+        out[k] = v;
+      });
+      return out;
+    }
+    return {};
+  }
+
+  valid(target: string): unknown {
+    return this._valid ? this._valid[target] : undefined;
+  }
+
+  addValidatedData(target: string, data: unknown): void {
+    if (!this._valid) this._valid = Object.create(null) as Record<string, unknown>;
+    this._valid[target] = data;
+  }
+}
+
 /** Lightweight Hono-compatible Context used ONLY when middleware or non-scalarizable handlers need c. */
 export class _HonoCtx {
-  readonly req: {
-    raw: Request;
-    readonly url: string;
-    readonly method: string;
-    readonly path: string;
-    param: (key?: string) => unknown;
-    query: (key?: string) => unknown;
-    queries: (key?: string) => unknown;
-    header: (name?: string) => unknown;
-    json: () => Promise<unknown>;
-    text: () => Promise<string>;
-    arrayBuffer: () => Promise<ArrayBuffer>;
-    blob: () => Promise<Blob>;
-    formData: () => Promise<FormData>;
-    parseBody: () => Promise<Record<string, unknown>>;
-    valid: (target: string) => unknown;
-    addValidatedData: (target: string, data: unknown) => void;
-  };
+  readonly req: _HonoReq;
   readonly env: unknown;
   readonly executionCtx: unknown;
   error: Error | undefined = undefined;
@@ -255,12 +331,10 @@ export class _HonoCtx {
   private _res: Response | undefined = undefined;
   private _finalized = false;
   private _vars: Map<string, unknown> | null = null;
-  private _valid: Record<string, unknown> | null = null;
-  private _bodyCache: Record<string, Promise<unknown>> | null = null;
+  private _varProxy: Record<string, unknown> | null = null;
   private _notFoundFn: ((c: _HonoCtx) => Response | Promise<Response>) | undefined;
-  private _renderer: (content: string, ...args: unknown[]) => Response | Promise<Response>;
+  private _renderer: ((content: string, ...args: unknown[]) => Response | Promise<Response>) | null = null;
   _params: Record<string, string>;
-  readonly var: Record<string, unknown>;
 
   constructor(
     raw: Request,
@@ -274,74 +348,23 @@ export class _HonoCtx {
     this.executionCtx = executionCtx;
     this._notFoundFn = notFoundFn;
     this._params = params;
-    this._renderer = (content: string) => this.html(content);
-    const url = raw.url;
-    const self = this;
-    this.req = {
-      raw,
-      url,
-      method: raw.method,
-      path,
-      param: (key?: string) => (key === undefined ? self._params : self._params[key]),
-      query: (key?: string) => _query(url, key),
-      queries: (key?: string) => _queries(url, key),
-      header: (name?: string) => {
-        const hdrs = self.req.raw.headers;
-        if (name !== undefined) return hdrs.get(name) ?? undefined;
-        const out: Record<string, string> = {};
-        hdrs.forEach((v, k) => {
-          out[k.toLowerCase()] = v;
-        });
-        return out;
-      },
-      // Audit #7 D7-11: Memoize body parsing promises identically to HonoRequest.bodyCache
-      // so zValidator("json", S) / middleware + handler `await c.req.json()` never throws ERR_BODY_ALREADY_USED!
-      json: () => {
-        if (!self._bodyCache) self._bodyCache = Object.create(null);
-        return (self._bodyCache!["json"] ??= self.req.raw.json()) as Promise<any>;
-      },
-      text: () => {
-        if (!self._bodyCache) self._bodyCache = Object.create(null);
-        return (self._bodyCache!["text"] ??= self.req.raw.text()) as Promise<string>;
-      },
-      arrayBuffer: () => {
-        if (!self._bodyCache) self._bodyCache = Object.create(null);
-        return (self._bodyCache!["arrayBuffer"] ??= self.req.raw.arrayBuffer()) as Promise<ArrayBuffer>;
-      },
-      blob: () => {
-        if (!self._bodyCache) self._bodyCache = Object.create(null);
-        return (self._bodyCache!["blob"] ??= self.req.raw.blob()) as Promise<Blob>;
-      },
-      formData: () => {
-        if (!self._bodyCache) self._bodyCache = Object.create(null);
-        return (self._bodyCache!["formData"] ??= self.req.raw.formData()) as Promise<FormData>;
-      },
-      parseBody: async () => {
-        const ct = (self.req.raw.headers.get("content-type") ?? "").toLowerCase();
-        if (ct.includes("multipart/form-data") || ct.includes("application/x-www-form-urlencoded")) {
-          const fd = await self.req.formData();
-          const out: Record<string, unknown> = {};
-          fd.forEach((v, k) => {
-            out[k] = v;
-          });
-          return out;
-        }
-        return {};
-      },
-      valid: (target: string) => (self._valid ? self._valid[target] : undefined),
-      addValidatedData: (target: string, data: unknown) => {
-        if (!self._valid) self._valid = Object.create(null) as Record<string, unknown>;
-        self._valid[target] = data;
-      },
-    };
-    this.var = new Proxy(
-      {},
-      {
-        get(_t, prop) {
-          return typeof prop === "string" ? self._vars?.get(prop) : undefined;
+    this.req = new _HonoReq(raw, path, this);
+  }
+
+  /** Lazy proxy for `c.var` — zero Proxy allocation on requests that never read `c.var`. */
+  get var(): Record<string, unknown> {
+    if (!this._varProxy) {
+      const self = this;
+      this._varProxy = new Proxy(
+        {},
+        {
+          get(_t, prop) {
+            return typeof prop === "string" ? self._vars?.get(prop) : undefined;
+          },
         },
-      },
-    );
+      );
+    }
+    return this._varProxy;
   }
 
   get finalized(): boolean {
@@ -404,16 +427,25 @@ export class _HonoCtx {
   header(name: string, value: string | undefined, opts?: { append?: boolean }): void {
     const append = !!opts?.append;
     if (this._res) {
-      const h = new Headers(this._res.headers);
-      if (value === undefined) h.delete(name);
-      else if (append) h.append(name, value);
-      else h.set(name, value);
-      this._res = new Response(this._res.body, {
-        status: this._res.status,
-        statusText: this._res.statusText,
-        headers: h,
-      });
-      return;
+      // Fast path: mutate mutable Response headers in-place (zero Headers/Response re-cloning!).
+      // Falls back to cloning once when this._res has immutable headers (e.g. upstream fetch()).
+      try {
+        if (value === undefined) this._res.headers.delete(name);
+        else if (append) this._res.headers.append(name, value);
+        else this._res.headers.set(name, value);
+        return;
+      } catch {
+        const h = new Headers(this._res.headers);
+        if (value === undefined) h.delete(name);
+        else if (append) h.append(name, value);
+        else h.set(name, value);
+        this._res = new Response(this._res.body, {
+          status: this._res.status,
+          statusText: this._res.statusText,
+          headers: h,
+        });
+        return;
+      }
     }
     if (!this._preparedHeaders) this._preparedHeaders = [];
     this._preparedHeaders.push([name, value, append]);
@@ -468,47 +500,48 @@ export class _HonoCtx {
     return r;
   }
 
-  text = (data: string, status?: number | ResponseInit, headers?: HeadersInit): Response => {
-    return this._build(data, null, status, headers);
-  };
+  text(data: string, status?: number | ResponseInit, headers?: HeadersInit): Response {
+    return this ? this._build(data, null, status, headers) : _text(data, status, headers);
+  }
 
-  json = (data: unknown, status?: number | ResponseInit, headers?: HeadersInit): Response => {
-    return this._build(JSON.stringify(data), JSON_HDR, status, headers);
-  };
+  json(data: unknown, status?: number | ResponseInit, headers?: HeadersInit): Response {
+    return this ? this._build(JSON.stringify(data), JSON_HDR, status, headers) : _json(data, status, headers);
+  }
 
-  html = (data: string, status?: number | ResponseInit, headers?: HeadersInit): Response => {
-    return this._build(data, HTML_HDR, status, headers);
-  };
+  html(data: string, status?: number | ResponseInit, headers?: HeadersInit): Response {
+    return this ? this._build(data, HTML_HDR, status, headers) : _html(data, status, headers);
+  }
 
-  body = (data: BodyInit | null, status?: number | ResponseInit, headers?: HeadersInit): Response => {
-    return this._build(data, null, status, headers);
-  };
+  body(data: BodyInit | null, status?: number | ResponseInit, headers?: HeadersInit): Response {
+    return this ? this._build(data, null, status, headers) : _body(data, status, headers);
+  }
 
-  newResponse = (data: BodyInit | null, status?: number | ResponseInit, headers?: HeadersInit): Response => {
-    return this._build(data, null, status, headers);
-  };
+  newResponse(data: BodyInit | null, status?: number | ResponseInit, headers?: HeadersInit): Response {
+    return this ? this._build(data, null, status, headers) : _body(data, status, headers);
+  }
 
-  redirect = (location: string | URL, status = 302): Response => {
+  redirect(location: string | URL, status = 302): Response {
     const r = _redirect(location, status);
-    if (!this._finalized) {
+    if (this && !this._finalized) {
       this._res = r;
       this._finalized = true;
     }
     return r;
-  };
+  }
 
-  notFound = (): Response | Promise<Response> => {
-    if (this._notFoundFn) return this._notFoundFn(this);
+  notFound(): Response | Promise<Response> {
+    if (this && this._notFoundFn) return this._notFoundFn(this);
     return _notFound();
-  };
+  }
 
-  setRenderer = (renderer: (content: string, ...args: unknown[]) => Response | Promise<Response>): void => {
+  setRenderer(renderer: (content: string, ...args: unknown[]) => Response | Promise<Response>): void {
     this._renderer = renderer;
-  };
+  }
 
-  render = (content: string, ...args: unknown[]): Response | Promise<Response> => {
-    return this._renderer(content, ...args);
-  };
+  render(content: string, ...args: unknown[]): Response | Promise<Response> {
+    if (this._renderer) return this._renderer(content, ...args);
+    return this.html(content);
+  }
 }
 
 export interface CompiledHonoApp {
@@ -533,6 +566,17 @@ export function _validate(
   style: "standard" | "zod" | "valibot",
   hook?: (result: Record<string, unknown>, c: _HonoCtx) => unknown,
 ): (c: _HonoCtx, next: () => Promise<void>) => Promise<Response | void> {
+  // Resolve validator function ONCE at middleware construction (not Reflect.get on every request!)
+  const stdObj =
+    (typeof schema === "object" || typeof schema === "function") && schema !== null
+      ? ((schema as Record<string, unknown>)["~standard"] as { version?: number; validate?: (v: unknown) => unknown } | undefined)
+      : undefined;
+  const stdValidate = stdObj && stdObj.version === 1 && typeof stdObj.validate === "function" ? stdObj.validate.bind(stdObj) : null;
+  const safeParseFn =
+    !stdValidate && typeof schema === "object" && schema !== null && typeof (schema as Record<string, unknown>)["safeParse"] === "function"
+      ? ((schema as Record<string, unknown>)["safeParse"] as (v: unknown) => Record<string, unknown>).bind(schema)
+      : null;
+
   return async (c: _HonoCtx, next: () => Promise<void>) => {
     let raw: unknown;
     if (target === "json") {
@@ -551,47 +595,64 @@ export function _validate(
       raw = await c.req.parseBody();
     }
 
-    let result: Record<string, unknown>;
-    const std =
-      (typeof schema === "object" || typeof schema === "function") && schema !== null
-        ? (Reflect.get(schema, "~standard") as { version?: number; validate?: (v: unknown) => unknown } | undefined)
-        : undefined;
+    if (stdValidate) {
+      const maybeOut = stdValidate(raw) as { value?: unknown; issues?: ReadonlyArray<unknown>; then?: unknown };
+      const out = (maybeOut && typeof maybeOut.then === "function" ? await (maybeOut as Promise<{ value?: unknown; issues?: ReadonlyArray<unknown> }>) : maybeOut);
+      const hasIssues = Boolean(out && out.issues);
 
-    if (std && std.version === 1 && typeof std.validate === "function") {
-      const out = (await std.validate(raw)) as { value?: unknown; issues?: ReadonlyArray<unknown> };
-      if (out && out.issues) {
-        result =
-          style === "zod"
-            ? { success: false, error: { issues: out.issues }, data: raw, target }
-            : style === "valibot"
-              ? { typed: false, success: false, output: raw, issues: out.issues, target }
-              : { success: false, error: out.issues, data: raw, target };
-      } else {
-        const val = out ? out.value : undefined;
-        result =
-          style === "valibot"
-            ? { typed: true, success: true, output: val, issues: undefined, data: val, target }
-            : { success: true, data: val, target };
+      // Fast path when no custom hook is present (zero intermediate wrapper object on valid requests!)
+      if (!hook) {
+        if (hasIssues) {
+          const errBody =
+            style === "zod"
+              ? { success: false, error: { issues: out.issues }, data: raw, target }
+              : style === "valibot"
+                ? { typed: false, success: false, output: raw, issues: out.issues, target }
+                : { success: false, error: out.issues, data: raw };
+          return c.json(errBody, 400);
+        }
+        c.req.addValidatedData(target, out ? out.value : undefined);
+        await next();
+        return;
       }
-    } else if (typeof schema === "object" && schema !== null && typeof Reflect.get(schema, "safeParse") === "function") {
-      const sp = Reflect.apply(Reflect.get(schema, "safeParse") as (...a: unknown[]) => unknown, schema, [raw]) as Record<string, unknown>;
-      result = { ...sp, target };
-    } else {
-      throw new Error("Unsupported validator schema in @alloykit/hono");
-    }
 
-    if (hook) {
+      const result: Record<string, unknown> = hasIssues
+        ? style === "zod"
+          ? { success: false, error: { issues: out.issues }, data: raw, target }
+          : style === "valibot"
+            ? { typed: false, success: false, output: raw, issues: out.issues, target }
+            : { success: false, error: out.issues, data: raw, target }
+        : style === "valibot"
+          ? { typed: true, success: true, output: out ? out.value : undefined, issues: undefined, data: out ? out.value : undefined, target }
+          : { success: true, data: out ? out.value : undefined, target };
+
       const hr = await hook(result, c);
       if (hr instanceof Response) return hr;
+      if (!result.success) {
+        if (style === "standard") {
+          return c.json({ success: false, error: result.error, data: result.data }, 400);
+        }
+        return c.json(result, 400);
+      }
+      c.req.addValidatedData(target, "data" in result ? result.data : result.output);
+      await next();
+      return;
     }
 
-    if (!result.success) {
-      return c.json(result, 400);
+    if (safeParseFn) {
+      const sp = safeParseFn(raw);
+      const result: Record<string, unknown> = { ...sp, target };
+      if (hook) {
+        const hr = await hook(result, c);
+        if (hr instanceof Response) return hr;
+      }
+      if (!result.success) return c.json(result, 400);
+      c.req.addValidatedData(target, "data" in result ? result.data : result.output);
+      await next();
+      return;
     }
 
-    const validData = "data" in result ? result.data : result.output;
-    c.req.addValidatedData(target, validData);
-    await next();
+    throw new Error("Unsupported validator schema in @alloykit/hono");
   };
 }
 

@@ -210,6 +210,22 @@ function emitNode(ctx: EmitCtx, ast: RawAst, v: string, pathExpr: string, hints?
         const item = nextVar(ctx, "_el");
         const elemPath = `${pathExpr} + "[" + ${idx} + "]"`;
         const elemBody = emitNode(ctx, elemAst, item, elemPath);
+        // Only allocate an output array when the element validator rebuilds/strips values (e.g. Objects/Arrays/Union).
+        const elemRewritesItem = elemBody.includes(`${item} = `);
+        if (elemRewritesItem) {
+          const outArr = nextVar(ctx, "_arr");
+          return (
+            `if (!Array.isArray(${v})) ${failStmt(ctx, pathExpr, "expected array")}\n` +
+            emitChecks(ctx, v, pathExpr, ast.checks) +
+            `const ${outArr} = new Array(${v}.length);\n` +
+            `for (let ${idx} = 0; ${idx} < ${v}.length; ${idx}++) {\n` +
+            `  let ${item} = ${v}[${idx}];\n` +
+            elemBody +
+            `  ${outArr}[${idx}] = ${item};\n` +
+            `}\n` +
+            `${v} = ${outArr};\n`
+          );
+        }
         return (
           `if (!Array.isArray(${v})) ${failStmt(ctx, pathExpr, "expected array")}\n` +
           emitChecks(ctx, v, pathExpr, ast.checks) +
