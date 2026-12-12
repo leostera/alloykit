@@ -2142,6 +2142,15 @@ export function process(nums: number[]) {
       }
     `;
 
+    // 0. ts:iifeInline MUST preserve /*#__PURE__*/ (() => ...)() tree-shaking shields!
+    const pureShield = await transformTsSource(
+      'export const S = /*#__PURE__*/ (() => (makeObj(makeField())))();\nexport const Plain = (() => 1 + 2)();\n',
+      "pure-shield.ts",
+    );
+    expect(pureShield).not.toBeNull();
+    expect(pureShield!.code).toContain("/*#__PURE__*/ (() => (makeObj(makeField())))()");
+    expect(pureShield!.code).toContain("Plain = (3)");
+
     // 1. cloudflare-workerd-v8: omits typeof ab.transfer check, keeps 4096 B gate, emits preAwaitDrop (`parsed = undefined;`), hoists static Uint8Array
     const workerd = await transformTsSource(src, "target-test.ts", { target: "cloudflare-workerd-v8" });
     expect(workerd).not.toBeNull();

@@ -162,6 +162,10 @@ export function tryInlineIife(
 ): string | null {
   if (call.questionDotToken) return null;
   if (call.arguments.some((a) => ts.isSpreadElement(a))) return null;
+  // Preserve bundler tree-shaking purity shields (/*#__PURE__*/ (() => expr)() / /*@__PURE__*/ ...):
+  // unwrapping exposes inner sub-calls (e.g. z.object({ a: z.string() })) and defeats dead-schema DCE!
+  const leadingTrivia = source.slice(call.pos, call.getStart(sf));
+  if (leadingTrivia.includes("#__PURE__") || leadingTrivia.includes("@__PURE__")) return null;
 
   const callee = unwrapParens(call.expression);
   if (!ts.isArrowFunction(callee) && !ts.isFunctionExpression(callee)) return null;
