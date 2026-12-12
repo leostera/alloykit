@@ -297,11 +297,32 @@ pub fn detect_xstate_bindings(ctx: &AdapterContext<'_>) -> DetectedXStateBinding
     let mut bindings = DetectedXStateBindings::default();
     let src = ctx.source;
 
-    if !src.contains("xstate")
+    let has_cross_chunk_xstate = ctx.provenance.is_some_and(|p| p.imports_package("xstate"));
+    if !has_cross_chunk_xstate
+        && !src.contains("xstate")
         && !src.contains("createMachine")
         && !src.contains("__xstatenode")
     {
         return bindings;
+    }
+
+    // 0. Cross-chunk ESM imports resolved in Pass 2
+    if let Some(prov) = ctx.provenance {
+        for (local, origin) in &prov.cross_chunk_imports().symbols {
+            if origin.package != "xstate" {
+                continue;
+            }
+            if origin.is_namespace {
+                bindings.namespaces.insert(local.clone());
+            } else if let Some(orig) = origin.original_name.as_deref() {
+                bindings.add_original(orig, local.clone());
+            }
+        }
+        for (ns_name, ns) in &prov.cross_chunk_imports().namespaces {
+            if ns.sole_package.as_deref() == Some("xstate") {
+                bindings.namespaces.insert(ns_name.clone());
+            }
+        }
     }
 
     // 1. Direct ESM imports (`import { ... } from "xstate"` or `import * as XS from "xstate"`)

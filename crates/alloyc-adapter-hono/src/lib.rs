@@ -10,7 +10,9 @@ use crate::ir::{
     RouteEntryIr, ValidatorSpecIr,
 };
 use crate::scalarize::scalarize_handler;
-use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter, Diagnostic};
+use alloyc_adapter::{
+    AdapterContext, AdapterResult, BundleAdapter, Diagnostic, DiscoveredSymbol, ExportOrigin,
+};
 pub(crate) use alloyc_mir::{get_static_string, push_binding_names_filtered, push_one_stmt_decl_names_filtered as push_stmt_decl_names_filtered, unwrap_parens};
 use alloyc_mir::{ScopeStack, TextEdit};
 use oxc_ast::ast::{
@@ -74,6 +76,50 @@ pub struct HonoAdapter;
 impl BundleAdapter for HonoAdapter {
     fn name(&self) -> &'static str {
         "hono"
+    }
+
+    fn discover_exports(&self, ctx: &AdapterContext<'_>) -> Vec<DiscoveredSymbol> {
+        let mut out = Vec::new();
+        let detected = find_hono_classes(ctx);
+        for cls in detected.classes {
+            out.push(DiscoveredSymbol {
+                local_name: cls,
+                origin: ExportOrigin {
+                    package: "hono".to_string(),
+                    original_name: Some("Hono".to_string()),
+                    source_path: None,
+                    is_namespace: false,
+                },
+            });
+        }
+        let factory = detect_hono_factory(ctx);
+        for f in factory.create_factory_fns {
+            if f != "createFactory" {
+                out.push(DiscoveredSymbol {
+                    local_name: f,
+                    origin: ExportOrigin {
+                        package: "hono".to_string(),
+                        original_name: Some("createFactory".to_string()),
+                        source_path: None,
+                        is_namespace: false,
+                    },
+                });
+            }
+        }
+        for f in factory.create_middleware_fns {
+            if f != "createMiddleware" && f != "defineMiddleware" {
+                out.push(DiscoveredSymbol {
+                    local_name: f,
+                    origin: ExportOrigin {
+                        package: "hono".to_string(),
+                        original_name: Some("createMiddleware".to_string()),
+                        source_path: None,
+                        is_namespace: false,
+                    },
+                });
+            }
+        }
+        out
     }
 
     fn pre_normalize(&self, _ctx: &AdapterContext<'_>) -> Vec<TextEdit> {
@@ -584,6 +630,17 @@ fn find_hono_classes(ctx: &AdapterContext<'_>) -> HonoClassDetection {
     let mut router_names = FxHashSet::default();
     let mut class_infos: Vec<ClassInfo> = Vec::new();
 
+    if let Some(prov) = ctx.provenance {
+        for (local, origin) in &prov.cross_chunk_imports().symbols {
+            if origin.package == "hono"
+                && matches!(origin.original_name.as_deref(), Some("Hono" | "HonoBase"))
+            {
+                hono_classes.insert(local.clone());
+                hono_base_names.insert(local.clone());
+            }
+        }
+    }
+
     for stmt in &ctx.program.body {
         let s_span = stmt.span();
         let pkg = ctx.provenance.map(|p| p.pkg_at(s_span.start as usize));
@@ -693,6 +750,18 @@ fn detect_hono_validators(ctx: &AdapterContext<'_>) -> (FxHashSet<String>, Vec<S
     let mut wrapper_fns = FxHashSet::default();
     let mut pkgs = FxHashSet::default();
 
+    if let Some(prov) = ctx.provenance {
+        for (local, origin) in &prov.cross_chunk_imports().symbols {
+            if matches!(
+                origin.package.as_str(),
+                "@hono/zod-validator" | "@hono/standard-validator" | "@hono/valibot-validator"
+            ) {
+                pkgs.insert(origin.package.clone());
+                wrapper_fns.insert(local.clone());
+            }
+        }
+    }
+
     for stmt in &ctx.program.body {
         let s_span = stmt.span();
         let src = &ctx.source[s_span.start as usize..s_span.end as usize];
@@ -740,6 +809,19 @@ struct HonoFactoryInfo {
 /// Detect bundled `hono/factory` (`Factory`, `createFactory`, `createMiddleware`/`defineMiddleware`).
 fn detect_hono_factory(ctx: &AdapterContext<'_>) -> HonoFactoryInfo {
     let mut info = HonoFactoryInfo::default();
+    if let Some(prov) = ctx.provenance {
+        for (local, origin) in &prov.cross_chunk_imports().symbols {
+            if origin.package == "hono" {
+                match origin.original_name.as_deref() {
+                    Some("createFactory") => { info.create_factory_fns.insert(local.clone()); }
+                    Some("createMiddleware" | "defineMiddleware") => {
+                        info.create_middleware_fns.insert(local.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 
     for stmt in &ctx.program.body {
         let sp = stmt.span();
@@ -788,6 +870,16 @@ struct OpenApiInfo {
 /// Detect `hono-openapi`'s `describeRoute` pure metadata middleware helper.
 fn detect_hono_openapi(ctx: &AdapterContext<'_>) -> OpenApiInfo {
     let mut info = OpenApiInfo::default();
+    if let Some(prov) = ctx.provenance {
+        for (local, origin) in &prov.cross_chunk_imports().symbols {
+            if origin.package == "hono-openapi" {
+                info.has_openapi_pkg = true;
+                if origin.original_name.as_deref() == Some("describeRoute") {
+                    info.describe_route_fns.insert(local.clone());
+                }
+            }
+        }
+    }
     for stmt in &ctx.program.body {
         let sp = stmt.span();
         let src = &ctx.source[sp.start as usize..sp.end as usize];

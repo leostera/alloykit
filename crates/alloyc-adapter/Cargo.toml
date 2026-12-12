@@ -10,8 +10,13 @@ alloyc-air = { path = "../alloyc-air" }
 alloyc-mir = { path = "../alloyc-mir" }
 memchr = "2"
 oxc_ast = "0.162"
+oxc_ast_visit = "0.162"
 oxc_sourcemap = "11.0"
 oxc_span = "0.162"
 rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+
+[dev-dependencies]
+oxc_allocator = "0.162"
+oxc_parser = "0.162"

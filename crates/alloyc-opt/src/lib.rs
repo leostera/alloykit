@@ -4,6 +4,7 @@ pub mod deforest;
 pub mod dispatch;
 pub mod erase;
 pub mod error;
+pub mod esm_sweep;
 pub mod fuel_eval;
 pub mod inline;
 pub mod licm;
@@ -15,5 +16,8 @@ pub mod trmc;
 
 pub use error::{CompileError, CompileStage};
 pub use minify::{minify_js, minify_js_with_chain, minify_js_with_map, MinifyOptions, MinifyOutput};
-pub use pipeline::{compile_bundle, CompileOptions, CompileResult, CompileStats, CompileTimings};
+pub use pipeline::{
+    compile_bundle, compile_bundle_with_hints, CompileOptions, CompileResult, CompileStats,
+    CompileTimings, CrossChunkCompileHints,
+};
 pub use sourcemap::{compose_source_maps, ChainedSourceContext, EditOffsetChain, EditOffsetPass};

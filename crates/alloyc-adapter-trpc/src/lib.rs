@@ -15,7 +15,9 @@ use crate::codegen::{
     TrpcRuntimeFeature,
 };
 use crate::ir::{ByteSpan, TrpcRuntimeRefs};
-use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter, Diagnostic};
+use alloyc_adapter::{
+    AdapterContext, AdapterResult, BundleAdapter, Diagnostic, DiscoveredSymbol, ExportOrigin,
+};
 use alloyc_mir::{pick_safe_prefix, TextEdit};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,6 +54,56 @@ const TRPC_ERASURE_DECL_MARKERS: &[&str] = &[
 impl BundleAdapter for TrpcAdapter {
     fn name(&self) -> &'static str {
         "trpc"
+    }
+
+    fn discover_exports(&self, ctx: &AdapterContext<'_>) -> Vec<DiscoveredSymbol> {
+        let detected = detect_trpc_bindings(ctx);
+        let mut out = Vec::new();
+        for n in detected.init_trpc_names {
+            out.push(DiscoveredSymbol {
+                local_name: n,
+                origin: ExportOrigin {
+                    package: "@trpc/server".to_string(),
+                    original_name: Some("initTRPC".to_string()),
+                    source_path: None,
+                    is_namespace: false,
+                },
+            });
+        }
+        for n in detected.trpc_error_names {
+            out.push(DiscoveredSymbol {
+                local_name: n,
+                origin: ExportOrigin {
+                    package: "@trpc/server".to_string(),
+                    original_name: Some("TRPCError".to_string()),
+                    source_path: None,
+                    is_namespace: false,
+                },
+            });
+        }
+        for n in detected.fetch_handler_names {
+            out.push(DiscoveredSymbol {
+                local_name: n,
+                origin: ExportOrigin {
+                    package: "@trpc/server".to_string(),
+                    original_name: Some("fetchRequestHandler".to_string()),
+                    source_path: None,
+                    is_namespace: false,
+                },
+            });
+        }
+        for n in detected.trpc_namespaces {
+            out.push(DiscoveredSymbol {
+                local_name: n,
+                origin: ExportOrigin {
+                    package: "@trpc/server".to_string(),
+                    original_name: None,
+                    source_path: None,
+                    is_namespace: true,
+                },
+            });
+        }
+        out
     }
 
     fn pre_normalize(&self, ctx: &AdapterContext<'_>) -> Vec<TextEdit> {

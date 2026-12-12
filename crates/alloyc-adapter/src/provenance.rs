@@ -1,7 +1,81 @@
 use oxc_sourcemap::OwnedSourceMap;
+use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::sync::OnceLock;
 use thiserror::Error;
+
+/// Canonical npm package & symbol origin of an exported or imported ESM binding across chunks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportOrigin {
+    /// Resolved npm package name (e.g. `"zod"`, `"hono"`, `"react"`, `"@trpc/server"`).
+    pub package: String,
+    /// Original/canonical symbol name in that package (e.g. `"object"`, `"string"`, `"Hono"`),
+    /// or `None` when the binding represents a whole package namespace or an unnamed symbol.
+    pub original_name: Option<String>,
+    /// Original source path (from SourceMap V3, bare specifier subpath, or producer chunk path).
+    pub source_path: Option<String>,
+    /// `true` when this binding represents a package namespace object (e.g. `z`, `import * as ns`).
+    pub is_namespace: bool,
+}
+
+/// Top-level local symbol discovered in a chunk by an adapter's optional `discover_exports` hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredSymbol {
+    pub local_name: String,
+    pub origin: ExportOrigin,
+}
+
+/// Resolved namespace import (`import * as ns from "./vendor.js"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NamespaceOrigin {
+    /// POSIX-normalized relative path of the producer chunk.
+    pub source_chunk: String,
+    /// Map from exported member name on `source_chunk` -> resolved `ExportOrigin`.
+    pub members: FxHashMap<String, ExportOrigin>,
+    /// Package name when all known package exports in `members` belong to a single package.
+    pub sole_package: Option<String>,
+}
+
+/// Cross-chunk ESM import provenance resolved for a single consumer chunk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChunkImportProvenance {
+    /// Local binding name (from named/default imports) -> resolved `ExportOrigin`.
+    pub symbols: FxHashMap<String, ExportOrigin>,
+    /// Local namespace identifier (from `import * as ns`) -> resolved `NamespaceOrigin`.
+    pub namespaces: FxHashMap<String, NamespaceOrigin>,
+}
+
+impl ChunkImportProvenance {
+    pub fn is_empty(&self) -> bool {
+        self.symbols.is_empty() && self.namespaces.is_empty()
+    }
+
+    pub fn imported_symbol(&self, local_name: &str) -> Option<&ExportOrigin> {
+        self.symbols.get(local_name)
+    }
+
+    pub fn imported_namespace(&self, local_name: &str) -> Option<&NamespaceOrigin> {
+        self.namespaces.get(local_name)
+    }
+
+    pub fn imported_namespace_member(
+        &self,
+        ns_name: &str,
+        prop_name: &str,
+    ) -> Option<&ExportOrigin> {
+        self.namespaces
+            .get(ns_name)
+            .and_then(|ns| ns.members.get(prop_name))
+    }
+
+    pub fn imports_package(&self, pkg: &str) -> bool {
+        self.symbols.values().any(|o| o.package == pkg)
+            || self.namespaces.values().any(|ns| {
+                ns.sole_package.as_deref() == Some(pkg)
+                    || ns.members.values().any(|o| o.package == pkg)
+            })
+    }
+}
 
 /// Errors returned while constructing a `BundleProvenanceIndex` from a Source Map V3 JSON payload.
 #[derive(Debug, Error)]
@@ -25,10 +99,10 @@ pub fn classify_source_path(src: &str) -> String {
     let Some(first) = parts.next() else {
         return "<unknown>".to_string();
     };
-    if first.starts_with('@') {
-        if let Some(second) = parts.next() {
-            return format!("{first}/{second}");
-        }
+    if first.starts_with('@')
+        && let Some(second) = parts.next()
+    {
+        return format!("{first}/{second}");
     }
     first.to_string()
 }
@@ -133,15 +207,17 @@ impl CsrTokens {
     }
 }
 
-/// Zero-allocation O(log N) byte-offset -> original npm package / symbol provenance index.
-/// Retains the parsed `OwnedSourceMap` so downstream codegen can compose source maps
-/// without re-parsing the input JSON a second time.
+/// Zero-allocation O(log N) byte-offset -> original npm package / symbol provenance index,
+/// optionally enriched with resolved cross-chunk ESM import provenance.
+/// Retains the parsed `OwnedSourceMap` (when present) so downstream codegen can compose
+/// source maps without re-parsing the input JSON a second time.
 #[derive(Debug)]
 pub struct BundleProvenanceIndex {
-    map: OwnedSourceMap,
+    map: Option<OwnedSourceMap>,
     source_pkgs: Vec<String>,
     line_starts: Vec<usize>,
     csr: OnceLock<CsrTokens>,
+    cross_chunk: ChunkImportProvenance,
 }
 
 impl BundleProvenanceIndex {
@@ -163,21 +239,93 @@ impl BundleProvenanceIndex {
         }
 
         Ok(Self {
-            map,
+            map: Some(map),
             source_pkgs,
             line_starts,
             csr: OnceLock::new(),
+            cross_chunk: ChunkImportProvenance::default(),
         })
+    }
+
+    /// Build a provenance index containing only cross-chunk ESM import provenance
+    /// (for chunks without a Source Map V3 file, such as production Vite/Rolldown builds).
+    pub fn from_cross_chunk_imports(cross_chunk: ChunkImportProvenance) -> Self {
+        Self {
+            map: None,
+            source_pkgs: Vec::new(),
+            line_starts: Vec::new(),
+            csr: OnceLock::new(),
+            cross_chunk,
+        }
+    }
+
+    /// Attach resolved cross-chunk ESM import provenance to an existing index.
+    pub fn with_cross_chunk_imports(mut self, cross_chunk: ChunkImportProvenance) -> Self {
+        self.cross_chunk = cross_chunk;
+        self
+    }
+
+    /// Return a lightweight provenance view retaining only cross-chunk ESM imports
+    /// (safe to keep across adapter passes after byte-offset SourceMap tokens shift).
+    pub fn without_sourcemap(&self) -> Option<Self> {
+        if self.cross_chunk.is_empty() {
+            None
+        } else {
+            Some(Self::from_cross_chunk_imports(self.cross_chunk.clone()))
+        }
+    }
+
+    /// Returns `true` when a Source Map V3 payload is present for byte-offset lookups.
+    #[inline]
+    pub fn has_sourcemap(&self) -> bool {
+        self.map.is_some()
     }
 
     /// Borrow the retained parsed `OwnedSourceMap` for zero-reparse source map composition.
     #[inline]
-    pub fn source_map(&self) -> &OwnedSourceMap {
-        &self.map
+    pub fn source_map(&self) -> Option<&OwnedSourceMap> {
+        self.map.as_ref()
+    }
+
+    /// Borrow the resolved cross-chunk ESM import provenance for this chunk.
+    #[inline]
+    pub fn cross_chunk_imports(&self) -> &ChunkImportProvenance {
+        &self.cross_chunk
+    }
+
+    /// Lookup the resolved `ExportOrigin` of a local identifier imported from another chunk.
+    #[inline]
+    pub fn imported_symbol(&self, local_name: &str) -> Option<&ExportOrigin> {
+        self.cross_chunk.imported_symbol(local_name)
+    }
+
+    /// Lookup the resolved `NamespaceOrigin` of a local namespace imported via `import * as ns`.
+    #[inline]
+    pub fn imported_namespace(&self, local_name: &str) -> Option<&NamespaceOrigin> {
+        self.cross_chunk.imported_namespace(local_name)
+    }
+
+    /// Lookup `ns.prop` on a cross-chunk namespace import.
+    #[inline]
+    pub fn imported_namespace_member(
+        &self,
+        ns_name: &str,
+        prop_name: &str,
+    ) -> Option<&ExportOrigin> {
+        self.cross_chunk.imported_namespace_member(ns_name, prop_name)
+    }
+
+    /// Returns `true` if this chunk imports any symbol or namespace from npm package `pkg`.
+    #[inline]
+    pub fn imports_package(&self, pkg: &str) -> bool {
+        self.cross_chunk.imports_package(pkg)
     }
 
     #[inline]
     pub fn offset_to_line_col(&self, offset: usize) -> (usize, u32) {
+        if self.line_starts.is_empty() {
+            return (0, 0);
+        }
         let line = match self.line_starts.binary_search(&offset) {
             Ok(i) => i,
             Err(i) => i.saturating_sub(1),
@@ -187,15 +335,19 @@ impl BundleProvenanceIndex {
     }
 
     #[inline]
-    fn csr(&self) -> &CsrTokens {
-        self.csr
-            .get_or_init(|| CsrTokens::build(&self.map, self.line_starts.len()))
+    fn csr(&self) -> Option<&CsrTokens> {
+        let map = self.map.as_ref()?;
+        Some(
+            self.csr
+                .get_or_init(|| CsrTokens::build(map, self.line_starts.len())),
+        )
     }
 
     #[inline]
     fn find_tok(&self, offset: usize) -> Option<CompactTok> {
+        let csr = self.csr()?;
         let (line, col) = self.offset_to_line_col(offset);
-        let segs = self.csr().line_slice(line)?;
+        let segs = csr.line_slice(line)?;
         if segs.is_empty() || col < segs[0].dst_col {
             return None;
         }
@@ -221,10 +373,25 @@ impl BundleProvenanceIndex {
     /// Lookup `(pkg, original_name)` at a byte offset.
     #[inline]
     pub fn lookup_symbol(&self, offset: usize) -> Option<(&str, Option<&str>)> {
+        let map = self.map.as_ref()?;
         let tok = self.find_tok(offset)?;
         let pkg = self.source_pkgs.get(tok.source_id as usize)?.as_str();
-        let name = tok.name_id.and_then(|id| self.map.get_name(id));
+        let name = tok.name_id.and_then(|id| map.get_name(id));
         Some((pkg, name))
+    }
+
+    /// Lookup `(pkg, original_name, source_path)` at a byte offset.
+    #[inline]
+    pub fn lookup_symbol_with_source(
+        &self,
+        offset: usize,
+    ) -> Option<(&str, Option<&str>, Option<&str>)> {
+        let map = self.map.as_ref()?;
+        let tok = self.find_tok(offset)?;
+        let pkg = self.source_pkgs.get(tok.source_id as usize)?.as_str();
+        let name = tok.name_id.and_then(|id| map.get_name(id));
+        let source = map.get_source(tok.source_id);
+        Some((pkg, name, source))
     }
 }
 

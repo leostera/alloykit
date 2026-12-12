@@ -9,7 +9,9 @@ use crate::codegen::{
     emit_stringify, emit_valibot_parser, emit_yup_parser, emit_zod_parser,
 };
 use crate::ir::SchemaIr;
-use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter, Diagnostic};
+use alloyc_adapter::{
+    AdapterContext, AdapterResult, BundleAdapter, Diagnostic, DiscoveredSymbol, ExportOrigin,
+};
 use alloyc_mir::{push_binding_names_filtered, push_one_stmt_decl_names_filtered as push_stmt_decl_names_filtered, unwrap_parens, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     BinaryExpression, BindingPattern, CallExpression, Expression, Program, Statement,
@@ -1452,6 +1454,59 @@ impl BundleAdapter for SchemaAdapter {
         "schema"
     }
 
+    fn discover_exports(&self, ctx: &AdapterContext<'_>) -> Vec<DiscoveredSymbol> {
+        let mut out = Vec::new();
+        let empty_ns = FxHashSet::default();
+        let zod_env =
+            static_zod::StaticZodEnv::detect(ctx.program, ctx.source, &empty_ns, ctx.provenance);
+        for (local, canon) in zod_env.direct_factories {
+            out.push(DiscoveredSymbol {
+                local_name: local,
+                origin: ExportOrigin {
+                    package: "zod".to_string(),
+                    original_name: Some(canon.to_string()),
+                    source_path: None,
+                    is_namespace: false,
+                },
+            });
+        }
+        for ns in zod_env.namespaces {
+            out.push(DiscoveredSymbol {
+                local_name: ns,
+                origin: ExportOrigin {
+                    package: "zod".to_string(),
+                    original_name: Some("z".to_string()),
+                    source_path: None,
+                    is_namespace: true,
+                },
+            });
+        }
+        let val_env = static_valibot::StaticValibotEnv::detect(ctx.program, ctx.source, ctx.provenance);
+        for (local, canon) in val_env.direct_fns {
+            out.push(DiscoveredSymbol {
+                local_name: local,
+                origin: ExportOrigin {
+                    package: "valibot".to_string(),
+                    original_name: Some(canon.to_string()),
+                    source_path: None,
+                    is_namespace: false,
+                },
+            });
+        }
+        for ns in val_env.namespaces {
+            out.push(DiscoveredSymbol {
+                local_name: ns,
+                origin: ExportOrigin {
+                    package: "valibot".to_string(),
+                    original_name: None,
+                    source_path: None,
+                    is_namespace: true,
+                },
+            });
+        }
+        out
+    }
+
     fn transform(&self, ctx: &AdapterContext<'_>) -> AdapterResult {
         if !(ctx.source.contains(".safeParse(")
             || ctx.source.contains(".parse(")
@@ -1472,7 +1527,12 @@ impl BundleAdapter for SchemaAdapter {
             || ctx.source.contains(".isValidSync(")
             || ctx.source.contains("zValidator")
             || ctx.source.contains("sValidator")
-            || ctx.source.contains("vValidator"))
+            || ctx.source.contains("vValidator")
+            || ctx.provenance.is_some_and(|p| {
+                p.imports_package("zod")
+                    || p.imports_package("valibot")
+                    || p.imports_package("@alloykit/schema")
+            }))
         {
             return AdapterResult::default();
         }
@@ -1501,11 +1561,56 @@ impl BundleAdapter for SchemaAdapter {
         let has_compile_or_json_schema =
             ctx.source.contains("compile") || ctx.source.contains("toJSONSchema");
 
+        // Seed cross-chunk imported library symbols (Pass 2 provenance)
+        if let Some(prov) = ctx.provenance {
+            for (local, origin) in &prov.cross_chunk_imports().symbols {
+                let orig = origin.original_name.as_deref();
+                match origin.package.as_str() {
+                    "@hono/zod-validator" | "@hono/standard-validator" | "@hono/valibot-validator" => {
+                        hono_wrapper_fns.insert(local.clone());
+                    }
+                    "hono-openapi" if !has_openapi_spec_gen => {
+                        hono_wrapper_fns.insert(local.clone());
+                    }
+                    "zod" => {
+                        if origin.is_namespace || orig == Some("z") {
+                            zod_namespaces.insert(local.clone());
+                        } else if orig == Some("compile") {
+                            zod_compile_fns.insert(local.clone());
+                        }
+                    }
+                    "valibot" => {
+                        let method: Option<&'static str> = match orig {
+                            Some("parse") => Some("parse"),
+                            Some("safeParse") => Some("safeParse"),
+                            Some("parseAsync") => Some("parseAsync"),
+                            Some("safeParseAsync") => Some("safeParseAsync"),
+                            Some("is") => Some("is"),
+                            _ => None,
+                        };
+                        if let Some(m) = method {
+                            valibot_call_fns.insert(local.clone(), m);
+                        }
+                    }
+                    "@alloykit/schema" => match orig {
+                        Some("compile") => { alloykit_compile_fns.insert(local.clone()); }
+                        Some("compileJson") => { alloykit_compile_json_fns.insert(local.clone()); }
+                        Some("compileStringify") => { alloykit_compile_stringify_fns.insert(local.clone()); }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+
         // First pass: detect hono/validator + @hono/*-validator + hono-openapi + valibot runners + Zod/AlloyKit helpers
         for stmt in &ctx.program.body {
             let s_span = stmt.span();
             let s_text = &ctx.source[s_span.start as usize..s_span.end as usize];
-            let pkg = ctx.provenance.map(|p| p.pkg_at(s_span.start as usize));
+            let pkg = ctx
+                .provenance
+                .filter(|p| p.has_sourcemap())
+                .map(|p| p.pkg_at(s_span.start as usize));
 
             // Structural fingerprint of hono/validator: contains ".addValidatedData(" and "instanceof Response"
             if has_add_validated_data
@@ -3763,7 +3868,7 @@ fn user_code_uses_arktype_errors_instanceof(ctx: &AdapterContext<'_>) -> bool {
     let mut scan = InstanceofErrorsScan { found: false };
     for stmt in &ctx.program.body {
         let sp = stmt.span();
-        if let Some(prov) = ctx.provenance {
+        if let Some(prov) = ctx.provenance.filter(|p| p.has_sourcemap()) {
             let pkg = prov.pkg_at(sp.start as usize);
             if matches!(pkg, "arktype" | "@ark/schema" | "@ark/util" | "arkregex") {
                 continue;

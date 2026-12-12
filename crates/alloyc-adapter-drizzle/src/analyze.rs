@@ -703,6 +703,46 @@ pub fn discover_drizzle_symbols(ctx: &AdapterContext<'_>) -> DrizzleSymbols {
     let mut symbols = DrizzleSymbols::default();
     let program = ctx.program;
 
+    // 0. Cross-chunk ESM imports resolved in Pass 2
+    if let Some(prov) = ctx.provenance {
+        for (local, origin) in &prov.cross_chunk_imports().symbols {
+            if origin.package != "drizzle-orm" {
+                continue;
+            }
+            let Some(imported) = origin.original_name.as_deref() else {
+                continue;
+            };
+            let raw_spec = origin.source_path.as_deref().unwrap_or("drizzle-orm");
+            let norm = normalize_drizzle_subpath(raw_spec);
+            if let Some(driver_info) = driver_from_specifier(&norm)
+                && imported == "drizzle"
+            {
+                symbols.drizzle_fns.insert(local.clone(), driver_info);
+                continue;
+            }
+            if norm == "drizzle-orm/sqlite-core" || raw_spec.contains("sqlite-core") {
+                if imported == "sqliteTable" {
+                    symbols.table_fns.insert(local.clone(), DrizzleDialect::Sqlite);
+                    continue;
+                }
+                if let Some(c) = canonical_sqlite_col(imported) {
+                    symbols.col_fns.insert(local.clone(), (DrizzleDialect::Sqlite, c));
+                    continue;
+                }
+            }
+            if norm == "drizzle-orm/pg-core" || raw_spec.contains("pg-core") {
+                if imported == "pgTable" {
+                    symbols.table_fns.insert(local.clone(), DrizzleDialect::Pg);
+                    continue;
+                }
+                if let Some(c) = canonical_pg_col(imported) {
+                    symbols.col_fns.insert(local.clone(), (DrizzleDialect::Pg, c));
+                    continue;
+                }
+            }
+        }
+    }
+
     // 1. Collect ESM `import` declarations from `drizzle-orm*`
     for (stmt_idx, stmt) in program.body.iter().enumerate() {
         let Statement::ImportDeclaration(imp) = stmt else {

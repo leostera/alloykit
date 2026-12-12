@@ -176,8 +176,35 @@ fn stmt_has_trpc_hint(text: &str) -> bool {
 /// Detect `@trpc/server` bindings via ESM imports, SourceMap V3 provenance, and AST fingerprinting.
 pub fn detect_trpc_bindings(ctx: &AdapterContext<'_>) -> TrpcImports {
     let mut imports = TrpcImports::default();
-    if !has_trpc_signal(ctx.source) {
+    let has_cross_chunk_trpc = ctx
+        .provenance
+        .is_some_and(|p| p.imports_package("@trpc/server"));
+    if !has_cross_chunk_trpc && !has_trpc_signal(ctx.source) {
         return imports;
+    }
+    if let Some(prov) = ctx.provenance {
+        for (local, origin) in &prov.cross_chunk_imports().symbols {
+            if !is_trpc_module_specifier(&origin.package) {
+                continue;
+            }
+            if origin.is_namespace {
+                imports.trpc_namespaces.insert(local.clone());
+            } else {
+                match origin.original_name.as_deref() {
+                    Some("initTRPC") => { imports.init_trpc_names.insert(local.clone()); }
+                    Some("TRPCError") => { imports.trpc_error_names.insert(local.clone()); }
+                    Some("fetchRequestHandler") => {
+                        imports.fetch_handler_names.insert(local.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (ns_name, ns) in &prov.cross_chunk_imports().namespaces {
+            if ns.sole_package.as_deref().is_some_and(is_trpc_module_specifier) {
+                imports.trpc_namespaces.insert(ns_name.clone());
+            }
+        }
     }
 
     let mut top_level_inits: FxHashMap<&str, &Expression<'_>> = FxHashMap::default();

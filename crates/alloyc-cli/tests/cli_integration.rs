@@ -425,3 +425,499 @@ export default { fetch: app.fetch };
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn synthetic_vite_zod_v4_runtime(extra_helpers: usize) -> String {
+    let mut s = String::from(
+        r#"function $ctor(tag, init) {
+  function Cls(def) {
+    this._zod = { def: Object.assign({ type: def.type }, def), tag };
+    init(this, def);
+  }
+  return Cls;
+}
+var eb = $ctor("ZodString", (e, t) => {
+  e.min = (n) => e;
+});
+var Mx = $ctor("ZodObject", (e, t) => {
+  e.safeParse = (v) => {
+    if (!v || typeof v !== "object") return { success: false, error: new Error("obj") };
+    const out = {};
+    for (const k of Object.keys(t.shape)) {
+      if (typeof v[k] !== "string") return { success: false, error: new Error(k) };
+      out[k] = v[k];
+    }
+    return { success: true, data: out };
+  };
+  e.parse = (v) => {
+    const r = e.safeParse(v);
+    if (!r.success) throw r.error;
+    return r.data;
+  };
+});
+function Sg(Cls, p) {
+  return new Cls({ type: "string", ...p });
+}
+function tb(p) {
+  return Sg(eb, p);
+}
+function Nx(shape, p) {
+  return new Mx({ type: "object", shape: shape ?? {}, ...p });
+}
+var __zod_global = { version: 4, tag: "ZOD_RUNTIME_SENTINEL" };
+"#,
+    );
+    for i in 0..extra_helpers {
+        s.push_str(&format!(
+            "function __zod_internal_helper_{i}(x) {{ return \"$Zod_helper_{i}_\" + String(x); }}\n"
+        ));
+    }
+    s
+}
+
+#[test]
+fn cross_chunk_zod_compilation_and_dead_vendor_erasure_without_and_with_sourcemaps() {
+    // Part A: Zero-sourcemap Vite/Rolldown split chunks (producer exports minified Zod v4 + app helper)
+    let root = unique_temp_dir("alloyc-cross-chunk-zod");
+    let dist_in = root.join("dist");
+    let dist_out = root.join("dist-opt");
+    fs::create_dir_all(dist_in.join("assets")).expect("assets dir");
+
+    let mut vendor_js = synthetic_vite_zod_v4_runtime(80);
+    vendor_js.push_str(
+        r#"function formatBadge(name) {
+  return "[" + name + "]";
+}
+export { tb as b, Nx as y, formatBadge as h };
+"#,
+    );
+    let route_js = r#"import { b as j, y as F, h as badge } from "./vendor.mjs";
+var UserSchema = F({ id: j(), email: j() });
+export function handleUser(input) {
+  const res = UserSchema.safeParse(input);
+  if (!res.success) return { ok: false };
+  return { ok: true, label: badge(res.data.id) };
+}
+"#;
+    fs::write(dist_in.join("assets/vendor.mjs"), &vendor_js).expect("write vendor");
+    fs::write(dist_in.join("assets/route.mjs"), route_js).expect("write route");
+
+    let res = Command::new(alloyc_bin())
+        .args([
+            dist_in.to_str().expect("in"),
+            "-o",
+            dist_out.to_str().expect("out"),
+            "--diagnostics",
+            "json",
+        ])
+        .output()
+        .expect("run alloyc cross-chunk zod");
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&res.stderr).expect("valid DirectoryReport JSON");
+    assert_eq!(report["chunks_compiled"], 2);
+    assert!(
+        report["adapter_sites"].as_u64().unwrap_or(0) >= 1,
+        "expected cross-chunk Zod site compiled: {report}"
+    );
+    assert!(
+        report["deleted_library_statements"].as_u64().unwrap_or(0) >= 50,
+        "expected dead Zod runtime statements erased from vendor chunk: {report}"
+    );
+    assert!(
+        report["savings"]["bytes_saved"].as_i64().unwrap_or(0) > 2000,
+        "expected substantial vendor byte savings: {report}"
+    );
+
+    let out_vendor = fs::read_to_string(dist_out.join("assets/vendor.mjs")).expect("out vendor");
+    let out_route = fs::read_to_string(dist_out.join("assets/route.mjs")).expect("out route");
+    assert!(
+        !out_vendor.contains("ZOD_RUNTIME_SENTINEL") && !out_vendor.contains("$Zod_helper_"),
+        "dead Zod runtime must be erased from vendor.mjs:\n{out_vendor}"
+    );
+    assert!(
+        out_vendor.contains("export{") && out_vendor.contains("as h"),
+        "live non-Zod export `h` must survive in vendor.mjs:\n{out_vendor}"
+    );
+    assert!(
+        !out_vendor.contains("as b") && !out_vendor.contains("as y"),
+        "dead Zod exports `b` and `y` must be swept from vendor.mjs:\n{out_vendor}"
+    );
+    assert!(
+        out_route.contains("vendor.mjs") && !out_route.contains("b as") && !out_route.contains("y as"),
+        "dead Zod imports must be swept from route.mjs while keeping `h`:\n{out_route}"
+    );
+
+    if let Ok(node_out) = Command::new("node")
+        .args([
+            "--input-type=module",
+            "-e",
+            &format!(
+                "import {{ handleUser }} from '{}'; \
+                 console.log(JSON.stringify([handleUser({{ id: 'u1', email: 'a@b.c' }}), handleUser({{ id: 42, email: 'a@b.c' }})]));",
+                dist_out.join("assets/route.mjs").display()
+            ),
+        ])
+        .output()
+    {
+        assert!(
+            node_out.status.success(),
+            "node execution failed: {}",
+            String::from_utf8_lossy(&node_out.stderr)
+        );
+        let vals: serde_json::Value =
+            serde_json::from_str(String::from_utf8_lossy(&node_out.stdout).trim())
+                .expect("valid JSON");
+        assert_eq!(vals[0]["ok"], true);
+        assert_eq!(vals[0]["label"], "[u1]");
+        assert_eq!(vals[1]["ok"], false);
+    }
+
+    // Part B: With SourceMap V3 provenance (minified vendor without structural Zod markers,
+    // resolved purely via SourceMap V3 `node_modules/zod/...` + `names`)
+    let sm_in = root.join("dist-sm");
+    let sm_out = root.join("dist-sm-opt");
+    fs::create_dir_all(&sm_in).expect("sm_in dir");
+
+    let sm_vendor = "function o(s){return{t:s}}\nfunction s(){return{t:1}}\nfunction unused_zod_internal(){return 999999}\nfunction liveUtil(x){return x+1}\nexport{o as a,s as b,liveUtil as u};\n";
+    let mut smb = SourceMapBuilder::default();
+    smb.set_file("vendor.mjs");
+    let sid_zod = smb.add_source_and_content("node_modules/zod/v4/classic/schemas.js", "");
+    let sid_app = smb.add_source_and_content("src/util.ts", "export function liveUtil(x){return x+1}\n");
+    let n_obj = smb.add_name("object");
+    let n_str = smb.add_name("string");
+    smb.add_token(0, 0, 0, 0, Some(sid_zod), None);
+    smb.add_token(0, 9, 0, 9, Some(sid_zod), Some(n_obj));
+    smb.add_token(1, 0, 1, 0, Some(sid_zod), None);
+    smb.add_token(1, 9, 1, 9, Some(sid_zod), Some(n_str));
+    smb.add_token(2, 0, 2, 0, Some(sid_zod), None);
+    smb.add_token(3, 0, 0, 0, Some(sid_app), None);
+    let sm_vendor_map = smb.into_sourcemap().to_json_string();
+
+    let sm_route = "import{a as F,b as j,u as inc}from\"./vendor.mjs\";\nvar S=F({name:j()});\nexport function run(x){const r=S.safeParse(x);return r.success?inc(1):0;}\n";
+    let sm_route_map = make_simple_map("route.mjs", "src/route.ts", sm_route, sm_route);
+
+    fs::write(sm_in.join("vendor.mjs"), sm_vendor).expect("write sm vendor");
+    fs::write(sm_in.join("vendor.mjs.map"), sm_vendor_map).expect("write sm vendor map");
+    fs::write(sm_in.join("route.mjs"), sm_route).expect("write sm route");
+    fs::write(sm_in.join("route.mjs.map"), sm_route_map).expect("write sm route map");
+
+    let sm_res = Command::new(alloyc_bin())
+        .args([
+            sm_in.to_str().expect("in"),
+            "-o",
+            sm_out.to_str().expect("out"),
+            "--diagnostics",
+            "json",
+        ])
+        .output()
+        .expect("run alloyc sm cross-chunk");
+    assert!(
+        sm_res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sm_res.stderr)
+    );
+    let sm_report: serde_json::Value =
+        serde_json::from_slice(&sm_res.stderr).expect("valid SM JSON report");
+    assert_eq!(sm_report["adapter_sites"], 1);
+    let out_sm_vendor = fs::read_to_string(sm_out.join("vendor.mjs")).expect("out sm vendor");
+    assert!(
+        !out_sm_vendor.contains("999999"),
+        "dead SourceMap-provenance Zod helper must be erased:\n{out_sm_vendor}"
+    );
+    assert!(
+        out_sm_vendor.contains("as u"),
+        "live app export `u` must remain in vendor.mjs:\n{out_sm_vendor}"
+    );
+    let out_sm_vendor_map =
+        fs::read_to_string(sm_out.join("vendor.mjs.map")).expect("out sm vendor map");
+    let parsed_vmap =
+        OwnedSourceMap::from_json_string(&out_sm_vendor_map).expect("valid chained vendor map");
+    assert!(
+        parsed_vmap.get_sources().flatten().any(|s| s == "src/util.ts"),
+        "chained vendor sourcemap must preserve src/util.ts"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cross_chunk_reexport_chain_and_namespace_imports_erase_upstream_vendor() {
+    let root = unique_temp_dir("alloyc-cross-chunk-reexport");
+    let dist_in = root.join("dist");
+    let dist_out = root.join("dist-opt");
+    fs::create_dir_all(&dist_in).expect("dist dir");
+
+    // 3-hop chain: vendor.mjs -> barrel.mjs (re-export from) -> relay.mjs (import + export) -> consumer-named.mjs
+    // Plus namespace consumer: consumer-ns.mjs (`import * as Z from "./vendor.mjs"; Z.y({ id: Z.b() })`)
+    let mut vendor_js = synthetic_vite_zod_v4_runtime(60);
+    vendor_js.push_str("export { Nx as y, tb as b };\n");
+
+    let barrel_js = "export { y as obj, b as str } from \"./vendor.mjs\";\n";
+    let relay_js =
+        "import { obj as o, str as s } from \"./barrel.mjs\";\nexport { o as O, s as S };\n";
+    let consumer_named = r#"import { O as F, S as j } from "./relay.mjs";
+var TaskSchema = F({ title: j() });
+export function checkTask(x) {
+  return TaskSchema.safeParse(x);
+}
+"#;
+    let consumer_ns = r#"import * as Z from "./vendor.mjs";
+var ItemSchema = Z.y({ id: Z.b() });
+export function checkItem(x) {
+  return ItemSchema.safeParse(x);
+}
+"#;
+
+    fs::write(dist_in.join("vendor.mjs"), vendor_js).expect("write vendor");
+    fs::write(dist_in.join("barrel.mjs"), barrel_js).expect("write barrel");
+    fs::write(dist_in.join("relay.mjs"), relay_js).expect("write relay");
+    fs::write(dist_in.join("consumer-named.mjs"), consumer_named).expect("write consumer-named");
+    fs::write(dist_in.join("consumer-ns.mjs"), consumer_ns).expect("write consumer-ns");
+
+    let res = Command::new(alloyc_bin())
+        .args([
+            dist_in.to_str().expect("in"),
+            "-o",
+            dist_out.to_str().expect("out"),
+            "--diagnostics",
+            "json",
+        ])
+        .output()
+        .expect("run alloyc reexport chain");
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&res.stderr).expect("valid JSON report");
+    assert_eq!(report["chunks_compiled"], 5);
+    assert_eq!(
+        report["adapter_sites"], 2,
+        "both 3-hop named consumer and namespace consumer must compile AOT: {report}"
+    );
+
+    let out_vendor = fs::read_to_string(dist_out.join("vendor.mjs")).expect("out vendor");
+    assert!(
+        !out_vendor.contains("ZOD_RUNTIME_SENTINEL") && !out_vendor.contains("$Zod_helper_"),
+        "dead Zod runtime in upstream vendor.mjs must be completely erased:\n{out_vendor}"
+    );
+    assert!(
+        out_vendor.trim().is_empty(),
+        "pure Zod vendor.mjs should become completely empty after Pass 3 erasure, got:\n{out_vendor}"
+    );
+
+    let out_named =
+        fs::read_to_string(dist_out.join("consumer-named.mjs")).expect("out consumer-named");
+    let out_ns = fs::read_to_string(dist_out.join("consumer-ns.mjs")).expect("out consumer-ns");
+    assert!(
+        !out_ns.contains("vendor.mjs"),
+        "empty vendor bare import should be stripped from consumer-ns.mjs:\n{out_ns}"
+    );
+    assert!(
+        out_named.contains("checkTask") && out_ns.contains("checkItem"),
+        "public consumer entry exports must be preserved"
+    );
+
+    if let Ok(node_out) = Command::new("node")
+        .args([
+            "--input-type=module",
+            "-e",
+            &format!(
+                "import {{ checkTask }} from '{}'; \
+                 import {{ checkItem }} from '{}'; \
+                 console.log(JSON.stringify([checkTask({{ title: 'ok' }}), checkTask({{ title: 1 }}), checkItem({{ id: 'x' }}), checkItem({{ id: null }})]));",
+                dist_out.join("consumer-named.mjs").display(),
+                dist_out.join("consumer-ns.mjs").display()
+            ),
+        ])
+        .output()
+    {
+        assert!(
+            node_out.status.success(),
+            "node execution failed: {}",
+            String::from_utf8_lossy(&node_out.stderr)
+        );
+        let vals: serde_json::Value =
+            serde_json::from_str(String::from_utf8_lossy(&node_out.stdout).trim())
+                .expect("valid JSON");
+        assert_eq!(vals[0]["success"], true);
+        assert_eq!(vals[1]["success"], false);
+        assert_eq!(vals[2]["success"], true);
+        assert_eq!(vals[3]["success"], false);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cross_chunk_preserves_entry_exports_dynamic_imports_and_partial_fallbacks() {
+    let root = unique_temp_dir("alloyc-cross-chunk-preserve");
+    let dist_in = root.join("dist");
+    let dist_out = root.join("dist-opt");
+    fs::create_dir_all(&dist_in).expect("dist dir");
+
+    let mut vendor_js = synthetic_vite_zod_v4_runtime(20);
+    vendor_js.push_str(
+        r#"function sharedTag() { return "live-tag"; }
+export { Nx as y, tb as b, sharedTag as t };
+"#,
+    );
+
+    // Consumer 1: compiles Zod AOT & drops its Zod imports cleanly.
+    let route_compiled = r#"import { y as F, b as j, t as tag } from "./vendor.mjs";
+var FastSchema = F({ name: j() });
+export function runFast(x) {
+  const r = FastSchema.safeParse(x);
+  return { ok: r.success, tag: tag() };
+}
+"#;
+
+    // Consumer 2: escapes its schema to an opaque external helper -> falls back to runtime Zod!
+    let route_fallback = r#"import { y as F, b as j } from "./vendor.mjs";
+var EscapedSchema = F({ name: j() });
+export function runFallback(x, ext) {
+  return [EscapedSchema.safeParse(x), ext(EscapedSchema)];
+}
+"#;
+
+    // Dynamically imported lazy chunk: all exports MUST be preserved!
+    let lazy_js = r#"export function LazyWidget() { return "lazy-ok"; }
+"#;
+
+    // Entry point with public unimported exports + dynamic import of lazy.mjs
+    let entry_js = r#"export function publicEntryApi() { return "public-ok"; }
+export async function loadLazy() {
+  const mod = await import("./lazy.mjs");
+  return mod.LazyWidget();
+}
+"#;
+
+    fs::write(dist_in.join("vendor.mjs"), vendor_js).expect("write vendor");
+    fs::write(dist_in.join("route-compiled.mjs"), route_compiled).expect("write route-compiled");
+    fs::write(dist_in.join("route-fallback.mjs"), route_fallback).expect("write route-fallback");
+    fs::write(dist_in.join("lazy.mjs"), lazy_js).expect("write lazy");
+    fs::write(dist_in.join("entry.mjs"), entry_js).expect("write entry");
+
+    let res = Command::new(alloyc_bin())
+        .args([
+            dist_in.to_str().expect("in"),
+            "-o",
+            dist_out.to_str().expect("out"),
+            "--diagnostics",
+            "json",
+        ])
+        .output()
+        .expect("run alloyc preserve test");
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&res.stderr).expect("valid JSON report");
+    assert_eq!(report["adapter_sites"], 1);
+
+    let out_vendor = fs::read_to_string(dist_out.join("vendor.mjs")).expect("out vendor");
+    let out_fast =
+        fs::read_to_string(dist_out.join("route-compiled.mjs")).expect("out route-compiled");
+    let out_entry = fs::read_to_string(dist_out.join("entry.mjs")).expect("out entry");
+    let out_lazy = fs::read_to_string(dist_out.join("lazy.mjs")).expect("out lazy");
+
+    // 1. Fast consumer dropped dead Zod imports while keeping `t`
+    assert!(
+        !out_fast.contains("y as") && !out_fast.contains("b as") && out_fast.contains("vendor.mjs"),
+        "fast route should drop unused Zod imports while keeping live `t`:\n{out_fast}"
+    );
+    // 2. Vendor chunk MUST preserve Zod exports & runtime because route-fallback still imports them!
+    assert!(
+        out_vendor.contains("as y") && out_vendor.contains("as b") && out_vendor.contains("ZodObject"),
+        "vendor.mjs must preserve live Zod exports & runtime when a consumer falls back:\n{out_vendor}"
+    );
+    // 3. Entry-point public exports and dynamically imported chunk exports MUST be preserved!
+    assert!(out_entry.contains("publicEntryApi") && out_entry.contains("loadLazy"));
+    assert!(out_lazy.contains("LazyWidget"));
+
+    if let Ok(node_out) = Command::new("node")
+        .args([
+            "--input-type=module",
+            "-e",
+            &format!(
+                "import {{ runFast }} from '{}'; \
+                 import {{ runFallback }} from '{}'; \
+                 import {{ publicEntryApi, loadLazy }} from '{}'; \
+                 const [fbRes, tag] = runFallback({{ name: 'Ada' }}, s => s._zod.def.type); \
+                 console.log(JSON.stringify([runFast({{ name: 'Ada' }}), fbRes.success, tag, publicEntryApi(), await loadLazy()]));",
+                dist_out.join("route-compiled.mjs").display(),
+                dist_out.join("route-fallback.mjs").display(),
+                dist_out.join("entry.mjs").display()
+            ),
+        ])
+        .output()
+    {
+        assert!(
+            node_out.status.success(),
+            "node execution failed: {}",
+            String::from_utf8_lossy(&node_out.stderr)
+        );
+        let vals: serde_json::Value =
+            serde_json::from_str(String::from_utf8_lossy(&node_out.stdout).trim())
+                .expect("valid JSON");
+        assert_eq!(vals[0]["ok"], true);
+        assert_eq!(vals[0]["tag"], "live-tag");
+        assert_eq!(vals[1], true);
+        assert_eq!(vals[2], "object");
+        assert_eq!(vals[3], "public-ok");
+        assert_eq!(vals[4], "lazy-ok");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cross_chunk_shadcn_admin_real_vite_bundle_when_cached() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let candidates = [
+        manifest_dir.join("../../.cache/bench-apps/shadcn-admin/dist"),
+        manifest_dir.join("../../../main/.cache/bench-apps/shadcn-admin/dist"),
+    ];
+    let Some(shadcn_dist) = candidates.into_iter().find(|p| p.is_dir()) else {
+        return;
+    };
+
+    let root = unique_temp_dir("alloyc-shadcn-cross-chunk");
+    let dist_out = root.join("dist-opt");
+
+    let res = Command::new(alloyc_bin())
+        .args([
+            shadcn_dist.to_str().expect("in"),
+            "-o",
+            dist_out.to_str().expect("out"),
+            "--diagnostics",
+            "json",
+        ])
+        .output()
+        .expect("run alloyc on shadcn-admin/dist");
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&res.stderr).expect("valid DirectoryReport JSON");
+    assert_eq!(report["chunks_compiled"], 79);
+    assert!(
+        report["adapter_sites"].as_u64().unwrap_or(0) >= 1,
+        "expected cross-chunk Zod compilation on shadcn-admin tasks chunk: {report}"
+    );
+    assert!(
+        report["const_fold_sites"].as_u64().unwrap_or(0) > 0,
+        "expected const-fold sites on shadcn-admin"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

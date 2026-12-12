@@ -1,3 +1,4 @@
+pub mod cross_chunk;
 pub mod diagnostic;
 pub mod provenance;
 
@@ -7,6 +8,13 @@ use oxc_ast::ast::Program;
 use provenance::BundleProvenanceIndex;
 use rustc_hash::FxHashSet;
 
+pub use cross_chunk::{
+    extract_chunk_module_info, extract_package_from_bare_specifier,
+    find_bare_empty_import_specifiers, module_export_name_str,
+    normalize_chunk_path, resolve_relative_specifier, scan_chunk_import_usage, ChunkExport,
+    ChunkImport, ChunkImportProvenance, ChunkModuleInfo, ChunkUsageSnapshot, CrossChunkGraph,
+    DiscoveredSymbol, ExportOrigin, NamespaceOrigin,
+};
 pub use diagnostic::{Diagnostic, DiagnosticKind, LineCol, SourceLineIndex};
 pub use provenance::{
     classify_source_path, BundleProvenanceIndex as ProvenanceIndex, ProvenanceError,
@@ -42,6 +50,13 @@ pub struct AdapterContext<'a> {
 pub trait BundleAdapter: Send + Sync {
     /// Human-readable adapter identifier (e.g. `"hono"`, `"schema"`, `"trpc"`).
     fn name(&self) -> &'static str;
+
+    /// Optional Pass 1 cross-chunk export discovery hook: identify top-level local
+    /// declarations belonging to a library package and their canonical symbol names
+    /// so multi-chunk ESM provenance works even without SourceMap V3 files.
+    fn discover_exports(&self, _ctx: &AdapterContext<'_>) -> Vec<DiscoveredSymbol> {
+        Vec::new()
+    }
 
     /// Optional source normalization pass before main analysis (e.g., unfolding
     /// minified comma-chained route registrations or multi-declarator `var`s).

@@ -1,5 +1,10 @@
 use crate::diagnostics_fmt::{build_file_report, DirectoryReport, FileReport, SavingsSummary};
-use alloyc_adapter::BundleAdapter;
+use alloyc_adapter::{
+    extract_chunk_module_info, find_bare_empty_import_specifiers, normalize_chunk_path,
+    scan_chunk_import_usage, AdapterContext,
+    BundleAdapter, ChunkImportProvenance, ChunkModuleInfo, ChunkUsageSnapshot, CrossChunkGraph,
+    DiagnosticKind, ProvenanceIndex,
+};
 use alloyc_adapter_drizzle::DrizzleAdapter;
 use alloyc_adapter_effect::EffectAdapter;
 use alloyc_adapter_hono::HonoAdapter;
@@ -7,8 +12,16 @@ use alloyc_adapter_schema::SchemaAdapter;
 use alloyc_adapter_trpc::TrpcAdapter;
 use alloyc_adapter_xstate::XStateAdapter;
 use alloyc_air::TargetProfile;
-use alloyc_opt::{compile_bundle, CompileError, CompileOptions};
+use alloyc_mir::apply_text_edits;
+use alloyc_opt::esm_sweep::{compute_dead_export_edits, compute_dead_import_edits};
+use alloyc_opt::{
+    compile_bundle_with_hints, CompileError, CompileOptions, CompileResult, CrossChunkCompileHints,
+};
+use oxc_allocator::Allocator;
+use oxc_parser::Parser;
+use oxc_span::SourceType;
 use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -72,6 +85,25 @@ pub struct DiscoveredFiles {
     pub assets: Vec<PathBuf>,
 }
 
+struct LoadedChunk {
+    rel_path: PathBuf,
+    norm_path: String,
+    in_path: PathBuf,
+    input_code: String,
+    source_map_json: Option<String>,
+}
+
+struct CompiledChunk {
+    imports: ChunkImportProvenance,
+    res: CompileResult,
+}
+
+struct Pass3Markers {
+    packages: FxHashSet<String>,
+    init_markers: Vec<&'static str>,
+    decl_markers: Vec<&'static str>,
+}
+
 pub fn is_js_chunk_name(name: &str) -> bool {
     let is_js = name.ends_with(".js") || name.ends_with(".mjs") || name.ends_with(".cjs");
     is_js
@@ -86,7 +118,19 @@ pub fn sourcemap_path_for(js_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn collect_recursive(root: &Path, current: &Path, all_files: &mut Vec<PathBuf>) -> Result<(), CliError> {
+fn strip_sourcemap_comment(src: &str) -> &str {
+    if let Some(pos) = src.rfind("//# sourceMappingURL=") {
+        src[..pos].trim_end()
+    } else {
+        src
+    }
+}
+
+fn collect_recursive(
+    root: &Path,
+    current: &Path,
+    all_files: &mut Vec<PathBuf>,
+) -> Result<(), CliError> {
     let entries = fs::read_dir(current).map_err(|source| CliError::ReadDir {
         path: current.to_path_buf(),
         source,
@@ -154,7 +198,7 @@ pub fn write_compiled_chunk(
         fs::create_dir_all(parent).map_err(|source| CliError::WriteFile {
             path: out_path.to_path_buf(),
             source,
-        })?;
+        })?
     }
 
     let mut final_code = code.to_string();
@@ -174,69 +218,436 @@ pub fn write_compiled_chunk(
     })
 }
 
-fn compile_one_chunk(
+fn load_chunks_parallel(
     input_dir: &Path,
-    output_dir: &Path,
-    rel_path: &Path,
+    rel_paths: &[PathBuf],
+    no_sourcemap: bool,
+) -> Result<Vec<LoadedChunk>, CliError> {
+    rel_paths
+        .par_iter()
+        .map(|rel_path| {
+            let in_path = input_dir.join(rel_path);
+            let input_code = fs::read_to_string(&in_path).map_err(|source| CliError::ReadFile {
+                path: in_path.clone(),
+                source,
+            })?;
+            let source_map_json = if no_sourcemap {
+                None
+            } else {
+                let map_path = sourcemap_path_for(&in_path);
+                if map_path.exists() {
+                    Some(
+                        fs::read_to_string(&map_path).map_err(|source| CliError::ReadFile {
+                            path: map_path,
+                            source,
+                        })?,
+                    )
+                } else {
+                    None
+                }
+            };
+            let norm_path = normalize_chunk_path(&rel_path.to_string_lossy());
+            Ok(LoadedChunk {
+                rel_path: rel_path.clone(),
+                norm_path,
+                in_path,
+                input_code,
+                source_map_json,
+            })
+        })
+        .collect()
+}
+
+/// Pass 1: Index all ESM exports, re-exports, and imports across every JS chunk in parallel,
+/// combining SourceMap V3 provenance with optional adapter-discovered symbols.
+fn build_cross_chunk_graph(chunks: &[LoadedChunk], config: DirCompileConfig) -> CrossChunkGraph {
+    let infos: Vec<ChunkModuleInfo> = chunks
+        .par_iter()
+        .map(|chunk| {
+            let code = strip_sourcemap_comment(&chunk.input_code);
+            let alloc = Allocator::default();
+            let parsed = Parser::new(&alloc, code, SourceType::mjs()).parse();
+            let prov = chunk
+                .source_map_json
+                .as_deref()
+                .and_then(|json| ProvenanceIndex::from_json_str(code, json).ok());
+
+            let mut discovered = Vec::new();
+            if config.enable_adapters {
+                let schema = SchemaAdapter;
+                let hono = HonoAdapter;
+                let trpc = TrpcAdapter;
+                let drizzle = DrizzleAdapter;
+                let xstate = XStateAdapter;
+                let effect = EffectAdapter;
+                let adapters: [&dyn BundleAdapter; 6] =
+                    [&schema, &hono, &trpc, &drizzle, &xstate, &effect];
+                let ctx = AdapterContext {
+                    source: code,
+                    program: &parsed.program,
+                    provenance: prov.as_ref(),
+                    target: &config.target,
+                };
+                for adapter in adapters {
+                    discovered.extend(adapter.discover_exports(&ctx));
+                }
+            }
+
+            extract_chunk_module_info(&chunk.norm_path, &parsed.program, prov.as_ref(), &discovered)
+        })
+        .collect();
+
+    let mut graph = CrossChunkGraph::new();
+    for info in infos {
+        graph.add_chunk(info);
+    }
+    graph.resolve_all();
+    graph
+}
+
+fn compile_chunk_with_hints(
+    chunk: &LoadedChunk,
     config: DirCompileConfig,
-) -> Result<FileReport, CliError> {
-    let in_path = input_dir.join(rel_path);
-    let out_path = output_dir.join(rel_path);
-    let input_code = fs::read_to_string(&in_path).map_err(|source| CliError::ReadFile {
-        path: in_path.clone(),
-        source,
-    })?;
-
-    let source_map_json = if config.no_sourcemap {
-        None
-    } else {
-        let map_path = sourcemap_path_for(&in_path);
-        if map_path.exists() {
-            Some(
-                fs::read_to_string(&map_path).map_err(|source| CliError::ReadFile {
-                    path: map_path,
-                    source,
-                })?,
-            )
-        } else {
-            None
-        }
-    };
-
+    hints: &CrossChunkCompileHints<'_>,
+) -> Result<CompileResult, CliError> {
     let schema = SchemaAdapter;
     let hono = HonoAdapter;
     let trpc = TrpcAdapter;
     let drizzle = DrizzleAdapter;
     let xstate = XStateAdapter;
     let effect = EffectAdapter;
-    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &trpc, &drizzle, &xstate, &effect];
-    let file_str = rel_path.to_string_lossy();
-    let res = compile_bundle(
-        &input_code,
+    let adapters: [&dyn BundleAdapter; 6] = [&schema, &hono, &trpc, &drizzle, &xstate, &effect];
+    let file_str = chunk.rel_path.to_string_lossy();
+    compile_bundle_with_hints(
+        &chunk.input_code,
         &adapters,
         &CompileOptions {
             file_path: &file_str,
-            source_map_json: source_map_json.as_deref(),
+            source_map_json: chunk.source_map_json.as_deref(),
             target: config.target,
             enable_adapters: config.enable_adapters,
             enable_const_fold: config.enable_const_fold,
             minify: config.minify,
             compute_gzip_stats: config.compute_gzip_stats,
         },
+        hints,
     )
     .map_err(|source| CliError::Compile {
-        path: in_path.clone(),
+        path: chunk.in_path.clone(),
         source,
-    })?;
+    })
+}
 
-    write_compiled_chunk(&out_path, &res.code, res.source_map.as_deref())?;
+fn collect_pass3_markers(compiled: &[CompiledChunk]) -> Pass3Markers {
+    let mut packages = FxHashSet::default();
+    let mut init_seen = FxHashSet::default();
+    let mut decl_seen = FxHashSet::default();
+    let mut init_markers = Vec::new();
+    let mut decl_markers = Vec::new();
 
-    Ok(build_file_report(
-        file_str.into_owned(),
-        out_path.to_string_lossy().into_owned(),
-        &input_code,
-        &res,
-    ))
+    for c in compiled {
+        for pkg in &c.res.stats.erased_packages {
+            packages.insert(pkg.clone());
+        }
+        for &m in &c.res.erasure_init_markers {
+            if init_seen.insert(m) {
+                init_markers.push(m);
+            }
+        }
+        for &m in &c.res.erasure_decl_markers {
+            if decl_seen.insert(m) {
+                decl_markers.push(m);
+            }
+        }
+    }
+
+    Pass3Markers {
+        packages,
+        init_markers,
+        decl_markers,
+    }
+}
+
+fn scan_usage_parallel(chunks: &[LoadedChunk], codes: &[String]) -> Vec<ChunkUsageSnapshot> {
+    chunks
+        .par_iter()
+        .zip(codes.par_iter())
+        .map(|(chunk, code)| {
+            let alloc = Allocator::default();
+            let parsed = Parser::new(&alloc, code, SourceType::mjs()).parse();
+            scan_chunk_import_usage(&chunk.norm_path, &parsed.program)
+        })
+        .collect()
+}
+
+/// Fixed-point Pass 3 dead-export discovery across all compiled chunks (handles arbitrary
+/// re-export chains `A -> B -> C` while preserving public entry exports and dynamic targets).
+fn discover_dead_exports_fixpoint(
+    chunks: &[LoadedChunk],
+    compiled: &[CompiledChunk],
+    graph: &CrossChunkGraph,
+    erased_packages: &FxHashSet<String>,
+) -> Vec<FxHashSet<String>> {
+    let n = chunks.len();
+    let mut dead_per_chunk: Vec<FxHashSet<String>> = vec![FxHashSet::default(); n];
+    if n <= 1 || erased_packages.is_empty() || graph.has_unknown_dynamic_import() {
+        return dead_per_chunk;
+    }
+
+    let mut cur_codes: Vec<String> = compiled.iter().map(|c| c.res.code.clone()).collect();
+    let empty_set = FxHashSet::default();
+    let max_iters = n.clamp(2, 16);
+
+    for _ in 0..max_iters {
+        let snapshots = scan_usage_parallel(chunks, &cur_codes);
+        if snapshots.iter().any(|s| s.has_dynamic_unknown_import) {
+            return vec![FxHashSet::default(); n];
+        }
+
+        let mut live_imported: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
+        let mut live_ns_targets: FxHashSet<String> = FxHashSet::default();
+        for snap in &snapshots {
+            for (target, name) in &snap.imported_names {
+                live_imported
+                    .entry(target.clone())
+                    .or_default()
+                    .insert(name.clone());
+            }
+            for target in &snap.namespace_or_star_targets {
+                live_ns_targets.insert(target.clone());
+            }
+        }
+
+        let mut newly_dead_chunks: Vec<usize> = Vec::new();
+        for i in 0..n {
+            let path = &chunks[i].norm_path;
+            if live_ns_targets.contains(path) || graph.is_dynamic_import_target(path) {
+                continue;
+            }
+            let Some(exports) = graph.chunk_exports(path) else {
+                continue;
+            };
+            let mut added = false;
+            for (exp_name, origin) in exports {
+                if dead_per_chunk[i].contains(exp_name) {
+                    continue;
+                }
+                if !erased_packages.contains(&origin.package) {
+                    continue;
+                }
+                if !graph.was_originally_imported(path, exp_name) {
+                    continue;
+                }
+                if !snapshots[i].exported_names.contains(exp_name) {
+                    continue;
+                }
+                let still_live = live_imported
+                    .get(path)
+                    .is_some_and(|set| set.contains(exp_name));
+                if !still_live {
+                    dead_per_chunk[i].insert(exp_name.clone());
+                    added = true;
+                }
+            }
+            if added {
+                newly_dead_chunks.push(i);
+            }
+        }
+
+        if newly_dead_chunks.is_empty() {
+            break;
+        }
+
+        // Update in-memory copies of chunks that just dropped exports (so barrel/re-exporter
+        // chunks drop their upstream re-exports & imports before the next fixpoint iteration).
+        for i in newly_dead_chunks {
+            let alloc = Allocator::default();
+            let parsed = Parser::new(&alloc, &cur_codes[i], SourceType::mjs()).parse();
+            let exp_edits = compute_dead_export_edits(
+                &parsed.program,
+                &cur_codes[i],
+                &dead_per_chunk[i],
+                &empty_set,
+            );
+            if !exp_edits.is_empty() {
+                cur_codes[i] = apply_text_edits(&cur_codes[i], &exp_edits);
+                let removable: FxHashSet<String> = compiled[i]
+                    .imports
+                    .symbols
+                    .iter()
+                    .filter(|(_, o)| erased_packages.contains(&o.package))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if !removable.is_empty() {
+                    let alloc2 = Allocator::default();
+                    let parsed2 = Parser::new(&alloc2, &cur_codes[i], SourceType::mjs()).parse();
+                    let imp_edits = compute_dead_import_edits(
+                        &parsed2.program,
+                        &cur_codes[i],
+                        &removable,
+                        &empty_set,
+                    );
+                    if !imp_edits.is_empty() {
+                        cur_codes[i] = apply_text_edits(&cur_codes[i], &imp_edits);
+                    }
+                }
+            }
+        }
+    }
+
+    dead_per_chunk
+}
+
+fn compute_producer_erased_packages(
+    chunk_path: &str,
+    dead_exports: &FxHashSet<String>,
+    had_fallback: bool,
+    graph: &CrossChunkGraph,
+    dir_erased_packages: &FxHashSet<String>,
+) -> FxHashSet<String> {
+    let mut out = FxHashSet::default();
+    if dead_exports.is_empty() || had_fallback {
+        return out;
+    }
+    let Some(exports) = graph.chunk_exports(chunk_path) else {
+        return out;
+    };
+
+    let mut swept_pkgs = FxHashSet::default();
+    let mut surviving_pkgs = FxHashSet::default();
+    for (exp_name, origin) in exports {
+        if dead_exports.contains(exp_name) {
+            swept_pkgs.insert(origin.package.as_str());
+        } else {
+            surviving_pkgs.insert(origin.package.as_str());
+        }
+    }
+
+    for pkg in swept_pkgs {
+        if dir_erased_packages.contains(pkg) && !surviving_pkgs.contains(pkg) {
+            out.insert(pkg.to_string());
+        }
+    }
+    out
+}
+
+/// Pass 3: Sweep dead cross-chunk exports and re-compile affected producer/re-exporter chunks
+/// so dead library code (e.g. a split Zod runtime) is erased cleanly with chained SourceMaps.
+fn run_pass3_producer_erasure(
+    chunks: &[LoadedChunk],
+    compiled: &mut [CompiledChunk],
+    graph: &CrossChunkGraph,
+    config: DirCompileConfig,
+) -> Result<(), CliError> {
+    if !config.enable_adapters || chunks.len() <= 1 {
+        return Ok(());
+    }
+    let markers = collect_pass3_markers(compiled);
+    if markers.packages.is_empty() {
+        return Ok(());
+    }
+
+    let dead_per_chunk =
+        discover_dead_exports_fixpoint(chunks, compiled, graph, &markers.packages);
+    let affected: Vec<usize> = dead_per_chunk
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| (!s.is_empty()).then_some(i))
+        .collect();
+    if affected.is_empty() {
+        return Ok(());
+    }
+
+    let recompiled: Vec<(usize, CompileResult)> = affected
+        .par_iter()
+        .map(|&i| {
+            let had_fallback = compiled[i]
+                .res
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == DiagnosticKind::Fallback);
+            let extra_pkgs = compute_producer_erased_packages(
+                &chunks[i].norm_path,
+                &dead_per_chunk[i],
+                had_fallback,
+                graph,
+                &markers.packages,
+            );
+            let hints = CrossChunkCompileHints {
+                imports: Some(&compiled[i].imports),
+                dead_exports: Some(&dead_per_chunk[i]),
+                extra_erased_packages: Some(&extra_pkgs),
+                extra_init_markers: &markers.init_markers,
+                extra_decl_markers: &markers.decl_markers,
+                empty_import_targets: None,
+            };
+            let res = compile_chunk_with_hints(&chunks[i], config, &hints)?;
+            Ok((i, res))
+        })
+        .collect::<Result<Vec<_>, CliError>>()?;
+
+    for (i, res) in recompiled {
+        compiled[i].res = res;
+    }
+
+    // If any erased producer chunk became completely empty, drop redundant bare side-effect
+    // imports (`import "./empty-vendor.js";`) from consumers while preserving SourceMap chaining.
+    let empty_chunks: FxHashSet<String> = chunks
+        .iter()
+        .zip(compiled.iter())
+        .filter(|(_, c)| c.res.code.trim().is_empty())
+        .map(|(ch, _)| ch.norm_path.clone())
+        .collect();
+    if !empty_chunks.is_empty() {
+        let consumer_updates: Vec<(usize, CompileResult)> = (0..chunks.len())
+            .into_par_iter()
+            .filter_map(|i| {
+                let alloc = Allocator::default();
+                let parsed = Parser::new(&alloc, &compiled[i].res.code, SourceType::mjs()).parse();
+                let empty_specs = find_bare_empty_import_specifiers(
+                    &chunks[i].norm_path,
+                    &parsed.program,
+                    &empty_chunks,
+                );
+                if empty_specs.is_empty() {
+                    return None;
+                }
+                let had_fallback = compiled[i]
+                    .res
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.kind == DiagnosticKind::Fallback);
+                let extra_pkgs = compute_producer_erased_packages(
+                    &chunks[i].norm_path,
+                    &dead_per_chunk[i],
+                    had_fallback,
+                    graph,
+                    &markers.packages,
+                );
+                let hints = CrossChunkCompileHints {
+                    imports: Some(&compiled[i].imports),
+                    dead_exports: if dead_per_chunk[i].is_empty() {
+                        None
+                    } else {
+                        Some(&dead_per_chunk[i])
+                    },
+                    extra_erased_packages: if extra_pkgs.is_empty() {
+                        None
+                    } else {
+                        Some(&extra_pkgs)
+                    },
+                    extra_init_markers: &markers.init_markers,
+                    extra_decl_markers: &markers.decl_markers,
+                    empty_import_targets: Some(&empty_specs),
+                };
+                Some(compile_chunk_with_hints(&chunks[i], config, &hints).map(|r| (i, r)))
+            })
+            .collect::<Result<Vec<_>, CliError>>()?;
+        for (i, res) in consumer_updates {
+            compiled[i].res = res;
+        }
+    }
+    Ok(())
 }
 
 fn copy_assets_parallel(
@@ -262,8 +673,9 @@ fn copy_assets_parallel(
     Ok(assets.len())
 }
 
-/// Optimize every JS chunk inside `input_dir` in parallel with `rayon`, preserving cross-chunk
-/// exports/imports, sourcemaps, and all non-JS assets.
+/// Optimize every JS chunk inside `input_dir` in parallel with `rayon`, using 3-pass
+/// Cross-Chunk ESM Provenance & Multi-Chunk Library Erasure while preserving live/entry
+/// exports, sourcemaps, and all non-JS assets.
 pub fn compile_directory(
     input_dir: &Path,
     output_dir: &Path,
@@ -275,11 +687,50 @@ pub fn compile_directory(
         return Err(CliError::NoChunksFound(input_dir.to_path_buf()));
     }
 
-    let chunks: Vec<FileReport> = discovered
-        .js_chunks
+    // Pass 1: Load all JS chunks + sourcemaps and build whole-directory ESM provenance graph.
+    let loaded = load_chunks_parallel(input_dir, &discovered.js_chunks, config.no_sourcemap)?;
+    let graph = if config.enable_adapters && loaded.len() > 1 {
+        build_cross_chunk_graph(&loaded, config)
+    } else {
+        CrossChunkGraph::new()
+    };
+
+    // Pass 2: Compile every JS chunk in parallel with resolved cross-chunk import provenance.
+    let mut compiled: Vec<CompiledChunk> = loaded
         .par_iter()
-        .map(|rel| compile_one_chunk(input_dir, output_dir, rel, config))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|chunk| {
+            let imports = graph.resolve_imports_for_chunk(&chunk.norm_path);
+            let hints = CrossChunkCompileHints {
+                imports: if imports.is_empty() {
+                    None
+                } else {
+                    Some(&imports)
+                },
+                ..CrossChunkCompileHints::default()
+            };
+            let res = compile_chunk_with_hints(chunk, config, &hints)?;
+            Ok(CompiledChunk { imports, res })
+        })
+        .collect::<Result<Vec<_>, CliError>>()?;
+
+    // Pass 3: Sweep dead cross-chunk exports and erase dead library code in producer chunks.
+    run_pass3_producer_erasure(&loaded, &mut compiled, &graph, config)?;
+
+    // Write all compiled chunks and build per-file reports in parallel.
+    let chunks: Vec<FileReport> = loaded
+        .par_iter()
+        .zip(compiled.par_iter())
+        .map(|(chunk, comp)| {
+            let out_path = output_dir.join(&chunk.rel_path);
+            write_compiled_chunk(&out_path, &comp.res.code, comp.res.source_map.as_deref())?;
+            Ok(build_file_report(
+                chunk.rel_path.to_string_lossy().into_owned(),
+                out_path.to_string_lossy().into_owned(),
+                &chunk.input_code,
+                &comp.res,
+            ))
+        })
+        .collect::<Result<Vec<_>, CliError>>()?;
 
     let in_place = output_dir == input_dir;
     let assets_copied = if in_place {

@@ -1,6 +1,8 @@
 # `alloyc-cli`
 
-Native CLI frontend (`alloyc`) over `alloyc-opt` and all enabled Rust adapters (`SchemaAdapter`, `HonoAdapter`).
+Native CLI frontend (`alloyc`) over `alloyc-opt` and all enabled Rust adapters (`SchemaAdapter`, `HonoAdapter`, `TrpcAdapter`, `DrizzleAdapter`, `XStateAdapter`, `EffectAdapter`).
+
+In directory mode, `alloyc` runs a 3-pass parallel Cross-Chunk ESM Provenance & Multi-Chunk Library Erasure pipeline: (1) whole-directory export/re-export indexing combining SourceMap V3 and adapter-discovered symbols, (2) cross-chunk import resolution injected into `ProvenanceIndex`, and (3) fixed-point dead cross-chunk export/import sweeping and producer library erasure while preserving public entry exports and dynamic import targets.
 
 ## Usage
 ```bash

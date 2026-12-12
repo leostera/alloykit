@@ -7,7 +7,9 @@ use crate::analyze::{
 };
 use crate::codegen::{emit_flat_fsm, emit_inline_xstate_runtime, XStateRuntimeRefs};
 use crate::ir::lower_machine_to_flat_fsm;
-use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter, Diagnostic};
+use alloyc_adapter::{
+    AdapterContext, AdapterResult, BundleAdapter, Diagnostic, DiscoveredSymbol, ExportOrigin,
+};
 use alloyc_mir::{pick_safe_prefix, TextEdit};
 use rustc_hash::FxHashSet;
 
@@ -17,6 +19,36 @@ pub struct XStateAdapter;
 impl BundleAdapter for XStateAdapter {
     fn name(&self) -> &'static str {
         "xstate"
+    }
+
+    fn discover_exports(&self, ctx: &AdapterContext<'_>) -> Vec<DiscoveredSymbol> {
+        let detected = detect_xstate_bindings(ctx);
+        let mut out = Vec::new();
+        for (orig, locals) in detected.by_original {
+            for local in locals {
+                out.push(DiscoveredSymbol {
+                    local_name: local,
+                    origin: ExportOrigin {
+                        package: "xstate".to_string(),
+                        original_name: Some(orig.clone()),
+                        source_path: None,
+                        is_namespace: false,
+                    },
+                });
+            }
+        }
+        for ns in detected.namespaces {
+            out.push(DiscoveredSymbol {
+                local_name: ns,
+                origin: ExportOrigin {
+                    package: "xstate".to_string(),
+                    original_name: None,
+                    source_path: None,
+                    is_namespace: true,
+                },
+            });
+        }
+        out
     }
 
     fn pre_normalize(&self, ctx: &AdapterContext<'_>) -> Vec<TextEdit> {

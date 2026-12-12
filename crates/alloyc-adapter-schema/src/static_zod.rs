@@ -91,6 +91,9 @@ pub struct StaticZodEnv {
     pub namespaces: FxHashSet<String>,
     /// Direct top-level factory identifier -> canonical Zod method name (e.g. `object`, `string`)
     pub direct_factories: FxHashMap<String, &'static str>,
+    /// Cross-chunk namespace member mapping: `(ns_ident, exported_prop_name) -> canonical_ctor`
+    /// (handles minified `import * as v from "./vendor.js"; v.y({ id: v.b() })`).
+    pub namespace_members: FxHashMap<(String, String), &'static str>,
     pub version: ZodMajorVersion,
 }
 
@@ -103,17 +106,63 @@ impl StaticZodEnv {
     ) -> Self {
         let mut namespaces = extra_namespaces.clone();
         let mut direct_factories: FxHashMap<String, &'static str> = FxHashMap::default();
+        let mut namespace_members: FxHashMap<(String, String), &'static str> = FxHashMap::default();
         let mut zod_decls: FxHashSet<String> = FxHashSet::default();
         // Verified Zod v4 class identifier -> canonical Zod class name (e.g. `ps` -> `"ZodString"`).
         let mut zod_classes: FxHashMap<&str, &'static str> = FxHashMap::default();
         // Verified Zod v4 internal core helper -> canonical ctor (e.g. `ia` -> `"string"`).
         let mut zod_core_helpers: FxHashMap<&str, &'static str> = FxHashMap::default();
+        let mut cross_chunk_v4 = false;
+
+        if let Some(prov) = provenance {
+            let imports = prov.cross_chunk_imports();
+            for (local, origin) in &imports.symbols {
+                if origin.package != "zod" {
+                    continue;
+                }
+                if origin
+                    .source_path
+                    .as_deref()
+                    .is_some_and(|s| s.contains("/v4") || s.contains("zod/v4"))
+                {
+                    cross_chunk_v4 = true;
+                }
+                if origin.is_namespace || origin.original_name.as_deref() == Some("z") {
+                    namespaces.insert(local.clone());
+                } else if let Some(orig) = origin.original_name.as_deref()
+                    && let Some(canon) = canonical_zod_ctor(orig)
+                {
+                    direct_factories.insert(local.clone(), canon);
+                }
+            }
+            for (ns_name, ns) in &imports.namespaces {
+                if ns.sole_package.as_deref() == Some("zod") {
+                    namespaces.insert(ns_name.clone());
+                }
+                for (member_name, origin) in &ns.members {
+                    if origin.package != "zod" {
+                        continue;
+                    }
+                    if let Some(orig) = origin.original_name.as_deref()
+                        && let Some(canon) = canonical_zod_ctor(orig)
+                    {
+                        namespace_members.insert((ns_name.clone(), member_name.clone()), canon);
+                    }
+                }
+            }
+        }
 
         let has_zod_marker = source.contains("Zod") || source.contains("_zod");
-        if !has_zod_marker && provenance.is_none() && namespaces.is_empty() {
+        if !has_zod_marker
+            && provenance.is_none_or(|p| !p.has_sourcemap())
+            && namespaces.is_empty()
+            && direct_factories.is_empty()
+            && namespace_members.is_empty()
+        {
             return Self {
                 namespaces,
                 direct_factories,
+                namespace_members,
                 version: ZodMajorVersion::Unknown,
             };
         }
@@ -294,8 +343,27 @@ impl StaticZodEnv {
             }
         }
 
-        let has_v4 =
-            source.contains("_zod") || source.contains("$Zod") || !zod_classes.is_empty();
+        // Also propagate aliases for cross-chunk direct factories (`var objAlias = F;`).
+        if !direct_factories.is_empty() && zod_classes.is_empty() {
+            for stmt in &program.body {
+                if let Statement::VariableDeclaration(vd) = stmt {
+                    for d in &vd.declarations {
+                        if let (BindingPattern::BindingIdentifier(lhs), Some(init)) =
+                            (&d.id, &d.init)
+                            && let Expression::Identifier(rhs) = unwrap_parens(init)
+                            && let Some(&canon) = direct_factories.get(rhs.name.as_str())
+                        {
+                            direct_factories.insert(lhs.name.as_str().to_string(), canon);
+                        }
+                    }
+                }
+            }
+        }
+
+        let has_v4 = cross_chunk_v4
+            || source.contains("_zod")
+            || source.contains("$Zod")
+            || !zod_classes.is_empty();
         let has_v3 = source.contains("ZodFirstPartyTypeKind");
         let version = match (has_v4, has_v3) {
             (true, false) => ZodMajorVersion::V4,
@@ -306,12 +374,15 @@ impl StaticZodEnv {
         Self {
             namespaces,
             direct_factories,
+            namespace_members,
             version,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.namespaces.is_empty() && self.direct_factories.is_empty()
+        self.namespaces.is_empty()
+            && self.direct_factories.is_empty()
+            && self.namespace_members.is_empty()
     }
 }
 
@@ -485,11 +556,18 @@ fn try_extract_zod_inner(
     };
     let method = me.property.name.as_str();
 
-    // 2a: Verified Zod namespace call `z.<ctor>(...)`
-    if let Expression::Identifier(obj_id) = unwrap_parens(&me.object)
-        && env.namespaces.contains(obj_id.name.as_str()) {
+    // 2a: Verified Zod namespace call `z.<ctor>(...)` or cross-chunk `vendor.<minified>(...)`
+    if let Expression::Identifier(obj_id) = unwrap_parens(&me.object) {
+        if let Some(&canon) = env
+            .namespace_members
+            .get(&(obj_id.name.as_str().to_string(), method.to_string()))
+        {
+            return extract_zod_ctor(binding_name, canon, call, env, resolved, rec);
+        }
+        if env.namespaces.contains(obj_id.name.as_str()) {
             return extract_zod_ctor(binding_name, method, call, env, resolved, rec);
         }
+    }
 
     // 2a-coerce: `z.coerce.string()` / `z.coerce.number()` / `z.coerce.boolean()` / `z.coerce.date()`
     if let Expression::StaticMemberExpression(outer_me) = unwrap_parens(&me.object)
@@ -1333,6 +1411,10 @@ fn extract_zod_class_ctor_name(init: &Expression<'_>) -> Option<&'static str> {
     let tag = eval_str(call.arguments[0].as_expression()?)?;
     match tag.as_str() {
         "ZodString" => Some("ZodString"),
+        "ZodEmail" => Some("ZodEmail"),
+        "ZodURL" => Some("ZodURL"),
+        "ZodUUID" => Some("ZodUUID"),
+        "ZodDate" => Some("ZodDate"),
         "ZodNumber" => Some("ZodNumber"),
         "ZodNumberFormat" => Some("ZodNumberFormat"),
         "ZodBoolean" => Some("ZodBoolean"),
@@ -1409,6 +1491,10 @@ fn detect_zod_core_helper(
 
     match def_type.as_deref()? {
         "string" if !has_check && format_str.is_none() => Some("string"),
+        "string" if format_str.as_deref() == Some("email") => Some("email"),
+        "string" if format_str.as_deref() == Some("url") => Some("url"),
+        "string" if format_str.as_deref() == Some("uuid") => Some("uuid"),
+        "date" if !has_check => Some("date"),
         "number" if !has_check && format_str.is_none() => Some("number"),
         "number" if format_str.as_deref() == Some("safeint") => Some("int"),
         "boolean" if !has_check => Some("boolean"),
@@ -1445,6 +1531,10 @@ fn detect_direct_zod_factory(
                             let valid = matches!(
                                 (canon, cls_name),
                                 ("string", "ZodString")
+                                    | ("email", "ZodEmail")
+                                    | ("url", "ZodURL")
+                                    | ("uuid", "ZodUUID")
+                                    | ("date", "ZodDate")
                                     | ("number", "ZodNumber")
                                     | ("int", "ZodNumberFormat")
                                     | ("boolean", "ZodBoolean")

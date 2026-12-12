@@ -5,7 +5,7 @@
 ## Pipeline Stages
 1. Optional SourceMap V3 `ProvenanceIndex` construction (returning typed `CompileError::Provenance`, parsed once and reused through minification).
 2. Pluggable `&[&dyn BundleAdapter]` execution (`pre_normalize` + sequential `transform`, reusing parsed Oxc ASTs across unchanged stages through whole-program optimization & minify and forwarding structured `Diagnostic`s).
-3. Demand-driven zero-copy $O(V + E)$ reachability-based dead library erasure (`erase.rs`) driven purely by adapter-returned `erased_packages` and `ErasureMarkers`, preserving ESM `import`/`export` boundaries, with left-to-right binding-pattern default/computed-key reference tracking and surviving namespace-guard revival.
+3. Cross-chunk dead ESM import/export sweeping (`esm_sweep.rs`) and demand-driven zero-copy $O(V + E)$ reachability-based dead library erasure (`erase.rs`) driven purely by adapter-returned `erased_packages` and `ErasureMarkers`, preserving live/entry ESM `import`/`export` boundaries and mapping producer offsets via `EditOffsetChain` when SourceMap V3 provenance is present.
 4. Whole-program framework-agnostic optimizer passes (reusing parsed Oxc ASTs across consecutive no-op passes):
    - `fuel_eval.rs`: Fuel-bounded pure AST partial evaluator (recursive functions, corecursive `function*` generators, `.take()/.drop()/.toArray()`) + `@alloykit/comptime` evaluation with Audit #3 & Audit #7 DAG/null-proto/sparse-hole soundness guards.
    - `const_fold.rs`: Zero-copy whole-program constant folding with candidate pre-filtering, lexical `ScopeStack` shadowing, nested member-chain mutation & alias escape analysis, dead-branch elimination, and `.includes()` unrolling.

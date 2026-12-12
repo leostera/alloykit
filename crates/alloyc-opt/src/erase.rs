@@ -1,3 +1,4 @@
+use crate::sourcemap::EditOffsetChain;
 use alloyc_adapter::provenance::classify_source_path;
 use alloyc_adapter::ProvenanceIndex;
 use alloyc_mir::{push_binding_names_filtered, ScopeStack, TextEdit};
@@ -784,12 +785,43 @@ pub fn compute_dead_library_erase<'a>(
     provenance: Option<&ProvenanceIndex>,
     prefix_shift: usize,
 ) -> EraseOutput {
+    compute_dead_library_erase_with_chain(
+        program,
+        source,
+        erased_pkgs,
+        markers,
+        provenance,
+        prefix_shift,
+        None,
+    )
+}
+
+/// Same as `compute_dead_library_erase`, but maps post-edit byte offsets back through an
+/// `EditOffsetChain` when looking up original SourceMap V3 provenance (used after Pass 3
+/// dead-export removal on producer chunks).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_dead_library_erase_with_chain<'a>(
+    program: &'a Program<'a>,
+    source: &'a str,
+    erased_pkgs: &FxHashSet<String>,
+    markers: &ErasureMarkers<'_>,
+    provenance: Option<&ProvenanceIndex>,
+    prefix_shift: usize,
+    offset_chain: Option<&EditOffsetChain>,
+) -> EraseOutput {
     if erased_pkgs.is_empty() {
         return EraseOutput {
             edits: Vec::new(),
             deleted_statements: 0,
         };
     }
+    let provenance = provenance.filter(|p| p.has_sourcemap());
+    let map_orig = |pos: usize| -> usize {
+        offset_chain.map_or_else(
+            || pos.saturating_sub(prefix_shift),
+            |c| c.map_to_original(pos),
+        )
+    };
 
     let n = program.body.len();
     let export_helpers = collect_export_helper_names(program, source);
@@ -880,7 +912,7 @@ pub fn compute_dead_library_erase<'a>(
                 // R10-1: Side-effecting user top-level VariableDeclaration MUST remain a root!
                 if !is_pure_decl {
                     if let Some(prov) = provenance {
-                        let orig_pos = start.saturating_sub(prefix_shift);
+                        let orig_pos = map_orig(start);
                         if !erased_pkgs.contains(prov.pkg_at(orig_pos)) {
                             is_root = true;
                         }
@@ -908,7 +940,7 @@ pub fn compute_dead_library_erase<'a>(
                 // R10-3: Unused class with static field side effect / static block MUST remain a root!
                 if !is_pure_decl {
                     if let Some(prov) = provenance {
-                        let orig_pos = start.saturating_sub(prefix_shift);
+                        let orig_pos = map_orig(start);
                         if !erased_pkgs.contains(prov.pkg_at(orig_pos)) {
                             is_root = true;
                         }
@@ -929,6 +961,8 @@ pub fn compute_dead_library_erase<'a>(
                 }
             }
             Statement::ExportNamedDeclaration(_)
+            | Statement::ExportDeclaration(_)
+            | Statement::ExportFromDeclaration(_)
             | Statement::ExportDefaultDeclaration(_)
             | Statement::ExportAllDeclaration(_)
             | Statement::ImportDeclaration(_) => {
@@ -954,7 +988,7 @@ pub fn compute_dead_library_erase<'a>(
                 if is_non_erased_esm_call {
                     is_root = true;
                 } else if let Some(prov) = provenance {
-                    let orig_pos = start.saturating_sub(prefix_shift);
+                    let orig_pos = map_orig(start);
                     let pkg = prov.pkg_at(orig_pos);
                     // R10-2: With provenance, ONLY statements belonging to an erased package are non-root!
                     if !erased_pkgs.contains(pkg) {
@@ -972,7 +1006,7 @@ pub fn compute_dead_library_erase<'a>(
             | Statement::WhileStatement(_)
             | Statement::IfStatement(_) => {
                 if let Some(prov) = provenance {
-                    let orig_pos = start.saturating_sub(prefix_shift);
+                    let orig_pos = map_orig(start);
                     if !erased_pkgs.contains(prov.pkg_at(orig_pos)) {
                         is_root = true;
                     }
@@ -987,7 +1021,7 @@ pub fn compute_dead_library_erase<'a>(
 
         belongs_to_erased_pkg[idx] = is_pure_decl
             || provenance.is_none_or(|prov| {
-                let orig_pos = start.saturating_sub(prefix_shift);
+                let orig_pos = map_orig(start);
                 let pkg = prov.pkg_at(orig_pos);
                 erased_pkgs.contains(pkg) || pkg == "<unmapped>"
             });
@@ -1119,11 +1153,20 @@ pub fn compute_dead_library_erase<'a>(
                         let self_cnt = usize::from(self_refs.contains(&name));
                         total > self_cnt
                     });
-                    // R10-1: NEVER drop a dead declarator with a potentially side-effecting initializer!
-                    let has_side_effect = vd.declarations[di]
-                        .init
-                        .as_ref()
-                        .is_some_and(|e| !is_pure_initializer_expr(e));
+                    // R10-1: NEVER drop a dead declarator with a potentially side-effecting initializer,
+                    // unless provenance or adapter-declared markers prove it belongs to an erased package!
+                    let d_span = vd.declarations[di].span();
+                    let is_erased_lib_decl = if let Some(prov) = provenance {
+                        erased_pkgs.contains(prov.pkg_at(map_orig(d_span.start as usize)))
+                    } else {
+                        let d_text = &source[d_span.start as usize..d_span.end as usize];
+                        looks_like_erased_lib_decl(d_text, markers)
+                    };
+                    let has_side_effect = !is_erased_lib_decl
+                        && vd.declarations[di]
+                            .init
+                            .as_ref()
+                            .is_some_and(|e| !is_pure_initializer_expr(e));
                     if needed || has_side_effect {
                         keep[di] = true;
                         kept_count += 1;
@@ -1143,7 +1186,10 @@ pub fn compute_dead_library_erase<'a>(
                     }
                 }
 
-                if kept_count > 0 && kept_count < decl_len {
+                if kept_count == 0 {
+                    edits.push(TextEdit::delete(span.start as usize, span.end as usize));
+                    deleted_statements += decl_len;
+                } else if kept_count < decl_len {
                     let kw = match vd.kind {
                         VariableDeclarationKind::Const => "const",
                         VariableDeclarationKind::Let => "let",

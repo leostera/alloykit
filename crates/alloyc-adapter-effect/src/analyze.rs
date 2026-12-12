@@ -85,6 +85,31 @@ impl EffectBundleMap {
     ) -> Self {
         let mut map = Self::default();
         collect_esm_imports(program, &mut map);
+        if let Some(prov) = provenance {
+            for (local, origin) in &prov.cross_chunk_imports().symbols {
+                if origin.package != "effect" {
+                    continue;
+                }
+                map.all_effect_imports.insert(local.clone());
+                if let Some(orig) = origin.original_name.as_deref() {
+                    if let Some(ns) = map_named_export(orig) {
+                        if ns == EffectNamespace::Schema {
+                            map.schema_namespaces.insert(local.clone());
+                        }
+                        map.bindings.insert(local.clone(), ns);
+                    }
+                    if FIBER_AMBIENT_NAMES.contains(&orig) {
+                        map.fiber_ambient.insert(local.clone());
+                    }
+                    if matches!(orig, "Equal" | "Hash") {
+                        map.equal_hash.insert(local.clone());
+                    }
+                    if orig == "pipe" {
+                        map.bindings.insert(local.clone(), EffectNamespace::Pipe);
+                    }
+                }
+            }
+        }
         detect_bundled_namespaces(program, source, provenance, &mut map);
         map.has_effect = !map.bindings.is_empty();
         if map.has_effect {

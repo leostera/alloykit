@@ -2,8 +2,9 @@ use crate::buffer_reclaim::run_buffer_reclaim_pass;
 use crate::const_fold::run_const_fold_pass;
 use crate::deforest::run_deforest_pass;
 use crate::dispatch::run_dispatch_pass;
-use crate::erase::{compute_dead_library_erase, ErasureMarkers};
+use crate::erase::{compute_dead_library_erase_with_chain, ErasureMarkers};
 use crate::error::CompileError;
+use crate::esm_sweep::{compute_dead_export_edits, compute_dead_import_edits};
 use crate::fuel_eval::run_fuel_eval_pass;
 use crate::inline::run_inline_pass_for_target;
 use crate::licm::run_licm_pass_for_target;
@@ -11,7 +12,9 @@ use crate::minify::{minify_js_with_parsed_chain, minify_program_with_chain, Mini
 use crate::sourcemap::{ChainedSourceContext, EditOffsetChain};
 use crate::sroa::run_sroa_pass;
 use crate::trmc::run_trmc_pass;
-use alloyc_adapter::{AdapterContext, BundleAdapter, Diagnostic, ProvenanceIndex};
+use alloyc_adapter::{
+    AdapterContext, BundleAdapter, ChunkImportProvenance, Diagnostic, ProvenanceIndex,
+};
 use alloyc_air::TargetProfile;
 use alloyc_mir::{apply_text_edits, TextEdit};
 use flate2::{write::GzEncoder, Compression};
@@ -59,6 +62,23 @@ pub struct CompileStats {
     pub const_fold_sites: usize,
 }
 
+/// Optional whole-directory cross-chunk provenance and Pass 3 dead-export/erasure hints.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CrossChunkCompileHints<'a> {
+    /// Resolved cross-chunk ESM import provenance for this chunk (Pass 2).
+    pub imports: Option<&'a ChunkImportProvenance>,
+    /// Exported names on this chunk proven dead across the directory (Pass 3).
+    pub dead_exports: Option<&'a FxHashSet<String>>,
+    /// Packages erased by consumer chunks that may now be erased from this producer chunk (Pass 3).
+    pub extra_erased_packages: Option<&'a FxHashSet<String>>,
+    /// Adapter-supplied top-level init markers for `extra_erased_packages`.
+    pub extra_init_markers: &'a [&'static str],
+    /// Adapter-supplied unmapped declaration markers for `extra_erased_packages`.
+    pub extra_decl_markers: &'a [&'static str],
+    /// Relative import specifiers whose target chunk became empty after Pass 3 erasure.
+    pub empty_import_targets: Option<&'a FxHashSet<String>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CompileResult {
     pub code: String,
@@ -67,6 +87,10 @@ pub struct CompileResult {
     pub stats: CompileStats,
     pub timings: CompileTimings,
     pub diagnostics: Vec<Diagnostic>,
+    /// Adapter-declared top-level init markers collected for erased packages (for Pass 3).
+    pub erasure_init_markers: Vec<&'static str>,
+    /// Adapter-declared unmapped decl markers collected for erased packages (for Pass 3).
+    pub erasure_decl_markers: Vec<&'static str>,
 }
 
 fn round_ms(elapsed: std::time::Duration) -> f64 {
@@ -591,7 +615,42 @@ fn build_compile_result(
         source_map: finish.source_map,
         target: options.target,
         diagnostics: ad_state.diagnostics,
+        erasure_init_markers: ad_state.erasure_init_markers,
+        erasure_decl_markers: ad_state.erasure_decl_markers,
     }
+}
+
+fn collect_removable_import_locals(
+    imports: Option<&ChunkImportProvenance>,
+    erased_packages: &FxHashSet<String>,
+) -> FxHashSet<String> {
+    let mut removable = FxHashSet::default();
+    let Some(imp) = imports else {
+        return removable;
+    };
+    if erased_packages.is_empty() {
+        return removable;
+    }
+    for (local, origin) in &imp.symbols {
+        if erased_packages.contains(&origin.package) {
+            removable.insert(local.clone());
+        }
+    }
+    for (ns_name, ns) in &imp.namespaces {
+        let all_erased = ns
+            .sole_package
+            .as_ref()
+            .is_some_and(|p| erased_packages.contains(p))
+            || (!ns.members.is_empty()
+                && ns
+                    .members
+                    .values()
+                    .all(|o| erased_packages.contains(&o.package)));
+        if all_erased {
+            removable.insert(ns_name.clone());
+        }
+    }
+    removable
 }
 
 /// Run the full native Rust post-bundle compilation pipeline on `bundle_code`.
@@ -600,27 +659,73 @@ pub fn compile_bundle(
     adapters: &[&dyn BundleAdapter],
     options: &CompileOptions<'_>,
 ) -> Result<CompileResult, CompileError> {
+    compile_bundle_with_hints(
+        bundle_code,
+        adapters,
+        options,
+        &CrossChunkCompileHints::default(),
+    )
+}
+
+/// Run the full native Rust post-bundle compilation pipeline on `bundle_code`, enriched with
+/// whole-directory cross-chunk ESM import provenance (Pass 2) and optional dead-export /
+/// producer-erasure hints (Pass 3).
+pub fn compile_bundle_with_hints(
+    bundle_code: &str,
+    adapters: &[&dyn BundleAdapter],
+    options: &CompileOptions<'_>,
+    hints: &CrossChunkCompileHints<'_>,
+) -> Result<CompileResult, CompileError> {
     let t_total = Instant::now();
     let initial_code = strip_sourcemap_comment(bundle_code);
     let mut cur_code = initial_code.clone();
     let mut chain = EditOffsetChain::new();
+    let empty_targets_default = FxHashSet::default();
+    let empty_targets = hints.empty_import_targets.unwrap_or(&empty_targets_default);
 
     let t_prov = Instant::now();
-    let provenance = match options.source_map_json {
-        Some(json) => Some(ProvenanceIndex::from_json_str(&cur_code, json)?),
-        None => None,
+    let provenance = match (options.source_map_json, hints.imports) {
+        (Some(json), Some(imp)) if !imp.is_empty() => {
+            Some(ProvenanceIndex::from_json_str(&cur_code, json)?.with_cross_chunk_imports(imp.clone()))
+        }
+        (Some(json), _) => Some(ProvenanceIndex::from_json_str(&cur_code, json)?),
+        (None, Some(imp)) if !imp.is_empty() => {
+            Some(ProvenanceIndex::from_cross_chunk_imports(imp.clone()))
+        }
+        (None, _) => None,
     };
     let provenance_ms = round_ms(t_prov.elapsed());
-    let parsed_input_map = provenance.as_ref().map(ProvenanceIndex::source_map);
+    let parsed_input_map = provenance.as_ref().and_then(ProvenanceIndex::source_map);
+    let cross_chunk_only_prov = provenance.as_ref().and_then(ProvenanceIndex::without_sourcemap);
 
     let mut ad_state = AdapterPhaseState::new();
     let mut prov_valid = provenance.is_some();
+
+    // Pass 3 pre-step: strip exports proven dead across the directory so downstream dead-library
+    // erasure on this producer chunk can drop unreachable library declarations.
+    if let Some(dead_exports) = hints.dead_exports
+        && !dead_exports.is_empty()
+    {
+        let alloc_exp = Allocator::default();
+        let parsed_exp = Parser::new(&alloc_exp, &cur_code, SourceType::mjs()).parse();
+        let exp_edits =
+            compute_dead_export_edits(&parsed_exp.program, &cur_code, dead_exports, empty_targets);
+        if !exp_edits.is_empty() {
+            chain.record_pass(&cur_code, &exp_edits);
+            cur_code = apply_text_edits(&cur_code, &exp_edits);
+            prov_valid = false;
+        }
+    }
+
+    let has_post_hints = hints.extra_erased_packages.is_some_and(|s| !s.is_empty())
+        || !empty_targets.is_empty();
 
     if options.enable_adapters && !adapters.is_empty() {
         let mut idx = 0usize;
 
         // Initial parse: runs pre_normalize and all leading no-op adapters on a single AST!
-        // If NO adapter emits edits, reuse this exact AST directly for const-fold & minify!
+        // If NO adapter emits edits and no Pass 3 hints are active, reuse this exact AST
+        // directly for const-fold & minify (ZERO re-parses!).
         let initial_edits = {
             let t_p0 = Instant::now();
             let alloc0 = Allocator::default();
@@ -631,7 +736,11 @@ pub fn compile_bundle(
             let ctx0 = AdapterContext {
                 source: &cur_code,
                 program: &parsed0.program,
-                provenance: provenance.as_ref(),
+                provenance: if prov_valid {
+                    provenance.as_ref()
+                } else {
+                    cross_chunk_only_prov.as_ref()
+                },
                 target: &options.target,
             };
             let mut norm_edits = Vec::new();
@@ -656,9 +765,7 @@ pub fn compile_bundle(
                         break;
                     }
                 }
-                if first_edits.is_none() {
-                    // ZERO adapters made edits -> erased_packages is empty; skip erase and
-                    // reuse parsed0 directly for const-fold + minify (ZERO re-parses!).
+                if first_edits.is_none() && !has_post_hints {
                     let finish = finish_from_parsed(
                         &alloc0,
                         parsed0.program,
@@ -699,7 +806,11 @@ pub fn compile_bundle(
                 let ctx_a = AdapterContext {
                     source: &cur_code,
                     program: &parsed_a.program,
-                    provenance: if prov_valid { provenance.as_ref() } else { None },
+                    provenance: if prov_valid {
+                        provenance.as_ref()
+                    } else {
+                        cross_chunk_only_prov.as_ref()
+                    },
                     target: &options.target,
                 };
 
@@ -718,7 +829,10 @@ pub fn compile_bundle(
                     }
                 }
 
-                if applied_edits.is_none() {
+                if applied_edits.is_none()
+                    && !has_post_hints
+                    && hints.imports.is_none_or(ChunkImportProvenance::is_empty)
+                {
                     if ad_state.erased_packages.is_empty() {
                         let finish = finish_from_parsed(
                             &alloc_a,
@@ -748,13 +862,14 @@ pub fn compile_bundle(
                         init_markers: &ad_state.erasure_init_markers,
                         decl_markers: &ad_state.erasure_decl_markers,
                     };
-                    let out = compute_dead_library_erase(
+                    let out = compute_dead_library_erase_with_chain(
                         &parsed_a.program,
                         &cur_code,
                         &ad_state.erased_packages,
                         &markers,
                         None,
                         0,
+                        None,
                     );
                     if out.edits.is_empty() {
                         let erase_ms = round_ms(t_erase.elapsed());
@@ -809,6 +924,31 @@ pub fn compile_bundle(
         }
     }
 
+    // Merge Pass 3 cross-chunk producer erasure packages & adapter-supplied markers.
+    if let Some(extra_pkgs) = hints.extra_erased_packages {
+        ad_state.erased_packages.extend(extra_pkgs.iter().cloned());
+    }
+    ad_state
+        .erasure_init_markers
+        .extend_from_slice(hints.extra_init_markers);
+    ad_state
+        .erasure_decl_markers
+        .extend_from_slice(hints.extra_decl_markers);
+
+    // Sweep dead cross-chunk import specifiers whose package was erased (and any bare imports
+    // targeting chunks that became completely empty in Pass 3).
+    let removable_locals = collect_removable_import_locals(hints.imports, &ad_state.erased_packages);
+    if !removable_locals.is_empty() || !empty_targets.is_empty() {
+        let alloc_imp = Allocator::default();
+        let parsed_imp = Parser::new(&alloc_imp, &cur_code, SourceType::mjs()).parse();
+        let imp_edits =
+            compute_dead_import_edits(&parsed_imp.program, &cur_code, &removable_locals, empty_targets);
+        if !imp_edits.is_empty() {
+            chain.record_pass(&cur_code, &imp_edits);
+            cur_code = apply_text_edits(&cur_code, &imp_edits);
+        }
+    }
+
     // Dead library erasure pass: if erase emits no edits, reuse its parsed AST for const-fold + minify!
     let t_erase = Instant::now();
     if !ad_state.erased_packages.is_empty() {
@@ -818,13 +958,26 @@ pub fn compile_bundle(
             init_markers: &ad_state.erasure_init_markers,
             decl_markers: &ad_state.erasure_decl_markers,
         };
-        let out = compute_dead_library_erase(
+        // When no adapter rewrote code inside this chunk (e.g. Pass 3 producer erasure after
+        // dead-export removal), pass original SourceMap V3 provenance mapped via EditOffsetChain!
+        let erase_prov = if ad_state.adapter_sites == 0 {
+            provenance.as_ref()
+        } else {
+            None
+        };
+        let erase_chain = if erase_prov.is_some() {
+            Some(&chain)
+        } else {
+            None
+        };
+        let out = compute_dead_library_erase_with_chain(
             &parsed_e.program,
             &cur_code,
             &ad_state.erased_packages,
             &markers,
-            None,
+            erase_prov,
             0,
+            erase_chain,
         );
         if out.edits.is_empty() {
             let erase_ms = round_ms(t_erase.elapsed());

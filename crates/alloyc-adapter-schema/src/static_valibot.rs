@@ -233,9 +233,35 @@ impl StaticValibotEnv {
         let mut namespaces = FxHashSet::default();
         let mut direct_fns: FxHashMap<String, &'static str> = FxHashMap::default();
 
+        if let Some(prov) = provenance {
+            let imports = prov.cross_chunk_imports();
+            for (local, origin) in &imports.symbols {
+                if origin.package != "valibot" {
+                    continue;
+                }
+                if origin.is_namespace {
+                    namespaces.insert(local.clone());
+                } else if let Some(orig) = origin.original_name.as_deref()
+                    && let Some(canon) = canonical_valibot_fn(orig)
+                {
+                    direct_fns.insert(local.clone(), canon);
+                }
+            }
+            for (ns_name, ns) in &imports.namespaces {
+                if ns.sole_package.as_deref() == Some("valibot") {
+                    namespaces.insert(ns_name.clone());
+                }
+            }
+        }
+
         // Hoist full-source substring scans ONCE before iterating statements (prevents O(N*M) scans!).
         let has_tilde_run = source.contains("~run");
-        if provenance.is_none() && !has_tilde_run && !source.contains("kind:") {
+        if provenance.is_none_or(|p| !p.has_sourcemap())
+            && !has_tilde_run
+            && !source.contains("kind:")
+            && namespaces.is_empty()
+            && direct_fns.is_empty()
+        {
             return Self {
                 namespaces,
                 direct_fns,
