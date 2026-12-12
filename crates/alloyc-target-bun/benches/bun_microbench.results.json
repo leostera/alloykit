@@ -1,0 +1,110 @@
+{
+  "runtime": "bun",
+  "bunVersion": "1.4.5",
+  "platform": "darwin",
+  "arch": "arm64",
+  "rounds": 7,
+  "timestamp": "2026-12-12T14:52:27.913Z",
+  "results": [
+    {
+      "name": "JSON Response (200)",
+      "baselineLabel": "new Response(JSON.stringify, hdr)",
+      "bunLabel": "Response.json(payload)",
+      "baselineNsPerOp": 2712.18,
+      "bunNsPerOp": 3386.56,
+      "baselineOpsPerSec": 368707,
+      "bunOpsPerSec": 295285,
+      "speedup": 0.8
+    },
+    {
+      "name": "JSON Response (201 + headers)",
+      "baselineLabel": "new Response(JSON.stringify, spread)",
+      "bunLabel": "Response.json(payload, {status,headers})",
+      "baselineNsPerOp": 7406.67,
+      "bunNsPerOp": 3395.11,
+      "baselineOpsPerSec": 135013,
+      "bunOpsPerSec": 294541,
+      "speedup": 2.18
+    },
+    {
+      "name": "String Dispatch (N=8)",
+      "baselineLabel": "if/else if chain",
+      "bunLabel": "JSC switch(str)",
+      "baselineNsPerOp": 73.13,
+      "bunNsPerOp": 52.26,
+      "baselineOpsPerSec": 13674071,
+      "bunOpsPerSec": 19134992,
+      "speedup": 1.4
+    },
+    {
+      "name": "String Dispatch (N=24)",
+      "baselineLabel": "if/else if chain",
+      "bunLabel": "hoisted Map + int switch",
+      "baselineNsPerOp": 220.37,
+      "bunNsPerOp": 76.23,
+      "baselineOpsPerSec": 4537766,
+      "bunOpsPerSec": 13118290,
+      "speedup": 2.89
+    },
+    {
+      "name": "Non-crypto Hash (4KB)",
+      "baselineLabel": "JS FNV-1a loop",
+      "bunLabel": "Bun.hash.wyhash (u32)",
+      "baselineNsPerOp": 40883.3,
+      "bunNsPerOp": 525.09,
+      "baselineOpsPerSec": 24460,
+      "bunOpsPerSec": 1904422,
+      "speedup": 77.86
+    },
+    {
+      "name": "HTML Escape (dirty)",
+      "baselineLabel": "JS regex replace",
+      "bunLabel": "Bun.escapeHTML",
+      "baselineNsPerOp": 3355.62,
+      "bunNsPerOp": 475.49,
+      "baselineOpsPerSec": 298008,
+      "bunOpsPerSec": 2103112,
+      "speedup": 7.06
+    },
+    {
+      "name": "UTF-8 byteLength",
+      "baselineLabel": "TextEncoder.encode().byteLength",
+      "bunLabel": "Buffer.byteLength",
+      "baselineNsPerOp": 591.83,
+      "bunNsPerOp": 32.24,
+      "baselineOpsPerSec": 1689661,
+      "bunOpsPerSec": 31018040,
+      "speedup": 18.36
+    },
+    {
+      "name": "URL Validation",
+      "baselineLabel": "try { new URL(s) } catch",
+      "bunLabel": "URL.canParse(s)",
+      "baselineNsPerOp": 3131.08,
+      "bunNsPerOp": 58.86,
+      "baselineOpsPerSec": 319379,
+      "bunOpsPerSec": 16990749,
+      "speedup": 53.2
+    },
+    {
+      "name": "Array Collect (N=64)",
+      "baselineLabel": "[] + push",
+      "bunLabel": "JSC new Array(n)",
+      "baselineNsPerOp": 2358.69,
+      "bunNsPerOp": 885.8,
+      "baselineOpsPerSec": 423964,
+      "bunOpsPerSec": 1128920,
+      "speedup": 2.66
+    },
+    {
+      "name": "Sparse Hole Check",
+      "baselineLabel": "Object.hasOwn(arr, i)",
+      "bunLabel": "JSC (i in arr)",
+      "baselineNsPerOp": 152.24,
+      "bunNsPerOp": 0.83,
+      "baselineOpsPerSec": 6568403,
+      "bunOpsPerSec": 1197844359,
+      "speedup": 182.36
+    }
+  ]
+}
