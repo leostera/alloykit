@@ -71,44 +71,97 @@ pub fn minify_js_with_chain(
     options: &MinifyOptions<'_>,
     chain_ctx: Option<&ChainedSourceContext<'_>>,
 ) -> Result<MinifyOutput, CompileError> {
-    let source_type = SourceType::mjs();
-    let guarded_owned = if options.mangle {
-        let scan_alloc = Allocator::default();
-        let scan_parsed = Parser::new(&scan_alloc, source, source_type).parse();
-        if !scan_parsed.diagnostics.is_empty() {
-            return Err(CompileError::Parse {
-                stage: "minify",
-                message: scan_parsed.diagnostics[0].to_string(),
-            });
-        }
-        guard_tdz_hazards(source, &scan_parsed.program)
-    } else {
-        None
-    };
+    minify_js_with_parsed_chain(source, options, None, chain_ctx)
+}
 
-    let active_source = guarded_owned.as_deref().unwrap_or(source);
+/// Parse `source` once and run Oxc minification/codegen, reusing an already-parsed
+/// `OwnedSourceMap` when available and only re-parsing if TDZ hazard guarding edits `source`.
+pub fn minify_js_with_parsed_chain(
+    source: &str,
+    options: &MinifyOptions<'_>,
+    parsed_input_map: Option<&OwnedSourceMap>,
+    chain_ctx: Option<&ChainedSourceContext<'_>>,
+) -> Result<MinifyOutput, CompileError> {
     let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, active_source, source_type).parse();
+    let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
     if !parsed.diagnostics.is_empty() {
         return Err(CompileError::Parse {
             stage: "minify",
             message: parsed.diagnostics[0].to_string(),
         });
     }
-    let mut program = parsed.program;
+    minify_program_with_chain(
+        &allocator,
+        parsed.program,
+        source,
+        options,
+        parsed_input_map,
+        chain_ctx,
+    )
+}
 
+/// Run Oxc minification/codegen directly on an already-parsed `Program` (zero re-parse on the
+/// common no-TDZ-hazard path!) and compose with an already-parsed `OwnedSourceMap` (zero
+/// source-map JSON re-parse!).
+pub fn minify_program_with_chain<'a>(
+    allocator: &'a Allocator,
+    program: Program<'a>,
+    source: &str,
+    options: &MinifyOptions<'_>,
+    parsed_input_map: Option<&OwnedSourceMap>,
+    chain_ctx: Option<&ChainedSourceContext<'_>>,
+) -> Result<MinifyOutput, CompileError> {
+    if options.mangle
+        && let Some(guarded_owned) = guard_tdz_hazards(source, &program)
+    {
+        let guarded_alloc = Allocator::default();
+        let guarded_parsed = Parser::new(&guarded_alloc, &guarded_owned, SourceType::mjs()).parse();
+        if !guarded_parsed.diagnostics.is_empty() {
+            return Err(CompileError::Parse {
+                stage: "minify",
+                message: guarded_parsed.diagnostics[0].to_string(),
+            });
+        }
+        return finish_minify_program(
+            &guarded_alloc,
+            guarded_parsed.program,
+            &guarded_owned,
+            options,
+            parsed_input_map,
+            chain_ctx,
+        );
+    }
+
+    finish_minify_program(
+        allocator,
+        program,
+        source,
+        options,
+        parsed_input_map,
+        chain_ctx,
+    )
+}
+
+fn finish_minify_program<'a>(
+    allocator: &'a Allocator,
+    mut program: Program<'a>,
+    active_source: &str,
+    options: &MinifyOptions<'_>,
+    parsed_input_map: Option<&OwnedSourceMap>,
+    chain_ctx: Option<&ChainedSourceContext<'_>>,
+) -> Result<MinifyOutput, CompileError> {
     let scoping = if options.mangle {
         let min_opts = MinifierOptions {
             mangle: Some(MangleOptions::default()),
             compress: Some(CompressOptions::smallest()),
             ..MinifierOptions::default()
         };
-        Some(Minifier::new(min_opts).minify(&allocator, &mut program).scoping)
+        Some(Minifier::new(min_opts).minify(allocator, &mut program).scoping)
     } else {
         None
     };
 
-    let emit_map = options.input_map_json.is_some();
+    let emit_map = parsed_input_map.is_some() || options.input_map_json.is_some();
     let codegen_opts = CodegenOptions {
         minify: options.mangle,
         comments: if options.mangle {
@@ -132,8 +185,14 @@ pub fn minify_js_with_chain(
     }
     let printed = cg.build(&program);
 
-    let out_map = match (printed.map, options.input_map_json) {
-        (Some(gen_map), Some(in_json)) => {
+    let out_map = match (printed.map, parsed_input_map, options.input_map_json) {
+        (Some(gen_map), Some(in_map), _) => Some(compose_source_maps(
+            in_map,
+            &gen_map,
+            options.file_path,
+            chain_ctx,
+        )),
+        (Some(gen_map), None, Some(in_json)) => {
             let in_map = OwnedSourceMap::from_json_string(in_json)?;
             Some(compose_source_maps(
                 &in_map,
@@ -142,9 +201,10 @@ pub fn minify_js_with_chain(
                 chain_ctx,
             ))
         }
-        (Some(gen_map), None) => Some(gen_map.to_json_string()),
-        (None, Some(in_json)) => Some(in_json.to_string()),
-        (None, None) => None,
+        (Some(gen_map), None, None) => Some(gen_map.to_json_string()),
+        (None, _, Some(in_json)) => Some(in_json.to_string()),
+        (None, Some(in_map), None) => Some(in_map.to_json_string()),
+        (None, None, None) => None,
     };
 
     Ok(MinifyOutput {

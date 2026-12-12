@@ -1,231 +1,223 @@
-use alloyc_mir::{ConstPrim, ConstValue, ScopeStack, TextEdit};
+use alloyc_mir::{ScopeStack, TextEdit};
 use oxc_ast::ast::{
-    ArrayExpressionElement, AssignmentTarget, AssignmentTargetMaybeDefault,
-    AssignmentTargetProperty, BindingPattern, CallExpression, ConditionalExpression, Expression,
-    ForStatementInit, ForStatementLeft, IfStatement, ObjectPropertyKind, Program, PropertyKey,
-    SimpleAssignmentTarget, Statement, UnaryOperator, VariableDeclarationKind,
+    AssignmentTarget, BindingPattern, CallExpression, Expression, ForStatementInit,
+    ForStatementLeft, ObjectPropertyKind, Program, PropertyKey, SimpleAssignmentTarget, Statement,
+    UnaryOperator, VariableDeclarationKind,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-#[derive(Debug)]
-pub struct ConstFoldOutput {
-    pub edits: Vec<TextEdit>,
-    pub compiled_sites: usize,
+#[derive(Debug, Clone, PartialEq)]
+enum ConstPrim {
+    Str(String),
+    Num(f64),
+    Bool(bool),
+    Null,
+    Undef,
 }
 
-/// Whole-program immutable `const` + unmutated single-decl top-level `var` lattice pass:
-///   - Property/index folding (`APP_CONFIG.version` -> `"2.4.0"`)
-///   - Dead `if` / ternary branch elimination (guarding hoisted `var`/`function` in untaken branches!)
-///   - Static array `.includes(x)` unrolling (rejecting spread arguments!)
-///   - Static object spread scalarization
-pub fn run_const_fold_pass(program: &Program<'_>, source: &str) -> ConstFoldOutput {
-    // 1. Collect all top-level decl counts, decl positions, and mutated / escaped identifiers
-    let mut decl_counts: FxHashMap<String, usize> = FxHashMap::default();
-    let mut var_decl_stmt_idx: FxHashMap<String, usize> = FxHashMap::default();
-    let mut top_level_candidates: FxHashSet<String> = FxHashSet::default();
+#[derive(Debug, Clone, PartialEq)]
+enum ConstValue {
+    Prim(ConstPrim),
+    Obj(FxHashMap<String, ConstValue>),
+    Arr(Vec<ConstValue>),
+}
 
-    for (stmt_idx, stmt) in program.body.iter().enumerate() {
-        if let Statement::VariableDeclaration(vd) = stmt {
-            let is_const_or_var =
-                matches!(vd.kind, VariableDeclarationKind::Const | VariableDeclarationKind::Var);
-            for d in &vd.declarations {
-                let mut names = Vec::new();
-                collect_binding_names(&d.id, &mut names);
-                for n in names {
-                    *decl_counts.entry(n.clone()).or_insert(0) += 1;
-                    if is_const_or_var && matches!(&d.id, BindingPattern::BindingIdentifier(_)) {
-                        top_level_candidates.insert(n.clone());
-                        if vd.kind == VariableDeclarationKind::Var {
-                            var_decl_stmt_idx.insert(n, stmt_idx);
-                        }
+impl ConstPrim {
+    fn to_js_literal(&self) -> String {
+        match self {
+            ConstPrim::Str(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()),
+            ConstPrim::Num(n) => {
+                if n.is_nan() {
+                    "NaN".to_string()
+                } else if n.is_infinite() {
+                    if n.is_sign_positive() {
+                        "Infinity".to_string()
+                    } else {
+                        "-Infinity".to_string()
                     }
+                } else if *n == 0.0 && n.is_sign_negative() {
+                    "-0".to_string()
+                } else if n.fract() == 0.0 && n.abs() < 1e15 {
+                    format!("{}", *n as i64)
+                } else {
+                    format!("{n}")
                 }
             }
+            ConstPrim::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            ConstPrim::Null => "null".to_string(),
+            ConstPrim::Undef => "void 0".to_string(),
         }
     }
 
-    let mut mut_scan = MutationAndEscapeScan {
-        candidates: &top_level_candidates,
-        mutated: FxHashSet::default(),
-        container_escaped: FxHashSet::default(),
-        spread_roots: FxHashSet::default(),
-        read_paths: FxHashMap::default(),
-        includes_paths: FxHashMap::default(),
-        scope: ScopeStack::new(),
-        in_function: false,
-        var_read_in_hoisted_fn: FxHashSet::default(),
-        var_read_before_decl: FxHashSet::default(),
-        var_decl_stmt_idx: &var_decl_stmt_idx,
-        cur_stmt_idx: 0,
-        first_call_stmt_idx: None,
-    };
-
-    for (stmt_idx, stmt) in program.body.iter().enumerate() {
-        mut_scan.cur_stmt_idx = stmt_idx;
-        mut_scan.visit_statement(stmt);
-    }
-
-    // 2. Build immutable static environment from top-level `const` and single-decl unmutated `var`
-    let mut env: FxHashMap<String, ConstValue> = FxHashMap::default();
-    let empty_shadow = ScopeStack::new();
-
-    for stmt in &program.body {
-        let Statement::VariableDeclaration(vd) = stmt else {
-            continue;
-        };
-        if !matches!(vd.kind, VariableDeclarationKind::Const | VariableDeclarationKind::Var) {
-            continue;
-        }
-        for d in &vd.declarations {
-            let BindingPattern::BindingIdentifier(id) = &d.id else {
-                continue;
-            };
-            let name = id.name.as_str();
-            if decl_counts.get(name).copied().unwrap_or(0) != 1 {
-                continue;
-            }
-            if mut_scan.mutated.contains(name) {
-                continue;
-            }
-            // R10-7: Hoisted `var` read before its initializer (directly or via hoisted function called earlier)
-            if vd.kind == VariableDeclarationKind::Var {
-                let decl_idx = var_decl_stmt_idx.get(name).copied().unwrap_or(usize::MAX);
-                let saw_call_before = mut_scan
-                    .first_call_stmt_idx
-                    .is_some_and(|first| first < decl_idx);
-                if mut_scan.var_read_before_decl.contains(name)
-                    || (mut_scan.var_read_in_hoisted_fn.contains(name) && saw_call_before)
-                {
-                    continue;
-                }
-            }
-            let Some(init) = &d.init else { continue };
-            if let Some(val) = eval_const_expr(init, &env, &empty_shadow) {
-                if !matches!(val, ConstValue::Prim(_))
-                    && is_container_escaped_or_aliased(name, &val, &mut_scan)
-                {
-                    continue;
-                }
-                env.insert(name.to_string(), val);
-            }
+    fn is_truthy(&self) -> bool {
+        match self {
+            ConstPrim::Str(s) => !s.is_empty(),
+            ConstPrim::Num(n) => *n != 0.0 && !n.is_nan(),
+            ConstPrim::Bool(b) => *b,
+            ConstPrim::Null | ConstPrim::Undef => false,
         }
     }
 
-    if env.is_empty() {
-        return ConstFoldOutput {
-            edits: Vec::new(),
-            compiled_sites: 0,
-        };
+    fn strict_eq(&self, other: &ConstPrim) -> bool {
+        match (self, other) {
+            (ConstPrim::Str(a), ConstPrim::Str(b)) => a == b,
+            (ConstPrim::Num(a), ConstPrim::Num(b)) => a == b,
+            (ConstPrim::Bool(a), ConstPrim::Bool(b)) => a == b,
+            (ConstPrim::Null, ConstPrim::Null) | (ConstPrim::Undef, ConstPrim::Undef) => true,
+            _ => false,
+        }
     }
 
-    // 3. Fold property reads, dead branches, static .includes(), and object spreads
-    let mut folder = Folder {
-        source,
-        env: &env,
-        scope: ScopeStack::new(),
-        edits: Vec::new(),
-        sites: 0,
-        uid: 0,
-    };
-    folder.visit_program(program);
+    fn js_typeof(&self) -> &'static str {
+        match self {
+            ConstPrim::Str(_) => "string",
+            ConstPrim::Num(_) => "number",
+            ConstPrim::Bool(_) => "boolean",
+            ConstPrim::Null => "object",
+            ConstPrim::Undef => "undefined",
+        }
+    }
 
-    ConstFoldOutput {
-        edits: folder.edits,
-        compiled_sites: folder.sites,
+    fn to_js_string(&self) -> String {
+        match self {
+            ConstPrim::Str(s) => s.clone(),
+            ConstPrim::Num(n) => {
+                if n.is_nan() {
+                    "NaN".to_string()
+                } else if n.is_infinite() {
+                    if n.is_sign_positive() {
+                        "Infinity".to_string()
+                    } else {
+                        "-Infinity".to_string()
+                    }
+                } else if *n == 0.0 {
+                    "0".to_string()
+                } else if n.fract() == 0.0 && n.abs() < 1e15 {
+                    format!("{}", *n as i64)
+                } else {
+                    format!("{n}")
+                }
+            }
+            ConstPrim::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            ConstPrim::Null => "null".to_string(),
+            ConstPrim::Undef => "undefined".to_string(),
+        }
     }
 }
 
-fn collect_binding_names(pat: &BindingPattern<'_>, out: &mut Vec<String>) {
-    match pat {
-        BindingPattern::BindingIdentifier(id) => out.push(id.name.as_str().to_string()),
-        BindingPattern::ObjectPattern(obj) => {
-            for p in &obj.properties {
-                collect_binding_names(&p.value, out);
-            }
-            if let Some(r) = &obj.rest {
-                collect_binding_names(&r.argument, out);
-            }
+fn unwrap_parens<'b, 'a>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
+    while let Expression::ParenthesizedExpression(p) = expr {
+        expr = &p.expression;
+    }
+    expr
+}
+
+/// Fast O(1)-depth pre-filter to decide whether a top-level `const`/`let`/`var` initializer
+/// can possibly evaluate to a `ConstValue`. Filters out functions, classes, `new` calls,
+/// arbitrary calls, etc. so megabyte library bundles don't bloat `candidates`.
+fn is_potentially_const_expr(expr: &Expression<'_>) -> bool {
+    match unwrap_parens(expr) {
+        Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::Identifier(_)
+        | Expression::TemplateLiteral(_)
+        | Expression::UnaryExpression(_)
+        | Expression::BinaryExpression(_)
+        | Expression::LogicalExpression(_)
+        | Expression::ConditionalExpression(_)
+        | Expression::StaticMemberExpression(_)
+        | Expression::ComputedMemberExpression(_)
+        | Expression::ObjectExpression(_)
+        | Expression::ArrayExpression(_) => true,
+        Expression::CallExpression(call) => {
+            matches!(
+                unwrap_parens(&call.callee),
+                Expression::StaticMemberExpression(me)
+                    if matches!(unwrap_parens(&me.object), Expression::Identifier(id) if id.name.as_str() == "Object")
+                        && me.property.name.as_str() == "freeze"
+            )
         }
-        BindingPattern::ArrayPattern(arr) => {
-            for el in &arr.elements {
-                if let Some(bp) = el.as_binding_pattern() {
-                    collect_binding_names(bp, out);
-                }
-            }
-            if let Some(r) = &arr.rest {
-                collect_binding_names(&r.argument, out);
-            }
-        }
-        BindingPattern::AssignmentPattern(a) => collect_binding_names(&a.left, out),
+        _ => false,
     }
 }
 
-fn collect_assignment_target_names(target: &AssignmentTarget<'_>, mutated: &mut FxHashSet<String>, escaped: &mut FxHashSet<String>) {
+fn collect_assignment_target_names<'a>(
+    target: &AssignmentTarget<'a>,
+    mutated: &mut FxHashSet<&'a str>,
+    container_escaped: &mut FxHashSet<&'a str>,
+) {
     match target {
         AssignmentTarget::AssignmentTargetIdentifier(id) => {
-            mutated.insert(id.name.as_str().to_string());
+            mutated.insert(id.name.as_str());
         }
         AssignmentTarget::StaticMemberExpression(me) => {
-            mark_root_escaped(&me.object, escaped);
+            mark_root_escaped(&me.object, container_escaped);
         }
         AssignmentTarget::ComputedMemberExpression(me) => {
-            mark_root_escaped(&me.object, escaped);
-        }
-        AssignmentTarget::ArrayAssignmentTarget(arr) => {
-            for el in &arr.elements {
-                if let Some(t) = el.as_assignment_target_maybe_default() {
-                    match t {
-                        AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
-                            collect_assignment_target_names(&d.binding, mutated, escaped);
-                        }
-                        other => {
-                            if let Some(at) = other.as_assignment_target() {
-                                collect_assignment_target_names(at, mutated, escaped);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(r) = &arr.rest {
-                collect_assignment_target_names(&r.target, mutated, escaped);
-            }
+            mark_root_escaped(&me.object, container_escaped);
         }
         AssignmentTarget::ObjectAssignmentTarget(obj) => {
             for prop in &obj.properties {
                 match prop {
-                    AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(id) => {
-                        mutated.insert(id.binding.name.as_str().to_string());
+                    oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(
+                        id,
+                    ) => {
+                        mutated.insert(id.binding.name.as_str());
                     }
-                    AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
-                        match &p.binding {
-                            AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
-                                collect_assignment_target_names(&d.binding, mutated, escaped);
-                            }
-                            other => {
-                                if let Some(at) = other.as_assignment_target() {
-                                    collect_assignment_target_names(at, mutated, escaped);
-                                }
-                            }
-                        }
+                    oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                        collect_assignment_target_maybe_default(
+                            &p.binding,
+                            mutated,
+                            container_escaped,
+                        );
                     }
                 }
             }
-            if let Some(r) = &obj.rest {
-                collect_assignment_target_names(&r.target, mutated, escaped);
+            if let Some(rest) = &obj.rest {
+                collect_assignment_target_names(&rest.target, mutated, container_escaped);
+            }
+        }
+        AssignmentTarget::ArrayAssignmentTarget(arr) => {
+            for el in &arr.elements {
+                if let Some(el) = el.as_assignment_target_maybe_default() {
+                    collect_assignment_target_maybe_default(el, mutated, container_escaped);
+                }
+            }
+            if let Some(rest) = &arr.rest {
+                collect_assignment_target_names(&rest.target, mutated, container_escaped);
             }
         }
         _ => {}
     }
 }
 
-fn mark_root_escaped(expr: &Expression<'_>, escaped: &mut FxHashSet<String>) {
+fn collect_assignment_target_maybe_default<'a>(
+    t: &oxc_ast::ast::AssignmentTargetMaybeDefault<'a>,
+    mutated: &mut FxHashSet<&'a str>,
+    container_escaped: &mut FxHashSet<&'a str>,
+) {
+    match t {
+        oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+            collect_assignment_target_names(&d.binding, mutated, container_escaped);
+        }
+        other => {
+            if let Some(at) = other.as_assignment_target() {
+                collect_assignment_target_names(at, mutated, container_escaped);
+            }
+        }
+    }
+}
+
+fn mark_root_escaped<'a>(expr: &Expression<'a>, container_escaped: &mut FxHashSet<&'a str>) {
     let mut cur = unwrap_parens(expr);
     loop {
         match cur {
             Expression::Identifier(id) => {
-                escaped.insert(id.name.as_str().to_string());
+                container_escaped.insert(id.name.as_str());
                 return;
             }
             Expression::StaticMemberExpression(me) => cur = unwrap_parens(&me.object),
@@ -248,7 +240,7 @@ fn mark_root_escaped(expr: &Expression<'_>, escaped: &mut FxHashSet<String>) {
 }
 
 fn extract_static_member_chain<'a>(
-    me: &'a oxc_ast::ast::StaticMemberExpression<'a>,
+    me: &oxc_ast::ast::StaticMemberExpression<'a>,
 ) -> Option<(&'a str, Vec<&'a str>)> {
     let mut rev_props = vec![me.property.name.as_str()];
     let mut cur = unwrap_parens(&me.object);
@@ -267,7 +259,7 @@ fn extract_static_member_chain<'a>(
     }
 }
 
-fn extract_member_root_and_path<'a>(expr: &'a Expression<'a>) -> Option<(&'a str, Vec<&'a str>)> {
+fn extract_member_root_and_path<'a>(expr: &Expression<'a>) -> Option<(&'a str, Vec<&'a str>)> {
     match unwrap_parens(expr) {
         Expression::Identifier(id) => Some((id.name.as_str(), Vec::new())),
         Expression::StaticMemberExpression(me) => extract_static_member_chain(me),
@@ -275,38 +267,43 @@ fn extract_member_root_and_path<'a>(expr: &'a Expression<'a>) -> Option<(&'a str
     }
 }
 
-fn resolve_const_path(val: &ConstValue, path: &[String]) -> Option<ConstValue> {
+enum PathLookup<'v> {
+    Ref(&'v ConstValue),
+    ArrLength,
+    Missing,
+}
+
+fn resolve_const_path_ref<'v>(val: &'v ConstValue, path: &[&str]) -> PathLookup<'v> {
     let mut cur = val;
-    for (i, seg) in path.iter().enumerate() {
+    for (i, &seg) in path.iter().enumerate() {
         match cur {
             ConstValue::Obj(map) => {
-                cur = map.get(seg.as_str())?;
+                let Some(next) = map.get(seg) else {
+                    return PathLookup::Missing;
+                };
+                cur = next;
             }
-            ConstValue::Arr(arr) if seg == "length" && i + 1 == path.len() => {
-                return Some(ConstValue::Prim(ConstPrim::Num(arr.len() as f64)));
+            ConstValue::Arr(_) if seg == "length" && i + 1 == path.len() => {
+                return PathLookup::ArrLength;
             }
-            _ => return None,
+            _ => return PathLookup::Missing,
         }
     }
-    Some(cur.clone())
+    PathLookup::Ref(cur)
 }
 
 fn val_contains_nested_container(val: &ConstValue) -> bool {
     match val {
         ConstValue::Prim(_) => false,
-        ConstValue::Obj(map) => map
-            .values()
-            .any(|v| !matches!(v, ConstValue::Prim(_))),
-        ConstValue::Arr(items) => items
-            .iter()
-            .any(|v| !matches!(v, ConstValue::Prim(_))),
+        ConstValue::Obj(map) => map.values().any(|v| !matches!(v, ConstValue::Prim(_))),
+        ConstValue::Arr(items) => items.iter().any(|v| !matches!(v, ConstValue::Prim(_))),
     }
 }
 
 fn is_container_escaped_or_aliased(
     name: &str,
     val: &ConstValue,
-    scan: &MutationAndEscapeScan<'_>,
+    scan: &MutationAndEscapeScan<'_, '_>,
 ) -> bool {
     if scan.container_escaped.contains(name) {
         return true;
@@ -318,13 +315,13 @@ fn is_container_escaped_or_aliased(
         for path in paths {
             if path
                 .iter()
-                .any(|seg| matches!(seg.as_str(), "__proto__" | "prototype" | "constructor"))
+                .any(|&seg| matches!(seg, "__proto__" | "prototype" | "constructor"))
             {
                 return true;
             }
             if matches!(
-                resolve_const_path(val, path),
-                Some(ConstValue::Obj(_) | ConstValue::Arr(_))
+                resolve_const_path_ref(val, path),
+                PathLookup::Ref(ConstValue::Obj(_) | ConstValue::Arr(_))
             ) {
                 return true;
             }
@@ -332,11 +329,11 @@ fn is_container_escaped_or_aliased(
     }
     if let Some(paths) = scan.includes_paths.get(name) {
         for path in paths {
-            let safe_includes = match resolve_const_path(val, path) {
-                Some(ConstValue::Arr(items)) => {
+            let safe_includes = match resolve_const_path_ref(val, path) {
+                PathLookup::Ref(ConstValue::Arr(items)) => {
                     items.iter().all(|v| matches!(v, ConstValue::Prim(_)))
                 }
-                Some(ConstValue::Prim(ConstPrim::Str(_))) => true,
+                PathLookup::Ref(ConstValue::Prim(ConstPrim::Str(_))) => true,
                 _ => false,
             };
             if !safe_includes {
@@ -444,24 +441,33 @@ fn push_stmt_local_names_filtered<'a, F: Fn(&str) -> bool>(
     }
 }
 
-struct MutationAndEscapeScan<'a> {
-    candidates: &'a FxHashSet<String>,
-    mutated: FxHashSet<String>,
-    container_escaped: FxHashSet<String>,
-    spread_roots: FxHashSet<String>,
-    read_paths: FxHashMap<String, Vec<Vec<String>>>,
-    includes_paths: FxHashMap<String, Vec<Vec<String>>>,
+struct MutationAndEscapeScan<'a, 'b> {
+    candidates: &'b FxHashSet<&'a str>,
+    mutated: FxHashSet<&'a str>,
+    container_escaped: FxHashSet<&'a str>,
+    spread_roots: FxHashSet<&'a str>,
+    read_paths: FxHashMap<&'a str, Vec<Vec<&'a str>>>,
+    includes_paths: FxHashMap<&'a str, Vec<Vec<&'a str>>>,
+    /// Candidates referenced at a fold-eligible site (member read, `.includes()`, or bare read).
+    fold_used_candidates: FxHashSet<&'a str>,
+    /// True if the program contains an `if` / `?:` / `===` / `!==` / `==` / `!=` / `typeof`
+    /// expression that might fold from literals even without any `env` entries.
+    saw_literal_fold_site: bool,
     scope: ScopeStack<'a>,
     in_function: bool,
-    var_read_in_hoisted_fn: FxHashSet<String>,
-    var_read_before_decl: FxHashSet<String>,
-    var_decl_stmt_idx: &'a FxHashMap<String, usize>,
+    var_read_in_hoisted_fn: FxHashSet<&'a str>,
+    var_read_before_decl: FxHashSet<&'a str>,
+    var_decl_stmt_idx: &'b FxHashMap<&'a str, usize>,
     cur_stmt_idx: usize,
     first_call_stmt_idx: Option<usize>,
 }
 
-impl<'a> Visit<'a> for MutationAndEscapeScan<'a> {
-    fn visit_function(&mut self, func: &oxc_ast::ast::Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+impl<'a> Visit<'a> for MutationAndEscapeScan<'a, '_> {
+    fn visit_function(
+        &mut self,
+        func: &oxc_ast::ast::Function<'a>,
+        flags: oxc_syntax::scope::ScopeFlags,
+    ) {
         let mark = self.scope.mark();
         let prev_fn = self.in_function;
         self.in_function = true;
@@ -480,7 +486,10 @@ impl<'a> Visit<'a> for MutationAndEscapeScan<'a> {
         self.in_function = prev_fn;
     }
 
-    fn visit_arrow_function_expression(&mut self, arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
+    fn visit_arrow_function_expression(
+        &mut self,
+        arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+    ) {
         let mark = self.scope.mark();
         let prev_fn = self.in_function;
         self.in_function = true;
@@ -523,7 +532,7 @@ impl<'a> Visit<'a> for MutationAndEscapeScan<'a> {
         for spec in &decl.specifiers {
             let name = spec.local.name().as_str();
             if self.candidates.contains(name) && !self.scope.is_shadowed(name) {
-                self.container_escaped.insert(name.to_string());
+                self.container_escaped.insert(name);
             }
         }
         walk::walk_export_named_declaration(self, decl);
@@ -602,7 +611,7 @@ impl<'a> Visit<'a> for MutationAndEscapeScan<'a> {
     fn visit_update_expression(&mut self, it: &oxc_ast::ast::UpdateExpression<'a>) {
         match &it.argument {
             SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
-                self.mutated.insert(id.name.as_str().to_string());
+                self.mutated.insert(id.name.as_str());
             }
             SimpleAssignmentTarget::StaticMemberExpression(me) => {
                 mark_root_escaped(&me.object, &mut self.container_escaped);
@@ -623,18 +632,45 @@ impl<'a> Visit<'a> for MutationAndEscapeScan<'a> {
         walk::walk_unary_expression(self, it);
     }
 
+    fn visit_if_statement(&mut self, stmt: &oxc_ast::ast::IfStatement<'a>) {
+        if !self.saw_literal_fold_site && is_literal_like(&stmt.test) {
+            self.saw_literal_fold_site = true;
+        }
+        walk::walk_if_statement(self, stmt);
+    }
+
+    fn visit_conditional_expression(&mut self, it: &oxc_ast::ast::ConditionalExpression<'a>) {
+        if !self.saw_literal_fold_site && is_literal_like(&it.test) {
+            self.saw_literal_fold_site = true;
+        }
+        walk::walk_conditional_expression(self, it);
+    }
+
     fn visit_static_member_expression(&mut self, me: &oxc_ast::ast::StaticMemberExpression<'a>) {
-        // Record full static property chain `root.a.b` so we can verify during env construction
-        // that ONLY primitive leaves (never mutable nested objects/arrays like `NESTED.inner`) are read!
-        if let Some((root, path)) = extract_static_member_chain(me) {
+        // Fast leaf path: `ident.prop`
+        if let Expression::Identifier(id) = unwrap_parens(&me.object) {
+            let root = id.name.as_str();
             if self.candidates.contains(root) && !self.scope.is_shadowed(root) {
                 self.record_var_read(root);
+                self.fold_used_candidates.insert(root);
                 self.read_paths
-                    .entry(root.to_string())
+                    .entry(root)
                     .or_default()
-                    .push(path.into_iter().map(str::to_string).collect());
+                    .push(vec![me.property.name.as_str()]);
                 return;
             }
+            return;
+        }
+        // Record full static property chain `root.a.b` so we can verify during env construction
+        // that ONLY primitive leaves (never mutable nested objects/arrays like `NESTED.inner`) are read!
+        if let Some((root, path)) = extract_static_member_chain(me)
+            && self.candidates.contains(root)
+            && !self.scope.is_shadowed(root)
+        {
+            self.record_var_read(root);
+            self.fold_used_candidates.insert(root);
+            self.read_paths.entry(root).or_default().push(path);
+            return;
         }
         walk::walk_static_member_expression(self, me);
     }
@@ -652,15 +688,13 @@ impl<'a> Visit<'a> for MutationAndEscapeScan<'a> {
                             && it.arguments.len() == 1
                             && it.arguments[0].as_expression().is_some()
                         {
-                            self.includes_paths
-                                .entry(root.to_string())
-                                .or_default()
-                                .push(path.into_iter().map(str::to_string).collect());
+                            self.fold_used_candidates.insert(root);
+                            self.includes_paths.entry(root).or_default().push(path);
                             self.visit_argument(&it.arguments[0]);
                             return;
                         }
                         // Any other method call on container or nested property (e.g. `obj.items.push(3)`) escapes!
-                        self.container_escaped.insert(root.to_string());
+                        self.container_escaped.insert(root);
                         for arg in &it.arguments {
                             self.visit_argument(arg);
                         }
@@ -705,7 +739,7 @@ impl<'a> Visit<'a> for MutationAndEscapeScan<'a> {
             let name = id.name.as_str();
             if self.candidates.contains(name) && !self.scope.is_shadowed(name) {
                 self.record_var_read(name);
-                self.spread_roots.insert(name.to_string());
+                self.spread_roots.insert(name);
                 return;
             }
         }
@@ -716,261 +750,415 @@ impl<'a> Visit<'a> for MutationAndEscapeScan<'a> {
         let name = it.name.as_str();
         if self.candidates.contains(name) && !self.scope.is_shadowed(name) {
             self.record_var_read(name);
+            self.fold_used_candidates.insert(name);
             // R10-7: ANY bare reference (const alias = cfg, return cfg, [cfg], fn(cfg)) escapes container!
-            self.container_escaped.insert(name.to_string());
+            self.container_escaped.insert(name);
         }
     }
 }
 
-impl MutationAndEscapeScan<'_> {
-    fn record_var_read(&mut self, name: &str) {
+#[inline]
+fn is_literal_like(expr: &Expression<'_>) -> bool {
+    matches!(
+        unwrap_parens(expr),
+        Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::UnaryExpression(_)
+            | Expression::BinaryExpression(_)
+            | Expression::LogicalExpression(_)
+            | Expression::ConditionalExpression(_)
+            | Expression::TemplateLiteral(_)
+    )
+}
+
+impl<'a> MutationAndEscapeScan<'a, '_> {
+    fn record_var_read(&mut self, name: &'a str) {
         if let Some(&decl_idx) = self.var_decl_stmt_idx.get(name) {
             if self.in_function {
-                self.var_read_in_hoisted_fn.insert(name.to_string());
+                self.var_read_in_hoisted_fn.insert(name);
             } else if self.cur_stmt_idx <= decl_idx {
-                self.var_read_before_decl.insert(name.to_string());
+                self.var_read_before_decl.insert(name);
             }
         }
     }
 }
 
-fn unwrap_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
-    while let Expression::ParenthesizedExpression(p) = expr {
-        expr = &p.expression;
+/// Zero-clone reference lookup for static member chains (`ident`, `obj.a.b`, etc.).
+fn eval_const_ref<'a>(
+    expr: &Expression<'_>,
+    env: &'a FxHashMap<&str, ConstValue>,
+    scope: &ScopeStack<'_>,
+) -> Option<&'a ConstValue> {
+    match unwrap_parens(expr) {
+        Expression::Identifier(id) => {
+            let name = id.name.as_str();
+            if scope.is_shadowed(name) {
+                return None;
+            }
+            env.get(name)
+        }
+        Expression::StaticMemberExpression(me) => {
+            let prop = me.property.name.as_str();
+            if prop == "length" {
+                return None;
+            }
+            let ConstValue::Obj(map) = eval_const_ref(&me.object, env, scope)? else {
+                return None;
+            };
+            map.get(prop)
+        }
+        _ => None,
     }
-    expr
 }
 
-fn eval_const_expr(
+fn eval_const(
     expr: &Expression<'_>,
-    env: &FxHashMap<String, ConstValue>,
-    shadowed: &ScopeStack<'_>,
+    env: &FxHashMap<&str, ConstValue>,
+    scope: &ScopeStack<'_>,
+    depth: u8,
 ) -> Option<ConstValue> {
+    if depth > 16 {
+        return None;
+    }
     match unwrap_parens(expr) {
-        Expression::StringLiteral(s) => s
-            .value
-            .as_str()
-            .map(|v| ConstValue::Prim(ConstPrim::Str(v.to_string()))),
+        Expression::StringLiteral(s) => {
+            Some(ConstValue::Prim(ConstPrim::Str(s.value.as_str()?.to_string())))
+        }
         Expression::NumericLiteral(n) => Some(ConstValue::Prim(ConstPrim::Num(n.value))),
         Expression::BooleanLiteral(b) => Some(ConstValue::Prim(ConstPrim::Bool(b.value))),
         Expression::NullLiteral(_) => Some(ConstValue::Prim(ConstPrim::Null)),
-        Expression::TemplateLiteral(t) if t.expressions.is_empty() => t
-            .quasis
-            .first()
-            .and_then(|q| q.value.cooked.as_ref())
-            .and_then(|c| c.as_str())
-            .map(|v| ConstValue::Prim(ConstPrim::Str(v.to_string()))),
         Expression::Identifier(id) => {
             let name = id.name.as_str();
-            if shadowed.is_shadowed(name) {
+            if scope.is_shadowed(name) {
                 return None;
             }
             if name == "undefined" {
-                return Some(ConstValue::Prim(ConstPrim::Undefined));
+                return Some(ConstValue::Prim(ConstPrim::Undef));
             }
             env.get(name).cloned()
         }
-        Expression::UnaryExpression(u) => {
-            if u.operator == UnaryOperator::Void {
-                if matches!(unwrap_parens(&u.argument), Expression::NumericLiteral(_)) {
-                    return Some(ConstValue::Prim(ConstPrim::Undefined));
+        Expression::TemplateLiteral(t) => {
+            let mut out = String::new();
+            for (i, q) in t.quasis.iter().enumerate() {
+                out.push_str(q.value.cooked.as_ref().and_then(|a| a.as_str())?);
+                if i < t.expressions.len() {
+                    let ConstValue::Prim(p) = eval_const(&t.expressions[i], env, scope, depth + 1)?
+                    else {
+                        return None;
+                    };
+                    out.push_str(&p.to_js_string());
                 }
-                return None;
             }
-            let ConstValue::Prim(inner) = eval_const_expr(&u.argument, env, shadowed)? else {
+            Some(ConstValue::Prim(ConstPrim::Str(out)))
+        }
+        Expression::UnaryExpression(u) => {
+            let ConstValue::Prim(p) = eval_const(&u.argument, env, scope, depth + 1)? else {
                 return None;
             };
             match u.operator {
-                UnaryOperator::LogicalNot => {
-                    Some(ConstValue::Prim(ConstPrim::Bool(!inner.is_truthy())))
+                UnaryOperator::LogicalNot => Some(ConstValue::Prim(ConstPrim::Bool(!p.is_truthy()))),
+                UnaryOperator::Void => Some(ConstValue::Prim(ConstPrim::Undef)),
+                UnaryOperator::Typeof => {
+                    Some(ConstValue::Prim(ConstPrim::Str(p.js_typeof().to_string())))
                 }
-                UnaryOperator::UnaryNegation => match inner {
+                UnaryOperator::UnaryNegation => match p {
                     ConstPrim::Num(n) => Some(ConstValue::Prim(ConstPrim::Num(-n))),
                     _ => None,
                 },
-                UnaryOperator::UnaryPlus => match inner {
+                UnaryOperator::UnaryPlus => match p {
                     ConstPrim::Num(n) => Some(ConstValue::Prim(ConstPrim::Num(n))),
                     _ => None,
                 },
                 _ => None,
             }
         }
+        Expression::BinaryExpression(b) => {
+            let ConstValue::Prim(l) = eval_const(&b.left, env, scope, depth + 1)? else {
+                return None;
+            };
+            let ConstValue::Prim(r) = eval_const(&b.right, env, scope, depth + 1)? else {
+                return None;
+            };
+            use oxc_ast::ast::BinaryOperator as Op;
+            match b.operator {
+                Op::StrictEquality => Some(ConstValue::Prim(ConstPrim::Bool(l.strict_eq(&r)))),
+                Op::StrictInequality => Some(ConstValue::Prim(ConstPrim::Bool(!l.strict_eq(&r)))),
+                Op::Equality => {
+                    if matches!(
+                        (&l, &r),
+                        (ConstPrim::Null, ConstPrim::Undef) | (ConstPrim::Undef, ConstPrim::Null)
+                    ) {
+                        Some(ConstValue::Prim(ConstPrim::Bool(true)))
+                    } else if std::mem::discriminant(&l) == std::mem::discriminant(&r) {
+                        Some(ConstValue::Prim(ConstPrim::Bool(l.strict_eq(&r))))
+                    } else {
+                        None
+                    }
+                }
+                Op::Inequality => {
+                    if matches!(
+                        (&l, &r),
+                        (ConstPrim::Null, ConstPrim::Undef) | (ConstPrim::Undef, ConstPrim::Null)
+                    ) {
+                        Some(ConstValue::Prim(ConstPrim::Bool(false)))
+                    } else if std::mem::discriminant(&l) == std::mem::discriminant(&r) {
+                        Some(ConstValue::Prim(ConstPrim::Bool(!l.strict_eq(&r))))
+                    } else {
+                        None
+                    }
+                }
+                Op::Addition => match (&l, &r) {
+                    (ConstPrim::Num(a), ConstPrim::Num(b)) => {
+                        Some(ConstValue::Prim(ConstPrim::Num(a + b)))
+                    }
+                    (ConstPrim::Str(_), _) | (_, ConstPrim::Str(_)) => Some(ConstValue::Prim(
+                        ConstPrim::Str(format!("{}{}", l.to_js_string(), r.to_js_string())),
+                    )),
+                    _ => None,
+                },
+                Op::Subtraction => match (l, r) {
+                    (ConstPrim::Num(a), ConstPrim::Num(b)) => {
+                        Some(ConstValue::Prim(ConstPrim::Num(a - b)))
+                    }
+                    _ => None,
+                },
+                Op::Multiplication => match (l, r) {
+                    (ConstPrim::Num(a), ConstPrim::Num(b)) => {
+                        Some(ConstValue::Prim(ConstPrim::Num(a * b)))
+                    }
+                    _ => None,
+                },
+                Op::Division => match (l, r) {
+                    (ConstPrim::Num(a), ConstPrim::Num(b)) if b != 0.0 => {
+                        Some(ConstValue::Prim(ConstPrim::Num(a / b)))
+                    }
+                    _ => None,
+                },
+                Op::LessThan => match (l, r) {
+                    (ConstPrim::Num(a), ConstPrim::Num(b)) => {
+                        Some(ConstValue::Prim(ConstPrim::Bool(a < b)))
+                    }
+                    _ => None,
+                },
+                Op::LessEqualThan => match (l, r) {
+                    (ConstPrim::Num(a), ConstPrim::Num(b)) => {
+                        Some(ConstValue::Prim(ConstPrim::Bool(a <= b)))
+                    }
+                    _ => None,
+                },
+                Op::GreaterThan => match (l, r) {
+                    (ConstPrim::Num(a), ConstPrim::Num(b)) => {
+                        Some(ConstValue::Prim(ConstPrim::Bool(a > b)))
+                    }
+                    _ => None,
+                },
+                Op::GreaterEqualThan => match (l, r) {
+                    (ConstPrim::Num(a), ConstPrim::Num(b)) => {
+                        Some(ConstValue::Prim(ConstPrim::Bool(a >= b)))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        Expression::LogicalExpression(l) => {
+            let ConstValue::Prim(lv) = eval_const(&l.left, env, scope, depth + 1)? else {
+                return None;
+            };
+            use oxc_ast::ast::LogicalOperator as Op;
+            match l.operator {
+                Op::And => {
+                    if !lv.is_truthy() {
+                        Some(ConstValue::Prim(lv))
+                    } else {
+                        eval_const(&l.right, env, scope, depth + 1)
+                    }
+                }
+                Op::Or => {
+                    if lv.is_truthy() {
+                        Some(ConstValue::Prim(lv))
+                    } else {
+                        eval_const(&l.right, env, scope, depth + 1)
+                    }
+                }
+                Op::Coalesce => {
+                    if !matches!(lv, ConstPrim::Null | ConstPrim::Undef) {
+                        Some(ConstValue::Prim(lv))
+                    } else {
+                        eval_const(&l.right, env, scope, depth + 1)
+                    }
+                }
+            }
+        }
+        Expression::ConditionalExpression(c) => {
+            let ConstValue::Prim(t) = eval_const(&c.test, env, scope, depth + 1)? else {
+                return None;
+            };
+            if t.is_truthy() {
+                eval_const(&c.consequent, env, scope, depth + 1)
+            } else {
+                eval_const(&c.alternate, env, scope, depth + 1)
+            }
+        }
         Expression::StaticMemberExpression(me) => {
-            let obj = eval_const_expr(&me.object, env, shadowed)?;
             let prop = me.property.name.as_str();
+            if let Some(obj_ref) = eval_const_ref(&me.object, env, scope) {
+                return match obj_ref {
+                    ConstValue::Obj(map) => map.get(prop).cloned(),
+                    ConstValue::Arr(arr) if prop == "length" => {
+                        Some(ConstValue::Prim(ConstPrim::Num(arr.len() as f64)))
+                    }
+                    ConstValue::Prim(ConstPrim::Str(s)) if prop == "length" => Some(
+                        ConstValue::Prim(ConstPrim::Num(s.encode_utf16().count() as f64)),
+                    ),
+                    _ => None,
+                };
+            }
+            let obj = eval_const(&me.object, env, scope, depth + 1)?;
             match obj {
                 ConstValue::Obj(map) => map.get(prop).cloned(),
                 ConstValue::Arr(arr) if prop == "length" => {
                     Some(ConstValue::Prim(ConstPrim::Num(arr.len() as f64)))
                 }
+                ConstValue::Prim(ConstPrim::Str(s)) if prop == "length" => Some(
+                    ConstValue::Prim(ConstPrim::Num(s.encode_utf16().count() as f64)),
+                ),
+                _ => None,
+            }
+        }
+        Expression::ComputedMemberExpression(me) => {
+            let ConstValue::Prim(key) = eval_const(&me.expression, env, scope, depth + 1)? else {
+                return None;
+            };
+            if let Some(obj_ref) = eval_const_ref(&me.object, env, scope) {
+                return match (obj_ref, key) {
+                    (ConstValue::Obj(map), ConstPrim::Str(k)) => map.get(&k).cloned(),
+                    (ConstValue::Arr(arr), ConstPrim::Num(idx))
+                        if idx >= 0.0 && idx.fract() == 0.0 =>
+                    {
+                        arr.get(idx as usize).cloned()
+                    }
+                    _ => None,
+                };
+            }
+            let obj = eval_const(&me.object, env, scope, depth + 1)?;
+            match (obj, key) {
+                (ConstValue::Obj(map), ConstPrim::Str(k)) => map.get(&k).cloned(),
+                (ConstValue::Arr(arr), ConstPrim::Num(idx))
+                    if idx >= 0.0 && idx.fract() == 0.0 =>
+                {
+                    arr.get(idx as usize).cloned()
+                }
                 _ => None,
             }
         }
         Expression::ObjectExpression(obj) => {
-            let mut props = FxHashMap::default();
-            for p in &obj.properties {
-                match p {
-                    ObjectPropertyKind::ObjectProperty(op) => {
-                        let key = match &op.key {
-                            PropertyKey::StaticIdentifier(id) => id.name.as_str().to_string(),
+            let mut map = FxHashMap::default();
+            for prop in &obj.properties {
+                match prop {
+                    ObjectPropertyKind::ObjectProperty(p) => {
+                        let key = match &p.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.to_string(),
                             PropertyKey::StringLiteral(s) => s.value.as_str()?.to_string(),
+                            PropertyKey::NumericLiteral(n) => format!("{}", n.value),
                             _ => return None,
                         };
-                        let val = eval_const_expr(&op.value, env, shadowed)?;
-                        props.insert(key, val);
+                        let val = eval_const(&p.value, env, scope, depth + 1)?;
+                        map.insert(key, val);
                     }
                     ObjectPropertyKind::SpreadProperty(sp) => {
                         let ConstValue::Obj(spread_map) =
-                            eval_const_expr(&sp.argument, env, shadowed)?
+                            eval_const(&sp.argument, env, scope, depth + 1)?
                         else {
                             return None;
                         };
-                        props.extend(spread_map);
+                        for (k, v) in spread_map {
+                            map.insert(k, v);
+                        }
                     }
                     ObjectPropertyKind::MethodProperty(_) => return None,
                 }
             }
-            Some(ConstValue::Obj(props))
+            Some(ConstValue::Obj(map))
         }
         Expression::ArrayExpression(arr) => {
             let mut items = Vec::with_capacity(arr.elements.len());
             for el in &arr.elements {
-                let ArrayExpressionElement::SpreadElement(_) = el else {
-                    if let Some(e) = el.as_expression() {
-                        items.push(eval_const_expr(e, env, shadowed)?);
-                        continue;
-                    }
-                    return None;
-                };
-                return None;
+                if let oxc_ast::ast::ArrayExpressionElement::SpreadElement(sp) = el {
+                    let ConstValue::Arr(sub) = eval_const(&sp.argument, env, scope, depth + 1)?
+                    else {
+                        return None;
+                    };
+                    items.extend(sub);
+                } else {
+                    let expr = el.as_expression()?;
+                    items.push(eval_const(expr, env, scope, depth + 1)?);
+                }
             }
             Some(ConstValue::Arr(items))
+        }
+        Expression::CallExpression(call) => {
+            // Unwrap `Object.freeze(...)`
+            if let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
+                && let Expression::Identifier(id) = unwrap_parens(&me.object)
+                && id.name.as_str() == "Object"
+                && me.property.name.as_str() == "freeze"
+                && call.arguments.len() == 1
+                && let Some(arg) = call.arguments[0].as_expression()
+            {
+                return eval_const(arg, env, scope, depth + 1);
+            }
+            None
         }
         _ => None,
     }
 }
 
-struct Folder<'a> {
-    source: &'a str,
-    env: &'a FxHashMap<String, ConstValue>,
-    scope: ScopeStack<'a>,
-    edits: Vec<TextEdit>,
-    sites: usize,
-    uid: usize,
+fn eval_const_prim(
+    expr: &Expression<'_>,
+    env: &FxHashMap<&str, ConstValue>,
+    scope: &ScopeStack<'_>,
+) -> Option<ConstPrim> {
+    if let Some(v) = eval_const_ref(expr, env, scope) {
+        return match v {
+            ConstValue::Prim(p) => Some(p.clone()),
+            _ => None,
+        };
+    }
+    match eval_const(expr, env, scope, 0)? {
+        ConstValue::Prim(p) => Some(p),
+        _ => None,
+    }
 }
 
-impl<'a> Visit<'a> for Folder<'a> {
-    fn visit_if_statement(&mut self, it: &IfStatement<'a>) {
-        if let Some(ConstValue::Prim(p)) = eval_const_expr(&it.test, self.env, &self.scope) {
-            // R10-8: Never delete an untaken branch that contains hoisted `var` or `function` declarations!
-            let untaken_has_hoisted = if p.is_truthy() {
-                it.alternate.as_ref().is_some_and(has_hoisted_var_or_func)
-            } else {
-                has_hoisted_var_or_func(&it.consequent)
-            };
-            if !untaken_has_hoisted {
-                let repl = if p.is_truthy() {
-                    let s = it.consequent.span();
-                    self.source[s.start as usize..s.end as usize].to_string()
-                } else if let Some(alt) = &it.alternate {
-                    let s = alt.span();
-                    self.source[s.start as usize..s.end as usize].to_string()
-                } else {
-                    String::new()
-                };
-                self.edits
-                    .push(TextEdit::new(it.span.start as usize, it.span.end as usize, repl));
-                self.sites += 1;
-                return;
-            }
-        }
-        walk::walk_if_statement(self, it);
-    }
+struct Folder<'a, 'b> {
+    source: &'a str,
+    env: &'b FxHashMap<&'a str, ConstValue>,
+    scope: ScopeStack<'a>,
+    edits: Vec<TextEdit>,
+    uid: usize,
+    /// Set to true if any `if` branch or `?:` ternary was simplified, which may expose new
+    /// constant folding opportunities on a second pass.
+    simplified_branch: bool,
+}
 
-    fn visit_conditional_expression(&mut self, it: &ConditionalExpression<'a>) {
-        if let Some(ConstValue::Prim(p)) = eval_const_expr(&it.test, self.env, &self.scope) {
-            let live = if p.is_truthy() {
-                &it.consequent
-            } else {
-                &it.alternate
-            };
-            let s = live.span();
-            self.edits.push(TextEdit::new(
-                it.span.start as usize,
-                it.span.end as usize,
-                format!("({})", &self.source[s.start as usize..s.end as usize]),
-            ));
-            self.sites += 1;
+impl<'a> Folder<'a, '_> {
+    fn emit_edit(&mut self, start: usize, end: usize, replacement: String) {
+        if self.edits.iter().any(|e| start >= e.start && end <= e.end) {
             return;
         }
-        walk::walk_conditional_expression(self, it);
+        self.edits.push(TextEdit::new(start, end, replacement));
     }
+}
 
-    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        // Static `.includes(x)` unrolling for <= 8 primitive items (R10-9: reject SpreadElement!)
-        if let Expression::StaticMemberExpression(me) = unwrap_parens(&it.callee) {
-            if me.property.name.as_str() == "includes" && it.arguments.len() == 1 {
-                if let Some(arg_expr) = it.arguments[0].as_expression() {
-                    if let Some(ConstValue::Arr(items)) =
-                        eval_const_expr(&me.object, self.env, &self.scope)
-                    {
-                        if !items.is_empty() && items.len() <= 8 {
-                            let prims: Option<Vec<String>> = items
-                                .iter()
-                                .map(|v| match v {
-                                    ConstValue::Prim(p) => Some(p.to_js_literal()),
-                                    _ => None,
-                                })
-                                .collect();
-                            if let Some(lits) = prims {
-                                let arg_span = arg_expr.span();
-                                let arg_src =
-                                    &self.source[arg_span.start as usize..arg_span.end as usize];
-                                let v = format!("__ak_m{}", self.uid);
-                                self.uid += 1;
-                                let checks: Vec<String> =
-                                    lits.into_iter().map(|l| format!("{v} === {l}")).collect();
-                                self.edits.push(TextEdit::new(
-                                    it.span.start as usize,
-                                    it.span.end as usize,
-                                    format!("((({v}) => {})({arg_src}))", checks.join(" || ")),
-                                ));
-                                self.sites += 1;
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        walk::walk_call_expression(self, it);
-    }
-
-    fn visit_static_member_expression(&mut self, it: &oxc_ast::ast::StaticMemberExpression<'a>) {
-        if let Some(obj) = eval_const_expr(&it.object, self.env, &self.scope) {
-            let prop = it.property.name.as_str();
-            let folded = match obj {
-                ConstValue::Obj(map) => match map.get(prop) {
-                    Some(ConstValue::Prim(p)) => Some(p.to_js_literal()),
-                    _ => None,
-                },
-                ConstValue::Arr(arr) if prop == "length" => {
-                    Some(ConstPrim::Num(arr.len() as f64).to_js_literal())
-                }
-                _ => None,
-            };
-            if let Some(lit) = folded {
-                self.edits
-                    .push(TextEdit::new(it.span.start as usize, it.span.end as usize, lit));
-                self.sites += 1;
-                return;
-            }
-        }
-        walk::walk_static_member_expression(self, it);
-    }
-
-    // R10-6: Full lexical shadowing across ALL JS scopes using zero-copy ScopeStack!
-    fn visit_function(&mut self, func: &oxc_ast::ast::Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+impl<'a> Visit<'a> for Folder<'a, '_> {
+    fn visit_function(
+        &mut self,
+        func: &oxc_ast::ast::Function<'a>,
+        flags: oxc_syntax::scope::ScopeFlags,
+    ) {
         let mark = self.scope.mark();
         let pred = |n: &str| self.env.contains_key(n);
         if let Some(id) = &func.id {
@@ -986,7 +1174,10 @@ impl<'a> Visit<'a> for Folder<'a> {
         self.scope.pop_to(mark);
     }
 
-    fn visit_arrow_function_expression(&mut self, arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
+    fn visit_arrow_function_expression(
+        &mut self,
+        arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+    ) {
         let mark = self.scope.mark();
         let pred = |n: &str| self.env.contains_key(n);
         for p in &arrow.params.items {
@@ -1078,5 +1269,269 @@ impl<'a> Visit<'a> for Folder<'a> {
         }
         walk::walk_for_of_statement(self, stmt);
         self.scope.pop_to(mark);
+    }
+
+    fn visit_if_statement(&mut self, stmt: &oxc_ast::ast::IfStatement<'a>) {
+        if let Some(test_val) = eval_const_prim(&stmt.test, self.env, &self.scope) {
+            let sp = stmt.span();
+            let untaken = if test_val.is_truthy() {
+                stmt.alternate.as_ref()
+            } else {
+                Some(&stmt.consequent)
+            };
+            // R10-8: Do NOT delete an untaken branch containing hoisted `var`/`function`!
+            if untaken.is_none_or(|s| !has_hoisted_var_or_func(s)) {
+                let replacement = if test_val.is_truthy() {
+                    let c = stmt.consequent.span();
+                    self.source[c.start as usize..c.end as usize].to_string()
+                } else if let Some(alt) = &stmt.alternate {
+                    let a = alt.span();
+                    self.source[a.start as usize..a.end as usize].to_string()
+                } else {
+                    String::new()
+                };
+                self.simplified_branch = true;
+                self.emit_edit(sp.start as usize, sp.end as usize, replacement);
+                return;
+            }
+        }
+        walk::walk_if_statement(self, stmt);
+    }
+
+    fn visit_conditional_expression(&mut self, it: &oxc_ast::ast::ConditionalExpression<'a>) {
+        if let Some(test_val) = eval_const_prim(&it.test, self.env, &self.scope) {
+            let sp = it.span();
+            let chosen = if test_val.is_truthy() {
+                &it.consequent
+            } else {
+                &it.alternate
+            };
+            let cs = chosen.span();
+            let raw = &self.source[cs.start as usize..cs.end as usize];
+            self.simplified_branch = true;
+            self.emit_edit(sp.start as usize, sp.end as usize, format!("({raw})"));
+            return;
+        }
+        walk::walk_conditional_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        // Static `.includes(x)` unrolling for <= 8 primitive items (R10-9: reject SpreadElement!)
+        if !self.env.is_empty()
+            && let Expression::StaticMemberExpression(me) = unwrap_parens(&it.callee)
+            && me.property.name.as_str() == "includes"
+            && it.arguments.len() == 1
+            && let Some(arg) = it.arguments[0].as_expression()
+            && let Some(ConstValue::Arr(items)) = eval_const_ref(&me.object, self.env, &self.scope)
+            && !items.is_empty()
+            && items.len() <= 8
+            && items.iter().all(|v| matches!(v, ConstValue::Prim(_)))
+        {
+            let arg_span = arg.span();
+            let arg_src = &self.source[arg_span.start as usize..arg_span.end as usize];
+            let v = format!("__ak_m{}", self.uid);
+            self.uid += 1;
+            let checks: Vec<String> = items
+                .iter()
+                .filter_map(|val| match val {
+                    ConstValue::Prim(p) => Some(format!("{v} === {}", p.to_js_literal())),
+                    _ => None,
+                })
+                .collect();
+            let sp = it.span();
+            self.emit_edit(
+                sp.start as usize,
+                sp.end as usize,
+                format!("((({v}) => {})({arg_src}))", checks.join(" || ")),
+            );
+            return;
+        }
+        walk::walk_call_expression(self, it);
+    }
+
+    fn visit_static_member_expression(&mut self, me: &oxc_ast::ast::StaticMemberExpression<'a>) {
+        if self.env.is_empty() {
+            return;
+        }
+        // Fast path: `ident.prop` (99% of static member reads)
+        if let Expression::Identifier(id) = unwrap_parens(&me.object) {
+            let name = id.name.as_str();
+            if let Some(val) = self.env.get(name)
+                && !self.scope.is_shadowed(name)
+            {
+                let prop = me.property.name.as_str();
+                let lit = match val {
+                    ConstValue::Obj(map) => match map.get(prop) {
+                        Some(ConstValue::Prim(p)) => Some(p.to_js_literal()),
+                        _ => None,
+                    },
+                    ConstValue::Arr(arr) if prop == "length" => {
+                        Some(ConstPrim::Num(arr.len() as f64).to_js_literal())
+                    }
+                    _ => None,
+                };
+                if let Some(rep) = lit {
+                    let sp = me.span();
+                    self.emit_edit(sp.start as usize, sp.end as usize, rep);
+                    return;
+                }
+            }
+            return;
+        }
+        if let Some(val) = eval_const_ref(&me.object, self.env, &self.scope) {
+            let prop = me.property.name.as_str();
+            let lit = match val {
+                ConstValue::Obj(map) => match map.get(prop) {
+                    Some(ConstValue::Prim(p)) => Some(p.to_js_literal()),
+                    _ => None,
+                },
+                ConstValue::Arr(arr) if prop == "length" => {
+                    Some(ConstPrim::Num(arr.len() as f64).to_js_literal())
+                }
+                _ => None,
+            };
+            if let Some(rep) = lit {
+                let sp = me.span();
+                self.emit_edit(sp.start as usize, sp.end as usize, rep);
+                return;
+            }
+        }
+        walk::walk_static_member_expression(self, me);
+    }
+}
+
+#[derive(Debug)]
+pub struct ConstFoldOutput {
+    pub edits: Vec<TextEdit>,
+    pub compiled_sites: usize,
+    /// True when a branch (`if` / `?:`) was simplified, so a second pass may uncover
+    /// further folding opportunities; false when edits are pure value substitutions.
+    pub needs_fixpoint: bool,
+}
+
+/// Compute whole-program constant folding + dead branch elimination edits on a single pass.
+/// Sound against Audit #10 R10-7 (escaped/mutated containers, nested object/array aliases,
+/// `delete cfg.k`, `for..in`/`for..of` mutations), R10-8 (hoisted `var`/`function` in untaken
+/// branches), and R10-9 (hoisted `var` read before assignment).
+pub fn run_const_fold_pass(program: &Program<'_>, source: &str) -> ConstFoldOutput {
+    // Pass 1: Collect ONLY top-level `const`/`let`/`var` candidates whose initializer can
+    // possibly evaluate to a compile-time constant!
+    let mut candidates: FxHashSet<&str> = FxHashSet::default();
+    let mut decl_counts: FxHashMap<&str, usize> = FxHashMap::default();
+    let mut var_decl_stmt_idx: FxHashMap<&str, usize> = FxHashMap::default();
+    let mut candidate_stmts: Vec<(usize, &str, VariableDeclarationKind, &Expression<'_>)> =
+        Vec::new();
+
+    for (stmt_idx, stmt) in program.body.iter().enumerate() {
+        let Statement::VariableDeclaration(vd) = stmt else {
+            continue;
+        };
+        for d in &vd.declarations {
+            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                continue;
+            };
+            let name = id.name.as_str();
+            *decl_counts.entry(name).or_insert(0) += 1;
+            if let Some(init) = &d.init
+                && is_potentially_const_expr(init)
+            {
+                candidates.insert(name);
+                if vd.kind == VariableDeclarationKind::Var {
+                    var_decl_stmt_idx.insert(name, stmt_idx);
+                }
+                candidate_stmts.push((stmt_idx, name, vd.kind, init));
+            }
+        }
+    }
+
+    // Pass 2: Scan whole AST for mutations, container escapes, nested reads, and R10-9 hoisted `var` reads!
+    let mut scan = MutationAndEscapeScan {
+        candidates: &candidates,
+        mutated: FxHashSet::default(),
+        container_escaped: FxHashSet::default(),
+        spread_roots: FxHashSet::default(),
+        read_paths: FxHashMap::default(),
+        includes_paths: FxHashMap::default(),
+        fold_used_candidates: FxHashSet::default(),
+        saw_literal_fold_site: false,
+        scope: ScopeStack::new(),
+        in_function: false,
+        var_read_in_hoisted_fn: FxHashSet::default(),
+        var_read_before_decl: FxHashSet::default(),
+        var_decl_stmt_idx: &var_decl_stmt_idx,
+        cur_stmt_idx: 0,
+        first_call_stmt_idx: None,
+    };
+
+    for (stmt_idx, stmt) in program.body.iter().enumerate() {
+        scan.cur_stmt_idx = stmt_idx;
+        scan.visit_statement(stmt);
+    }
+
+    // Pass 3: Build immutable constant environment in declaration order.
+    let mut env: FxHashMap<&str, ConstValue> = FxHashMap::default();
+    let empty_scope = ScopeStack::new();
+    for &(stmt_idx, name, kind, init) in &candidate_stmts {
+        if decl_counts.get(name).copied().unwrap_or(0) > 1 {
+            continue;
+        }
+        if scan.mutated.contains(name) {
+            continue;
+        }
+        // R10-9: Top-level `var` read before its declaration (or inside a hoisted function
+        // invoked before its declaration) can observe `undefined`!
+        if kind == VariableDeclarationKind::Var {
+            if scan.var_read_before_decl.contains(name) {
+                continue;
+            }
+            if scan.var_read_in_hoisted_fn.contains(name)
+                && scan
+                    .first_call_stmt_idx
+                    .is_some_and(|first_call| first_call < stmt_idx)
+            {
+                continue;
+            }
+        }
+        if let Some(val) = eval_const(init, &env, &empty_scope, 0) {
+            let is_container = !matches!(val, ConstValue::Prim(_));
+            if is_container && is_container_escaped_or_aliased(name, &val, &scan) {
+                continue;
+            }
+            env.insert(name, val);
+        }
+    }
+
+    // Keep only env entries actually referenced at a fold-eligible site so Folder skips
+    // dead constant bindings.
+    env.retain(|k, _| scan.fold_used_candidates.contains(k));
+    if env.is_empty() && !scan.saw_literal_fold_site {
+        return ConstFoldOutput {
+            edits: Vec::new(),
+            compiled_sites: 0,
+            needs_fixpoint: false,
+        };
+    }
+
+    // Pass 4: Fold expressions and dead branches!
+    let mut folder = Folder {
+        source,
+        env: &env,
+        scope: ScopeStack::new(),
+        edits: Vec::new(),
+        uid: 0,
+        simplified_branch: false,
+    };
+    for stmt in &program.body {
+        // Don't fold inside the RHS of a constant's own declaration if it's a top-level VariableDeclaration
+        // that we already captured in `env`? Actually folding expressions inside non-literal RHS is safe
+        // and desirable (e.g. `const X = CFG.a + 1`), so visit all statements.
+        folder.visit_statement(stmt);
+    }
+
+    let compiled_sites = folder.edits.len();
+    ConstFoldOutput {
+        edits: folder.edits,
+        compiled_sites,
+        needs_fixpoint: folder.simplified_branch,
     }
 }

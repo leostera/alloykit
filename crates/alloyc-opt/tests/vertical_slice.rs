@@ -238,3 +238,59 @@ export function checkVali(x) { return ValiUser.safeParse(x); }
         res.code
     );
 }
+
+#[test]
+fn vertical_slice_static_zod_direct_factories_rolldown_bun() {
+    // Minified Rolldown/Bun tree-shaken Zod v4 direct factories (backtick literals + !0/!1).
+    // P() throws at runtime so this test ONLY passes if static_zod.rs extracts the schema purely
+    // from the Oxc AST with ZERO QuickJS fallback!
+    let bundled = r#"
+function P(name, init) { throw new Error("QuickJS fallback must not run for " + name); }
+const ps = /* @__PURE__ */ P(`ZodString`, (e, t) => {});
+const Rs = /* @__PURE__ */ P(`ZodNumber`, (e, t) => {});
+const Js = /* @__PURE__ */ P(`ZodObject`, (e, t) => {});
+const ec = /* @__PURE__ */ P(`ZodEnum`, (e, t) => {});
+function ia(e, t) { return new e({ type: `string`, ...t }); }
+function ja(e, t) { return new e({ type: `number`, checks: [], ...t }); }
+function ms(e) { return ia(ps, e); }
+function zs(e) { return ja(Rs, e); }
+function Ys(e, t) { let n = { type: `object`, shape: e ?? {} }; return new Js(n); }
+function tc(e, t) { let n = Array.isArray(e) ? Object.fromEntries(e.map((x) => [x, x])) : e; return new ec({ type: `enum`, entries: n }); }
+const UserSchema = Ys({
+  name: ms().min(2).max(64),
+  age: zs().int().min(18),
+  role: tc([`admin`, `viewer`]).default(`viewer`),
+});
+export function validate(x) { return UserSchema.safeParse(x); }
+"#;
+
+    let zod = SchemaAdapter;
+    let adapters: Vec<&dyn BundleAdapter> = vec![&zod];
+    let res = compile_bundle(
+        bundled,
+        &adapters,
+        &CompileOptions {
+            file_path: "rolldown.min.mjs",
+            source_map_json: None,
+            target: CLOUDFLARE_WORKERD_V8,
+            enable_adapters: true,
+            enable_const_fold: true,
+            minify: true,
+            compute_gzip_stats: false,
+        },
+    )
+    .expect("compile_bundle should succeed");
+
+    assert_eq!(res.stats.adapter_sites, 1);
+    assert_eq!(res.stats.erased_packages, vec!["zod".to_string()]);
+    assert!(
+        !res.code.contains("QuickJS fallback"),
+        "Zod runtime should be erased, got:\n{}",
+        res.code
+    );
+    assert!(
+        res.code.contains("viewer"),
+        "default value `viewer` should be lowered, got:\n{}",
+        res.code
+    );
+}

@@ -224,20 +224,22 @@ pub fn compose_source_maps(
     file_path: &str,
     chain_ctx: Option<&ChainedSourceContext<'_>>,
 ) -> String {
-    let lookup = in_map.generate_lookup_table();
+    let mut cursor = in_map.as_source_map().lookup_cursor();
     let mut builder = SourceMapBuilder::default();
     builder.set_file(file_path);
 
-    let mut source_id_map: Vec<Option<u32>> = Vec::new();
-    for (idx, src_opt) in in_map.get_sources().enumerate() {
+    let sources = in_map.get_sources();
+    let mut source_id_map: Vec<Option<u32>> = Vec::with_capacity(sources.len());
+    for (idx, src_opt) in sources.enumerate() {
         let mapped = src_opt.map(|src_name| {
             let content = in_map.get_source_content(idx as u32);
             builder.add_source_and_content(src_name, content.unwrap_or(""))
         });
         source_id_map.push(mapped);
     }
-    let mut name_id_map: Vec<u32> = Vec::new();
-    for name in in_map.get_names() {
+    let names = in_map.get_names();
+    let mut name_id_map: Vec<u32> = Vec::with_capacity(names.len());
+    for name in names {
         name_id_map.push(builder.add_name(name));
     }
 
@@ -260,7 +262,7 @@ pub fn compose_source_maps(
             },
         };
 
-        if let Some(orig) = in_map.lookup_token(&lookup, lookup_pos.line, lookup_pos.col) {
+        if let Some(orig) = cursor.lookup_token(lookup_pos.line, lookup_pos.col) {
             let mapped_src = orig
                 .get_source_id()
                 .and_then(|sid| source_id_map.get(sid as usize).copied().flatten());
