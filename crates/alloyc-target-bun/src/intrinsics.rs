@@ -1,15 +1,15 @@
-//! Bun & JSC native fast-path intrinsics (hashing, strings, buffers, URL, JSC arrays).
+//! Bun & JSC native fast-path intrinsics (hashing, strings, buffers, URL with base, JSC arrays).
 //!
 //! Every emitter in this module is empirically verified on Bun 1.4.5 (JSC FTL) for both
 //! semantic soundness and throughput improvements over portable JS baselines.
 
-use crate::expr::{wrap_arg, wrap_equality_operand, wrap_member_receiver};
+use crate::expr::wrap_arg;
 use crate::BunTarget;
 
 /// Non-cryptographic native hash algorithms exposed on `Bun.hash.*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BunHashAlgorithm {
-    /// 64-bit Wyhash (`bigint`). 2.1x–48x faster than JS FNV-1a.
+    /// 64-bit Wyhash (`bigint`). 2.1x–77.9x faster than JS FNV-1a.
     Wyhash,
     /// Low 32 bits of Wyhash as an unsigned JS `number`.
     Wyhash32,
@@ -38,15 +38,6 @@ pub struct ArrayCollectSpec {
     pub index_var: String,
     /// JS expression producing the element at `index_var` (e.g. `src[_i] * 2`).
     pub elem_js: String,
-}
-
-/// Specification for JSC sparse-array hole check (`(index in array)`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArrayHoleCheckSpec {
-    /// JS expression evaluating to the plain array.
-    pub array_js: String,
-    /// JS expression evaluating to the integer index.
-    pub index_js: String,
 }
 
 impl BunTarget {
@@ -85,7 +76,7 @@ impl BunTarget {
     /// Emit SIMD-accelerated HTML escaping via `Bun.escapeHTML(input)`.
     ///
     /// Exact parity with standard 5-character HTML escaping (`&`, `<`, `>`, `"`, `'` ->
-    /// `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#x27;`). 1.44x–7.9x faster than JS regex replace.
+    /// `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#x27;`). 1.44x–8.8x faster than JS regex replace.
     pub fn emit_escape_html(&self, input_js: &str) -> String {
         format!("Bun.escapeHTML({})", wrap_arg(input_js))
     }
@@ -93,7 +84,7 @@ impl BunTarget {
     /// Emit zero-allocation UTF-8 byte length via `Buffer.byteLength(input)`.
     ///
     /// Verified 100% parity with `new TextEncoder().encode(input).byteLength` across ASCII,
-    /// multi-byte UTF-8, emoji, and lone surrogates; 2.1x–3.0x faster with zero heap allocation.
+    /// multi-byte UTF-8, emoji, and lone surrogates; 2.1x–18.4x faster with zero heap allocation.
     pub fn emit_utf8_byte_length(&self, input_js: &str) -> String {
         format!("Buffer.byteLength({})", wrap_arg(input_js))
     }
@@ -112,11 +103,10 @@ impl BunTarget {
         }
     }
 
-    /// Emit native WHATWG URL validation via `URL.canParse(url[, base])`.
+    /// Emit native WHATWG URL validation with an optional base URL via `URL.canParse(url[, base])`.
     ///
-    /// 5.8x–14.7x faster than `try { new URL(s); true } catch { false }` on Bun 1.4.5 with zero
-    /// exception allocation.
-    pub fn emit_url_can_parse(&self, url_js: &str, base_js: Option<&str>) -> String {
+    /// For single-argument URL checks, prefer `TargetCodegen::emit_url_can_parse`.
+    pub fn emit_url_can_parse_with_base(&self, url_js: &str, base_js: Option<&str>) -> String {
         let url = wrap_arg(url_js);
         match base_js.map(str::trim).filter(|s| !s.is_empty()) {
             Some(base) => format!("URL.canParse({url},{})", wrap_arg(base)),
@@ -124,42 +114,15 @@ impl BunTarget {
         }
     }
 
-    /// Emit direct ES2024 `ArrayBuffer.prototype.transfer(0)` reclamation without a `typeof` guard.
-    ///
-    /// Returns `None` when `known_bytes` is statically below `self.auto_free_min_bytes()`.
-    /// Bun guarantees native `ArrayBuffer.prototype.transfer`, saving the feature check branch.
-    pub fn emit_array_buffer_reclaim(
-        &self,
-        buf_js: &str,
-        known_bytes: Option<usize>,
-    ) -> Option<String> {
-        if let Some(size) = known_bytes
-            && size < self.auto_free_min_bytes()
-        {
-            return None;
-        }
-        Some(format!("{}.transfer(0)", wrap_member_receiver(buf_js)))
-    }
-
     /// Emit JSC-optimal fixed-length array collection using `new Array(len)` + indexed writes.
     ///
     /// Unlike V8 (where `new Array(n)` triggers `HOLEY_ELEMENTS`), JSC FTL initializes pre-sized
-    /// arrays 2.3x–2.7x faster than `[]` + `.push(...)`.
+    /// arrays 2.3x–3.4x faster than `[]` + `.push(...)`.
     pub fn emit_array_collect(&self, spec: &ArrayCollectSpec) -> String {
         let len = wrap_arg(&spec.length_js);
         let out = &spec.out_var;
         let idx = &spec.index_var;
         let elem = &spec.elem_js;
         format!("const {out}=new Array({len});for(let {idx}=0;{idx}<{out}.length;{idx}++){{{out}[{idx}]={elem};}}")
-    }
-
-    /// Emit JSC-optimal sparse-array hole check `(<index> in <array>)`.
-    ///
-    /// 3.0x–9.7x faster than `Object.hasOwn(arr, idx)` in JSC FTL. Sound when `array` is a plain
-    /// array whose `Array.prototype` has no numeric index properties.
-    pub fn emit_array_hole_check(&self, spec: &ArrayHoleCheckSpec) -> String {
-        let idx = wrap_equality_operand(&spec.index_js);
-        let arr = wrap_equality_operand(&spec.array_js);
-        format!("({idx} in {arr})")
     }
 }

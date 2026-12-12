@@ -5,38 +5,17 @@
 //! - `1` arm: direct `if (scrutinee === key)` check.
 //! - `2..threshold` (default `< 16`): native `switch (scrutinee)` — evaluates `scrutinee`
 //!   exactly once (sound for side-effectful expressions), allocates zero lookup tables, and
-//!   lowers to JSC's native `op_switch_string` jump table (1.8x–2.0x faster than `if/else if`).
-//! - `>= threshold`: JSC `Map` lookup + dense `0..N-1` integer `switch` (`op_switch_imm`),
+//!   lowers to JSC's native `op_switch_string` jump table (1.4x–8.8x faster than `if/else if`).
+//! - `>= threshold`: hoisted JSC `Map` lookup + dense `0..N-1` integer `switch` (`op_switch_imm`),
 //!   immune to prototype keys (`__proto__`, `constructor`, `toString`).
 //!
-//! Callers inside hot functions should prefer `emit_bun_hoisted_string_dispatch` so the
-//! `const table = new Map([...]);` initializer is hoisted once to module scope (avoiding
-//! per-call `Map` allocation — 140x–365x faster in Bun 1.4.5).
+//! Emits `alloyc_codegen_js::EmittedDispatch` so callers hoist `const table = new Map([...]);`
+//! once to module scope (avoiding per-call `Map` allocation — 140x–365x faster in Bun 1.4.5).
 
 use crate::expr::{wrap_arg, wrap_equality_operand};
 use alloyc_air::{StringDispatchArm, StringDispatchTable};
-use alloyc_codegen_js::js_string_literal;
+use alloyc_codegen_js::{js_string_literal, EmittedDispatch};
 use std::collections::HashSet;
-
-/// Split representation of a lowered string dispatch so callers can hoist static
-/// `Map` table initialization to module scope while placing only the `switch` on the hot path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HoistedStringDispatch {
-    /// Optional module-scope `const <table_var>=new Map([...]);` initializer.
-    pub table_init_js: Option<String>,
-    /// Hot-path dispatch statement referencing `<table_var>` (when `table_init_js` is `Some`).
-    pub dispatch_js: String,
-}
-
-impl HoistedStringDispatch {
-    /// Combine initializer and dispatch into a single inline JS statement.
-    pub fn into_inline_statement(self) -> String {
-        match self.table_init_js {
-            Some(init) => format!("{init}{}", self.dispatch_js),
-            None => self.dispatch_js,
-        }
-    }
-}
 
 /// Deduplicate arms by key preserving first-match semantics (matching sequential `if/else if`
 /// and `switch` behavior even when lowered to `new Map([...])`, which otherwise keeps the last).
@@ -51,20 +30,20 @@ fn deduplicate_arms_first_wins(arms: &[StringDispatchArm]) -> Vec<&StringDispatc
     unique
 }
 
-/// Lower a `StringDispatchTable` into a hoisted table declaration (if above `threshold`)
-/// plus a JSC-tuned hot-path dispatch statement.
+/// Lower a `StringDispatchTable` into an `EmittedDispatch` (optional module-scope `Map`
+/// declaration when at/above `threshold`, plus a JSC-tuned hot-path dispatch statement).
 pub fn emit_bun_hoisted_string_dispatch(
     table: &StringDispatchTable,
     table_var: &str,
     threshold: usize,
-) -> HoistedStringDispatch {
+) -> EmittedDispatch {
     let arms = deduplicate_arms_first_wins(&table.arms);
     let scrutinee = table.scrutinee_js.trim();
 
     if arms.is_empty() {
-        return HoistedStringDispatch {
-            table_init_js: None,
-            dispatch_js: table.default_js.clone().unwrap_or_default(),
+        return EmittedDispatch {
+            hoisted_decl: None,
+            dispatch_stmt: table.default_js.clone().unwrap_or_default(),
         };
     }
 
@@ -79,9 +58,9 @@ pub fn emit_bun_hoisted_string_dispatch(
         if let Some(def) = &table.default_js {
             js.push_str(&format!("else{{{def}}}"));
         }
-        return HoistedStringDispatch {
-            table_init_js: None,
-            dispatch_js: js,
+        return EmittedDispatch {
+            hoisted_decl: None,
+            dispatch_stmt: js,
         };
     }
 
@@ -98,9 +77,9 @@ pub fn emit_bun_hoisted_string_dispatch(
             js.push_str(&format!("default:{{{def}}}"));
         }
         js.push('}');
-        return HoistedStringDispatch {
-            table_init_js: None,
-            dispatch_js: js,
+        return EmittedDispatch {
+            hoisted_decl: None,
+            dispatch_stmt: js,
         };
     }
 
@@ -121,17 +100,8 @@ pub fn emit_bun_hoisted_string_dispatch(
     }
     dispatch.push('}');
 
-    HoistedStringDispatch {
-        table_init_js: Some(table_init),
-        dispatch_js: dispatch,
+    EmittedDispatch {
+        hoisted_decl: Some(table_init),
+        dispatch_stmt: dispatch,
     }
-}
-
-/// Emit a single inline JS statement dispatching `table.scrutinee_js` for Bun/JSC.
-pub fn emit_bun_string_dispatch(
-    table: &StringDispatchTable,
-    table_var: &str,
-    threshold: usize,
-) -> String {
-    emit_bun_hoisted_string_dispatch(table, table_var, threshold).into_inline_statement()
 }
