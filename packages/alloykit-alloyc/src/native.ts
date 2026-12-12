@@ -497,20 +497,14 @@ export async function compileBundleAuto(
           ...(options.nativeBinary !== undefined ? { binaryPath: options.nativeBinary } : {}),
           ...(options.nativeAddon !== undefined ? { addonPath: options.nativeAddon } : {}),
         });
-        // Soundness guard: if Zod was marked erased yet Zod v4's `.derived(` runtime survived
-        // (minified esbuild partial-erasure edge case), fall back to TS so module init never throws.
-        const incompleteZodErase =
-          res.stats.erased_packages.includes("zod") && res.code.includes(".derived(");
-        if (!incompleteZodErase) {
-          return {
-            code: res.code,
-            ...(res.map && options.emitSourceMap !== false ? { map: res.map } : {}),
-            engine: "rust",
-            transport: res.transport,
-            binaryPath: res.binaryPath,
-            nativeStats: res.stats,
-          };
-        }
+        return {
+          code: res.code,
+          ...(res.map && options.emitSourceMap !== false ? { map: res.map } : {}),
+          engine: "rust",
+          transport: res.transport,
+          binaryPath: res.binaryPath,
+          nativeStats: res.stats,
+        };
       } catch {
         // Fall through to TS pipeline if native Rust bails out on an edge case
       }
