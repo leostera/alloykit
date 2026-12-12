@@ -8,6 +8,7 @@ description = "BundleAdapter trait, Source Map V3 provenance indexer, and AST fi
 [dependencies]
 alloyc-air = { path = "../alloyc-air" }
 alloyc-mir = { path = "../alloyc-mir" }
+memchr = "2"
 oxc_ast = "0.162"
 oxc_sourcemap = "11.0"
 oxc_span = "0.162"
