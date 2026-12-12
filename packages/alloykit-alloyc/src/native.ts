@@ -428,10 +428,18 @@ export async function compileBundleNative(
  * so `"auto"` mode stays 100% lossless during migration to Rust.
  */
 function needsTsFallbackInAutoMode(code: string, options: CompileBundleAutoOptions): boolean {
-  // SourceMap V3 output chaining is not yet emitted by the Rust CLI
-  if (options.emitSourceMap) return true;
+  // SourceMap V3 output chaining is not yet emitted by the Rust CLI/NAPI
+  if (options.emitSourceMap === true) return true;
   // Adapters still being ported from TS to Rust:
-  if (code.includes("zValidator") || code.includes("initTRPC") || code.includes("createMachine") || code.includes("xstate.init")) {
+  if (
+    code.includes("zValidator") ||
+    code.includes("zod-validator") ||
+    code.includes("hono/validator") ||
+    code.includes(".req.valid(") ||
+    code.includes("initTRPC") ||
+    code.includes("createMachine") ||
+    code.includes("xstate.init")
+  ) {
     return true;
   }
   return false;

@@ -197,7 +197,7 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
     filePath: absInput,
     engine: args.engine,
     ...(inputMapJson !== undefined ? { sourceMap: inputMapJson } : {}),
-    ...(args.emitSourceMap !== undefined ? { emitSourceMap: args.emitSourceMap } : {}),
+    emitSourceMap: args.emitSourceMap ?? (args.engine !== "rust" && inputMapJson !== undefined),
     frameworks: args.frameworks,
     tsOptimize: args.tsOptimize,
     autoFreeBuffers: args.autoFreeBuffers,
