@@ -17,15 +17,15 @@ pub struct StmtNode {
 #[derive(Debug)]
 pub struct ReachabilityGraph {
     pub nodes: Vec<StmtNode>,
-    pub defs_by_name: FxHashMap<String, usize>,
+    pub defs_by_name: FxHashMap<String, Vec<usize>>,
 }
 
 impl ReachabilityGraph {
     pub fn build(nodes: Vec<StmtNode>) -> Self {
-        let mut defs_by_name = FxHashMap::default();
+        let mut defs_by_name: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         for node in &nodes {
             for d in &node.decls {
-                defs_by_name.insert(d.clone(), node.index);
+                defs_by_name.entry(d.clone()).or_default().push(node.index);
             }
         }
         Self { nodes, defs_by_name }
@@ -55,9 +55,11 @@ impl ReachabilityGraph {
                 }
                 // Dead user declaration referencing an erased package -> safe to delete!
                 let refs_erased = node.refs.iter().any(|r| {
-                    self.defs_by_name
-                        .get(r)
-                        .is_some_and(|&def_idx| self.nodes[def_idx].belongs_to_erased_pkg)
+                    self.defs_by_name.get(r).is_some_and(|def_indices| {
+                        def_indices
+                            .iter()
+                            .any(|&def_idx| self.nodes[def_idx].belongs_to_erased_pkg)
+                    })
                 });
                 if node.is_decl_stmt && refs_erased {
                     continue;
@@ -76,9 +78,11 @@ impl ReachabilityGraph {
     fn run_bfs(&self, live: &mut FxHashSet<usize>, queue: &mut Vec<usize>) {
         while let Some(idx) = queue.pop() {
             for r in &self.nodes[idx].refs {
-                if let Some(&def_idx) = self.defs_by_name.get(r) {
-                    if live.insert(def_idx) {
-                        queue.push(def_idx);
+                if let Some(def_indices) = self.defs_by_name.get(r) {
+                    for &def_idx in def_indices {
+                        if live.insert(def_idx) {
+                            queue.push(def_idx);
+                        }
                     }
                 }
             }

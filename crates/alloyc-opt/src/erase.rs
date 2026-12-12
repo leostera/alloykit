@@ -73,31 +73,74 @@ struct RefCollector<'a> {
     scope: ScopeStack<'a>,
 }
 
+impl<'a> RefCollector<'a> {
+    /// Walk default initializers (`{ cb = defaultCb }`, `[x = defaultX]`) and computed
+    /// property keys (`{ [KEY]: v }`) inside a binding pattern BEFORE binding its own
+    /// identifiers into `self.scope`, so parameter/catch/destructuring defaults never
+    /// get falsely shadowed by their own or later parameter names.
+    fn visit_binding_pattern_refs(&mut self, pat: &BindingPattern<'a>) {
+        match pat {
+            BindingPattern::BindingIdentifier(_) => {}
+            BindingPattern::ObjectPattern(obj) => {
+                for prop in &obj.properties {
+                    if prop.key.is_expression() {
+                        self.visit_property_key(&prop.key);
+                    }
+                    self.visit_binding_pattern_refs(&prop.value);
+                }
+                if let Some(rest) = &obj.rest {
+                    self.visit_binding_pattern_refs(&rest.argument);
+                }
+            }
+            BindingPattern::ArrayPattern(arr) => {
+                for elem in &arr.elements {
+                    if let Some(bp) = elem.as_binding_pattern() {
+                        self.visit_binding_pattern_refs(bp);
+                    }
+                }
+                if let Some(rest) = &arr.rest {
+                    self.visit_binding_pattern_refs(&rest.argument);
+                }
+            }
+            BindingPattern::AssignmentPattern(assign) => {
+                self.visit_expression(&assign.right);
+                self.visit_binding_pattern_refs(&assign.left);
+            }
+        }
+    }
+
+    fn visit_formal_params_and_bind(&mut self, params: &oxc_ast::ast::FormalParameters<'a>) {
+        for p in &params.items {
+            self.visit_binding_pattern_refs(&p.pattern);
+            if let Some(init) = &p.initializer {
+                self.visit_expression(init);
+            }
+            push_binding_names(&p.pattern, &mut self.scope);
+        }
+        if let Some(rest) = &params.rest {
+            self.visit_binding_pattern_refs(&rest.rest.argument);
+            push_binding_names(&rest.rest.argument, &mut self.scope);
+        }
+    }
+}
+
 impl<'a> Visit<'a> for RefCollector<'a> {
-    fn visit_function(&mut self, func: &oxc_ast::ast::Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+    fn visit_function(&mut self, func: &oxc_ast::ast::Function<'a>, _flags: oxc_syntax::scope::ScopeFlags) {
         let mark = self.scope.mark();
         if let Some(id) = &func.id {
             self.scope.push(id.name.as_str());
         }
-        for p in &func.params.items {
-            push_binding_names(&p.pattern, &mut self.scope);
+        self.visit_formal_params_and_bind(&func.params);
+        if let Some(body) = &func.body {
+            self.visit_function_body(body);
         }
-        if let Some(rest) = &func.params.rest {
-            push_binding_names(&rest.rest.argument, &mut self.scope);
-        }
-        walk::walk_function(self, func, flags);
         self.scope.pop_to(mark);
     }
 
     fn visit_arrow_function_expression(&mut self, arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
         let mark = self.scope.mark();
-        for p in &arrow.params.items {
-            push_binding_names(&p.pattern, &mut self.scope);
-        }
-        if let Some(rest) = &arrow.params.rest {
-            push_binding_names(&rest.rest.argument, &mut self.scope);
-        }
-        walk::walk_arrow_function_expression(self, arrow);
+        self.visit_formal_params_and_bind(&arrow.params);
+        self.visit_arrow_function_body(&arrow.body);
         self.scope.pop_to(mark);
     }
 
@@ -118,9 +161,10 @@ impl<'a> Visit<'a> for RefCollector<'a> {
     fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
         let mark = self.scope.mark();
         if let Some(param) = &clause.param {
+            self.visit_binding_pattern_refs(&param.pattern);
             push_binding_names(&param.pattern, &mut self.scope);
         }
-        walk::walk_catch_clause(self, clause);
+        self.visit_block_statement(&clause.body);
         self.scope.pop_to(mark);
     }
 
@@ -128,32 +172,58 @@ impl<'a> Visit<'a> for RefCollector<'a> {
         let mark = self.scope.mark();
         if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
             for d in &vd.declarations {
+                self.visit_binding_pattern_refs(&d.id);
+                if let Some(init) = &d.init {
+                    self.visit_expression(init);
+                }
                 push_binding_names(&d.id, &mut self.scope);
             }
+        } else if let Some(init) = &stmt.init {
+            self.visit_for_statement_init(init);
         }
-        walk::walk_for_statement(self, stmt);
+        if let Some(test) = &stmt.test {
+            self.visit_expression(test);
+        }
+        if let Some(update) = &stmt.update {
+            self.visit_expression(update);
+        }
+        self.visit_statement(&stmt.body);
         self.scope.pop_to(mark);
     }
 
     fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
         let mark = self.scope.mark();
+        self.visit_expression(&stmt.right);
         if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
             for d in &vd.declarations {
+                self.visit_binding_pattern_refs(&d.id);
+                if let Some(init) = &d.init {
+                    self.visit_expression(init);
+                }
                 push_binding_names(&d.id, &mut self.scope);
             }
+        } else {
+            self.visit_for_statement_left(&stmt.left);
         }
-        walk::walk_for_in_statement(self, stmt);
+        self.visit_statement(&stmt.body);
         self.scope.pop_to(mark);
     }
 
     fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
         let mark = self.scope.mark();
+        self.visit_expression(&stmt.right);
         if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
             for d in &vd.declarations {
+                self.visit_binding_pattern_refs(&d.id);
+                if let Some(init) = &d.init {
+                    self.visit_expression(init);
+                }
                 push_binding_names(&d.id, &mut self.scope);
             }
+        } else {
+            self.visit_for_statement_left(&stmt.left);
         }
-        walk::walk_for_of_statement(self, stmt);
+        self.visit_statement(&stmt.body);
         self.scope.pop_to(mark);
     }
 
@@ -187,12 +257,15 @@ fn collect_refs_stmt(stmt: &Statement<'_>) -> FxHashSet<String> {
     c.refs.into_iter().map(str::to_string).collect()
 }
 
-fn collect_refs_expr(expr: &oxc_ast::ast::Expression<'_>) -> FxHashSet<String> {
+fn collect_refs_declarator(decl: &oxc_ast::ast::VariableDeclarator<'_>) -> FxHashSet<String> {
     let mut c = RefCollector {
         refs: FxHashSet::default(),
         scope: ScopeStack::new(),
     };
-    c.visit_expression(expr);
+    c.visit_binding_pattern_refs(&decl.id);
+    if let Some(init) = &decl.init {
+        c.visit_expression(init);
+    }
     c.refs.into_iter().map(str::to_string).collect()
 }
 
@@ -408,27 +481,42 @@ fn collect_export_helper_names(program: &Program<'_>, source: &str) -> FxHashSet
     helpers
 }
 
-/// Extract the target namespace identifier `ns` from `__export(ns, { ... })` or minified `be(ns, { ... })`.
-fn extract_export_ns_target_ast(
+/// Extract the target namespace identifier `ns` from `__export(ns, { ... })`,
+/// minified `be(ns, { ... })`, or namespace guard `Ns || (Ns = {});` / `Ns ?? (Ns = {});`.
+fn extract_ns_init_target_ast(
     stmt: &Statement<'_>,
+    text: &str,
     export_helpers: &FxHashSet<String>,
 ) -> Option<String> {
     let Statement::ExpressionStatement(es) = stmt else {
         return None;
     };
-    let Expression::CallExpression(call) = &es.expression else {
-        return None;
-    };
-    let Expression::Identifier(callee_id) = &call.callee else {
-        return None;
-    };
-    if !export_helpers.contains(callee_id.name.as_str()) || call.arguments.len() < 2 {
-        return None;
+    if let Expression::CallExpression(call) = &es.expression {
+        if let Expression::Identifier(callee_id) = &call.callee {
+            if export_helpers.contains(callee_id.name.as_str()) && call.arguments.len() >= 2 {
+                if let Some(Expression::Identifier(target_id)) = call.arguments[0].as_expression() {
+                    return Some(target_id.name.as_str().to_string());
+                }
+            }
+        }
     }
-    let Some(Expression::Identifier(target_id)) = call.arguments[0].as_expression() else {
-        return None;
-    };
-    Some(target_id.name.as_str().to_string())
+    let stripped_semi = text.trim().trim_end_matches(';').trim();
+    if let Some((lhs, rhs)) = stripped_semi
+        .split_once("||")
+        .or_else(|| stripped_semi.split_once("??"))
+    {
+        let lhs = lhs.trim();
+        let rhs = rhs.trim();
+        if !lhs.is_empty()
+            && lhs
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+            && (rhs == format!("({lhs}={{}})") || rhs == format!("({lhs} = {{}})"))
+        {
+            return Some(lhs.to_string());
+        }
+    }
+    None
 }
 
 #[derive(Debug)]
@@ -491,7 +579,7 @@ pub fn compute_dead_library_erase(
             }
             let span = stmt.span();
             let text = &source[span.start as usize..span.end as usize];
-            if let Some(ns) = extract_export_ns_target_ast(stmt, &export_helpers) {
+            if let Some(ns) = extract_ns_init_target_ast(stmt, text, &export_helpers) {
                 lib_decl_stmts.insert(idx);
                 lib_names.insert(ns);
             }
@@ -596,12 +684,13 @@ pub fn compute_dead_library_erase(
             }
             Statement::ExpressionStatement(_) => {
                 let text = &source[start..end];
-                let is_export_call = if let Some(ns) = extract_export_ns_target_ast(stmt, &export_helpers) {
-                    export_init_for_ns.entry(ns).or_default().push(idx);
-                    true
-                } else {
-                    false
-                };
+                let is_ns_init =
+                    if let Some(ns) = extract_ns_init_target_ast(stmt, text, &export_helpers) {
+                        export_init_for_ns.entry(ns).or_default().push(idx);
+                        true
+                    } else {
+                        false
+                    };
                 if let Some(prov) = provenance {
                     let orig_pos = start.saturating_sub(prefix_shift);
                     let pkg = prov.pkg_at(orig_pos);
@@ -609,7 +698,7 @@ pub fn compute_dead_library_erase(
                     if !erased_pkgs.contains(pkg) {
                         is_root = true;
                     }
-                } else if !is_export_call && !is_known_lib_init(text, markers) {
+                } else if !is_ns_init && !is_known_lib_init(text, markers) {
                     is_root = true;
                 }
             }
@@ -641,14 +730,14 @@ pub fn compute_dead_library_erase(
     let graph = ReachabilityGraph::build(nodes);
     let mut live = graph.compute_live_set(provenance.is_some());
 
-    // Fixed-point: keep `__export(ns, { ... })` alive whenever `ns` itself survived
-    // (transitively, so surviving `schemas_exports2` -> `util_exports` keeps `__export(util_exports, ...)` too)!
+    // Fixed-point: keep `__export(ns, { ... })` and `ns || (ns = {})` alive whenever `ns`
+    // itself survived (transitively across multiple defs of `ns`)!
     if !export_init_for_ns.is_empty() {
         loop {
             let mut extra_q = Vec::new();
             for (ns, init_indices) in &export_init_for_ns {
-                if let Some(&def_idx) = graph.defs_by_name.get(ns) {
-                    if live.contains(&def_idx) {
+                if let Some(def_indices) = graph.defs_by_name.get(ns) {
+                    if def_indices.iter().any(|di| live.contains(di)) {
                         for &ii in init_indices {
                             if live.insert(ii) {
                                 extra_q.push(ii);
@@ -662,9 +751,11 @@ pub fn compute_dead_library_erase(
             }
             while let Some(idx) = extra_q.pop() {
                 for r in &graph.nodes[idx].refs {
-                    if let Some(&def_idx) = graph.defs_by_name.get(r) {
-                        if live.insert(def_idx) {
-                            extra_q.push(def_idx);
+                    if let Some(def_indices) = graph.defs_by_name.get(r) {
+                        for &def_idx in def_indices {
+                            if live.insert(def_idx) {
+                                extra_q.push(def_idx);
+                            }
                         }
                     }
                 }
@@ -700,12 +791,7 @@ pub fn compute_dead_library_erase(
                             local_defs.insert(n.clone(), di);
                         }
                         decl_names.push(ns);
-                        local_refs.push(
-                            d.init
-                                .as_ref()
-                                .map(collect_refs_expr)
-                                .unwrap_or_default(),
-                        );
+                        local_refs.push(collect_refs_declarator(d));
                     }
 
                     let mut keep = FxHashSet::default();

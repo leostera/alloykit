@@ -50,6 +50,9 @@ pub fn run_const_fold_pass(program: &Program<'_>, source: &str) -> ConstFoldOutp
         candidates: &top_level_candidates,
         mutated: FxHashSet::default(),
         container_escaped: FxHashSet::default(),
+        spread_roots: FxHashSet::default(),
+        read_paths: FxHashMap::default(),
+        includes_paths: FxHashMap::default(),
         scope: ScopeStack::new(),
         in_function: false,
         var_read_in_hoisted_fn: FxHashSet::default(),
@@ -100,7 +103,9 @@ pub fn run_const_fold_pass(program: &Program<'_>, source: &str) -> ConstFoldOutp
             }
             let Some(init) = &d.init else { continue };
             if let Some(val) = eval_const_expr(init, &env, &empty_shadow) {
-                if !matches!(val, ConstValue::Prim(_)) && mut_scan.container_escaped.contains(name) {
+                if !matches!(val, ConstValue::Prim(_))
+                    && is_container_escaped_or_aliased(name, &val, &mut_scan)
+                {
                     continue;
                 }
                 env.insert(name.to_string(), val);
@@ -225,9 +230,121 @@ fn mark_root_escaped(expr: &Expression<'_>, escaped: &mut FxHashSet<String>) {
             }
             Expression::StaticMemberExpression(me) => cur = unwrap_parens(&me.object),
             Expression::ComputedMemberExpression(me) => cur = unwrap_parens(&me.object),
+            Expression::ChainExpression(ce) => match &ce.expression {
+                oxc_ast::ast::ChainElement::StaticMemberExpression(me) => {
+                    cur = unwrap_parens(&me.object)
+                }
+                oxc_ast::ast::ChainElement::ComputedMemberExpression(me) => {
+                    cur = unwrap_parens(&me.object)
+                }
+                oxc_ast::ast::ChainElement::CallExpression(call) => {
+                    cur = unwrap_parens(&call.callee)
+                }
+                _ => return,
+            },
             _ => return,
         }
     }
+}
+
+fn extract_static_member_chain<'a>(
+    me: &'a oxc_ast::ast::StaticMemberExpression<'a>,
+) -> Option<(&'a str, Vec<&'a str>)> {
+    let mut rev_props = vec![me.property.name.as_str()];
+    let mut cur = unwrap_parens(&me.object);
+    loop {
+        match cur {
+            Expression::Identifier(id) => {
+                rev_props.reverse();
+                return Some((id.name.as_str(), rev_props));
+            }
+            Expression::StaticMemberExpression(inner) => {
+                rev_props.push(inner.property.name.as_str());
+                cur = unwrap_parens(&inner.object);
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn extract_member_root_and_path<'a>(expr: &'a Expression<'a>) -> Option<(&'a str, Vec<&'a str>)> {
+    match unwrap_parens(expr) {
+        Expression::Identifier(id) => Some((id.name.as_str(), Vec::new())),
+        Expression::StaticMemberExpression(me) => extract_static_member_chain(me),
+        _ => None,
+    }
+}
+
+fn resolve_const_path(val: &ConstValue, path: &[String]) -> Option<ConstValue> {
+    let mut cur = val;
+    for (i, seg) in path.iter().enumerate() {
+        match cur {
+            ConstValue::Obj(map) => {
+                cur = map.get(seg.as_str())?;
+            }
+            ConstValue::Arr(arr) if seg == "length" && i + 1 == path.len() => {
+                return Some(ConstValue::Prim(ConstPrim::Num(arr.len() as f64)));
+            }
+            _ => return None,
+        }
+    }
+    Some(cur.clone())
+}
+
+fn val_contains_nested_container(val: &ConstValue) -> bool {
+    match val {
+        ConstValue::Prim(_) => false,
+        ConstValue::Obj(map) => map
+            .values()
+            .any(|v| !matches!(v, ConstValue::Prim(_))),
+        ConstValue::Arr(items) => items
+            .iter()
+            .any(|v| !matches!(v, ConstValue::Prim(_))),
+    }
+}
+
+fn is_container_escaped_or_aliased(
+    name: &str,
+    val: &ConstValue,
+    scan: &MutationAndEscapeScan<'_>,
+) -> bool {
+    if scan.container_escaped.contains(name) {
+        return true;
+    }
+    if scan.spread_roots.contains(name) && val_contains_nested_container(val) {
+        return true;
+    }
+    if let Some(paths) = scan.read_paths.get(name) {
+        for path in paths {
+            if path
+                .iter()
+                .any(|seg| matches!(seg.as_str(), "__proto__" | "prototype" | "constructor"))
+            {
+                return true;
+            }
+            if matches!(
+                resolve_const_path(val, path),
+                Some(ConstValue::Obj(_) | ConstValue::Arr(_))
+            ) {
+                return true;
+            }
+        }
+    }
+    if let Some(paths) = scan.includes_paths.get(name) {
+        for path in paths {
+            let safe_includes = match resolve_const_path(val, path) {
+                Some(ConstValue::Arr(items)) => {
+                    items.iter().all(|v| matches!(v, ConstValue::Prim(_)))
+                }
+                Some(ConstValue::Prim(ConstPrim::Str(_))) => true,
+                _ => false,
+            };
+            if !safe_includes {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// R10-8: Check whether an untaken `if` branch contains any hoisted `var` or `function` declaration.
@@ -331,6 +448,9 @@ struct MutationAndEscapeScan<'a> {
     candidates: &'a FxHashSet<String>,
     mutated: FxHashSet<String>,
     container_escaped: FxHashSet<String>,
+    spread_roots: FxHashSet<String>,
+    read_paths: FxHashMap<String, Vec<Vec<String>>>,
+    includes_paths: FxHashMap<String, Vec<Vec<String>>>,
     scope: ScopeStack<'a>,
     in_function: bool,
     var_read_in_hoisted_fn: FxHashSet<String>,
@@ -409,6 +529,71 @@ impl<'a> Visit<'a> for MutationAndEscapeScan<'a> {
         walk::walk_export_named_declaration(self, decl);
     }
 
+    fn visit_switch_statement(&mut self, stmt: &oxc_ast::ast::SwitchStatement<'a>) {
+        self.visit_expression(&stmt.discriminant);
+        let mark = self.scope.mark();
+        let pred = |n: &str| self.candidates.contains(n);
+        for case in &stmt.cases {
+            for s in &case.consequent {
+                push_stmt_local_names_filtered(s, &mut self.scope, &pred);
+            }
+        }
+        for case in &stmt.cases {
+            self.visit_switch_case(case);
+        }
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        let pred = |n: &str| self.candidates.contains(n);
+        if let Some(param) = &clause.param {
+            push_binding_names_filtered(&param.pattern, &mut self.scope, &pred);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
+        let mark = self.scope.mark();
+        let pred = |n: &str| self.candidates.contains(n);
+        if let Some(ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
+            for d in &vd.declarations {
+                push_binding_names_filtered(&d.id, &mut self.scope, &pred);
+            }
+        }
+        walk::walk_for_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
+        let mark = self.scope.mark();
+        let pred = |n: &str| self.candidates.contains(n);
+        if let ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names_filtered(&d.id, &mut self.scope, &pred);
+            }
+        } else if let Some(target) = stmt.left.as_assignment_target() {
+            collect_assignment_target_names(target, &mut self.mutated, &mut self.container_escaped);
+        }
+        walk::walk_for_in_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
+        let mark = self.scope.mark();
+        let pred = |n: &str| self.candidates.contains(n);
+        if let ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names_filtered(&d.id, &mut self.scope, &pred);
+            }
+        } else if let Some(target) = stmt.left.as_assignment_target() {
+            collect_assignment_target_names(target, &mut self.mutated, &mut self.container_escaped);
+        }
+        walk::walk_for_of_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
     fn visit_assignment_expression(&mut self, it: &oxc_ast::ast::AssignmentExpression<'a>) {
         collect_assignment_target_names(&it.left, &mut self.mutated, &mut self.container_escaped);
         walk::walk_assignment_expression(self, it);
@@ -431,7 +616,7 @@ impl<'a> Visit<'a> for MutationAndEscapeScan<'a> {
     }
 
     fn visit_unary_expression(&mut self, it: &oxc_ast::ast::UnaryExpression<'a>) {
-        // R10-7: `delete cfg.d` mutates `cfg`!
+        // R10-7: `delete cfg.d` or `delete cfg.inner.x` mutates `cfg`!
         if it.operator == UnaryOperator::Delete {
             mark_root_escaped(&it.argument, &mut self.container_escaped);
         }
@@ -439,11 +624,15 @@ impl<'a> Visit<'a> for MutationAndEscapeScan<'a> {
     }
 
     fn visit_static_member_expression(&mut self, me: &oxc_ast::ast::StaticMemberExpression<'a>) {
-        // Safe read-only property access `cfg.env` -> record `var` read timing, do NOT mark escaped!
-        if let Expression::Identifier(id) = unwrap_parens(&me.object) {
-            let name = id.name.as_str();
-            if self.candidates.contains(name) && !self.scope.is_shadowed(name) {
-                self.record_var_read(name);
+        // Record full static property chain `root.a.b` so we can verify during env construction
+        // that ONLY primitive leaves (never mutable nested objects/arrays like `NESTED.inner`) are read!
+        if let Some((root, path)) = extract_static_member_chain(me) {
+            if self.candidates.contains(root) && !self.scope.is_shadowed(root) {
+                self.record_var_read(root);
+                self.read_paths
+                    .entry(root.to_string())
+                    .or_default()
+                    .push(path.into_iter().map(str::to_string).collect());
                 return;
             }
         }
@@ -454,33 +643,69 @@ impl<'a> Visit<'a> for MutationAndEscapeScan<'a> {
         if !self.in_function && self.first_call_stmt_idx.is_none() {
             self.first_call_stmt_idx = Some(self.cur_stmt_idx);
         }
-        // Safe `ARR.includes(x)` (single non-spread arg): allow without marking ARR escaped
-        if let Expression::StaticMemberExpression(me) = unwrap_parens(&it.callee) {
-            if let Expression::Identifier(id) = unwrap_parens(&me.object) {
-                let name = id.name.as_str();
-                if self.candidates.contains(name) && !self.scope.is_shadowed(name) {
-                    if me.property.name.as_str() == "includes"
-                        && it.arguments.len() == 1
-                        && it.arguments[0].as_expression().is_some()
-                    {
-                        self.record_var_read(name);
-                        self.visit_argument(&it.arguments[0]);
+        match unwrap_parens(&it.callee) {
+            Expression::StaticMemberExpression(me) => {
+                if let Some((root, path)) = extract_member_root_and_path(&me.object) {
+                    if self.candidates.contains(root) && !self.scope.is_shadowed(root) {
+                        self.record_var_read(root);
+                        if me.property.name.as_str() == "includes"
+                            && it.arguments.len() == 1
+                            && it.arguments[0].as_expression().is_some()
+                        {
+                            self.includes_paths
+                                .entry(root.to_string())
+                                .or_default()
+                                .push(path.into_iter().map(str::to_string).collect());
+                            self.visit_argument(&it.arguments[0]);
+                            return;
+                        }
+                        // Any other method call on container or nested property (e.g. `obj.items.push(3)`) escapes!
+                        self.container_escaped.insert(root.to_string());
+                        for arg in &it.arguments {
+                            self.visit_argument(arg);
+                        }
                         return;
                     }
-                    // Any other method call on container (push, splice, etc.) escapes!
-                    self.container_escaped.insert(name.to_string());
+                } else {
+                    // Handles computed roots like `NESTED["items"].push(3)`
+                    mark_root_escaped(&me.object, &mut self.container_escaped);
                 }
             }
+            Expression::ComputedMemberExpression(me) => {
+                // Handles computed method calls like `NESTED.items["push"](3)`
+                mark_root_escaped(&me.object, &mut self.container_escaped);
+            }
+            _ => {}
         }
         walk::walk_call_expression(self, it);
     }
 
+    fn visit_new_expression(&mut self, it: &oxc_ast::ast::NewExpression<'a>) {
+        if !self.in_function && self.first_call_stmt_idx.is_none() {
+            self.first_call_stmt_idx = Some(self.cur_stmt_idx);
+        }
+        mark_root_escaped(&it.callee, &mut self.container_escaped);
+        walk::walk_new_expression(self, it);
+    }
+
+    fn visit_tagged_template_expression(
+        &mut self,
+        it: &oxc_ast::ast::TaggedTemplateExpression<'a>,
+    ) {
+        if !self.in_function && self.first_call_stmt_idx.is_none() {
+            self.first_call_stmt_idx = Some(self.cur_stmt_idx);
+        }
+        mark_root_escaped(&it.tag, &mut self.container_escaped);
+        walk::walk_tagged_template_expression(self, it);
+    }
+
     fn visit_spread_element(&mut self, it: &oxc_ast::ast::SpreadElement<'a>) {
-        // Object/array spread `{ ...BASE }` is read-only — record var read without escaping
+        // Object/array spread `{ ...BASE }` is read-only ONLY if BASE has no nested mutable objects/arrays!
         if let Expression::Identifier(id) = unwrap_parens(&it.argument) {
             let name = id.name.as_str();
             if self.candidates.contains(name) && !self.scope.is_shadowed(name) {
                 self.record_var_read(name);
+                self.spread_roots.insert(name.to_string());
                 return;
             }
         }
@@ -791,6 +1016,21 @@ impl<'a> Visit<'a> for Folder<'a> {
             push_stmt_local_names_filtered(s, &mut self.scope, &pred);
         }
         walk::walk_block_statement(self, block);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_switch_statement(&mut self, stmt: &oxc_ast::ast::SwitchStatement<'a>) {
+        self.visit_expression(&stmt.discriminant);
+        let mark = self.scope.mark();
+        let pred = |n: &str| self.env.contains_key(n);
+        for case in &stmt.cases {
+            for s in &case.consequent {
+                push_stmt_local_names_filtered(s, &mut self.scope, &pred);
+            }
+        }
+        for case in &stmt.cases {
+            self.visit_switch_case(case);
+        }
         self.scope.pop_to(mark);
     }
 
