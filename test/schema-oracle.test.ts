@@ -1568,4 +1568,56 @@ describe("@alloykit/schema differential oracle", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("Declaration-site z.compile(schema, { strict: true }) + branded identity .transform() strips zod 100% with zero new Function()", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "alloykit-zcompile-"));
+    try {
+      await writeFile(
+        join(dir, "schemas.ts"),
+        `
+        import { z } from "zod";
+        type BrandId = string & { readonly __brand: "BrandId" };
+        const ID_RE = /^[a-z0-9_-]+$/;
+        export const idSchema = z.compile(
+          z.object({ id: z.string().min(1).regex(ID_RE).transform((v): BrandId => v as BrandId) }),
+          { strict: true },
+        );
+        `,
+      );
+      await writeFile(
+        join(dir, "entry.ts"),
+        `
+        import { idSchema } from "./schemas";
+        export function parseId(x: unknown) {
+          return idSchema.safeParse(x);
+        }
+        export { idSchema };
+        `,
+      );
+      const cOut = join(dir, "compiled.mjs");
+      await esbuild.build({
+        entryPoints: [join(dir, "entry.ts")],
+        bundle: true,
+        format: "esm",
+        platform: "neutral",
+        mainFields: ["module", "main"],
+        target: "es2022",
+        outfile: cOut,
+        plugins: [makeSchemaEsbuildPlugin("error")],
+        nodePaths: NODE_PATHS,
+      });
+      const compiledCode = await Bun.file(cOut).text();
+      expect(compiledCode).not.toContain("ZodObject");
+      expect(compiledCode).not.toContain("new Function");
+      const mod = (await import(pathToFileURL(cOut).href + "?t=" + Date.now())) as {
+        parseId: (x: unknown) => { success: boolean; data?: unknown };
+        idSchema: { safeParse: (x: unknown) => { success: boolean; data?: unknown } };
+      };
+      expect(mod.parseId({ id: "user_1" })).toEqual({ success: true, data: { id: "user_1" } });
+      expect(mod.parseId({ id: "NO!" }).success).toBe(false);
+      expect(mod.idSchema.safeParse({ id: "abc-2" })).toEqual({ success: true, data: { id: "abc-2" } });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

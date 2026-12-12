@@ -948,4 +948,149 @@ export default {
     expect(inPlace.length).toBeLessThan(origBundle.length / 5);
     expect(inPlace).not.toContain("SmartRouter");
   });
+
+  test("Chained single-return Hono factories + sub-app .onError + nested .route('/') + regex params + z.compile + branded transform erase hono & zod 100%", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "alloyc-chained-hono-"));
+    tempDirs.push(dir);
+    await writeFile(
+      join(dir, "schemas.ts"),
+      `
+      import { z } from "zod";
+      type BrandId = string & { readonly __brand: "BrandId" };
+      const ID_RE = /^[a-z0-9_-]+$/;
+      export const idSchema = z.compile(
+        z.object({ id: z.string().min(1).regex(ID_RE).transform((v): BrandId => v as BrandId) }),
+        { strict: true },
+      );
+      export const qSchema = z.object({ tag: z.string().min(1) });
+      `,
+    );
+    await writeFile(
+      join(dir, "zval.ts"),
+      `
+      import { validator } from "hono/validator";
+      export const zValidator = (target: any, schema: any, hook?: any) =>
+        validator(target, async (value: any, c: any) => {
+          const result = await schema.safeParseAsync(value);
+          if (hook) {
+            const hr = await hook({ ...result, target }, c);
+            if (hr instanceof Response) return hr;
+          }
+          if (!result.success) return c.json({ success: false, error: result.error, data: value, target }, 400);
+          return result.data;
+        });
+      `,
+    );
+    await writeFile(
+      join(dir, "entry.ts"),
+      `
+      import { Hono } from "hono";
+      import { idSchema, qSchema } from "./schemas";
+      import { zValidator } from "./zval";
+
+      function withInstrumentation(_opts: { service: string }, handler: { fetch: (r: Request, e?: any, x?: any) => any }) {
+        return new Proxy(handler, {
+          get(target, prop, receiver) {
+            if (prop === "fetch") return (req: Request, env?: any, ctx?: any) => target.fetch(req, env, ctx);
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+      }
+
+      const subErrHandler = (err: Error, c: any) => c.json({ caughtBySub: err.message }, 418);
+      const mw1 = async (c: any, next: any) => { c.header("x-mw1", "1"); await next(); };
+      const authA = async (c: any, next: any) => { c.header("x-ver", "v1"); await next(); };
+      const authB = async (c: any, next: any) => { c.header("x-ver", "v2"); await next(); };
+
+      function createRoutesA() {
+        return new Hono()
+          .get("/items", zValidator("query", qSchema), (c) => c.json({ tag: c.req.valid("query").tag, ok: idSchema.safeParse({ id: "abc_1" }).success }))
+          .get("/boom", () => { throw new Error("sub-boom"); });
+      }
+      function createSubApp() {
+        return new Hono().onError(subErrHandler).use("/items", mw1).route("/", createRoutesA());
+      }
+      const createRawSubApp = () =>
+        new Hono().get("/:ns/:name{.+\\\\.ext}/:rest{.+}", (c) => c.json(c.req.param()));
+
+      function createApp() {
+        const app = new Hono();
+        const sub = createSubApp();
+        app.use("/v1/*", authA);
+        app.route("/v1", sub);
+        app.use("/v2/*", authB);
+        app.route("/v2", sub);
+        app.route("/raw", createRawSubApp());
+        return withInstrumentation({ service: "demo" }, app);
+      }
+
+      export { idSchema };
+      export default createApp();
+      `,
+    );
+
+    const bundlePath = join(dir, "chained.mjs");
+    await esbuild.build({
+      entryPoints: [join(dir, "entry.ts")],
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      mainFields: ["module", "main"],
+      target: "es2022",
+      minify: true,
+      sourcemap: true,
+      outfile: bundlePath,
+      nodePaths: [resolve(REPO_ROOT, "node_modules")],
+    });
+    const origCode = await readFile(bundlePath, "utf8");
+    const origMap = await readFile(`${bundlePath}.map`, "utf8");
+
+    const res = await compileBundle(origCode, {
+      filePath: bundlePath,
+      sourceMap: origMap,
+      target: "cloudflare-workerd-v8",
+      minify: true,
+    });
+    expect(res.stats.honoAppsCompiled).toBe(1);
+    expect(res.stats.schemasCompiled).toBe(2);
+    expect(res.stats.erasedPackages).toContain("hono");
+    expect(res.stats.erasedPackages).toContain("zod");
+    expect(res.code).not.toContain("SmartRouter");
+    expect(res.code).not.toContain("ZodObject");
+
+    const optPath = join(dir, "chained.opt.mjs");
+    await writeFile(optPath, res.code);
+    const [natMod, optMod] = (await Promise.all([
+      import(pathToFileURL(bundlePath).href + "?t=" + Date.now()),
+      import(pathToFileURL(optPath).href + "?t=" + Date.now()),
+    ])) as Array<{
+      default: { fetch: (r: Request) => Promise<Response> | Response };
+      idSchema: { safeParse: (v: unknown) => { success: boolean; data?: unknown } };
+    }>;
+
+    // Verify exported z.compile(branded) schema works identically
+    expect(optMod!.idSchema.safeParse({ id: "abc_1" })).toEqual({ success: true, data: { id: "abc_1" } });
+    expect(optMod!.idSchema.safeParse({ id: "BAD!" }).success).toBe(false);
+
+    // Verify multi-mount /v1 + /v2, sub-app .onError, and regex params with slashes
+    for (const path of [
+      "/v1/items?tag=alpha",
+      "/v2/items?tag=beta",
+      "/v1/boom",
+      "/v2/boom",
+      "/raw/acme/archive.ext/dir/sub/file.bin",
+    ]) {
+      const nr = await natMod!.default.fetch(new Request(`http://localhost${path}`));
+      const or = await optMod!.default.fetch(new Request(`http://localhost${path}`));
+      expect(or.status).toBe(nr.status);
+      expect(or.headers.get("x-ver")).toBe(nr.headers.get("x-ver"));
+      expect(or.headers.get("x-mw1")).toBe(nr.headers.get("x-mw1"));
+      expect(await or.text()).toBe(await nr.text());
+    }
+    const badRes = await optMod!.default.fetch(new Request("http://localhost/v1/items?tag="));
+    expect(badRes.status).toBe(400);
+    const badBody = (await badRes.json()) as { success: boolean; target: string };
+    expect(badBody.success).toBe(false);
+    expect(badBody.target).toBe("query");
+  });
 });

@@ -237,6 +237,36 @@ export function fingerprintBundle(
     source.includes("ArkErrors");
 
   if (hasSchemaMethodLib) {
+    // Also detect top-level variables initialized via Zod v4 `z.compile(S, opts?)` / `compile(S, opts?)`
+    // (eliminates eager `new Function()` JIT startup compile even when exported with zero local `.parse()` sites!)
+    const zodCompileFns = new Set<string>();
+    for (const [name, node] of allDecls) {
+      const loc = provenance?.lookupOffset(node.getStart(sf));
+      if (loc && loc.pkg === "zod" && (loc.name === "compile" || loc.origIdentAtPos === "compile")) {
+        zodCompileFns.add(name);
+        continue;
+      }
+      const text = source.slice(node.getStart(sf), node.getEnd());
+      if (text.includes("._zod.bag.validator") && text.includes(".strict")) {
+        zodCompileFns.add(name);
+      }
+    }
+    for (const [name, info] of declInits) {
+      let init = info.init;
+      while (ts.isParenthesizedExpression(init)) init = init.expression;
+      if (ts.isCallExpression(init) && (init.arguments.length === 1 || init.arguments.length === 2)) {
+        const isDirectCompile = ts.isIdentifier(init.expression) && zodCompileFns.has(init.expression.text);
+        const isMemberCompile =
+          ts.isPropertyAccessExpression(init.expression) && init.expression.name.text === "compile";
+        if (isDirectCompile || isMemberCompile) {
+          const pkg = provenance?.pkgAt(info.decl.name.getStart(sf));
+          if (!pkg || pkg === "<user>" || pkg === "<unmapped>") {
+            schemaMethodVars.add(name);
+          }
+        }
+      }
+    }
+
     const scanSchemaCalls = (n: ts.Node): void => {
       if (
         ts.isCallExpression(n) &&

@@ -33,6 +33,7 @@ const RUNTIME_EXPORT_NAME: Record<keyof HonoRuntimeRefs, string> = {
   makeApp: "_makeApp",
   validate: "_validate",
   runChain: "_runChain",
+  wrapSubErr: "_wrapSubErr",
 };
 
 function makeRuntimeRefMap(prefix: string): HonoRuntimeRefs {
@@ -54,6 +55,7 @@ function makeRuntimeRefMap(prefix: string): HonoRuntimeRefs {
     makeApp: `${prefix}_makeApp`,
     validate: `${prefix}_validate`,
     runChain: `${prefix}_runChain`,
+    wrapSubErr: `${prefix}_wrapSubErr`,
   };
 }
 
@@ -222,10 +224,15 @@ export function compileBundledHono(
       parentRegSpans.push({ start: rs.getStart(sf), end: rs.getEnd(), appId: app.id });
     }
   }
-  const subAppCandidates = new Map<string, typeof accepted[number]>();
+  const subAppCandidates = new Map<string, Array<typeof accepted[number]>>();
   for (const app of accepted) {
-    if (app.isSubAppOnly && app.isTopLevel) {
-      subAppCandidates.set(app.ir.varName, app);
+    if (app.isSubAppOnly) {
+      let arr = subAppCandidates.get(app.ir.varName);
+      if (!arr) {
+        arr = [];
+        subAppCandidates.set(app.ir.varName, arr);
+      }
+      arr.push(app);
     }
   }
   const externalRefSubApps = new Set<string>();
@@ -234,19 +241,27 @@ export function compileBundledHono(
       if (ts.isTypeNode(n)) return;
       if (ts.isIdentifier(n) && subAppCandidates.has(n.text) && isValueIdentifierReference(n)) {
         const name = n.text;
-        const app = subAppCandidates.get(name)!;
         const pos = n.getStart(sf);
-        const insideOwnDecl = pos >= app.declStmt.getStart(sf) && pos <= app.declStmt.getEnd();
-        const insideCompiledReg = parentRegSpans.some((r) => pos >= r.start && pos <= r.end);
-        if (!insideOwnDecl && !insideCompiledReg) {
-          externalRefSubApps.add(name);
+        for (const app of subAppCandidates.get(name)!) {
+          const scopeNode = app.isTopLevel ? sf : (app.declStmt.parent ?? sf);
+          if (pos < scopeNode.getStart(sf) || pos > scopeNode.getEnd()) continue;
+          const insideOwnDecl = pos >= app.declStmt.getStart(sf) && pos <= app.declStmt.getEnd();
+          const insideCompiledReg = parentRegSpans.some((r) => pos >= r.start && pos <= r.end);
+          if (!insideOwnDecl && !insideCompiledReg) {
+            externalRefSubApps.add(app.id);
+          }
         }
         return;
       }
       if (ts.isExportDeclaration(n) && n.exportClause && ts.isNamedExports(n.exportClause)) {
         for (const el of n.exportClause.elements) {
           const orig = (el.propertyName ?? el.name).text;
-          if (subAppCandidates.has(orig)) externalRefSubApps.add(orig);
+          const appsForName = subAppCandidates.get(orig);
+          if (appsForName) {
+            for (const a of appsForName) {
+              if (a.isTopLevel) externalRefSubApps.add(a.id);
+            }
+          }
         }
         return;
       }
@@ -261,7 +276,7 @@ export function compileBundledHono(
   let compiledApps = 0;
 
   for (const app of accepted) {
-    if (app.isSubAppOnly && app.isTopLevel && !externalRefSubApps.has(app.ir.varName)) {
+    if (app.isSubAppOnly && !externalRefSubApps.has(app.id)) {
       // Sub-router was fully inlined into its compiled parent app and has zero other uses:
       // erase its initializer and registration statements directly (no dead duplicate `_makeApp`).
       edits.push({

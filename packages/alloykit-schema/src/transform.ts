@@ -126,6 +126,7 @@ interface CandidateCallSite {
   readonly argExpr: ts.Expression | null;
   readonly kind:
     | "macro_compile"
+    | "zod_compile"
     | "macro_json"
     | "macro_stringify"
     | "auto"
@@ -922,6 +923,7 @@ function collectCallSites(
   const zodSeeds = new Set<string>();
   const zodNamespaces = new Set<string>();
   const zodToJsonSchemaNamed = new Set<string>();
+  const zodCompileNamed = new Set<string>();
   const valibotNamespaces = new Set<string>();
   const valibotNamedFns = new Map<string, "parse" | "safeParse" | "is">();
   const valibotSeeds = new Set<string>();
@@ -947,6 +949,8 @@ function collectCallSites(
         zodNamespaces.add(imp.localName);
       } else if (imp.importedName === "toJSONSchema") {
         zodToJsonSchemaNamed.add(imp.localName);
+      } else if (imp.importedName === "compile") {
+        zodCompileNamed.add(imp.localName);
       }
     } else if (VALIBOT_SPECIFIERS.has(imp.moduleSpecifier)) {
       valibotSeeds.add(imp.localName);
@@ -991,6 +995,7 @@ function collectCallSites(
   const execStopNames = new Set<string>([
     ...macroMap.keys(),
     ...zodToJsonSchemaNamed,
+    ...zodCompileNamed,
     ...jsonSchemaNamedFns,
     ...sValidatorFns,
     ...zValidatorFns,
@@ -1104,6 +1109,28 @@ function collectCallSites(
             return;
           }
 
+          // 2b2. Named Zod v4 compile(schema, opts?) -> AOT zero-eval parser at declaration site
+          if (
+            !node.questionDotToken &&
+            (node.arguments.length === 1 || node.arguments.length === 2) &&
+            zodCompileNamed.has(node.expression.text) &&
+            !referencesAnyShadowedIdentifier(node.arguments[0]!, shadowed)
+          ) {
+            const schemaExpr = node.arguments[0]!;
+            sites.push({
+              callNode: node,
+              schemaExpr,
+              argExpr: null,
+              kind: "zod_compile",
+              autoStyle: "zod",
+              requireFrontend: "zod",
+              extractVariant: "default",
+              label: `zod.compile(${node.expression.text})`,
+            });
+            skipSubtree.add(schemaExpr);
+            return;
+          }
+
           // 2c. Hono validator bridges: sValidator("json", S, ...) and zValidator("json", S, ...)
           if (
             !node.questionDotToken &&
@@ -1185,6 +1212,32 @@ function collectCallSites(
               extractVariant: "default",
               label: `jsonSchema:${recv.text}.${method}`,
             });
+            return;
+          }
+
+          // 4a2. Zod v4 declaration-site z.compile(schema, opts?) -> zero-eval AOT parser (eliminates runtime `new Function()`)
+          if (
+            !node.questionDotToken &&
+            !node.expression.questionDotToken &&
+            ts.isIdentifier(recv) &&
+            !shadowed.has(recv.text) &&
+            (node.arguments.length === 1 || node.arguments.length === 2) &&
+            zodNamespaces.has(recv.text) &&
+            method === "compile" &&
+            !referencesAnyShadowedIdentifier(node.arguments[0]!, shadowed)
+          ) {
+            const schemaExpr = node.arguments[0]!;
+            sites.push({
+              callNode: node,
+              schemaExpr,
+              argExpr: null,
+              kind: "zod_compile",
+              autoStyle: "zod",
+              requireFrontend: "zod",
+              extractVariant: "default",
+              label: `zod.compile:${recv.text}.compile`,
+            });
+            skipSubtree.add(schemaExpr);
             return;
           }
 
@@ -1641,10 +1694,12 @@ export async function transformSchemaSource(
       continue;
     }
 
-    const isAutoLike = site.kind === "auto" || site.kind === "schema_arg";
+    const isAutoLike = site.kind === "auto" || site.kind === "schema_arg" || site.kind === "zod_compile";
     const styleKey: string =
-      site.kind === "auto" || site.kind === "schema_arg" ? (site.autoStyle ?? "auto_fe") : "alloy";
-    const cacheKey = `${site.kind === "schema_arg" ? "auto" : site.kind}\0${styleKey}\0${site.extractVariant}\0${schemaSrc}`;
+      site.kind === "auto" || site.kind === "schema_arg" || site.kind === "zod_compile"
+        ? (site.autoStyle ?? "auto_fe")
+        : "alloy";
+    const cacheKey = `${site.kind === "schema_arg" || site.kind === "zod_compile" ? "auto" : site.kind}\0${styleKey}\0${site.extractVariant}\0${schemaSrc}`;
 
     let parserVar = compiledCache.get(cacheKey);
     if (parserVar === undefined) {
@@ -1668,7 +1723,7 @@ export async function transformSchemaSource(
           );
         }
         const resolvedStyle: ParserResultStyle =
-          site.kind === "schema_arg"
+          site.kind === "schema_arg" || site.kind === "zod_compile"
             ? (site.autoStyle ?? frontend)
             : site.kind === "auto"
               ? (site.autoStyle ?? "alloy")

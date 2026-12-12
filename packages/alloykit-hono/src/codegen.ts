@@ -25,6 +25,7 @@ export interface HonoRuntimeRefs {
   readonly makeApp: string;
   readonly validate: string;
   readonly runChain: string;
+  readonly wrapSubErr: string;
 }
 
 export interface EmitHonoResult {
@@ -113,10 +114,9 @@ function emitPathMatcher(
       paramVars.set(seg.name, pVar);
       const nextSlashCheck = `${pathVar}.indexOf("/", ${startOff}) === -1 && ${pathVar}.length > ${startOff}`;
       if (seg.regex) {
-        const re = `/^(?:${seg.regex})$/`;
-        const regexSlashCheck = `${pathVar}.indexOf("/", ${startOff}) === -1 && ${pathVar}.length >= ${startOff}`;
+        const re = `/^(?:${seg.regex.replace(/\//g, "\\/")})$/`;
         return {
-          cond: `${pathVar}.startsWith(${JSON.stringify(leadingStatic + "/")}) && ${regexSlashCheck} && ${re}.test(${pathVar}.slice(${startOff}))`,
+          cond: `${pathVar}.startsWith(${JSON.stringify(leadingStatic + "/")}) && ${re}.test(${pathVar}.slice(${startOff}))`,
           setup: `const ${pVar} = ${decFn}(${pathVar}.slice(${startOff}));`,
           paramVars,
         };

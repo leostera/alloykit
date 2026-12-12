@@ -44,6 +44,7 @@ const RUNTIME_REF_MAP: HonoRuntimeRefs = {
   makeApp: "__ak_h_makeApp",
   validate: "__ak_h_validate",
   runChain: "__ak_h_runChain",
+  wrapSubErr: "__ak_h_wrapSubErr",
 };
 
 const RUNTIME_EXPORT_NAME: Record<keyof HonoRuntimeRefs, string> = {
@@ -64,6 +65,7 @@ const RUNTIME_EXPORT_NAME: Record<keyof HonoRuntimeRefs, string> = {
   makeApp: "_makeApp",
   validate: "_validate",
   runChain: "_runChain",
+  wrapSubErr: "_wrapSubErr",
 };
 
 export function transformHonoSource(

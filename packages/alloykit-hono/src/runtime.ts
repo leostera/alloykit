@@ -838,6 +838,30 @@ export function _runChain(
   return finalize();
 }
 
+/**
+ * Wrap a mounted sub-app handler with its sub-app-scoped `onError(errHandler)`
+ * matching Hono v5 `hono-base.ts` `.route()` error-boundary semantics.
+ */
+export function _wrapSubErr(
+  errHandler: (err: Error, c: _HonoCtx) => unknown,
+  handler: (c: _HonoCtx, next: () => Promise<void>) => unknown,
+): (c: _HonoCtx, next: () => Promise<void>) => unknown {
+  return (c: _HonoCtx, next: () => Promise<void>) => {
+    const onErr = (err: unknown): unknown => {
+      const errObj = _toError(err);
+      c.error = errObj;
+      return errHandler(errObj, c);
+    };
+    let out: unknown;
+    try {
+      out = handler(c, next);
+    } catch (err) {
+      return onErr(err);
+    }
+    return _isThenable(out) ? (out as Promise<unknown>).then(undefined, onErr) : out;
+  };
+}
+
 export function _makeApp(
   fetchFn: (req: Request, env?: unknown, executionCtx?: unknown) => Response | Promise<Response>,
 ): CompiledHonoApp {
