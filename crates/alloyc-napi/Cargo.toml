@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 alloyc-adapter = { path = "../alloyc-adapter" }
+alloyc-adapter-drizzle = { path = "../alloyc-adapter-drizzle" }
 alloyc-adapter-hono = { path = "../alloyc-adapter-hono" }
 alloyc-adapter-schema = { path = "../alloyc-adapter-schema" }
 alloyc-adapter-trpc = { path = "../alloyc-adapter-trpc" }

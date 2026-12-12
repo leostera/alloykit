@@ -2,6 +2,7 @@ mod diagnostics_fmt;
 mod directory;
 
 use alloyc_adapter::BundleAdapter;
+use alloyc_adapter_drizzle::DrizzleAdapter;
 use alloyc_adapter_hono::HonoAdapter;
 use alloyc_adapter_schema::SchemaAdapter;
 use alloyc_adapter_trpc::TrpcAdapter;
@@ -163,7 +164,8 @@ fn run_single_file(cli: &Cli, input_path: &Path, out_path: Option<&Path>) -> Res
     let schema = SchemaAdapter;
     let hono = HonoAdapter;
     let trpc = TrpcAdapter;
-    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &trpc];
+    let drizzle = DrizzleAdapter;
+    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &trpc, &drizzle];
     let file_str = input_path.to_string_lossy();
 
     let res = compile_bundle(

@@ -45,6 +45,7 @@ export const RUST_PORTED_ADAPTERS: ReadonlySet<OracleAdapter> = new Set<OracleAd
   "zod",
   "valibot",
   "trpc",
+  "drizzle",
 ]);
 
 /**
