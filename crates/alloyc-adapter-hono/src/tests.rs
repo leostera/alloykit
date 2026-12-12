@@ -259,3 +259,144 @@ fn hono_openapi_describe_route_elides_pure_metadata_and_bails_on_generate_specs(
         .iter()
         .any(|d| d.kind == DiagnosticKind::Fallback));
 }
+
+#[test]
+fn p0_uncompiled_parent_route_sub_with_hono_openapi_describe_route_and_validator() {
+    // Exact regression for workflows bench P0:
+    // Leaf `sub = new Hono()` with hono-openapi `describeRoute(...)` + `validator(...)`
+    // mounted into uncompiled parent `app.route("/sub", sub)` (parent escapes into
+    // `openAPIRouteHandler(app)` which reads `app.routes`).
+    // `sub` MUST NOT be compiled to `{ fetch }` (which has no `.routes` and crashes at boot
+    // with `TypeError: Cannot read properties of undefined (reading 'routes')`), and `hono`
+    // MUST NOT be erased!
+    let openapi_preamble = r#"
+        function honoValidator(target, fn) {
+          return async (c, next) => {
+            const val = await fn(undefined, c);
+            if (val instanceof Response) return val;
+            c.req.addValidatedData(target, val);
+            await next();
+          };
+        }
+        function validator(target, schema) {
+          const mw = honoValidator(target, async (_v, c) => schema.parse(await c.req.json()));
+          mw[Symbol.for("uniqueSymbol")] = { target, schema };
+          return mw;
+        }
+        function describeRoute(specs) {
+          const mw = async (c, next) => {
+            if (specs?.validateResponse) { await next(); return; }
+            await next();
+          };
+          mw[Symbol.for("uniqueSymbol")] = specs;
+          return mw;
+        }
+        function openAPIRouteHandler(app) {
+          return (c) => c.json({ routes: app.routes.length });
+        }
+        const ItemSchema = { parse: (v) => v };
+    "#;
+
+    // Case 1: Statement `app.route("/sub", sub)` + `openAPIRouteHandler(app)`
+    let (out1, res1) = run_adapter(&format!(
+        r#"{openapi_preamble}
+        const sub = new Hono();
+        sub.post(
+          "/items",
+          describeRoute({{ description: "Create item" }}),
+          validator("json", ItemSchema),
+          (c) => c.json(c.req.valid("json"))
+        );
+
+        const app = new Hono();
+        app.route("/sub", sub);
+        app.get("/openapi.json", openAPIRouteHandler(app));
+        export default app;
+        "#
+    ));
+    assert_eq!(res1.compiled_sites, 0);
+    assert!(out1.contains("const sub = new Hono()"));
+    assert!(out1.contains("const app = new Hono()"));
+    assert!(out1.contains(r#"app.route("/sub", sub)"#));
+    assert!(res1.erased_packages.is_empty());
+    assert!(res1.erasure_init_markers.is_empty());
+    assert!(res1.erasure_decl_markers.is_empty());
+    assert_eq!(
+        res1.diagnostics
+            .iter()
+            .filter(|d| d.kind == DiagnosticKind::Fallback && d.code == "hono.app.fallback")
+            .count(),
+        2
+    );
+
+    // Case 2: Chained `const app = new Hono().route("/sub", sub)` + `openAPIRouteHandler(app)`
+    let (out2, res2) = run_adapter(&format!(
+        r#"{openapi_preamble}
+        const sub = new Hono().post(
+          "/items",
+          describeRoute({{ description: "Create item" }}),
+          validator("json", ItemSchema),
+          (c) => c.json(c.req.valid("json"))
+        );
+        const app = new Hono().route("/sub", sub);
+        app.get("/openapi.json", openAPIRouteHandler(app));
+        export default app;
+        "#
+    ));
+    assert_eq!(res2.compiled_sites, 0);
+    assert!(out2.contains("const sub = new Hono()"));
+    assert!(out2.contains(r#"const app = new Hono().route("/sub", sub)"#));
+    assert!(res2.erased_packages.is_empty());
+
+    // Case 3: Partial bundle — an independent `health` app compiles while `app` + `sub` stay real Hono.
+    // `sub` MUST remain a real `new Hono()`, and `hono` MUST NOT be erased!
+    let (out3, res3) = run_adapter(&format!(
+        r#"{openapi_preamble}
+        const health = new Hono();
+        health.get("/health", (c) => c.text("ok"));
+
+        const sub = new Hono();
+        sub.post(
+          "/items",
+          describeRoute({{ description: "Create item" }}),
+          validator("json", ItemSchema),
+          (c) => c.json(c.req.valid("json"))
+        );
+
+        const app = new Hono();
+        app.route("/sub", sub);
+        app.get("/openapi.json", openAPIRouteHandler(app));
+
+        export default {{
+          fetch(req) {{
+            return req.url.endsWith("/health") ? health.fetch(req) : app.fetch(req);
+          }}
+        }};
+        "#
+    ));
+    assert_eq!(res3.compiled_sites, 1);
+    assert!(out3.contains("const sub = new Hono()"));
+    assert!(out3.contains("const app = new Hono()"));
+    assert!(!res3.erased_packages.contains("hono"));
+    assert!(res3.erasure_init_markers.is_empty());
+    assert!(res3.erasure_decl_markers.is_empty());
+    assert!(res3
+        .diagnostics
+        .iter()
+        .any(|d| d.kind == DiagnosticKind::Warning && d.code == "hono.partial.no_erasure"));
+}
+
+#[test]
+fn p0_chained_inline_route_mount_compiles_when_parent_is_clean() {
+    let (out, res) = run_adapter(
+        r#"
+        const leaf = new Hono().get("/ping", (c) => c.text("pong"));
+        const app = new Hono().route("/sub", leaf);
+        export default app;
+        "#,
+    );
+    assert_eq!(res.compiled_sites, 1);
+    assert!(res.erased_packages.contains("hono"));
+    assert!(out.contains("/sub/ping"));
+    assert!(out.contains("void 0"));
+}

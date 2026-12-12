@@ -1185,6 +1185,7 @@ struct CallApplyTarget {
     not_found: Option<String>,
     used_runtime: BTreeSet<&'static str>,
     mounted_subs: Vec<String>,
+    mounted_arg_spans: Vec<(usize, usize)>,
     elided_openapi: bool,
     final_prefix: String,
 }
@@ -1361,6 +1362,9 @@ fn apply_hono_calls<'a>(
                 let sname = sub_id.name.as_str();
                 if let Some(sub) = env.known_sub_apps.get(sname) {
                     target.mounted_subs.push(sname.to_string());
+                    target
+                        .mounted_arg_spans
+                        .push((sub_id.span.start as usize, sub_id.span.end as usize));
                     mount_sub_routes(
                         &joined_prefix,
                         &sub.routes,
@@ -1683,6 +1687,7 @@ fn extract_factory_sub_apps<'a>(
                 not_found: None,
                 used_runtime: BTreeSet::new(),
                 mounted_subs: Vec::new(),
+                mounted_arg_spans: Vec::new(),
                 elided_openapi: false,
                 final_prefix: String::new(),
             };
@@ -1976,6 +1981,9 @@ struct AppState {
     reg_stmt_indices: FxHashSet<usize>,
     /// Exact byte spans of the root `app` receiver identifiers in `app.get(...)` registration statements.
     reg_receiver_spans: FxHashSet<(usize, usize)>,
+    /// Exact byte spans of `sub` identifier arguments mounted via `app.route(prefix, sub)`.
+    /// Only allowed in `EscapeChecker` while THIS parent `app` remains compilable!
+    mounted_arg_spans: Vec<(usize, usize)>,
     mounted_subs: Vec<String>,
     used_runtime: BTreeSet<&'static str>,
     fallback_reason: Option<String>,
@@ -2077,6 +2085,7 @@ fn pass1_collect_scope<'a>(
                                             reg_spans: Vec::new(),
                                             reg_stmt_indices: FxHashSet::default(),
                                             reg_receiver_spans: FxHashSet::default(),
+                                            mounted_arg_spans: Vec::new(),
                                             mounted_subs: Vec::new(),
                                             used_runtime: fac.used_runtime.clone(),
                                             fallback_reason: None,
@@ -2110,6 +2119,7 @@ fn pass1_collect_scope<'a>(
                             not_found: None,
                             used_runtime: BTreeSet::new(),
                             mounted_subs: Vec::new(),
+                            mounted_arg_spans: Vec::new(),
                             elided_openapi: false,
                             final_prefix: String::new(),
                         };
@@ -2135,6 +2145,7 @@ fn pass1_collect_scope<'a>(
                                 reg_spans: Vec::new(),
                                 reg_stmt_indices: FxHashSet::default(),
                                 reg_receiver_spans: FxHashSet::default(),
+                                mounted_arg_spans: target.mounted_arg_spans,
                                 mounted_subs: target.mounted_subs,
                                 used_runtime: target.used_runtime,
                                 fallback_reason,
@@ -2163,6 +2174,15 @@ fn pass1_collect_scope<'a>(
                 && let Expression::Identifier(root_id) = cur {
                     let root_name = root_id.name.as_str();
                     if apps.get(root_name).is_some_and(AppState::is_supported) {
+                        if apps.get(root_name).is_some_and(|a| a.is_factory_alias) {
+                            if let Some(app) = apps.get_mut(root_name) {
+                                app.fallback_reason = Some(
+                                    "mutated factory sub-app alias cannot be compiled standalone"
+                                        .to_string(),
+                                );
+                            }
+                            continue;
+                        }
                         let sub_snapshot = build_sub_snapshot(&apps, Some(root_name));
                         let apply_env = CallApplyEnv {
                             source,
@@ -2186,6 +2206,7 @@ fn pass1_collect_scope<'a>(
                             not_found: app.not_found_handler.take(),
                             used_runtime: std::mem::take(&mut app.used_runtime),
                             mounted_subs: std::mem::take(&mut app.mounted_subs),
+                            mounted_arg_spans: std::mem::take(&mut app.mounted_arg_spans),
                             elided_openapi: app.elided_openapi,
                             final_prefix: base_prefix.clone(),
                         };
@@ -2195,6 +2216,7 @@ fn pass1_collect_scope<'a>(
                         app.not_found_handler = target.not_found;
                         app.used_runtime = target.used_runtime;
                         app.mounted_subs = target.mounted_subs;
+                        app.mounted_arg_spans = target.mounted_arg_spans;
                         app.elided_openapi = target.elided_openapi;
                         match res {
                             Ok(()) => {
@@ -2282,17 +2304,27 @@ fn run_fixpoint_escape_check(
         if active_app_names.is_empty() {
             break;
         }
-        let active_receiver_spans: FxHashSet<(usize, usize)> = apps
+        let active_allowed_spans: FxHashSet<(usize, usize)> = apps
             .values()
             .filter(|a| a.is_supported())
-            .flat_map(|a| a.reg_receiver_spans.iter().copied())
+            .flat_map(|a| {
+                let mounts = if !a.is_factory_alias && !a.routes.is_empty() {
+                    a.mounted_arg_spans.as_slice()
+                } else {
+                    &[]
+                };
+                a.reg_receiver_spans
+                    .iter()
+                    .copied()
+                    .chain(mounts.iter().copied())
+            })
             .collect();
         non_route_refs.clear();
 
         for (stmt_idx, stmt) in stmts.iter().enumerate() {
             let mut checker = EscapeChecker {
                 active_app_names: &active_app_names,
-                active_receiver_spans: &active_receiver_spans,
+                active_allowed_spans: &active_allowed_spans,
                 fetch_wrappers,
                 export_default_aliases,
                 allow_direct_return,
@@ -2300,7 +2332,6 @@ fn run_fixpoint_escape_check(
                 scope: ScopeStack::new(),
                 escaped: FxHashSet::default(),
                 safe_fetch_used: FxHashSet::default(),
-                inside_parent_route_arg: false,
             };
             checker.visit_statement(stmt);
             for esc_name in checker.escaped {
@@ -3141,7 +3172,7 @@ fn is_safe_wrapper_callee(callee: &Expression<'_>, fetch_wrappers: &FxHashSet<St
 
 struct EscapeChecker<'a> {
     active_app_names: &'a FxHashSet<String>,
-    active_receiver_spans: &'a FxHashSet<(usize, usize)>,
+    active_allowed_spans: &'a FxHashSet<(usize, usize)>,
     fetch_wrappers: &'a FxHashSet<String>,
     export_default_aliases: &'a FxHashSet<String>,
     allow_direct_return: bool,
@@ -3149,7 +3180,6 @@ struct EscapeChecker<'a> {
     scope: ScopeStack<'a>,
     escaped: FxHashSet<String>,
     safe_fetch_used: FxHashSet<String>,
-    inside_parent_route_arg: bool,
 }
 
 pub(crate) fn push_binding_names_filtered<'a, F: Fn(&str) -> bool>(
@@ -3354,22 +3384,11 @@ impl<'a> Visit<'a> for EscapeChecker<'a> {
             return;
         }
 
-        // Safe `parentApp.route("/prefix", subApp)` mount — ONLY when `parentApp` is STILL compilable!
-        if let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
-            && me.property.name.as_str() == "route" && call.arguments.len() == 2
-                && let Expression::Identifier(pid) = unwrap_parens(&me.object)
-                    && self.active_app_names.contains(pid.name.as_str())
-                        && !self.scope.is_shadowed(pid.name.as_str())
-                    {
-                        self.visit_expression(&me.object);
-                        self.visit_argument(&call.arguments[0]);
-                        let prev = self.inside_parent_route_arg;
-                        self.inside_parent_route_arg = true;
-                        self.visit_argument(&call.arguments[1]);
-                        self.inside_parent_route_arg = prev;
-                        return;
-                    }
-
+        // Note: `parent.route("/prefix", sub)` is handled via exact `active_allowed_spans`
+        // (containing `parent.mounted_arg_spans` ONLY while `parent` remains compilable).
+        // If `parent` bails for ANY reason, its `mounted_arg_spans` are dropped on the next
+        // fixpoint iteration, immediately propagating bailout to `sub` (and transitively to
+        // any grandchild mounted into `sub`).
         walk::walk_call_expression(self, call);
     }
 
@@ -3390,10 +3409,9 @@ impl<'a> Visit<'a> for EscapeChecker<'a> {
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
         let name = it.name.as_str();
         if self.active_app_names.contains(name) && !self.scope.is_shadowed(name) {
-            if self.inside_parent_route_arg
-                || self
-                    .active_receiver_spans
-                    .contains(&(it.span.start as usize, it.span.end as usize))
+            if self
+                .active_allowed_spans
+                .contains(&(it.span.start as usize, it.span.end as usize))
             {
                 return;
             }
