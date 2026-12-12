@@ -343,7 +343,17 @@ impl<'a> Visit<'a> for BindingEscapeVisitor<'a> {
         walk::walk_unary_expression(self, expr);
     }
 
+    fn visit_with_statement(&mut self, stmt: &oxc_ast::ast::WithStatement<'a>) {
+        self.report.escaped = true;
+        walk::walk_with_statement(self, stmt);
+    }
+
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if let Expression::Identifier(id) = unwrap_parens(&call.callee)
+            && id.name.as_str() == "eval"
+        {
+            self.report.escaped = true;
+        }
         match unwrap_parens(&call.callee) {
             Expression::StaticMemberExpression(s) if self.is_target_ident(&s.object).is_some() => {
                 self.note_closure_use();

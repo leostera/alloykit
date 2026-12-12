@@ -1,10 +1,14 @@
 use alloyc_air::{TargetProfile, GENERIC_ES_ANY};
-use alloyc_mir::{pick_safe_prefix, push_binding_names_filtered, unwrap_parens, ScopeStack, TextEdit};
+use alloyc_mir::{
+    analyze_binding_in_stmts, pick_safe_prefix, push_binding_names_filtered, unwrap_parens,
+    AccessKey, EscapeOptions, ScopeStack, TextEdit,
+};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     ArrowFunctionExpression, BindingPattern, CallExpression, Declaration, Expression,
     ForStatementInit, ForStatementLeft, Function, NewExpression, ObjectExpression,
-    ObjectPropertyKind, Program, PropertyKey, Statement, TryStatement,
+    ObjectPropertyKind, Program, PropertyKey, Statement, TryStatement, UnaryOperator,
+    VariableDeclarationKind,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_regular_expression::{ConstructorParser, Options as RegexOptions};
@@ -54,7 +58,9 @@ pub fn run_licm_pass_for_target(
     // Fast-path O(1) bailout when none of the hoistable constructors / Web JSG triggers exist.
     let has_base_trigger = source.contains("TextEncoder")
         || source.contains("RegExp")
-        || source.contains("Intl");
+        || source.contains("Intl")
+        || source.contains("Set")
+        || source.contains("Map");
     let has_web_trigger = enable_web_jsg
         && (source.contains("TextDecoder")
             || source.contains("Response")
@@ -226,6 +232,8 @@ fn is_licm_tracked_global(name: &str) -> bool {
             | "TextDecoder"
             | "RegExp"
             | "Intl"
+            | "Set"
+            | "Map"
             | "Response"
             | "Headers"
             | "URL"
@@ -853,6 +861,67 @@ fn is_valid_http_status(expr: &Expression<'_>) -> bool {
     v.is_finite() && v.fract() == 0.0 && (200.0..=599.0).contains(&v)
 }
 
+fn is_const_prim_literal(expr: &Expression<'_>, scope: &ScopeStack<'_>) -> bool {
+    match unwrap_parens(expr) {
+        Expression::StringLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_) => true,
+        Expression::NumericLiteral(n) => n.value.is_finite(),
+        Expression::Identifier(id) => {
+            id.name.as_str() == "undefined" && !scope.is_shadowed("undefined")
+        }
+        Expression::UnaryExpression(u) => {
+            matches!(
+                u.operator,
+                UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus
+            ) && matches!(
+                unwrap_parens(&u.argument),
+                Expression::NumericLiteral(n) if n.value.is_finite()
+            )
+        }
+        _ => false,
+    }
+}
+
+fn is_valid_const_set_ctor(ne: &NewExpression<'_>, scope: &ScopeStack<'_>) -> bool {
+    if ne.arguments.len() != 1 {
+        return false;
+    }
+    let Some(Expression::ArrayExpression(arr)) = ne.arguments[0].as_expression().map(unwrap_parens)
+    else {
+        return false;
+    };
+    !arr.elements.is_empty()
+        && arr
+            .elements
+            .iter()
+            .all(|el| el.as_expression().is_some_and(|e| is_const_prim_literal(e, scope)))
+}
+
+fn is_valid_const_map_ctor(ne: &NewExpression<'_>, scope: &ScopeStack<'_>) -> bool {
+    if ne.arguments.len() != 1 {
+        return false;
+    }
+    let Some(Expression::ArrayExpression(arr)) = ne.arguments[0].as_expression().map(unwrap_parens)
+    else {
+        return false;
+    };
+    !arr.elements.is_empty()
+        && arr.elements.iter().all(|el| {
+            let Some(Expression::ArrayExpression(pair)) = el.as_expression().map(unwrap_parens)
+            else {
+                return false;
+            };
+            pair.elements.len() == 2
+                && pair.elements[0]
+                    .as_expression()
+                    .is_some_and(|e| is_const_prim_literal(e, scope))
+                && pair.elements[1]
+                    .as_expression()
+                    .is_some_and(|e| is_const_prim_literal(e, scope))
+        })
+}
+
 struct LicmVisitor<'a, 't> {
     source: &'a str,
     prefix: String,
@@ -911,6 +980,10 @@ impl<'a> LicmVisitor<'a, '_> {
                         true
                     }
                     "RegExp" => method == "test" && is_valid_stateless_regexp_ctor(ne, self.source),
+                    "Set" => method == "has" && is_valid_const_set_ctor(ne, &self.scope),
+                    "Map" => {
+                        matches!(method, "has" | "get") && is_valid_const_map_ctor(ne, &self.scope)
+                    }
                     _ => false,
                 }
             }
@@ -1017,6 +1090,89 @@ impl<'a> LicmVisitor<'a, '_> {
             return None;
         }
         Some(format!("{{{}}}", parts.join(",")))
+    }
+
+    /// Hoist local non-escaping, read-only `const s = new Set([constPrims...])` and
+    /// `const m = new Map([[constPrim, constPrim], ...])` declarations inside functions/loops
+    /// to module scope (deduplicated!).
+    fn hoist_readonly_local_collections(&mut self, stmts: &[Statement<'a>]) {
+        if self.depth == 0 || stmts.len() < 2 {
+            return;
+        }
+        for stmt in stmts {
+            let Statement::VariableDeclaration(vd) = stmt else {
+                continue;
+            };
+            if vd.kind == VariableDeclarationKind::Var {
+                continue;
+            }
+            for decl in &vd.declarations {
+                let BindingPattern::BindingIdentifier(id) = &decl.id else {
+                    continue;
+                };
+                let Some(init) = &decl.init else {
+                    continue;
+                };
+                let Expression::NewExpression(ne) = unwrap_parens(init) else {
+                    continue;
+                };
+                let Expression::Identifier(ctor_id) = unwrap_parens(&ne.callee) else {
+                    continue;
+                };
+                let ctor_name = ctor_id.name.as_str();
+                if !matches!(ctor_name, "Set" | "Map")
+                    || self.scope.is_shadowed(ctor_name)
+                    || self.top_decls.contains(ctor_name)
+                {
+                    continue;
+                }
+                let ctor_ok = match ctor_name {
+                    "Set" => is_valid_const_set_ctor(ne, &self.scope),
+                    "Map" => is_valid_const_map_ctor(ne, &self.scope),
+                    _ => false,
+                };
+                if !ctor_ok {
+                    continue;
+                }
+
+                let report = analyze_binding_in_stmts(
+                    id.name.as_str(),
+                    stmts,
+                    EscapeOptions {
+                        forbid_closure_capture: false,
+                        ignore_before: 0,
+                    },
+                );
+                if report.escaped || report.mutated || !report.member_writes.is_empty() {
+                    continue;
+                }
+                let reads_ok = report
+                    .member_reads
+                    .iter()
+                    .all(|acc| matches!(&acc.key, AccessKey::Prop(p) if p == "size"));
+                let methods_ok = report.method_calls.iter().all(|mc| match ctor_name {
+                    "Set" => mc.method == "has",
+                    "Map" => matches!(mc.method.as_str(), "has" | "get"),
+                    _ => false,
+                });
+                let total_uses = report.member_reads.len() + report.method_calls.len();
+                if !reads_ok || !methods_ok || total_uses == 0 {
+                    continue;
+                }
+
+                let sp = init.span();
+                let expr_src = self.source[sp.start as usize..sp.end as usize]
+                    .trim()
+                    .to_string();
+                let var_name = self.intern_hoisted(expr_src);
+                self.edits.push(TextEdit::new(
+                    sp.start as usize,
+                    sp.end as usize,
+                    var_name,
+                ));
+                self.hoisted_sites += 1;
+            }
+        }
     }
 }
 
@@ -1282,6 +1438,7 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
     fn visit_function_body(&mut self, body: &oxc_ast::ast::FunctionBody<'a>) {
         let mark = self.scope.mark();
         push_stmt_decls(&body.statements, &mut self.scope);
+        self.hoist_readonly_local_collections(&body.statements);
         walk::walk_function_body(self, body);
         self.scope.pop_to(mark);
     }
@@ -1289,6 +1446,7 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
     fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
         let mark = self.scope.mark();
         push_stmt_decls(&block.body, &mut self.scope);
+        self.hoist_readonly_local_collections(&block.body);
         walk::walk_block_statement(self, block);
         self.scope.pop_to(mark);
     }

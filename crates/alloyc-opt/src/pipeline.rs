@@ -1,13 +1,15 @@
 use crate::buffer_reclaim::run_buffer_reclaim_pass;
 use crate::const_fold::run_const_fold_pass;
 use crate::deforest::run_deforest_pass;
+use crate::dispatch::run_dispatch_pass;
 use crate::erase::{compute_dead_library_erase, ErasureMarkers};
 use crate::error::CompileError;
 use crate::fuel_eval::run_fuel_eval_pass;
-use crate::inline::run_inline_pass;
+use crate::inline::run_inline_pass_for_target;
 use crate::licm::run_licm_pass_for_target;
 use crate::minify::{minify_js_with_parsed_chain, minify_program_with_chain, MinifyOptions};
 use crate::sourcemap::{ChainedSourceContext, EditOffsetChain};
+use crate::sroa::run_sroa_pass;
 use crate::trmc::run_trmc_pass;
 use alloyc_adapter::{AdapterContext, BundleAdapter, Diagnostic, ProvenanceIndex};
 use alloyc_air::TargetProfile;
@@ -222,7 +224,7 @@ fn finish_from_parsed<'a>(
     let mut const_fold_sites = 0usize;
     let mut first_dirty: Option<(usize, String)> = None;
 
-    // Pass 0..7 fast path on the borrowed `(allocator, &program, code)`
+    // Pass 0..9 fast path on the borrowed `(allocator, &program, code)`
     {
         let fe0 = run_fuel_eval_pass(&program, code);
         if !fe0.edits.is_empty() {
@@ -249,7 +251,7 @@ fn finish_from_parsed<'a>(
         }
     }
     if first_dirty.is_none() {
-        let inl0 = run_inline_pass(&program, code);
+        let inl0 = run_inline_pass_for_target(&program, code, &options.target);
         if !inl0.edits.is_empty() {
             const_fold_sites += inl0.compiled_sites;
             chain.record_pass(code, &inl0.edits);
@@ -257,11 +259,19 @@ fn finish_from_parsed<'a>(
         }
     }
     if first_dirty.is_none() {
+        let sr0 = run_sroa_pass(&program, code);
+        if !sr0.edits.is_empty() {
+            const_fold_sites += sr0.scalarized_sites;
+            chain.record_pass(code, &sr0.edits);
+            first_dirty = Some((7, apply_text_edits(code, &sr0.edits)));
+        }
+    }
+    if first_dirty.is_none() {
         let tc0 = run_trmc_pass(&program, code);
         if !tc0.edits.is_empty() {
             const_fold_sites += tc0.compiled_sites;
             chain.record_pass(code, &tc0.edits);
-            first_dirty = Some((7, apply_text_edits(code, &tc0.edits)));
+            first_dirty = Some((8, apply_text_edits(code, &tc0.edits)));
         }
     }
     if first_dirty.is_none() {
@@ -269,7 +279,15 @@ fn finish_from_parsed<'a>(
         if !lc0.edits.is_empty() {
             const_fold_sites += lc0.hoisted_sites;
             chain.record_pass(code, &lc0.edits);
-            first_dirty = Some((8, apply_text_edits(code, &lc0.edits)));
+            first_dirty = Some((9, apply_text_edits(code, &lc0.edits)));
+        }
+    }
+    if first_dirty.is_none() {
+        let dt0 = run_dispatch_pass(&program, code, &options.target);
+        if !dt0.edits.is_empty() {
+            const_fold_sites += dt0.lowered_sites;
+            chain.record_pass(code, &dt0.edits);
+            first_dirty = Some((10, apply_text_edits(code, &dt0.edits)));
         }
     }
     if first_dirty.is_none() {
@@ -277,7 +295,7 @@ fn finish_from_parsed<'a>(
         if !br0.edits.is_empty() {
             const_fold_sites += br0.auto_free_sites + br0.pre_await_drop_sites;
             chain.record_pass(code, &br0.edits);
-            first_dirty = Some((9, apply_text_edits(code, &br0.edits)));
+            first_dirty = Some((11, apply_text_edits(code, &br0.edits)));
         }
     }
 
@@ -316,7 +334,7 @@ fn finish_from_parsed<'a>(
         });
     };
 
-    // Remaining stages (`1..9`), reusing a single parsed AST across every consecutive
+    // Remaining stages (`1..11`), reusing a single parsed AST across every consecutive
     // no-op stage and handing the last parsed AST straight into `minify_program_with_chain`!
     // Stages:
     //   1: const_fold (after fuel_eval pass 0)
@@ -324,16 +342,18 @@ fn finish_from_parsed<'a>(
     //   3: const_fold (fixpoint pass 2)
     //   4: deforest
     //   5: inline
-    //   6: trmc
-    //   7: licm
-    //   8: buffer_reclaim
-    //   9: done -> minify
-    while stage < 9 {
+    //   6: sroa (scalar replacement of non-escaping local objects & tuples)
+    //   7: trmc
+    //   8: licm (stateless TextEncoder/RegExp/Intl/Set/Map & Web/JSG hoisting)
+    //   9: dispatch (target-profile-tuned string switch lookup tables)
+    //  10: buffer_reclaim
+    //  11: done -> minify
+    while stage < 11 {
         let iter_alloc = Allocator::default();
         let parsed = Parser::new(&iter_alloc, &cur_code, SourceType::mjs()).parse();
         let mut next_code: Option<String> = None;
 
-        while stage < 9 {
+        while stage < 11 {
             let edits = match stage {
                 1 => {
                     let cf = run_const_fold_pass(&parsed.program, &cur_code);
@@ -360,31 +380,43 @@ fn finish_from_parsed<'a>(
                     df.edits
                 }
                 5 => {
-                    let inl = run_inline_pass(&parsed.program, &cur_code);
+                    let inl = run_inline_pass_for_target(&parsed.program, &cur_code, &options.target);
                     const_fold_sites += inl.compiled_sites;
                     stage = 6;
                     inl.edits
                 }
                 6 => {
-                    let tc = run_trmc_pass(&parsed.program, &cur_code);
-                    const_fold_sites += tc.compiled_sites;
+                    let sr = run_sroa_pass(&parsed.program, &cur_code);
+                    const_fold_sites += sr.scalarized_sites;
                     stage = 7;
-                    tc.edits
+                    sr.edits
                 }
                 7 => {
-                    let lc = run_licm_pass_for_target(&parsed.program, &cur_code, &options.target);
-                    const_fold_sites += lc.hoisted_sites;
+                    let tc = run_trmc_pass(&parsed.program, &cur_code);
+                    const_fold_sites += tc.compiled_sites;
                     stage = 8;
-                    lc.edits
+                    tc.edits
                 }
                 8 => {
+                    let lc = run_licm_pass_for_target(&parsed.program, &cur_code, &options.target);
+                    const_fold_sites += lc.hoisted_sites;
+                    stage = 9;
+                    lc.edits
+                }
+                9 => {
+                    let dt = run_dispatch_pass(&parsed.program, &cur_code, &options.target);
+                    const_fold_sites += dt.lowered_sites;
+                    stage = 10;
+                    dt.edits
+                }
+                10 => {
                     let br = run_buffer_reclaim_pass(&parsed.program, &cur_code, &options.target);
                     const_fold_sites += br.auto_free_sites + br.pre_await_drop_sites;
-                    stage = 9;
+                    stage = 11;
                     br.edits
                 }
                 _ => {
-                    stage = 9;
+                    stage = 11;
                     Vec::new()
                 }
             };

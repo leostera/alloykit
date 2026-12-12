@@ -1,3 +1,4 @@
+use alloyc_air::{TargetProfile, CLOUDFLARE_WORKERD_V8};
 use alloyc_mir::{pick_safe_prefix, push_binding_names, push_binding_names_filtered, push_stmt_decl_names as push_stmt_decls, push_stmt_decl_names_filtered as push_stmt_decls_filtered, unwrap_parens, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentTarget, AssignmentTargetMaybeDefault,
@@ -12,6 +13,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 const MAX_SINGLE_INLINE_CHARS: usize = 180;
 const MAX_MULTI_INLINE_CHARS: usize = 64;
 const MAX_MULTI_TOTAL_CHARS: usize = 280;
+// Browser targets prioritize wire/parse size on cold UI chunks: keep single-use
+// inlining (which DCEs the callee) and restrict multi-call inlining to tiny expressions.
+const MAX_BROWSER_MULTI_INLINE_CHARS: usize = 24;
+const MAX_BROWSER_MULTI_TOTAL_CHARS: usize = 96;
 
 #[derive(Debug)]
 pub struct InlineOutput {
@@ -42,6 +47,17 @@ struct InlineCandidate {
 ///     effects / out-of-order / conditional / multiple uses (R12-2, R12-3).
 ///   - Tracks reassignments through all destructuring & `for-in`/`for-of` targets (R12-5).
 pub fn run_inline_pass(program: &Program<'_>, source: &str) -> InlineOutput {
+    run_inline_pass_for_target(program, source, &CLOUDFLARE_WORKERD_V8)
+}
+
+/// Target-aware pure small-function inlining pass.
+/// On browser targets (`google-chromium-v8`, `apple-webkit-jsc`), tightens multi-call
+/// budgets to avoid bloating cold UI chunks while preserving single-use & tiny-helper inlining.
+pub fn run_inline_pass_for_target(
+    program: &Program<'_>,
+    source: &str,
+    target: &TargetProfile,
+) -> InlineOutput {
     let reassigned = collect_reassigned(program);
     let candidates = collect_inline_candidates(program, source, &reassigned);
     if candidates.is_empty() {
@@ -60,6 +76,19 @@ pub fn run_inline_pass(program: &Program<'_>, source: &str) -> InlineOutput {
     };
     counter.visit_program(program);
 
+    let is_browser_target =
+        matches!(target.triple, "google-chromium-v8" | "apple-webkit-jsc");
+    let max_multi = if is_browser_target {
+        MAX_BROWSER_MULTI_INLINE_CHARS
+    } else {
+        MAX_MULTI_INLINE_CHARS
+    };
+    let max_multi_total = if is_browser_target {
+        MAX_BROWSER_MULTI_TOTAL_CHARS
+    } else {
+        MAX_MULTI_TOTAL_CHARS
+    };
+
     let mut allowed: FxHashSet<String> = FxHashSet::default();
     for (name, cand) in &candidates {
         let count = call_counts.get(name).copied().unwrap_or(0);
@@ -70,7 +99,7 @@ pub fn run_inline_pass(program: &Program<'_>, source: &str) -> InlineOutput {
         let fits = if count == 1 {
             body_len <= MAX_SINGLE_INLINE_CHARS
         } else {
-            body_len <= MAX_MULTI_INLINE_CHARS && body_len * count <= MAX_MULTI_TOTAL_CHARS
+            body_len <= max_multi && body_len * count <= max_multi_total
         };
         if fits {
             allowed.insert(name.clone());
