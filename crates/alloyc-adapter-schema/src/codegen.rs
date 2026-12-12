@@ -61,6 +61,7 @@ struct EmitState {
 
 struct EmitCtx<'a> {
     prefix: &'a str,
+    vendor: &'a str,
     err_sym: &'a str,
     fail_fn: &'a str,
     err_path: &'a str,
@@ -215,6 +216,7 @@ fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: b
 
     let ectx = EmitCtx {
         prefix,
+        vendor,
         err_sym: &err_sym,
         fail_fn: &fail_fn,
         err_path: &err_path,
@@ -548,8 +550,9 @@ fn emit_object_body(
     }
 
     let has_optional = fields.iter().any(|f| is_optional_like(&f.schema));
+    let has_proto_key = fields.iter().any(|f| f.key == "__proto__");
     let needs_dynamic_out =
-        has_optional || effective_mode == ObjectMode::Passthrough || catchall.is_some();
+        has_optional || has_proto_key || effective_mode == ObjectMode::Passthrough || catchall.is_some();
 
     if !needs_dynamic_out {
         let mut literal_entries = Vec::with_capacity(fields.len());
@@ -717,9 +720,18 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                 ));
             }
             if *int {
-                b.push_str(&format!(
-                    "if(!Number.isSafeInteger(v))return {fail_fn}(\"Expected integer\");"
-                ));
+                if ectx.vendor == "zod" {
+                    // Audit #11 R11-3: Zod z.number().int() enforces safe-integer bounds (rejects 1e20).
+                    b.push_str(&format!(
+                        "if(!Number.isSafeInteger(v))return {fail_fn}(\"Expected integer\");"
+                    ));
+                } else {
+                    // Audit #12 R12-21(b): ArkType number.integer / Valibot v.integer() / Yup .integer()
+                    // check Number.isInteger(v) (accepts 1e20).
+                    b.push_str(&format!(
+                        "if(!Number.isInteger(v))return {fail_fn}(\"Expected integer\");"
+                    ));
+                }
             }
             if let Some(m) = min {
                 let cmp = if *min_exclusive { "<=" } else { "<" };
@@ -1231,16 +1243,19 @@ fn emit_yup_cast_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> St
                 let f_fn = emit_yup_cast_fn(&f.schema, ectx, st);
                 let read = prop_access("v", &f.key);
                 let key_js = js_str(&f.key);
-                let set_expr = prop_access("_o", &f.key);
-                if matches!(
-                    f.schema,
-                    SchemaIr::Optional { .. } | SchemaIr::ExactOptional { .. }
-                ) {
+                let set_stmt = if f.key == "__proto__" {
+                    format!(
+                        "Object.defineProperty(_o,\"__proto__\",{{value:{f_fn}({read}),enumerable:true,writable:true,configurable:true}});"
+                    )
+                } else {
+                    format!("{}={f_fn}({read});", prop_access("_o", &f.key))
+                };
+                if is_optional_like(&f.schema) {
                     b.push_str(&format!(
-                        "if(Object.prototype.hasOwnProperty.call(v,{key_js})){{{set_expr}={f_fn}({read})}}"
+                        "if(Object.prototype.hasOwnProperty.call(v,{key_js})){{{set_stmt}}}"
                     ));
                 } else {
-                    b.push_str(&format!("{set_expr}={f_fn}({read});"));
+                    b.push_str(&set_stmt);
                 }
             }
             if !*strict && *mode == ObjectMode::Passthrough {

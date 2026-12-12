@@ -11,9 +11,12 @@ use crate::codegen::{
 use crate::ir::SchemaIr;
 use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter, Diagnostic};
 use alloyc_mir::{ScopeStack, TextEdit};
-use oxc_ast::ast::{BindingPattern, CallExpression, Expression, Program, Statement};
+use oxc_ast::ast::{
+    BinaryExpression, BindingPattern, CallExpression, Expression, Program, Statement,
+};
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
+use oxc_syntax::operator::BinaryOperator;
 use rquickjs::{Context, Runtime};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
@@ -2126,6 +2129,26 @@ impl BundleAdapter for SchemaAdapter {
             .map(|(k, _)| k.clone())
             .collect();
 
+        // Audit #12 R12-21(a): If user code checks `out instanceof type.errors` (or
+        // `instanceof ArkErrors`), compiled plain-Array ArkErrors would break `instanceof`.
+        // Retain runtime ArkType cleanly when user code inspects ArkErrors via `instanceof`.
+        if !arktype_vars.is_empty() && user_code_uses_arktype_errors_instanceof(ctx) {
+            fallback_vendors.insert("arktype".to_string());
+            for v in &arktype_vars {
+                if safe_root_vars.remove(v) {
+                    let span = decl_inits.get(v).map(|&(_, s, e)| (s, e));
+                    diagnostics.push(Diagnostic::fallback(
+                        "schema",
+                        "schema.arktype.errors_instanceof",
+                        format!(
+                            "ArkType schema `{v}` retained because user code checks `instanceof type.errors` / `ArkErrors`"
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
+
         loop {
             let mut skip_spans: Vec<(usize, usize)> = compiled_inline_spans.clone();
             for v in &safe_root_vars {
@@ -3774,6 +3797,63 @@ fn eval_schemas_in_quickjs(
     })
 }
 
+/// Audit #12 R12-21(a): Detect user-code `x instanceof <ident>.errors` or `x instanceof ArkErrors`
+/// so compiled ArkType schemas fall back cleanly rather than returning a plain Array that fails
+/// `out instanceof type.errors`.
+fn user_code_uses_arktype_errors_instanceof(ctx: &AdapterContext<'_>) -> bool {
+    struct InstanceofErrorsScan {
+        found: bool,
+    }
+    impl<'a> Visit<'a> for InstanceofErrorsScan {
+        fn visit_binary_expression(&mut self, it: &BinaryExpression<'a>) {
+            if self.found {
+                return;
+            }
+            if it.operator == BinaryOperator::Instanceof {
+                match it.right.without_parentheses() {
+                    Expression::StaticMemberExpression(me)
+                        if me.property.name.as_str() == "errors" =>
+                    {
+                        self.found = true;
+                        return;
+                    }
+                    Expression::Identifier(id) if id.name.as_str() == "ArkErrors" => {
+                        self.found = true;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            walk::walk_binary_expression(self, it);
+        }
+    }
+
+    let mut scan = InstanceofErrorsScan { found: false };
+    for stmt in &ctx.program.body {
+        let sp = stmt.span();
+        if let Some(prov) = ctx.provenance {
+            let pkg = prov.pkg_at(sp.start as usize);
+            if matches!(pkg, "arktype" | "@ark/schema" | "@ark/util" | "arkregex") {
+                continue;
+            }
+        } else {
+            let slice = &ctx.source[sp.start as usize..sp.end as usize];
+            if slice.contains("arkKind")
+                || slice.contains("registerBuilderCompiler")
+                || slice.contains("$arkTypeRegistry")
+                || slice.contains("class ArkErrors")
+            {
+                continue;
+            }
+        }
+        scan.visit_statement(stmt);
+        if scan.found {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4502,5 +4582,78 @@ export const mw2 = validator2("query", object({ q: string() }));
             res.diagnostics
         );
         assert!(res.erased_packages.contains("valibot"));
+    }
+
+    #[test]
+    fn r12_21_arktype_integer_1e20_yup_proto_and_ark_errors_instanceof() {
+        use crate::ir::{ObjectFieldIr, ObjectMode};
+
+        // 1. R12-21(b) + R11-3: Zod rejects 1e20 (Number.isSafeInteger), ArkType accepts 1e20 (Number.isInteger)
+        let int_ir = SchemaIr::Number {
+            min: None,
+            min_exclusive: false,
+            max: None,
+            max_exclusive: false,
+            int: true,
+            finite: true,
+            multiple_of: None,
+            coerce: false,
+        };
+        let zod_js = emit_zod_parser(&int_ir, "__ak_z");
+        let ark_js = emit_arktype_parser(&int_ir, "__ak_a");
+        assert!(zod_js.contains("Number.isSafeInteger(v)"));
+        assert!(ark_js.contains("Number.isInteger(v)"));
+        assert!(!ark_js.contains("Number.isSafeInteger(v)"));
+
+        // 2. R12-21(c) + R11-1: Required object with ["__proto__"] must NEVER emit literal `{ __proto__: ... }`
+        //    or `_o.__proto__ = ...` in either validate or Yup cast!
+        let proto_obj = SchemaIr::Object {
+            fields: vec![
+                ObjectFieldIr {
+                    key: "__proto__".to_string(),
+                    schema: SchemaIr::Any,
+                },
+                ObjectFieldIr {
+                    key: "a".to_string(),
+                    schema: SchemaIr::Any,
+                },
+            ],
+            strict: false,
+            mode: ObjectMode::Strip,
+            catchall: None,
+            preserve_descriptors: false,
+        };
+        let yup_js = emit_yup_parser(&proto_obj, "__ak_y");
+        assert!(
+            yup_js.contains("Object.defineProperty(_o,\"__proto__\""),
+            "expected defineProperty for __proto__ in Yup validate & cast, got: {yup_js}"
+        );
+        assert!(
+            !yup_js.contains("_o.__proto__="),
+            "must never assign _o.__proto__ directly in Yup cast, got: {yup_js}"
+        );
+        assert!(
+            !yup_js.contains("return{__proto__:"),
+            "must never emit literal __proto__ setter in object return, got: {yup_js}"
+        );
+
+        // 3. R12-21(a): User code checking `instanceof type.errors` must retain runtime ArkType
+        let src = r#"
+const User = type({ name: "string" });
+export function parse(v) {
+  const out = User(v);
+  if (out instanceof type.errors) return { ok: false, summary: out.summary };
+  return { ok: true, out };
+}
+"#;
+        let alloc = oxc_allocator::Allocator::default();
+        let parsed = oxc_parser::Parser::new(&alloc, src, oxc_span::SourceType::mjs()).parse();
+        let ctx = AdapterContext {
+            source: src,
+            program: &parsed.program,
+            provenance: None,
+            target: &alloyc_air::CLOUDFLARE_WORKERD_V8,
+        };
+        assert!(user_code_uses_arktype_errors_instanceof(&ctx));
     }
 }
