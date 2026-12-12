@@ -342,6 +342,7 @@ export function lookupOriginalPosition(
   if (lineIdx < 0 || lineIdx >= decoded.length) return null;
   const segs = decoded[lineIdx]!;
   if (segs.length === 0) return null;
+  if (genCol0Based < segs[0]!.genCol) return null;
 
   // Binary search greatest segment with seg.genCol <= genCol0Based
   let lo = 0;

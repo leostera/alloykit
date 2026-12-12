@@ -1411,6 +1411,23 @@ export function process(nums: number[]) {
         if (n % 2 === 0) return 1 + mixedOps(n - 1);
         return 2 * mixedOps(n - 1);
       }
+
+      // 8. Audit #6 T1a/b/c, T2, T3a/b, T7 live reproducers!
+      export function t1a(n: number, x: number): number { if (n <= 0) return 0.3; return x + t1a(n - 1, 0.2); }
+      export function t1b(n: number, x: number): number { if (n <= 0) return 0; return x * t1b(n - 1, x); }
+      export function t1c(n: number, x: number): number { if (n <= 0) return 1; return x + t1c(n - 1, 1); }
+      export function t2(n: number): number { if (n <= 0) return 0; return t2(--n) + n; }
+      export function t3a(n: number, s: any): number { if (n <= 0) return s; return 1 + t3a(n - 1, s); }
+      export function t3b(n: number, x: number): number { if (n <= 0) return 2; return x + t3b(n - 1, 1); }
+      export function t7(n: number): { val: number; log: number[] } {
+        const log: number[] = [];
+        function mk(k: number) { return { valueOf() { log.push(k); return k; } }; }
+        function rec(k: number): number {
+          if (k <= 0) return mk(0) as any;
+          return (mk(k) as any) | rec(k - 1);
+        }
+        return { val: rec(n), log };
+      }
     `;
 
     const pair = await buildTsPair(src);
@@ -1434,10 +1451,23 @@ export function process(nums: number[]) {
       expect(filtered[0]).toBe(2);
       expect(filtered[filtered.length - 1]).toBe(49_998);
 
-      // Adversarial guards held 100%!
+      // Adversarial guards + ALL 7 Audit #6 repros held 100% bit-exact!
       expect(pair.compiledMod.impureRhsCheck(3)).toEqual(pair.nativeMod.impureRhsCheck(3));
       expect(pair.compiledMod.impureRhsCheck(3).log).toEqual([1, 2, 3]);
       expect(pair.compiledMod.mixedOps(5)).toBe(pair.nativeMod.mixedOps(5));
+      expect(pair.compiledMod.t1a(2, 0.1)).toBe(pair.nativeMod.t1a(2, 0.1));
+      expect(pair.compiledMod.t1b(2, 1e308)).toBe(pair.nativeMod.t1b(2, 1e308));
+      expect(pair.compiledMod.t1c(2, 1e16)).toBe(pair.nativeMod.t1c(2, 1e16));
+      expect(pair.compiledMod.t2(2)).toBe(pair.nativeMod.t2(2));
+      expect(pair.compiledMod.t3a(2, "x")).toBe("11x");
+      expect(pair.compiledMod.t3a(2, "x")).toBe(pair.nativeMod.t3a(2, "x"));
+      expect(pair.compiledMod.t3b(2, "a" as any)).toBe(pair.nativeMod.t3b(2, "a" as any));
+      expect(pair.compiledMod.t7(2)).toEqual(pair.nativeMod.t7(2));
+      expect(pair.compiledMod.t7(2).log).toEqual([1, 0, 2]);
+      // Bonus: sumDown STILL runs stack-safe on string/float bases too via exact unwind!
+      expect(pair.compiledMod.sumDown(2, "x" as any)).toBe(pair.nativeMod.sumDown(2, "x" as any));
+      expect(pair.compiledMod.sumDown(2, 0.1)).toBe(pair.nativeMod.sumDown(2, 0.1));
+      expect(pair.compiledMod.sumDown(2, 1e16)).toBe(pair.nativeMod.sumDown(2, 1e16));
     } finally {
       await pair.cleanup();
     }

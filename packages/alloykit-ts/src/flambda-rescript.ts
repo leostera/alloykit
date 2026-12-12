@@ -15,87 +15,90 @@ function unwrapParens(e: ts.Expression): ts.Expression {
   return cur;
 }
 
-type TrmcMode = "add" | "mul" | "bitOr" | "bitAnd" | "bitXor" | "arrayCons";
+type TrmcMode = "constIntAdd" | "bitOr" | "bitAnd" | "bitXor" | "arrayCons";
 
-/** True when `expr` is syntactically guaranteed to produce a JS number (given `numericParams`). */
-function isProvablyNumericExpr(expr: ts.Expression, numericParams: ReadonlySet<string>): boolean {
+/**
+ * Extract an exact small safe-integer literal (e.g. `1`, `-1`, `2`) — ZERO reliance on erased TS types!
+ * Audit #6 (T1/T3): Never reassociate arbitrary float64 `+` / `*` or trust `: number` annotations!
+ */
+function extractSmallIntLiteral(expr: ts.Expression): number | null {
+  const u = unwrapParens(expr);
+  if (ts.isNumericLiteral(u)) {
+    const n = Number(u.text);
+    return Number.isSafeInteger(n) && Math.abs(n) <= 1_000_000 ? n : null;
+  }
+  if (ts.isPrefixUnaryExpression(u) && (u.operator === ts.SyntaxKind.MinusToken || u.operator === ts.SyntaxKind.PlusToken)) {
+    const inner = extractSmallIntLiteral(u.operand);
+    if (inner === null) return null;
+    return u.operator === ts.SyntaxKind.MinusToken ? -inner : inner;
+  }
+  return null;
+}
+
+/**
+ * Audit #6 (T7): True ONLY when `expr` is syntactically guaranteed to produce a primitive JS `number`
+ * (NOT an object with a custom `valueOf()` whose coercion order could flip from LIFO to FIFO!).
+ */
+function isGuaranteedPrimitiveNumberExpr(expr: ts.Expression): boolean {
   const u = unwrapParens(expr);
   if (ts.isNumericLiteral(u)) return true;
-  if (ts.isIdentifier(u) && numericParams.has(u.text)) return true;
   if (
     ts.isPrefixUnaryExpression(u) &&
     (u.operator === ts.SyntaxKind.MinusToken ||
       u.operator === ts.SyntaxKind.PlusToken ||
       u.operator === ts.SyntaxKind.TildeToken)
   ) {
-    return isProvablyNumericExpr(u.operand, numericParams);
+    // Unary + / - / ~ ALWAYS coerces its operand to primitive number (or throws on BigInt/Symbol) right now!
+    return true;
   }
   if (ts.isBinaryExpression(u)) {
     const op = u.operatorToken.kind;
+    // Bitwise shifts & numeric arithmetic ALWAYS coerce both operands immediately and produce a primitive number
+    // (or throw TypeError on mixed BigInt — never returning an object with deferred valueOf!).
     if (
-      op === ts.SyntaxKind.MinusToken ||
-      op === ts.SyntaxKind.AsteriskToken ||
-      op === ts.SyntaxKind.SlashToken ||
-      op === ts.SyntaxKind.PercentToken ||
-      op === ts.SyntaxKind.AsteriskAsteriskToken ||
+      op === ts.SyntaxKind.LessThanLessThanToken ||
+      op === ts.SyntaxKind.GreaterThanGreaterThanToken ||
+      op === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken ||
       op === ts.SyntaxKind.BarToken ||
       op === ts.SyntaxKind.AmpersandToken ||
       op === ts.SyntaxKind.CaretToken ||
-      op === ts.SyntaxKind.LessThanLessThanToken ||
-      op === ts.SyntaxKind.GreaterThanGreaterThanToken ||
-      op === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken
+      op === ts.SyntaxKind.MinusToken ||
+      op === ts.SyntaxKind.AsteriskToken ||
+      op === ts.SyntaxKind.SlashToken ||
+      op === ts.SyntaxKind.PercentToken
     ) {
-      return isProvablyNumericExpr(u.left, numericParams) && isProvablyNumericExpr(u.right, numericParams);
-    }
-    if (op === ts.SyntaxKind.PlusToken) {
-      return isProvablyNumericExpr(u.left, numericParams) && isProvablyNumericExpr(u.right, numericParams);
+      // Reject BigInt literals inside bitwise/arithmetic so we stay strictly in Int32 number domain
+      return !containsBigIntLiteral(u);
     }
   }
   return false;
 }
 
-/** True when `expr` is strictly pure (cannot throw, mutate state, or call getters) — safe to evaluate before recursion in `f(args) <op> rhs`. */
-function isStrictlyPureTrmcOperand(expr: ts.Expression, safeIds: ReadonlySet<string>): boolean {
-  const u = unwrapParens(expr);
-  if (ts.isNumericLiteral(u) || ts.isStringLiteral(u) || u.kind === ts.SyntaxKind.TrueKeyword || u.kind === ts.SyntaxKind.FalseKeyword) {
-    return true;
-  }
-  if (ts.isIdentifier(u) && safeIds.has(u.text)) return true;
-  if (
-    ts.isPrefixUnaryExpression(u) &&
-    (u.operator === ts.SyntaxKind.MinusToken ||
-      u.operator === ts.SyntaxKind.PlusToken ||
-      u.operator === ts.SyntaxKind.TildeToken)
-  ) {
-    return isStrictlyPureTrmcOperand(u.operand, safeIds);
-  }
-  if (ts.isBinaryExpression(u)) {
-    const op = u.operatorToken.kind;
-    if (
-      op === ts.SyntaxKind.PlusToken ||
-      op === ts.SyntaxKind.MinusToken ||
-      op === ts.SyntaxKind.AsteriskToken ||
-      op === ts.SyntaxKind.SlashToken ||
-      op === ts.SyntaxKind.PercentToken ||
-      op === ts.SyntaxKind.BarToken ||
-      op === ts.SyntaxKind.AmpersandToken ||
-      op === ts.SyntaxKind.CaretToken
-    ) {
-      return isStrictlyPureTrmcOperand(u.left, safeIds) && isStrictlyPureTrmcOperand(u.right, safeIds);
+function containsBigIntLiteral(node: ts.Node): boolean {
+  let found = false;
+  const walk = (n: ts.Node): void => {
+    if (found) return;
+    if (ts.isBigIntLiteral(n)) {
+      found = true;
+      return;
     }
-  }
-  return false;
+    ts.forEachChild(n, walk);
+  };
+  walk(node);
+  return found;
 }
 
 /**
  * Pass 1 (ReScript `js_pass_tailcall_inline` + OCaml `[@tail_mod_cons]` TRMC):
- * Lower self-tail-recursive AND tail-recursive-modulo-cons/accumulator `FunctionDeclaration`s
- * into a labeled `while (true)` loop with parallel temp-variable parameter swaps:
+ * Lower self-tail-recursive AND 100% JS-exact TRMC `FunctionDeclaration`s into a labeled
+ * `while (true)` loop with parallel temp-variable parameter swaps:
  *   - Direct tail calls: `return f(args)` & ternary `return c ? base : f(args)`
  *   - Short-circuit logical tail calls: `return expr && f(args)` / `||` / `??`
- *   - Array cons TRMC (OCaml `x :: f(xs)`): `return [h0, ..., ...f(args)]`
- *   - Numeric & bitwise accumulator TRMC: `return 1 + sumDown(n - 1, acc + n)`,
- *     `return n * fact(n - 1)`, `return mask | f(args)` (`+`, `*`, `|`, `&`, `^`)
+ *   - Array cons TRMC (OCaml `x :: f(xs)`): `return [h0, ..., ...f(args)]` (100% exact for all JS types)
+ *   - Constant-integer addition TRMC: `return 1 + sumDown(n - 1, acc + n)` / `return f(args) + 1`
+ *     using O(1) iteration counter + safe-integer O(1) fast path + exact iterative unwind fallback
+ *     (100% bit-exact for ALL JS values: safe ints, float64 `0.1`/`1e16`, `NaN`, `-0`, AND runtime strings!)
+ *   - Primitive-number bitwise TRMC: `return (1 << (n % 20)) | orBits(n - 1)` (`|`, `&`, `^`)
  */
 export function tryEliminateSelfTailCall(
   fn: ts.FunctionDeclaration,
@@ -113,17 +116,12 @@ export function tryEliminateSelfTailCall(
   const fnName = fn.name.text;
   const params: string[] = [];
   const paramSet = new Set<string>();
-  const numericParams = new Set<string>();
   for (const p of fn.parameters) {
     if (p.dotDotDotToken || p.initializer || !ts.isIdentifier(p.name)) return null;
     if (p.name.text === fnName || paramSet.has(p.name.text)) return null;
     params.push(p.name.text);
     paramSet.add(p.name.text);
-    if (p.type && p.type.kind === ts.SyntaxKind.NumberKeyword) {
-      numericParams.add(p.name.text);
-    }
   }
-  const hasNumberReturnType = Boolean(fn.type && fn.type.kind === ts.SyntaxKind.NumberKeyword);
 
   const label = `__ak_tco${uid}`;
   const accVar = `__ak_tmc${uid}`;
@@ -133,7 +131,8 @@ export function tryEliminateSelfTailCall(
   type ReturnPlan =
     | { readonly kind: "direct"; readonly call: ts.CallExpression }
     | { readonly kind: "logical"; readonly op: "&&" | "||" | "??"; readonly lhs: ts.Expression; readonly call: ts.CallExpression }
-    | { readonly kind: "trmcBin"; readonly mode: Exclude<TrmcMode, "arrayCons">; readonly operand: ts.Expression; readonly call: ts.CallExpression }
+    | { readonly kind: "trmcConstAdd"; readonly k: number; readonly side: "left" | "right"; readonly call: ts.CallExpression }
+    | { readonly kind: "trmcBit"; readonly mode: "bitOr" | "bitAnd" | "bitXor"; readonly operand: ts.Expression; readonly call: ts.CallExpression }
     | { readonly kind: "trmcCons"; readonly prefixElems: ReadonlyArray<ts.Expression>; readonly call: ts.CallExpression }
     | { readonly kind: "ternary"; readonly cond: ts.Expression; readonly whenTrue: ReturnPlan; readonly whenFalse: ReturnPlan }
     | { readonly kind: "base"; readonly expr: ts.Expression | null };
@@ -141,6 +140,8 @@ export function tryEliminateSelfTailCall(
   const returnPlans = new Map<ts.ReturnStatement, ReturnPlan>();
   const tailCallNodes = new Set<ts.CallExpression>();
   let trmcMode: TrmcMode | null = null;
+  let constAddK: number | null = null;
+  let constAddSide: "left" | "right" | null = null;
   let hasAnyTailCall = false;
   let unsafe = false;
 
@@ -194,37 +195,55 @@ export function tryEliminateSelfTailCall(
         }
       }
 
-      // 3. Associative binary TRMC: `lhs <op> f(args)` or `f(args) <op> pureRhs`
-      let binMode: Exclude<TrmcMode, "arrayCons"> | null = null;
-      if (opKind === ts.SyntaxKind.PlusToken) binMode = "add";
-      else if (opKind === ts.SyntaxKind.AsteriskToken) binMode = "mul";
-      else if (opKind === ts.SyntaxKind.BarToken) binMode = "bitOr";
-      else if (opKind === ts.SyntaxKind.AmpersandToken) binMode = "bitAnd";
-      else if (opKind === ts.SyntaxKind.CaretToken) binMode = "bitXor";
-
-      if (binMode) {
+      // 3a. Constant-integer addition TRMC: `K + f(args)` or `f(args) + K` (Audit #6 T1/T2/T3 exact!)
+      if (opKind === ts.SyntaxKind.PlusToken) {
         const rightCall = isSelfCall(u.right, sh);
         const leftCall = !rightCall ? isSelfCall(u.left, sh) : null;
         if (rightCall || leftCall) {
           const call = (rightCall ?? leftCall)!;
           const operand = rightCall ? u.left : u.right;
-          // If `f(args) <op> rhs`, rhs must be strictly pure (evaluated before recursion!)
-          if (leftCall && !isStrictlyPureTrmcOperand(operand, paramSet)) {
+          const side: "left" | "right" = rightCall ? "left" : "right";
+          const k = extractSmallIntLiteral(operand);
+          if (
+            k === null ||
+            (constAddK !== null && (constAddK !== k || constAddSide !== side)) ||
+            !setTrmcMode("constIntAdd")
+          ) {
             unsafe = true;
             return { kind: "base", expr };
           }
-          // For `+` and `*`, combining operand MUST be provably numeric!
-          if ((binMode === "add" || binMode === "mul") && !isProvablyNumericExpr(operand, numericParams)) {
-            unsafe = true;
-            return { kind: "base", expr };
-          }
-          if (!setTrmcMode(binMode)) {
+          constAddK = k;
+          constAddSide = side;
+          hasAnyTailCall = true;
+          tailCallNodes.add(call);
+          return { kind: "trmcConstAdd", k, side, call };
+        }
+      }
+
+      // 3b. Primitive-number bitwise TRMC: `primNumExpr <op> f(args)` or `f(args) <op> numericLiteral`
+      let bitMode: "bitOr" | "bitAnd" | "bitXor" | null = null;
+      if (opKind === ts.SyntaxKind.BarToken) bitMode = "bitOr";
+      else if (opKind === ts.SyntaxKind.AmpersandToken) bitMode = "bitAnd";
+      else if (opKind === ts.SyntaxKind.CaretToken) bitMode = "bitXor";
+
+      if (bitMode) {
+        const rightCall = isSelfCall(u.right, sh);
+        const leftCall = !rightCall ? isSelfCall(u.left, sh) : null;
+        if (rightCall || leftCall) {
+          const call = (rightCall ?? leftCall)!;
+          const operand = rightCall ? u.left : u.right;
+          // Audit #6 T2: For left-call `f(args) | rhs`, require pure numeric literal RHS (zero read of mutated params!)
+          // Audit #6 T7: Require guaranteed primitive number (never object with deferred valueOf()!)
+          const okOperand = leftCall
+            ? extractSmallIntLiteral(operand) !== null
+            : isGuaranteedPrimitiveNumberExpr(operand);
+          if (!okOperand || !setTrmcMode(bitMode)) {
             unsafe = true;
             return { kind: "base", expr };
           }
           hasAnyTailCall = true;
           tailCallNodes.add(call);
-          return { kind: "trmcBin", mode: binMode, operand, call };
+          return { kind: "trmcBit", mode: bitMode, operand, call };
         }
       }
     }
@@ -264,13 +283,14 @@ export function tryEliminateSelfTailCall(
   const scanPlanSubExprs = (plan: ReturnPlan, sh: ReadonlySet<string>): void => {
     switch (plan.kind) {
       case "direct":
+      case "trmcConstAdd":
         for (const a of plan.call.arguments) scan(a, sh, false);
         break;
       case "logical":
         scan(plan.lhs, sh, false);
         for (const a of plan.call.arguments) scan(a, sh, false);
         break;
-      case "trmcBin":
+      case "trmcBit":
         scan(plan.operand, sh, false);
         for (const a of plan.call.arguments) scan(a, sh, false);
         break;
@@ -361,21 +381,6 @@ export function tryEliminateSelfTailCall(
   scan(body, new Set(), false);
   if (unsafe || !hasAnyTailCall) return null;
 
-  // For numeric `add` / `mul` TRMC, verify base returns are provably numeric (or function has `: number` return type)!
-  if (trmcMode === "add" || trmcMode === "mul") {
-    const checkNumericBases = (p: ReturnPlan): boolean => {
-      if (p.kind === "base") {
-        if (!p.expr) return false;
-        return hasNumberReturnType || isProvablyNumericExpr(p.expr, numericParams);
-      }
-      if (p.kind === "ternary") return checkNumericBases(p.whenTrue) && checkNumericBases(p.whenFalse);
-      return true;
-    };
-    for (const p of returnPlans.values()) {
-      if (!checkNumericBases(p)) return null;
-    }
-  }
-
   let localUid = 0;
   const emitSwapStmts = (call: ts.CallExpression): string => {
     const stepId = localUid++;
@@ -393,18 +398,22 @@ export function tryEliminateSelfTailCall(
     }
     const rVar = `__ak_ret${uid}_${localUid++}`;
     if (trmcMode === "arrayCons") {
-      // Fast path when base return is literally `[]` -> zero copy, return accumulator directly!
       if (expr && ts.isArrayLiteralExpression(unwrapParens(expr)) && (unwrapParens(expr) as ts.ArrayLiteralExpression).elements.length === 0) {
         return `return ${accVar};`;
       }
       const eVar = `__ak_el${uid}_${localUid++}`;
       return `{ const ${rVar} = ${exprSrc}; if (${accVar}.length === 0) return ${rVar}; for (const ${eVar} of ${rVar}) ${accVar}.push(${eVar}); return ${accVar}; }`;
     }
-    const opSym =
-      trmcMode === "add" ? "+" :
-      trmcMode === "mul" ? "*" :
-      trmcMode === "bitOr" ? "|" :
-      trmcMode === "bitAnd" ? "&" : "^";
+    if (trmcMode === "constIntAdd") {
+      const k = constAddK!;
+      const kLit = k < 0 ? `(${k})` : String(k);
+      const stepExpr = constAddSide === "left" ? `${kLit} + ${rVar}` : `${rVar} + ${kLit}`;
+      const dVar = `__ak_dt${uid}_${localUid++}`;
+      const iVar = `__ak_ui${uid}_${localUid++}`;
+      // O(1) exact safe-integer fast path + exact iterative unwind fallback for floats/strings/NaN/BigInt!
+      return `{ let ${rVar} = ${exprSrc}; if (${accVar} === 0) return ${rVar}; const ${dVar} = ${accVar} * ${kLit}; if (typeof ${rVar} === "number" && Number.isSafeInteger(${rVar}) && Number.isSafeInteger(${dVar}) && Number.isSafeInteger(${rVar} + ${dVar})) return ${rVar} + ${dVar}; for (let ${iVar} = 0; ${iVar} < ${accVar}; ${iVar}++) ${rVar} = ${stepExpr}; return ${rVar}; }`;
+    }
+    const opSym = trmcMode === "bitOr" ? "|" : trmcMode === "bitAnd" ? "&" : "^";
     return `{ const ${rVar} = ${exprSrc}; return ${hasVar} ? (${accVar} ${opSym} ${rVar}) : ${rVar}; }`;
   };
 
@@ -422,21 +431,19 @@ export function tryEliminateSelfTailCall(
           plan.op === "||" ? scVar : `${scVar} != null`;
         return `{ const ${scVar} = ${lhsSrc}; if (${shortCond}) ${emitBaseReturn(null, scVar)} ${emitSwapStmts(plan.call)} }`;
       }
-      case "trmcBin": {
+      case "trmcConstAdd": {
+        return `{ ${accVar}++; ${emitSwapStmts(plan.call)} }`;
+      }
+      case "trmcBit": {
         const opVar = `__ak_op${uid}_${localUid++}`;
         const opSrc = source.slice(plan.operand.getStart(sf), plan.operand.getEnd());
-        const opSym =
-          plan.mode === "add" ? "+" :
-          plan.mode === "mul" ? "*" :
-          plan.mode === "bitOr" ? "|" :
-          plan.mode === "bitAnd" ? "&" : "^";
-        // Evaluate operand BEFORE call args (exact left-to-right JS order!), then update accumulator & swap params!
+        const opSym = plan.mode === "bitOr" ? "|" : plan.mode === "bitAnd" ? "&" : "^";
         const stepId = localUid++;
         const argSrcs = plan.call.arguments.map((a) => source.slice(a.getStart(sf), a.getEnd()));
         const temps = params.map((_, i) => `__ak_tc${uid}_${stepId}_${i}`);
         const decls = temps.map((t, i) => `${t} = ${argSrcs[i]}`).join(", ");
         const assigns = params.map((p, i) => `${p} = ${temps[i]};`).join(" ");
-        return `{ const ${opVar} = ${opSrc}; const ${decls}; ${accVar} = ${hasVar} ? (${accVar} ${opSym} ${opVar}) : ${opVar}; ${hasVar} = true; ${assigns} continue ${label}; }`;
+        return `{ const ${opVar} = ${opSrc}; const ${decls}; ${accVar} = ${hasVar} ? (${accVar} ${opSym} ${opVar}) : (${opVar} | 0); ${hasVar} = true; ${assigns} continue ${label}; }`;
       }
       case "trmcCons": {
         const stepId = localUid++;
@@ -473,8 +480,10 @@ export function tryEliminateSelfTailCall(
   let prologue = "";
   if (trmcMode === "arrayCons") {
     prologue = `  const ${accVar} = [];\n`;
+  } else if (trmcMode === "constIntAdd") {
+    prologue = `  let ${accVar} = 0;\n`;
   } else if (trmcMode !== null) {
-    const initVal = trmcMode === "mul" ? "1" : trmcMode === "bitAnd" ? "-1" : "0";
+    const initVal = trmcMode === "bitAnd" ? "-1" : "0";
     prologue = `  let ${accVar} = ${initVal}, ${hasVar} = false;\n`;
   }
   const trailingRet = trmcMode !== null ? emitBaseReturn(null, "undefined") : "return;";
