@@ -91,6 +91,7 @@ interface PerfReport {
 
 interface CliConfig {
   napiPath: string;
+  abBaselineNapi?: string;
   cliPath: string;
   corpusDir: string;
   iters: number;
@@ -128,6 +129,9 @@ function parseArgs(argv: string[], repoRoot: string): CliConfig {
       i++;
     } else if (arg === "--compare" && next) {
       cfg.comparePath = resolve(next);
+      i++;
+    } else if (arg === "--ab" && next) {
+      cfg.abBaselineNapi = resolve(next);
       i++;
     } else if (arg === "--skip-oracle") {
       cfg.skipOracle = true;
@@ -341,6 +345,61 @@ async function main(): Promise<void> {
 
   if (corpus.length === 0) {
     throw new Error(`No corpus bundles found under ${cfg.corpusDir}`);
+  }
+
+  if (cfg.abBaselineNapi) {
+    const baseNapi = loadNapiBinding(cfg.abBaselineNapi);
+    console.log(
+      `${"BUNDLE".padEnd(28)} | ${"BASE".padStart(7)} ${"OPT".padStart(7)} ${"DELTA".padStart(8)} | ` +
+        `PARSE(B->O)  PROV(B->O) ADAPT(B->O) ERASE(B->O) CONST(B->O) MINIF(B->O)`,
+    );
+    console.log("-".repeat(138));
+    let baseSum = 0;
+    let optSum = 0;
+    for (const item of corpus) {
+      const code = readFileSync(item.path, "utf8");
+      const mapPath = `${item.path}.map`;
+      const map = existsSync(mapPath) ? readFileSync(mapPath, "utf8") : undefined;
+      const opts: NapiCompileOptions = {
+        filePath: item.path,
+        sourceMapJson: map,
+        target: "cloudflare-workerd-v8",
+      };
+      baseNapi.compileBundleSync(code, opts);
+      napi.compileBundleSync(code, opts);
+
+      const baseRuns: Array<{ wall: number; stats: NapiCompileStats }> = [];
+      const optRuns: Array<{ wall: number; stats: NapiCompileStats }> = [];
+      for (let i = 0; i < cfg.iters; i++) {
+        const t0 = performance.now();
+        const br = baseNapi.compileBundleSync(code, opts);
+        baseRuns.push({ wall: performance.now() - t0, stats: br.stats });
+        const t1 = performance.now();
+        const or = napi.compileBundleSync(code, opts);
+        optRuns.push({ wall: performance.now() - t1, stats: or.stats });
+      }
+      baseRuns.sort((a, b) => a.wall - b.wall);
+      optRuns.sort((a, b) => a.wall - b.wall);
+      const bm = baseRuns[0];
+      const om = optRuns[0];
+      if (!bm || !om) continue;
+      baseSum += bm.wall;
+      optSum += om.wall;
+      const fmtPair = (a: number, b: number): string => `${a.toFixed(1)}->${b.toFixed(1)}`.padStart(11);
+      console.log(
+        `${item.name.padEnd(28)} | ${bm.wall.toFixed(2).padStart(7)} ${om.wall.toFixed(2).padStart(7)} ` +
+          `${fmtDelta(om.wall, bm.wall).padStart(8)} | ` +
+          `${fmtPair(bm.stats.parseMs, om.stats.parseMs)} ${fmtPair(bm.stats.provenanceMs, om.stats.provenanceMs)} ` +
+          `${fmtPair(bm.stats.adaptersMs, om.stats.adaptersMs)} ${fmtPair(bm.stats.eraseMs, om.stats.eraseMs)} ` +
+          `${fmtPair(bm.stats.constFoldMs, om.stats.constFoldMs)} ${fmtPair(bm.stats.minifyMs, om.stats.minifyMs)}`,
+      );
+    }
+    console.log("-".repeat(138));
+    console.log(
+      `${`CORPUS SUM (min of ${cfg.iters})`.padEnd(28)} | ${baseSum.toFixed(2).padStart(7)} ` +
+        `${optSum.toFixed(2).padStart(7)} ${fmtDelta(optSum, baseSum).padStart(8)} |`,
+    );
+    return;
   }
 
   const cliBytes = fileSizeOrZero(cfg.cliPath);

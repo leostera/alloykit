@@ -15,8 +15,11 @@ bun bench/alloyc-perf/run.ts
 # Save a baseline snapshot
 bun bench/alloyc-perf/run.ts --iters 7 --save bench/alloyc-perf/baseline.json
 
-# Compare current build against baseline
+# Compare current build against baseline snapshot
 bun bench/alloyc-perf/run.ts --iters 7 --compare bench/alloyc-perf/baseline.json
+
+# Noise-immune interleaved A/B comparison against a baseline alloyc.node binary
+bun bench/alloyc-perf/run.ts --iters 9 --ab /tmp/alloyc-baseline.node
 
 # Inspect binary sections or record a samply CPU flamegraph
 bun bench/alloyc-perf/flamegraph.ts --size-only
