@@ -1,13 +1,18 @@
 //! Real Oven Bun runtime verification tests for `alloyc-target-bun`.
 //!
-//! Executes actual JS emitted by `BunTarget` inside `bun` to prove syntactic validity
-//! and exact runtime semantic equivalence across all Bun/JSC lowering hooks.
+//! Executes actual JS emitted by `BunTarget` (via `alloyc_codegen_js::TargetCodegen` and
+//! Bun-specific extensions) inside `bun` to prove syntactic validity and exact runtime
+//! semantic equivalence across all Bun/JSC lowering hooks.
 
-use alloyc_air::{JsonResponseSpec, StringDispatchArm, StringDispatchTable};
+use alloyc_air::{
+    ArrayHoleCheckSpec, BufferKind, BufferReclaimSpec, CryptoHashAlgorithm, JsonResponseSpec,
+    LoopDeclKind, ObjectEntriesLoopSpec, StreamTransformSpec, StringDispatchArm,
+    StringDispatchTable, UrlParseCheckSpec, UrlPathnameSpec, WebCryptoDigestSpec,
+};
 use alloyc_codegen_js::TargetCodegen;
 use alloyc_target_bun::{
-    ArrayCollectSpec, ArrayHoleCheckSpec, BunHashAlgorithm, BunMethodRoute, BunRouteEntry,
-    BunRouteTarget, BunServeSpec, BunTarget,
+    ArrayCollectSpec, BunHashAlgorithm, BunMethodRoute, BunRouteEntry, BunRouteTarget,
+    BunServeSpec, BunTarget,
 };
 use std::process::Command;
 
@@ -31,33 +36,34 @@ fn run_in_bun(script: &str) {
 #[test]
 fn bun_runtime_json_response_semantics() {
     let target = BunTarget::default();
+    let cg: &dyn TargetCodegen = &target;
 
-    let expr_default = target.emit_json_response(&JsonResponseSpec {
+    let expr_default = cg.emit_json_response(&JsonResponseSpec {
         payload_js: "{ok:true,n:42}".into(),
         status_js: None,
         headers_js: None,
     });
-    let expr_status = target.emit_json_response(&JsonResponseSpec {
+    let expr_status = cg.emit_json_response(&JsonResponseSpec {
         payload_js: "[1,2,3]".into(),
         status_js: Some("201".into()),
         headers_js: None,
     });
-    let expr_headers = target.emit_json_response(&JsonResponseSpec {
+    let expr_headers = cg.emit_json_response(&JsonResponseSpec {
         payload_js: "{x:1}".into(),
         status_js: Some("202".into()),
         headers_js: Some("new Headers({\"x-trace\":\"abc\"})".into()),
     });
-    let expr_custom_ct = target.emit_json_response(&JsonResponseSpec {
+    let expr_custom_ct = cg.emit_json_response(&JsonResponseSpec {
         payload_js: "{err:\"bad\"}".into(),
         status_js: Some("400".into()),
         headers_js: Some("{\"Content-Type\":\"application/problem+json\",\"x-a\":\"1\"}".into()),
     });
-    let expr_comma = target.emit_json_response(&JsonResponseSpec {
+    let expr_comma = cg.emit_json_response(&JsonResponseSpec {
         payload_js: "sideCalls++,{comma:true}".into(),
         status_js: None,
         headers_js: None,
     });
-    let expr_undef = target.emit_json_response(&JsonResponseSpec {
+    let expr_undef = cg.emit_json_response(&JsonResponseSpec {
         payload_js: "undefined".into(),
         status_js: None,
         headers_js: None,
@@ -103,6 +109,7 @@ assert(threw, "undefined throws TypeError");
 #[test]
 fn bun_runtime_string_dispatch_small_large_and_edge_keys() {
     let target = BunTarget::default();
+    let cg: &dyn TargetCodegen = &target;
 
     let small_table = StringDispatchTable {
         scrutinee_js: "nextKey()".into(),
@@ -126,7 +133,7 @@ fn bun_runtime_string_dispatch_small_large_and_edge_keys() {
         ],
         default_js: Some("return \"miss\";".into()),
     };
-    let small_js = target.emit_string_dispatch(&small_table, "_s");
+    let small_js = cg.emit_string_dispatch(&small_table, "_s");
 
     let mut large_arms: Vec<StringDispatchArm> = (0..20)
         .map(|i| StringDispatchArm {
@@ -148,9 +155,9 @@ fn bun_runtime_string_dispatch_small_large_and_edge_keys() {
         arms: large_arms,
         default_js: Some("return -1;".into()),
     };
-    let hoisted = target.emit_hoisted_string_dispatch(&large_table, "_routeMap");
+    let hoisted = cg.emit_hoisted_string_dispatch(&large_table, "_routeMap");
     let init_js = hoisted
-        .table_init_js
+        .hoisted_decl
         .expect("large table (>= 16 arms) must emit hoisted Map initializer");
 
     let script = format!(
@@ -176,7 +183,7 @@ assert(dispatchSmall("toString") === "miss" && evalCount === 1, "small miss");
 function dispatchLarge(k) {{
   evalCount = 0;
   cur = k;
-  {dispatch_js}
+  {dispatch_stmt}
 }}
 
 for (let i = 0; i < 20; i++) {{
@@ -186,7 +193,7 @@ assert(dispatchLarge("constructor") === 900 && evalCount === 1, "large construct
 assert(dispatchLarge("__proto__") === -1 && evalCount === 1, "large __proto__ safe miss");
 assert(dispatchLarge("toString") === -1 && evalCount === 1, "large toString safe miss");
 "#,
-        dispatch_js = hoisted.dispatch_js
+        dispatch_stmt = hoisted.dispatch_stmt
     );
 
     run_in_bun(&script);
@@ -254,9 +261,55 @@ try {{
 }
 
 #[test]
-fn bun_runtime_intrinsics_parity() {
+fn bun_runtime_unified_codegen_and_intrinsics_parity() {
     let target = BunTarget::default();
+    let cg: &dyn TargetCodegen = &target;
 
+    // Unified TargetCodegen hooks
+    let reclaim_ab = cg
+        .emit_buffer_reclaim(&BufferReclaimSpec {
+            binding_js: "ab".into(),
+            kind: BufferKind::ArrayBuffer,
+            static_byte_length: Some(8192),
+            size_var_js: None,
+        })
+        .expect("8192 >= auto_free_min_bytes");
+    let reclaim_borrowed = cg
+        .emit_buffer_reclaim(&BufferReclaimSpec {
+            binding_js: "borrowedView".into(),
+            kind: BufferKind::TypedArray,
+            static_byte_length: None,
+            size_var_js: Some("ctorArg".into()),
+        })
+        .expect("dynamic TypedArray emits guarded reclaim");
+    let url_ok = cg.emit_url_can_parse(&UrlParseCheckSpec {
+        input_js: "u".into(),
+    });
+    let url_pathname = cg.emit_url_pathname(&UrlPathnameSpec {
+        url_expr_js: "fullUrl".into(),
+    });
+    let web_digest = cg.emit_web_crypto_digest(&WebCryptoDigestSpec {
+        algorithm: CryptoHashAlgorithm::Sha256,
+        data_js: "new TextEncoder().encode(\"abc\")".into(),
+    });
+    let web_uuid = cg.emit_web_crypto_uuid();
+    let stream_tx = cg.emit_stream_transform(&StreamTransformSpec {
+        fixed_length_js: None,
+    });
+    let hole = cg.emit_array_hole_check(&ArrayHoleCheckSpec {
+        array_js: "sparse".into(),
+        index_js: "idx".into(),
+    });
+    let entries_loop = cg.emit_object_entries_loop(&ObjectEntriesLoopSpec {
+        object_js: "obj".into(),
+        key_var: "k".into(),
+        value_var: "v".into(),
+        decl_kind: LoopDeclKind::Const,
+        body_js: "pairs.push(`${k}=${v}`);".into(),
+        uid: 0,
+    });
+
+    // Bun-specific intrinsics
     let h_wy = target.emit_hash(BunHashAlgorithm::Wyhash, "s", None);
     let h_wy_seed = target.emit_hash(BunHashAlgorithm::Wyhash, "s", Some("7"));
     let h_wy32 = target.emit_hash(BunHashAlgorithm::Wyhash32, "s", None);
@@ -266,32 +319,23 @@ fn bun_runtime_intrinsics_parity() {
     let h_xx32 = target.emit_hash(BunHashAlgorithm::XxHash32, "s", None);
     let h_xx64 = target.emit_hash(BunHashAlgorithm::XxHash64, "s", None);
     let h_xx3 = target.emit_hash(BunHashAlgorithm::XxHash3, "s", None);
-
     let esc_html = target.emit_escape_html("raw");
     let utf8_len = target.emit_utf8_byte_length("raw");
     let utf8_te = target.emit_utf8_encode("raw", Some("te"));
     let utf8_buf = target.emit_utf8_encode("raw", None);
-    let url_ok = target.emit_url_can_parse("u", None);
-    let url_rel = target.emit_url_can_parse("u", Some("\"https://example.com\""));
-    let reclaim = target
-        .emit_array_buffer_reclaim("ab", Some(8192))
-        .expect("8192 >= auto_free_min_bytes");
+    let url_rel = target.emit_url_can_parse_with_base("u", Some("\"https://example.com\""));
     let collect = target.emit_array_collect(&ArrayCollectSpec {
         length_js: "src.length".into(),
         out_var: "out".into(),
         index_var: "i".into(),
         elem_js: "src[i] * 3".into(),
     });
-    let hole = target.emit_array_hole_check(&ArrayHoleCheckSpec {
-        array_js: "sparse".into(),
-        index_js: "idx".into(),
-    });
 
     let script = format!(
         r#"
 const assert = (c, m) => {{ if (!c) throw new Error("ASSERT: " + m); }};
 
-// 1. Hashing
+// 1. Hashing (Bun.hash.*)
 const s = "alloykit-bun-target";
 assert(typeof ({h_wy}) === "bigint", "wyhash bigint");
 assert(({h_wy}) !== ({h_wy_seed}), "wyhash seed changes output");
@@ -326,28 +370,55 @@ for (const raw of ["", "hello", "héllo", "日本語", "🚀🔥", "a\uD800b"]) 
   }}
 }}
 
-// 4. URL.canParse parity
+// 4. URL.canParse & zero-alloc pathname extraction
 const tryUrl = (u, b) => {{ try {{ new URL(u, b); return true; }} catch {{ return false; }} }};
 for (const u of ["https://example.com/a", "not a url", "/relative/path", "://bad"]) {{
   assert(({url_ok}) === tryUrl(u), `canParse ${{u}}`);
   assert(({url_rel}) === tryUrl(u, "https://example.com"), `canParse rel ${{u}}`);
 }}
+for (const fullUrl of [
+  "https://example.com/api/v1/users?active=1#top",
+  "https://example.com",
+  "https://example.com?q=1",
+  "https://example.com/a/b",
+]) {{
+  assert(({url_pathname}) === new URL(fullUrl).pathname, `pathname parity for ${{fullUrl}}`);
+}}
 
-// 5. ArrayBuffer reclamation
+// 5. Web Crypto digest & UUID + TransformStream
+const digestBuf = await ({web_digest});
+assert(digestBuf instanceof ArrayBuffer && digestBuf.byteLength === 32, "sha256 32 bytes");
+const uuid = {web_uuid};
+assert(typeof uuid === "string" && uuid.length === 36, "uuid v4 length");
+const tx = {stream_tx};
+assert(tx instanceof TransformStream, "TransformStream instance");
+
+// 6. ArrayBuffer reclamation + borrowed caller buffer preservation
 const ab = new ArrayBuffer(8192);
-{reclaim};
+{reclaim_ab}
 assert(ab.detached === true && ab.byteLength === 0, "ArrayBuffer detached");
 
-// 6. JSC new Array(n) collect
+const callerAb = new ArrayBuffer(16384);
+const ctorArg = callerAb;
+const borrowedView = new Uint8Array(ctorArg);
+{reclaim_borrowed}
+assert(callerAb.detached === false && callerAb.byteLength === 16384, "borrowed ArrayBuffer NOT detached");
+
+// 7. JSC new Array(n) collect + sparse hole check + Object.entries loop
 const src = [1, 2, 3, 4, 5];
 {collect}
 assert(JSON.stringify(out) === "[3,6,9,12,15]", "array collect");
 
-// 7. JSC sparse-array hole check
 const sparse = [10, , 30, , 50];
 for (let idx = 0; idx < sparse.length; idx++) {{
   assert(({hole}) === Object.hasOwn(sparse, idx), `hole check idx=${{idx}}`);
 }}
+
+const proto = {{ inherited: 999 }};
+const obj = Object.assign(Object.create(proto), {{ a: 1, b: 2 }});
+const pairs = [];
+{entries_loop}
+assert(JSON.stringify(pairs) === '["a=1","b=2"]', "Object.entries ignores prototype keys");
 "#
     );
 

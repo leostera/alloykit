@@ -16,16 +16,6 @@ pub(crate) fn wrap_arg(expr: &str) -> String {
     }
 }
 
-/// Parenthesize `expr` when placed as the receiver of a member expression like `<expr>.transfer(0)`.
-pub(crate) fn wrap_member_receiver(expr: &str) -> String {
-    let trimmed = expr.trim();
-    if is_simple_member_expr(trimmed) {
-        trimmed.to_string()
-    } else {
-        format!("({trimmed})")
-    }
-}
-
 /// Parenthesize `expr` when placed on the LHS of `===` or `in`.
 pub(crate) fn wrap_equality_operand(expr: &str) -> String {
     let trimmed = expr.trim();

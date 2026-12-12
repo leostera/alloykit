@@ -111,7 +111,7 @@ pub const OVEN_BUN_JSC: TargetProfile = TargetProfile {
     auto_free_min_bytes: 8192,
     omit_transfer_feature_check: true,
     pre_await_drop: false,
-    use_fast_json_response: false,
+    use_fast_json_response: true,
     prefer_native_web_fast_paths: true,
     disallow_dynamic_codegen: false,
     inline_bytecode_budget: 700,
