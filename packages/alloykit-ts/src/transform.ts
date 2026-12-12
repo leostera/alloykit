@@ -247,6 +247,15 @@ function isStaticallyPureExpr(node: ts.Node): boolean {
       if (ts.isIdentifier(recv) && recv.text === "Math" && PURE_MATH_METHODS.has(m)) return true;
       if (ts.isIdentifier(recv) && recv.text === "Number" && PURE_NUMBER_METHODS.has(m)) return true;
       if (PURE_STRING_OR_ARRAY_METHODS.has(m) && isStaticallyPureExpr(recv)) return true;
+      // Stateless RegExp literal `.test(arg)` (no `g` or `y` flags -> zero `lastIndex` mutation!)
+      if (m === "test" && node.arguments.length === 1) {
+        const uRecv = unwrapParens(recv);
+        if (ts.isRegularExpressionLiteral(uRecv)) {
+          const lastSlash = uRecv.text.lastIndexOf("/");
+          const flags = lastSlash >= 0 ? uRecv.text.slice(lastSlash + 1) : "";
+          if (!flags.includes("g") && !flags.includes("y")) return true;
+        }
+      }
       return false;
     }
     // Pure primitive casts: Number(x), String(x), Boolean(x)
@@ -2545,9 +2554,11 @@ async function runTsPass(
       const isSingleReduce =
         ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "reduce";
       const pipeIr = matchArrayPipeline(node, sf, source, isSingleReduce ? 1 : 2, undefined, undefined, flowEnv);
+      // Never re-lower `ts:forOfFusion`'s dead `else { for (const x of __ak_faN.filter(...)) }` branch!
       // Under optimize: "size", skip code-expanding fallback array pipelines unless receiver is proven Array!
       if (
         pipeIr &&
+        !pipeIr.receiverExpr.startsWith("__ak_fa") &&
         !typedArrayBindings.has(pipeIr.receiverExpr) &&
         (options.optimize !== "size" || pipeIr.receiverIsKnownArray)
       ) {

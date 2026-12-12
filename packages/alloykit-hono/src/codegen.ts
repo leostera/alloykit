@@ -410,38 +410,61 @@ ${nf.scalarBodyJs}
   lines.push(`  let __ak_reachedEnd = false;`);
   lines.push(`  try {`);
 
+  // Split app.entries into:
+  //   - prefixEntries (middlewares, ALL/multi-method routes, or routes whose terminal handler uses next())
+  //   - tailRoutes (all trailing single-method terminal routes after the last middleware/usesNext entry!)
+  // Tail routes can be partitioned by HTTP method and short-circuited on first match (so GET /health
+  // runs ONE O(1) switch and skips ALL POST/DELETE checks and ALL trailing RegExp.exec() calls!).
+  let tailStart = app.entries.length;
+  for (let idx = app.entries.length - 1; idx >= 0; idx--) {
+    const ent = app.entries[idx]!;
+    const lastH = ent.handlers[ent.handlers.length - 1];
+    const isTerminalSingleMethod =
+      ent.kind === "route" &&
+      ent.methods.length === 1 &&
+      !ent.methods.includes("ALL") &&
+      lastH !== undefined &&
+      !lastH.usesNext;
+    if (isTerminalSingleMethod) {
+      tailStart = idx;
+    } else {
+      break;
+    }
+  }
+
   let matchIdx = 0;
+
+  // 1) Emit prefix entries in exact registration order (coalescing contiguous static same-method entries)
   let ei = 0;
-  while (ei < app.entries.length) {
+  while (ei < tailStart) {
     const entry = app.entries[ei]!;
-    // Coalesce contiguous exact-static routes with the same single HTTP method into O(1) switch(__ak_path)!
     if (entry.path.isStatic && entry.methods.length === 1 && !entry.methods.includes("ALL")) {
       const method = entry.methods[0]!;
-      const byPath = new Map<string, Array<{ readonly hRef: string }>>();
+      const byPathRaw = new Map<string, Array<{ readonly src: string; readonly stmtIdx: number }>>();
       let ej = ei;
       while (
-        ej < app.entries.length &&
+        ej < tailStart &&
         app.entries[ej]!.path.isStatic &&
         app.entries[ej]!.methods.length === 1 &&
         app.entries[ej]!.methods[0] === method
       ) {
         const cur = app.entries[ej]!;
-        let list = byPath.get(cur.path.raw);
+        let list = byPathRaw.get(cur.path.raw);
         if (!list) {
           list = [];
-          byPath.set(cur.path.raw, list);
+          byPathRaw.set(cur.path.raw, list);
         }
         for (const h of cur.handlers) {
-          list.push({ hRef: hoistFn(h.rawFnSource, cur.stmtIdx ?? -1) });
+          list.push({ src: h.rawFnSource, stmtIdx: cur.stmtIdx ?? -1 });
         }
         ej++;
       }
-      if (byPath.size >= 2) {
+      if (byPathRaw.size >= 2) {
         const mCond = method === "GET" ? `__ak_method === "GET" || __ak_isHead` : `__ak_method === ${JSON.stringify(method)}`;
         lines.push(`    if (${mCond}) {`);
         lines.push(`      switch (__ak_path) {`);
-        for (const [p, hs] of byPath) {
-          const pushArgs = hs.map((x) => `${x.hRef}, ${rt.EMPTY_PARAMS}`).join(", ");
+        for (const [p, hs] of byPathRaw) {
+          const pushArgs = hs.map((x) => `${hoistFn(x.src, x.stmtIdx)}, ${rt.EMPTY_PARAMS}`).join(", ");
           lines.push(`        case ${JSON.stringify(p)}: __ak_chain.push(${pushArgs}); break;`);
         }
         lines.push(`      }`);
@@ -471,6 +494,83 @@ ${nf.scalarBodyJs}
     }
     lines.push(`    }`);
     ei++;
+  }
+
+  // 2) Emit tail terminal routes partitioned by HTTP method, with O(1) switch(__ak_path) + short-circuit!
+  if (tailStart < app.entries.length) {
+    const byMethod = new Map<HttpMethod, RouteEntryIR[]>();
+    for (let idx = tailStart; idx < app.entries.length; idx++) {
+      const r = app.entries[idx]!;
+      const m = r.methods[0]!;
+      let list = byMethod.get(m);
+      if (!list) {
+        list = [];
+        byMethod.set(m, list);
+      }
+      list.push(r);
+    }
+
+    let firstMethod = true;
+    for (const [method, list] of byMethod) {
+      const mCond = method === "GET" ? `__ak_method === "GET" || __ak_isHead` : `__ak_method === ${JSON.stringify(method)}`;
+      lines.push(`    ${firstMethod ? "if" : "else if"} (${mCond}) {`);
+      firstMethod = false;
+
+      // Group contiguous static routes into O(1) switch(__ak_path), short-circuiting ALL later routes via __ak_hit!
+      const needHitFlag = list.length > 1;
+      if (needHitFlag) lines.push(`      let __ak_hit = false;`);
+      let ri = 0;
+      while (ri < list.length) {
+        const r = list[ri]!;
+        if (r.path.isStatic) {
+          const batch: RouteEntryIR[] = [];
+          const seenPaths = new Set<string>();
+          let rj = ri;
+          while (rj < list.length && list[rj]!.path.isStatic) {
+            const cur = list[rj]!;
+            if (!seenPaths.has(cur.path.raw)) {
+              seenPaths.add(cur.path.raw);
+              batch.push(cur);
+            }
+            rj++;
+          }
+          if (batch.length >= 2) {
+            const guardPrefix = needHitFlag && ri > 0 ? "if (!__ak_hit) " : "";
+            lines.push(`      ${guardPrefix}switch (__ak_path) {`);
+            for (const br of batch) {
+              const pushArgs = br.handlers
+                .map((h) => `${hoistFn(h.rawFnSource, br.stmtIdx ?? -1)}, ${rt.EMPTY_PARAMS}`)
+                .join(", ");
+              const setHit = needHitFlag && rj < list.length ? " __ak_hit = true;" : "";
+              lines.push(`        case ${JSON.stringify(br.path.raw)}: __ak_chain.push(${pushArgs});${setHit} break;`);
+            }
+            lines.push(`      }`);
+            ri = rj;
+            continue;
+          }
+        }
+
+        const id = `__ak_e${matchIdx++}`;
+        if (!r.path.isStatic && r.path.paramNames.length > 0) used.add("dec");
+        const matcher = emitPathMatcher(r.path, "__ak_path", rt.dec, id);
+        const entryParams = matcher.paramVars.size === 0 ? rt.EMPTY_PARAMS : buildParamsObject(matcher.paramVars);
+        const pushArgs = r.handlers
+          .map((h) => `${hoistFn(h.rawFnSource, r.stmtIdx ?? -1)}, ${entryParams}`)
+          .join(", ");
+        const cond = needHitFlag && ri > 0 ? `!__ak_hit && (${matcher.cond})` : matcher.cond;
+        if (matcher.declVar) lines.push(`      let ${matcher.declVar};`);
+        lines.push(`      if (${cond}) {`);
+        if (matcher.setup) {
+          for (const sl of matcher.setup.split("\n")) lines.push(`        ${sl}`);
+        }
+        if (pushArgs.length > 0) lines.push(`        __ak_chain.push(${pushArgs});`);
+        if (needHitFlag && ri < list.length - 1) lines.push(`        __ak_hit = true;`);
+        lines.push(`      }`);
+        ri++;
+      }
+
+      lines.push(`    }`);
+    }
   }
 
   const nfArg = hasCustomNotFound ? `, ${hoistedNotFound!}` : "";
