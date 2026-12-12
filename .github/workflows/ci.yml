@@ -28,6 +28,28 @@ jobs:
       - name: Dry-run package publish tarballs
         run: bun run publish:all --dry-run
 
+  rust-alloyc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust alloyc workspace tests
+        run: cargo test --workspace --locked
+      - name: Build native Rust alloyc CLI & N-API addon
+        run: |
+          cargo build --release --locked -p alloyc-cli -p alloyc-napi
+          cp target/release/liballoyc_napi.so target/release/alloyc.node
+      - name: Install JS dependencies & build packages
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Verify all 5 post-bundle plugins (Vite, esbuild, Bun, Rolldown, Wrangler) with native Rust NAPI
+        run: bun test --timeout 30000 test/plugins-postbundle.test.ts
+
   lean-proofs:
     runs-on: ubuntu-latest
     steps:

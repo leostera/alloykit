@@ -51,10 +51,12 @@ const PACKAGES_IN_ORDER = [
   "alloykit-xstate",
   "alloykit-trpc",
   "alloykit-hono",
+  "alloykit-alloyc",
   "alloykit-vite",
   "alloykit-esbuild",
   "alloykit-bun",
-  "alloykit-alloyc",
+  "alloykit-rolldown",
+  "alloykit-wrangler",
 ] as const;
 
 interface CommandResult {

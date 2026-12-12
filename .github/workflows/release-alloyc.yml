@@ -1,0 +1,218 @@
+name: release-alloyc
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alloyc-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build alloyc (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            napi_target: aarch64-apple-darwin
+            bin: alloyc
+            napi_lib: liballoyc_napi.dylib
+            arch: ARM64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            napi_target: x86_64-apple-darwin
+            bin: alloyc
+            napi_lib: liballoyc_napi.dylib
+            arch: X64
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            napi_target: x86_64-unknown-linux-gnu
+            bin: alloyc
+            napi_lib: liballoyc_napi.so
+            arch: X64
+            musl: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            napi_target: aarch64-unknown-linux-gnu
+            bin: alloyc
+            napi_lib: liballoyc_napi.so
+            arch: ARM64
+            musl: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            napi_target: x86_64-pc-windows-msvc
+            bin: alloyc.exe
+            napi_lib: alloyc_napi.dll
+            arch: X64
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }},${{ matrix.napi_target }}
+      - name: Install musl tools (Linux static CLI)
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build native Rust alloyc CLI & N-API addon
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          NAPI_TARGET: ${{ matrix.napi_target }}
+          BIN: ${{ matrix.bin }}
+          NAPI_LIB: ${{ matrix.napi_lib }}
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          cargo build --release --locked -p alloyc-cli --target "$TARGET"
+          cargo build --release --locked -p alloyc-napi --target "$NAPI_TARGET"
+          "./target/$TARGET/release/$BIN" --help >/dev/null
+      - name: Stage vendor slice and release archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          NAPI_TARGET: ${{ matrix.napi_target }}
+          BIN: ${{ matrix.bin }}
+          NAPI_LIB: ${{ matrix.napi_lib }}
+        run: |
+          node scripts/stage-alloyc-npm.mjs \
+            --target "$TARGET" \
+            --binary "target/$TARGET/release/$BIN" \
+            --napi "target/$NAPI_TARGET/release/$NAPI_LIB" \
+            --out target/release-ci/npm
+          mkdir -p target/release-ci/archives
+          archive="$PWD/target/release-ci/archives/alloyc-$TARGET"
+          if [[ "$TARGET" == *windows* ]]; then
+            (cd "target/$TARGET/release" && 7z a "$archive.zip" "$BIN")
+          else
+            tar -czf "$archive.tar.gz" -C "target/$TARGET/release" "$BIN"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alloyc-npm-${{ matrix.target }}
+          path: target/release-ci/npm
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alloyc-archive-${{ matrix.target }}
+          path: target/release-ci/archives
+          if-no-files-found: error
+
+  stage-and-verify:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: alloyc-npm-*
+          path: target/release-ci/npm
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: alloyc-archive-*
+          path: target/release-ci/archives
+          merge-multiple: true
+      - name: Build JS/TS wrappers and stage multi-arch @alloykit/alloyc package
+        shell: bash
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+          VERSION_ARG=""
+          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            VERSION_ARG="--version ${GITHUB_REF_NAME#v}"
+          fi
+          node scripts/stage-alloyc-npm.mjs --main $VERSION_ARG --out target/release-ci/npm
+      - name: Smoke-test staged Linux CLI binary & in-process N-API addon
+        shell: bash
+        run: |
+          PKG_DIR="$PWD/target/release-ci/npm/alloykit-alloyc"
+          node "$PKG_DIR/bin/alloyc" --help >/dev/null
+          node -e '
+            const addon = require(process.argv[1]);
+            const res = addon.compileBundleSync("const C={v:2};export const x=C.v+3;");
+            if (!res.code.includes("5")) throw new Error("unexpected output: " + res.code);
+            console.log("NAPI smoke-test OK:", res.code, "ms=", res.stats.totalMs);
+          ' "$PKG_DIR/vendor/linux-x64/alloyc.node"
+      - name: Pack verified multi-arch @alloykit/alloyc tarball
+        shell: bash
+        run: |
+          mkdir -p target/release-ci/tarballs
+          # Rewrite workspace:* dependency specifiers to concrete version before packing
+          node -e '
+            const fs = require("node:fs");
+            const p = "target/release-ci/npm/alloykit-alloyc/package.json";
+            const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+            for (const depMap of [pkg.dependencies, pkg.optionalDependencies]) {
+              if (!depMap) continue;
+              for (const [k, v] of Object.entries(depMap)) {
+                if (v === "workspace:*") depMap[k] = pkg.version;
+              }
+            }
+            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+          '
+          tgz=$(npm pack ./target/release-ci/npm/alloykit-alloyc --ignore-scripts --silent --pack-destination target/release-ci/tarballs)
+          mv "target/release-ci/tarballs/$tgz" target/release-ci/tarballs/alloykit-alloyc.tgz
+          ls -lh target/release-ci/tarballs/alloykit-alloyc.tgz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alloyc-staged-release
+          path: target/release-ci
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: stage-and-verify
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@v4
+        with:
+          name: alloyc-staged-release
+          path: target/release-ci
+      - name: Ensure npm >= 11.5.1 for OIDC trusted publishing
+        run: |
+          npm --version
+          node -e 'const [a, b, c] = process.argv[1].split(".").map(Number); process.exit(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))) ? 0 : 1)' "$(npm --version)" \
+            || npm install -g npm@latest
+      - name: Publish multi-arch @alloykit/alloyc tarball via npm OIDC
+        run: |
+          npm publish target/release-ci/tarballs/alloykit-alloyc.tgz --provenance --access public --loglevel=verbose
+      - name: Upload native alloyc archives to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+          fi
+          gh release upload "$GITHUB_REF_NAME" target/release-ci/archives/* --clobber
