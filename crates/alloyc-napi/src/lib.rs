@@ -3,6 +3,7 @@ use alloyc_adapter_drizzle::DrizzleAdapter;
 use alloyc_adapter_hono::HonoAdapter;
 use alloyc_adapter_schema::SchemaAdapter;
 use alloyc_adapter_trpc::TrpcAdapter;
+use alloyc_adapter_xstate::XStateAdapter;
 use alloyc_air::target::{resolve_target_profile, GENERIC_ES_ANY};
 use alloyc_opt::{compile_bundle, CompileOptions, CompileStats, CompileTimings};
 use napi::Result;
@@ -161,7 +162,8 @@ pub fn compile_bundle_sync(
     let hono = HonoAdapter;
     let trpc = TrpcAdapter;
     let drizzle = DrizzleAdapter;
-    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &trpc, &drizzle];
+    let xstate = XStateAdapter;
+    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &trpc, &drizzle, &xstate];
 
     let res = compile_bundle(
         &bundle_code,

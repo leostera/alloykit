@@ -7,7 +7,7 @@ use oxc_ast::ast::{
     Statement, VariableDeclarationKind,
 };
 use oxc_ast_visit::{walk, Visit};
-use oxc_codegen::{Codegen, CodegenOptions};
+use oxc_codegen::{Codegen, CodegenOptions, CommentOptions, LegalComment};
 use oxc_minifier::{CompressOptions, MangleOptions, Minifier, MinifierOptions};
 use oxc_parser::Parser;
 use oxc_sourcemap::OwnedSourceMap;
@@ -111,6 +111,16 @@ pub fn minify_js_with_chain(
     let emit_map = options.input_map_json.is_some();
     let codegen_opts = CodegenOptions {
         minify: options.mangle,
+        comments: if options.mangle {
+            CommentOptions {
+                normal: false,
+                jsdoc: false,
+                annotation: false,
+                legal: LegalComment::Inline,
+            }
+        } else {
+            CommentOptions::default()
+        },
         source_map_path: emit_map.then(|| PathBuf::from(options.file_path)),
         ..CodegenOptions::default()
     };

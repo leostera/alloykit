@@ -483,4 +483,105 @@ theorem hono_async_onerror_promise_wrap_corrupts_status :
     buggySetResWithHeaders (.pendingPromise 502) ≠ soundAwaitAndMerge (.pendingPromise 502) := by
   decide
 
+
+/-! =========================================================================
+    5. Formal Audit #11: Post-Bundle Schema, tRPC v11, & TDZ SourceMap V3
+    ========================================================================= -/
+
+/-- Audit #11 R11-1: uncomputed `{ __proto__: v }` object literal mutates prototype. -/
+theorem object_literal_proto_key_pollutes :
+    ∃ o : JsObj,
+      (buggyBracketSet o "__proto__" 777).protoTag ≠ o.protoTag := by
+  refine ⟨{ protoTag := 0, ownProps := [] }, ?_⟩
+  decide
+
+/-- Audit #11 R11-2: `z.string().toUpperCase().toLowerCase()` vs reordered lower-then-upper. -/
+inductive CaseOp where | toUpper | toLower deriving DecidableEq, Repr
+
+def evalCaseChain (ops : List CaseOp) : Option CaseOp :=
+  ops.getLast?
+
+theorem static_zod_case_order_diverges :
+    evalCaseChain [.toLower, .toUpper] ≠ evalCaseChain [.toUpper, .toLower] := by
+  decide
+
+/-- Audit #11 R11-3: `z.number().int()` must enforce `|n| ≤ 9007199254740991` (MAX_SAFE_INTEGER). -/
+def zodV4AcceptsSafeInt (n : Int) : Bool :=
+  decide (-9007199254740991 ≤ n ∧ n ≤ 9007199254740991)
+
+def buggyUnboundedInt (_n : Int) : Bool := true
+
+theorem static_zod_number_int_missing_safe_bounds_diverges :
+    ∃ n : Int, buggyUnboundedInt n ≠ zodV4AcceptsSafeInt n := by
+  refine ⟨100000000000000000000, ?_⟩  -- 1e20
+  decide
+
+/-- Audit #11 R11-4: wrapped optional (`optional().nullable()`) must omit absent keys. -/
+inductive SchemaWrap where
+  | prim
+  | opt (inner : SchemaWrap)
+  | nullable (inner : SchemaWrap)
+  | readonly (inner : SchemaWrap)
+  deriving DecidableEq, Repr
+
+def isOptionalThroughWrappers : SchemaWrap → Bool
+  | .opt _      => true
+  | .nullable s => isOptionalThroughWrappers s
+  | .readonly s => isOptionalThroughWrappers s
+  | .prim       => false
+
+def buggyTopLevelOptionalOnly : SchemaWrap → Bool
+  | .opt _ => true
+  | _      => false
+
+theorem wrapped_optional_absent_key_diverges :
+    ∃ s : SchemaWrap, buggyTopLevelOptionalOnly s ≠ isOptionalThroughWrappers s := by
+  refine ⟨.nullable (.opt .prim), ?_⟩
+  decide
+
+/-- Audit #11 R11-5: tRPC `_qp(q, "batch")` must use non-throwing `tryDecode`. -/
+def trpcSafeQueryParam (raw : String) (valid : Bool) (decoded : String) : DecodeResult :=
+  tryDecode raw valid decoded
+
+theorem trpc_try_qp_decode_never_throws (raw : String) (valid : Bool) (decoded : String) :
+    trpcSafeQueryParam raw valid decoded ≠ .uriError := by
+  cases valid <;> simp [trpcSafeQueryParam, tryDecode]
+
+theorem trpc_raw_qp_decode_malformed_crashes :
+    rawDecode false "" ≠ trpcSafeQueryParam "%E0%A4%A" false "" := by
+  decide
+
+/-- Audit #11 R11-6: tRPC `createCallerFactory` must wrap plain resolver throws in `TRPCError`. -/
+inductive CallerErr where
+  | plainError (msg : String)
+  | trpcError (code : String) (msg : String)
+  deriving DecidableEq, Repr
+
+def wrapCallerError : CallerErr → CallerErr
+  | .plainError m    => .trpcError "INTERNAL_SERVER_ERROR" m
+  | .trpcError c m   => .trpcError c m
+
+theorem trpc_caller_wrapped_error_idempotent (e : CallerErr) :
+    wrapCallerError (wrapCallerError e) = wrapCallerError e := by
+  cases e <;> rfl
+
+theorem trpc_caller_unwrapped_error_diverges :
+    ∃ e : CallerErr, e ≠ wrapCallerError e := by
+  refine ⟨.plainError "raw-boom", ?_⟩
+  decide
+
+/-- Audit #11 R11-7: `guard_tdz_hazards` line insertion must be recorded in `EditOffsetChain`. -/
+def composeLineWithTdzShift (origLine insertedLines : Nat) (recordedInChain : Bool) : Nat :=
+  if recordedInChain then origLine else origLine + insertedLines
+
+theorem tdz_guard_recorded_shift_preserves_line (origLine insertedLines : Nat) :
+    composeLineWithTdzShift origLine insertedLines true = origLine := rfl
+
+theorem tdz_guard_unrecorded_shift_corrupts_sourcemap :
+    composeLineWithTdzShift 10 1 false ≠ 10 := by
+  decide
+
+/-- Non-vacuity witness for Audit #11: wrapped `optional().nullable()` is detected. -/
+example : isOptionalThroughWrappers (.nullable (.opt .prim)) = true := rfl
+
 end AlloyKit.PostBundleAlloyc

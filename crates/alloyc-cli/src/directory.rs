@@ -4,6 +4,7 @@ use alloyc_adapter_drizzle::DrizzleAdapter;
 use alloyc_adapter_hono::HonoAdapter;
 use alloyc_adapter_schema::SchemaAdapter;
 use alloyc_adapter_trpc::TrpcAdapter;
+use alloyc_adapter_xstate::XStateAdapter;
 use alloyc_air::TargetProfile;
 use alloyc_opt::{compile_bundle, CompileError, CompileOptions};
 use rayon::prelude::*;
@@ -205,7 +206,8 @@ fn compile_one_chunk(
     let hono = HonoAdapter;
     let trpc = TrpcAdapter;
     let drizzle = DrizzleAdapter;
-    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &trpc, &drizzle];
+    let xstate = XStateAdapter;
+    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &trpc, &drizzle, &xstate];
     let file_str = rel_path.to_string_lossy();
     let res = compile_bundle(
         &input_code,

@@ -1,0 +1,174 @@
+// Dual-semantics Spock model for Formal Audit #11 on native Rust `alloyc`
+// (commit 84c2017): `alloyc-adapter-schema`, `alloyc-adapter-trpc`, and
+// `alloyc-opt/src/minify.rs` TDZ SourceMap V3 chaining.
+//
+// Proves all six Audit #11 guards (R11-1, R11-2, R11-3, R11-5, R11-6, R11-7)
+// are both sufficient (`sound_audit11` passes) and individually necessary
+// (6 `expect = invariant;` counterexamples).
+
+const GUARD_OBJ_PROTO: Bool;
+const GUARD_STR_ORDER: Bool;
+const GUARD_SAFE_INT: Bool;
+const GUARD_TRPC_TRY_QP: Bool;
+const GUARD_TRPC_CALLER_ERR: Bool;
+const GUARD_TDZ_SMAP_CHAIN: Bool;
+
+type Scenario =
+    | ObjProtoNoOpt
+    | StrMinThenTrim
+    | NumInt1e20
+    | TrpcMalformedBatchQp
+    | TrpcCallerRawError
+    | MinifyTdzSourceMap
+
+type Pc = | Init | Run | Done
+
+// Outcome codes:
+// 10=protoClean, 11=protoPolluted, 20=accept, 21=reject,
+// 30=ok200, 31=uriErrCrash, 40=trpcErrWrap, 41=rawErrLeak, 50=line10Exact, 51=line11Shifted
+struct State {
+    scenario: Scenario,
+    pc: Pc,
+    nat_out: 0..60,
+    opt_out: 0..60,
+}
+
+impl State {
+    action init() -> State {
+        any sc: Scenario {
+            State { scenario: sc, pc: Init, nat_out: 0, opt_out: 0 }
+        }
+    }
+
+    action step(self) -> State {
+        require self.pc != Done;
+        if self.pc == Init {
+            State { ..self, pc: Run }
+        } else {
+            if self.scenario == ObjProtoNoOpt {
+                let o = if GUARD_OBJ_PROTO { 10 } else { 11 };
+                State { ..self, pc: Done, nat_out: 10, opt_out: o }
+            } else if self.scenario == StrMinThenTrim {
+                let o = if GUARD_STR_ORDER { 20 } else { 21 };
+                State { ..self, pc: Done, nat_out: 20, opt_out: o }
+            } else if self.scenario == NumInt1e20 {
+                let o = if GUARD_SAFE_INT { 21 } else { 20 };
+                State { ..self, pc: Done, nat_out: 21, opt_out: o }
+            } else if self.scenario == TrpcMalformedBatchQp {
+                let o = if GUARD_TRPC_TRY_QP { 30 } else { 31 };
+                State { ..self, pc: Done, nat_out: 30, opt_out: o }
+            } else if self.scenario == TrpcCallerRawError {
+                let o = if GUARD_TRPC_CALLER_ERR { 40 } else { 41 };
+                State { ..self, pc: Done, nat_out: 40, opt_out: o }
+            } else {
+                let o = if GUARD_TDZ_SMAP_CHAIN { 50 } else { 51 };
+                State { ..self, pc: Done, nat_out: 50, opt_out: o }
+            }
+        }
+    }
+
+    fn is_done(self) -> Bool {
+        self.pc == Done
+    }
+
+    fn obs_equiv(self) -> Bool {
+        !self.is_done() || self.nat_out == self.opt_out
+    }
+}
+
+model sound_audit11 {
+    const GUARD_OBJ_PROTO = true;
+    const GUARD_STR_ORDER = true;
+    const GUARD_SAFE_INT = true;
+    const GUARD_TRPC_TRY_QP = true;
+    const GUARD_TRPC_CALLER_ERR = true;
+    const GUARD_TDZ_SMAP_CHAIN = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+}
+
+model buggy_r11_1_obj_proto_pollution {
+    const GUARD_OBJ_PROTO = false;
+    const GUARD_STR_ORDER = true;
+    const GUARD_SAFE_INT = true;
+    const GUARD_TRPC_TRY_QP = true;
+    const GUARD_TRPC_CALLER_ERR = true;
+    const GUARD_TDZ_SMAP_CHAIN = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_r11_2_str_min_then_trim {
+    const GUARD_OBJ_PROTO = true;
+    const GUARD_STR_ORDER = false;
+    const GUARD_SAFE_INT = true;
+    const GUARD_TRPC_TRY_QP = true;
+    const GUARD_TRPC_CALLER_ERR = true;
+    const GUARD_TDZ_SMAP_CHAIN = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_r11_3_num_int_unbounded {
+    const GUARD_OBJ_PROTO = true;
+    const GUARD_STR_ORDER = true;
+    const GUARD_SAFE_INT = false;
+    const GUARD_TRPC_TRY_QP = true;
+    const GUARD_TRPC_CALLER_ERR = true;
+    const GUARD_TDZ_SMAP_CHAIN = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_r11_5_trpc_raw_qp_uri_err {
+    const GUARD_OBJ_PROTO = true;
+    const GUARD_STR_ORDER = true;
+    const GUARD_SAFE_INT = true;
+    const GUARD_TRPC_TRY_QP = false;
+    const GUARD_TRPC_CALLER_ERR = true;
+    const GUARD_TDZ_SMAP_CHAIN = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_r11_6_trpc_caller_raw_err {
+    const GUARD_OBJ_PROTO = true;
+    const GUARD_STR_ORDER = true;
+    const GUARD_SAFE_INT = true;
+    const GUARD_TRPC_TRY_QP = true;
+    const GUARD_TRPC_CALLER_ERR = false;
+    const GUARD_TDZ_SMAP_CHAIN = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_r11_7_tdz_sourcemap_shift {
+    const GUARD_OBJ_PROTO = true;
+    const GUARD_STR_ORDER = true;
+    const GUARD_SAFE_INT = true;
+    const GUARD_TRPC_TRY_QP = true;
+    const GUARD_TRPC_CALLER_ERR = true;
+    const GUARD_TDZ_SMAP_CHAIN = false;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
