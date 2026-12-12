@@ -59,6 +59,7 @@ export interface NativeCompileOptions {
 export interface NativeCompileResult {
   readonly code: string;
   readonly engine: "rust";
+  readonly transport: "napi" | "cli";
   readonly binaryPath: string;
   readonly stats: NativeAlloycStats;
 }
@@ -66,32 +67,81 @@ export interface NativeCompileResult {
 export interface CompileBundleAutoOptions extends CompileBundleOptions {
   /**
    * Execution engine:
-   * - `"auto"` (default): use native Rust `alloyc` when available and compatible, else TS fallback.
-   * - `"rust"`: require native Rust `alloyc` (throws if binary cannot be found).
+   * - `"auto"` (default): use native Rust `alloyc` (NAPI in-process preferred, else CLI binary) when available and compatible, else TS fallback.
+   * - `"rust"`: require native Rust `alloyc` (throws if neither NAPI addon nor CLI binary can be found).
    * - `"ts"`: force the TypeScript post-bundle pipeline.
    */
   readonly engine?: AlloycEngine;
-  /** Explicit path to the native Rust `alloyc` executable. */
+  /** Explicit path to the native Rust `alloyc` executable (forces CLI transport when set). */
   readonly nativeBinary?: string;
+  /** Explicit path to the native Rust `alloyc.node` NAPI addon. */
+  readonly nativeAddon?: string;
 }
 
 export interface CompileBundleAutoResult {
   readonly code: string;
   readonly map?: SourceMapV3;
   readonly engine: "rust" | "ts";
+  readonly transport?: "napi" | "cli";
   readonly binaryPath?: string;
   readonly nativeStats?: NativeAlloycStats;
   readonly tsResult?: CompileBundleResult;
 }
 
-const BIN_NAME = process.platform === "win32" ? "alloyc.exe" : "alloyc";
+interface LoadedNapiAddon {
+  compileBundleSync(
+    code: string,
+    options?: {
+      filePath?: string;
+      sourceMapJson?: string;
+      target?: string;
+      enableAdapters?: boolean;
+      enableConstFold?: boolean;
+      minify?: boolean;
+      computeGzipStats?: boolean;
+    },
+  ): {
+    code: string;
+    stats: {
+      file: string;
+      target: string;
+      inputBytes: number;
+      outputBytes: number;
+      inputGzipBytes?: number;
+      outputGzipBytes?: number;
+      adapterSites: number;
+      erasedPackages: string[];
+      deletedLibraryStatements: number;
+      constFoldSites: number;
+      totalMs: number;
+      parseMs: number;
+      provenanceMs: number;
+      adaptersMs: number;
+      eraseMs: number;
+      constFoldMs: number;
+      minifyMs: number;
+    };
+  };
+}
 
-function walkUpForBinary(startDir: string): string | null {
+const BIN_NAME = process.platform === "win32" ? "alloyc.exe" : "alloyc";
+const NAPI_FILE_NAME = "alloyc.node";
+const VENDOR_PLATFORMS: Record<string, { readonly bin: string; readonly napi: string }> = {
+  "darwin:arm64": { bin: "darwin-arm64/alloyc", napi: "darwin-arm64/alloyc.node" },
+  "darwin:x64": { bin: "darwin-x64/alloyc", napi: "darwin-x64/alloyc.node" },
+  "linux:x64": { bin: "linux-x64/alloyc", napi: "linux-x64/alloyc.node" },
+  "linux:arm64": { bin: "linux-arm64/alloyc", napi: "linux-arm64/alloyc.node" },
+  "win32:x64": { bin: "win32-x64/alloyc.exe", napi: "win32-x64/alloyc.node" },
+};
+
+const napiCache = new Map<string, LoadedNapiAddon | null>();
+
+function walkUpForArtifact(startDir: string, fileName: string): string | null {
   let dir = resolve(startDir);
   for (let i = 0; i < 8; i++) {
-    const rel = join(dir, "target", "release", BIN_NAME);
+    const rel = join(dir, "target", "release", fileName);
     if (existsSync(rel)) return rel;
-    const dbg = join(dir, "target", "debug", BIN_NAME);
+    const dbg = join(dir, "target", "debug", fileName);
     if (existsSync(dbg)) return dbg;
     const parent = dirname(dir);
     if (parent === dir) break;
@@ -101,11 +151,63 @@ function walkUpForBinary(startDir: string): string | null {
 }
 
 /**
- * Locate the native Rust `alloyc` binary:
+ * Locate the in-process native Rust N-API addon (`alloyc.node`):
+ * 1. Explicit `overridePath` or `process.env.ALLOYC_NAPI`
+ * 2. Bundled multi-arch `vendor/<platform-arch>/alloyc.node` (spock layout)
+ * 3. Workspace-local `target/release/alloyc.node` or `target/debug/alloyc.node`
+ */
+export function resolveNativeNapiAddon(overridePath?: string): string | null {
+  if (overridePath) {
+    return existsSync(overridePath) ? resolve(overridePath) : null;
+  }
+  const envAddon = process.env.ALLOYC_NAPI;
+  if (envAddon && existsSync(envAddon)) {
+    return resolve(envAddon);
+  }
+
+  const platformSpec = VENDOR_PLATFORMS[`${process.platform}:${process.arch}`];
+  try {
+    const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+    if (platformSpec) {
+      const vendorAddon = join(pkgRoot, "vendor", platformSpec.napi);
+      if (existsSync(vendorAddon)) return vendorAddon;
+    }
+    const fromPkg = walkUpForArtifact(pkgRoot, NAPI_FILE_NAME);
+    if (fromPkg) return fromPkg;
+  } catch {
+    // ignore
+  }
+
+  const fromCwd = walkUpForArtifact(process.cwd(), NAPI_FILE_NAME);
+  if (fromCwd) return fromCwd;
+
+  return null;
+}
+
+function loadNapiAddon(addonPath: string): LoadedNapiAddon | null {
+  if (napiCache.has(addonPath)) {
+    return napiCache.get(addonPath) ?? null;
+  }
+  try {
+    const req = createRequire(import.meta.url);
+    const loaded = req(addonPath) as LoadedNapiAddon;
+    if (loaded && typeof loaded.compileBundleSync === "function") {
+      napiCache.set(addonPath, loaded);
+      return loaded;
+    }
+  } catch {
+    // fall back cleanly to CLI binary
+  }
+  napiCache.set(addonPath, null);
+  return null;
+}
+
+/**
+ * Locate the native Rust `alloyc` CLI binary:
  * 1. Explicit `overridePath`
  * 2. `process.env.ALLOYC_BIN`
- * 3. Workspace-local `target/release/alloyc` or `target/debug/alloyc`
- * 4. Optional platform package `@alloykit/alloyc-<platform>-<arch>/bin/alloyc`
+ * 3. Bundled multi-arch `vendor/<platform-arch>/alloyc` (spock-cli layout)
+ * 4. Workspace-local `target/release/alloyc` or `target/debug/alloyc`
  */
 export function resolveNativeAlloycBinary(overridePath?: string): string | null {
   if (overridePath) {
@@ -116,24 +218,21 @@ export function resolveNativeAlloycBinary(overridePath?: string): string | null 
     return resolve(envBin);
   }
 
+  const platformSpec = VENDOR_PLATFORMS[`${process.platform}:${process.arch}`];
   try {
-    const here = dirname(fileURLToPath(import.meta.url));
-    const fromPkg = walkUpForBinary(here);
+    const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+    if (platformSpec) {
+      const vendorBin = join(pkgRoot, "vendor", platformSpec.bin);
+      if (existsSync(vendorBin)) return vendorBin;
+    }
+    const fromPkg = walkUpForArtifact(pkgRoot, BIN_NAME);
     if (fromPkg) return fromPkg;
   } catch {
     // ignore
   }
 
-  const fromCwd = walkUpForBinary(process.cwd());
+  const fromCwd = walkUpForArtifact(process.cwd(), BIN_NAME);
   if (fromCwd) return fromCwd;
-
-  try {
-    const req = createRequire(import.meta.url);
-    const pkgBin = req.resolve(`@alloykit/alloyc-${process.platform}-${process.arch}/bin/${BIN_NAME}`);
-    if (existsSync(pkgBin)) return pkgBin;
-  } catch {
-    // optional platform package not installed
-  }
 
   return null;
 }
@@ -215,12 +314,74 @@ export async function compileFileNative(
 }
 
 /**
- * Compile an in-memory JS bundle string using the native Rust `alloyc` binary.
+ * Compile an in-memory JS bundle string directly in-process via the native Rust N-API addon
+ * (`alloyc.node`) with zero subprocess spawn and zero temporary files.
+ */
+export function compileBundleNapi(
+  code: string,
+  options: NativeCompileOptions & { readonly addonPath?: string } = {},
+): NativeCompileResult | null {
+  const addonPath = resolveNativeNapiAddon(options.addonPath);
+  if (!addonPath) return null;
+  const addon = loadNapiAddon(addonPath);
+  if (!addon) return null;
+
+  const mapJson = options.sourceMap === undefined
+    ? undefined
+    : typeof options.sourceMap === "string"
+      ? options.sourceMap
+      : JSON.stringify(options.sourceMap);
+
+  const raw = addon.compileBundleSync(code, {
+    ...(options.filePath !== undefined ? { filePath: options.filePath } : {}),
+    ...(mapJson !== undefined ? { sourceMapJson: mapJson } : {}),
+    ...(options.target !== undefined ? { target: resolveTargetProfile(options.target).triple } : {}),
+    ...(options.frameworks !== undefined ? { enableAdapters: options.frameworks } : {}),
+    ...(options.tsOptimize !== undefined ? { enableConstFold: options.tsOptimize } : {}),
+    ...(options.minify !== undefined ? { minify: options.minify } : {}),
+  });
+
+  const s = raw.stats;
+  return {
+    code: raw.code,
+    engine: "rust",
+    transport: "napi",
+    binaryPath: addonPath,
+    stats: {
+      file: s.file,
+      target: s.target,
+      input_bytes: s.inputBytes,
+      output_bytes: s.outputBytes,
+      ...(s.inputGzipBytes !== undefined ? { input_gzip_bytes: s.inputGzipBytes } : {}),
+      ...(s.outputGzipBytes !== undefined ? { output_gzip_bytes: s.outputGzipBytes } : {}),
+      adapter_sites: s.adapterSites,
+      erased_packages: s.erasedPackages,
+      deleted_library_statements: s.deletedLibraryStatements,
+      const_fold_sites: s.constFoldSites,
+      total_ms: s.totalMs,
+      parse_ms: s.parseMs,
+      provenance_ms: s.provenanceMs,
+      adapters_ms: s.adaptersMs,
+      erase_ms: s.eraseMs,
+      const_fold_ms: s.constFoldMs,
+      minify_ms: s.minifyMs,
+    },
+  };
+}
+
+/**
+ * Compile an in-memory JS bundle string using native Rust `alloyc`
+ * (prefers in-process N-API `alloyc.node` when available unless `binaryPath` is explicitly set).
  */
 export async function compileBundleNative(
   code: string,
-  options: NativeCompileOptions = {},
+  options: NativeCompileOptions & { readonly addonPath?: string } = {},
 ): Promise<NativeCompileResult> {
+  if (!options.binaryPath) {
+    const napiRes = compileBundleNapi(code, options);
+    if (napiRes) return napiRes;
+  }
+
   const binPath = resolveNativeAlloycBinary(options.binaryPath);
   if (!binPath) {
     throw new Error(
@@ -253,6 +414,7 @@ export async function compileBundleNative(
     return {
       code: outCode,
       engine: "rust",
+      transport: "cli",
       binaryPath: binPath,
       stats,
     };
@@ -295,18 +457,22 @@ export async function compileBundleAuto(
       ...(options.tsOptimize !== undefined ? { tsOptimize: options.tsOptimize } : {}),
       ...(options.minify !== undefined ? { minify: options.minify } : {}),
       ...(options.nativeBinary !== undefined ? { binaryPath: options.nativeBinary } : {}),
+      ...(options.nativeAddon !== undefined ? { addonPath: options.nativeAddon } : {}),
     });
     return {
       code: res.code,
       engine: "rust",
+      transport: res.transport,
       binaryPath: res.binaryPath,
       nativeStats: res.stats,
     };
   }
 
   if (engine === "auto" && !needsTsFallbackInAutoMode(code, options)) {
-    const binPath = resolveNativeAlloycBinary(options.nativeBinary);
-    if (binPath) {
+    const hasNative = Boolean(
+      resolveNativeNapiAddon(options.nativeAddon) || resolveNativeAlloycBinary(options.nativeBinary),
+    );
+    if (hasNative) {
       try {
         const res = await compileBundleNative(code, {
           ...(options.filePath !== undefined ? { filePath: options.filePath } : {}),
@@ -315,11 +481,13 @@ export async function compileBundleAuto(
           ...(options.frameworks !== undefined ? { frameworks: options.frameworks } : {}),
           ...(options.tsOptimize !== undefined ? { tsOptimize: options.tsOptimize } : {}),
           ...(options.minify !== undefined ? { minify: options.minify } : {}),
-          binaryPath: binPath,
+          ...(options.nativeBinary !== undefined ? { binaryPath: options.nativeBinary } : {}),
+          ...(options.nativeAddon !== undefined ? { addonPath: options.nativeAddon } : {}),
         });
         return {
           code: res.code,
           engine: "rust",
+          transport: res.transport,
           binaryPath: res.binaryPath,
           nativeStats: res.stats,
         };

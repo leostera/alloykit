@@ -40,9 +40,11 @@ export {
 
 export {
   compileBundleAuto,
+  compileBundleNapi,
   compileBundleNative,
   compileFileNative,
   resolveNativeAlloycBinary,
+  resolveNativeNapiAddon,
   type AlloycEngine,
   type CompileBundleAutoOptions,
   type CompileBundleAutoResult,

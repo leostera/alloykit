@@ -9,6 +9,7 @@ members = [
     "crates/alloyc-adapter-zod",
     "crates/alloyc-opt",
     "crates/alloyc-cli",
+    "crates/alloyc-napi",
 ]
 
 [workspace.package]

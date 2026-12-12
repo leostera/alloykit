@@ -12,10 +12,16 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 import { build as viteBuild } from "vite";
-import { resolveNativeAlloycBinary, compileBundleAuto } from "@alloykit/alloyc";
+import {
+  compileBundleAuto,
+  resolveNativeAlloycBinary,
+  resolveNativeNapiAddon,
+} from "@alloykit/alloyc";
 import { alloykit, alloykitVitePostBundle } from "@alloykit/vite";
 import { alloykitEsbuild, alloykitEsbuildPostBundle } from "@alloykit/esbuild";
 import { alloykitBun, alloykitBunPostBundle } from "@alloykit/bun";
+import { alloykitRolldown } from "@alloykit/rolldown";
+import { optimizeWranglerOutdir } from "@alloykit/wrangler";
 
 const tempDirs: string[] = [];
 
@@ -108,10 +114,54 @@ async function exerciseWorker(filePath: string) {
 }
 
 describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
-  test("resolveNativeAlloycBinary finds the built Rust alloyc binary", () => {
+  test("resolveNativeAlloycBinary & resolveNativeNapiAddon find built Rust artifacts and spock-style staging works", async () => {
     const bin = resolveNativeAlloycBinary();
     expect(bin).not.toBeNull();
     expect(bin!).toContain("alloyc");
+
+    const addon = resolveNativeNapiAddon();
+    expect(addon).not.toBeNull();
+    expect(addon!).toEndWith("alloyc.node");
+
+    // Verify in-process NAPI transport is preferred in compileBundleAuto
+    const res = await compileBundleAuto("const C = { v: 7 }; export const out = C.v + 3;", {
+      engine: "rust",
+    });
+    expect(res.engine).toBe("rust");
+    expect(res.transport).toBe("napi");
+    expect(res.code).toContain("10");
+
+    // Verify spock-style staging script stages the current platform + NAPI addon cleanly
+    const stageOut = await mkdtemp(join(tmpdir(), "alloyc-stage-"));
+    tempDirs.push(stageOut);
+    const p1 = Bun.spawnSync([
+      "node",
+      "scripts/stage-alloyc-npm.mjs",
+      "--target",
+      "aarch64-apple-darwin",
+      "--binary",
+      bin!,
+      "--napi",
+      addon!,
+      "--out",
+      stageOut,
+    ]);
+    expect(p1.exitCode).toBe(0);
+    const p2 = Bun.spawnSync([
+      "node",
+      "scripts/stage-alloyc-npm.mjs",
+      "--main",
+      "--allow-partial",
+      "--out",
+      stageOut,
+    ]);
+    expect(p2.exitCode).toBe(0);
+    const stagedHelp = Bun.spawnSync([
+      "node",
+      join(stageOut, "alloykit-alloyc", "bin", "alloyc"),
+      "--help",
+    ]);
+    expect(stagedHelp.exitCode).toBe(0);
   });
 
   test("@alloykit/esbuild postBundle runs native Rust alloyc at onEnd (both write: true and write: false)", async () => {
@@ -339,5 +389,88 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
     expect(optCode).not.toContain("SmartRouter");
     expect(optCode).not.toContain("ZodObject");
     expect(await exerciseWorker(optFile)).toEqual(expected);
+  });
+
+  test("@alloykit/rolldown runs native Rust alloyc in-process (NAPI) at generateBundle in real rolldown build", async () => {
+    const { dir, entry } = await writeFixtureWorker("alloykit-rolldown-real-");
+    const baseFile = join(dir, "base.mjs");
+    const optFile = join(dir, "opt.mjs");
+
+    const { rolldown } = (await import(
+      join(process.cwd(), "node_modules/.bun/rolldown@1.4.0/node_modules/rolldown/dist/index.mjs")
+    )) as {
+      rolldown: (opts: Record<string, unknown>) => Promise<{
+        write: (outOpts: Record<string, unknown>) => Promise<unknown>;
+        close: () => Promise<void>;
+      }>;
+    };
+
+    const baseBundle = await rolldown({
+      input: entry,
+      platform: "neutral",
+    });
+    await baseBundle.write({ file: baseFile, format: "esm" });
+    await baseBundle.close();
+    const baseCode = await readFile(baseFile, "utf8");
+    const expected = await exerciseWorker(baseFile);
+
+    const optBundle = await rolldown({
+      input: entry,
+      platform: "neutral",
+      plugins: [
+        alloykitRolldown({
+          engine: "rust",
+          target: "cloudflare-workerd-v8",
+        }),
+      ],
+    });
+    await optBundle.write({ file: optFile, format: "esm", sourcemap: true });
+    await optBundle.close();
+    const optCode = await readFile(optFile, "utf8");
+
+    expect(optCode.length).toBeLessThan(baseCode.length / 10);
+    expect(optCode).not.toContain("SmartRouter");
+    expect(optCode).not.toContain("ZodObject");
+    expect(await exerciseWorker(optFile)).toEqual(expected);
+  });
+
+  test("@alloykit/wrangler optimizeWranglerOutdir optimizes Worker entry in-place with native Rust alloyc and preserves assets", async () => {
+    const { dir, entry } = await writeFixtureWorker("alloykit-wrangler-pb-");
+    const outDir = join(dir, "wrangler-dist");
+    const indexPath = join(outDir, "index.js");
+
+    await esbuild.build({
+      entryPoints: [entry],
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      mainFields: ["module", "main"],
+      conditions: ["workerd", "worker", "import", "default"],
+      sourcemap: true,
+      outfile: indexPath,
+    });
+    // Simulate a sibling wasm asset emitted by `wrangler deploy --dry-run --outdir`
+    const wasmPath = join(outDir, "helper.wasm");
+    await writeFile(wasmPath, new Uint8Array([0x00, 0x61, 0x73, 0x6d]));
+
+    const origCode = await readFile(indexPath, "utf8");
+    const expected = await exerciseWorker(indexPath);
+
+    const res = await optimizeWranglerOutdir(outDir, {
+      engine: "rust",
+      target: "cloudflare-workerd-v8",
+    });
+    expect(res.files.length).toBe(1);
+    expect(res.files[0]!.engine).toBe("rust");
+    expect(res.files[0]!.transport).toBe("napi");
+    expect(res.files[0]!.outputBytes).toBeLessThan(origCode.length / 10);
+
+    const optCode = await readFile(indexPath, "utf8");
+    expect(optCode).not.toContain("SmartRouter");
+    expect(optCode).not.toContain("ZodObject");
+    expect(await exerciseWorker(indexPath)).toEqual(expected);
+    // Sibling wasm asset untouched
+    const wasmBytes = await readFile(wasmPath);
+    expect(wasmBytes.length).toBe(4);
   });
 });

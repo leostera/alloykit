@@ -6,7 +6,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "alloyc": "./dist/cli.js"
+    "alloyc": "./bin/alloyc"
   },
   "exports": {
     ".": {
@@ -19,7 +19,9 @@
     }
   },
   "files": [
+    "bin",
     "dist",
+    "vendor",
     "README.md",
     "LICENSE"
   ],

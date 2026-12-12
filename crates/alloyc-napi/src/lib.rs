@@ -1,0 +1,104 @@
+use alloyc_adapter::BundleAdapter;
+use alloyc_adapter_hono::HonoAdapter;
+use alloyc_adapter_zod::ZodAdapter;
+use alloyc_air::target::GENERIC_ES_ANY;
+use alloyc_opt::{compile_bundle, CompileOptions};
+use alloyc_target_workerd::resolve_workerd_target;
+use napi::Result;
+use napi_derive::napi;
+
+#[napi(object)]
+#[derive(Default)]
+pub struct NapiCompileOptions {
+    pub file_path: Option<String>,
+    pub source_map_json: Option<String>,
+    pub target: Option<String>,
+    pub enable_adapters: Option<bool>,
+    pub enable_const_fold: Option<bool>,
+    pub minify: Option<bool>,
+    pub compute_gzip_stats: Option<bool>,
+}
+
+#[napi(object)]
+pub struct NapiCompileStats {
+    pub file: String,
+    pub target: String,
+    pub input_bytes: u32,
+    pub output_bytes: u32,
+    pub input_gzip_bytes: Option<u32>,
+    pub output_gzip_bytes: Option<u32>,
+    pub adapter_sites: u32,
+    pub erased_packages: Vec<String>,
+    pub deleted_library_statements: u32,
+    pub const_fold_sites: u32,
+    pub total_ms: f64,
+    pub parse_ms: f64,
+    pub provenance_ms: f64,
+    pub adapters_ms: f64,
+    pub erase_ms: f64,
+    pub const_fold_ms: f64,
+    pub minify_ms: f64,
+}
+
+#[napi(object)]
+pub struct NapiCompileResult {
+    pub code: String,
+    pub stats: NapiCompileStats,
+}
+
+/// Compile a bundled JS string directly in-process via the native Rust `alloyc` pipeline
+/// (zero subprocess spawn, zero temp files).
+#[napi]
+pub fn compile_bundle_sync(
+    bundle_code: String,
+    options: Option<NapiCompileOptions>,
+) -> Result<NapiCompileResult> {
+    let opts = options.unwrap_or_default();
+    let file_path = opts.file_path.as_deref().unwrap_or("bundle.mjs");
+    let target_name = opts.target.as_deref().unwrap_or("cloudflare-workerd-v8");
+    let target = resolve_workerd_target(target_name).unwrap_or(GENERIC_ES_ANY);
+
+    let zod = ZodAdapter;
+    let hono = HonoAdapter;
+    let adapters: Vec<&dyn BundleAdapter> = vec![&zod, &hono];
+
+    let res = compile_bundle(
+        &bundle_code,
+        &adapters,
+        &CompileOptions {
+            file_path,
+            source_map_json: opts.source_map_json.as_deref(),
+            target,
+            enable_adapters: opts.enable_adapters.unwrap_or(true),
+            enable_const_fold: opts.enable_const_fold.unwrap_or(true),
+            minify: opts.minify.unwrap_or(true),
+            compute_gzip_stats: opts.compute_gzip_stats.unwrap_or(false),
+        },
+    )
+    .map_err(|e| napi::Error::from_reason(e))?;
+
+    let s = res.stats;
+    let t = res.timings;
+    Ok(NapiCompileResult {
+        code: res.code,
+        stats: NapiCompileStats {
+            file: file_path.to_string(),
+            target: target.triple.to_string(),
+            input_bytes: s.input_bytes as u32,
+            output_bytes: s.output_bytes as u32,
+            input_gzip_bytes: (s.input_gzip_bytes > 0).then_some(s.input_gzip_bytes as u32),
+            output_gzip_bytes: (s.output_gzip_bytes > 0).then_some(s.output_gzip_bytes as u32),
+            adapter_sites: s.adapter_sites as u32,
+            erased_packages: s.erased_packages,
+            deleted_library_statements: s.deleted_library_statements as u32,
+            const_fold_sites: s.const_fold_sites as u32,
+            total_ms: t.total_ms,
+            parse_ms: t.parse_ms,
+            provenance_ms: t.provenance_ms,
+            adapters_ms: t.adapters_ms,
+            erase_ms: t.erase_ms,
+            const_fold_ms: t.const_fold_ms,
+            minify_ms: t.minify_ms,
+        },
+    })
+}

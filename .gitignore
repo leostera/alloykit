@@ -1,6 +1,7 @@
 node_modules/
 dist/
 target/
+packages/alloykit-alloyc/vendor/
 *.tsbuildinfo
 .DS_Store
 .cache/
