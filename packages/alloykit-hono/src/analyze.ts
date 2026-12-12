@@ -825,15 +825,16 @@ function analyzeScopeStatements(
         continue;
       }
 
-      const checkEscape = (n: ts.Node): void => {
+      const checkEscape = (n: ts.Node, shadowed: ReadonlySet<string>): void => {
         if (ts.isTypeNode(n)) return;
-        if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression)) {
+        const nextShadow = extendShadowedScope(n, shadowed);
+        if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && !shadowed.has(n.expression.text)) {
           const app = apps.get(n.expression.text);
           if (app && !app.unsupportedReason && (n.name.text === "fetch" || n.name.text === "request")) {
             return;
           }
         }
-        if (ts.isIdentifier(n) && isValueIdentifierReference(n)) {
+        if (ts.isIdentifier(n) && isValueIdentifierReference(n) && !shadowed.has(n.text)) {
           const app = apps.get(n.text);
           if (app && !app.unsupportedReason) {
             app.escaped = true;
@@ -841,9 +842,9 @@ function analyzeScopeStatements(
             escapeChanged = true;
           }
         }
-        ts.forEachChild(n, checkEscape);
+        ts.forEachChild(n, (c) => checkEscape(c, nextShadow));
       };
-      checkEscape(stmt);
+      checkEscape(stmt, new Set());
     }
   }
 

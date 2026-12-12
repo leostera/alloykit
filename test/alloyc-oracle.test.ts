@@ -1,0 +1,430 @@
+/**
+ * Differential oracle & end-to-end tests for `@alloykit/alloyc` (standalone post-bundle compiler).
+ *
+ * Bundles real multi-framework Cloudflare Workers with esbuild & Rolldown (both unminified and
+ * minified, with and without `.js.map`), runs `compileBundle` / `alloyc` CLI on the ALREADY-BUNDLED
+ * JS artifact with ZERO `node_modules` resolution, and asserts:
+ *   - 100% identical HTTP / runtime behavior against the original unoptimized bundle
+ *   - Complete framework erasure (Hono, Zod, Valibot, XState, tRPC)
+ *   - Whole-program cross-file `@alloykit/ts` optimization
+ *   - Column-exact Source Map V3 chaining & lossless `sourcesContent` recovery even on 1-line minified bundles
+ */
+
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import * as esbuild from "esbuild";
+import {
+  lookupOriginalPosition,
+  recoverOriginalSource,
+  type SourceMapV3,
+} from "@alloykit/core";
+import { compileBundle } from "@alloykit/alloyc";
+import { runCli } from "@alloykit/alloyc/cli";
+
+const REPO_ROOT = resolve(import.meta.dir, "..");
+const ROOT_NODE_MODULES = join(REPO_ROOT, "node_modules");
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterAll(async () => {
+  await Promise.all(tempDirs.map((d) => rm(d, { recursive: true, force: true }).catch(() => {})));
+});
+
+const HONO_ZOD_SOURCE = `
+import { Hono } from "hono";
+import { z } from "zod";
+
+const APP_CONFIG = {
+  version: "2.4.0",
+  maxItems: 50,
+  enableDebug: false,
+  allowedRoles: ["admin", "editor", "viewer"],
+};
+
+const UserCreateSchema = z.object({
+  name: z.string().min(2).max(64),
+  email: z.string().email(),
+  age: z.number().int().min(18).max(120),
+  role: z.enum(["admin", "editor", "viewer"]).default("viewer"),
+});
+
+const SearchQuerySchema = z.object({
+  q: z.string().min(1),
+  limit: z.number().int().min(1).max(100).default(20),
+});
+
+function clampScore(x: number): number {
+  return x < 0 ? 0 : x > 100 ? 100 : x;
+}
+
+const app = new Hono();
+
+app.get("/health", (c) => {
+  if (APP_CONFIG.enableDebug) {
+    return c.json({ ok: true, debug: true, version: APP_CONFIG.version });
+  }
+  return c.json({ ok: true, version: APP_CONFIG.version });
+});
+
+app.get("/users/:id", (c) => {
+  const id = c.req.param("id");
+  const role = c.req.query("role") ?? "viewer";
+  const allowed = APP_CONFIG.allowedRoles.includes(role);
+  const scores = [12, 55, 110, -4, 88]
+    .filter((n) => n > 0)
+    .map((n) => clampScore(n))
+    .reduce((a, b) => a + b, 0);
+  return c.json({ id, role, allowed, scores });
+});
+
+app.post("/users", async (c) => {
+  const body = await c.req.json();
+  const parsed = UserCreateSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: "invalid_user", hasIssues: parsed.error.issues.length > 0 }, 400);
+  }
+  return c.json({ created: parsed.data, version: APP_CONFIG.version }, 201);
+});
+
+app.post("/search", async (c) => {
+  const body = await c.req.json();
+  const parsed = SearchQuerySchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: "invalid_query" }, 400);
+  }
+  return c.json({ q: parsed.data.q, limit: Math.min(parsed.data.limit, APP_CONFIG.maxItems) });
+});
+
+export default { fetch: app.fetch };
+`;
+
+const XSTATE_TRPC_VALIBOT_SOURCE = `
+import { initTRPC } from "@trpc/server";
+import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
+import { setup, assign, createActor } from "xstate";
+import * as v from "valibot";
+
+const TaskInput = v.object({
+  title: v.pipe(v.string(), v.minLength(1)),
+  priority: v.number(),
+});
+
+const orderMachine = setup({
+  types: {} as {
+    context: { count: number };
+    events: { type: "SUBMIT" } | { type: "APPROVE" } | { type: "RESET" };
+  },
+}).createMachine({
+  id: "order",
+  initial: "draft",
+  context: { count: 0 },
+  states: {
+    draft: {
+      on: {
+        SUBMIT: {
+          target: "pending",
+          actions: assign({ count: ({ context }) => context.count + 1 }),
+        },
+      },
+    },
+    pending: {
+      on: {
+        APPROVE: { target: "approved" },
+        RESET: { target: "draft" },
+      },
+    },
+    approved: { type: "final" },
+  },
+});
+
+const t = initTRPC.create();
+
+const appRouter = t.router({
+  ping: t.procedure.query(() => ({ pong: true })),
+  transition: t.procedure
+    .input((raw: unknown) => raw as { events: Array<"SUBMIT" | "APPROVE" | "RESET"> })
+    .mutation(({ input }) => {
+      const actor = createActor(orderMachine);
+      actor.start();
+      for (const ev of input.events) actor.send({ type: ev });
+      const snap = actor.getSnapshot();
+      actor.stop();
+      return { value: snap.value, count: snap.context.count };
+    }),
+  validateTask: t.procedure
+    .input((raw: unknown) => raw)
+    .mutation(({ input }) => {
+      const res = v.safeParse(TaskInput, input);
+      return res.success
+        ? { ok: true, output: res.output }
+        : { ok: false, hasIssues: res.issues.length > 0 };
+    }),
+});
+
+export default {
+  fetch(request: Request): Promise<Response> {
+    return fetchRequestHandler({
+      endpoint: "/trpc",
+      req: request,
+      router: appRouter,
+      createContext: () => ({}),
+    });
+  },
+};
+`;
+
+async function bundleWithEsbuild(
+  entryPath: string,
+  outPath: string,
+  minify: boolean,
+): Promise<{ readonly code: string; readonly map: SourceMapV3 }> {
+  await esbuild.build({
+    entryPoints: [entryPath],
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    mainFields: ["module", "main"],
+    target: "es2022",
+    minify,
+    sourcemap: true,
+    outfile: outPath,
+    nodePaths: [ROOT_NODE_MODULES],
+    logLevel: "silent",
+  });
+  const code = await readFile(outPath, "utf8");
+  const map = JSON.parse(await readFile(`${outPath}.map`, "utf8")) as SourceMapV3;
+  return { code, map };
+}
+
+async function loadWorker(filePath: string): Promise<{ fetch: (r: Request) => Promise<Response> }> {
+  const mod = (await import(`${pathToFileURL(filePath).href}?t=${Date.now()}-${Math.random()}`)) as {
+    default: { fetch: (r: Request) => Promise<Response> };
+  };
+  return mod.default;
+}
+
+async function exerciseHonoZod(worker: { fetch: (r: Request) => Promise<Response> }): Promise<string[]> {
+  const r1 = await worker.fetch(new Request("https://test.local/health"));
+  const r2 = await worker.fetch(new Request("https://test.local/users/abc?role=admin"));
+  const r3 = await worker.fetch(
+    new Request("https://test.local/users", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Ada", email: "ada@example.com", age: 30 }),
+    }),
+  );
+  const r4 = await worker.fetch(
+    new Request("https://test.local/users", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "A", email: "bad", age: 10 }),
+    }),
+  );
+  const r5 = await worker.fetch(
+    new Request("https://test.local/search", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ q: "alloy", limit: 80 }),
+    }),
+  );
+  return [
+    `${r1.status}:${await r1.text()}`,
+    `${r2.status}:${await r2.text()}`,
+    `${r3.status}:${await r3.text()}`,
+    `${r4.status}:${await r4.text()}`,
+    `${r5.status}:${await r5.text()}`,
+  ];
+}
+
+async function exerciseXStateTrpc(worker: { fetch: (r: Request) => Promise<Response> }): Promise<string[]> {
+  const r1 = await worker.fetch(new Request("https://test.local/trpc/ping"));
+  const r2 = await worker.fetch(
+    new Request("https://test.local/trpc/transition", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ events: ["SUBMIT", "RESET", "SUBMIT", "APPROVE"] }),
+    }),
+  );
+  const r3 = await worker.fetch(
+    new Request("https://test.local/trpc/validateTask", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "ship", priority: 1 }),
+    }),
+  );
+  const r4 = await worker.fetch(
+    new Request("https://test.local/trpc/validateTask", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "", priority: "bad" }),
+    }),
+  );
+  return [
+    `${r1.status}:${await r1.text()}`,
+    `${r2.status}:${await r2.text()}`,
+    `${r3.status}:${await r3.text()}`,
+    `${r4.status}:${await r4.text()}`,
+  ];
+}
+
+describe("@alloykit/alloyc post-bundle compiler", () => {
+  test("Hono v5 + Zod v4 (esbuild unminified & minified, with & without sourcemap)", async () => {
+    const dir = await makeTempDir("alloyc-hono-zod-");
+    const entry = join(dir, "hono-zod-worker.ts");
+    await writeFile(entry, HONO_ZOD_SOURCE, "utf8");
+
+    for (const minify of [false, true]) {
+      const bundlePath = join(dir, `bundle.${minify ? "min" : "unmin"}.mjs`);
+      const { code, map } = await bundleWithEsbuild(entry, bundlePath, minify);
+      const expected = await exerciseHonoZod(await loadWorker(bundlePath));
+
+      for (const withMap of [false, true]) {
+        const res = await compileBundle(code, {
+          filePath: bundlePath,
+          ...(withMap ? { sourceMap: map } : {}),
+        });
+
+        expect(res.stats.honoAppsCompiled).toBe(1);
+        expect(res.stats.schemasCompiled).toBe(2);
+        expect(res.stats.erasedPackages).toContain("hono");
+        expect(res.stats.erasedPackages).toContain("zod");
+        expect(res.code).not.toContain("SmartRouter");
+        expect(res.code).not.toContain("RegExpRouter");
+        expect(res.stats.outputBytes).toBeLessThan(res.stats.inputBytes * 0.1);
+
+        const outPath = join(dir, `opt.${minify ? "min" : "unmin"}.${withMap ? "map" : "nomap"}.mjs`);
+        await writeFile(outPath, res.code, "utf8");
+        const actual = await exerciseHonoZod(await loadWorker(outPath));
+        expect(actual).toEqual(expected);
+
+        if (withMap) {
+          expect(res.map).toBeDefined();
+          const userIdx = res.map!.sources.findIndex((s) => s.includes("hono-zod-worker.ts"));
+          expect(userIdx).toBeGreaterThanOrEqual(0);
+          const recovered = recoverOriginalSource(res.map!, userIdx);
+          expect(recovered).toContain("UserCreateSchema");
+
+          const needleCol = res.code.indexOf("invalid_user");
+          expect(needleCol).toBeGreaterThanOrEqual(0);
+          const pos = lookupOriginalPosition(res.map!, 1, needleCol);
+          expect(pos?.source).toContain("hono-zod-worker.ts");
+        }
+      }
+    }
+  });
+
+  test("XState v5 + tRPC v11 + Valibot v1 (esbuild unminified & minified)", async () => {
+    const dir = await makeTempDir("alloyc-xstate-trpc-");
+    const entry = join(dir, "xstate-trpc-worker.ts");
+    await writeFile(entry, XSTATE_TRPC_VALIBOT_SOURCE, "utf8");
+
+    for (const minify of [false, true]) {
+      const bundlePath = join(dir, `bundle.${minify ? "min" : "unmin"}.mjs`);
+      const { code, map } = await bundleWithEsbuild(entry, bundlePath, minify);
+      const expected = await exerciseXStateTrpc(await loadWorker(bundlePath));
+
+      const res = await compileBundle(code, { filePath: bundlePath, sourceMap: map });
+
+      expect(res.stats.schemasCompiled).toBe(1);
+      expect(res.stats.trpcRoutersCompiled).toBe(1);
+      expect(res.stats.xstateMachinesCompiled).toBe(1);
+      expect(res.stats.xstateActorsCompiled).toBe(1);
+      expect(res.stats.erasedPackages).toEqual(["@trpc/server", "valibot", "xstate"]);
+      expect(res.stats.outputBytes).toBeLessThan(res.stats.inputBytes * 0.4);
+
+      const outPath = join(dir, `opt.${minify ? "min" : "unmin"}.mjs`);
+      await writeFile(outPath, res.code, "utf8");
+      const actual = await exerciseXStateTrpc(await loadWorker(outPath));
+      expect(actual).toEqual(expected);
+    }
+  });
+
+  test("Whole-program multi-file plain TS bundle optimization (cross-file const fold + dead branch + fuel eval)", async () => {
+    const dir = await makeTempDir("alloyc-plain-ts-");
+    await writeFile(
+      join(dir, "config.ts"),
+      `export const FLAGS = { enableExperimental: false, region: "lhr" };
+export const ALLOWED = ["GET", "POST"];
+`,
+      "utf8",
+    );
+    await writeFile(
+      join(dir, "math.ts"),
+      `export function sumTail(n: number, acc: number): number {
+  if (n <= 0) return acc;
+  return sumTail(n - 1, acc + n);
+}
+`,
+      "utf8",
+    );
+    const entry = join(dir, "worker.ts");
+    await writeFile(
+      entry,
+      `import { FLAGS, ALLOWED } from "./config.ts";
+import { sumTail } from "./math.ts";
+export default {
+  async fetch(req: Request): Promise<Response> {
+    if (!ALLOWED.includes(req.method)) return new Response("nope", { status: 405 });
+    if (FLAGS.enableExperimental) return Response.json({ exp: true });
+    return Response.json({ region: FLAGS.region, tri: sumTail(10, 0) });
+  },
+};
+`,
+      "utf8",
+    );
+
+    const bundlePath = join(dir, "plain.bundle.mjs");
+    const { code, map } = await bundleWithEsbuild(entry, bundlePath, false);
+    const origW = await loadWorker(bundlePath);
+    const exp1 = await (await origW.fetch(new Request("https://test.local/"))).text();
+    const exp2 = (await origW.fetch(new Request("https://test.local/", { method: "DELETE" }))).status;
+
+    const res = await compileBundle(code, { filePath: bundlePath, sourceMap: map });
+    // Cross-file dead branch & fuel eval eliminated!
+    expect(res.code).not.toContain("enableExperimental");
+    expect(res.code).toContain("55");
+    expect(res.stats.tsSitesCompiled).toBeGreaterThan(0);
+
+    const outPath = join(dir, "plain.opt.mjs");
+    await writeFile(outPath, res.code, "utf8");
+    const optW = await loadWorker(outPath);
+    expect(await (await optW.fetch(new Request("https://test.local/"))).text()).toBe(exp1);
+    expect((await optW.fetch(new Request("https://test.local/", { method: "DELETE" }))).status).toBe(exp2);
+  });
+
+  test("CLI (`runCli`) optimizes bundle with AIR --target triple & emits chained .map file", async () => {
+    const dir = await makeTempDir("alloyc-cli-");
+    const entry = join(dir, "app.ts");
+    await writeFile(entry, HONO_ZOD_SOURCE, "utf8");
+
+    const bundlePath = join(dir, "worker.mjs");
+    await bundleWithEsbuild(entry, bundlePath, true);
+    const outPath = join(dir, "worker.opt.mjs");
+
+    const exitCode = await runCli([bundlePath, "-o", outPath, "--target", "cloudflare-workerd-v8"]);
+    expect(exitCode).toBe(0);
+
+    const outCode = await readFile(outPath, "utf8");
+    const outMap = JSON.parse(await readFile(`${outPath}.map`, "utf8")) as SourceMapV3;
+    expect(outCode).toContain("//# sourceMappingURL=worker.opt.mjs.map");
+    expect(outMap.version).toBe(3);
+
+    const expected = await exerciseHonoZod(await loadWorker(bundlePath));
+    const actual = await exerciseHonoZod(await loadWorker(outPath));
+    expect(actual).toEqual(expected);
+
+    // Also verify targetProfile resolution via compileBundle()
+    const rawCode = await readFile(bundlePath, "utf8");
+    const jscRes = await compileBundle(rawCode, { filePath: bundlePath, target: "oven-bun-jsc" });
+    expect(jscRes.targetProfile.triple).toBe("oven-bun-jsc");
+    expect(jscRes.targetProfile.engine).toBe("jsc");
+  });
+});

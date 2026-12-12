@@ -36,6 +36,9 @@
     },
     {
       "path": "packages/alloykit-bun"
+    },
+    {
+      "path": "packages/alloykit-alloyc"
     }
   ]
 }

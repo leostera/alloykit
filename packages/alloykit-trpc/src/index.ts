@@ -5,6 +5,15 @@ export {
   type TrpcTransformResult,
 } from "./transform.js";
 export {
+  analyzeTrpcModule,
+  type AnalyzedTrpcModule,
+  type CompiledCallerConsumer,
+  type CompiledFetchConsumer,
+  type CompiledTrpcConsumer,
+  type HoistedTrpcDecl,
+  type TrpcImports,
+} from "./analyze.js";
+export {
   AlloyTrpcUnsupportedError,
   composeProcedureStages,
   flattenRouterTree,

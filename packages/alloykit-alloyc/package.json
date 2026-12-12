@@ -1,0 +1,63 @@
+{
+  "name": "@alloykit/alloyc",
+  "version": "0.1.0",
+  "description": "Standalone post-bundle optimizing compiler CLI & library for AlloyKit — optimize already-bundled JS with zero node_modules.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "alloyc": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./cli": {
+      "types": "./dist/cli.d.ts",
+      "default": "./dist/cli.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "@alloykit/core": "workspace:*",
+    "@alloykit/hono": "workspace:*",
+    "@alloykit/schema": "workspace:*",
+    "@alloykit/trpc": "workspace:*",
+    "@alloykit/ts": "workspace:*",
+    "@alloykit/xstate": "workspace:*",
+    "esbuild": ">=0.20.0 <1.0.0",
+    "typescript": "^5.5.0"
+  },
+  "license": "MIT",
+  "author": "Leandro Ostera <leandro@ostera.io>",
+  "homepage": "https://alloykit.leostera.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/alloykit.git",
+    "directory": "packages/alloykit-alloyc"
+  },
+  "bugs": {
+    "url": "https://github.com/leostera/alloykit/issues"
+  },
+  "keywords": [
+    "alloykit",
+    "alloyc",
+    "compiler",
+    "optimizer",
+    "post-bundle",
+    "cloudflare-workers",
+    "aot"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

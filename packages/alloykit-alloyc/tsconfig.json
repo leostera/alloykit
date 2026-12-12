@@ -1,0 +1,30 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": [
+    "src/**/*.ts"
+  ],
+  "references": [
+    {
+      "path": "../alloykit-core"
+    },
+    {
+      "path": "../alloykit-hono"
+    },
+    {
+      "path": "../alloykit-schema"
+    },
+    {
+      "path": "../alloykit-trpc"
+    },
+    {
+      "path": "../alloykit-ts"
+    },
+    {
+      "path": "../alloykit-xstate"
+    }
+  ]
+}

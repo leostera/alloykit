@@ -5,6 +5,14 @@ export {
   type XStateTransformResult,
 } from "./transform.js";
 export {
+  analyzeXStateModule,
+  type AnalyzedActorCall,
+  type AnalyzedMachine,
+  type AnalyzedXStateModule,
+  type RejectedSite,
+  type XStateImportInfo,
+} from "./analyze.js";
+export {
   AlloyXStateUnsupportedError,
   lowerMachineToFlatFsm,
   type ActionIR,

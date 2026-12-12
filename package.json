@@ -25,6 +25,7 @@
     "release": "bun scripts/publish-all.ts"
   },
   "devDependencies": {
+    "@alloykit/alloyc": "workspace:*",
     "@alloykit/bun": "workspace:*",
     "@alloykit/comptime": "workspace:*",
     "@alloykit/core": "workspace:*",

@@ -54,6 +54,7 @@ const PACKAGES_IN_ORDER = [
   "alloykit-vite",
   "alloykit-esbuild",
   "alloykit-bun",
+  "alloykit-alloyc",
 ] as const;
 
 interface CommandResult {
