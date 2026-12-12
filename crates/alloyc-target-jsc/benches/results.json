@@ -1,0 +1,243 @@
+{
+  "host": "darwin-arm64",
+  "runs": [
+    {
+      "runtime": "apple-webkit-jsc",
+      "benchmarks": [
+        {
+          "name": "dispatch_n2_if_else",
+          "median_ns": 23.25,
+          "min_ns": 22.31,
+          "checksum": 251
+        },
+        {
+          "name": "dispatch_n2_switch_str",
+          "median_ns": 33.44,
+          "min_ns": 29.03,
+          "checksum": 251
+        },
+        {
+          "name": "dispatch_n8_if_else",
+          "median_ns": 156.39,
+          "min_ns": 96.93,
+          "checksum": 223
+        },
+        {
+          "name": "dispatch_n8_switch_str",
+          "median_ns": 42,
+          "min_ns": 33.97,
+          "checksum": 223
+        },
+        {
+          "name": "dispatch_n16_if_else",
+          "median_ns": 192.84,
+          "min_ns": 65.99,
+          "checksum": 95
+        },
+        {
+          "name": "dispatch_n16_switch_str",
+          "median_ns": 33.88,
+          "min_ns": 23.81,
+          "checksum": 95
+        },
+        {
+          "name": "dispatch_n16_map_guarded",
+          "median_ns": 79.2,
+          "min_ns": 32.96,
+          "checksum": 95
+        },
+        {
+          "name": "dispatch_n16_map_unguarded",
+          "median_ns": 56.79,
+          "min_ns": 30.66,
+          "checksum": 95
+        },
+        {
+          "name": "dispatch_n16_map_unhoisted",
+          "median_ns": 2187.29,
+          "min_ns": 1261.3,
+          "checksum": 65
+        },
+        {
+          "name": "array_n32_push_int",
+          "median_ns": 379.71,
+          "min_ns": 163.04,
+          "checksum": 96
+        },
+        {
+          "name": "array_n32_new_array_int",
+          "median_ns": 66.69,
+          "min_ns": 58.87,
+          "checksum": 96
+        },
+        {
+          "name": "array_n128_push_int",
+          "median_ns": 1250.73,
+          "min_ns": 918.99,
+          "checksum": 96
+        },
+        {
+          "name": "array_n128_new_array_int",
+          "median_ns": 489.21,
+          "min_ns": 405.34,
+          "checksum": 96
+        },
+        {
+          "name": "hole_check_in",
+          "median_ns": 37.68,
+          "min_ns": 12.32,
+          "checksum": 208
+        },
+        {
+          "name": "hole_check_has_own",
+          "median_ns": 121.04,
+          "min_ns": 80.34,
+          "checksum": 208
+        },
+        {
+          "name": "entries_object_entries",
+          "median_ns": 971.82,
+          "min_ns": 432.8,
+          "checksum": 64
+        },
+        {
+          "name": "entries_for_in_has_own",
+          "median_ns": 36.29,
+          "min_ns": 36.28,
+          "checksum": 64
+        },
+        {
+          "name": "obj_spread_headers",
+          "median_ns": 34.24,
+          "min_ns": 29.63,
+          "checksum": 144
+        },
+        {
+          "name": "obj_fixed_literal_headers",
+          "median_ns": 18.13,
+          "min_ns": 16.8,
+          "checksum": 144
+        }
+      ]
+    },
+    {
+      "runtime": "oven-bun-jsc-1.4.5",
+      "benchmarks": [
+        {
+          "name": "dispatch_n2_if_else",
+          "median_ns": 8.34,
+          "min_ns": 7.11,
+          "checksum": 251
+        },
+        {
+          "name": "dispatch_n2_switch_str",
+          "median_ns": 8.08,
+          "min_ns": 8.06,
+          "checksum": 251
+        },
+        {
+          "name": "dispatch_n8_if_else",
+          "median_ns": 22.03,
+          "min_ns": 20.5,
+          "checksum": 223
+        },
+        {
+          "name": "dispatch_n8_switch_str",
+          "median_ns": 15.81,
+          "min_ns": 13.16,
+          "checksum": 223
+        },
+        {
+          "name": "dispatch_n16_if_else",
+          "median_ns": 34.38,
+          "min_ns": 32.37,
+          "checksum": 95
+        },
+        {
+          "name": "dispatch_n16_switch_str",
+          "median_ns": 18.25,
+          "min_ns": 17.56,
+          "checksum": 95
+        },
+        {
+          "name": "dispatch_n16_map_guarded",
+          "median_ns": 26.66,
+          "min_ns": 25.83,
+          "checksum": 95
+        },
+        {
+          "name": "dispatch_n16_map_unguarded",
+          "median_ns": 32.43,
+          "min_ns": 19.28,
+          "checksum": 95
+        },
+        {
+          "name": "dispatch_n16_map_unhoisted",
+          "median_ns": 3535.6,
+          "min_ns": 2849.48,
+          "checksum": 65
+        },
+        {
+          "name": "array_n32_push_int",
+          "median_ns": 1041.41,
+          "min_ns": 745.28,
+          "checksum": 96
+        },
+        {
+          "name": "array_n32_new_array_int",
+          "median_ns": 479.28,
+          "min_ns": 274.74,
+          "checksum": 96
+        },
+        {
+          "name": "array_n128_push_int",
+          "median_ns": 3260.59,
+          "min_ns": 2951.22,
+          "checksum": 96
+        },
+        {
+          "name": "array_n128_new_array_int",
+          "median_ns": 1093.46,
+          "min_ns": 779.79,
+          "checksum": 96
+        },
+        {
+          "name": "hole_check_in",
+          "median_ns": 21.43,
+          "min_ns": 10.77,
+          "checksum": 208
+        },
+        {
+          "name": "hole_check_has_own",
+          "median_ns": 145.35,
+          "min_ns": 71.17,
+          "checksum": 208
+        },
+        {
+          "name": "entries_object_entries",
+          "median_ns": 2346.55,
+          "min_ns": 1659.82,
+          "checksum": 64
+        },
+        {
+          "name": "entries_for_in_has_own",
+          "median_ns": 168.67,
+          "min_ns": 29.23,
+          "checksum": 64
+        },
+        {
+          "name": "obj_spread_headers",
+          "median_ns": 119.18,
+          "min_ns": 59.19,
+          "checksum": 144
+        },
+        {
+          "name": "obj_fixed_literal_headers",
+          "median_ns": 104.86,
+          "min_ns": 39.25,
+          "checksum": 144
+        }
+      ]
+    }
+  ]
+}
