@@ -315,7 +315,7 @@ const pos = lookupOriginalPosition(res.map, /* compiledLine */ 4, /* compiledCol
         },
         {
           kind: "p",
-          text: "Across **5 adversarial formal audits**, we caught and fixed **91 compiler edge-case bugs** pre-release (TDZ ordering, sparse arrays, getter side effects, closure capture in loops, `Object.prototype` shadowing, non-empty `finally` blocks, and more) and validated the compiler end-to-end on real production Cloudflare Workers:",
+          text: "Across **6 adversarial formal audits**, we caught and fixed **95 compiler edge-case bugs** pre-release (44 formal-audit root causes + 51 cross-adapter bug-hunt fixes covering TDZ ordering, sparse arrays, getter side effects, closure capture in loops, `Object.prototype` shadowing, non-empty `finally` blocks, and more) and validated the compiler end-to-end on real production Cloudflare Workers:",
         },
         {
           kind: "table",
@@ -324,7 +324,7 @@ const pos = lookupOriginalPosition(res.map, /* compiledLine */ 4, /* compiledCol
           rows: [
             [
               "**Lean 4.36.0** (offline proofs)",
-              "11 modules · 4,136 LOC · 111 theorems + 11 non-vacuity witnesses",
+              "11 modules · 4,375 LOC · 123 theorems + 11 non-vacuity witnesses",
               "`0 sorry` · `0 axiom` · `0 native_decide`",
             ],
             [

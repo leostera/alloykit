@@ -251,7 +251,7 @@ describe("alloykit.leostera.dev worker", () => {
     expect(postHtml).toContain("[@tail_mod_cons]");
     expect(postHtml).toContain("Source Map V3");
     expect(postHtml).toContain("Zero Lean or Spock dependency in your builds");
-    expect(postHtml).toContain("4,136 LOC");
+    expect(postHtml).toContain("4,375 LOC");
     expect(postHtml).toContain("228 / 228 passing");
     expect(postHtml).not.toContain("**");
 
