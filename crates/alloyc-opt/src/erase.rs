@@ -211,41 +211,20 @@ fn collect_binding_names(pat: &BindingPattern<'_>, out: &mut Vec<String>) {
 fn is_known_lib_init(text: &str) -> bool {
     let t = text.trim();
     if t.contains("__zod_global")
-        || t.contains("__export")
-        || t.contains("defineProperty")
+        || t.contains("__export(")
         || t.contains("SmartRouter")
         || t.contains("xstate.init")
         || (t.starts_with("init_") && t.ends_with("();"))
     {
         return true;
     }
-    // Minified esbuild/Rolldown `__export(ns, { a: () => b, ... })`: `<ident>(<ident>, { ... => ... })`
-    if let Some(open) = t.find('(') {
-        let callee = &t[..open];
-        if !callee.is_empty()
-            && callee
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
-        {
-            let rest = &t[open + 1..];
-            if let Some(comma) = rest.find(',') {
-                let arg0 = rest[..comma].trim();
-                let after_comma = rest[comma + 1..].trim_start();
-                if !arg0.is_empty()
-                    && arg0
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
-                    && after_comma.starts_with('{')
-                    && after_comma.contains("=>")
-                {
-                    return true;
-                }
-            }
-        }
-    }
     // Minified TypeScript/esbuild namespace guard: `Kl||(Kl={});` or `Kl??(Kl={});`
+    // (Handled separately via safe dead-var check; only pure `X||(X={})` with no side effects!)
     let stripped_semi = t.trim_end_matches(';').trim();
-    if let Some((lhs, rhs)) = stripped_semi.split_once("||").or_else(|| stripped_semi.split_once("??")) {
+    if let Some((lhs, rhs)) = stripped_semi
+        .split_once("||")
+        .or_else(|| stripped_semi.split_once("??"))
+    {
         let lhs = lhs.trim();
         let rhs = rhs.trim();
         if !lhs.is_empty()
@@ -257,21 +236,29 @@ fn is_known_lib_init(text: &str) -> bool {
             return true;
         }
     }
-    // Minified bare init call sequence (`init_a(),init_b();` or `Sr();`)
-    if t.ends_with("();") || t.ends_with("()") {
-        let stripped = t.trim_end_matches(';');
-        if stripped.split(',').all(|part| {
-            let p = part.trim();
-            p.ends_with("()")
-                && !p[..p.len() - 2].is_empty()
-                && p[..p.len() - 2]
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
-        }) {
-            return true;
-        }
-    }
     false
+}
+
+fn is_pure_class_elements(elements: &[ClassElement<'_>]) -> bool {
+    elements.iter().all(|el| match el {
+        ClassElement::StaticBlock(_) => false,
+        ClassElement::PropertyDefinition(p) => {
+            !p.key.is_expression()
+                && (!p.r#static
+                    || p.value
+                        .as_ref()
+                        .is_none_or(is_pure_initializer_expr))
+        }
+        ClassElement::MethodDefinition(m) => !m.key.is_expression(),
+        ClassElement::AccessorProperty(a) => {
+            !a.key.is_expression()
+                && (!a.r#static
+                    || a.value
+                        .as_ref()
+                        .is_none_or(is_pure_initializer_expr))
+        }
+        ClassElement::TSIndexSignature(_) => true,
+    })
 }
 
 /// Pure top-level initializer check: safe to drop even in mutual cycles (`HonoRequest <-> parseBody`)
@@ -293,10 +280,7 @@ fn is_pure_initializer_expr(expr: &Expression<'_>) -> bool {
             c.heritage
                 .as_ref()
                 .is_none_or(|h| matches!(&h.expression, Expression::Identifier(_)))
-                && c.body
-                    .body
-                    .iter()
-                    .all(|el| !matches!(el, ClassElement::StaticBlock(_)))
+                && is_pure_class_elements(&c.body.body)
         }
         Expression::ArrayExpression(arr) => arr
             .elements
@@ -355,10 +339,7 @@ fn is_pure_top_level_decl_stmt(stmt: &Statement<'_>) -> bool {
             c.heritage
                 .as_ref()
                 .is_none_or(|h| matches!(&h.expression, Expression::Identifier(_)))
-                && c.body
-                    .body
-                    .iter()
-                    .all(|el| !matches!(el, ClassElement::StaticBlock(_)))
+                && is_pure_class_elements(&c.body.body)
         }
         Statement::VariableDeclaration(vd) => vd
             .declarations
@@ -366,6 +347,103 @@ fn is_pure_top_level_decl_stmt(stmt: &Statement<'_>) -> bool {
             .all(|d| d.init.as_ref().is_none_or(is_pure_initializer_expr)),
         _ => false,
     }
+}
+
+fn looks_like_erased_lib_decl(text: &str, erased_pkgs: &FxHashSet<String>) -> bool {
+    if text.contains("/* @__PURE__ */")
+        || text.contains("/*#__PURE__*/")
+        || text.contains("__esm(")
+        || text.contains("__commonJS(")
+    {
+        return true;
+    }
+    if erased_pkgs.contains("zod")
+        && (text.contains("$Zod")
+            || text.contains("ZodError")
+            || text.contains("ZodType")
+            || text.contains("ZodString")
+            || text.contains("ZodObject")
+            || text.contains("_zod")
+            || text.contains("new WeakSet([Object.prototype"))
+    {
+        return true;
+    }
+    if erased_pkgs.contains("hono")
+        && (text.contains("SmartRouter")
+            || text.contains("HonoBase")
+            || text.contains("RegExpRouter")
+            || text.contains("LinearRouter")
+            || text.contains("TrieRouter"))
+    {
+        return true;
+    }
+    if erased_pkgs.contains("valibot") && text.contains("~run") {
+        return true;
+    }
+    false
+}
+
+/// Identify bundler `__export` runtime helper identifiers (both unminified `__export`
+/// and minified esbuild helpers like `be = (e, r) => { for (var i in r) Oe(e, i, { get: r[i], enumerable: !0 }) }`).
+/// R10-2 sound: never matches user `register(r, map) { Object.assign(r, map) }`.
+fn collect_export_helper_names(program: &Program<'_>, source: &str) -> FxHashSet<String> {
+    let mut helpers = FxHashSet::default();
+    helpers.insert("__export".to_string());
+    for stmt in &program.body {
+        match stmt {
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
+                        let sp = init.span();
+                        let t = &source[sp.start as usize..sp.end as usize];
+                        if t.contains("enumerable")
+                            && t.contains("get:")
+                            && (t.contains("for(") || t.contains("for ("))
+                        {
+                            helpers.insert(id.name.as_str().to_string());
+                        }
+                    }
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    let sp = f.span();
+                    let t = &source[sp.start as usize..sp.end as usize];
+                    if t.contains("enumerable")
+                        && t.contains("get:")
+                        && (t.contains("for(") || t.contains("for ("))
+                    {
+                        helpers.insert(id.name.as_str().to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    helpers
+}
+
+/// Extract the target namespace identifier `ns` from `__export(ns, { ... })` or minified `be(ns, { ... })`.
+fn extract_export_ns_target_ast(
+    stmt: &Statement<'_>,
+    export_helpers: &FxHashSet<String>,
+) -> Option<String> {
+    let Statement::ExpressionStatement(es) = stmt else {
+        return None;
+    };
+    let Expression::CallExpression(call) = &es.expression else {
+        return None;
+    };
+    let Expression::Identifier(callee_id) = &call.callee else {
+        return None;
+    };
+    if !export_helpers.contains(callee_id.name.as_str()) || call.arguments.len() < 2 {
+        return None;
+    }
+    let Some(Expression::Identifier(target_id)) = call.arguments[0].as_expression() else {
+        return None;
+    };
+    Some(target_id.name.as_str().to_string())
 }
 
 pub struct EraseOutput {
@@ -388,7 +466,84 @@ pub fn compute_dead_library_erase(
         };
     }
 
+    let export_helpers = collect_export_helper_names(program, source);
+
+    // Without provenance, transitively identify erased-library declarations so internal Zod/Hono
+    // helper vars (e.g. `var X = zodHelper(...)`) are not falsely marked as user side-effect roots,
+    // while user side-effecting decls (`var unused = bump()`, `class C { static x = (ran = true) }`)
+    // ALWAYS stay roots (R10-1 & R10-3)!
+    let mut lib_decl_stmts: FxHashSet<usize> = FxHashSet::default();
+    if provenance.is_none() {
+        let mut stmt_decl_names: Vec<Vec<String>> = Vec::with_capacity(program.body.len());
+        let mut stmt_ref_sets: Vec<FxHashSet<String>> = Vec::with_capacity(program.body.len());
+        let mut lib_names: FxHashSet<String> = FxHashSet::default();
+        for (idx, stmt) in program.body.iter().enumerate() {
+            let mut ds = Vec::new();
+            match stmt {
+                Statement::VariableDeclaration(vd) => {
+                    for d in &vd.declarations {
+                        collect_binding_names(&d.id, &mut ds);
+                    }
+                }
+                Statement::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        ds.push(id.name.as_str().to_string());
+                    }
+                }
+                Statement::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        ds.push(id.name.as_str().to_string());
+                    }
+                }
+                _ => {}
+            }
+            let span = stmt.span();
+            let text = &source[span.start as usize..span.end as usize];
+            if let Some(ns) = extract_export_ns_target_ast(stmt, &export_helpers) {
+                lib_decl_stmts.insert(idx);
+                lib_names.insert(ns);
+            }
+            if looks_like_erased_lib_decl(text, erased_pkgs) || is_known_lib_init(text) {
+                lib_decl_stmts.insert(idx);
+                lib_names.extend(ds.iter().cloned());
+            }
+            stmt_decl_names.push(ds);
+            stmt_ref_sets.push(collect_refs_stmt(stmt));
+        }
+        // Fixpoint: any decl statement referencing a known erased-library symbol is also library code
+        // (excluding statements with our own compiled adapter markers `__ak_`)
+        for _ in 0..6 {
+            let prev = lib_decl_stmts.len();
+            for (idx, stmt) in program.body.iter().enumerate() {
+                if lib_decl_stmts.contains(&idx) {
+                    continue;
+                }
+                if matches!(
+                    stmt,
+                    Statement::VariableDeclaration(_)
+                        | Statement::FunctionDeclaration(_)
+                        | Statement::ClassDeclaration(_)
+                ) {
+                    let span = stmt.span();
+                    let text = &source[span.start as usize..span.end as usize];
+                    if text.contains("__ak_") {
+                        continue;
+                    }
+                    if stmt_ref_sets[idx].iter().any(|r| lib_names.contains(r)) {
+                        lib_decl_stmts.insert(idx);
+                        lib_names.extend(stmt_decl_names[idx].iter().cloned());
+                    }
+                }
+            }
+            if lib_decl_stmts.len() == prev {
+                break;
+            }
+        }
+    }
+
     let mut nodes = Vec::with_capacity(program.body.len());
+    // Track `__export(ns, ...)` statements so if `ns` stays live, `__export(ns, ...)` MUST stay live too!
+    let mut export_init_for_ns: FxHashMap<String, Vec<usize>> = FxHashMap::default();
 
     for (idx, stmt) in program.body.iter().enumerate() {
         let span = stmt.span();
@@ -404,6 +559,17 @@ pub fn compute_dead_library_erase(
                 for d in &vd.declarations {
                     collect_binding_names(&d.id, &mut decls);
                 }
+                // R10-1: Side-effecting user top-level VariableDeclaration MUST remain a root!
+                if !is_pure_top_level_decl_stmt(stmt) {
+                    if let Some(prov) = provenance {
+                        let orig_pos = start.saturating_sub(prefix_shift);
+                        if !erased_pkgs.contains(prov.pkg_at(orig_pos)) {
+                            is_root = true;
+                        }
+                    } else if !lib_decl_stmts.contains(&idx) {
+                        is_root = true;
+                    }
+                }
             }
             Statement::FunctionDeclaration(f) => {
                 is_decl_stmt = true;
@@ -416,6 +582,17 @@ pub fn compute_dead_library_erase(
                 if let Some(id) = &c.id {
                     decls.push(id.name.as_str().to_string());
                 }
+                // R10-3: Unused class with static field side effect / static block MUST remain a root!
+                if !is_pure_top_level_decl_stmt(stmt) {
+                    if let Some(prov) = provenance {
+                        let orig_pos = start.saturating_sub(prefix_shift);
+                        if !erased_pkgs.contains(prov.pkg_at(orig_pos)) {
+                            is_root = true;
+                        }
+                    } else if !lib_decl_stmts.contains(&idx) {
+                        is_root = true;
+                    }
+                }
             }
             Statement::ExportNamedDeclaration(_)
             | Statement::ExportDefaultDeclaration(_)
@@ -425,13 +602,20 @@ pub fn compute_dead_library_erase(
             }
             Statement::ExpressionStatement(_) => {
                 let text = &source[start..end];
+                let is_export_call = if let Some(ns) = extract_export_ns_target_ast(stmt, &export_helpers) {
+                    export_init_for_ns.entry(ns).or_default().push(idx);
+                    true
+                } else {
+                    false
+                };
                 if let Some(prov) = provenance {
                     let orig_pos = start.saturating_sub(prefix_shift);
                     let pkg = prov.pkg_at(orig_pos);
-                    if !erased_pkgs.contains(pkg) && !is_known_lib_init(text) {
+                    // R10-2: With provenance, ONLY statements belonging to an erased package are non-root!
+                    if !erased_pkgs.contains(pkg) {
                         is_root = true;
                     }
-                } else if !is_known_lib_init(text) {
+                } else if !is_export_call && !is_known_lib_init(text) {
                     is_root = true;
                 }
             }
@@ -461,7 +645,38 @@ pub fn compute_dead_library_erase(
     }
 
     let graph = ReachabilityGraph::build(nodes);
-    let live = graph.compute_live_set(provenance.is_some());
+    let mut live = graph.compute_live_set(provenance.is_some());
+
+    // Fixed-point: keep `__export(ns, { ... })` alive whenever `ns` itself survived
+    // (transitively, so surviving `schemas_exports2` -> `util_exports` keeps `__export(util_exports, ...)` too)!
+    if !export_init_for_ns.is_empty() {
+        loop {
+            let mut extra_q = Vec::new();
+            for (ns, init_indices) in &export_init_for_ns {
+                if let Some(&def_idx) = graph.defs_by_name.get(ns) {
+                    if live.contains(&def_idx) {
+                        for &ii in init_indices {
+                            if live.insert(ii) {
+                                extra_q.push(ii);
+                            }
+                        }
+                    }
+                }
+            }
+            if extra_q.is_empty() {
+                break;
+            }
+            while let Some(idx) = extra_q.pop() {
+                for r in &graph.nodes[idx].refs {
+                    if let Some(&def_idx) = graph.defs_by_name.get(r) {
+                        if live.insert(def_idx) {
+                            extra_q.push(def_idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Precompute global reference counts across live statements for multi-declarator `var` pruning
     let mut global_live_refs: FxHashMap<&str, usize> = FxHashMap::default();
@@ -507,7 +722,12 @@ pub fn compute_dead_library_erase(
                             let self_cnt = usize::from(node.refs.contains(n));
                             total > self_cnt
                         });
-                        if needed {
+                        // R10-1: NEVER drop a dead declarator with a potentially side-effecting initializer!
+                        let has_side_effect = vd.declarations[di]
+                            .init
+                            .as_ref()
+                            .is_some_and(|e| !is_pure_initializer_expr(e));
+                        if needed || has_side_effect {
                             keep.insert(di);
                             lq.push(di);
                         }

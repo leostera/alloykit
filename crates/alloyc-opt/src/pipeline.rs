@@ -114,54 +114,38 @@ pub fn compile_bundle(
             for adapter in adapters {
                 edits.extend(adapter.pre_normalize(&ctx0));
             }
-            if edits.is_empty() {
-                // Reuse `parsed0` directly — ZERO second parse!
-                let mut ad_edits = Vec::new();
-                for adapter in adapters {
-                    let res = adapter.transform(&ctx0);
-                    if res.compiled_sites > 0 {
-                        adapter_sites += res.compiled_sites;
-                        ad_edits.extend(res.edits);
-                        erased_packages.extend(res.erased_packages);
-                    }
-                }
-                adapters_ms += round_ms(t_ad.elapsed());
-                if !ad_edits.is_empty() {
-                    code = apply_text_edits(&code, &ad_edits);
-                }
-                None
-            } else {
-                adapters_ms += round_ms(t_ad.elapsed());
-                Some(edits)
-            }
+            adapters_ms += round_ms(t_ad.elapsed());
+            edits
         };
 
-        if let Some(edits) = norm_edits {
-            code = apply_text_edits(&code, &edits);
-            let t_p1 = Instant::now();
-            let alloc1 = Allocator::default();
-            let parsed1 = Parser::new(&alloc1, &code, SourceType::mjs()).parse();
-            parse_ms += round_ms(t_p1.elapsed());
+        let mut prov_valid = provenance.is_some();
+        if !norm_edits.is_empty() {
+            code = apply_text_edits(&code, &norm_edits);
+            prov_valid = false;
+        }
 
-            let t_ad2 = Instant::now();
-            let ctx1 = AdapterContext {
+        // Run each adapter sequentially so downstream adapters (e.g. HonoAdapter) see
+        // upstream replacements (e.g. ZodAdapter compiling inline `zValidator("json", z.object(...))`!).
+        for adapter in adapters {
+            let t_pa = Instant::now();
+            let alloc_a = Allocator::default();
+            let parsed_a = Parser::new(&alloc_a, &code, SourceType::mjs()).parse();
+            parse_ms += round_ms(t_pa.elapsed());
+
+            let t_ad = Instant::now();
+            let ctx_a = AdapterContext {
                 source: &code,
-                program: &parsed1.program,
-                provenance: None,
+                program: &parsed_a.program,
+                provenance: if prov_valid { provenance.as_ref() } else { None },
                 target: &options.target,
             };
-            let mut ad_edits = Vec::new();
-            for adapter in adapters {
-                let res = adapter.transform(&ctx1);
-                if res.compiled_sites > 0 {
-                    adapter_sites += res.compiled_sites;
-                    ad_edits.extend(res.edits);
-                    erased_packages.extend(res.erased_packages);
-                }
-            }
-            adapters_ms += round_ms(t_ad2.elapsed());
-            if !ad_edits.is_empty() {
-                code = apply_text_edits(&code, &ad_edits);
+            let res = adapter.transform(&ctx_a);
+            adapters_ms += round_ms(t_ad.elapsed());
+            if res.compiled_sites > 0 && !res.edits.is_empty() {
+                adapter_sites += res.compiled_sites;
+                erased_packages.extend(res.erased_packages);
+                code = apply_text_edits(&code, &res.edits);
+                prov_valid = false;
             }
         }
     }

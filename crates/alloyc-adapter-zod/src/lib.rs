@@ -56,18 +56,33 @@ function __ak_inspect_zod(s) {
     return { kind: "string", min, max, email, url, uuid, trim, to_lower, to_upper, regex };
   }
   if (t === "number" || t === "ZodNumber" || t === "int") {
-    let isInt = t === "int" || def.format === "safeint";
+    let isInt = false;
     let min = null, max = null;
+    const clampMin = (v) => { min = min === null ? v : Math.max(min, v); };
+    const clampMax = (v) => { max = max === null ? v : Math.min(max, v); };
+    const applyNumFmt = (fmt) => {
+      if (fmt === "safeint") { isInt = true; clampMin(-9007199254740991); clampMax(9007199254740991); return true; }
+      if (fmt === "int32") { isInt = true; clampMin(-2147483648); clampMax(2147483647); return true; }
+      if (fmt === "uint32") { isInt = true; clampMin(0); clampMax(4294967295); return true; }
+      return false;
+    };
+    if (t === "int") {
+      if (def.format) { if (!applyNumFmt(def.format)) return null; }
+      else { applyNumFmt("safeint"); }
+    } else if (def.format) {
+      if (!applyNumFmt(def.format)) return null;
+    }
     const checks = def.checks || [];
     for (const c of checks) {
       const cd = (c && c._zod && c._zod.def) || c;
       if (!cd) continue;
-      if (cd.check === "number_format" && (cd.format === "safeint" || cd.format === "int32")) isInt = true;
-      else if (cd.kind === "int") isInt = true;
-      else if (cd.check === "greater_than" && cd.inclusive !== false) min = cd.value;
-      else if (cd.check === "less_than" && cd.inclusive !== false) max = cd.value;
-      else if (cd.kind === "min" && cd.inclusive !== false) min = cd.value;
-      else if (cd.kind === "max" && cd.inclusive !== false) max = cd.value;
+      if (cd.check === "number_format") {
+        if (!applyNumFmt(cd.format)) return null;
+      } else if (cd.kind === "int") { isInt = true; }
+      else if (cd.check === "greater_than" && cd.inclusive !== false) clampMin(cd.value);
+      else if (cd.check === "less_than" && cd.inclusive !== false) clampMax(cd.value);
+      else if (cd.kind === "min" && cd.inclusive !== false) clampMin(cd.value);
+      else if (cd.kind === "max" && cd.inclusive !== false) clampMax(cd.value);
       else return null;
     }
     return { kind: "number", int: isInt, min, max };
@@ -95,7 +110,8 @@ function __ak_inspect_zod(s) {
     return inner ? { kind: "nullable", inner } : null;
   }
   if (t === "readonly" || t === "ZodReadonly") {
-    return __ak_inspect_zod(def.innerType);
+    const inner = __ak_inspect_zod(def.innerType);
+    return inner ? { kind: "readonly", inner } : null;
   }
   if (t === "default" || t === "ZodDefault") {
     const inner = __ak_inspect_zod(def.innerType);
@@ -173,18 +189,20 @@ function __ak_inspect_valibot(s) {
     const base = __ak_inspect_valibot(s.pipe[0]);
     if (!base) return null;
     if (base.kind === "string") {
+      // R10-10b: Reject Valibot pipe if a transform (trim/to_lower/to_upper) appears AFTER any check!
+      let seenCheck = false;
       for (let i = 1; i < s.pipe.length; i++) {
         const act = s.pipe[i];
         if (!act || typeof act !== "object") return null;
-        if (act.type === "min_length") base.min = act.requirement;
-        else if (act.type === "max_length") base.max = act.requirement;
-        else if (act.type === "email") base.email = true;
-        else if (act.type === "url") base.url = true;
-        else if (act.type === "uuid") base.uuid = true;
-        else if (act.type === "trim") base.trim = true;
-        else if (act.type === "to_lower_case") base.to_lower = true;
-        else if (act.type === "to_upper_case") base.to_upper = true;
-        else if (act.type === "regex" && act.requirement instanceof RegExp && !act.requirement.flags) base.regex = act.requirement.source;
+        if (act.type === "min_length") { base.min = act.requirement; seenCheck = true; }
+        else if (act.type === "max_length") { base.max = act.requirement; seenCheck = true; }
+        else if (act.type === "email") { base.email = true; seenCheck = true; }
+        else if (act.type === "url") { base.url = true; seenCheck = true; }
+        else if (act.type === "uuid") { base.uuid = true; seenCheck = true; }
+        else if (act.type === "trim") { if (seenCheck) return null; base.trim = true; }
+        else if (act.type === "to_lower_case") { if (seenCheck) return null; base.to_lower = true; }
+        else if (act.type === "to_upper_case") { if (seenCheck) return null; base.to_upper = true; }
+        else if (act.type === "regex" && act.requirement instanceof RegExp && !act.requirement.flags) { base.regex = act.requirement.source; seenCheck = true; }
         else return null;
       }
       return base;
@@ -313,8 +331,9 @@ impl BundleAdapter for ZodAdapter {
         let mut hono_validator_fns: FxHashSet<String> = FxHashSet::default();
         let mut hono_wrapper_fns: FxHashSet<String> = FxHashSet::default();
         let mut zod_compile_fns: FxHashSet<String> = FxHashSet::default();
+        let mut zod_namespaces: FxHashSet<String> = FxHashSet::default();
 
-        // First pass: detect hono/validator + @hono/*-validator + valibot safeParse/parse + z.compile helpers
+        // First pass: detect hono/validator + @hono/*-validator + valibot safeParse/parse + Zod z.compile helpers
         for stmt in &ctx.program.body {
             let s_span = stmt.span();
             let s_text = &ctx.source[s_span.start as usize..s_span.end as usize];
@@ -336,13 +355,29 @@ impl BundleAdapter for ZodAdapter {
                 if p == "valibot" && (s_text.contains("~run") && s_text.contains(".issues")) {
                     collect_top_level_decl_names(stmt, &mut valibot_call_fns);
                 }
-                if p == "zod" && s_text.contains("new Function") {
+                if p == "zod" {
+                    if s_text.contains("new Function") {
+                        collect_top_level_decl_names(stmt, &mut zod_compile_fns);
+                    }
+                    if s_text.contains("compile") || s_text.contains("ZodObject") || s_text.contains("__export") {
+                        collect_top_level_decl_names(stmt, &mut zod_namespaces);
+                    }
+                }
+            } else {
+                // Without provenance: ONLY recognize exact Zod compile/namespace markers (R10-10a: never arbitrary userObj.compile!)
+                if s_text.contains("new Function")
+                    && (s_text.contains("_zod") || s_text.contains("ZodError") || s_text.contains("safeParse"))
+                {
                     collect_top_level_decl_names(stmt, &mut zod_compile_fns);
+                }
+                if s_text.contains("compile") && (s_text.contains("new Function") || s_text.contains("ZodObject")) {
+                    collect_top_level_decl_names(stmt, &mut zod_namespaces);
                 }
             }
         }
 
-        // Structural fingerprint of @hono/*-validator wrapper functions (call a hono/validator fn)
+        // Structural fingerprint of @hono/*-validator wrapper functions (call a hono/validator fn,
+        // plus minified esbuild aliases like `var zo = nv;`!)
         if !hono_validator_fns.is_empty() {
             for stmt in &ctx.program.body {
                 let mut rc = RefCollector {
@@ -351,6 +386,26 @@ impl BundleAdapter for ZodAdapter {
                 rc.visit_statement(stmt);
                 if rc.refs.iter().any(|r| hono_validator_fns.contains(r)) {
                     collect_top_level_decl_names(stmt, &mut hono_wrapper_fns);
+                }
+            }
+            // Propagate top-level aliases (`var zo = nv;`)
+            for _ in 0..3 {
+                let prev = hono_wrapper_fns.len();
+                for stmt in &ctx.program.body {
+                    if let Statement::VariableDeclaration(vd) = stmt {
+                        for d in &vd.declarations {
+                            if let (BindingPattern::BindingIdentifier(lhs), Some(init)) = (&d.id, &d.init) {
+                                if let Expression::Identifier(rhs) = unwrap_parens(init) {
+                                    if hono_wrapper_fns.contains(rhs.name.as_str()) {
+                                        hono_wrapper_fns.insert(lhs.name.as_str().to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if hono_wrapper_fns.len() == prev {
+                    break;
                 }
             }
         }
@@ -379,6 +434,7 @@ impl BundleAdapter for ZodAdapter {
             hono_wrapper_fns: &hono_wrapper_fns,
             valibot_call_fns: &valibot_call_fns,
             zod_compile_fns: &zod_compile_fns,
+            zod_namespaces: &zod_namespaces,
             candidates: FxHashSet::default(),
             inline_exprs: Vec::new(),
             compile_sites: Vec::new(),
@@ -612,6 +668,7 @@ struct SchemaCallScanner<'a> {
     hono_wrapper_fns: &'a FxHashSet<String>,
     valibot_call_fns: &'a FxHashSet<String>,
     zod_compile_fns: &'a FxHashSet<String>,
+    zod_namespaces: &'a FxHashSet<String>,
     candidates: FxHashSet<String>,
     inline_exprs: Vec<(usize, usize, Vec<String>)>,
     compile_sites: Vec<(usize, usize, usize, usize, Vec<String>)>,
@@ -642,22 +699,26 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
                     }
                 }
             }
-            // z.compile(Schema, opts?)
+            // R10-10a: ONLY rewrite `obj.compile(Schema, opts?)` if `obj` is a verified Zod namespace!
             if prop == "compile" && !call.arguments.is_empty() && call.arguments.len() <= 2 {
-                if let Some(arg0) = call.arguments[0].as_expression() {
-                    let mut rc = RefCollector {
-                        refs: FxHashSet::default(),
-                    };
-                    rc.visit_expression(arg0);
-                    let cs = call.span();
-                    let aspan = arg0.span();
-                    self.compile_sites.push((
-                        cs.start as usize,
-                        cs.end as usize,
-                        aspan.start as usize,
-                        aspan.end as usize,
-                        rc.refs.into_iter().collect(),
-                    ));
+                if let Expression::Identifier(obj_id) = unwrap_parens(&me.object) {
+                    if self.zod_namespaces.contains(obj_id.name.as_str()) {
+                        if let Some(arg0) = call.arguments[0].as_expression() {
+                            let mut rc = RefCollector {
+                                refs: FxHashSet::default(),
+                            };
+                            rc.visit_expression(arg0);
+                            let cs = call.span();
+                            let aspan = arg0.span();
+                            self.compile_sites.push((
+                                cs.start as usize,
+                                cs.end as usize,
+                                aspan.start as usize,
+                                aspan.end as usize,
+                                rc.refs.into_iter().collect(),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -702,7 +763,7 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
                         }
                     }
                 }
-            } else if (self.zod_compile_fns.contains(fn_name) || fn_name == "compile")
+            } else if self.zod_compile_fns.contains(fn_name)
                 && !call.arguments.is_empty()
                 && call.arguments.len() <= 2
             {

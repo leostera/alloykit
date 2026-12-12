@@ -50,6 +50,9 @@ pub enum SchemaIr {
     Nullable {
         inner: Box<SchemaIr>,
     },
+    Readonly {
+        inner: Box<SchemaIr>,
+    },
     Array {
         element: Box<SchemaIr>,
     },
@@ -290,8 +293,9 @@ fn emit_node_fn(
             b
         }
         SchemaIr::Number { int, min, max } => {
+            // R10-5a: Zod v4 z.number() rejects NaN, Infinity, and -Infinity via Number.isFinite(v)!
             let mut b = format!(
-                "if(typeof v!==\"number\"||Number.isNaN(v))return {fail_fn}(\"Expected number\");"
+                "if(typeof v!==\"number\"||!Number.isFinite(v))return {fail_fn}(\"Expected number\");"
             );
             if *int {
                 b.push_str(&format!(
@@ -346,6 +350,12 @@ fn emit_node_fn(
             let inner_fn =
                 emit_node_fn(inner, prefix, err_sym, fail_fn, err_path, email_re_var, uuid_re_var, st);
             format!("if(v===null)return null;return {inner_fn}(v);")
+        }
+        SchemaIr::Readonly { inner } => {
+            // R10-15b: Preserve Object.freeze semantics of .readonly()!
+            let inner_fn =
+                emit_node_fn(inner, prefix, err_sym, fail_fn, err_path, email_re_var, uuid_re_var, st);
+            format!("const _ro={inner_fn}(v);if(_ro==={err_sym})return {err_sym};return Object.freeze(_ro);")
         }
         SchemaIr::Array { element } => {
             let elem_fn = emit_node_fn(
@@ -408,27 +418,67 @@ fn emit_node_fn(
                     ));
                 }
             }
-            let mut literal_entries = Vec::with_capacity(fields.len());
-            for (fi, f) in fields.iter().enumerate() {
-                let f_fn = emit_node_fn(
-                    &f.schema,
-                    prefix,
-                    err_sym,
-                    fail_fn,
-                    err_path,
-                    email_re_var,
-                    uuid_re_var,
-                    st,
-                );
-                let fv = format!("_f{fi}");
-                let read = prop_access("v", &f.key);
-                let key_js = js_str(&f.key);
-                b.push_str(&format!(
-                    "const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}"
-                ));
-                literal_entries.push(format!("{}:{fv}", prop_key(&f.key)));
+            let has_optional = fields
+                .iter()
+                .any(|f| matches!(f.schema, SchemaIr::Optional { .. }));
+            if !has_optional {
+                let mut literal_entries = Vec::with_capacity(fields.len());
+                for (fi, f) in fields.iter().enumerate() {
+                    let f_fn = emit_node_fn(
+                        &f.schema,
+                        prefix,
+                        err_sym,
+                        fail_fn,
+                        err_path,
+                        email_re_var,
+                        uuid_re_var,
+                        st,
+                    );
+                    let fv = format!("_f{fi}");
+                    let read = prop_access("v", &f.key);
+                    let key_js = js_str(&f.key);
+                    b.push_str(&format!(
+                        "const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}"
+                    ));
+                    literal_entries.push(format!("{}:{fv}", prop_key(&f.key)));
+                }
+                b.push_str(&format!("return{{{}}};", literal_entries.join(",")));
+            } else {
+                // R10-5b: Omit absent optional() keys from output object (`"b" in out === false`)!
+                b.push_str("const _o={};");
+                for (fi, f) in fields.iter().enumerate() {
+                    let f_fn = emit_node_fn(
+                        &f.schema,
+                        prefix,
+                        err_sym,
+                        fail_fn,
+                        err_path,
+                        email_re_var,
+                        uuid_re_var,
+                        st,
+                    );
+                    let fv = format!("_f{fi}");
+                    let read = prop_access("v", &f.key);
+                    let key_js = js_str(&f.key);
+                    let set_expr = if f.key == "__proto__" {
+                        format!(
+                            "Object.defineProperty(_o,\"__proto__\",{{value:{fv},enumerable:true,writable:true,configurable:true}})"
+                        )
+                    } else {
+                        format!("{}={fv}", prop_access("_o", &f.key))
+                    };
+                    if matches!(f.schema, SchemaIr::Optional { .. }) {
+                        b.push_str(&format!(
+                            "if(Object.prototype.hasOwnProperty.call(v,{key_js})){{const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}{set_expr};}}"
+                        ));
+                    } else {
+                        b.push_str(&format!(
+                            "const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}{set_expr};"
+                        ));
+                    }
+                }
+                b.push_str("return _o;");
             }
-            b.push_str(&format!("return{{{}}};", literal_entries.join(",")));
             b
         }
         SchemaIr::Record { value } => {
@@ -442,8 +492,9 @@ fn emit_node_fn(
                 uuid_re_var,
                 st,
             );
+            // R10-4b: Skip "__proto__" matching Zod v4 Record (prevents prototype pollution & matches hasOwnProperty)!
             format!(
-                "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");const o={{}};for(const k of Object.keys(v)){{const r={val_fn}(v[k]);if(r==={err_sym}){{{err_path}={err_path}?[k,...{err_path}]:[k];return {err_sym}}}o[k]=r}}return o;"
+                "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const r={val_fn}(v[k]);if(r==={err_sym}){{{err_path}={err_path}?[k,...{err_path}]:[k];return {err_sym}}}o[k]=r}}return o;"
             )
         }
         SchemaIr::Union { options } => {

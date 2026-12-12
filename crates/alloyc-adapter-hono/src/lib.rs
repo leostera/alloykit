@@ -341,6 +341,26 @@ fn detect_hono_validators(ctx: &AdapterContext<'_>) -> (FxHashSet<String>, Vec<S
                 collect_stmt_decl_names(stmt, &mut wrapper_fns);
             }
         }
+        // Propagate top-level aliases (`var zo = nv;`)
+        for _ in 0..3 {
+            let prev = wrapper_fns.len();
+            for stmt in &ctx.program.body {
+                if let Statement::VariableDeclaration(vd) = stmt {
+                    for d in &vd.declarations {
+                        if let (BindingPattern::BindingIdentifier(lhs), Some(init)) = (&d.id, &d.init) {
+                            if let Expression::Identifier(rhs) = unwrap_parens(init) {
+                                if wrapper_fns.contains(rhs.name.as_str()) {
+                                    wrapper_fns.insert(lhs.name.as_str().to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if wrapper_fns.len() == prev {
+                break;
+            }
+        }
     }
 
     wrapper_fns.insert("zValidator".to_string());
@@ -696,6 +716,7 @@ fn compile_handler_arg(
     hono_wrapper_fns: &FxHashSet<String>,
     used_runtime: &mut BTreeSet<&'static str>,
     allow_scalarize: bool,
+    param_names: &[String],
 ) -> CompiledHandlerIr {
     if let Some(val) = try_parse_validator(expr, source, hono_wrapper_fns) {
         let s = expr.span();
@@ -709,7 +730,7 @@ fn compile_handler_arg(
         };
     }
     if allow_scalarize {
-        if let Some(scalar) = scalarize_handler(expr, source, rt, used_runtime) {
+        if let Some(scalar) = scalarize_handler(expr, source, rt, used_runtime, param_names) {
             return scalar;
         }
     }
@@ -823,6 +844,7 @@ fn apply_hono_calls(
                     hono_wrapper_fns,
                     used_runtime,
                     false,
+                    &[],
                 ));
             }
             routes.push(RouteEntryIr {
@@ -868,6 +890,12 @@ fn apply_hono_calls(
                             join_hono_paths(&joined_prefix, &cloned.path.raw)
                         };
                         cloned.path = parse_hono_path(&np);
+                        if cloned.path.param_names != r.path.param_names {
+                            for h in &mut cloned.handlers {
+                                h.scalar_body_js = None;
+                                h.needs_full_ctx = true;
+                            }
+                        }
                         if cloned.sub_on_error.is_none() {
                             cloned.sub_on_error = sub_err.clone();
                         }
@@ -895,6 +923,12 @@ fn apply_hono_calls(
                                     join_hono_paths(&joined_prefix, &cloned.path.raw)
                                 };
                                 cloned.path = parse_hono_path(&np);
+                                if cloned.path.param_names != r.path.param_names {
+                                    for h in &mut cloned.handlers {
+                                        h.scalar_body_js = None;
+                                        h.needs_full_ctx = true;
+                                    }
+                                }
                                 if cloned.sub_on_error.is_none() {
                                     cloned.sub_on_error = fac.on_error_handler.clone();
                                 }
@@ -951,6 +985,7 @@ fn apply_hono_calls(
                     hono_wrapper_fns,
                     used_runtime,
                     false,
+                    &[],
                 ));
             }
             for hm in methods {
@@ -976,6 +1011,7 @@ fn apply_hono_calls(
             return false;
         };
         let full_path = join_hono_paths(&cur_prefix, &raw_path);
+        let parsed_path = parse_hono_path(&full_path);
         let single_handler = call.arguments.len() == 2;
         let mut handlers = Vec::new();
         for arg in &call.arguments[1..] {
@@ -989,11 +1025,12 @@ fn apply_hono_calls(
                 hono_wrapper_fns,
                 used_runtime,
                 single_handler,
+                &parsed_path.param_names,
             ));
         }
         routes.push(RouteEntryIr {
             method: http_method,
-            path: parse_hono_path(&full_path),
+            path: parsed_path,
             handlers,
             is_middleware: false,
             sub_on_error: None,
@@ -1863,6 +1900,7 @@ fn scalarize_handler(
     source: &str,
     rt: &HonoRuntimeRefs,
     used_runtime: &mut BTreeSet<&'static str>,
+    param_names: &[String],
 ) -> Option<CompiledHandlerIr> {
     let u = unwrap_parens(expr);
     let raw_span = u.span();
@@ -1917,10 +1955,16 @@ fn scalarize_handler(
     };
     let ctx_param = p0.name.as_str().to_string();
 
+    let mut param_index: FxHashMap<String, usize> = FxHashMap::default();
+    for (pi, pn) in param_names.iter().enumerate() {
+        param_index.insert(pn.clone(), pi);
+    }
+
     let mut scalarizer = CtxScalarizer {
         source,
         ctx_param: &ctx_param,
         rt,
+        param_index: &param_index,
         shadowed: FxHashSet::default(),
         edits: Vec::new(),
         used_runtime: BTreeSet::new(),
@@ -1971,6 +2015,7 @@ struct CtxScalarizer<'a> {
     source: &'a str,
     ctx_param: &'a str,
     rt: &'a HonoRuntimeRefs,
+    param_index: &'a FxHashMap<String, usize>,
     shadowed: FxHashSet<String>,
     edits: Vec<TextEdit>,
     used_runtime: BTreeSet<&'static str>,
@@ -2038,6 +2083,85 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
         self.shadowed = prev;
     }
 
+    fn visit_function_body(&mut self, body: &oxc_ast::ast::FunctionBody<'a>) {
+        if self.failed {
+            return;
+        }
+        // R10-18: Track local const/let/var/function/class declarations inside function bodies!
+        let prev = self.shadowed.clone();
+        for s in &body.statements {
+            collect_stmt_decl_names(s, &mut self.shadowed);
+        }
+        walk::walk_function_body(self, body);
+        self.shadowed = prev;
+    }
+
+    fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
+        if self.failed {
+            return;
+        }
+        let prev = self.shadowed.clone();
+        for s in &block.body {
+            collect_stmt_decl_names(s, &mut self.shadowed);
+        }
+        walk::walk_block_statement(self, block);
+        self.shadowed = prev;
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        if self.failed {
+            return;
+        }
+        let prev = self.shadowed.clone();
+        if let Some(p) = &clause.param {
+            collect_binding_names(&p.pattern, &mut self.shadowed);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.shadowed = prev;
+    }
+
+    fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
+        if self.failed {
+            return;
+        }
+        let prev = self.shadowed.clone();
+        if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
+            for d in &vd.declarations {
+                collect_binding_names(&d.id, &mut self.shadowed);
+            }
+        }
+        walk::walk_for_statement(self, stmt);
+        self.shadowed = prev;
+    }
+
+    fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
+        if self.failed {
+            return;
+        }
+        let prev = self.shadowed.clone();
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                collect_binding_names(&d.id, &mut self.shadowed);
+            }
+        }
+        walk::walk_for_in_statement(self, stmt);
+        self.shadowed = prev;
+    }
+
+    fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
+        if self.failed {
+            return;
+        }
+        let prev = self.shadowed.clone();
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                collect_binding_names(&d.id, &mut self.shadowed);
+            }
+        }
+        walk::walk_for_of_statement(self, stmt);
+        self.shadowed = prev;
+    }
+
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if self.failed {
             return;
@@ -2096,7 +2220,11 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
                             self.failed = true;
                             return;
                         };
-                        format!("__ak_param_{pname}")
+                        // R10-16 & R10-17: Unknown param -> `undefined`; known param -> indexed `__ak_pm_{idx}`!
+                        match self.param_index.get(&pname) {
+                            Some(&idx) => format!("__ak_pm_{idx}"),
+                            None => "undefined".to_string(),
+                        }
                     }
                     "query" => {
                         self.used_runtime.insert("query");
