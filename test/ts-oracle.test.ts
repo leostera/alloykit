@@ -1473,6 +1473,90 @@ export function process(nums: number[]) {
     }
   });
 
+  test("OCaml Object-Spread TRMC: many(x, n) ({ [n]: x, ...many(x, n - 1) }) O(n^2)->O(n) & stack-safe to 20k, key order, right-biased overwrite, __proto__, Symbol, ToPropertyKey order, & null base", async () => {
+    const src = `
+      // 1. User's exact example: turns O(n^2) stack-bound recursion into O(n) zero-stack loop!
+      export function many(x: unknown, n: number): Record<number, unknown> {
+        if (n <= 0) return {};
+        return { [n]: x, ...many(x, n - 1) };
+      }
+
+      // 2. Key insertion order + right-biased overwrite semantics with non-empty base
+      export function layeredObj(step: number, base: Record<string, unknown>): Record<string, unknown> {
+        if (step <= 0) return base;
+        if (step === 2) return { b: "outer-b", c: "outer-c", ...layeredObj(step - 1, base) };
+        return { a: "mid-a", b: "mid-b", ...layeredObj(step - 1, base) };
+      }
+
+      // 3. Computed ["__proto__"] creates own data property (never mutates prototype!) + null base no-op
+      export function protoAndNullBase(n: number): Record<string, unknown> {
+        if (n <= 0) return null as any;
+        return { ["__proto__"]: n, ["k" + n]: n, ...protoAndNullBase(n - 1) };
+      }
+
+      // 4. Key-before-value eval order + object ToPropertyKey + Symbol keys!
+      export function keyOrderSideEffect(n: number): { obj: Record<PropertyKey, unknown>; log: string[] } {
+        const log: string[] = [];
+        function mkKey(k: number) { log.push("k" + k); return { toString() { return "p" + k; } }; }
+        function mkVal(k: number) { log.push("v" + k); return k * 10; }
+        function build(i: number): Record<PropertyKey, unknown> {
+          if (i <= 0) return {};
+          return { [mkKey(i) as any]: mkVal(i), ...build(i - 1) };
+        }
+        return { obj: build(n), log };
+      }
+
+      export function symbolKeysObj(n: number, syms: symbol[]): Record<PropertyKey, unknown> {
+        if (n <= 0) return {};
+        return { [syms[n - 1]!]: n, ...symbolKeysObj(n - 1, syms) };
+      }
+    `;
+
+    const pair = await buildTsPair(src);
+    try {
+      // 1. many(x, n) lowered to while (true) loop and handles 20,000 keys in O(n) with ZERO stack overflow!
+      expect(pair.compiledCode).toContain("while (true)");
+      expect(pair.compiledMod.many("ok", 0)).toEqual({});
+      expect(pair.compiledMod.many("ok", 5)).toEqual(pair.nativeMod.many("ok", 5));
+      expect(Object.keys(pair.compiledMod.many("ok", 5))).toEqual(Object.keys(pair.nativeMod.many("ok", 5)));
+      const big = pair.compiledMod.many("v", 20_000);
+      expect(big[1]).toBe("v");
+      expect(big[20_000]).toBe("v");
+      expect(Object.keys(big).length).toBe(20_000);
+
+      // 2. Exact key insertion order & right-biased overwrite parity!
+      const base = { d: "base-d", c: "base-c" };
+      const cLay = pair.compiledMod.layeredObj(2, base);
+      const nLay = pair.nativeMod.layeredObj(2, base);
+      expect(cLay).toEqual(nLay);
+      expect(Object.keys(cLay)).toEqual(Object.keys(nLay));
+      expect(Object.keys(cLay)).toEqual(["b", "c", "a", "d"]);
+      // 0-iteration identity preservation!
+      expect(pair.compiledMod.layeredObj(0, base)).toBe(base);
+
+      // 3. Computed ["__proto__"] own property + null base parity!
+      const cProto = pair.compiledMod.protoAndNullBase(2);
+      const nProto = pair.nativeMod.protoAndNullBase(2);
+      expect(Object.getOwnPropertyDescriptor(cProto, "__proto__")?.value).toBe(1);
+      expect(Object.getOwnPropertyDescriptor(cProto, "__proto__")).toEqual(Object.getOwnPropertyDescriptor(nProto, "__proto__"));
+      expect(Object.getPrototypeOf(cProto)).toBe(Object.prototype);
+
+      // 4. Exact key-before-value evaluation order + ToPropertyKey + Symbol keys!
+      const cOrd = pair.compiledMod.keyOrderSideEffect(3);
+      const nOrd = pair.nativeMod.keyOrderSideEffect(3);
+      expect(cOrd).toEqual(nOrd);
+      expect(cOrd.log).toEqual(["k3", "v3", "k2", "v2", "k1", "v1"]);
+      const syms = [Symbol("a"), Symbol("b")];
+      const cSym = pair.compiledMod.symbolKeysObj(2, syms);
+      const nSym = pair.nativeMod.symbolKeysObj(2, syms);
+      expect(cSym[syms[0]!]).toBe(nSym[syms[0]!]);
+      expect(cSym[syms[1]!]).toBe(nSym[syms[1]!]);
+      expect(Object.getOwnPropertySymbols(cSym)).toEqual(Object.getOwnPropertySymbols(nSym));
+    } finally {
+      await pair.cleanup();
+    }
+  });
+
   test("Source Map V3 (.js.map): separate recoverable source map maps compiled output -> original TS lines AND losslessly recovers original source", async () => {
     const dir = await mkdtemp(join(tmpdir(), "alloykit-sm-"));
     try {

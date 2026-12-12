@@ -15,7 +15,7 @@ function unwrapParens(e: ts.Expression): ts.Expression {
   return cur;
 }
 
-type TrmcMode = "constIntAdd" | "bitOr" | "bitAnd" | "bitXor" | "arrayCons";
+type TrmcMode = "constIntAdd" | "bitOr" | "bitAnd" | "bitXor" | "arrayCons" | "objectSpread";
 
 /**
  * Extract an exact small safe-integer literal (e.g. `1`, `-1`, `2`) — ZERO reliance on erased TS types!
@@ -128,12 +128,17 @@ export function tryEliminateSelfTailCall(
   const hasVar = `__ak_tmh${uid}`;
   const body = fn.body;
 
+  type ObjectSpreadEntry =
+    | { readonly computed: false; readonly staticKey: string; readonly valueExpr: ts.Expression }
+    | { readonly computed: true; readonly keyExpr: ts.Expression; readonly valueExpr: ts.Expression };
+
   type ReturnPlan =
     | { readonly kind: "direct"; readonly call: ts.CallExpression }
     | { readonly kind: "logical"; readonly op: "&&" | "||" | "??"; readonly lhs: ts.Expression; readonly call: ts.CallExpression }
     | { readonly kind: "trmcConstAdd"; readonly k: number; readonly side: "left" | "right"; readonly call: ts.CallExpression }
     | { readonly kind: "trmcBit"; readonly mode: "bitOr" | "bitAnd" | "bitXor"; readonly operand: ts.Expression; readonly call: ts.CallExpression }
     | { readonly kind: "trmcCons"; readonly prefixElems: ReadonlyArray<ts.Expression>; readonly call: ts.CallExpression }
+    | { readonly kind: "trmcObjSpread"; readonly entries: ReadonlyArray<ObjectSpreadEntry>; readonly call: ts.CallExpression }
     | { readonly kind: "ternary"; readonly cond: ts.Expression; readonly whenTrue: ReturnPlan; readonly whenFalse: ReturnPlan }
     | { readonly kind: "base"; readonly expr: ts.Expression | null };
 
@@ -268,6 +273,54 @@ export function tryEliminateSelfTailCall(
       }
     }
 
+    // 4b. Object-spread TRMC (OCaml `[@tail_mod_cons]` for objects!): `{ [k]: v, a: b, ...f(args) }`
+    // Turns O(n^2) recursive object spreading into O(n) time & O(1) stack!
+    // Soundness: JS object spread is an associative monoid on BOTH key insertion order (dedupLeft)
+    // AND right-biased property values! Uses `Object.defineProperty` (CreateDataPropertyOrThrow)
+    // so `["__proto__"]` & `Object.prototype` setters match native object literals 100%.
+    if (ts.isObjectLiteralExpression(u) && u.properties.length >= 2) {
+      const last = u.properties[u.properties.length - 1]!;
+      if (ts.isSpreadAssignment(last)) {
+        const tailCall = isSelfCall(last.expression, sh);
+        if (tailCall) {
+          const entries: ObjectSpreadEntry[] = [];
+          let valid = true;
+          for (let i = 0; i < u.properties.length - 1; i++) {
+            const prop = u.properties[i]!;
+            if (ts.isShorthandPropertyAssignment(prop)) {
+              entries.push({ computed: false, staticKey: prop.name.text, valueExpr: prop.name });
+            } else if (ts.isPropertyAssignment(prop)) {
+              if (ts.isComputedPropertyName(prop.name)) {
+                entries.push({ computed: true, keyExpr: prop.name.expression, valueExpr: prop.initializer });
+              } else if (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) || ts.isNumericLiteral(prop.name)) {
+                // Reject non-computed `__proto__: v` which sets [[Prototype]] instead of creating an own property!
+                if (!ts.isNumericLiteral(prop.name) && prop.name.text === "__proto__") {
+                  valid = false;
+                  break;
+                }
+                entries.push({ computed: false, staticKey: prop.name.text, valueExpr: prop.initializer });
+              } else {
+                valid = false;
+                break;
+              }
+            } else {
+              valid = false;
+              break;
+            }
+          }
+          if (valid && entries.length > 0) {
+            if (!setTrmcMode("objectSpread")) {
+              unsafe = true;
+              return { kind: "base", expr };
+            }
+            hasAnyTailCall = true;
+            tailCallNodes.add(tailCall);
+            return { kind: "trmcObjSpread", entries, call: tailCall };
+          }
+        }
+      }
+    }
+
     // 5. Ternary conditional return: `cond ? branchA : branchB`
     if (allowTernary && ts.isConditionalExpression(u)) {
       const wt = classifyReturnExpr(u.whenTrue, sh, false);
@@ -296,6 +349,13 @@ export function tryEliminateSelfTailCall(
         break;
       case "trmcCons":
         for (const el of plan.prefixElems) scan(el, sh, false);
+        for (const a of plan.call.arguments) scan(a, sh, false);
+        break;
+      case "trmcObjSpread":
+        for (const ent of plan.entries) {
+          if (ent.computed) scan(ent.keyExpr, sh, false);
+          scan(ent.valueExpr, sh, false);
+        }
         for (const a of plan.call.arguments) scan(a, sh, false);
         break;
       case "ternary":
@@ -404,6 +464,16 @@ export function tryEliminateSelfTailCall(
       const eVar = `__ak_el${uid}_${localUid++}`;
       return `{ const ${rVar} = ${exprSrc}; if (${accVar}.length === 0) return ${rVar}; for (const ${eVar} of ${rVar}) ${accVar}.push(${eVar}); return ${accVar}; }`;
     }
+    if (trmcMode === "objectSpread") {
+      // Fast path when base return is literally `{}` -> zero copy, return accumulator directly!
+      if (expr && ts.isObjectLiteralExpression(unwrapParens(expr)) && (unwrapParens(expr) as ts.ObjectLiteralExpression).properties.length === 0) {
+        return `return ${accVar};`;
+      }
+      // Exact ECMA-262 CopyDataProperties: null/undefined base is a no-op; preserves own __proto__ & symbols!
+      const kVar = `__ak_ok${uid}_${localUid++}`;
+      const sVar = `__ak_os${uid}_${localUid++}`;
+      return `{ const ${rVar} = ${exprSrc}; if (!${hasVar}) return ${rVar}; if (${rVar} != null) { const __ak_ob = Object(${rVar}); for (const ${kVar} of Object.keys(__ak_ob)) Object.defineProperty(${accVar}, ${kVar}, { value: __ak_ob[${kVar}], writable: true, enumerable: true, configurable: true }); for (const ${sVar} of Object.getOwnPropertySymbols(__ak_ob)) if (Object.prototype.propertyIsEnumerable.call(__ak_ob, ${sVar})) Object.defineProperty(${accVar}, ${sVar}, { value: __ak_ob[${sVar}], writable: true, enumerable: true, configurable: true }); } return ${accVar}; }`;
+    }
     if (trmcMode === "constIntAdd") {
       const k = constAddK!;
       const kLit = k < 0 ? `(${k})` : String(k);
@@ -457,6 +527,38 @@ export function tryEliminateSelfTailCall(
         const assigns = params.map((p, i) => `${p} = ${temps[i]};`).join(" ");
         return `{ const ${headDecls}; const ${decls}; ${accVar}.push(${headVars.join(", ")}); ${assigns} continue ${label}; }`;
       }
+      case "trmcObjSpread": {
+        const stepId = localUid++;
+        const prepStmts: string[] = [];
+        const defStmts: string[] = [];
+        for (let i = 0; i < plan.entries.length; i++) {
+          const ent = plan.entries[i]!;
+          const vVar = `__ak_ov${uid}_${stepId}_${i}`;
+          const vSrc = source.slice(ent.valueExpr.getStart(sf), ent.valueExpr.getEnd());
+          if (ent.computed) {
+            const krVar = `__ak_kr${uid}_${stepId}_${i}`;
+            const kVar = `__ak_ok${uid}_${stepId}_${i}`;
+            const kSrc = source.slice(ent.keyExpr.getStart(sf), ent.keyExpr.getEnd());
+            // ECMA-262 ToPropertyKey runs BEFORE evaluating valueExpr!
+            prepStmts.push(
+              `const ${krVar} = ${kSrc}; const ${kVar} = typeof ${krVar} === "object" && ${krVar} !== null ? Reflect.ownKeys({ [${krVar}]: 0 })[0] : ${krVar}; const ${vVar} = ${vSrc};`,
+            );
+            defStmts.push(
+              `Object.defineProperty(${accVar}, ${kVar}, { value: ${vVar}, writable: true, enumerable: true, configurable: true });`,
+            );
+          } else {
+            prepStmts.push(`const ${vVar} = ${vSrc};`);
+            defStmts.push(
+              `Object.defineProperty(${accVar}, ${JSON.stringify(ent.staticKey)}, { value: ${vVar}, writable: true, enumerable: true, configurable: true });`,
+            );
+          }
+        }
+        const argSrcs = plan.call.arguments.map((a) => source.slice(a.getStart(sf), a.getEnd()));
+        const temps = params.map((_, i) => `__ak_tc${uid}_${stepId}_${i}`);
+        const decls = temps.map((t, i) => `${t} = ${argSrcs[i]}`).join(", ");
+        const assigns = params.map((p, i) => `${p} = ${temps[i]};`).join(" ");
+        return `{ ${prepStmts.join(" ")} const ${decls}; ${defStmts.join(" ")} ${hasVar} = true; ${assigns} continue ${label}; }`;
+      }
       case "ternary": {
         const condSrc = source.slice(plan.cond.getStart(sf), plan.cond.getEnd());
         return `{ if (${condSrc}) ${emitPlan(plan.whenTrue)} else ${emitPlan(plan.whenFalse)} }`;
@@ -480,6 +582,8 @@ export function tryEliminateSelfTailCall(
   let prologue = "";
   if (trmcMode === "arrayCons") {
     prologue = `  const ${accVar} = [];\n`;
+  } else if (trmcMode === "objectSpread") {
+    prologue = `  const ${accVar} = {}; let ${hasVar} = false;\n`;
   } else if (trmcMode === "constIntAdd") {
     prologue = `  let ${accVar} = 0;\n`;
   } else if (trmcMode !== null) {
