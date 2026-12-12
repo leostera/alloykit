@@ -495,13 +495,14 @@ export function analyzeHonoModule(
     stmts: ts.NodeArray<ts.Statement>,
     isTopLevel: boolean,
     inExportedFn: boolean,
+    enclosingBlock?: ts.Block,
   ): void => {
-    const localApps = analyzeScopeStatements(stmts, isTopLevel, inExportedFn, sf, source, imports, rt, () => appCounter++);
+    const localApps = analyzeScopeStatements(stmts, isTopLevel, inExportedFn, sf, source, imports, rt, () => appCounter++, enclosingBlock);
     for (const a of localApps) results.push(a);
 
     const visitBlocks = (n: ts.Node, expFn: boolean): void => {
       if (ts.isBlock(n)) {
-        analyzeStmtList(n.statements, false, expFn);
+        analyzeStmtList(n.statements, false, expFn, n);
         return;
       }
       ts.forEachChild(n, (c) => visitBlocks(c, expFn));
@@ -512,8 +513,119 @@ export function analyzeHonoModule(
     }
   };
 
-  analyzeStmtList(sf.statements, true, false);
+  analyzeStmtList(sf.statements, true, false, undefined);
   return results;
+}
+
+/**
+ * Determine whether a non-exported factory function returning `app` (`return app;`)
+ * is provably ONLY consumed via `.fetch` / `.request` across `sf`.
+ *
+ * In merged post-bundle JS (alloyc), module-exported sub-router factories like
+ * `function createSubApp() { const app = new Hono(); ... return app; }` lose their
+ * `export` keyword and get passed into `outer.route("/sub", createSubApp())`.
+ * Compiling `createSubApp` to `_makeApp(...)` while `outer` remains a real `Hono`
+ * crashes `outer.route()` reading `subApp.routes.map`. Only allow `return app;` when
+ * every single call site of the factory exclusively reads `.fetch` or `.request`!
+ */
+function canSafelyReturnHonoApp(
+  enclosingBlock: ts.Block | undefined,
+  inExportedFn: boolean,
+  sf: ts.SourceFile,
+): boolean {
+  if (inExportedFn || !enclosingBlock) return false;
+  const fn = enclosingBlock.parent;
+  if (!fn) return false;
+
+  let fnName: string | null = null;
+  let fnDeclId: ts.Identifier | null = null;
+  if (ts.isFunctionDeclaration(fn) && fn.name) {
+    fnName = fn.name.text;
+    fnDeclId = fn.name;
+  } else if (
+    (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) &&
+    ts.isVariableDeclaration(fn.parent) &&
+    ts.isIdentifier(fn.parent.name)
+  ) {
+    fnName = fn.parent.name.text;
+    fnDeclId = fn.parent.name;
+  }
+  if (!fnName) return false;
+
+  const isVarFetchOnly = (varId: ts.Identifier): boolean => {
+    const varName = varId.text;
+    let safe = true;
+    const scanVar = (n: ts.Node): void => {
+      if (!safe || ts.isTypeNode(n)) return;
+      if (ts.isExportDeclaration(n) && n.exportClause && ts.isNamedExports(n.exportClause)) {
+        for (const el of n.exportClause.elements) {
+          if ((el.propertyName ?? el.name).text === varName && el.name.text !== "default") {
+            safe = false;
+            return;
+          }
+        }
+        return;
+      }
+      if (ts.isIdentifier(n) && n.text === varName && n !== varId && isValueIdentifierReference(n)) {
+        const p = n.parent;
+        if (
+          ts.isPropertyAccessExpression(p) &&
+          p.expression === n &&
+          (p.name.text === "fetch" || p.name.text === "request")
+        ) {
+          return;
+        }
+        if (ts.isExportAssignment(p) && !p.isExportEquals && p.expression === n) {
+          return;
+        }
+        safe = false;
+        return;
+      }
+      ts.forEachChild(n, scanVar);
+    };
+    scanVar(sf);
+    return safe;
+  };
+
+  let safe = true;
+  const scanFn = (n: ts.Node): void => {
+    if (!safe || ts.isTypeNode(n)) return;
+    if (ts.isExportDeclaration(n) && n.exportClause && ts.isNamedExports(n.exportClause)) {
+      for (const el of n.exportClause.elements) {
+        if ((el.propertyName ?? el.name).text === fnName) {
+          safe = false;
+          return;
+        }
+      }
+      return;
+    }
+    if (ts.isIdentifier(n) && n.text === fnName && n !== fnDeclId && isValueIdentifierReference(n)) {
+      const p = n.parent;
+      if (!ts.isCallExpression(p) || p.expression !== n) {
+        safe = false;
+        return;
+      }
+      const cp = p.parent;
+      if (
+        ts.isPropertyAccessExpression(cp) &&
+        cp.expression === p &&
+        (cp.name.text === "fetch" || cp.name.text === "request")
+      ) {
+        return;
+      }
+      if (ts.isVariableDeclaration(cp) && cp.initializer === p && ts.isIdentifier(cp.name)) {
+        if (!isVarFetchOnly(cp.name)) {
+          safe = false;
+        }
+        return;
+      }
+      safe = false;
+      return;
+    }
+    ts.forEachChild(n, scanFn);
+  };
+  scanFn(sf);
+  return safe;
 }
 
 function analyzeScopeStatements(
@@ -525,6 +637,7 @@ function analyzeScopeStatements(
   imports: HonoImportInfo,
   rt: HonoRuntimeRefs,
   nextId: () => number,
+  enclosingBlock?: ts.Block,
 ): AnalyzedHonoApp[] {
   const apps = new Map<
     string,
@@ -858,10 +971,16 @@ function analyzeScopeStatements(
         continue;
       }
       if (ts.isExportDeclaration(stmt)) continue;
-      // Returning a Hono app from an EXPORTED factory function (e.g. `export function createApiRoutes() { const app = new Hono(); ... return app; }`)
-      // escapes to external callers that may pass it to real Hono's `parent.route(prefix, subApp)` (which reads `subApp.routes.map(...)`).
-      // Only allow `return app;` inside non-exported local helpers!
-      if (!isTopLevel && !inExportedFn && ts.isReturnStatement(stmt) && stmt.expression && ts.isIdentifier(unwrapParens(stmt.expression))) {
+      // Returning a Hono app from ANY factory function (exported OR bundled internal helper)
+      // may feed real Hono's `outer.route(prefix, createSubApp())` (which reads `subApp.routes.map(...)`).
+      // Only allow `return app;` when every call site of the enclosing factory exclusively uses `.fetch`/`.request`!
+      if (
+        !isTopLevel &&
+        ts.isReturnStatement(stmt) &&
+        stmt.expression &&
+        ts.isIdentifier(unwrapParens(stmt.expression)) &&
+        canSafelyReturnHonoApp(enclosingBlock, inExportedFn, sf)
+      ) {
         continue;
       }
 

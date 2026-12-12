@@ -619,4 +619,82 @@ export default {
       }
     }
   });
+
+  test("Factory sub-router createSubApp() passed to uncompiled outer.route() falls back cleanly without TypeError on .routes.map", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "alloyc-factory-sub-"));
+    tempDirs.push(dir);
+    await writeFile(
+      join(dir, "sub.ts"),
+      `
+      import { Hono } from "hono";
+      export function createSubApp() {
+        const sub = new Hono();
+        sub.get("/ping", (c) => c.json({ pong: true }));
+        return sub;
+      }
+      export const makeAdminSub = () => {
+        const admin = new Hono();
+        admin.get("/stats", (c) => c.json({ ok: 1 }));
+        return admin;
+      };
+      `,
+    );
+    await writeFile(
+      join(dir, "index.ts"),
+      `
+      import { Hono } from "hono";
+      import { createSubApp, makeAdminSub } from "./sub";
+      function createMainApp(prefix: string) {
+        const outer = new Hono();
+        outer.get("/root", (c) => c.text("root"));
+        outer.route(prefix, createSubApp());
+        const admin = makeAdminSub();
+        outer.route("/admin", admin);
+        return outer;
+      }
+      const mainApp = createMainApp("/sub");
+      export default { fetch: mainApp.fetch };
+      `,
+    );
+
+    const bundlePath = join(dir, "factory-sub.mjs");
+    await esbuild.build({
+      entryPoints: [join(dir, "index.ts")],
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      mainFields: ["module", "main"],
+      target: "es2022",
+      minify: true,
+      sourcemap: true,
+      outfile: bundlePath,
+      nodePaths: [resolve(REPO_ROOT, "node_modules")],
+    });
+    const bundleCode = await readFile(bundlePath, "utf8");
+    const bundleMap = await readFile(`${bundlePath}.map`, "utf8");
+
+    const res = await compileBundle(bundleCode, {
+      filePath: bundlePath,
+      sourceMap: bundleMap,
+      target: "cloudflare-workerd-v8",
+      minify: true,
+    });
+
+    // Neither sub-router factory may compile into _makeApp while outer stays native Hono!
+    expect(res.stats.honoAppsCompiled).toBe(0);
+
+    const optPath = join(dir, "factory-sub.opt.mjs");
+    await writeFile(optPath, res.code);
+    const [natMod, optMod] = (await Promise.all([
+      import(pathToFileURL(bundlePath).href + "?t=" + Date.now()),
+      import(pathToFileURL(optPath).href + "?t=" + Date.now()),
+    ])) as Array<{ default: { fetch: (r: Request) => Promise<Response> | Response } }>;
+
+    for (const path of ["/root", "/sub/ping", "/admin/stats", "/missing"]) {
+      const nr = await natMod!.default.fetch(new Request(`http://localhost${path}`));
+      const or = await optMod!.default.fetch(new Request(`http://localhost${path}`));
+      expect(or.status).toBe(nr.status);
+      expect(await or.text()).toBe(await nr.text());
+    }
+  });
 });
