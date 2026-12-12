@@ -1,3 +1,4 @@
+use alloyc_adapter::provenance::classify_source_path;
 use alloyc_adapter::ProvenanceIndex;
 use alloyc_mir::{ScopeStack, TextEdit};
 use oxc_ast::ast::{
@@ -447,10 +448,50 @@ fn extract_zero_arg_init_call<'a>(stmt: &'a Statement<'a>) -> Option<&'a str> {
     }
 }
 
+/// If `stmt` is an esbuild `var init_X = __esm({ "<path>"() { ... } })` or
+/// `var require_X = __commonJS({ "<path>"(...) { ... } })`, return `(var_name, path_key)`.
+fn extract_esm_or_cjs_wrapper_path<'a>(stmt: &'a Statement<'a>) -> Option<(&'a str, &'a str)> {
+    let Statement::VariableDeclaration(vd) = stmt else {
+        return None;
+    };
+    if vd.declarations.len() != 1 {
+        return None;
+    }
+    let decl = &vd.declarations[0];
+    let BindingPattern::BindingIdentifier(id) = &decl.id else {
+        return None;
+    };
+    let Expression::CallExpression(call) = decl.init.as_ref()?.without_parentheses() else {
+        return None;
+    };
+    let Expression::Identifier(callee) = call.callee.without_parentheses() else {
+        return None;
+    };
+    if !matches!(callee.name.as_str(), "__esm" | "__commonJS") {
+        return None;
+    }
+    let Expression::ObjectExpression(obj) = call.arguments.first()?.as_expression()?.without_parentheses() else {
+        return None;
+    };
+    if obj.properties.len() != 1 {
+        return None;
+    }
+    let key = match &obj.properties[0] {
+        ObjectPropertyKind::ObjectProperty(prop) => &prop.key,
+        ObjectPropertyKind::MethodProperty(m) => &m.key,
+        ObjectPropertyKind::SpreadProperty(_) => return None,
+    };
+    let (oxc_ast::ast::PropertyKey::StaticStringLiteral(s)
+    | oxc_ast::ast::PropertyKey::StringLiteral(s)) = key
+    else {
+        return None;
+    };
+    Some((id.name.as_str(), s.value.as_str()?))
+}
+
 fn is_known_lib_init(text: &str, markers: &ErasureMarkers<'_>) -> bool {
     let t = text.trim();
     t.contains("__export(")
-        || (t.starts_with("init_") && t.ends_with("();"))
         || markers.init_markers.iter().any(|m| t.contains(m))
         || is_namespace_guard_target(t).is_some()
 }
@@ -834,6 +875,21 @@ pub fn compute_dead_library_erase<'a>(
     let mut queue = Vec::with_capacity(n / 4 + 8);
     // Track `__export(ns, ...)` and `ns || (ns = {})` statements so if `ns` stays live, they stay live too!
     let mut export_init_for_ns: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
+    // Classify esbuild `__esm({ "<path>"() ... })` / `__commonJS` wrappers by their exact embedded
+    // module path so non-erased packages (e.g. `@standard-community/standard-openapi/dist/valibot-*.js`)
+    // are NEVER misclassified as erased `valibot` even when provenance is absent!
+    let mut erased_esm_inits: FxHashSet<&'a str> = FxHashSet::default();
+    let mut non_erased_esm_inits: FxHashSet<&'a str> = FxHashSet::default();
+    for stmt in &program.body {
+        if let Some((var_name, path_key)) = extract_esm_or_cjs_wrapper_path(stmt) {
+            let pkg = classify_source_path(path_key);
+            if erased_pkgs.contains(&pkg) {
+                erased_esm_inits.insert(var_name);
+            } else {
+                non_erased_esm_inits.insert(var_name);
+            }
+        }
+    }
 
     for (idx, stmt) in program.body.iter().enumerate() {
         let span = stmt.span();
@@ -909,11 +965,9 @@ pub fn compute_dead_library_erase<'a>(
             }
             Statement::ExpressionStatement(_) => {
                 let text = &source[start..end];
-                if let Some(init_callee) = extract_zero_arg_init_call(stmt) {
-                    export_init_for_ns
-                        .entry(init_callee)
-                        .or_default()
-                        .push(idx);
+                let init_callee = extract_zero_arg_init_call(stmt);
+                if let Some(callee) = init_callee {
+                    export_init_for_ns.entry(callee).or_default().push(idx);
                 }
                 let is_ns_init =
                     if let Some(ns) = extract_ns_init_target_ast(stmt, text, &export_helpers) {
@@ -922,14 +976,23 @@ pub fn compute_dead_library_erase<'a>(
                     } else {
                         false
                     };
-                if let Some(prov) = provenance {
+                let is_non_erased_esm_call =
+                    init_callee.is_some_and(|c| non_erased_esm_inits.contains(c));
+                let is_erased_esm_call =
+                    init_callee.is_some_and(|c| erased_esm_inits.contains(c));
+                if is_non_erased_esm_call {
+                    is_root = true;
+                } else if let Some(prov) = provenance {
                     let orig_pos = start.saturating_sub(prefix_shift);
                     let pkg = prov.pkg_at(orig_pos);
                     // R10-2: With provenance, ONLY statements belonging to an erased package are non-root!
                     if !erased_pkgs.contains(pkg) {
                         is_root = true;
                     }
-                } else if !is_ns_init && !is_known_lib_init(text, markers) {
+                } else if !is_ns_init
+                    && !is_erased_esm_call
+                    && !is_known_lib_init(text, markers)
+                {
                     is_root = true;
                 }
             }

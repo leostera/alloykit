@@ -241,7 +241,7 @@ fn erase_revives_esm_initializer_and_call_when_assigned_outer_var_is_live() {
     let src = r#"
 var __esm = (fn, res) => function __init() { return fn && (res = (0, fn[Object.keys(fn)[0]])(fn = 0)), res; };
 var init_valibot_dead = __esm({
-  "valibot.js"() {
+  "node_modules/valibot/dist/index.js"() {
     deadValibotVar = { "~run": () => {} };
   }
 });
@@ -253,11 +253,17 @@ function loadVendor2(vendor, fn) {
 }
 var openapiVendorMap;
 var init_index_DZEfthgZ = __esm({
-  "@standard-community/standard-openapi/dist/index.js"() {
+  "node_modules/@standard-community/standard-openapi/dist/index.js"() {
     openapiVendorMap = /* @__PURE__ */ new Map();
   }
 });
+var init_valibot_D_HTw1Gn = __esm({
+  "node_modules/@standard-community/standard-openapi/dist/valibot-D_HTw1Gn.js"() {
+    loadVendor2("valibot", () => ({}));
+  }
+});
 init_index_DZEfthgZ();
+init_valibot_D_HTw1Gn();
 export { loadVendor2 };
 "#;
     let alloc = Allocator::default();
@@ -275,7 +281,9 @@ export { loadVendor2 };
         "truly dead valibot __esm should still be erased:\n{out}"
     );
     assert!(
-        out.contains("init_index_DZEfthgZ = __esm") && out.contains("init_index_DZEfthgZ();"),
-        "live __esm initializer & top-level call initializing live openapiVendorMap must survive:\n{out}"
+        out.contains("init_index_DZEfthgZ = __esm")
+            && out.contains("init_index_DZEfthgZ();")
+            && out.contains("init_valibot_D_HTw1Gn();"),
+        "live __esm initializers & top-level calls for @standard-community/standard-openapi must survive:\n{out}"
     );
 }
