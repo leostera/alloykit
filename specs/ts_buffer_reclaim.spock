@@ -1,0 +1,268 @@
+// Dual-semantics Spock model for Static Region-Based ArrayBuffer / TypedArray Reclamation (ts:autoFreeBuffer).
+// Verifies:
+//   1. Non-escaping local buffer freed via try/finally transfer(0) right after last use
+//      (including early return, exception throw, and BEFORE await suspension!) preserves
+//      exact observable results while reducing live backing-store memory at await & exit to 0.
+//   2. Adversarial counterexamples proving EVERY guard is necessary:
+//      - Escaped subarray alias -> DETACHED_READ_CRASH
+//      - Borrowed caller ArrayBuffer passed into new Uint8Array(arg) -> CALLER_CORRUPTED
+//      - Freeing before last use -> DETACHED_READ_CRASH
+
+const PC_ALLOC: Int = 0;
+const PC_WRITE: Int = 1;
+const PC_READ: Int = 2;
+const PC_AWAIT: Int = 3;
+const PC_POST: Int = 4;
+const PC_DONE: Int = 5;
+
+const OUT_RUNNING: Int = 0;
+const OUT_OK: Int = 1;
+const OUT_THREW: Int = 2;
+const OUT_CRASH_DETACHED: Int = 3;
+const OUT_CALLER_CORRUPTED: Int = 4;
+
+// Mode: 0 = normal + await, 1 = early throw during write, 2 = escaped subarray read post-await, 3 = borrowed caller buffer
+data State {
+    pc: Int,
+    mode: Int,
+    // Native semantics (GC defers free until after function returns)
+    nat_buf_live: Bool,
+    nat_buf_val: Int,
+    nat_out: Int,
+    nat_res: Int,
+    // Optimized semantics (AlloyKit deterministic try/finally transfer(0))
+    opt_buf_live: Bool,
+    opt_buf_val: Int,
+    opt_out: Int,
+    opt_res: Int,
+    opt_live_at_await: Bool,
+    freed_early: Bool,
+    caller_buf_live: Bool,
+    // Fault injection flags
+    allow_escape_free: Bool,
+    allow_borrowed_free: Bool,
+    free_before_read: Bool,
+}
+
+impl State {
+    fn is_done(self) -> Bool {
+        self.pc == PC_DONE
+    }
+
+    fn obs_equiv(self) -> Bool {
+        !self.is_done() || (self.nat_out == self.opt_out && self.nat_res == self.opt_res && self.caller_buf_live)
+    }
+
+    fn zero_live_at_await_when_safe(self) -> Bool {
+        !self.is_done() || self.mode != 0 || (!self.opt_live_at_await && !self.opt_buf_live && self.freed_early)
+    }
+
+    fn zero_leak_on_throw(self) -> Bool {
+        !self.is_done() || self.mode != 1 || (!self.opt_buf_live && self.freed_early)
+    }
+}
+
+model sound_buffer_reclaim {
+    init {
+        State {
+            pc: PC_ALLOC,
+            mode: choose(0..=3),
+            nat_buf_live: false,
+            nat_buf_val: 0,
+            nat_out: OUT_RUNNING,
+            nat_res: 0,
+            opt_buf_live: false,
+            opt_buf_val: 0,
+            opt_out: OUT_RUNNING,
+            opt_res: 0,
+            opt_live_at_await: false,
+            freed_early: false,
+            caller_buf_live: true,
+            allow_escape_free: false,
+            allow_borrowed_free: false,
+            free_before_read: false,
+        }
+    }
+
+    next {
+        if self.pc == PC_ALLOC {
+            State {
+                ..self,
+                pc: PC_WRITE,
+                nat_buf_live: true,
+                opt_buf_live: true,
+            }
+        } else if self.pc == PC_WRITE {
+            if self.mode == 1 {
+                // Exception thrown inside try body -> finally frees owned non-escaping buffer!
+                State {
+                    ..self,
+                    pc: PC_DONE,
+                    nat_out: OUT_THREW,
+                    opt_out: OUT_THREW,
+                    opt_buf_live: false,
+                    freed_early: true,
+                }
+            } else {
+                let premature_free = self.free_before_read;
+                State {
+                    ..self,
+                    pc: PC_READ,
+                    nat_buf_val: 42,
+                    opt_buf_val: 42,
+                    opt_buf_live: if premature_free { false } else { true },
+                    freed_early: premature_free,
+                }
+            }
+        } else if self.pc == PC_READ {
+            if !self.opt_buf_live {
+                // Buggy premature free crashed on read!
+                State {
+                    ..self,
+                    pc: PC_DONE,
+                    nat_out: OUT_OK,
+                    nat_res: self.nat_buf_val,
+                    opt_out: OUT_CRASH_DETACHED,
+                    opt_res: -1,
+                }
+            } else {
+                // End of last-use region (before await!): free ONLY if owned & non-escaping!
+                let should_free =
+                    self.mode == 0 ||
+                    (self.mode == 2 && self.allow_escape_free) ||
+                    (self.mode == 3 && self.allow_borrowed_free);
+                let caller_ok = !(self.mode == 3 && should_free);
+                State {
+                    ..self,
+                    pc: PC_AWAIT,
+                    nat_res: self.nat_buf_val,
+                    opt_res: self.opt_buf_val,
+                    opt_buf_live: if should_free { false } else { self.opt_buf_live },
+                    freed_early: self.freed_early || should_free,
+                    caller_buf_live: caller_ok,
+                }
+            }
+        } else if self.pc == PC_AWAIT {
+            State {
+                ..self,
+                pc: PC_POST,
+                opt_live_at_await: self.opt_buf_live,
+            }
+        } else if self.pc == PC_POST {
+            if self.mode == 2 && !self.opt_buf_live {
+                // Escaped subarray read after await crashes if detached!
+                State {
+                    ..self,
+                    pc: PC_DONE,
+                    nat_out: OUT_OK,
+                    opt_out: OUT_CRASH_DETACHED,
+                }
+            } else if !self.caller_buf_live {
+                State {
+                    ..self,
+                    pc: PC_DONE,
+                    nat_out: OUT_OK,
+                    opt_out: OUT_CALLER_CORRUPTED,
+                }
+            } else {
+                State {
+                    ..self,
+                    pc: PC_DONE,
+                    nat_out: OUT_OK,
+                    opt_out: OUT_OK,
+                }
+            }
+        } else {
+            State { ..self }
+        }
+    }
+
+    terminal = State::is_done;
+    invariant = State::obs_equiv;
+    invariant = State::zero_live_at_await_when_safe;
+    invariant = State::zero_leak_on_throw;
+}
+
+// Adversarial counterexample 1: freeing an escaped subarray crashes post-await!
+model buggy_free_escaped_subarray {
+    init {
+        State {
+            pc: PC_ALLOC,
+            mode: 2,
+            nat_buf_live: false,
+            nat_buf_val: 0,
+            nat_out: OUT_RUNNING,
+            nat_res: 0,
+            opt_buf_live: false,
+            opt_buf_val: 0,
+            opt_out: OUT_RUNNING,
+            opt_res: 0,
+            opt_live_at_await: false,
+            freed_early: false,
+            caller_buf_live: true,
+            allow_escape_free: true,
+            allow_borrowed_free: false,
+            free_before_read: false,
+        }
+    }
+    next = sound_buffer_reclaim::next;
+    terminal = State::is_done;
+    invariant = State::obs_equiv;
+    expect = invariant;
+}
+
+// Adversarial counterexample 2: freeing a borrowed caller ArrayBuffer corrupts caller!
+model buggy_free_borrowed_arg {
+    init {
+        State {
+            pc: PC_ALLOC,
+            mode: 3,
+            nat_buf_live: false,
+            nat_buf_val: 0,
+            nat_out: OUT_RUNNING,
+            nat_res: 0,
+            opt_buf_live: false,
+            opt_buf_val: 0,
+            opt_out: OUT_RUNNING,
+            opt_res: 0,
+            opt_live_at_await: false,
+            freed_early: false,
+            caller_buf_live: true,
+            allow_escape_free: false,
+            allow_borrowed_free: true,
+            free_before_read: false,
+        }
+    }
+    next = sound_buffer_reclaim::next;
+    terminal = State::is_done;
+    invariant = State::obs_equiv;
+    expect = invariant;
+}
+
+// Adversarial counterexample 3: freeing before last use crashes on read!
+model buggy_free_before_read {
+    init {
+        State {
+            pc: PC_ALLOC,
+            mode: 0,
+            nat_buf_live: false,
+            nat_buf_val: 0,
+            nat_out: OUT_RUNNING,
+            nat_res: 0,
+            opt_buf_live: false,
+            opt_buf_val: 0,
+            opt_out: OUT_RUNNING,
+            opt_res: 0,
+            opt_live_at_await: false,
+            freed_early: false,
+            caller_buf_live: true,
+            allow_escape_free: false,
+            allow_borrowed_free: false,
+            free_before_read: true,
+        }
+    }
+    next = sound_buffer_reclaim::next;
+    terminal = State::is_done;
+    invariant = State::obs_equiv;
+    expect = invariant;
+}

@@ -1,0 +1,539 @@
+/**
+ * Static Region-Based ArrayBuffer / TypedArray Reclamation (`ts:autoFreeBuffer`):
+ * Perceus / FBIP-inspired deterministic backing-store reclamation for V8 / Cloudflare Workers.
+ *
+ * V8 allocates ArrayBuffer backing stores in external memory outside the young-gen heap,
+ * where dead buffers linger in RSS until a major GC cycle runs. ES2024 `ArrayBuffer.prototype.transfer(0)`
+ * synchronously releases the backing store back to the OS allocator in O(1).
+ *
+ * This pass performs lexical escape + liveness analysis inside function blocks:
+ *   1. Detects fresh, owned `const buf = new ArrayBuffer(n)` or `const u = new Uint8Array(n)` (etc.)
+ *   2. Proves `buf` NEVER escapes (never returned, assigned, captured by a closure, `.subarray()`-aliased,
+ *      or passed to an unknown function; only consumed by known non-retaining operations).
+ *   3. Finds the exact last-use statement in the enclosing block (so buffers used BEFORE an `await fetch(...)`
+ *      are freed BEFORE the Worker suspends!).
+ *   4. Wraps the lifetime region in `try { ... } finally { if (!ab.detached && typeof ab.transfer === "function") ab.transfer(0); }`
+ *      (preserving block-scoped `const` bindings referenced after the region via safe hoisting!).
+ *   5. Emits `ts:bufferMayLeak` diagnostic warnings when a local buffer escapes without manual `.transfer(0)`.
+ */
+
+import ts from "typescript";
+import { extendShadowedScope, isValueIdentifierReference, type TextEdit } from "@alloykit/core";
+
+export const TYPED_ARRAY_CTORS = new Set([
+  "Uint8Array",
+  "Int8Array",
+  "Uint8ClampedArray",
+  "Uint16Array",
+  "Int16Array",
+  "Uint32Array",
+  "Int32Array",
+  "Float32Array",
+  "Float64Array",
+  "BigInt64Array",
+  "BigUint64Array",
+]);
+
+/** TypedArray methods guaranteed NOT to retain a reference to the receiver or its backing ArrayBuffer. */
+const SAFE_TYPED_ARRAY_METHODS = new Set([
+  "fill",
+  "set",
+  "copyWithin",
+  "reverse",
+  "sort",
+  "slice", // always copies into a NEW ArrayBuffer
+  "indexOf",
+  "lastIndexOf",
+  "includes",
+  "at",
+  "join",
+  "toString",
+  "toLocaleString",
+]);
+
+/** Callback-taking TypedArray methods safe ONLY when callback takes <= 2 params (3rd param is `thisArg` array!) & no `arguments`. */
+const SAFE_CALLBACK_METHODS = new Set([
+  "every",
+  "some",
+  "find",
+  "findIndex",
+  "findLast",
+  "findLastIndex",
+  "forEach",
+]);
+
+/** Reduce methods: 4th param is the array! Safe when callback takes <= 3 params & no `arguments`. */
+const SAFE_REDUCE_METHODS = new Set(["reduce", "reduceRight"]);
+
+/** Scalar properties safe to read on TypedArray or ArrayBuffer. */
+const SAFE_SCALAR_PROPS = new Set([
+  "length",
+  "byteLength",
+  "byteOffset",
+  "BYTES_PER_ELEMENT",
+  "detached",
+  "resizable",
+  "maxByteLength",
+]);
+
+function unwrapParens(e: ts.Expression): ts.Expression {
+  let cur = e;
+  while (ts.isParenthesizedExpression(cur)) cur = cur.expression;
+  return cur;
+}
+
+/** Syntactically guaranteed to evaluate to a JS number (never an ArrayBuffer / SharedArrayBuffer!). */
+function isGuaranteedNumericSize(expr: ts.Expression): boolean {
+  const u = unwrapParens(expr);
+  if (ts.isNumericLiteral(u)) return true;
+  if (
+    ts.isPrefixUnaryExpression(u) &&
+    (u.operator === ts.SyntaxKind.PlusToken || u.operator === ts.SyntaxKind.MinusToken || u.operator === ts.SyntaxKind.TildeToken)
+  ) {
+    return true;
+  }
+  if (ts.isBinaryExpression(u)) {
+    const op = u.operatorToken.kind;
+    if (
+      op === ts.SyntaxKind.MinusToken ||
+      op === ts.SyntaxKind.AsteriskToken ||
+      op === ts.SyntaxKind.SlashToken ||
+      op === ts.SyntaxKind.PercentToken ||
+      op === ts.SyntaxKind.LessThanLessThanToken ||
+      op === ts.SyntaxKind.GreaterThanGreaterThanToken ||
+      op === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken ||
+      op === ts.SyntaxKind.BarToken ||
+      op === ts.SyntaxKind.AmpersandToken ||
+      op === ts.SyntaxKind.CaretToken
+    ) {
+      return true;
+    }
+    if (op === ts.SyntaxKind.PlusToken) {
+      return isGuaranteedNumericSize(u.left) && isGuaranteedNumericSize(u.right);
+    }
+  }
+  if (ts.isPropertyAccessExpression(u) && (u.name.text === "length" || u.name.text === "byteLength")) {
+    return true;
+  }
+  return false;
+}
+
+function isSafeCallbackArg(cb: ts.Expression, maxParams: number): boolean {
+  const u = unwrapParens(cb);
+  if (!ts.isArrowFunction(u) && !ts.isFunctionExpression(u)) return false;
+  if (u.parameters.length > maxParams) return false;
+  if (u.parameters.some((p) => p.dotDotDotToken)) return false;
+  let hasArguments = false;
+  const check = (n: ts.Node): void => {
+    if (hasArguments) return;
+    if (n !== u && ts.isFunctionLike(n)) return;
+    if (ts.isIdentifier(n) && n.text === "arguments") {
+      hasArguments = true;
+      return;
+    }
+    ts.forEachChild(n, check);
+  };
+  check(u.body);
+  return !hasArguments;
+}
+
+/**
+ * Determine whether a specific value reference `id` to buffer variable `varName`
+ * is in a provably non-escaping consumer position.
+ */
+function isSafeBufferUse(
+  id: ts.Identifier,
+  isArrayBuffer: boolean,
+  shadowed: ReadonlySet<string>,
+): boolean {
+  const p = id.parent;
+
+  // 1. Indexed element read/write: `u[i]`, `u[i] = v`, `u[i] += v` (TypedArray only!)
+  if (!isArrayBuffer && ts.isElementAccessExpression(p) && p.expression === id) {
+    return true;
+  }
+
+  // 2. Property access: `u.length`, `u.fill(...)`, `ab.slice(...)`, etc.
+  if (ts.isPropertyAccessExpression(p) && p.expression === id) {
+    const prop = p.name.text;
+    if (SAFE_SCALAR_PROPS.has(prop)) {
+      // Ensure it is only read, not assigned to
+      return !(ts.isBinaryExpression(p.parent) && p.parent.left === p);
+    }
+    if (ts.isCallExpression(p.parent) && p.parent.expression === p) {
+      const call = p.parent;
+      if (isArrayBuffer) {
+        // `ab.slice(...)` always copies into a fresh ArrayBuffer; `ab.transfer(0)` is manual free
+        return prop === "slice";
+      }
+      if (SAFE_TYPED_ARRAY_METHODS.has(prop)) {
+        // `.reverse()`, `.sort()`, `.fill()` return `this` (the TypedArray)! Only safe if return value is discarded!
+        if (prop === "fill" || prop === "copyWithin" || prop === "reverse" || prop === "sort") {
+          return ts.isExpressionStatement(call.parent);
+        }
+        return true;
+      }
+      if (SAFE_CALLBACK_METHODS.has(prop) && call.arguments.length >= 1) {
+        return isSafeCallbackArg(call.arguments[0]!, 2);
+      }
+      if (SAFE_REDUCE_METHODS.has(prop) && call.arguments.length >= 1) {
+        return isSafeCallbackArg(call.arguments[0]!, 3);
+      }
+    }
+    return false;
+  }
+
+  // 3. Spread into array literal: `[...u]` (TypedArray only — copies numbers!)
+  if (!isArrayBuffer && ts.isSpreadElement(p) && p.expression === id && ts.isArrayLiteralExpression(p.parent)) {
+    return true;
+  }
+
+  // 4. `for (const x of u)` (TypedArray only — iterates primitive numbers!)
+  if (!isArrayBuffer && ts.isForOfStatement(p) && p.expression === id) {
+    return true;
+  }
+
+  // 5. Known synchronous, non-retaining call arguments:
+  //    - `Array.from(u)` (TypedArray only!)
+  //    - `decoder.decode(u)` / `new TextDecoder().decode(u)`
+  //    - `encoder.encodeInto(str, u)`
+  //    - `crypto.getRandomValues(u)` (only when return value is discarded!)
+  if (ts.isCallExpression(p) && p.arguments.includes(id)) {
+    const callee = unwrapParens(p.expression);
+    if (ts.isPropertyAccessExpression(callee)) {
+      const m = callee.name.text;
+      // `Array.from(u)`
+      if (
+        !isArrayBuffer &&
+        !shadowed.has("Array") &&
+        ts.isIdentifier(callee.expression) &&
+        callee.expression.text === "Array" &&
+        m === "from" &&
+        p.arguments.length === 1 &&
+        p.arguments[0] === id
+      ) {
+        return true;
+      }
+      // `new TextDecoder(...).decode(u)` -> returns JS string synchronously, never retains `u`!
+      if (
+        m === "decode" &&
+        p.arguments[0] === id &&
+        ts.isNewExpression(unwrapParens(callee.expression)) &&
+        ts.isIdentifier((unwrapParens(callee.expression) as ts.NewExpression).expression) &&
+        ((unwrapParens(callee.expression) as ts.NewExpression).expression as ts.Identifier).text === "TextDecoder" &&
+        !shadowed.has("TextDecoder")
+      ) {
+        return true;
+      }
+      // `new TextEncoder().encodeInto(str, u)` -> writes into `u`, returns `{ read, written }`!
+      if (
+        !isArrayBuffer &&
+        m === "encodeInto" &&
+        p.arguments[1] === id &&
+        ts.isNewExpression(unwrapParens(callee.expression)) &&
+        ts.isIdentifier((unwrapParens(callee.expression) as ts.NewExpression).expression) &&
+        ((unwrapParens(callee.expression) as ts.NewExpression).expression as ts.Identifier).text === "TextEncoder" &&
+        !shadowed.has("TextEncoder")
+      ) {
+        return true;
+      }
+      // `crypto.getRandomValues(u)` -> fills `u` synchronously; returns `u`, so safe ONLY as ExpressionStatement!
+      if (
+        !isArrayBuffer &&
+        !shadowed.has("crypto") &&
+        ts.isIdentifier(callee.expression) &&
+        callee.expression.text === "crypto" &&
+        m === "getRandomValues" &&
+        p.arguments.length === 1 &&
+        p.arguments[0] === id &&
+        ts.isExpressionStatement(p.parent)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/** Collect all identifier names referenced in `stmts`. */
+function collectReferencedIdentifiers(stmts: ReadonlyArray<ts.Statement>): Set<string> {
+  const refs = new Set<string>();
+  const walk = (n: ts.Node): void => {
+    if (ts.isTypeNode(n)) return;
+    if (ts.isIdentifier(n) && isValueIdentifierReference(n)) refs.add(n.text);
+    ts.forEachChild(n, walk);
+  };
+  for (const s of stmts) walk(s);
+  return refs;
+}
+
+export interface BufferReclaimDiagnostic {
+  readonly kind: "compiled" | "fallback";
+  readonly site: "ts:autoFreeBuffer" | "ts:bufferMayLeak";
+  readonly reason?: string;
+}
+
+export interface BufferReclaimPlan {
+  readonly edits: ReadonlyArray<TextEdit>;
+  readonly coveredSpans: ReadonlyArray<{ readonly start: number; readonly end: number }>;
+  readonly diagnostics: ReadonlyArray<BufferReclaimDiagnostic>;
+}
+
+/**
+ * Analyze all function blocks in `sf` for local owned `ArrayBuffer` / `TypedArray`
+ * allocations that do not escape, and inject deterministic `try { ... } finally { transfer(0) }`
+ * reclamation regions ending right after the buffer's last use!
+ */
+export function collectBufferReclaimPlan(
+  sf: ts.SourceFile,
+  source: string,
+  existingCoveredSpans: ReadonlyArray<{ readonly start: number; readonly end: number }>,
+  uidStart: number,
+): BufferReclaimPlan {
+  const edits: TextEdit[] = [];
+  const coveredSpans: Array<{ readonly start: number; readonly end: number }> = [];
+  const diagnostics: BufferReclaimDiagnostic[] = [];
+  let uid = uidStart;
+
+  const overlapsAny = (start: number, end: number): boolean =>
+    existingCoveredSpans.some((sp) => !(end <= sp.start || start >= sp.end)) ||
+    coveredSpans.some((sp) => !(end <= sp.start || start >= sp.end));
+
+  const analyzeBlock = (block: ts.Block, shadowed: ReadonlySet<string>, insideGenerator: boolean): void => {
+    if (insideGenerator) return;
+    const stmts = block.statements;
+    if (stmts.length === 0) return;
+
+    const blockSh = extendShadowedScope(block, shadowed);
+
+    for (let i = 0; i < stmts.length; i++) {
+      const stmt = stmts[i]!;
+      if (!ts.isVariableStatement(stmt)) continue;
+      if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) continue;
+      if (stmt.declarationList.declarations.length !== 1) continue;
+
+      const decl = stmt.declarationList.declarations[0]!;
+      if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+      const varName = decl.name.text;
+
+      const init = unwrapParens(decl.initializer);
+      if (!ts.isNewExpression(init) || !ts.isIdentifier(init.expression)) continue;
+      const ctor = init.expression.text;
+      const isArrayBuffer = ctor === "ArrayBuffer";
+      const isTypedArray = TYPED_ARRAY_CTORS.has(ctor);
+      if (!isArrayBuffer && !isTypedArray) continue;
+      if (blockSh.has(ctor)) continue;
+
+      // Require 1-arg constructor (`new ArrayBuffer(n)` or `new Uint8Array(n)`) with no spread
+      if (!init.arguments || init.arguments.length !== 1) continue;
+      const sizeArg = init.arguments[0]!;
+      if (ts.isSpreadElement(sizeArg)) continue;
+
+      // Scan all subsequent statements in this block for references to `varName`!
+      // Track `innerSh` separately from `blockSh` because `blockSh` already includes `varName` itself.
+      let escaped = false;
+      let directlyReturned = false;
+      let manualTransferSeen = false;
+      let lastUseIdx = -1;
+
+      for (let j = i + 1; j < stmts.length; j++) {
+        const s = stmts[j]!;
+        let usedHere = false;
+
+        const scanUse = (
+          n: ts.Node,
+          builtinSh: ReadonlySet<string>,
+          innerSh: ReadonlySet<string>,
+          inNestedFn: boolean,
+        ): void => {
+          if (ts.isTypeNode(n)) return;
+          if (ts.isFunctionLike(n)) {
+            const fnBuilt = extendShadowedScope(n, builtinSh);
+            const fnInner = extendShadowedScope(n, innerSh);
+            ts.forEachChild(n, (c) => scanUse(c, fnBuilt, fnInner, true));
+            return;
+          }
+          const introducesScope =
+            ts.isBlock(n) ||
+            ts.isForStatement(n) ||
+            ts.isForOfStatement(n) ||
+            ts.isForInStatement(n) ||
+            ts.isCatchClause(n);
+          const nextBuilt = introducesScope ? extendShadowedScope(n, builtinSh) : builtinSh;
+          const nextInner = introducesScope ? extendShadowedScope(n, innerSh) : innerSh;
+
+          if (ts.isIdentifier(n) && n.text === varName && !innerSh.has(varName) && isValueIdentifierReference(n)) {
+            usedHere = true;
+            if (inNestedFn) {
+              escaped = true;
+            } else {
+              // Check manual `.transfer(...)` or `.buffer.transfer(...)`
+              const p = n.parent;
+              if (
+                ts.isPropertyAccessExpression(p) &&
+                p.expression === n &&
+                ((isArrayBuffer && p.name.text === "transfer") ||
+                  (!isArrayBuffer &&
+                    p.name.text === "buffer" &&
+                    ts.isPropertyAccessExpression(p.parent) &&
+                    p.parent.name.text === "transfer"))
+              ) {
+                manualTransferSeen = true;
+              } else if (ts.isReturnStatement(p) && p.expression === n) {
+                directlyReturned = true;
+                escaped = true;
+              } else if (!isSafeBufferUse(n, isArrayBuffer, nextBuilt)) {
+                escaped = true;
+              }
+            }
+          }
+          ts.forEachChild(n, (c) => scanUse(c, nextBuilt, nextInner, inNestedFn));
+        };
+        scanUse(s, blockSh, new Set(), false);
+
+        if (usedHere) lastUseIdx = j;
+      }
+
+      // Skip if user already manually calls `.transfer(...)`
+      if (manualTransferSeen) continue;
+
+      // If buffer escapes (without being directly returned), emit a helpful warning diagnostic!
+      if (escaped) {
+        if (!directlyReturned) {
+          diagnostics.push({
+            kind: "fallback",
+            site: "ts:bufferMayLeak",
+            reason: `Allocated ${ctor} \`${varName}\` escapes or is passed to an unknown consumer without manual \`.transfer(0)\``,
+          });
+        }
+        continue;
+      }
+
+      // If buffer is never used at all after declaration, free it immediately right after declaration
+      const regionEndIdx = lastUseIdx === -1 ? i : lastUseIdx;
+      const spanStart = stmt.getStart(sf);
+      const spanEnd = stmts[regionEndIdx]!.getEnd();
+      if (overlapsAny(spanStart, spanEnd)) continue;
+
+      // Check whether any declarations inside `stmts[i + 1 .. regionEndIdx]` are referenced in `stmts[regionEndIdx + 1 ..]`!
+      const afterStmts = stmts.slice(regionEndIdx + 1);
+      const refsAfter = afterStmts.length > 0 ? collectReferencedIdentifiers(afterStmts) : new Set<string>();
+
+      const hoistLets: string[] = [];
+      const bodyParts: string[] = [];
+      let canWrapCleanly = true;
+
+      for (let j = i + 1; j <= regionEndIdx; j++) {
+        const s = stmts[j]!;
+        if (ts.isVariableStatement(s)) {
+          const isVar = (s.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0;
+          if (isVar) {
+            bodyParts.push(source.slice(s.getStart(sf), s.getEnd()));
+            continue;
+          }
+          const decls = s.declarationList.declarations;
+          const anyUsedAfter = decls.some((d) => ts.isIdentifier(d.name) && refsAfter.has(d.name.text));
+          const anyComplexUsedAfter = decls.some((d) => {
+            if (ts.isIdentifier(d.name)) return false;
+            const boundNames = extendShadowedScope(s, new Set());
+            for (const bn of boundNames) if (refsAfter.has(bn)) return true;
+            return false;
+          });
+          if (anyComplexUsedAfter) {
+            canWrapCleanly = false;
+            break;
+          }
+          if (anyUsedAfter) {
+            // Hoist simple single-identifier declarations `const total = expr;` -> `let total;` before `try`, `total = expr;` inside `try`!
+            if (decls.length !== 1 || !ts.isIdentifier(decls[0]!.name)) {
+              canWrapCleanly = false;
+              break;
+            }
+            const d = decls[0]!;
+            const name = (d.name as ts.Identifier).text;
+            const typeAnn = d.type ? `: ${source.slice(d.type.getStart(sf), d.type.getEnd())}` : "";
+            hoistLets.push(`${name}${typeAnn}`);
+            if (d.initializer) {
+              bodyParts.push(`${name} = (${source.slice(d.initializer.getStart(sf), d.initializer.getEnd())});`);
+            }
+            continue;
+          }
+        } else if ((ts.isFunctionDeclaration(s) || ts.isClassDeclaration(s)) && s.name && refsAfter.has(s.name.text)) {
+          canWrapCleanly = false;
+          break;
+        }
+        bodyParts.push(source.slice(s.getStart(sf), s.getEnd()));
+      }
+
+      if (!canWrapCleanly) {
+        diagnostics.push({
+          kind: "fallback",
+          site: "ts:bufferMayLeak",
+          reason: `Allocated ${ctor} \`${varName}\` shares region with complex bindings used later; free manually with \`.transfer(0)\``,
+        });
+        continue;
+      }
+
+      const id = uid++;
+      const guaranteedNum = isArrayBuffer || isGuaranteedNumericSize(sizeArg);
+      const abExpr = isArrayBuffer ? varName : `${varName}.buffer`;
+      let declSrc: string;
+      let freeStmt: string;
+
+      if (guaranteedNum) {
+        declSrc = source.slice(stmt.getStart(sf), stmt.getEnd());
+        freeStmt = `if (!${abExpr}.detached && typeof ${abExpr}.transfer === "function") ${abExpr}.transfer(0);`;
+      } else {
+        // Single-eval size arg & runtime ownership check so `new Uint8Array(callerArrayBuffer)` NEVER detaches caller's buffer!
+        const szVar = `__ak_bsz${id}`;
+        const sizeSrc = source.slice(sizeArg.getStart(sf), sizeArg.getEnd());
+        const declTypeAnn = decl.type ? `: ${source.slice(decl.type.getStart(sf), decl.type.getEnd())}` : "";
+        declSrc = `const ${szVar} = ${sizeSrc}; const ${varName}${declTypeAnn} = new ${ctor}(${szVar});`;
+        freeStmt = `if (typeof ${szVar} === "number" && !${abExpr}.detached && typeof ${abExpr}.transfer === "function") ${abExpr}.transfer(0);`;
+      }
+
+      const hoistPrefix = hoistLets.length > 0 ? hoistLets.map((h) => `let ${h};`).join("\n") + "\n" : "";
+      const replacement =
+        regionEndIdx === i
+          ? `${declSrc} ${freeStmt}`
+          : `${declSrc}\n${hoistPrefix}try {\n${bodyParts.join("\n")}\n} finally { ${freeStmt} }`;
+
+      edits.push({ start: spanStart, end: spanEnd, replacement });
+      coveredSpans.push({ start: spanStart, end: spanEnd });
+      diagnostics.push({ kind: "compiled", site: "ts:autoFreeBuffer" });
+
+      // Skip past the wrapped region in this pass (a subsequent fixpoint pass handles any inner/remaining buffers)
+      i = regionEndIdx;
+    }
+  };
+
+  const walk = (n: ts.Node, sh: ReadonlySet<string>, inFn: boolean, inGen: boolean): void => {
+    if (ts.isTypeNode(n)) return;
+    if (
+      ts.isFunctionDeclaration(n) ||
+      ts.isFunctionExpression(n) ||
+      ts.isArrowFunction(n) ||
+      ts.isMethodDeclaration(n) ||
+      ts.isGetAccessorDeclaration(n) ||
+      ts.isSetAccessorDeclaration(n) ||
+      ts.isConstructorDeclaration(n)
+    ) {
+      const nextGen = "asteriskToken" in n && Boolean(n.asteriskToken);
+      const nextSh = extendShadowedScope(n, sh);
+      if (n.body && ts.isBlock(n.body)) {
+        analyzeBlock(n.body, nextSh, nextGen);
+      }
+      ts.forEachChild(n, (c) => walk(c, nextSh, true, nextGen));
+      return;
+    }
+    if (inFn && ts.isBlock(n) && !ts.isFunctionLike(n.parent)) {
+      analyzeBlock(n, sh, inGen);
+    }
+    const nextSh = ts.isBlock(n) ? extendShadowedScope(n, sh) : sh;
+    ts.forEachChild(n, (c) => walk(c, nextSh, inFn, inGen));
+  };
+
+  walk(sf, new Set(), false, false);
+  return { edits, coveredSpans, diagnostics };
+}

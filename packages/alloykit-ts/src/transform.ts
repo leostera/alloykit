@@ -84,6 +84,7 @@ import {
   trySimplifyBooleanContext,
   tryStripUnusedRestParam,
 } from "./wave6.js";
+import { collectBufferReclaimPlan, TYPED_ARRAY_CTORS } from "./buffer-reclaim.js";
 import {
   collectImmutableConsts,
   evalStaticExpr,
@@ -99,6 +100,13 @@ export interface TsTransformOptions {
   readonly optimize?: OptimizePreset;
   /** Generate a Source Map V3 (`result.map`) mapping compiled output back to original source. */
   readonly sourcemap?: boolean;
+  /**
+   * Automatically inject deterministic ES2024 `ArrayBuffer.prototype.transfer(0)` reclamation
+   * (wrapped in `try/finally` ending right after last use) for provably non-escaping local
+   * `ArrayBuffer` / `TypedArray` allocations, and warn on escaping buffers without manual free.
+   * Defaults to `true`.
+   */
+  readonly autoFreeBuffers?: boolean;
   readonly onDiagnostic?: (diag: {
     readonly filePath: string;
     readonly kind: "compiled" | "fallback";
@@ -1451,6 +1459,18 @@ async function runTsPass(
   // Audit #7 D7-3: Track ALL identifiers mutated anywhere in the module so indirect closure/helper
   // mutations (`const clear = () => { x = null; }; if (x != null) { clear(); x?.a; }`) NEVER break flow narrowing!
   const fileMutatedIds = collectMutatedIdentifiers(sf);
+  // Collect local TypedArray bindings (`const u = new Uint8Array(...)`) so array-pipeline fusion
+  // never bloats TypedArray `.reduce()` with a dead `Array.isArray` guard (always false for TypedArrays!).
+  const typedArrayBindings = new Set<string>();
+  const collectTypedArrayBindings = (n: ts.Node): void => {
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && ts.isNewExpression(n.initializer)) {
+      if (ts.isIdentifier(n.initializer.expression) && TYPED_ARRAY_CTORS.has(n.initializer.expression.text)) {
+        typedArrayBindings.add(n.name.text);
+      }
+    }
+    ts.forEachChild(n, collectTypedArrayBindings);
+  };
+  collectTypedArrayBindings(sf);
 
   const edits: TextEdit[] = [];
   const hoistedDecls: string[] = [];
@@ -2446,10 +2466,11 @@ async function runTsPass(
       }
 
       // 10. Pure array pipeline fusion (>= 2 stages, OR single-stage .reduce() which is ~4.2x faster!)
+      // Skip when receiver is a known local TypedArray (Array.isArray is always false for TypedArrays!)
       const isSingleReduce =
         ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "reduce";
       const pipeIr = matchArrayPipeline(node, sf, source, isSingleReduce ? 1 : 2, undefined, undefined, flowEnv);
-      if (pipeIr) {
+      if (pipeIr && !typedArrayBindings.has(pipeIr.receiverExpr)) {
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
         sites++;
         options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:arrayPipeline" });
@@ -2632,6 +2653,29 @@ async function runTsPass(
         site: "ts:comptime",
         reason: err instanceof Error ? err.message : String(err),
       });
+    }
+  }
+
+  // Static Region-Based ArrayBuffer / TypedArray Reclamation (`ts:autoFreeBuffer`):
+  // Runs after AST/expression edits so non-overlapping buffer regions get deterministic `try/finally { transfer(0) }`!
+  if (options.autoFreeBuffers !== false) {
+    const existingSpans = [
+      ...coveredSpans,
+      ...edits.map((e) => ({ start: e.start, end: e.end })),
+    ];
+    const bufPlan = collectBufferReclaimPlan(sf, source, existingSpans, uid);
+    uid += bufPlan.edits.length;
+    for (const e of bufPlan.edits) edits.push(e);
+    sites += bufPlan.edits.length;
+    for (const d of bufPlan.diagnostics) {
+      // Emit `ts:bufferMayLeak` warnings only on pass 0 to avoid duplicate warnings across fixpoint passes
+      if (d.kind === "compiled" || passIndex === 0) {
+        options.onDiagnostic?.(
+          d.reason !== undefined
+            ? { filePath, kind: d.kind, site: d.site, reason: d.reason }
+            : { filePath, kind: d.kind, site: d.site },
+        );
+      }
     }
   }
 

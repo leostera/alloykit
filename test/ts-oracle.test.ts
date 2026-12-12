@@ -12,6 +12,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 import { alloykitEsbuild } from "@alloykit/esbuild";
+import { transformTsSource } from "../packages/alloykit-ts/src/transform.js";
 import { lookupOriginalPosition, recoverOriginalSource, type SourceMapV3 } from "@alloykit/core";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
@@ -1676,6 +1677,151 @@ export function process(nums: number[]) {
       expect(pair.compiledMod.d7_7.lastIndex).toBe(1);
       expect(pair.compiledMod.d7_8.length).toBe(2);
       expect(1 in pair.compiledMod.d7_8).toBe(false);
+    } finally {
+      await pair.cleanup();
+    }
+  });
+
+  test("Static Region-Based ArrayBuffer / TypedArray Reclamation (ts:autoFreeBuffer + ts:bufferMayLeak)", async () => {
+    const src = `
+      export function hashScratch(seed: number): number {
+        const scratch = new Uint8Array(1024);
+        scratch.fill(seed & 0xff);
+        scratch[0] = (seed + 1) & 0xff;
+        let sum = 0;
+        for (let i = 0; i < scratch.length; i++) sum += scratch[i]!;
+        return sum;
+      }
+
+      export function earlyReturnAndThrow(flag: number): number {
+        const buf = new Uint8Array(256);
+        buf.fill(3);
+        if (flag === 1) return buf[0]!;
+        if (flag === 2) throw new Error("boom");
+        return buf.reduce((a, b) => a + b, 0);
+      }
+
+      export async function freedBeforeAwait(seed: number): Promise<number> {
+        const tmp = new Uint8Array(512);
+        tmp.fill(seed & 0xff);
+        const total = tmp[0]! + tmp[511]!;
+        const extra = await Promise.resolve(10);
+        return total + extra;
+      }
+
+      export function rawArrayBufferSlice(n: number): number {
+        const ab = new ArrayBuffer(64);
+        const copy = ab.slice(0, n);
+        return copy.byteLength;
+      }
+
+      export function loopScratch(iters: number): number {
+        let total = 0;
+        for (let k = 0; k < iters; k++) {
+          const chunk = new Uint8Array(16);
+          chunk.fill(k + 1);
+          total += chunk[0]!;
+        }
+        return total;
+      }
+
+      export function dynamicSizeArg(sizeOrBuf: any): number {
+        const u = new Uint8Array(sizeOrBuf);
+        return u.length;
+      }
+
+      export function escapedReturn(): Uint8Array {
+        const u = new Uint8Array(8);
+        u.fill(9);
+        return u;
+      }
+
+      export function escapedSubarray(): Uint8Array {
+        const u = new Uint8Array(8);
+        u.fill(5);
+        return u.subarray(0, 4);
+      }
+
+      export function escapedClosure(): () => number {
+        const u = new Uint8Array(8);
+        u[0] = 77;
+        return () => u[0]!;
+      }
+
+      export function escapedFillReturn(): Uint8Array {
+        const u = new Uint8Array(4);
+        const alias = u.fill(4);
+        return alias;
+      }
+
+      export function alreadyManualFree(): number {
+        const u = new Uint8Array(16);
+        u[0] = 12;
+        const v = u[0]!;
+        u.buffer.transfer(0);
+        return v;
+      }
+    `;
+
+    const diags: Array<{ kind: string; site: string; reason?: string }> = [];
+    const res = await transformTsSource(src, "buf-reclaim.ts", {
+      onDiagnostic: (d) => diags.push(d),
+    });
+    expect(res).not.toBeNull();
+    const compiled = res!.code;
+
+    // Auto-free fired on the 6 provably non-escaping buffers
+    const autoFreed = diags.filter((d) => d.site === "ts:autoFreeBuffer");
+    expect(autoFreed.length).toBeGreaterThanOrEqual(6);
+    expect(compiled).toContain(".transfer(0)");
+
+    // Warnings emitted for non-returned escaping buffers (escapedSubarray, escapedClosure, escapedFillReturn), NOT for escapedReturn or alreadyManualFree!
+    const warnings = diags.filter((d) => d.site === "ts:bufferMayLeak");
+    expect(warnings.length).toBe(3);
+
+    // Verify `freedBeforeAwait` closes its `try { ... } finally { ... transfer(0) }` BEFORE `await Promise.resolve(10)`!
+    const awaitFnStart = compiled.indexOf("async function freedBeforeAwait");
+    const awaitFnEnd = compiled.indexOf("export function rawArrayBufferSlice");
+    const awaitFnBody = compiled.slice(awaitFnStart, awaitFnEnd);
+    expect(awaitFnBody.indexOf(".transfer(0)")).toBeGreaterThan(-1);
+    expect(awaitFnBody.indexOf(".transfer(0)")).toBeLessThan(awaitFnBody.indexOf("await Promise.resolve(10)"));
+
+    // Runtime differential parity + non-detachment verification!
+    const pair = await buildTsPair(src);
+    try {
+      expect(pair.compiledMod.hashScratch(7)).toBe(pair.nativeMod.hashScratch(7));
+      expect(pair.compiledMod.earlyReturnAndThrow(0)).toBe(pair.nativeMod.earlyReturnAndThrow(0));
+      expect(pair.compiledMod.earlyReturnAndThrow(1)).toBe(pair.nativeMod.earlyReturnAndThrow(1));
+      expect(() => pair.compiledMod.earlyReturnAndThrow(2)).toThrow("boom");
+      expect(await pair.compiledMod.freedBeforeAwait(5)).toBe(await pair.nativeMod.freedBeforeAwait(5));
+      expect(pair.compiledMod.rawArrayBufferSlice(12)).toBe(pair.nativeMod.rawArrayBufferSlice(12));
+      expect(pair.compiledMod.loopScratch(5)).toBe(pair.nativeMod.loopScratch(5));
+
+      // CRITICAL: dynamicSizeArg with numeric size works AND with caller ArrayBuffer NEVER detaches caller's buffer!
+      expect(pair.compiledMod.dynamicSizeArg(32)).toBe(32);
+      const callerAb = new ArrayBuffer(16);
+      new Uint8Array(callerAb).fill(99);
+      expect(pair.compiledMod.dynamicSizeArg(callerAb)).toBe(16);
+      expect((callerAb as { detached?: boolean }).detached).toBe(false);
+      expect(new Uint8Array(callerAb)[0]).toBe(99);
+
+      // Escaped buffers MUST remain live and un-detached!
+      const retU = pair.compiledMod.escapedReturn();
+      expect(retU.buffer.detached).toBe(false);
+      expect(retU[0]).toBe(9);
+
+      const subU = pair.compiledMod.escapedSubarray();
+      expect(subU.buffer.detached).toBe(false);
+      expect(subU[0]).toBe(5);
+
+      const fn = pair.compiledMod.escapedClosure();
+      expect(fn()).toBe(77);
+
+      const fillU = pair.compiledMod.escapedFillReturn();
+      expect(fillU.buffer.detached).toBe(false);
+      expect(fillU[0]).toBe(4);
+
+      expect(pair.compiledMod.alreadyManualFree()).toBe(12);
     } finally {
       await pair.cleanup();
     }
