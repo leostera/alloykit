@@ -113,11 +113,15 @@ pub fn analyze_react_module(ctx: &AdapterContext<'_>, refs: &ReactRuntimeRefs) -
     let mut has_uncompiled_ssr = false;
 
     if info.has_ssr_bindings() {
+        let mut const_jsx_inits = FxHashMap::default();
+        collect_const_jsx_inits_in_stmts(&ctx.program.body, &mut const_jsx_inits);
         let mut ssr_walk = SsrProgramWalker {
             ctx,
             info: &info,
             components: &components,
+            const_jsx_inits: &const_jsx_inits,
             scope: ScopeStack::new(),
+            local_const_jsx: Vec::new(),
             ssr_sites: &mut ssr_sites,
             ssr_helpers: &mut ssr_helpers,
             helper_cache: FxHashMap::default(),
@@ -610,7 +614,9 @@ fn detect_top_level_var(
     }
 
     // CJS module wrapper: `var require_jsx_runtime = __commonJS({ ... })`
-    if let Some(cjs_kind) = detect_cjs_wrapper_kind(ctx, init_u, &scan.element_type_vars) {
+    if let Some(cjs_kind) =
+        detect_cjs_wrapper_kind(ctx, init_u, &scan.element_type_vars, cjs_modules)
+    {
         cjs_modules.insert(name.to_string(), cjs_kind);
         info.library_stmt_spans.push(stmt_span);
         info.react_init_end_offset = info.react_init_end_offset.max(stmt_span.end);
@@ -727,6 +733,7 @@ fn detect_cjs_wrapper_kind(
     ctx: &AdapterContext<'_>,
     init: &Expression<'_>,
     _el_vars: &FxHashSet<String>,
+    cjs_modules: &FxHashMap<String, CjsModuleKind>,
 ) -> Option<CjsModuleKind> {
     let Expression::CallExpression(call) = init else {
         return None;
@@ -737,19 +744,55 @@ fn detect_cjs_wrapper_kind(
         || slice.contains("react-jsx-runtime")
         || slice.contains("react-jsx-dev-runtime");
 
-    if slice.contains("exports.jsxDEV") && has_react_el {
+    if (slice.contains("exports.jsxDEV") || slice.contains(".jsxDEV=")) && has_react_el {
         return Some(CjsModuleKind::JsxDevRuntime);
     }
-    if (slice.contains("exports.jsx") || slice.contains("exports.jsxs")) && has_react_el {
+    if (slice.contains("exports.jsx")
+        || slice.contains("exports.jsxs")
+        || slice.contains(".jsx=")
+        || slice.contains(".jsxs="))
+        && has_react_el
+    {
         return Some(CjsModuleKind::JsxRuntime);
     }
-    if (slice.contains("exports.renderToString") || slice.contains("exports.renderToStaticMarkup"))
-        && (slice.contains("react-dom") || slice.contains("<!-- -->") || has_react_el)
+    if (slice.contains("exports.renderToString")
+        || slice.contains("exports.renderToStaticMarkup")
+        || (slice.contains(".renderToString=") && slice.contains(".renderToStaticMarkup=")))
+        && (slice.contains("react-dom")
+            || slice.contains("<!-- -->")
+            || slice.contains("renderToReadableStream")
+            || slice.contains("Suspense")
+            || has_react_el)
     {
         return Some(CjsModuleKind::ReactDomServer);
     }
-    if slice.contains("exports.createElement") && has_react_el {
+    if (slice.contains("exports.createElement") || slice.contains(".createElement=")) && has_react_el
+    {
         return Some(CjsModuleKind::React);
+    }
+    // Esbuild CJS entry-point wrappers delegate `module.exports = require_react_..._production()`
+    // (or minified `jo.exports=qo()`).
+    if slice.contains("module.exports") || slice.contains(".exports=") {
+        let mut matched: Option<CjsModuleKind> = None;
+        for (fn_name, &kind) in cjs_modules {
+            let pat = format!("{fn_name}(");
+            if slice.contains(&pat) {
+                // Prefer the most specific runtime if multiple wrappers appear (e.g. server > jsx > react).
+                matched = match (matched, kind) {
+                    (None, k) => Some(k),
+                    (Some(CjsModuleKind::ReactDomServer), _) => Some(CjsModuleKind::ReactDomServer),
+                    (_, CjsModuleKind::ReactDomServer) => Some(CjsModuleKind::ReactDomServer),
+                    (Some(CjsModuleKind::JsxDevRuntime), _) => Some(CjsModuleKind::JsxDevRuntime),
+                    (_, CjsModuleKind::JsxDevRuntime) => Some(CjsModuleKind::JsxDevRuntime),
+                    (Some(CjsModuleKind::JsxRuntime), _) => Some(CjsModuleKind::JsxRuntime),
+                    (_, CjsModuleKind::JsxRuntime) => Some(CjsModuleKind::JsxRuntime),
+                    (prev, _) => prev,
+                };
+            }
+        }
+        if matched.is_some() {
+            return matched;
+        }
     }
     None
 }
@@ -1453,13 +1496,246 @@ struct SsrProgramWalker<'a, 'b> {
     ctx: &'b AdapterContext<'a>,
     info: &'b ReactModuleInfo,
     components: &'b FxHashMap<String, ComponentKind<'a>>,
+    const_jsx_inits: &'b FxHashMap<ByteSpan, &'a Expression<'a>>,
     scope: ScopeStack<'a>,
+    local_const_jsx: Vec<FxHashMap<String, ByteSpan>>,
     ssr_sites: &'b mut Vec<SsrCallSite>,
     ssr_helpers: &'b mut Vec<SsrHelperFnIr>,
     helper_cache: FxHashMap<(String, SsrMode), usize>,
     compiled_ssr_spans: &'b mut Vec<ByteSpan>,
     diagnostics: &'b mut Vec<Diagnostic>,
     has_uncompiled_ssr: &'b mut bool,
+}
+
+fn collect_const_jsx_inits_in_stmts<'a>(
+    stmts: &'a [Statement<'a>],
+    out: &mut FxHashMap<ByteSpan, &'a Expression<'a>>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    if let Some(init) = &d.init {
+                        if vd.kind == VariableDeclarationKind::Const
+                            && let BindingPattern::BindingIdentifier(id) = &d.id
+                        {
+                            out.insert(span_to_byte(id.span), unwrap_parens(init));
+                        }
+                        collect_const_jsx_inits_in_expr(init, out);
+                    }
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(body) = &f.body {
+                    collect_const_jsx_inits_in_stmts(&body.statements, out);
+                }
+            }
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                Declaration::FunctionDeclaration(f) => {
+                    if let Some(body) = &f.body {
+                        collect_const_jsx_inits_in_stmts(&body.statements, out);
+                    }
+                }
+                Declaration::VariableDeclaration(vd) => {
+                    for d in &vd.declarations {
+                        if let Some(init) = &d.init {
+                            if vd.kind == VariableDeclarationKind::Const
+                                && let BindingPattern::BindingIdentifier(id) = &d.id
+                            {
+                                out.insert(span_to_byte(id.span), unwrap_parens(init));
+                            }
+                            collect_const_jsx_inits_in_expr(init, out);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    if let Some(body) = &f.body {
+                        collect_const_jsx_inits_in_stmts(&body.statements, out);
+                    }
+                }
+                decl => {
+                    if let Some(expr) = decl.as_expression() {
+                        collect_const_jsx_inits_in_expr(expr, out);
+                    }
+                }
+            },
+            Statement::BlockStatement(b) => collect_const_jsx_inits_in_stmts(&b.body, out),
+            Statement::IfStatement(ifs) => {
+                collect_const_jsx_inits_in_stmts(std::slice::from_ref(&ifs.consequent), out);
+                if let Some(alt) = &ifs.alternate {
+                    collect_const_jsx_inits_in_stmts(std::slice::from_ref(alt), out);
+                }
+            }
+            Statement::TryStatement(ts) => {
+                collect_const_jsx_inits_in_stmts(&ts.block.body, out);
+                if let Some(h) = &ts.handler {
+                    collect_const_jsx_inits_in_stmts(&h.body.body, out);
+                }
+                if let Some(f) = &ts.finalizer {
+                    collect_const_jsx_inits_in_stmts(&f.body, out);
+                }
+            }
+            Statement::ExpressionStatement(es) => collect_const_jsx_inits_in_expr(&es.expression, out),
+            Statement::ReturnStatement(rs) => {
+                if let Some(arg) = &rs.argument {
+                    collect_const_jsx_inits_in_expr(arg, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_const_jsx_inits_in_expr<'a>(
+    expr: &'a Expression<'a>,
+    out: &mut FxHashMap<ByteSpan, &'a Expression<'a>>,
+) {
+    match unwrap_parens(expr) {
+        Expression::ArrowFunctionExpression(a) => {
+            if let ArrowFunctionBody::FunctionBody(fb) = &a.body {
+                collect_const_jsx_inits_in_stmts(&fb.statements, out);
+            }
+        }
+        Expression::FunctionExpression(f) => {
+            if let Some(body) = &f.body {
+                collect_const_jsx_inits_in_stmts(&body.statements, out);
+            }
+        }
+        Expression::CallExpression(c) => {
+            collect_const_jsx_inits_in_expr(&c.callee, out);
+            for arg in &c.arguments {
+                if let Some(e) = arg.as_expression() {
+                    collect_const_jsx_inits_in_expr(e, out);
+                }
+            }
+        }
+        Expression::ObjectExpression(obj) => {
+            for p in &obj.properties {
+                match p {
+                    ObjectPropertyKind::ObjectProperty(prop) => {
+                        collect_const_jsx_inits_in_expr(&prop.value, out);
+                    }
+                    ObjectPropertyKind::MethodProperty(m) => {
+                        if let Some(body) = &m.value.body {
+                            collect_const_jsx_inits_in_stmts(&body.statements, out);
+                        }
+                    }
+                    ObjectPropertyKind::SpreadProperty(sp) => {
+                        collect_const_jsx_inits_in_expr(&sp.argument, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+impl<'a> SsrProgramWalker<'a, '_> {
+    fn lookup_local_const_jsx(&self, name: &str) -> Option<&'a Expression<'a>> {
+        for frame in self.local_const_jsx.iter().rev() {
+            if let Some(&id_span) = frame.get(name) {
+                return self.const_jsx_inits.get(&id_span).copied();
+            }
+        }
+        None
+    }
+
+    fn collect_local_const_jsx(&self, stmts: &[Statement<'_>]) -> FxHashMap<String, ByteSpan> {
+        let mut map = FxHashMap::default();
+        if stmts.len() > 256 {
+            return map;
+        }
+        for stmt in stmts {
+            let Statement::VariableDeclaration(vd) = stmt else {
+                continue;
+            };
+            if vd.kind != VariableDeclarationKind::Const {
+                continue;
+            }
+            for decl in &vd.declarations {
+                let BindingPattern::BindingIdentifier(id) = &decl.id else {
+                    continue;
+                };
+                let Some(init) = &decl.init else {
+                    continue;
+                };
+                let u = unwrap_parens(init);
+                // Track any local `const` whose initializer is or contains a JSX call
+                // (e.g. `const tree = <Page .../>` or `const els = items.map(k => <li/>)`).
+                if expr_contains_jsx_call(u, self.info, &self.scope) {
+                    map.insert(id.name.to_string(), span_to_byte(id.span));
+                }
+            }
+        }
+        map
+    }
+
+    fn visible_local_jsx_inits(&self) -> FxHashMap<String, &'a Expression<'a>> {
+        let mut out = FxHashMap::default();
+        for frame in &self.local_const_jsx {
+            for (name, id_span) in frame {
+                if let Some(&expr) = self.const_jsx_inits.get(id_span) {
+                    out.insert(name.clone(), expr);
+                }
+            }
+        }
+        out
+    }
+}
+
+fn is_side_effect_free_jsx_expr(
+    expr: &Expression<'_>,
+    info: &ReactModuleInfo,
+    scope: &ScopeStack<'_>,
+) -> bool {
+    match unwrap_parens(expr) {
+        Expression::Identifier(_)
+        | Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BigIntLiteral(_) => true,
+        Expression::TemplateLiteral(t) => t
+            .expressions
+            .iter()
+            .all(|e| is_side_effect_free_jsx_expr(e, info, scope)),
+        Expression::ObjectExpression(obj) => obj.properties.iter().all(|p| match p {
+            ObjectPropertyKind::ObjectProperty(prop) => {
+                matches!(
+                    prop.key,
+                    PropertyKey::StaticIdentifier(_)
+                        | PropertyKey::StringLiteral(_)
+                        | PropertyKey::NumericLiteral(_)
+                ) && is_side_effect_free_jsx_expr(&prop.value, info, scope)
+            }
+            ObjectPropertyKind::MethodProperty(_) | ObjectPropertyKind::SpreadProperty(_) => false,
+        }),
+        Expression::ArrayExpression(arr) => arr.elements.iter().all(|el| {
+            el.as_expression()
+                .is_some_and(|e| is_side_effect_free_jsx_expr(e, info, scope))
+        }),
+        Expression::CallExpression(call) => is_side_effect_free_jsx_call(call, info, scope),
+        _ => false,
+    }
+}
+
+fn is_side_effect_free_jsx_call(
+    call: &CallExpression<'_>,
+    info: &ReactModuleInfo,
+    scope: &ScopeStack<'_>,
+) -> bool {
+    matches!(
+        classify_react_call(&call.callee, info, scope),
+        Some(
+            ReactBindingKind::Jsx | ReactBindingKind::Jsxs | ReactBindingKind::CreateElement
+        )
+    ) && call.arguments.iter().all(|arg| {
+        arg.as_expression()
+            .is_some_and(|e| is_side_effect_free_jsx_expr(e, info, scope))
+    })
 }
 
 impl<'a> Visit<'a> for SsrProgramWalker<'a, '_> {
@@ -1490,8 +1766,13 @@ impl<'a> Visit<'a> for SsrProgramWalker<'a, '_> {
         }
         if let Some(body) = &func.body {
             push_stmt_decl_names(&body.statements, &mut self.scope);
+            let frame = self.collect_local_const_jsx(&body.statements);
+            self.local_const_jsx.push(frame);
+            walk::walk_function(self, func, flags);
+            self.local_const_jsx.pop();
+        } else {
+            walk::walk_function(self, func, flags);
         }
-        walk::walk_function(self, func, flags);
         self.scope.pop_to(mark);
     }
 
@@ -1508,15 +1789,23 @@ impl<'a> Visit<'a> for SsrProgramWalker<'a, '_> {
         }
         if let ArrowFunctionBody::FunctionBody(fb) = &arrow.body {
             push_stmt_decl_names(&fb.statements, &mut self.scope);
+            let frame = self.collect_local_const_jsx(&fb.statements);
+            self.local_const_jsx.push(frame);
+            walk::walk_arrow_function_expression(self, arrow);
+            self.local_const_jsx.pop();
+        } else {
+            walk::walk_arrow_function_expression(self, arrow);
         }
-        walk::walk_arrow_function_expression(self, arrow);
         self.scope.pop_to(mark);
     }
 
     fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
         let mark = self.scope.mark();
         push_stmt_decl_names(&block.body, &mut self.scope);
+        let frame = self.collect_local_const_jsx(&block.body);
+        self.local_const_jsx.push(frame);
         walk::walk_block_statement(self, block);
+        self.local_const_jsx.pop();
         self.scope.pop_to(mark);
     }
 
@@ -1592,10 +1881,27 @@ impl<'a> Visit<'a> for SsrProgramWalker<'a, '_> {
                 return;
             };
 
+            let resolved_root = match unwrap_parens(root_expr) {
+                Expression::Identifier(id) => match self.lookup_local_const_jsx(id.name.as_str()) {
+                    Some(init) => match unwrap_parens(init) {
+                        Expression::CallExpression(c)
+                            if is_side_effect_free_jsx_call(c, self.info, &self.scope) =>
+                        {
+                            init
+                        }
+                        _ => root_expr,
+                    },
+                    None => root_expr,
+                },
+                _ => root_expr,
+            };
+
+            let local_jsx_vars = self.visible_local_jsx_inits();
             let mut lowerer = SsrLowerer {
                 ctx: self.ctx,
                 info: self.info,
                 components: self.components,
+                local_jsx_vars: &local_jsx_vars,
                 mode,
                 scope: &self.scope,
                 active_components: FxHashSet::default(),
@@ -1603,7 +1909,7 @@ impl<'a> Visit<'a> for SsrProgramWalker<'a, '_> {
                 ssr_helpers: self.ssr_helpers,
                 helper_cache: &mut self.helper_cache,
             };
-            match lowerer.lower_expr(root_expr) {
+            match lowerer.lower_expr(resolved_root) {
                 Ok(root) if !is_opaque_ssr_root(&root) => {
                     self.ssr_sites.push(SsrCallSite {
                         span: call_span,
@@ -1681,6 +1987,7 @@ struct SsrLowerer<'a, 'b> {
     ctx: &'b AdapterContext<'a>,
     info: &'b ReactModuleInfo,
     components: &'b FxHashMap<String, ComponentKind<'a>>,
+    local_jsx_vars: &'b FxHashMap<String, &'a Expression<'a>>,
     mode: SsrMode,
     scope: &'b ScopeStack<'a>,
     active_components: FxHashSet<String>,
@@ -1757,7 +2064,21 @@ impl<'a> SsrLowerer<'a, '_> {
             return Ok(SsrNodeIr::Empty);
         }
         if let Some(&subst) = self.prop_subst.get(name) {
-            return self.lower_expr(subst);
+            // Evaluate caller's argument expression in the caller's scope (NOT the callee's
+            // `prop_subst`), preventing self-referential recursion on `<Page title={title} />`
+            // and swapped-prop capture on `<Comp a={b} b={a} />`.
+            let saved = std::mem::take(&mut self.prop_subst);
+            let res = self.lower_expr(subst);
+            self.prop_subst = saved;
+            return res;
+        }
+        // Never stringify a local `const` whose initializer produces JSX elements or arrays of elements!
+        if self.local_jsx_vars.contains_key(name) {
+            return Err(ReactError::fallback(
+                "react.ssr.local_jsx_binding",
+                format!("local JSX variable `{name}` used as SSR child falls back to runtime"),
+                Some(span_to_byte(id.span)),
+            ));
         }
         Ok(SsrNodeIr::DynamicText {
             expr_js: name.to_string(),
@@ -2143,6 +2464,29 @@ impl<'a> SsrLowerer<'a, '_> {
             ));
         }
 
+        // React 19 SSR emits `<input>`'s `value`/`defaultValue` and `checked`/`defaultChecked`
+        // after all other attributes (order: normal attrs, `checked`, `value`).
+        if tag == "input" {
+            let mut deferred_checked = Vec::new();
+            let mut deferred_value = Vec::new();
+            let mut normal = Vec::with_capacity(attrs.len());
+            for attr in attrs {
+                let name = match &attr {
+                    SsrAttrIr::Static { html_name, .. }
+                    | SsrAttrIr::Dynamic { html_name, .. } => Some(html_name.as_str()),
+                    _ => None,
+                };
+                match name {
+                    Some("checked") => deferred_checked.push(attr),
+                    Some("value") => deferred_value.push(attr),
+                    _ => normal.push(attr),
+                }
+            }
+            normal.extend(deferred_checked);
+            normal.extend(deferred_value);
+            attrs = normal;
+        }
+
         Ok(SsrNodeIr::Element {
             tag: tag.to_string(),
             is_void,
@@ -2253,7 +2597,9 @@ impl<'a> SsrLowerer<'a, '_> {
                 if id.name.as_str() == "undefined" {
                     return Some(StaticAttrVal::Nullish);
                 }
-                if let Some(&subst) = self.prop_subst.get(id.name.as_str()) {
+                if let Some(&subst) = self.prop_subst.get(id.name.as_str())
+                    && !matches!(unwrap_parens(subst), Expression::Identifier(_))
+                {
                     return self.eval_static_attr_val(subst);
                 }
                 None
@@ -2279,6 +2625,7 @@ impl<'a> SsrLowerer<'a, '_> {
         }
         if let Expression::Identifier(id) = unwrap_parens(expr)
             && let Some(&subst) = self.prop_subst.get(id.name.as_str())
+            && !matches!(unwrap_parens(subst), Expression::Identifier(_))
         {
             return self.eval_static_string_with_subst(subst);
         }
@@ -2297,6 +2644,7 @@ impl<'a> SsrLowerer<'a, '_> {
         }
         if let Expression::Identifier(id) = u
             && let Some(&subst) = self.prop_subst.get(id.name.as_str())
+            && !matches!(unwrap_parens(subst), Expression::Identifier(_))
         {
             return self.lower_style_prop(subst);
         }
@@ -3016,6 +3364,21 @@ fn expr_contains_jsx_call(
 // 3. Static JSX VNode Hoisting, Static Prop Object Hoisting, & Fast-Path Visitor
 // ---------------------------------------------------------------------------
 
+fn extract_single_return_expr_from_arrow<'b, 'a>(
+    arrow: &'b oxc_ast::ast::ArrowFunctionExpression<'a>,
+) -> Option<&'b Expression<'a>> {
+    if let Some(e) = arrow.body.as_expression() {
+        return Some(e);
+    }
+    if let ArrowFunctionBody::FunctionBody(fb) = &arrow.body
+        && fb.statements.len() == 1
+        && let Statement::ReturnStatement(ret) = &fb.statements[0]
+    {
+        return ret.argument.as_ref();
+    }
+    None
+}
+
 struct JsxOptVisitor<'a, 'b> {
     ctx: &'b AdapterContext<'a>,
     info: &'b ReactModuleInfo,
@@ -3038,6 +3401,15 @@ impl<'a> JsxOptVisitor<'a, '_> {
     }
 
     fn scan_block_mutations(&mut self, stmts: &[Statement<'a>]) {
+        // Bound O(N^2) escape scanning on giant bundled runtime bodies (e.g. react-dom-server).
+        if stmts.len() > 256 {
+            return;
+        }
+        // Collect local 0-arg JSX factories (`const makeStatic = () => jsx(...)`) so we can
+        // block hoisting when any call result (`const el1 = makeStatic(); el1.props.id = ...`)
+        // is mutated or has `.props` inspected!
+        let mut local_jsx_factories: FxHashMap<&str, ByteSpan> = FxHashMap::default();
+        let mut has_jsx_or_factory = false;
         for stmt in stmts {
             let Statement::VariableDeclaration(vd) = stmt else {
                 continue;
@@ -3050,12 +3422,52 @@ impl<'a> JsxOptVisitor<'a, '_> {
                     continue;
                 };
                 let init_u = unwrap_parens(init);
-                if !matches!(
-                    init_u,
-                    Expression::CallExpression(_) | Expression::ObjectExpression(_)
-                ) {
-                    continue;
+                if let Expression::CallExpression(call) = init_u
+                    && classify_react_call(&call.callee, self.info, &self.scope).is_some()
+                {
+                    has_jsx_or_factory = true;
+                } else if let Expression::ArrowFunctionExpression(arrow) = init_u
+                    && let Some(ret_expr) = extract_single_return_expr_from_arrow(arrow)
+                    && let Expression::CallExpression(call) = unwrap_parens(ret_expr)
+                    && classify_react_call(&call.callee, self.info, &self.scope).is_some()
+                {
+                    local_jsx_factories.insert(id.name.as_str(), span_to_byte(call.span));
+                    has_jsx_or_factory = true;
                 }
+            }
+        }
+        if !has_jsx_or_factory {
+            return;
+        }
+
+        for stmt in stmts {
+            let Statement::VariableDeclaration(vd) = stmt else {
+                continue;
+            };
+            for decl in &vd.declarations {
+                let BindingPattern::BindingIdentifier(id) = &decl.id else {
+                    continue;
+                };
+                let Some(init) = &decl.init else {
+                    continue;
+                };
+                let init_u = unwrap_parens(init);
+                let target_span = match init_u {
+                    Expression::CallExpression(call) => {
+                        if classify_react_call(&call.callee, self.info, &self.scope).is_some() {
+                            Some(span_to_byte(call.span))
+                        } else if let Expression::Identifier(fn_id) = unwrap_parens(&call.callee) {
+                            local_jsx_factories.get(fn_id.name.as_str()).copied()
+                        } else {
+                            None
+                        }
+                    }
+                    Expression::ObjectExpression(_) => Some(span_to_byte(init_u.span())),
+                    _ => None,
+                };
+                let Some(target_span) = target_span else {
+                    continue;
+                };
                 let report = analyze_binding_in_stmts(
                     id.name.as_str(),
                     stmts,
@@ -3069,7 +3481,7 @@ impl<'a> JsxOptVisitor<'a, '_> {
                     || !report.member_reads.is_empty()
                     || !report.method_calls.is_empty()
                 {
-                    self.mutated_spans.insert(span_to_byte(init_u.span()));
+                    self.mutated_spans.insert(target_span);
                 }
             }
         }

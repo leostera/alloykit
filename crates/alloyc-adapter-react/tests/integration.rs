@@ -575,7 +575,7 @@ export function renderStaticMarkup(name, items) {
     // Fully static tree must collapse to a single constant HTML string literal!
     assert!(
         out.contains(
-            r#""<div class=\"card\" style=\"background-color:white;font-size:16px;opacity:0.9;margin:0;-ms-transform:scale(1);--accent:#09f\"><label for=\"email\">Email</label><input id=\"email\" type=\"email\" disabled=\"\" value=\"a@b.c\" checked=\"\"/><br/><span class=\"badge on\" data-active=\"true\">Pro</span><div><b>raw</b></div></div>""#
+            r#""<div class=\"card\" style=\"background-color:white;font-size:16px;opacity:0.9;margin:0;-ms-transform:scale(1);--accent:#09f\"><label for=\"email\">Email</label><input id=\"email\" type=\"email\" disabled=\"\" checked=\"\" value=\"a@b.c\"/><br/><span class=\"badge on\" data-active=\"true\">Pro</span><div><b>raw</b></div></div>""#
         ),
         "expected fully constant-folded static HTML:\n{out}"
     );
@@ -590,7 +590,7 @@ export function renderStaticMarkup(name, items) {
         &runnable,
         r#"
 const s = renderStatic();
-const expectedStatic = '<div class="card" style="background-color:white;font-size:16px;opacity:0.9;margin:0;-ms-transform:scale(1);--accent:#09f"><label for="email">Email</label><input id="email" type="email" disabled="" value="a@b.c" checked=""/><br/><span class="badge on" data-active="true">Pro</span><div><b>raw</b></div></div>';
+const expectedStatic = '<div class="card" style="background-color:white;font-size:16px;opacity:0.9;margin:0;-ms-transform:scale(1);--accent:#09f"><label for="email">Email</label><input id="email" type="email" disabled="" checked="" value="a@b.c"/><br/><span class="badge on" data-active="true">Pro</span><div><b>raw</b></div></div>';
 if (s !== expectedStatic) throw new Error("static mismatch:\nGOT: " + s + "\nEXP: " + expectedStatic);
 
 const h1 = renderHydrated("<Ada & 'Bob'>", 0, true, { paddingTop: 12, zIndex: 5, color: null }, [{ id: 1, title: "One" }, { id: 2, title: "Two" }]);

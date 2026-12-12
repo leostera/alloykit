@@ -519,7 +519,7 @@ fn classify_attr_kind(html_name: &str) -> AttrKind {
     }
 }
 
-/// Map known camelCase React DOM/SVG prop names to their exact HTML attribute names.
+/// Map known camelCase React DOM/SVG prop names to their exact React 19 HTML attribute names.
 fn renamed_html_attr(prop: &str) -> Option<&'static str> {
     match prop {
         "className" => Some("class"),
@@ -527,53 +527,8 @@ fn renamed_html_attr(prop: &str) -> Option<&'static str> {
         "acceptCharset" => Some("accept-charset"),
         "httpEquiv" => Some("http-equiv"),
         "tabIndex" => Some("tabindex"),
-        "readOnly" => Some("readonly"),
-        "maxLength" => Some("maxlength"),
-        "minLength" => Some("minlength"),
-        "colSpan" => Some("colspan"),
-        "rowSpan" => Some("rowspan"),
-        "contentEditable" => Some("contenteditable"),
         "crossOrigin" => Some("crossorigin"),
-        "dateTime" => Some("datetime"),
-        "encType" => Some("enctype"),
-        "formAction" => Some("formaction"),
-        "formEncType" => Some("formenctype"),
-        "formMethod" => Some("formmethod"),
-        "formNoValidate" => Some("formnovalidate"),
-        "formTarget" => Some("formtarget"),
-        "frameBorder" => Some("frameborder"),
-        "hrefLang" => Some("hreflang"),
-        "inputMode" => Some("inputmode"),
-        "marginHeight" => Some("marginheight"),
-        "marginWidth" => Some("marginwidth"),
-        "noValidate" => Some("novalidate"),
-        "playsInline" => Some("playsinline"),
-        "referrerPolicy" => Some("referrerpolicy"),
-        "srcDoc" => Some("srcdoc"),
-        "srcLang" => Some("srclang"),
-        "srcSet" => Some("srcset"),
-        "useMap" => Some("usemap"),
-        "autoComplete" => Some("autocomplete"),
-        "autoCapitalize" => Some("autocapitalize"),
-        "autoCorrect" => Some("autocorrect"),
         "autoFocus" => Some("autofocus"),
-        "autoPlay" => Some("autoplay"),
-        "allowFullScreen" => Some("allowfullscreen"),
-        "cellPadding" => Some("cellpadding"),
-        "cellSpacing" => Some("cellspacing"),
-        "charSet" => Some("charset"),
-        "accessKey" => Some("accesskey"),
-        "enterKeyHint" => Some("enterkeyhint"),
-        "fetchPriority" => Some("fetchpriority"),
-        "itemProp" => Some("itemprop"),
-        "itemScope" => Some("itemscope"),
-        "itemType" => Some("itemtype"),
-        "itemID" => Some("itemid"),
-        "itemRef" => Some("itemref"),
-        "mediaGroup" => Some("mediagroup"),
-        "popoverTarget" => Some("popovertarget"),
-        "popoverTargetAction" => Some("popovertargetaction"),
-        "spellCheck" => Some("spellcheck"),
         "viewBox" => Some("viewBox"),
         "preserveAspectRatio" => Some("preserveAspectRatio"),
         "strokeWidth" => Some("stroke-width"),
@@ -661,13 +616,13 @@ pub fn map_react_prop_to_html(tag: &str, prop: &str) -> PropHtmlMapping {
         };
     }
 
-    let lowered = prop.to_ascii_lowercase();
-    if !is_valid_html_attr_name(&lowered) {
+    if !is_valid_html_attr_name(prop) {
         return PropHtmlMapping::Ignored;
     }
+    let lowered = prop.to_ascii_lowercase();
     PropHtmlMapping::Mapped {
         kind: classify_attr_kind(&lowered),
-        html_name: lowered,
+        html_name: prop.to_string(),
     }
 }
 

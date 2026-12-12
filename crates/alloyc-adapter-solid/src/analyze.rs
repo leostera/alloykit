@@ -108,7 +108,9 @@ pub fn has_solid_signal(source: &str) -> bool {
         || source.contains("_$classList")
         || source.contains("_$style")
         || source.contains("createComponent")
-        || source.contains("renderToString")
+        || source.contains("resolveSSRNode")
+        || source.contains("sharedConfig")
+        || source.contains("data-hk")
         || source.contains("ssrAttribute")
         || source.contains("ssrElement")
         || source.contains("mergeProps")
@@ -118,7 +120,6 @@ pub fn has_solid_signal(source: &str) -> bool {
         || (source.contains("innerHTML") && source.contains("cloneNode"))
         || source.contains("classList.toggle")
         || (source.contains("style.cssText") && source.contains("setProperty"))
-        || (source.contains("&amp;") && (source.contains("&lt;") || source.contains("&quot;")))
 }
 
 #[inline]
