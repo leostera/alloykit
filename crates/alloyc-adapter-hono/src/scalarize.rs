@@ -3,11 +3,122 @@ use crate::{
     get_static_string, push_binding_names_filtered, push_stmt_decl_names_filtered, unwrap_parens,
 };
 use alloyc_mir::{apply_text_edits, ScopeStack, TextEdit};
-use oxc_ast::ast::{Argument, ArrowFunctionBody, BindingPattern, CallExpression, Expression};
+use oxc_ast::ast::{
+    Argument, ArrowFunctionBody, BindingPattern, CallExpression, Expression, ObjectPropertyKind,
+    PropertyKey, UnaryOperator,
+};
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
+
+/// Evaluate a pure compile-time JSON literal expression (`{ ok: true, count: 42 }`, `[1, "a"]`, etc.)
+/// into a `serde_json::Value` so `c.json(...)` can pre-serialize it at compile time (zero runtime
+/// `JSON.stringify` and zero object allocation!). Returns `None` on any dynamic or non-JSON syntax.
+fn try_eval_static_json(expr: &Expression<'_>) -> Option<serde_json::Value> {
+    match unwrap_parens(expr) {
+        Expression::NullLiteral(_) => Some(serde_json::Value::Null),
+        Expression::BooleanLiteral(b) => Some(serde_json::Value::Bool(b.value)),
+        Expression::StringLiteral(s) => Some(serde_json::Value::String(s.value.as_str()?.to_string())),
+        Expression::NumericLiteral(n) => {
+            if !n.value.is_finite() {
+                return None;
+            }
+            if n.value == 0.0 {
+                // JS `JSON.stringify(-0)` is `"0"`, preserve exact integer representation.
+                return Some(serde_json::Value::Number(serde_json::Number::from(0)));
+            }
+            if n.value.fract() == 0.0 && n.value >= (i64::MIN as f64) && n.value <= (i64::MAX as f64) {
+                return Some(serde_json::Value::Number(serde_json::Number::from(
+                    n.value as i64,
+                )));
+            }
+            serde_json::Number::from_f64(n.value).map(serde_json::Value::Number)
+        }
+        Expression::UnaryExpression(u) => match u.operator {
+            UnaryOperator::UnaryNegation => {
+                let Expression::NumericLiteral(n) = unwrap_parens(&u.argument) else {
+                    return None;
+                };
+                let v = -n.value;
+                if !v.is_finite() {
+                    return None;
+                }
+                if v == 0.0 {
+                    return Some(serde_json::Value::Number(serde_json::Number::from(0)));
+                }
+                if v.fract() == 0.0 && v >= (i64::MIN as f64) && v <= (i64::MAX as f64) {
+                    return Some(serde_json::Value::Number(serde_json::Number::from(v as i64)));
+                }
+                serde_json::Number::from_f64(v).map(serde_json::Value::Number)
+            }
+            UnaryOperator::UnaryPlus => {
+                let Expression::NumericLiteral(n) = unwrap_parens(&u.argument) else {
+                    return None;
+                };
+                if !n.value.is_finite() {
+                    return None;
+                }
+                if n.value == 0.0 {
+                    return Some(serde_json::Value::Number(serde_json::Number::from(0)));
+                }
+                if n.value.fract() == 0.0
+                    && n.value >= (i64::MIN as f64)
+                    && n.value <= (i64::MAX as f64)
+                {
+                    return Some(serde_json::Value::Number(serde_json::Number::from(
+                        n.value as i64,
+                    )));
+                }
+                serde_json::Number::from_f64(n.value).map(serde_json::Value::Number)
+            }
+            _ => None,
+        },
+        Expression::ArrayExpression(arr) => {
+            let mut out = Vec::with_capacity(arr.elements.len());
+            for el in &arr.elements {
+                let e = el.as_expression()?;
+                out.push(try_eval_static_json(e)?);
+            }
+            Some(serde_json::Value::Array(out))
+        }
+        Expression::ObjectExpression(obj) => {
+            let mut map = serde_json::Map::with_capacity(obj.properties.len());
+            let mut seen = FxHashSet::default();
+            for prop in &obj.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                    return None;
+                };
+                if p.shorthand {
+                    return None;
+                }
+                let key = match &p.key {
+                    PropertyKey::StaticIdentifier(id) => id.name.as_str().to_string(),
+                    PropertyKey::StringLiteral(s) => s.value.as_str()?.to_string(),
+                    _ => return None,
+                };
+                if key == "__proto__" || !seen.insert(key.clone()) {
+                    return None;
+                }
+                let val = try_eval_static_json(&p.value)?;
+                map.insert(key, val);
+            }
+            Some(serde_json::Value::Object(map))
+        }
+        _ => None,
+    }
+}
+
+fn try_eval_static_http_status(expr: &Expression<'_>) -> Option<u16> {
+    let Expression::NumericLiteral(n) = unwrap_parens(expr) else {
+        return None;
+    };
+    if n.value.is_finite() && n.value.fract() == 0.0 && (200.0..=599.0).contains(&n.value) {
+        Some(n.value as u16)
+    } else {
+        None
+    }
+}
 
 /// Scalarize a route handler `(c) => ...` or `async (c) => { ... }` by rewriting all
 /// `c.json(...)`, `c.text(...)`, `c.req.param(...)`, `c.req.query(...)`, `c.req.json()`, etc.
@@ -48,18 +159,24 @@ pub(crate) fn scalarize_handler(
     }
 
     if params.items.is_empty() {
-        let raw_body = match body_kind {
-            BodyKind::Block(fb) => {
-                source[fb.span.start as usize + 1..fb.span.end as usize - 1].to_string()
-            }
+        let (raw_body, scalar_expr_js) = match body_kind {
+            BodyKind::Block(fb) => (
+                source[fb.span.start as usize + 1..fb.span.end as usize - 1].to_string(),
+                None,
+            ),
             BodyKind::Expr(e) => {
                 let s = e.span();
-                format!("return {};", &source[s.start as usize..s.end as usize])
+                let expr_s = source[s.start as usize..s.end as usize].to_string();
+                (
+                    format!("return {expr_s};"),
+                    if !is_async { Some(expr_s) } else { None },
+                )
             }
         };
         return Some(CompiledHandlerIr {
             raw_fn_source,
             scalar_body_js: Some(raw_body),
+            scalar_expr_js,
             scalar_is_async: is_async,
             scalar_uses_query: false,
             needs_full_ctx: false,
@@ -112,15 +229,19 @@ pub(crate) fn scalarize_handler(
         .map(|e| TextEdit::new(e.start - slice_start, e.end - slice_start, e.replacement))
         .collect();
     let rewritten = apply_text_edits(&source[slice_start..slice_end], &rel_edits);
-    let scalar_body = if prefix_return {
-        format!("return {rewritten};")
+    let (scalar_body, scalar_expr_js) = if prefix_return {
+        (
+            format!("return {rewritten};"),
+            if !is_async { Some(rewritten) } else { None },
+        )
     } else {
-        rewritten
+        (rewritten, None)
     };
 
     Some(CompiledHandlerIr {
         raw_fn_source,
         scalar_body_js: Some(scalar_body),
+        scalar_expr_js,
         scalar_is_async: is_async,
         scalar_uses_query: scalarizer.uses_query,
         needs_full_ctx: false,
@@ -300,6 +421,56 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
         if let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) {
             let method = me.property.name.as_str();
             if self.is_ctx_ident(&me.object) {
+                // Fast-path: pre-serialize static JSON literals (`c.json({ ok: true })` / `c.json({ ok: true }, 201)`)
+                // at compile time — zero runtime JSON.stringify and zero object literal allocation!
+                if method == "json"
+                    && matches!(call.arguments.len(), 1 | 2)
+                    && let Some(arg0) = call.arguments[0].as_expression()
+                    && let Some(val) = try_eval_static_json(arg0)
+                    && let Ok(json_text) = serde_json::to_string(&val)
+                {
+                    let status_opt = if call.arguments.len() == 2 {
+                        call.arguments[1]
+                            .as_expression()
+                            .and_then(try_eval_static_http_status)
+                    } else {
+                        Some(200)
+                    };
+                    if let Some(st) = status_opt {
+                        self.used_runtime.insert("json_hdrs");
+                        let lit = serde_json::to_string(&json_text).unwrap();
+                        let repl = if st == 200 {
+                            format!("new Response({lit},{}_JI)", self.rt.json)
+                        } else {
+                            format!("new Response({lit},{{status:{st},headers:{}_JH}})", self.rt.json)
+                        };
+                        self.edits.push(TextEdit::new(
+                            call.span.start as usize,
+                            call.span.end as usize,
+                            repl,
+                        ));
+                        return;
+                    }
+                }
+
+                // Fast-path: 1-arg `c.text(s)` without status/headers returns bare `new Response(s)`
+                // matching Hono v5's fast path with zero helper-call overhead!
+                if method == "text"
+                    && call.arguments.len() == 1
+                    && call.arguments[0].as_expression().is_some()
+                {
+                    let a0 = self.render_arg(&call.arguments[0]);
+                    if self.failed {
+                        return;
+                    }
+                    self.edits.push(TextEdit::new(
+                        call.span.start as usize,
+                        call.span.end as usize,
+                        format!("new Response({a0})"),
+                    ));
+                    return;
+                }
+
                 let rendered_args: Vec<String> =
                     call.arguments.iter().map(|a| self.render_arg(a)).collect();
                 if self.failed {

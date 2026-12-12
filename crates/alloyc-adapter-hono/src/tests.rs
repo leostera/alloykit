@@ -82,7 +82,8 @@ fn oracle_bug4_text_fast_path_returns_bare_response_without_content_type() {
         "#,
     );
     assert_eq!(scalar_res.compiled_sites, 1);
-    assert!(scalar_out.contains("if(!s&&!h)return new Response(t)"));
+    assert!(scalar_out.contains(r#"new Response("root")"#));
+    assert!(!scalar_out.contains("Promise.resolve("));
 }
 
 #[test]
@@ -399,4 +400,33 @@ fn p0_chained_inline_route_mount_compiles_when_parent_is_clean() {
     assert!(res.erased_packages.contains("hono"));
     assert!(out.contains("/sub/ping"));
     assert!(out.contains("void 0"));
+}
+
+#[test]
+fn m2_workerd_sync_get_fast_path_response_json_static_json_and_hoisted_regex() {
+    let (out, res) = run_adapter(
+        r#"
+        const app = new Hono();
+        app.get("/health", (c) => c.json({ ok: true, v: 1 }));
+        app.get("/users/:id", (c) => c.json({ id: c.req.param("id") }));
+        app.get("/files/:rest{.+}", (c) => c.text(c.req.param("rest")));
+        export default app;
+        "#,
+    );
+    assert_eq!(res.compiled_sites, 1);
+    assert!(res.erased_packages.contains("hono"));
+    // Sync GET fast path: zero Promise.resolve and zero IIFE wrapper for expression routes
+    assert!(!out.contains("Promise.resolve("));
+    assert!(!out.contains("(() => {"));
+    // Pre-serialized static JSON literal (zero runtime JSON.stringify)
+    assert!(out.contains(r#"new Response("{\"ok\":true,\"v\":1}""#));
+    // Dynamic JSON uses workerd native Response.json(...)
+    assert!(out.contains("Response.json(d,"));
+    // Route RegExp is hoisted outside the fetch handler function
+    let fetch_pos = out.find("function __ak_rh_fetch_0(").unwrap();
+    let re_pos = out.find("new RegExp(").unwrap();
+    assert!(
+        re_pos < fetch_pos,
+        "route RegExp must be hoisted before fetch function"
+    );
 }

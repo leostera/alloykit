@@ -167,6 +167,9 @@ pub struct CompiledHandlerIr {
     pub raw_fn_source: String,
     /// When `Some`, handler was scalarized to direct `__ak_req` / `__ak_param_*` code (zero `_HonoCtx`).
     pub scalar_body_js: Option<String>,
+    /// When `Some`, sync single-expression body (`(c) => expr`) that can be evaluated inline
+    /// without allocating an IIFE closure.
+    pub scalar_expr_js: Option<String>,
     pub scalar_is_async: bool,
     pub scalar_uses_query: bool,
     pub needs_full_ctx: bool,
@@ -205,6 +208,7 @@ pub struct HonoRuntimeRefs {
     pub html: String,
     pub redirect: String,
     pub head: String,
+    pub async_fin: String,
     pub not_found: String,
     pub on_error: String,
     pub make_app: String,
@@ -226,6 +230,7 @@ impl HonoRuntimeRefs {
             html: format!("{prefix}_html"),
             redirect: format!("{prefix}_redir"),
             head: format!("{prefix}_head"),
+            async_fin: format!("{prefix}_af"),
             not_found: format!("{prefix}_nf"),
             on_error: format!("{prefix}_err"),
             make_app: format!("{prefix}_app"),

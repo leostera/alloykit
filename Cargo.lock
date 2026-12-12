@@ -63,6 +63,7 @@ version = "0.1.0"
 dependencies = [
  "alloyc-adapter",
  "alloyc-air",
+ "alloyc-codegen-js",
  "alloyc-mir",
  "oxc_allocator",
  "oxc_ast",

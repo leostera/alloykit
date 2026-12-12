@@ -77,6 +77,7 @@ impl BundleAdapter for HonoAdapter {
 
         let mut edits = matched_routes_edits;
         let mut all_used_runtime: BTreeSet<&'static str> = BTreeSet::new();
+        let mut hoisted_decls = Vec::new();
         let mut fetch_decls = Vec::new();
         let mut compiled_sites = 0usize;
         let mut used_validator = false;
@@ -96,6 +97,7 @@ impl BundleAdapter for HonoAdapter {
             app_ir.track_route_meta = track_route_meta;
             let emitted = emit_hono_fetch(&app_ir, &fn_name, &rt, &app.used_runtime, ctx.target);
             all_used_runtime.extend(emitted.used_runtime);
+            hoisted_decls.extend(emitted.hoisted_decls);
 
             if app.is_inline {
                 // Emit fetch function inline at `new Hono(...)` so enclosing function parameters
@@ -148,7 +150,7 @@ impl BundleAdapter for HonoAdapter {
             ));
         }
 
-        // Emit shared inline runtime + hoisted top-level fetch functions once at top of bundle
+        // Emit shared inline runtime + hoisted RegExp constants + top-level fetch functions once at top of bundle
         if !all_used_runtime.is_empty() {
             let dummy = HonoAppIr {
                 var_name: String::new(),
@@ -160,16 +162,14 @@ impl BundleAdapter for HonoAdapter {
             };
             let runtime_only =
                 emit_hono_fetch(&dummy, "__unused", &rt, &all_used_runtime, ctx.target);
-            let prelude = if fetch_decls.is_empty() {
-                format!("{}\n", runtime_only.runtime_decls)
-            } else {
-                format!(
-                    "{}\n{}\n",
-                    runtime_only.runtime_decls,
-                    fetch_decls.join("\n")
-                )
-            };
-            edits.push(TextEdit::new(0, 0, prelude));
+            let mut prelude_parts = vec![runtime_only.runtime_decls];
+            if !hoisted_decls.is_empty() {
+                prelude_parts.push(hoisted_decls.join("\n"));
+            }
+            if !fetch_decls.is_empty() {
+                prelude_parts.push(fetch_decls.join("\n"));
+            }
+            edits.push(TextEdit::new(0, 0, format!("{}\n", prelude_parts.join("\n"))));
         }
 
         // Bench Bug #2: ONLY erase `hono` (and emit Hono erasure markers) when ZERO uncompiled
@@ -1146,6 +1146,7 @@ fn compile_handler_arg(
         return CompiledHandlerIr {
             raw_fn_source: source[s.start as usize..s.end as usize].to_string(),
             scalar_body_js: None,
+            scalar_expr_js: None,
             scalar_is_async: false,
             scalar_uses_query: false,
             needs_full_ctx: true,
@@ -1160,6 +1161,7 @@ fn compile_handler_arg(
     CompiledHandlerIr {
         raw_fn_source: source[s.start as usize..s.end as usize].to_string(),
         scalar_body_js: None,
+        scalar_expr_js: None,
         scalar_is_async: false,
         scalar_uses_query: false,
         needs_full_ctx: true,
@@ -1213,6 +1215,7 @@ fn mount_sub_routes(
         if cloned.path.param_names != r.path.param_names {
             for h in &mut cloned.handlers {
                 h.scalar_body_js = None;
+                h.scalar_expr_js = None;
                 h.needs_full_ctx = true;
             }
         }
