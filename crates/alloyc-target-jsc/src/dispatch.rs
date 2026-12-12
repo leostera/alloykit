@@ -1,12 +1,12 @@
 use crate::compat::is_simple_js_ident;
 use crate::osr::{emit_int32_guarded_switch, Int32GuardedSwitchSpec};
 use alloyc_air::{StringDispatchArm, StringDispatchTable};
-use alloyc_codegen_js::js_string_literal;
+use alloyc_codegen_js::{js_arg_expr, js_string_literal, EmittedDispatch};
 use std::collections::HashSet;
 
 /// Minimum static string arms before switching from `if/else if` to JSC's `op_switch_string`.
-/// Measured on Apple WebKit JSC: at N=1..2 `if/else if` is faster (14.7 ns vs 20.6 ns);
-/// at N>=3 `switch (str)` drops to 11.2 ns via JSC's compiled string jump table.
+/// Measured on Apple WebKit JSC: at N=1..2 `if/else if` is faster (23.3 ns vs 33.4 ns);
+/// at N>=3 `switch (str)` drops via JSC's compiled string jump table (3.7x faster at N=8).
 pub const DEFAULT_STRING_SWITCH_MIN_ARMS: usize = 3;
 
 /// Minimum static string arms before promoting from `switch (str)` to a hoisted `Map`
@@ -37,28 +37,6 @@ impl Default for JscTuning {
     }
 }
 
-/// Split string dispatch allowing callers to hoist the `Map` table outside hot functions.
-///
-/// Measured on Apple WebKit JSC: allocating `new Map([...])` inside a hot handler costs
-/// ~653 ns/op vs ~15.6 ns/op when hoisted (~42x faster).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SplitStringDispatch {
-    /// Optional hoistable table declaration (e.g. `const _t=new Map([...]);`).
-    pub table_decl: Option<String>,
-    /// Hot-path dispatch statement referencing `table_var` (or inline `if`/`switch`).
-    pub dispatch_stmt: String,
-}
-
-impl SplitStringDispatch {
-    /// Combine `table_decl` (if present) and `dispatch_stmt` into a single JS statement.
-    pub fn into_inline_statement(self) -> String {
-        match self.table_decl {
-            Some(decl) => format!("{decl}{}", self.dispatch_stmt),
-            None => self.dispatch_stmt,
-        }
-    }
-}
-
 fn deduplicate_arms(arms: &[StringDispatchArm]) -> Vec<&StringDispatchArm> {
     let mut seen = HashSet::with_capacity(arms.len());
     let mut unique = Vec::with_capacity(arms.len());
@@ -72,34 +50,48 @@ fn deduplicate_arms(arms: &[StringDispatchArm]) -> Vec<&StringDispatchArm> {
 
 /// Lower `table` into a JSC-tuned split dispatch (`if/else if` -> `op_switch_string` ->
 /// hoisted `Map` + `SpecInt32Only`-guarded dense integer `switch`).
-pub fn emit_split_string_dispatch(
+pub fn emit_hoisted_string_dispatch(
     table: &StringDispatchTable,
     table_var: &str,
     tuning: JscTuning,
-) -> SplitStringDispatch {
+) -> EmittedDispatch {
     let arms = deduplicate_arms(&table.arms);
     if arms.is_empty() {
-        return SplitStringDispatch {
-            table_decl: None,
+        return EmittedDispatch {
+            hoisted_decl: None,
             dispatch_stmt: table.default_js.clone().unwrap_or_default(),
         };
     }
 
     if arms.len() < tuning.string_switch_min_arms && arms.len() < tuning.map_dispatch_threshold {
-        return SplitStringDispatch {
-            table_decl: None,
-            dispatch_stmt: emit_small_if_chain(&table.scrutinee_js, &arms, table.default_js.as_deref(), table_var),
+        return EmittedDispatch {
+            hoisted_decl: None,
+            dispatch_stmt: emit_small_if_chain(
+                &table.scrutinee_js,
+                &arms,
+                table.default_js.as_deref(),
+                table_var,
+            ),
         };
     }
 
     if arms.len() < tuning.map_dispatch_threshold {
-        return SplitStringDispatch {
-            table_decl: None,
-            dispatch_stmt: emit_string_switch(&table.scrutinee_js, &arms, table.default_js.as_deref()),
+        return EmittedDispatch {
+            hoisted_decl: None,
+            dispatch_stmt: emit_string_switch(
+                &table.scrutinee_js,
+                &arms,
+                table.default_js.as_deref(),
+            ),
         };
     }
 
-    emit_map_int_dispatch(&table.scrutinee_js, &arms, table.default_js.as_deref(), table_var)
+    emit_map_int_dispatch(
+        &table.scrutinee_js,
+        &arms,
+        table.default_js.as_deref(),
+        table_var,
+    )
 }
 
 fn emit_small_if_chain(
@@ -109,11 +101,15 @@ fn emit_small_if_chain(
     table_var: &str,
 ) -> String {
     let mut out = String::new();
-    let key_expr = if arms.len() == 1 || is_simple_js_ident(scrutinee_js) {
+    let key_expr = if arms.len() == 1 && is_simple_js_ident(scrutinee_js) {
+        scrutinee_js.to_string()
+    } else if arms.len() == 1 {
+        js_arg_expr(scrutinee_js)
+    } else if is_simple_js_ident(scrutinee_js) {
         scrutinee_js.to_string()
     } else {
         let bound = format!("{table_var}_k");
-        out.push_str(&format!("const {bound}={scrutinee_js};"));
+        out.push_str(&format!("const {bound}={};", js_arg_expr(scrutinee_js)));
         bound
     };
 
@@ -156,16 +152,16 @@ fn emit_map_int_dispatch(
     arms: &[&StringDispatchArm],
     default_js: Option<&str>,
     table_var: &str,
-) -> SplitStringDispatch {
+) -> EmittedDispatch {
     let entries: Vec<String> = arms
         .iter()
         .enumerate()
         .map(|(idx, arm)| format!("[{},{idx}]", js_string_literal(&arm.key)))
         .collect();
-    let table_decl = format!("const {table_var}=new Map([{}]);", entries.join(","));
+    let hoisted_decl = format!("const {table_var}=new Map([{}]);", entries.join(","));
 
     let id_var = format!("{table_var}_i");
-    let lookup_expr = format!("{table_var}.get({scrutinee_js})");
+    let lookup_expr = format!("{table_var}.get({})", js_arg_expr(scrutinee_js));
     let bodies: Vec<&str> = arms.iter().map(|arm| arm.body_js.as_str()).collect();
     let dispatch_stmt = emit_int32_guarded_switch(&Int32GuardedSwitchSpec {
         scrutinee_expr_js: &lookup_expr,
@@ -174,8 +170,8 @@ fn emit_map_int_dispatch(
         default_js,
     });
 
-    SplitStringDispatch {
-        table_decl: Some(table_decl),
+    EmittedDispatch {
+        hoisted_decl: Some(hoisted_decl),
         dispatch_stmt,
     }
 }

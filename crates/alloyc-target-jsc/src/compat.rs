@@ -1,4 +1,5 @@
-use alloyc_air::JsonResponseSpec;
+use alloyc_air::{JsonResponseSpec, UrlParseCheckSpec};
+use alloyc_codegen_js::js_arg_expr;
 
 /// WebKit / Safari runtime API compatibility baseline for `apple-webkit-jsc`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -37,17 +38,6 @@ impl WebKitCompat {
     }
 }
 
-/// Parameters for lowering an `ArrayBuffer.prototype.transfer(0)` reclamation statement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BufferReclaimSpec<'a> {
-    /// JS expression evaluating to a potentially nullable `ArrayBuffer`.
-    pub buffer_js: &'a str,
-    /// Minimum `byteLength` before transferring to detach backing storage.
-    pub min_bytes: usize,
-    /// Temporary binding name used when `buffer_js` is not a simple identifier.
-    pub temp_var: &'a str,
-}
-
 pub(crate) fn is_simple_js_ident(expr: &str) -> bool {
     let mut chars = expr.chars();
     let Some(first) = chars.next() else {
@@ -65,50 +55,34 @@ pub(crate) fn is_simple_js_ident(expr: &str) -> bool {
 /// within JSC's 6 inline `JSFinalObject` slots to share a single monomorphic `Structure`
 /// without out-of-line Butterfly allocation or object-spread overhead.
 pub fn emit_json_response(spec: &JsonResponseSpec, compat: WebKitCompat) -> String {
-    let status = spec.status_js.as_deref().unwrap_or("200");
-    if compat.supports_response_json() && spec.headers_js.is_none() {
-        if status == "200" {
-            return format!("Response.json({})", spec.payload_js);
+    let payload = js_arg_expr(&spec.payload_js);
+    let status = spec
+        .status_js
+        .as_deref()
+        .map(js_arg_expr)
+        .unwrap_or_else(|| "200".to_string());
+    let headers = spec.headers_js.as_deref().map(js_arg_expr);
+    if compat.supports_response_json() {
+        return match (&headers, status.as_str()) {
+            (None, "200") => format!("Response.json({payload})"),
+            (None, s) => format!("Response.json({payload},{{status:{s}}})"),
+            (Some(h), "200") => format!("Response.json({payload},{{headers:{h}}})"),
+            (Some(h), s) => format!("Response.json({payload},{{status:{s},headers:{h}}})"),
+        };
+    }
+    match &headers {
+        Some(h) => {
+            format!("new Response(JSON.stringify({payload}),{{status:{status},headers:{h}}})")
         }
-        return format!("Response.json({},{{status:{status}}})", spec.payload_js);
-    }
-    match &spec.headers_js {
-        Some(headers) => format!(
-            "new Response(JSON.stringify({}),{{status:{status},headers:{headers}}})",
-            spec.payload_js
-        ),
         None => format!(
-            "new Response(JSON.stringify({}),{{status:{status},headers:{{\"content-type\":\"application/json\"}}}})",
-            spec.payload_js
-        ),
-    }
-}
-
-/// Emit an `ArrayBuffer.prototype.transfer(0)` reclamation statement gated by `compat`.
-pub fn emit_buffer_reclaim(spec: &BufferReclaimSpec<'_>, compat: WebKitCompat) -> String {
-    let min = spec.min_bytes;
-    if is_simple_js_ident(spec.buffer_js) {
-        let buf = spec.buffer_js;
-        return format_reclaim_check(buf, min, compat);
-    }
-    let tmp = spec.temp_var;
-    let check = format_reclaim_check(tmp, min, compat);
-    format!("{{const {tmp}={};{check}}}", spec.buffer_js)
-}
-
-fn format_reclaim_check(buf_ident: &str, min_bytes: usize, compat: WebKitCompat) -> String {
-    match compat {
-        WebKitCompat::Safari15Plus => format!(
-            "if({buf_ident}&&typeof {buf_ident}.transfer===\"function\"&&{buf_ident}.byteLength>={min_bytes}){buf_ident}.transfer(0);"
-        ),
-        WebKitCompat::Safari17_4Plus => format!(
-            "if({buf_ident}&&{buf_ident}.byteLength>={min_bytes}){buf_ident}.transfer(0);"
+            "new Response(JSON.stringify({payload}),{{status:{status},headers:{{\"content-type\":\"application/json\"}}}})"
         ),
     }
 }
 
 /// Emit a URL validity check expression safe for the selected `WebKitCompat` floor.
-pub fn emit_url_can_parse(url_js: &str, compat: WebKitCompat) -> String {
+pub fn emit_url_can_parse(spec: &UrlParseCheckSpec, compat: WebKitCompat) -> String {
+    let url_js = js_arg_expr(&spec.input_js);
     match compat {
         WebKitCompat::Safari17_4Plus => format!("URL.canParse({url_js})"),
         WebKitCompat::Safari15Plus => format!(
