@@ -245,7 +245,9 @@ fn canonical_zod_ctor(name: &str) -> Option<&'static str> {
         "union" => Some("union"),
         "record" => Some("record"),
         "optional" => Some("optional"),
+        "exactOptional" => Some("exactOptional"),
         "nullable" => Some("nullable"),
+        "lazy" => Some("lazy"),
         _ => None,
     }
 }
@@ -298,6 +300,40 @@ fn collect_stmt_var_names(stmt: &Statement<'_>, out: &mut FxHashSet<String>) {
     }
 }
 
+#[derive(Default)]
+struct RecExtractState {
+    next_id: usize,
+    active: FxHashMap<String, (usize, bool)>,
+}
+
+fn extract_thunk_body<'a>(expr: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
+    match unwrap_parens(expr) {
+        Expression::ArrowFunctionExpression(arrow) if arrow.params.items.is_empty() && !arrow.r#async => {
+            if let Some(e) = arrow.body.as_expression() {
+                return Some(e);
+            }
+            if let ArrowFunctionBody::FunctionBody(fb) = &arrow.body {
+                if fb.statements.len() == 1 {
+                    if let Statement::ReturnStatement(ret) = &fb.statements[0] {
+                        return ret.argument.as_ref();
+                    }
+                }
+            }
+            None
+        }
+        Expression::FunctionExpression(f) if f.params.items.is_empty() && !f.r#async && !f.generator => {
+            let body = f.body.as_ref()?;
+            if body.statements.len() == 1 {
+                if let Statement::ReturnStatement(ret) = &body.statements[0] {
+                    return ret.argument.as_ref();
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Pure-Rust static Zod AST extractor. Returns `Some(SchemaIr)` ONLY when the expression is a
 /// 100% statically known Zod schema with identical semantics to QuickJS inspection; otherwise
 /// returns `None` so the caller seamlessly falls back to QuickJS.
@@ -306,9 +342,37 @@ pub fn try_extract_zod_expr(
     env: &StaticZodEnv,
     resolved: &FxHashMap<String, SchemaIr>,
 ) -> Option<SchemaIr> {
+    try_extract_zod_expr_for_binding(None, expr, env, resolved)
+}
+
+pub fn try_extract_zod_expr_for_binding(
+    binding_name: Option<&str>,
+    expr: &Expression<'_>,
+    env: &StaticZodEnv,
+    resolved: &FxHashMap<String, SchemaIr>,
+) -> Option<SchemaIr> {
+    let mut rec = RecExtractState::default();
+    try_extract_zod_inner(binding_name, expr, env, resolved, &mut rec)
+}
+
+fn try_extract_zod_inner(
+    binding_name: Option<&str>,
+    expr: &Expression<'_>,
+    env: &StaticZodEnv,
+    resolved: &FxHashMap<String, SchemaIr>,
+    rec: &mut RecExtractState,
+) -> Option<SchemaIr> {
     let expr = unwrap_parens(expr);
     if let Expression::Identifier(id) = expr {
-        return resolved.get(id.name.as_str()).cloned();
+        let name = id.name.as_str();
+        if let Some(ir) = resolved.get(name) {
+            return Some(ir.clone());
+        }
+        if let Some((rec_id, used)) = rec.active.get_mut(name) {
+            *used = true;
+            return Some(SchemaIr::RecRef { id: *rec_id });
+        }
+        return None;
     }
     let Expression::CallExpression(call) = expr else {
         return None;
@@ -317,7 +381,7 @@ pub fn try_extract_zod_expr(
     // Case 1: Direct factory call `z_string(...)` / `object(...)`
     if let Expression::Identifier(fn_id) = unwrap_parens(&call.callee) {
         if let Some(&ctor) = env.direct_factories.get(fn_id.name.as_str()) {
-            return extract_zod_ctor(ctor, call, env, resolved);
+            return extract_zod_ctor(binding_name, ctor, call, env, resolved, rec);
         }
         return None;
     }
@@ -331,20 +395,22 @@ pub fn try_extract_zod_expr(
     // 2a: Verified Zod namespace call `z.<ctor>(...)`
     if let Expression::Identifier(obj_id) = unwrap_parens(&me.object) {
         if env.namespaces.contains(obj_id.name.as_str()) {
-            return extract_zod_ctor(method, call, env, resolved);
+            return extract_zod_ctor(binding_name, method, call, env, resolved, rec);
         }
     }
 
     // 2b: Chained modifier on an already-extractable Zod schema `<base>.<modifier>(...)`
-    let base = try_extract_zod_expr(&me.object, env, resolved)?;
+    let base = try_extract_zod_inner(None, &me.object, env, resolved, rec)?;
     apply_zod_modifier(base, method, call)
 }
 
 fn extract_zod_ctor(
+    binding_name: Option<&str>,
     ctor: &str,
     call: &CallExpression<'_>,
     env: &StaticZodEnv,
     resolved: &FxHashMap<String, SchemaIr>,
+    rec: &mut RecExtractState,
 ) -> Option<SchemaIr> {
     match ctor {
         "string" if call.arguments.is_empty() => Some(SchemaIr::String {
@@ -387,8 +453,39 @@ fn extract_zod_ctor(
             }
             Some(SchemaIr::Enum { values })
         }
+        "lazy" if call.arguments.len() == 1 => {
+            let body_expr = extract_thunk_body(call.arguments[0].as_expression()?)?;
+            let registered = if let Some(bname) = binding_name {
+                if !rec.active.contains_key(bname) {
+                    let id = rec.next_id;
+                    rec.next_id += 1;
+                    rec.active.insert(bname.to_string(), (id, false));
+                    Some((bname.to_string(), id))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let body = try_extract_zod_inner(None, body_expr, env, resolved, rec);
+            let used = registered
+                .as_ref()
+                .and_then(|(bname, _)| rec.active.remove(bname))
+                .is_some_and(|(_, u)| u);
+            let body = body?;
+            if let Some((_, id)) = registered
+                && used
+            {
+                Some(SchemaIr::Rec {
+                    id,
+                    body: Box::new(body),
+                })
+            } else {
+                Some(body)
+            }
+        }
         "array" if call.arguments.len() == 1 => {
-            let el = try_extract_zod_expr(call.arguments[0].as_expression()?, env, resolved)?;
+            let el = try_extract_zod_inner(None, call.arguments[0].as_expression()?, env, resolved, rec)?;
             Some(SchemaIr::Array {
                 element: Box::new(el),
             })
@@ -400,7 +497,7 @@ fn extract_zod_ctor(
             };
             let mut items = Vec::with_capacity(arr.elements.len());
             for el in &arr.elements {
-                items.push(try_extract_zod_expr(el.as_expression()?, env, resolved)?);
+                items.push(try_extract_zod_inner(None, el.as_expression()?, env, resolved, rec)?);
             }
             Some(SchemaIr::Tuple { items })
         }
@@ -416,7 +513,7 @@ fn extract_zod_ctor(
                     return None;
                 };
                 let key = prop_key_name(&op.key)?;
-                let schema = try_extract_zod_expr(&op.value, env, resolved)?;
+                let schema = try_extract_zod_inner(None, &op.value, env, resolved, rec)?;
                 fields.push(ObjectFieldIr { key, schema });
             }
             Some(SchemaIr::Object {
@@ -434,7 +531,7 @@ fn extract_zod_ctor(
             }
             let mut options = Vec::with_capacity(arr.elements.len());
             for el in &arr.elements {
-                options.push(try_extract_zod_expr(el.as_expression()?, env, resolved)?);
+                options.push(try_extract_zod_inner(None, el.as_expression()?, env, resolved, rec)?);
             }
             Some(SchemaIr::Union { options })
         }
@@ -443,8 +540,13 @@ fn extract_zod_ctor(
                 call.arguments[0].as_expression()?
             } else {
                 // Only support string key records (matches QuickJS inspector)
-                let key_ir =
-                    try_extract_zod_expr(call.arguments[0].as_expression()?, env, resolved)?;
+                let key_ir = try_extract_zod_inner(
+                    None,
+                    call.arguments[0].as_expression()?,
+                    env,
+                    resolved,
+                    rec,
+                )?;
                 let SchemaIr::String {
                     min: None,
                     max: None,
@@ -461,19 +563,25 @@ fn extract_zod_ctor(
                 };
                 call.arguments[1].as_expression()?
             };
-            let value = try_extract_zod_expr(val_arg, env, resolved)?;
+            let value = try_extract_zod_inner(None, val_arg, env, resolved, rec)?;
             Some(SchemaIr::Record {
                 value: Box::new(value),
             })
         }
         "optional" if call.arguments.len() == 1 => {
-            let inner = try_extract_zod_expr(call.arguments[0].as_expression()?, env, resolved)?;
+            let inner = try_extract_zod_inner(None, call.arguments[0].as_expression()?, env, resolved, rec)?;
             Some(SchemaIr::Optional {
                 inner: Box::new(inner),
             })
         }
+        "exactOptional" if call.arguments.len() == 1 => {
+            let inner = try_extract_zod_inner(None, call.arguments[0].as_expression()?, env, resolved, rec)?;
+            Some(SchemaIr::ExactOptional {
+                inner: Box::new(inner),
+            })
+        }
         "nullable" if call.arguments.len() == 1 => {
-            let inner = try_extract_zod_expr(call.arguments[0].as_expression()?, env, resolved)?;
+            let inner = try_extract_zod_inner(None, call.arguments[0].as_expression()?, env, resolved, rec)?;
             Some(SchemaIr::Nullable {
                 inner: Box::new(inner),
             })
@@ -489,6 +597,9 @@ fn apply_zod_modifier(
 ) -> Option<SchemaIr> {
     match method {
         "optional" if call.arguments.is_empty() => Some(SchemaIr::Optional {
+            inner: Box::new(base),
+        }),
+        "exactOptional" if call.arguments.is_empty() => Some(SchemaIr::ExactOptional {
             inner: Box::new(base),
         }),
         "nullable" if call.arguments.is_empty() => Some(SchemaIr::Nullable {
