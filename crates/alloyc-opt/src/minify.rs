@@ -1,16 +1,41 @@
+use crate::error::CompileError;
+use crate::sourcemap::{compose_source_maps, ChainedSourceContext};
 use oxc_allocator::Allocator;
 use oxc_codegen::{Codegen, CodegenOptions};
 use oxc_minifier::{CompressOptions, MangleOptions, Minifier, MinifierOptions};
 use oxc_parser::Parser;
-use oxc_sourcemap::{OwnedSourceMap, SourceMapBuilder};
+use oxc_sourcemap::OwnedSourceMap;
 use oxc_span::SourceType;
 use std::path::PathBuf;
 
+/// Output of the Oxc minifier / codegen stage.
+#[derive(Debug, Clone)]
+pub struct MinifyOutput {
+    pub code: String,
+    pub source_map: Option<String>,
+}
+
+/// Options for running Oxc codegen + optional minification + chained Source Map V3 emission.
+#[derive(Debug, Clone, Copy)]
+pub struct MinifyOptions<'a> {
+    pub file_path: &'a str,
+    pub mangle: bool,
+    pub input_map_json: Option<&'a str>,
+}
+
 /// Run Oxc's native in-process dead-code elimination, syntax compression,
 /// identifier mangling, and codegen (ZERO `esbuild`, ZERO Node/Bun!).
-pub fn minify_js(source: &str, mangle: bool) -> Result<String, String> {
-    let (code, _) = minify_js_with_map(source, "bundle.mjs", mangle, None)?;
-    Ok(code)
+pub fn minify_js(source: &str, mangle: bool) -> Result<String, CompileError> {
+    let out = minify_js_with_chain(
+        source,
+        &MinifyOptions {
+            file_path: "bundle.mjs",
+            mangle,
+            input_map_json: None,
+        },
+        None,
+    )?;
+    Ok(out.code)
 }
 
 /// Run Oxc codegen (+ optional minification) and emit a chained Source Map V3 JSON when
@@ -20,19 +45,37 @@ pub fn minify_js_with_map(
     file_path: &str,
     mangle: bool,
     input_map_json: Option<&str>,
-) -> Result<(String, Option<String>), String> {
+) -> Result<MinifyOutput, CompileError> {
+    minify_js_with_chain(
+        source,
+        &MinifyOptions {
+            file_path,
+            mangle,
+            input_map_json,
+        },
+        None,
+    )
+}
+
+/// Run Oxc codegen (+ optional minification) and compose a multi-pass Source Map V3 JSON
+/// translating post-edit spans back through `chain_ctx` to the original input bundle.
+pub fn minify_js_with_chain(
+    source: &str,
+    options: &MinifyOptions<'_>,
+    chain_ctx: Option<&ChainedSourceContext<'_>>,
+) -> Result<MinifyOutput, CompileError> {
     let allocator = Allocator::default();
     let source_type = SourceType::mjs();
     let parsed = Parser::new(&allocator, source, source_type).parse();
     if !parsed.diagnostics.is_empty() {
-        return Err(format!(
-            "oxc parse error during minify: {}",
-            parsed.diagnostics[0]
-        ));
+        return Err(CompileError::Parse {
+            stage: "minify",
+            message: parsed.diagnostics[0].to_string(),
+        });
     }
     let mut program = parsed.program;
 
-    let scoping = if mangle {
+    let scoping = if options.mangle {
         let min_opts = MinifierOptions {
             mangle: Some(MangleOptions::default()),
             compress: Some(CompressOptions::smallest()),
@@ -43,80 +86,37 @@ pub fn minify_js_with_map(
         None
     };
 
-    let emit_map = input_map_json.is_some();
+    let emit_map = options.input_map_json.is_some();
     let codegen_opts = CodegenOptions {
-        minify: mangle,
-        source_map_path: emit_map.then(|| PathBuf::from(file_path)),
+        minify: options.mangle,
+        source_map_path: emit_map.then(|| PathBuf::from(options.file_path)),
         ..CodegenOptions::default()
     };
-    let mut cg = Codegen::new().with_options(codegen_opts);
+    let mut cg = Codegen::new()
+        .with_options(codegen_opts)
+        .with_source_text(source);
     if let Some(sc) = scoping {
         cg = cg.with_scoping(sc);
     }
     let printed = cg.build(&program);
 
-    let out_map = match (printed.map, input_map_json) {
+    let out_map = match (printed.map, options.input_map_json) {
         (Some(gen_map), Some(in_json)) => {
-            if let Ok(in_map) = OwnedSourceMap::from_json_string(in_json) {
-                Some(compose_source_maps(&in_map, &gen_map, file_path))
-            } else {
-                Some(gen_map.to_json_string())
-            }
+            let in_map = OwnedSourceMap::from_json_string(in_json)?;
+            Some(compose_source_maps(
+                &in_map,
+                &gen_map,
+                options.file_path,
+                chain_ctx,
+            ))
         }
         (Some(gen_map), None) => Some(gen_map.to_json_string()),
         (None, Some(in_json)) => Some(in_json.to_string()),
         (None, None) => None,
     };
 
-    Ok((printed.code, out_map))
-}
-
-/// Compose `in_map` (orig TS -> bundle JS) with `gen_map` (bundle JS -> optimized JS),
-/// preserving original `sources`, `sourcesContent`, and `names`!
-fn compose_source_maps(
-    in_map: &OwnedSourceMap,
-    gen_map: &oxc_sourcemap::SourceMap,
-    file_path: &str,
-) -> String {
-    let lookup = in_map.generate_lookup_table();
-    let mut builder = SourceMapBuilder::default();
-    builder.set_file(file_path);
-
-    let mut source_id_map: Vec<Option<u32>> = Vec::new();
-    for (idx, src_opt) in in_map.get_sources().enumerate() {
-        let mapped = src_opt.map(|src_name| {
-            let content = in_map.get_source_content(idx as u32);
-            builder.add_source_and_content(src_name, content.unwrap_or(""))
-        });
-        source_id_map.push(mapped);
-    }
-    let mut name_id_map: Vec<u32> = Vec::new();
-    for name in in_map.get_names() {
-        name_id_map.push(builder.add_name(name));
-    }
-
-    for tok in gen_map.get_tokens() {
-        let dst_line = tok.get_dst_line();
-        let dst_col = tok.get_dst_col();
-        let src_line = tok.get_src_line();
-        let src_col = tok.get_src_col();
-        if let Some(orig) = in_map.lookup_token(&lookup, src_line, src_col) {
-            let mapped_src = orig
-                .get_source_id()
-                .and_then(|sid| source_id_map.get(sid as usize).copied().flatten());
-            let mapped_name = orig
-                .get_name_id()
-                .and_then(|nid| name_id_map.get(nid as usize).copied());
-            builder.add_token(
-                dst_line,
-                dst_col,
-                orig.get_src_line(),
-                orig.get_src_col(),
-                mapped_src,
-                mapped_name,
-            );
-        }
-    }
-
-    builder.into_sourcemap().to_json_string()
+    Ok(MinifyOutput {
+        code: printed.code,
+        source_map: out_map,
+    })
 }

@@ -1,4 +1,12 @@
 use oxc_sourcemap::OwnedSourceMap;
+use thiserror::Error;
+
+/// Errors returned while constructing a `BundleProvenanceIndex` from a Source Map V3 JSON payload.
+#[derive(Debug, Error)]
+pub enum ProvenanceError {
+    #[error("failed to parse source map: {0}")]
+    SourceMapParse(#[from] oxc_sourcemap::Error),
+}
 
 /// Classify a Source Map V3 source path into npm package name vs `"<user>"`.
 pub fn classify_source_path(src: &str) -> String {
@@ -27,6 +35,7 @@ struct CompactTok {
 }
 
 /// Zero-allocation O(log N) byte-offset -> original npm package / symbol provenance index.
+#[derive(Debug)]
 pub struct BundleProvenanceIndex {
     source_pkgs: Vec<String>,
     names: Vec<String>,
@@ -35,9 +44,8 @@ pub struct BundleProvenanceIndex {
 }
 
 impl BundleProvenanceIndex {
-    pub fn from_json_str(code: &str, map_json: &str) -> Result<Self, String> {
-        let map = OwnedSourceMap::from_json_string(map_json)
-            .map_err(|e| format!("failed to parse source map: {e}"))?;
+    pub fn from_json_str(code: &str, map_json: &str) -> Result<Self, ProvenanceError> {
+        let map = OwnedSourceMap::from_json_string(map_json)?;
         let source_pkgs: Vec<String> = map
             .get_sources()
             .map(|opt| {
@@ -123,5 +131,28 @@ impl BundleProvenanceIndex {
             .name_id
             .and_then(|id| self.names.get(id as usize).map(String::as_str));
         Some((pkg, name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_sourcemap_returns_typed_provenance_error() {
+        let err = BundleProvenanceIndex::from_json_str("const x = 1;", "{not valid json")
+            .expect_err("invalid JSON should return ProvenanceError");
+        assert!(matches!(err, ProvenanceError::SourceMapParse(_)));
+        assert!(err.to_string().contains("failed to parse source map"));
+    }
+
+    #[test]
+    fn classify_source_path_distinguishes_scoped_unscoped_and_user() {
+        assert_eq!(classify_source_path("../node_modules/hono/dist/index.js"), "hono");
+        assert_eq!(
+            classify_source_path("node_modules/@hono/zod-validator/dist/index.js"),
+            "@hono/zod-validator"
+        );
+        assert_eq!(classify_source_path("src/routes/users.ts"), "<user>");
     }
 }

@@ -8,6 +8,6 @@ exclude = ["formal/.lake/**", "tests/external/**"]
 [rules]
 packs = ["typescript", "rust", "structure", "spock", "json", "toml", "datalog"]
 dir = ".semguard/rules"
-warn = ["rust/no-string-errors"]
-deny = []
+warn = []
+deny = ["rust/no-string-errors"]
 off = []

@@ -157,6 +157,19 @@ impl<'a> Visit<'a> for RefCollector<'a> {
         self.scope.pop_to(mark);
     }
 
+    fn visit_export_named_declaration(
+        &mut self,
+        decl: &oxc_ast::ast::ExportNamedDeclaration<'a>,
+    ) {
+        for spec in &decl.specifiers {
+            let name = spec.local.name().as_str();
+            if !self.scope.is_shadowed(name) {
+                self.refs.insert(name);
+            }
+        }
+        walk::walk_export_named_declaration(self, decl);
+    }
+
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
         let name = it.name.as_str();
         if !self.scope.is_shadowed(name) {
@@ -418,6 +431,7 @@ fn extract_export_ns_target_ast(
     Some(target_id.name.as_str().to_string())
 }
 
+#[derive(Debug)]
 pub struct EraseOutput {
     pub edits: Vec<TextEdit>,
     pub deleted_statements: usize,
