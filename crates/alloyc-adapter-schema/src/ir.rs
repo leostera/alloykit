@@ -1,10 +1,54 @@
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
+/// Ordered string check or overwrite step (preserves exact transform vs check ordering!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum StringStep {
+    Trim,
+    TrimStart,
+    TrimEnd,
+    ToLower,
+    ToUpper,
+    Min { n: usize },
+    Max { n: usize },
+    Length { n: usize },
+    StartsWith { prefix: String },
+    EndsWith { suffix: String },
+    Includes { needle: String },
+    Email,
+    Url,
+    Uuid,
+    Regex {
+        pattern: String,
+        #[serde(default)]
+        flags: String,
+    },
+}
+
+/// Object unknown-key handling mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectMode {
+    #[default]
+    Strip,
+    Strict,
+    Passthrough,
+}
+
 /// Canonical schema IR shared across Zod v3/v4, Valibot, Standard Schema, and Hono validators.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SchemaIr {
     String {
+        #[serde(default)]
+        coerce: bool,
+        #[serde(default)]
+        steps: Vec<StringStep>,
+        // Legacy flat fields accepted during JSON deserialization for backwards compatibility
         #[serde(default)]
         min: Option<usize>,
         #[serde(default)]
@@ -26,14 +70,37 @@ pub enum SchemaIr {
     },
     Number {
         #[serde(default)]
+        coerce: bool,
+        #[serde(default)]
         int: bool,
+        #[serde(default = "default_true")]
+        finite: bool,
         #[serde(default)]
         min: Option<f64>,
         #[serde(default)]
+        min_exclusive: bool,
+        #[serde(default)]
         max: Option<f64>,
+        #[serde(default)]
+        max_exclusive: bool,
+        #[serde(default)]
+        multiple_of: Option<f64>,
     },
-    Boolean,
+    Boolean {
+        #[serde(default)]
+        coerce: bool,
+    },
+    Date {
+        #[serde(default)]
+        coerce: bool,
+        #[serde(default)]
+        min_ms: Option<f64>,
+        #[serde(default)]
+        max_ms: Option<f64>,
+    },
     Null,
+    Undefined,
+    Never,
     Enum {
         values: Vec<String>,
     },
@@ -41,6 +108,10 @@ pub enum SchemaIr {
         value: serde_json::Value,
     },
     Default {
+        inner: Box<SchemaIr>,
+        default_value: serde_json::Value,
+    },
+    Prefault {
         inner: Box<SchemaIr>,
         default_value: serde_json::Value,
     },
@@ -57,25 +128,62 @@ pub enum SchemaIr {
     Nullable {
         inner: Box<SchemaIr>,
     },
+    NonOptional {
+        inner: Box<SchemaIr>,
+    },
     Readonly {
         inner: Box<SchemaIr>,
     },
     Array {
         element: Box<SchemaIr>,
+        #[serde(default)]
+        min: Option<usize>,
+        #[serde(default)]
+        max: Option<usize>,
+        #[serde(default)]
+        exact_len: Option<usize>,
     },
     Tuple {
         items: Vec<SchemaIr>,
+        #[serde(default)]
+        rest: Option<Box<SchemaIr>>,
     },
     Object {
         fields: Vec<ObjectFieldIr>,
         #[serde(default)]
         strict: bool,
+        #[serde(default)]
+        mode: ObjectMode,
+        #[serde(default)]
+        catchall: Option<Box<SchemaIr>>,
     },
     Record {
         value: Box<SchemaIr>,
+        #[serde(default)]
+        key: Option<Box<SchemaIr>>,
     },
     Union {
         options: Vec<SchemaIr>,
+        #[serde(default)]
+        discriminator: Option<String>,
+    },
+    Intersection {
+        left: Box<SchemaIr>,
+        right: Box<SchemaIr>,
+        #[serde(default)]
+        allow_peer_keys: bool,
+    },
+    Pipe {
+        input: Box<SchemaIr>,
+        output: Box<SchemaIr>,
+    },
+    CustomCheck {
+        inner: Box<SchemaIr>,
+        predicate_js: String,
+    },
+    CustomTransform {
+        inner: Box<SchemaIr>,
+        transform_js: String,
     },
     Rec {
         id: usize,
@@ -87,9 +195,109 @@ pub enum SchemaIr {
     Any,
 }
 
+impl SchemaIr {
+    pub fn plain_string() -> Self {
+        Self::String {
+            coerce: false,
+            steps: Vec::new(),
+            min: None,
+            max: None,
+            email: false,
+            url: false,
+            uuid: false,
+            trim: false,
+            to_lower: false,
+            to_upper: false,
+            regex: None,
+        }
+    }
+
+    pub fn plain_number() -> Self {
+        Self::Number {
+            coerce: false,
+            int: false,
+            finite: true,
+            min: None,
+            min_exclusive: false,
+            max: None,
+            max_exclusive: false,
+            multiple_of: None,
+        }
+    }
+
+    /// Recursively verify every `CustomCheck` / `CustomTransform` JS source via Oxc closed-fn analysis.
+    /// Returns `false` if any embedded function captures free variables or uses forbidden constructs.
+    pub fn verify_closed_fns(&mut self) -> bool {
+        match self {
+            SchemaIr::CustomCheck { inner, predicate_js } => {
+                if !inner.verify_closed_fns() {
+                    return false;
+                }
+                match crate::closed_fn::verify_closed_pure_fn(predicate_js) {
+                    Some(clean) => {
+                        *predicate_js = clean;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            SchemaIr::CustomTransform { inner, transform_js } => {
+                if !inner.verify_closed_fns() {
+                    return false;
+                }
+                match crate::closed_fn::verify_closed_pure_fn(transform_js) {
+                    Some(clean) => {
+                        *transform_js = clean;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            SchemaIr::Default { inner, .. }
+            | SchemaIr::Prefault { inner, .. }
+            | SchemaIr::Catch { inner, .. }
+            | SchemaIr::Optional { inner }
+            | SchemaIr::ExactOptional { inner }
+            | SchemaIr::Nullable { inner }
+            | SchemaIr::NonOptional { inner }
+            | SchemaIr::Readonly { inner } => inner.verify_closed_fns(),
+            SchemaIr::Array { element, .. } => element.verify_closed_fns(),
+            SchemaIr::Tuple { items, rest } => {
+                items.iter_mut().all(SchemaIr::verify_closed_fns)
+                    && rest.as_mut().is_none_or(|r| r.verify_closed_fns())
+            }
+            SchemaIr::Object { fields, catchall, .. } => {
+                fields.iter_mut().all(|f| f.schema.verify_closed_fns())
+                    && catchall.as_mut().is_none_or(|c| c.verify_closed_fns())
+            }
+            SchemaIr::Record { value, key } => {
+                value.verify_closed_fns() && key.as_mut().is_none_or(|k| k.verify_closed_fns())
+            }
+            SchemaIr::Union { options, .. } => options.iter_mut().all(SchemaIr::verify_closed_fns),
+            SchemaIr::Intersection { left, right, .. } => {
+                left.verify_closed_fns() && right.verify_closed_fns()
+            }
+            SchemaIr::Pipe { input, output } => {
+                input.verify_closed_fns() && output.verify_closed_fns()
+            }
+            SchemaIr::Rec { body, .. } => body.verify_closed_fns(),
+            SchemaIr::String { .. }
+            | SchemaIr::Number { .. }
+            | SchemaIr::Boolean { .. }
+            | SchemaIr::Date { .. }
+            | SchemaIr::Null
+            | SchemaIr::Undefined
+            | SchemaIr::Never
+            | SchemaIr::Enum { .. }
+            | SchemaIr::Literal { .. }
+            | SchemaIr::RecRef { .. }
+            | SchemaIr::Any => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObjectFieldIr {
     pub key: String,
     pub schema: SchemaIr,
 }
-

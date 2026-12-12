@@ -9,8 +9,10 @@ description = "Post-bundle schema AOT adapter (Zod v3/v4, Valibot, z.compile, zV
 alloyc-adapter = { path = "../alloyc-adapter" }
 alloyc-air = { path = "../alloyc-air" }
 alloyc-mir = { path = "../alloyc-mir" }
+oxc_allocator = "0.162"
 oxc_ast = "0.162"
 oxc_ast_visit = "0.162"
+oxc_parser = "0.162"
 oxc_span = "0.162"
 oxc_syntax = "0.162"
 rquickjs = "0.15"
@@ -18,7 +20,3 @@ rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-
-[dev-dependencies]
-oxc_allocator = "0.162"
-oxc_parser = "0.162"

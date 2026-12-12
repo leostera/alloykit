@@ -1,4 +1,4 @@
-use crate::ir::{ObjectFieldIr, SchemaIr};
+use crate::ir::{ObjectFieldIr, ObjectMode, SchemaIr, StringStep};
 use oxc_ast::ast::{
     ArrowFunctionBody, BindingPattern, CallExpression, Expression, ObjectPropertyKind, Program,
     PropertyKey, Statement, UnaryOperator,
@@ -308,17 +308,30 @@ impl StaticZodEnv {
 fn canonical_zod_ctor(name: &str) -> Option<&'static str> {
     match name {
         "string" => Some("string"),
+        "email" => Some("email"),
+        "url" => Some("url"),
+        "uuid" => Some("uuid"),
         "number" => Some("number"),
         "int" => Some("int"),
+        "int32" => Some("int32"),
+        "uint32" => Some("uint32"),
         "boolean" => Some("boolean"),
+        "date" => Some("date"),
         "null" => Some("null"),
+        "undefined" => Some("undefined"),
+        "never" => Some("never"),
+        "any" => Some("any"),
+        "unknown" => Some("unknown"),
         "enum" => Some("enum"),
         "literal" => Some("literal"),
         "array" => Some("array"),
         "tuple" => Some("tuple"),
         "object" => Some("object"),
         "strictObject" => Some("strictObject"),
+        "looseObject" => Some("looseObject"),
         "union" => Some("union"),
+        "discriminatedUnion" => Some("discriminatedUnion"),
+        "intersection" => Some("intersection"),
         "record" => Some("record"),
         "optional" => Some("optional"),
         "exactOptional" => Some("exactOptional"),
@@ -475,9 +488,41 @@ fn try_extract_zod_inner(
         }
     }
 
+    // 2a-coerce: `z.coerce.string()` / `z.coerce.number()` / `z.coerce.boolean()` / `z.coerce.date()`
+    if let Expression::StaticMemberExpression(outer_me) = unwrap_parens(&me.object)
+        && outer_me.property.name.as_str() == "coerce"
+        && let Expression::Identifier(obj_id) = unwrap_parens(&outer_me.object)
+        && env.namespaces.contains(obj_id.name.as_str())
+        && call.arguments.is_empty()
+    {
+        return match method {
+            "string" => {
+                let mut s = SchemaIr::plain_string();
+                if let SchemaIr::String { ref mut coerce, .. } = s {
+                    *coerce = true;
+                }
+                Some(s)
+            }
+            "number" => {
+                let mut n = SchemaIr::plain_number();
+                if let SchemaIr::Number { ref mut coerce, .. } = n {
+                    *coerce = true;
+                }
+                Some(n)
+            }
+            "boolean" => Some(SchemaIr::Boolean { coerce: true }),
+            "date" => Some(SchemaIr::Date {
+                coerce: true,
+                min_ms: None,
+                max_ms: None,
+            }),
+            _ => None,
+        };
+    }
+
     // 2b: Chained modifier on an already-extractable Zod schema `<base>.<modifier>(...)`
     let base = try_extract_zod_inner(None, &me.object, env, resolved, rec)?;
-    apply_zod_modifier(base, method, call)
+    apply_zod_modifier(base, method, call, env, resolved, rec)
 }
 
 fn extract_zod_ctor(
@@ -489,29 +534,69 @@ fn extract_zod_ctor(
     rec: &mut RecExtractState,
 ) -> Option<SchemaIr> {
     match ctor {
-        "string" if call.arguments.is_empty() => Some(SchemaIr::String {
-            min: None,
-            max: None,
-            email: false,
-            url: false,
-            uuid: false,
-            trim: false,
-            to_lower: false,
-            to_upper: false,
-            regex: None,
-        }),
-        "number" if call.arguments.is_empty() => Some(SchemaIr::Number {
-            int: false,
-            min: None,
-            max: None,
-        }),
+        "string" if call.arguments.is_empty() => Some(SchemaIr::plain_string()),
+        "email" if call.arguments.is_empty() => {
+            let mut s = SchemaIr::plain_string();
+            if let SchemaIr::String { ref mut steps, .. } = s {
+                steps.push(StringStep::Email);
+            }
+            Some(s)
+        }
+        "url" if call.arguments.is_empty() => {
+            let mut s = SchemaIr::plain_string();
+            if let SchemaIr::String { ref mut steps, .. } = s {
+                steps.push(StringStep::Url);
+            }
+            Some(s)
+        }
+        "uuid" if call.arguments.is_empty() => {
+            let mut s = SchemaIr::plain_string();
+            if let SchemaIr::String { ref mut steps, .. } = s {
+                steps.push(StringStep::Uuid);
+            }
+            Some(s)
+        }
+        "number" if call.arguments.is_empty() => Some(SchemaIr::plain_number()),
         "int" if call.arguments.is_empty() => Some(SchemaIr::Number {
+            coerce: false,
             int: true,
+            finite: true,
             min: Some(-9007199254740991.0),
+            min_exclusive: false,
             max: Some(9007199254740991.0),
+            max_exclusive: false,
+            multiple_of: None,
         }),
-        "boolean" if call.arguments.is_empty() => Some(SchemaIr::Boolean),
+        "int32" if call.arguments.is_empty() => Some(SchemaIr::Number {
+            coerce: false,
+            int: true,
+            finite: true,
+            min: Some(-2147483648.0),
+            min_exclusive: false,
+            max: Some(2147483647.0),
+            max_exclusive: false,
+            multiple_of: None,
+        }),
+        "uint32" if call.arguments.is_empty() => Some(SchemaIr::Number {
+            coerce: false,
+            int: true,
+            finite: true,
+            min: Some(0.0),
+            min_exclusive: false,
+            max: Some(4294967295.0),
+            max_exclusive: false,
+            multiple_of: None,
+        }),
+        "boolean" if call.arguments.is_empty() => Some(SchemaIr::Boolean { coerce: false }),
+        "date" if call.arguments.is_empty() => Some(SchemaIr::Date {
+            coerce: false,
+            min_ms: None,
+            max_ms: None,
+        }),
         "null" if call.arguments.is_empty() => Some(SchemaIr::Null),
+        "undefined" if call.arguments.is_empty() => Some(SchemaIr::Undefined),
+        "never" if call.arguments.is_empty() => Some(SchemaIr::Never),
+        "any" | "unknown" if call.arguments.is_empty() => Some(SchemaIr::Any),
         "literal" if call.arguments.len() == 1 => {
             let arg = call.arguments[0].as_expression()?;
             Some(SchemaIr::Literal {
@@ -564,6 +649,9 @@ fn extract_zod_ctor(
             let el = try_extract_zod_inner(None, call.arguments[0].as_expression()?, env, resolved, rec)?;
             Some(SchemaIr::Array {
                 element: Box::new(el),
+                min: None,
+                max: None,
+                exact_len: None,
             })
         }
         "tuple" if call.arguments.len() == 1 => {
@@ -575,9 +663,9 @@ fn extract_zod_ctor(
             for el in &arr.elements {
                 items.push(try_extract_zod_inner(None, el.as_expression()?, env, resolved, rec)?);
             }
-            Some(SchemaIr::Tuple { items })
+            Some(SchemaIr::Tuple { items, rest: None })
         }
-        "object" | "strictObject" if call.arguments.len() == 1 => {
+        "object" | "strictObject" | "looseObject" if call.arguments.len() == 1 => {
             let Expression::ObjectExpression(obj) =
                 unwrap_parens(call.arguments[0].as_expression()?)
             else {
@@ -592,9 +680,16 @@ fn extract_zod_ctor(
                 let schema = try_extract_zod_inner(None, &op.value, env, resolved, rec)?;
                 fields.push(ObjectFieldIr { key, schema });
             }
+            let mode = match ctor {
+                "strictObject" => ObjectMode::Strict,
+                "looseObject" => ObjectMode::Passthrough,
+                _ => ObjectMode::Strip,
+            };
             Some(SchemaIr::Object {
                 fields,
-                strict: ctor == "strictObject",
+                strict: mode == ObjectMode::Strict,
+                mode,
+                catchall: None,
             })
         }
         "union" if call.arguments.len() == 1 => {
@@ -609,13 +704,42 @@ fn extract_zod_ctor(
             for el in &arr.elements {
                 options.push(try_extract_zod_inner(None, el.as_expression()?, env, resolved, rec)?);
             }
-            Some(SchemaIr::Union { options })
+            Some(SchemaIr::Union {
+                options,
+                discriminator: None,
+            })
+        }
+        "discriminatedUnion" if call.arguments.len() == 2 => {
+            let disc = eval_str(call.arguments[0].as_expression()?)?;
+            let Expression::ArrayExpression(arr) = unwrap_parens(call.arguments[1].as_expression()?)
+            else {
+                return None;
+            };
+            if arr.elements.is_empty() {
+                return None;
+            }
+            let mut options = Vec::with_capacity(arr.elements.len());
+            for el in &arr.elements {
+                options.push(try_extract_zod_inner(None, el.as_expression()?, env, resolved, rec)?);
+            }
+            Some(SchemaIr::Union {
+                options,
+                discriminator: Some(disc),
+            })
+        }
+        "intersection" if call.arguments.len() == 2 => {
+            let left = try_extract_zod_inner(None, call.arguments[0].as_expression()?, env, resolved, rec)?;
+            let right = try_extract_zod_inner(None, call.arguments[1].as_expression()?, env, resolved, rec)?;
+            Some(SchemaIr::Intersection {
+                left: Box::new(left),
+                right: Box::new(right),
+                allow_peer_keys: true,
+            })
         }
         "record" if call.arguments.len() == 1 || call.arguments.len() == 2 => {
-            let val_arg = if call.arguments.len() == 1 {
-                call.arguments[0].as_expression()?
+            let (key_schema, val_arg) = if call.arguments.len() == 1 {
+                (None, call.arguments[0].as_expression()?)
             } else {
-                // Only support string key records (matches QuickJS inspector)
                 let key_ir = try_extract_zod_inner(
                     None,
                     call.arguments[0].as_expression()?,
@@ -623,25 +747,17 @@ fn extract_zod_ctor(
                     resolved,
                     rec,
                 )?;
-                let SchemaIr::String {
-                    min: None,
-                    max: None,
-                    email: false,
-                    url: false,
-                    uuid: false,
-                    trim: false,
-                    to_lower: false,
-                    to_upper: false,
-                    regex: None,
-                } = key_ir
-                else {
-                    return None;
+                let k = match &key_ir {
+                    SchemaIr::String { steps, coerce: false, .. } if steps.is_empty() => None,
+                    SchemaIr::String { .. } | SchemaIr::Enum { .. } => Some(Box::new(key_ir)),
+                    _ => return None,
                 };
-                call.arguments[1].as_expression()?
+                (k, call.arguments[1].as_expression()?)
             };
             let value = try_extract_zod_inner(None, val_arg, env, resolved, rec)?;
             Some(SchemaIr::Record {
                 value: Box::new(value),
+                key: key_schema,
             })
         }
         "optional" if call.arguments.len() == 1 => {
@@ -670,6 +786,9 @@ fn apply_zod_modifier(
     base: SchemaIr,
     method: &str,
     call: &CallExpression<'_>,
+    env: &StaticZodEnv,
+    resolved: &FxHashMap<String, SchemaIr>,
+    rec: &mut RecExtractState,
 ) -> Option<SchemaIr> {
     match method {
         "optional" if call.arguments.is_empty() => Some(SchemaIr::Optional {
@@ -686,6 +805,13 @@ fn apply_zod_modifier(
                 inner: Box::new(base),
             }),
         }),
+        "nonoptional" if call.arguments.is_empty() => Some(SchemaIr::NonOptional {
+            inner: Box::new(base),
+        }),
+        "readonly" if call.arguments.is_empty() => Some(SchemaIr::Readonly {
+            inner: Box::new(base),
+        }),
+        "brand" | "describe" | "meta" => Some(base),
         "default" if call.arguments.len() == 1 => {
             let default_value = eval_literal(call.arguments[0].as_expression()?)?;
             Some(SchemaIr::Default {
@@ -693,272 +819,460 @@ fn apply_zod_modifier(
                 default_value,
             })
         }
+        "prefault" if call.arguments.len() == 1 => {
+            let default_value = eval_literal(call.arguments[0].as_expression()?)?;
+            Some(SchemaIr::Prefault {
+                inner: Box::new(base),
+                default_value,
+            })
+        }
+        "catch" if call.arguments.len() == 1 => {
+            let fallback_value = eval_literal(call.arguments[0].as_expression()?)?;
+            Some(SchemaIr::Catch {
+                inner: Box::new(base),
+                fallback_value,
+            })
+        }
+        "and" if call.arguments.len() == 1 => {
+            let right = try_extract_zod_inner(None, call.arguments[0].as_expression()?, env, resolved, rec)?;
+            Some(SchemaIr::Intersection {
+                left: Box::new(base),
+                right: Box::new(right),
+                allow_peer_keys: true,
+            })
+        }
+        "or" if call.arguments.len() == 1 => {
+            let right = try_extract_zod_inner(None, call.arguments[0].as_expression()?, env, resolved, rec)?;
+            Some(SchemaIr::Union {
+                options: vec![base, right],
+                discriminator: None,
+            })
+        }
+        "pipe" if call.arguments.len() == 1 => {
+            let out = try_extract_zod_inner(None, call.arguments[0].as_expression()?, env, resolved, rec)?;
+            Some(SchemaIr::Pipe {
+                input: Box::new(base),
+                output: Box::new(out),
+            })
+        }
+        "array" if call.arguments.is_empty() => Some(SchemaIr::Array {
+            element: Box::new(base),
+            min: None,
+            max: None,
+            exact_len: None,
+        }),
         "strict" if call.arguments.is_empty() => match base {
             SchemaIr::Object { fields, .. } => Some(SchemaIr::Object {
                 fields,
                 strict: true,
+                mode: ObjectMode::Strict,
+                catchall: None,
             }),
             _ => None,
         },
-        "min" if call.arguments.len() == 1 => {
+        "passthrough" | "loose" if call.arguments.is_empty() => match base {
+            SchemaIr::Object { fields, .. } => Some(SchemaIr::Object {
+                fields,
+                strict: false,
+                mode: ObjectMode::Passthrough,
+                catchall: None,
+            }),
+            _ => None,
+        },
+        "catchall" if call.arguments.len() == 1 => match base {
+            SchemaIr::Object { fields, .. } => {
+                let ca = try_extract_zod_inner(None, call.arguments[0].as_expression()?, env, resolved, rec)?;
+                Some(SchemaIr::Object {
+                    fields,
+                    strict: false,
+                    mode: ObjectMode::Strip,
+                    catchall: Some(Box::new(ca)),
+                })
+            }
+            _ => None,
+        },
+        "rest" if call.arguments.len() == 1 => match base {
+            SchemaIr::Tuple { items, rest: None } => {
+                let r = try_extract_zod_inner(None, call.arguments[0].as_expression()?, env, resolved, rec)?;
+                Some(SchemaIr::Tuple {
+                    items,
+                    rest: Some(Box::new(r)),
+                })
+            }
+            _ => None,
+        },
+        "min" | "gte" if call.arguments.len() == 1 => {
             let v = eval_num(call.arguments[0].as_expression()?)?;
             match base {
-                SchemaIr::String {
+                SchemaIr::String { mut steps, coerce, .. } if method == "min" => {
+                    if v < 0.0 || v.fract() != 0.0 {
+                        return None;
+                    }
+                    steps.push(StringStep::Min { n: v as usize });
+                    let mut s = SchemaIr::plain_string();
+                    if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
+                        *st = steps;
+                        *c = coerce;
+                    }
+                    Some(s)
+                }
+                SchemaIr::Number {
+                    coerce,
+                    int,
+                    finite,
+                    mut min,
+                    mut min_exclusive,
+                    max,
+                    max_exclusive,
+                    multiple_of,
+                } => {
+                    if min.is_none_or(|m| v > m) {
+                        min = Some(v);
+                        min_exclusive = false;
+                    }
+                    Some(SchemaIr::Number {
+                        coerce,
+                        int,
+                        finite,
+                        min,
+                        min_exclusive,
+                        max,
+                        max_exclusive,
+                        multiple_of,
+                    })
+                }
+                SchemaIr::Array {
+                    element,
                     mut min,
                     max,
-                    email,
-                    url,
-                    uuid,
-                    trim,
-                    to_lower,
-                    to_upper,
-                    regex,
-                } => {
+                    exact_len,
+                } if method == "min" => {
                     if v < 0.0 || v.fract() != 0.0 {
                         return None;
                     }
                     let u = v as usize;
                     min = Some(min.map_or(u, |m| m.max(u)));
-                    Some(SchemaIr::String {
+                    Some(SchemaIr::Array {
+                        element,
                         min,
                         max,
-                        email,
-                        url,
-                        uuid,
-                        trim,
-                        to_lower,
-                        to_upper,
-                        regex,
+                        exact_len,
                     })
-                }
-                SchemaIr::Number { int, mut min, max } => {
-                    min = Some(min.map_or(v, |m| m.max(v)));
-                    Some(SchemaIr::Number { int, min, max })
                 }
                 _ => None,
             }
         }
-        "max" if call.arguments.len() == 1 => {
+        "max" | "lte" if call.arguments.len() == 1 => {
             let v = eval_num(call.arguments[0].as_expression()?)?;
             match base {
-                SchemaIr::String {
+                SchemaIr::String { mut steps, coerce, .. } if method == "max" => {
+                    if v < 0.0 || v.fract() != 0.0 {
+                        return None;
+                    }
+                    steps.push(StringStep::Max { n: v as usize });
+                    let mut s = SchemaIr::plain_string();
+                    if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
+                        *st = steps;
+                        *c = coerce;
+                    }
+                    Some(s)
+                }
+                SchemaIr::Number {
+                    coerce,
+                    int,
+                    finite,
+                    min,
+                    min_exclusive,
+                    mut max,
+                    mut max_exclusive,
+                    multiple_of,
+                } => {
+                    if max.is_none_or(|m| v < m) {
+                        max = Some(v);
+                        max_exclusive = false;
+                    }
+                    Some(SchemaIr::Number {
+                        coerce,
+                        int,
+                        finite,
+                        min,
+                        min_exclusive,
+                        max,
+                        max_exclusive,
+                        multiple_of,
+                    })
+                }
+                SchemaIr::Array {
+                    element,
                     min,
                     mut max,
-                    email,
-                    url,
-                    uuid,
-                    trim,
-                    to_lower,
-                    to_upper,
-                    regex,
-                } => {
+                    exact_len,
+                } if method == "max" => {
                     if v < 0.0 || v.fract() != 0.0 {
                         return None;
                     }
                     let u = v as usize;
                     max = Some(max.map_or(u, |m| m.min(u)));
-                    Some(SchemaIr::String {
+                    Some(SchemaIr::Array {
+                        element,
                         min,
                         max,
-                        email,
-                        url,
-                        uuid,
-                        trim,
-                        to_lower,
-                        to_upper,
-                        regex,
+                        exact_len,
                     })
-                }
-                SchemaIr::Number { int, min, mut max } => {
-                    max = Some(max.map_or(v, |m| m.min(v)));
-                    Some(SchemaIr::Number { int, min, max })
                 }
                 _ => None,
             }
         }
-        "email" if call.arguments.is_empty() => match base {
-            SchemaIr::String {
-                min,
+        "gt" if call.arguments.len() == 1 => {
+            let v = eval_num(call.arguments[0].as_expression()?)?;
+            match base {
+                SchemaIr::Number {
+                    coerce,
+                    int,
+                    finite,
+                    mut min,
+                    mut min_exclusive,
+                    max,
+                    max_exclusive,
+                    multiple_of,
+                } => {
+                    if min.is_none_or(|m| v >= m) {
+                        min = Some(v);
+                        min_exclusive = true;
+                    }
+                    Some(SchemaIr::Number {
+                        coerce,
+                        int,
+                        finite,
+                        min,
+                        min_exclusive,
+                        max,
+                        max_exclusive,
+                        multiple_of,
+                    })
+                }
+                _ => None,
+            }
+        }
+        "lt" if call.arguments.len() == 1 => {
+            let v = eval_num(call.arguments[0].as_expression()?)?;
+            match base {
+                SchemaIr::Number {
+                    coerce,
+                    int,
+                    finite,
+                    min,
+                    min_exclusive,
+                    mut max,
+                    mut max_exclusive,
+                    multiple_of,
+                } => {
+                    if max.is_none_or(|m| v <= m) {
+                        max = Some(v);
+                        max_exclusive = true;
+                    }
+                    Some(SchemaIr::Number {
+                        coerce,
+                        int,
+                        finite,
+                        min,
+                        min_exclusive,
+                        max,
+                        max_exclusive,
+                        multiple_of,
+                    })
+                }
+                _ => None,
+            }
+        }
+        "positive" | "nonnegative" | "negative" | "nonpositive" | "finite" | "int"
+            if call.arguments.is_empty() =>
+        {
+            match base {
+                SchemaIr::Number {
+                    coerce,
+                    mut int,
+                    mut finite,
+                    mut min,
+                    mut min_exclusive,
+                    mut max,
+                    mut max_exclusive,
+                    multiple_of,
+                } => {
+                    match method {
+                        "positive" => {
+                            if min.is_none_or(|m| 0.0 >= m) {
+                                min = Some(0.0);
+                                min_exclusive = true;
+                            }
+                        }
+                        "nonnegative" => {
+                            if min.is_none_or(|m| 0.0 > m) {
+                                min = Some(0.0);
+                                min_exclusive = false;
+                            }
+                        }
+                        "negative" => {
+                            if max.is_none_or(|m| 0.0 <= m) {
+                                max = Some(0.0);
+                                max_exclusive = true;
+                            }
+                        }
+                        "nonpositive" => {
+                            if max.is_none_or(|m| 0.0 < m) {
+                                max = Some(0.0);
+                                max_exclusive = false;
+                            }
+                        }
+                        "finite" => finite = true,
+                        "int" => int = true,
+                        _ => {}
+                    }
+                    Some(SchemaIr::Number {
+                        coerce,
+                        int,
+                        finite,
+                        min,
+                        min_exclusive,
+                        max,
+                        max_exclusive,
+                        multiple_of,
+                    })
+                }
+                _ => None,
+            }
+        }
+        "multipleOf" if call.arguments.len() == 1 => {
+            let v = eval_num(call.arguments[0].as_expression()?)?;
+            if v <= 0.0 || !v.is_finite() {
+                return None;
+            }
+            match base {
+                SchemaIr::Number {
+                    coerce,
+                    int,
+                    finite,
+                    min,
+                    min_exclusive,
+                    max,
+                    max_exclusive,
+                    multiple_of: None,
+                } => Some(SchemaIr::Number {
+                    coerce,
+                    int,
+                    finite,
+                    min,
+                    min_exclusive,
+                    max,
+                    max_exclusive,
+                    multiple_of: Some(v),
+                }),
+                _ => None,
+            }
+        }
+        "length" if call.arguments.len() == 1 => {
+            let v = eval_num(call.arguments[0].as_expression()?)?;
+            if v < 0.0 || v.fract() != 0.0 {
+                return None;
+            }
+            let n = v as usize;
+            match base {
+                SchemaIr::String { mut steps, coerce, .. } => {
+                    steps.push(StringStep::Length { n });
+                    let mut s = SchemaIr::plain_string();
+                    if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
+                        *st = steps;
+                        *c = coerce;
+                    }
+                    Some(s)
+                }
+                SchemaIr::Array { element, min, max, .. } => Some(SchemaIr::Array {
+                    element,
+                    min,
+                    max,
+                    exact_len: Some(n),
+                }),
+                _ => None,
+            }
+        }
+        "nonempty" if call.arguments.is_empty() => match base {
+            SchemaIr::String { mut steps, coerce, .. } => {
+                steps.push(StringStep::Min { n: 1 });
+                let mut s = SchemaIr::plain_string();
+                if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
+                    *st = steps;
+                    *c = coerce;
+                }
+                Some(s)
+            }
+            SchemaIr::Array { element, min, max, exact_len } => Some(SchemaIr::Array {
+                element,
+                min: Some(min.map_or(1, |m| m.max(1))),
                 max,
-                url,
-                uuid,
-                trim,
-                to_lower,
-                to_upper,
-                regex,
-                ..
-            } => Some(SchemaIr::String {
-                min,
-                max,
-                email: true,
-                url,
-                uuid,
-                trim,
-                to_lower,
-                to_upper,
-                regex,
+                exact_len,
             }),
             _ => None,
         },
-        "url" if call.arguments.is_empty() => match base {
-            SchemaIr::String {
-                min,
-                max,
-                email,
-                uuid,
-                trim,
-                to_lower,
-                to_upper,
-                regex,
-                ..
-            } => Some(SchemaIr::String {
-                min,
-                max,
-                email,
-                url: true,
-                uuid,
-                trim,
-                to_lower,
-                to_upper,
-                regex,
-            }),
-            _ => None,
-        },
-        "uuid" if call.arguments.is_empty() => match base {
-            SchemaIr::String {
-                min,
-                max,
-                email,
-                url,
-                trim,
-                to_lower,
-                to_upper,
-                regex,
-                ..
-            } => Some(SchemaIr::String {
-                min,
-                max,
-                email,
-                url,
-                uuid: true,
-                trim,
-                to_lower,
-                to_upper,
-                regex,
-            }),
-            _ => None,
-        },
-        "trim" if call.arguments.is_empty() => match base {
-            SchemaIr::String {
-                min,
-                max,
-                email,
-                url,
-                uuid,
-                to_lower,
-                to_upper,
-                regex,
-                ..
-            } => Some(SchemaIr::String {
-                min,
-                max,
-                email,
-                url,
-                uuid,
-                trim: true,
-                to_lower,
-                to_upper,
-                regex,
-            }),
-            _ => None,
-        },
-        "toLowerCase" if call.arguments.is_empty() => match base {
-            SchemaIr::String {
-                min,
-                max,
-                email,
-                url,
-                uuid,
-                trim,
-                to_upper,
-                regex,
-                ..
-            } => Some(SchemaIr::String {
-                min,
-                max,
-                email,
-                url,
-                uuid,
-                trim,
-                to_lower: true,
-                to_upper,
-                regex,
-            }),
-            _ => None,
-        },
-        "toUpperCase" if call.arguments.is_empty() => match base {
-            SchemaIr::String {
-                min,
-                max,
-                email,
-                url,
-                uuid,
-                trim,
-                to_lower,
-                regex,
-                ..
-            } => Some(SchemaIr::String {
-                min,
-                max,
-                email,
-                url,
-                uuid,
-                trim,
-                to_lower,
-                to_upper: true,
-                regex,
-            }),
-            _ => None,
-        },
+        "startsWith" | "endsWith" | "includes" if call.arguments.len() == 1 => {
+            let arg = eval_str(call.arguments[0].as_expression()?)?;
+            match base {
+                SchemaIr::String { mut steps, coerce, .. } => {
+                    steps.push(match method {
+                        "startsWith" => StringStep::StartsWith { prefix: arg },
+                        "endsWith" => StringStep::EndsWith { suffix: arg },
+                        _ => StringStep::Includes { needle: arg },
+                    });
+                    let mut s = SchemaIr::plain_string();
+                    if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
+                        *st = steps;
+                        *c = coerce;
+                    }
+                    Some(s)
+                }
+                _ => None,
+            }
+        }
+        "email" | "url" | "uuid" | "trim" | "toLowerCase" | "toUpperCase"
+            if call.arguments.is_empty() =>
+        {
+            match base {
+                SchemaIr::String { mut steps, coerce, .. } => {
+                    steps.push(match method {
+                        "email" => StringStep::Email,
+                        "url" => StringStep::Url,
+                        "uuid" => StringStep::Uuid,
+                        "trim" => StringStep::Trim,
+                        "toLowerCase" => StringStep::ToLower,
+                        _ => StringStep::ToUpper,
+                    });
+                    let mut s = SchemaIr::plain_string();
+                    if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
+                        *st = steps;
+                        *c = coerce;
+                    }
+                    Some(s)
+                }
+                _ => None,
+            }
+        }
         "regex" if call.arguments.len() == 1 => match base {
-            SchemaIr::String {
-                min,
-                max,
-                email,
-                url,
-                uuid,
-                trim,
-                to_lower,
-                to_upper,
-                regex: None,
-            } => {
+            SchemaIr::String { mut steps, coerce, .. } => {
                 if let Expression::RegExpLiteral(re) =
                     unwrap_parens(call.arguments[0].as_expression()?)
                 {
-                    if re.regex.flags.is_empty() {
-                        return Some(SchemaIr::String {
-                            min,
-                            max,
-                            email,
-                            url,
-                            uuid,
-                            trim,
-                            to_lower,
-                            to_upper,
-                            regex: Some(re.regex.pattern.text.as_str().to_string()),
-                        });
+                    steps.push(StringStep::Regex {
+                        pattern: re.regex.pattern.text.as_str().to_string(),
+                        flags: re.regex.flags.to_string(),
+                    });
+                    let mut s = SchemaIr::plain_string();
+                    if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
+                        *st = steps;
+                        *c = coerce;
                     }
+                    return Some(s);
                 }
                 None
             }
-            _ => None,
-        },
-        "int" if call.arguments.is_empty() => match base {
-            SchemaIr::Number { min, max, .. } => Some(SchemaIr::Number {
-                int: true,
-                min,
-                max,
-            }),
             _ => None,
         },
         _ => None,

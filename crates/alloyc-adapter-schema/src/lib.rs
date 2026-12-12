@@ -1,8 +1,12 @@
+pub mod closed_fn;
 pub mod codegen;
 pub mod ir;
 mod static_zod;
 
-use crate::codegen::{emit_alloykit_compiled_parser, emit_valibot_parser, emit_zod_parser};
+use crate::codegen::{
+    emit_alloykit_compiled_parser, emit_json_parser, emit_json_schema_expr, emit_stringify,
+    emit_valibot_parser, emit_zod_parser,
+};
 use crate::ir::SchemaIr;
 use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter, Diagnostic};
 use alloyc_mir::{ScopeStack, TextEdit};
@@ -50,6 +54,17 @@ function __ak_is_identity_fn(fn) {
   const fnExpr = src.match(/^function(?:\s+[A-Za-z_$][\w$]*)?\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\{\s*return\s+([A-Za-z_$][\w$]*)\s*;?\s*\}$/);
   if (fnExpr) return fnExpr[1] === fnExpr[2];
   return false;
+}
+
+function __ak_classify_str_tx(fn) {
+  if (typeof fn !== "function") return null;
+  const src = String(fn).replace(/\s+/g, "");
+  if (src.includes(".trim()")) return "trim";
+  if (src.includes(".trimStart()")) return "trim_start";
+  if (src.includes(".trimEnd()")) return "trim_end";
+  if (src.includes(".toLowerCase()")) return "to_lower";
+  if (src.includes(".toUpperCase()")) return "to_upper";
+  return null;
 }
 
 function __ak_is_json_const(v) {
@@ -144,42 +159,75 @@ function __ak_inspect_zod(s, seen, ctx) {
   }
 
   if (t === "string" || t === "ZodString") {
-    if (def.coerce) { setReason("coerce"); return null; }
-    let min = null, max = null, email = false, url = false, uuid = false, trim = false, to_lower = false, to_upper = false, regex = null;
+    const steps = [];
+    const pushStrFormat = (fmt, cd) => {
+      if (fmt === "email") { steps.push({ op: "email" }); return true; }
+      if (fmt === "url") { steps.push({ op: "url" }); return true; }
+      if (fmt === "uuid" || fmt === "guid") { steps.push({ op: "uuid" }); return true; }
+      if (fmt === "starts_with" && typeof cd.prefix === "string") { steps.push({ op: "starts_with", prefix: cd.prefix }); return true; }
+      if (fmt === "ends_with" && typeof cd.suffix === "string") { steps.push({ op: "ends_with", suffix: cd.suffix }); return true; }
+      if (fmt === "includes" && typeof cd.includes === "string") { steps.push({ op: "includes", needle: cd.includes }); return true; }
+      if (cd.pattern instanceof RegExp) {
+        steps.push({ op: "regex", pattern: cd.pattern.source, flags: cd.pattern.flags || "" });
+        return true;
+      }
+      return false;
+    };
+    if (def.format) {
+      if (!pushStrFormat(def.format, def)) { setReason("string_format"); return null; }
+    }
     const checks = def.checks || [];
     for (const c of checks) {
       const cd = (c && c._zod && c._zod.def) || c;
       if (!cd) continue;
-      if (cd.check === "min_length" || cd.kind === "min") min = cd.minimum ?? cd.value ?? min;
-      else if (cd.check === "max_length" || cd.kind === "max") max = cd.maximum ?? cd.value ?? max;
-      else if (cd.check === "string_format") {
-        if (cd.format === "email") email = true;
-        else if (cd.format === "url") url = true;
-        else if (cd.format === "uuid") uuid = true;
-        else if (cd.format === "regex" && cd.pattern instanceof RegExp && !cd.pattern.flags) regex = cd.pattern.source;
-        else { setReason("string_format"); return null; }
-      } else if (cd.kind === "email") email = true;
-      else if (cd.kind === "url") url = true;
-      else if (cd.kind === "uuid") uuid = true;
-      else if (cd.kind === "regex" && cd.regex instanceof RegExp && !cd.regex.flags) regex = cd.regex.source;
-      else if (cd.kind === "trim") trim = true;
-      else if (cd.kind === "toLowerCase") to_lower = true;
-      else if (cd.kind === "toUpperCase") to_upper = true;
+      if (cd.check === "min_length" || cd.kind === "min") {
+        const n = cd.minimum ?? cd.value;
+        if (typeof n !== "number") { setReason("string_check"); return null; }
+        steps.push({ op: "min", n });
+      } else if (cd.check === "max_length" || cd.kind === "max") {
+        const n = cd.maximum ?? cd.value;
+        if (typeof n !== "number") { setReason("string_check"); return null; }
+        steps.push({ op: "max", n });
+      } else if (cd.check === "length_equals" || cd.kind === "length") {
+        const n = cd.length ?? cd.value;
+        if (typeof n !== "number") { setReason("string_check"); return null; }
+        steps.push({ op: "length", n });
+      } else if (cd.check === "string_format") {
+        if (!pushStrFormat(cd.format, cd)) { setReason("string_format"); return null; }
+      } else if (cd.check === "overwrite") {
+        const op = __ak_classify_str_tx(cd.tx);
+        if (!op) { setReason("overwrite"); return null; }
+        steps.push({ op });
+      } else if (cd.kind === "email") steps.push({ op: "email" });
+      else if (cd.kind === "url") steps.push({ op: "url" });
+      else if (cd.kind === "uuid") steps.push({ op: "uuid" });
+      else if (cd.kind === "startsWith" && typeof cd.value === "string") steps.push({ op: "starts_with", prefix: cd.value });
+      else if (cd.kind === "endsWith" && typeof cd.value === "string") steps.push({ op: "ends_with", suffix: cd.value });
+      else if (cd.kind === "includes" && typeof cd.value === "string") steps.push({ op: "includes", needle: cd.value });
+      else if (cd.kind === "regex" && cd.regex instanceof RegExp) steps.push({ op: "regex", pattern: cd.regex.source, flags: cd.regex.flags || "" });
+      else if (cd.kind === "trim") steps.push({ op: "trim" });
+      else if (cd.kind === "toLowerCase") steps.push({ op: "to_lower" });
+      else if (cd.kind === "toUpperCase") steps.push({ op: "to_upper" });
       else if (cd.check === "custom" || cd.check === "super_refine") { setReason("refine"); return null; }
       else { setReason("string_check"); return null; }
     }
-    return { kind: "string", min, max, email, url, uuid, trim, to_lower, to_upper, regex };
+    return { kind: "string", coerce: !!def.coerce, steps };
   }
   if (t === "number" || t === "ZodNumber" || t === "int") {
-    if (def.coerce) { setReason("coerce"); return null; }
     let isInt = false;
-    let min = null, max = null;
-    const clampMin = (v) => { min = min === null ? v : Math.max(min, v); };
-    const clampMax = (v) => { max = max === null ? v : Math.min(max, v); };
+    let min = null, min_exclusive = false, max = null, max_exclusive = false, multiple_of = null;
+    const clampMin = (v, excl) => {
+      if (min === null || v > min || (v === min && excl)) { min = v; min_exclusive = !!excl; }
+    };
+    const clampMax = (v, excl) => {
+      if (max === null || v < max || (v === max && excl)) { max = v; max_exclusive = !!excl; }
+    };
     const applyNumFmt = (fmt) => {
-      if (fmt === "safeint") { isInt = true; clampMin(-9007199254740991); clampMax(9007199254740991); return true; }
-      if (fmt === "int32") { isInt = true; clampMin(-2147483648); clampMax(2147483647); return true; }
-      if (fmt === "uint32") { isInt = true; clampMin(0); clampMax(4294967295); return true; }
+      if (fmt === "safeint") { isInt = true; clampMin(-9007199254740991, false); clampMax(9007199254740991, false); return true; }
+      if (fmt === "int32") { isInt = true; clampMin(-2147483648, false); clampMax(2147483647, false); return true; }
+      if (fmt === "uint32") { isInt = true; clampMin(0, false); clampMax(4294967295, false); return true; }
+      if (fmt === "float32") { clampMin(-3.4028234663852886e+38, false); clampMax(3.4028234663852886e+38, false); return true; }
+      if (fmt === "float64") { return true; }
       return false;
     };
     if (t === "int") {
@@ -195,24 +243,51 @@ function __ak_inspect_zod(s, seen, ctx) {
       if (cd.check === "number_format") {
         if (!applyNumFmt(cd.format)) { setReason("number_format"); return null; }
       } else if (cd.kind === "int") { isInt = true; }
-      else if (cd.check === "greater_than" && cd.inclusive !== false) clampMin(cd.value);
-      else if (cd.check === "less_than" && cd.inclusive !== false) clampMax(cd.value);
-      else if (cd.kind === "min" && cd.inclusive !== false) clampMin(cd.value);
-      else if (cd.kind === "max" && cd.inclusive !== false) clampMax(cd.value);
-      else if (cd.check === "custom" || cd.check === "super_refine") { setReason("refine"); return null; }
+      else if (cd.kind === "finite") { /* already enforced */ }
+      else if (cd.check === "greater_than") clampMin(cd.value, cd.inclusive === false);
+      else if (cd.check === "less_than") clampMax(cd.value, cd.inclusive === false);
+      else if (cd.kind === "min") clampMin(cd.value, cd.inclusive === false);
+      else if (cd.kind === "max") clampMax(cd.value, cd.inclusive === false);
+      else if (cd.check === "multiple_of" || cd.kind === "multipleOf") {
+        if (multiple_of !== null || typeof cd.value !== "number" || cd.value <= 0) { setReason("multiple_of"); return null; }
+        multiple_of = cd.value;
+      } else if (cd.check === "custom" || cd.check === "super_refine") { setReason("refine"); return null; }
       else { setReason("number_check"); return null; }
     }
-    return { kind: "number", int: isInt, min, max };
+    return { kind: "number", coerce: !!def.coerce, int: isInt, finite: true, min, min_exclusive, max, max_exclusive, multiple_of };
   }
   if (t === "boolean" || t === "ZodBoolean") {
-    if (def.coerce || __ak_has_checks(def)) { setReason(__ak_has_checks(def) ? "refine" : "coerce"); return null; }
-    return { kind: "boolean" };
+    if (__ak_has_checks(def)) { setReason("refine"); return null; }
+    return { kind: "boolean", coerce: !!def.coerce };
+  }
+  if (t === "date" || t === "ZodDate") {
+    let min_ms = null, max_ms = null;
+    for (const c of (def.checks || [])) {
+      const cd = (c && c._zod && c._zod.def) || c;
+      if (!cd) continue;
+      if (cd.check === "greater_than" && cd.inclusive !== false && (cd.value instanceof Date || typeof cd.value === "number")) {
+        const ms = cd.value instanceof Date ? cd.value.getTime() : cd.value;
+        min_ms = min_ms === null ? ms : Math.max(min_ms, ms);
+      } else if (cd.check === "less_than" && cd.inclusive !== false && (cd.value instanceof Date || typeof cd.value === "number")) {
+        const ms = cd.value instanceof Date ? cd.value.getTime() : cd.value;
+        max_ms = max_ms === null ? ms : Math.min(max_ms, ms);
+      } else { setReason("date_check"); return null; }
+    }
+    return { kind: "date", coerce: !!def.coerce, min_ms, max_ms };
   }
   if (t === "null" || t === "ZodNull") {
     if (__ak_has_checks(def)) { setReason("refine"); return null; }
     return { kind: "null" };
   }
-  if (t === "enum" || t === "ZodEnum") {
+  if (t === "undefined" || t === "ZodUndefined") {
+    if (__ak_has_checks(def)) { setReason("refine"); return null; }
+    return { kind: "undefined" };
+  }
+  if (t === "never" || t === "ZodNever") {
+    if (__ak_has_checks(def)) { setReason("refine"); return null; }
+    return { kind: "never" };
+  }
+  if (t === "enum" || t === "ZodEnum" || t === "ZodNativeEnum") {
     if (__ak_has_checks(def)) { setReason("refine"); return null; }
     const vals = Array.isArray(def.values) ? def.values : (def.entries ? Object.values(def.entries) : null);
     if (!vals || !vals.every(v => typeof v === "string")) { setReason("enum"); return null; }
@@ -220,6 +295,16 @@ function __ak_inspect_zod(s, seen, ctx) {
   }
   if (t === "literal" || t === "ZodLiteral") {
     if (__ak_has_checks(def)) { setReason("refine"); return null; }
+    if (Array.isArray(def.values) && def.values.length > 1) {
+      if (def.values.every(v => typeof v === "string")) return { kind: "enum", values: def.values };
+      const opts = [];
+      for (const v of def.values) {
+        if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null) {
+          opts.push({ kind: "literal", value: v });
+        } else { setReason("literal"); return null; }
+      }
+      return { kind: "union", options: opts, discriminator: null };
+    }
     const val = "value" in def ? def.value : (Array.isArray(def.values) && def.values.length === 1 ? def.values[0] : undefined);
     if (typeof val === "string" || typeof val === "number" || typeof val === "boolean" || val === null) {
       return { kind: "literal", value: val };
@@ -243,10 +328,18 @@ function __ak_inspect_zod(s, seen, ctx) {
     const inner = __ak_inspect_zod(def.innerType, seen, ctx);
     return inner ? { kind: "nullable", inner } : null;
   }
+  if (t === "nonoptional") {
+    if (__ak_has_checks(def)) { setReason("refine"); return null; }
+    const inner = __ak_inspect_zod(def.innerType, seen, ctx);
+    return inner ? { kind: "non_optional", inner } : null;
+  }
   if (t === "readonly" || t === "ZodReadonly") {
     if (__ak_has_checks(def)) { setReason("refine"); return null; }
     const inner = __ak_inspect_zod(def.innerType, seen, ctx);
     return inner ? { kind: "readonly", inner } : null;
+  }
+  if (t === "ZodBranded") {
+    return __ak_inspect_zod(def.type, seen, ctx);
   }
   if (t === "default" || t === "ZodDefault") {
     if (__ak_has_checks(def)) { setReason("refine"); return null; }
@@ -258,6 +351,16 @@ function __ak_inspect_zod(s, seen, ctx) {
     if (!extracted.ok) { setReason(extracted.reason); return null; }
     return { kind: "default", inner, default_value: extracted.value };
   }
+  if (t === "prefault") {
+    if (__ak_has_checks(def)) { setReason("refine"); return null; }
+    const inner = __ak_inspect_zod(def.innerType, seen, ctx);
+    if (!inner) return null;
+    const extracted = __ak_extract_static_const(
+      typeof def.defaultValue === "function" ? def.defaultValue : () => def.defaultValue
+    );
+    if (!extracted.ok) { setReason(extracted.reason); return null; }
+    return { kind: "prefault", inner, default_value: extracted.value };
+  }
   if (t === "catch" || t === "ZodCatch") {
     if (__ak_has_checks(def)) { setReason("refine"); return null; }
     const inner = __ak_inspect_zod(def.innerType, seen, ctx);
@@ -267,14 +370,19 @@ function __ak_inspect_zod(s, seen, ctx) {
     if (!extracted.ok) { setReason(extracted.reason); return null; }
     return { kind: "catch", inner, fallback_value: extracted.value };
   }
-  if (t === "pipe") {
+  if (t === "pipe" || t === "ZodPipeline") {
     if (__ak_has_checks(def) || def.reverseTransform) { setReason(def.reverseTransform ? "codec" : "refine"); return null; }
     const outDef = def.out && ((def.out._zod && def.out._zod.def) || def.out._def || def.out.def);
-    if (outDef && outDef.type === "transform" && !__ak_has_checks(outDef) && __ak_is_identity_fn(outDef.transform)) {
-      return __ak_inspect_zod(def.in, seen, ctx);
+    if (outDef && outDef.type === "transform") {
+      if (!__ak_has_checks(outDef) && __ak_is_identity_fn(outDef.transform)) {
+        return __ak_inspect_zod(def.in, seen, ctx);
+      }
+      setReason("transform");
+      return null;
     }
-    setReason(outDef && outDef.type === "transform" ? "transform" : "pipe");
-    return null;
+    const inIr = __ak_inspect_zod(def.in, seen, ctx);
+    const outIr = __ak_inspect_zod(def.out, seen, ctx);
+    return (inIr && outIr) ? { kind: "pipe", input: inIr, output: outIr } : null;
   }
   if (t === "ZodEffects") {
     if (def.effect && def.effect.type === "transform" && __ak_is_identity_fn(def.effect.transform)) {
@@ -284,47 +392,80 @@ function __ak_inspect_zod(s, seen, ctx) {
     return null;
   }
   if (t === "array" || t === "ZodArray") {
-    if (__ak_has_checks(def) || def.minLength || def.maxLength || def.exactLength) { setReason("array_check"); return null; }
+    let min = null, max = null, exact_len = null;
+    if (def.minLength && typeof def.minLength.value === "number") min = def.minLength.value;
+    if (def.maxLength && typeof def.maxLength.value === "number") max = def.maxLength.value;
+    if (def.exactLength && typeof def.exactLength.value === "number") exact_len = def.exactLength.value;
+    for (const c of (def.checks || [])) {
+      const cd = (c && c._zod && c._zod.def) || c;
+      if (!cd) continue;
+      if (cd.check === "min_length" && typeof cd.minimum === "number") min = min === null ? cd.minimum : Math.max(min, cd.minimum);
+      else if (cd.check === "max_length" && typeof cd.maximum === "number") max = max === null ? cd.maximum : Math.min(max, cd.maximum);
+      else if (cd.check === "length_equals" && typeof cd.length === "number") exact_len = cd.length;
+      else if (cd.check === "custom" || cd.check === "super_refine") { setReason("refine"); return null; }
+      else { setReason("array_check"); return null; }
+    }
     const el = __ak_inspect_zod(def.element || def.type, seen, ctx);
-    return el ? { kind: "array", element: el } : null;
+    return el ? { kind: "array", element: el, min, max, exact_len } : null;
   }
   if (t === "tuple" || t === "ZodTuple") {
-    if (__ak_has_checks(def) || def.rest) { setReason(__ak_has_checks(def) ? "refine" : "tuple_rest"); return null; }
+    if (__ak_has_checks(def)) { setReason("refine"); return null; }
     const items = [];
     for (const it of (def.items || [])) {
       const sub = __ak_inspect_zod(it, seen, ctx);
       if (!sub) return null;
       items.push(sub);
     }
-    return { kind: "tuple", items };
+    let rest = null;
+    if (def.rest) {
+      rest = __ak_inspect_zod(def.rest, seen, ctx);
+      if (!rest) return null;
+    }
+    return { kind: "tuple", items, rest };
   }
   if (t === "object" || t === "ZodObject") {
     if (__ak_has_checks(def)) { setReason("refine"); return null; }
     const shape = typeof def.shape === "function" ? def.shape() : def.shape;
     if (!shape || typeof shape !== "object") { setReason("object"); return null; }
     const catchallDef = def.catchall && ((def.catchall._zod && def.catchall._zod.def) || def.catchall._def);
-    const strict = def.unknownKeys === "strict" || (catchallDef && (catchallDef.type === "never" || catchallDef.typeName === "ZodNever"));
-    if (def.unknownKeys === "passthrough" || (catchallDef && !strict)) { setReason("object_mode"); return null; }
+    let mode = "strip";
+    let catchall = null;
+    if (def.unknownKeys === "strict" || (catchallDef && (catchallDef.type === "never" || catchallDef.typeName === "ZodNever"))) {
+      mode = "strict";
+    } else if (def.unknownKeys === "passthrough" || (catchallDef && (catchallDef.type === "unknown" || catchallDef.type === "any" || catchallDef.typeName === "ZodUnknown" || catchallDef.typeName === "ZodAny"))) {
+      mode = "passthrough";
+    } else if (catchallDef) {
+      catchall = __ak_inspect_zod(def.catchall, seen, ctx);
+      if (!catchall) return null;
+    }
     const fields = [];
     for (const k of Object.keys(shape)) {
       const sub = __ak_inspect_zod(shape[k], seen, ctx);
       if (!sub) return null;
       fields.push({ key: k, schema: sub });
     }
-    return { kind: "object", fields, strict: !!strict };
+    return { kind: "object", fields, strict: mode === "strict", mode, catchall };
   }
   if (t === "record" || t === "ZodRecord") {
     if (__ak_has_checks(def) || def.mode === "loose" || def.partial) {
       setReason(__ak_has_checks(def) ? "refine" : "record_mode");
       return null;
     }
-    const kIr = def.keyType ? __ak_inspect_zod(def.keyType, seen, ctx) : { kind: "string" };
-    if (!kIr || kIr.kind !== "string" || kIr.min != null || kIr.max != null || kIr.email || kIr.url || kIr.uuid || kIr.regex) {
-      setReason("record_key");
-      return null;
+    let keyIr = null;
+    if (def.keyType) {
+      const k = __ak_inspect_zod(def.keyType, seen, ctx);
+      if (!k) return null;
+      if (k.kind === "string" && !k.coerce && (!k.steps || k.steps.length === 0)) {
+        keyIr = null;
+      } else if (k.kind === "string" || k.kind === "enum") {
+        keyIr = k;
+      } else {
+        setReason("record_key");
+        return null;
+      }
     }
     const vIr = __ak_inspect_zod(def.valueType, seen, ctx);
-    return vIr ? { kind: "record", value: vIr } : null;
+    return vIr ? { kind: "record", value: vIr, key: keyIr } : null;
   }
   if (t === "union" || t === "ZodUnion" || t === "ZodDiscriminatedUnion") {
     if (__ak_has_checks(def)) { setReason("refine"); return null; }
@@ -343,7 +484,13 @@ function __ak_inspect_zod(s, seen, ctx) {
       if (!sub) return null;
       opts.push(sub);
     }
-    return opts.length ? { kind: "union", options: opts } : null;
+    return opts.length ? { kind: "union", options: opts, discriminator: typeof def.discriminator === "string" ? def.discriminator : null } : null;
+  }
+  if (t === "intersection" || t === "ZodIntersection") {
+    if (__ak_has_checks(def)) { setReason("refine"); return null; }
+    const left = __ak_inspect_zod(def.left, seen, ctx);
+    const right = __ak_inspect_zod(def.right, seen, ctx);
+    return (left && right) ? { kind: "intersection", left, right, allow_peer_keys: true } : null;
   }
   if (t === "any" || t === "unknown" || t === "ZodAny" || t === "ZodUnknown") {
     if (__ak_has_checks(def)) { setReason("refine"); return null; }
@@ -351,6 +498,125 @@ function __ak_inspect_zod(s, seen, ctx) {
   }
   setReason(String(t || "unsupported"));
   return null;
+}
+
+function __ak_apply_valibot_trailing(base, actions, seen, ctx) {
+  let cur = base;
+  for (let i = 0; i < actions.length; i++) {
+    const act = actions[i];
+    if (!act || typeof act !== "object") { if (ctx && !ctx.reason) ctx.reason = "pipe"; return null; }
+    if (act.kind === "metadata") continue;
+    if (act.kind === "schema") {
+      const next = __ak_inspect_valibot(act, seen, ctx, false);
+      if (!next) return null;
+      cur = { kind: "pipe", input: cur, output: next };
+      continue;
+    }
+    if (act.kind === "transformation" || !act.kind) {
+      if (act.type === "brand" || act.type === "flavor") continue;
+      if (act.type === "readonly") { cur = { kind: "readonly", inner: cur }; continue; }
+      if (act.type === "to_number") {
+        cur = { kind: "pipe", input: cur, output: { kind: "number", coerce: true, int: false, finite: false, min: null, min_exclusive: false, max: null, max_exclusive: false, multiple_of: null } };
+        continue;
+      }
+      if (act.type === "to_string") {
+        cur = { kind: "pipe", input: cur, output: { kind: "string", coerce: true, steps: [] } };
+        continue;
+      }
+      if (act.type === "to_boolean") {
+        cur = { kind: "pipe", input: cur, output: { kind: "boolean", coerce: true } };
+        continue;
+      }
+      if (act.type === "transform" && typeof act.operation === "function") {
+        if (__ak_is_identity_fn(act.operation)) continue;
+        cur = { kind: "custom_transform", inner: cur, transform_js: Function.prototype.toString.call(act.operation) };
+        continue;
+      }
+      if (cur.kind === "string") {
+        if (act.type === "trim") { cur.steps.push({ op: "trim" }); continue; }
+        if (act.type === "trim_start") { cur.steps.push({ op: "trim_start" }); continue; }
+        if (act.type === "trim_end") { cur.steps.push({ op: "trim_end" }); continue; }
+        if (act.type === "to_lower_case") { cur.steps.push({ op: "to_lower" }); continue; }
+        if (act.type === "to_upper_case") { cur.steps.push({ op: "to_upper" }); continue; }
+      }
+      if (act.kind === "transformation") {
+        if (ctx && !ctx.reason) ctx.reason = String(act.type || "transform");
+        return null;
+      }
+    }
+    if (act.kind === "validation" || !act.kind) {
+      if (act.type === "check" && typeof act.requirement === "function") {
+        cur = { kind: "custom_check", inner: cur, predicate_js: Function.prototype.toString.call(act.requirement) };
+        continue;
+      }
+      if (cur.kind === "string") {
+        if (act.type === "min_length" && typeof act.requirement === "number") { cur.steps.push({ op: "min", n: act.requirement }); continue; }
+        if (act.type === "max_length" && typeof act.requirement === "number") { cur.steps.push({ op: "max", n: act.requirement }); continue; }
+        if (act.type === "length" && typeof act.requirement === "number") { cur.steps.push({ op: "length", n: act.requirement }); continue; }
+        if (act.type === "non_empty") { cur.steps.push({ op: "min", n: 1 }); continue; }
+        if (act.type === "starts_with" && typeof act.requirement === "string") { cur.steps.push({ op: "starts_with", prefix: act.requirement }); continue; }
+        if (act.type === "ends_with" && typeof act.requirement === "string") { cur.steps.push({ op: "ends_with", suffix: act.requirement }); continue; }
+        if (act.type === "includes" && typeof act.requirement === "string") { cur.steps.push({ op: "includes", needle: act.requirement }); continue; }
+        if (act.type === "email") { cur.steps.push({ op: "email" }); continue; }
+        if (act.type === "url") { cur.steps.push({ op: "url" }); continue; }
+        if (act.type === "uuid") { cur.steps.push({ op: "uuid" }); continue; }
+        if (act.requirement instanceof RegExp) {
+          cur.steps.push({ op: "regex", pattern: act.requirement.source, flags: act.requirement.flags || "" });
+          continue;
+        }
+      }
+      const numTarget = cur.kind === "number" ? cur : (cur.kind === "pipe" && cur.output && cur.output.kind === "number" ? cur.output : null);
+      if (act.type === "integer" || act.type === "finite" || act.type === "min_value" || act.type === "max_value" || act.type === "gt_value" || act.type === "lt_value" || act.type === "multiple_of") {
+        const nt = numTarget || { kind: "number", coerce: false, int: false, finite: false, min: null, min_exclusive: false, max: null, max_exclusive: false, multiple_of: null };
+        let ok = false;
+        if (act.type === "integer") { nt.int = true; ok = true; }
+        else if (act.type === "finite") { nt.finite = true; ok = true; }
+        else if (act.type === "min_value" && typeof act.requirement === "number") {
+          if (nt.min === null || act.requirement > nt.min) { nt.min = act.requirement; nt.min_exclusive = false; }
+          ok = true;
+        } else if (act.type === "max_value" && typeof act.requirement === "number") {
+          if (nt.max === null || act.requirement < nt.max) { nt.max = act.requirement; nt.max_exclusive = false; }
+          ok = true;
+        } else if (act.type === "gt_value" && typeof act.requirement === "number") {
+          if (nt.min === null || act.requirement >= nt.min) { nt.min = act.requirement; nt.min_exclusive = true; }
+          ok = true;
+        } else if (act.type === "lt_value" && typeof act.requirement === "number") {
+          if (nt.max === null || act.requirement <= nt.max) { nt.max = act.requirement; nt.max_exclusive = true; }
+          ok = true;
+        } else if (act.type === "multiple_of" && typeof act.requirement === "number" && act.requirement > 0 && nt.multiple_of === null) {
+          nt.multiple_of = act.requirement;
+          ok = true;
+        }
+        if (ok) {
+          if (!numTarget) cur = { kind: "pipe", input: cur, output: nt };
+          continue;
+        }
+      }
+      if (cur.kind === "array") {
+        if (act.type === "min_length" && typeof act.requirement === "number") { cur.min = cur.min === null ? act.requirement : Math.max(cur.min, act.requirement); continue; }
+        if (act.type === "max_length" && typeof act.requirement === "number") { cur.max = cur.max === null ? act.requirement : Math.min(cur.max, act.requirement); continue; }
+        if (act.type === "length" && typeof act.requirement === "number") { cur.exact_len = act.requirement; continue; }
+        if (act.type === "non_empty") { cur.min = cur.min === null ? 1 : Math.max(cur.min, 1); continue; }
+      }
+      if (ctx && !ctx.reason) ctx.reason = String(act.type || "validation");
+      return null;
+    }
+    if (ctx && !ctx.reason) ctx.reason = String(act.type || "pipe");
+    return null;
+  }
+  return cur;
+}
+
+function __ak_collect_variant_opts(options, key, out) {
+  for (const opt of (options || [])) {
+    if (!opt || typeof opt !== "object" || opt.kind !== "schema") return false;
+    if (opt.type === "variant" && opt.key === key && Array.isArray(opt.options)) {
+      if (!__ak_collect_variant_opts(opt.options, key, out)) return false;
+    } else {
+      out.push(opt);
+    }
+  }
+  return true;
 }
 
 function __ak_inspect_valibot(s, seen, ctx, skipFallback) {
@@ -375,46 +641,9 @@ function __ak_inspect_valibot(s, seen, ctx, skipFallback) {
   }
 
   if (Array.isArray(s.pipe) && s.pipe.length > 0) {
-    if (s.pipe[0] && Object.prototype.hasOwnProperty.call(s.pipe[0], "fallback")) {
-      setReason("fallback_pipe");
-      return null;
-    }
     const base = __ak_inspect_valibot(s.pipe[0], seen, ctx, false);
     if (!base) return null;
-    if (base.kind === "string") {
-      // R10-10b: Reject Valibot pipe if a transform (trim/to_lower/to_upper) appears AFTER any check!
-      let seenCheck = false;
-      for (let i = 1; i < s.pipe.length; i++) {
-        const act = s.pipe[i];
-        if (!act || typeof act !== "object") { setReason("pipe"); return null; }
-        if (act.type === "min_length") { base.min = act.requirement; seenCheck = true; }
-        else if (act.type === "max_length") { base.max = act.requirement; seenCheck = true; }
-        else if (act.type === "non_empty") { base.min = base.min == null ? 1 : Math.max(base.min, 1); seenCheck = true; }
-        else if (act.type === "email") { base.email = true; seenCheck = true; }
-        else if (act.type === "url") { base.url = true; seenCheck = true; }
-        else if (act.type === "uuid") { base.uuid = true; seenCheck = true; }
-        else if (act.type === "trim") { if (seenCheck) { setReason("pipe_order"); return null; } base.trim = true; }
-        else if (act.type === "to_lower_case") { if (seenCheck) { setReason("pipe_order"); return null; } base.to_lower = true; }
-        else if (act.type === "to_upper_case") { if (seenCheck) { setReason("pipe_order"); return null; } base.to_upper = true; }
-        else if (act.type === "regex" && act.requirement instanceof RegExp && !act.requirement.flags) { base.regex = act.requirement.source; seenCheck = true; }
-        else { setReason(String(act.type || "pipe")); return null; }
-      }
-      return base;
-    }
-    if (base.kind === "number") {
-      for (let i = 1; i < s.pipe.length; i++) {
-        const act = s.pipe[i];
-        if (!act || typeof act !== "object") { setReason("pipe"); return null; }
-        if (act.type === "integer") base.int = true;
-        else if (act.type === "finite") { /* already enforced by Number.isFinite */ }
-        else if (act.type === "min_value") base.min = base.min == null ? act.requirement : Math.max(base.min, act.requirement);
-        else if (act.type === "max_value") base.max = base.max == null ? act.requirement : Math.min(base.max, act.requirement);
-        else { setReason(String(act.type || "pipe")); return null; }
-      }
-      return base;
-    }
-    setReason("pipe");
-    return null;
+    return __ak_apply_valibot_trailing(base, s.pipe.slice(1), seen, ctx);
   }
   switch (s.type) {
     case "lazy": {
@@ -429,17 +658,24 @@ function __ak_inspect_valibot(s, seen, ctx, skipFallback) {
       seen.set(s, entry);
       let target;
       try { target = s.getter(); } catch (_) { seen.delete(s); setReason("lazy"); return null; }
-      const body = __ak_inspect_valibot(target, seen, ctx);
+      const body = __ak_inspect_valibot(target, seen, ctx, false);
       seen.delete(s);
       if (!body) { setReason("lazy"); return null; }
       return entry.used ? { kind: "rec", id, body } : body;
     }
-    case "string": return { kind: "string" };
-    case "number": return { kind: "number" };
-    case "boolean": return { kind: "boolean" };
+    case "string": return { kind: "string", coerce: false, steps: [] };
+    case "number": return { kind: "number", coerce: false, int: false, finite: false, min: null, min_exclusive: false, max: null, max_exclusive: false, multiple_of: null };
+    case "boolean": return { kind: "boolean", coerce: false };
+    case "date": return { kind: "date", coerce: false, min_ms: null, max_ms: null };
     case "null": return { kind: "null" };
+    case "undefined": return { kind: "undefined" };
+    case "never": return { kind: "never" };
     case "any":
     case "unknown": return { kind: "any" };
+    case "custom": {
+      if (typeof s.check !== "function") { setReason("custom"); return null; }
+      return { kind: "custom_check", inner: { kind: "any" }, predicate_js: Function.prototype.toString.call(s.check) };
+    }
     case "literal":
       if (typeof s.literal === "string" || typeof s.literal === "number" || typeof s.literal === "boolean" || s.literal === null) {
         return { kind: "literal", value: s.literal };
@@ -454,7 +690,7 @@ function __ak_inspect_valibot(s, seen, ctx, skipFallback) {
       return null;
     case "optional":
     case "exact_optional": {
-      const inner = __ak_inspect_valibot(s.wrapped, seen, ctx);
+      const inner = __ak_inspect_valibot(s.wrapped, seen, ctx, false);
       if (!inner) return null;
       if (Object.prototype.hasOwnProperty.call(s, "default") && s.default !== undefined) {
         if (s.type === "exact_optional") { setReason("exact_optional_default"); return null; }
@@ -472,51 +708,102 @@ function __ak_inspect_valibot(s, seen, ctx, skipFallback) {
       return s.type === "exact_optional" ? { kind: "exact_optional", inner } : { kind: "optional", inner };
     }
     case "nullable": {
-      if (s.default !== undefined) { setReason("nullable_default"); return null; }
-      const inner = __ak_inspect_valibot(s.wrapped, seen, ctx);
+      if (Object.prototype.hasOwnProperty.call(s, "default") && s.default !== undefined) { setReason("nullable_default"); return null; }
+      const inner = __ak_inspect_valibot(s.wrapped, seen, ctx, false);
       return inner ? { kind: "nullable", inner } : null;
     }
-    case "array": {
-      const el = __ak_inspect_valibot(s.item, seen, ctx);
-      return el ? { kind: "array", element: el } : null;
+    case "nullish": {
+      if (Object.prototype.hasOwnProperty.call(s, "default") && s.default !== undefined) { setReason("nullish_default"); return null; }
+      const inner = __ak_inspect_valibot(s.wrapped, seen, ctx, false);
+      return inner ? { kind: "optional", inner: { kind: "nullable", inner } } : null;
     }
-    case "tuple": {
+    case "array": {
+      const el = __ak_inspect_valibot(s.item, seen, ctx, false);
+      return el ? { kind: "array", element: el, min: null, max: null, exact_len: null } : null;
+    }
+    case "tuple":
+    case "tuple_with_rest": {
       const items = [];
       for (const it of (s.items || [])) {
-        const sub = __ak_inspect_valibot(it, seen, ctx);
+        const sub = __ak_inspect_valibot(it, seen, ctx, false);
         if (!sub) return null;
         items.push(sub);
       }
-      return { kind: "tuple", items };
+      let rest = null;
+      if (s.rest) {
+        rest = __ak_inspect_valibot(s.rest, seen, ctx, false);
+        if (!rest) return null;
+      }
+      return { kind: "tuple", items, rest };
     }
     case "object":
-    case "strict_object": {
+    case "strict_object":
+    case "loose_object":
+    case "object_with_rest": {
       if (!s.entries || typeof s.entries !== "object") { setReason("object"); return null; }
       const fields = [];
       for (const k of Object.keys(s.entries)) {
-        const sub = __ak_inspect_valibot(s.entries[k], seen, ctx);
+        const sub = __ak_inspect_valibot(s.entries[k], seen, ctx, false);
         if (!sub) return null;
         fields.push({ key: k, schema: sub });
       }
-      return { kind: "object", fields, strict: s.type === "strict_object" };
+      const mode = s.type === "strict_object" ? "strict" : (s.type === "loose_object" ? "passthrough" : "strip");
+      let catchall = null;
+      if (s.type === "object_with_rest" && s.rest) {
+        catchall = __ak_inspect_valibot(s.rest, seen, ctx, false);
+        if (!catchall) return null;
+      }
+      return { kind: "object", fields, strict: mode === "strict", mode, catchall };
     }
     case "record": {
-      const kIr = s.key ? __ak_inspect_valibot(s.key, seen, ctx) : { kind: "string" };
-      if (!kIr || kIr.kind !== "string" || kIr.min != null || kIr.max != null || kIr.email || kIr.url || kIr.uuid || kIr.regex) {
-        setReason("record_key");
-        return null;
+      let keyIr = null;
+      if (s.key) {
+        const k = __ak_inspect_valibot(s.key, seen, ctx, false);
+        if (!k) return null;
+        if (k.kind === "string" && !k.coerce && (!k.steps || k.steps.length === 0)) {
+          keyIr = null;
+        } else if (k.kind === "string" || k.kind === "enum") {
+          keyIr = k;
+        } else {
+          setReason("record_key");
+          return null;
+        }
       }
-      const vIr = __ak_inspect_valibot(s.value, seen, ctx);
-      return vIr ? { kind: "record", value: vIr } : null;
+      const vIr = __ak_inspect_valibot(s.value, seen, ctx, false);
+      return vIr ? { kind: "record", value: vIr, key: keyIr } : null;
     }
     case "union": {
       const opts = [];
       for (const o of (s.options || [])) {
-        const sub = __ak_inspect_valibot(o, seen, ctx);
+        const sub = __ak_inspect_valibot(o, seen, ctx, false);
         if (!sub) return null;
         opts.push(sub);
       }
-      return opts.length ? { kind: "union", options: opts } : null;
+      return opts.length ? { kind: "union", options: opts, discriminator: null } : null;
+    }
+    case "variant": {
+      if (typeof s.key !== "string") { setReason("variant"); return null; }
+      const flat = [];
+      if (!__ak_collect_variant_opts(s.options, s.key, flat)) { setReason("variant"); return null; }
+      const opts = [];
+      for (const o of flat) {
+        const sub = __ak_inspect_valibot(o, seen, ctx, false);
+        if (!sub) return null;
+        opts.push(sub);
+      }
+      return opts.length ? { kind: "union", options: opts, discriminator: s.key } : null;
+    }
+    case "intersect": {
+      const list = s.options || [];
+      if (!list.length) { setReason("intersect"); return null; }
+      let acc = __ak_inspect_valibot(list[0], seen, ctx, false);
+      if (!acc) return null;
+      for (let i = 1; i < list.length; i++) {
+        const right = __ak_inspect_valibot(list[i], seen, ctx, false);
+        if (!right) return null;
+        acc = { kind: "intersection", left: acc, right, allow_peer_keys: false };
+      }
+      return acc;
     }
     default:
       setReason(String(s.type || "unsupported"));
@@ -533,7 +820,7 @@ function __ak_inspect_any(s) {
   }
   if (__ak_is_valibot_obj(s)) {
     const ctx = { reason: null };
-    const v = __ak_inspect_valibot(s, new Map(), ctx);
+    const v = __ak_inspect_valibot(s, new Map(), ctx, false);
     if (v) return { vendor: "valibot", ir: v };
     return { vendor: "valibot", fallback: ctx.reason || "unsupported" };
   }
@@ -557,6 +844,7 @@ struct FallbackSchema {
 struct QuickJsInspection {
     compiled: FxHashMap<String, InspectedSchema>,
     fallbacks: FxHashMap<String, FallbackSchema>,
+    json_schemas: FxHashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -564,6 +852,8 @@ enum CompileSiteKind {
     InlineValidator,
     ZodCompile,
     AlloykitCompile,
+    AlloykitCompileJson,
+    AlloykitCompileStringify,
 }
 
 struct InlineTarget {
@@ -582,6 +872,12 @@ struct CompileSite {
     kind: CompileSiteKind,
 }
 
+struct JsonSchemaSite {
+    call_start: usize,
+    call_end: usize,
+    refs: Vec<String>,
+}
+
 impl BundleAdapter for SchemaAdapter {
     fn name(&self) -> &'static str {
         "schema"
@@ -593,6 +889,10 @@ impl BundleAdapter for SchemaAdapter {
             || ctx.source.contains(".safeParseAsync(")
             || ctx.source.contains(".parseAsync(")
             || ctx.source.contains(".compile(")
+            || ctx.source.contains("toJSONSchema")
+            || ctx.source.contains("jsonSchema")
+            || ctx.source.contains("compileJson")
+            || ctx.source.contains("compileStringify")
             || ctx.source.contains("addValidatedData")
             || ctx.source.contains("~run")
             || ctx.source.contains("~standard")
@@ -610,9 +910,11 @@ impl BundleAdapter for SchemaAdapter {
         let mut hono_wrapper_fns: FxHashSet<String> = FxHashSet::default();
         let mut zod_compile_fns: FxHashSet<String> = FxHashSet::default();
         let mut alloykit_compile_fns: FxHashSet<String> = FxHashSet::default();
+        let mut alloykit_compile_json_fns: FxHashSet<String> = FxHashSet::default();
+        let mut alloykit_compile_stringify_fns: FxHashSet<String> = FxHashSet::default();
         let mut zod_namespaces: FxHashSet<String> = FxHashSet::default();
 
-        // First pass: detect hono/validator + @hono/*-validator + valibot safeParse/parse + Zod z.compile helpers
+        // First pass: detect hono/validator + @hono/*-validator + valibot safeParse/parse + Zod/AlloyKit helpers
         for stmt in &ctx.program.body {
             let s_span = stmt.span();
             let s_text = &ctx.source[s_span.start as usize..s_span.end as usize];
@@ -622,9 +924,18 @@ impl BundleAdapter for SchemaAdapter {
             if s_text.contains(".addValidatedData(") && s_text.contains("instanceof Response") {
                 collect_top_level_decl_names(stmt, &mut hono_validator_fns);
             }
-            // Structural fingerprint of @alloykit/schema runtime compile(schema) helper
+            // Structural fingerprints of @alloykit/schema runtime macro helpers
             if s_text.contains("compile() fallback requires a Zod, Valibot, ArkType, Yup, or Standard Schema v1 object") {
                 collect_top_level_decl_names(stmt, &mut alloykit_compile_fns);
+            }
+            if s_text.contains("createJsonParser(") && s_text.len() < 400 {
+                collect_top_level_decl_names(stmt, &mut alloykit_compile_json_fns);
+            }
+            if s_text.contains("JSON.stringify(")
+                && (s_text.contains("compileStringify")
+                    || (!alloykit_compile_fns.is_empty() && s_text.len() < 120))
+            {
+                collect_top_level_decl_names(stmt, &mut alloykit_compile_stringify_fns);
             }
             if let Some(p) = pkg {
                 if matches!(
@@ -640,7 +951,7 @@ impl BundleAdapter for SchemaAdapter {
                     if s_text.contains("new Function") {
                         collect_top_level_decl_names(stmt, &mut zod_compile_fns);
                     }
-                    if s_text.contains("compile") || s_text.contains("ZodObject") || s_text.contains("__export") {
+                    if s_text.contains("compile") || s_text.contains("ZodObject") || s_text.contains("__export") || s_text.contains("toJSONSchema") {
                         collect_top_level_decl_names(stmt, &mut zod_namespaces);
                     }
                 }
@@ -651,7 +962,9 @@ impl BundleAdapter for SchemaAdapter {
                 {
                     collect_top_level_decl_names(stmt, &mut zod_compile_fns);
                 }
-                if s_text.contains("compile") && (s_text.contains("new Function") || s_text.contains("ZodObject")) {
+                if (s_text.contains("compile") || s_text.contains("toJSONSchema"))
+                    && (s_text.contains("new Function") || s_text.contains("ZodObject") || s_text.contains("$Zod"))
+                {
                     collect_top_level_decl_names(stmt, &mut zod_namespaces);
                 }
             }
@@ -706,10 +1019,22 @@ impl BundleAdapter for SchemaAdapter {
             }
         }
 
+        // Detect verified Zod namespaces & direct factories BEFORE scanning call sites
+        // so esbuild namespace objects (`external_exports.toJSONSchema(...)`, `external_exports.compile(...)`)
+        // are recognized reliably.
+        let static_env = static_zod::StaticZodEnv::detect(
+            ctx.program,
+            ctx.source,
+            &zod_namespaces,
+            ctx.provenance,
+        );
+        zod_namespaces.extend(static_env.namespaces.iter().cloned());
+
         // 2. Scan AST for:
-        //    - schemaVar.safeParse/parse/safeParseAsync/parseAsync(...)
+        //    - schemaVar.safeParse/parse/safeParseAsync/parseAsync(...), schemaVar["~standard"]
         //    - zValidator("json", schemaVar) or zValidator("json", <inline schema expr>)
-        //    - z.compile(schemaVar | <inline expr>, opts?)
+        //    - z.compile(schemaVar | <inline expr>, opts?) / compile / compileJson / compileStringify
+        //    - z.toJSONSchema(S, opts?) / S["~standard"].jsonSchema.input/output(opts)
         //    - valibot safeParse(schemaVar, val) / parse(schemaVar, val)
         let mut scanner = SchemaCallScanner {
             decl_inits: &decl_inits,
@@ -717,16 +1042,20 @@ impl BundleAdapter for SchemaAdapter {
             valibot_call_fns: &valibot_call_fns,
             zod_compile_fns: &zod_compile_fns,
             alloykit_compile_fns: &alloykit_compile_fns,
+            alloykit_compile_json_fns: &alloykit_compile_json_fns,
+            alloykit_compile_stringify_fns: &alloykit_compile_stringify_fns,
             zod_namespaces: &zod_namespaces,
             candidates: FxHashSet::default(),
             inline_exprs: Vec::new(),
             compile_sites: Vec::new(),
+            json_schema_sites: Vec::new(),
         };
         scanner.visit_program(ctx.program);
 
         if scanner.candidates.is_empty()
             && scanner.inline_exprs.is_empty()
             && scanner.compile_sites.is_empty()
+            && scanner.json_schema_sites.is_empty()
         {
             return AdapterResult::default();
         }
@@ -775,12 +1104,6 @@ impl BundleAdapter for SchemaAdapter {
         //     `z.string().email()` / etc. schemas directly from the Oxc AST with ZERO QuickJS startup!
         //     Only unresolved targets fall back to the QuickJS sandbox.
         let mut inspected_map: FxHashMap<String, InspectedSchema> = FxHashMap::default();
-        let static_env = static_zod::StaticZodEnv::detect(
-            ctx.program,
-            ctx.source,
-            &zod_namespaces,
-            ctx.provenance,
-        );
         if !static_env.is_empty() {
             // Collect initializer AST expressions by var name
             let mut decl_exprs: FxHashMap<&str, &Expression<'_>> = FxHashMap::default();
@@ -906,8 +1229,20 @@ impl BundleAdapter for SchemaAdapter {
             }
         }
 
+        let mut json_schema_evals: Vec<(String, String)> = Vec::new();
+        for (i, site) in scanner.json_schema_sites.iter().enumerate() {
+            for r in &site.refs {
+                if decl_inits.contains_key(r) {
+                    fallback_roots.push(r.clone());
+                }
+            }
+            let tmp = format!("__ak_js_{i}");
+            json_schema_evals.push((tmp, ctx.source[site.call_start..site.call_end].to_string()));
+        }
+
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
-        if !fallback_targets.is_empty() {
+        let mut folded_json_schemas: FxHashMap<String, String> = FxHashMap::default();
+        if !fallback_targets.is_empty() || !json_schema_evals.is_empty() {
             fallback_roots.sort();
             fallback_roots.dedup();
             let slice_js = slice_in_bundle_vars(ctx.program, ctx.source, &fallback_roots);
@@ -915,13 +1250,16 @@ impl BundleAdapter for SchemaAdapter {
             for (tmp, expr_src) in &fallback_extras {
                 full_slice.push_str(&format!("const {tmp} = ({expr_src});\n"));
             }
-            match eval_schemas_in_quickjs(&full_slice, &fallback_targets) {
+            match eval_schemas_in_quickjs(&full_slice, &fallback_targets, &json_schema_evals) {
                 Ok(qjs_res) => {
                     for (k, v) in qjs_res.compiled {
                         inspected_map.entry(k).or_insert(v);
                     }
                     for (k, fb) in qjs_res.fallbacks {
                         fallback_reasons.entry(k).or_insert(fb);
+                    }
+                    for (k, js) in qjs_res.json_schemas {
+                        folded_json_schemas.insert(k, js);
                     }
                 }
                 Err(err) => {
@@ -958,7 +1296,20 @@ impl BundleAdapter for SchemaAdapter {
             ));
         }
 
-        if inspected_map.is_empty() {
+        for (i, site) in scanner.json_schema_sites.iter().enumerate() {
+            let tmp = format!("__ak_js_{i}");
+            if !folded_json_schemas.contains_key(&tmp) {
+                fallback_vendors.insert("zod".to_string());
+                diagnostics.push(Diagnostic::fallback(
+                    "schema",
+                    "schema.json_schema.fallback",
+                    "toJSONSchema() call could not be folded statically; retained runtime call",
+                    Some((site.call_start, site.call_end)),
+                ));
+            }
+        }
+
+        if inspected_map.is_empty() && folded_json_schemas.is_empty() {
             return AdapterResult {
                 diagnostics,
                 ..AdapterResult::default()
@@ -985,11 +1336,16 @@ impl BundleAdapter for SchemaAdapter {
                 }
             }
         }
-        let compiled_inline_spans: Vec<(usize, usize)> = inline_targets
+        let mut compiled_inline_spans: Vec<(usize, usize)> = inline_targets
             .iter()
             .filter(|t| inspected_map.contains_key(&t.tmp))
             .map(|t| (t.start, t.end))
             .collect();
+        for (i, site) in scanner.json_schema_sites.iter().enumerate() {
+            if folded_json_schemas.contains_key(&format!("__ak_js_{i}")) {
+                compiled_inline_spans.push((site.call_start, site.call_end));
+            }
+        }
 
         loop {
             let mut skip_spans: Vec<(usize, usize)> = compiled_inline_spans.clone();
@@ -1078,6 +1434,14 @@ impl BundleAdapter for SchemaAdapter {
                     compiled_vendors.insert(insp.vendor.clone());
                     emit_alloykit_compiled_parser(&insp.ir, &prefix, &insp.vendor)
                 }
+                CompileSiteKind::AlloykitCompileJson => {
+                    compiled_vendors.insert(insp.vendor.clone());
+                    emit_json_parser(&insp.ir, &prefix)
+                }
+                CompileSiteKind::AlloykitCompileStringify => {
+                    compiled_vendors.insert(insp.vendor.clone());
+                    emit_stringify(&insp.ir, &prefix)
+                }
                 CompileSiteKind::ZodCompile => {
                     compiled_vendors.insert("zod".to_string());
                     // Zod v4 z.compile(S) returns a schema object ({ parse, safeParse, ... })!
@@ -1099,6 +1463,26 @@ impl BundleAdapter for SchemaAdapter {
                 "schema.compiled",
                 format!("Compiled {} inline/compile site AOT", insp.vendor),
                 Some((target.start, target.end)),
+            ));
+            compiled_sites += 1;
+        }
+
+        for (i, site) in scanner.json_schema_sites.iter().enumerate() {
+            let tmp = format!("__ak_js_{i}");
+            let Some(json_str) = folded_json_schemas.get(&tmp) else {
+                continue;
+            };
+            compiled_vendors.insert("zod".to_string());
+            edits.push(TextEdit::new(
+                site.call_start,
+                site.call_end,
+                emit_json_schema_expr(json_str),
+            ));
+            diagnostics.push(Diagnostic::compiled(
+                "schema",
+                "schema.json_schema.folded",
+                "Folded static JSON Schema expression AOT",
+                Some((site.call_start, site.call_end)),
             ));
             compiled_sites += 1;
         }
@@ -1200,10 +1584,13 @@ struct SchemaCallScanner<'a> {
     valibot_call_fns: &'a FxHashSet<String>,
     zod_compile_fns: &'a FxHashSet<String>,
     alloykit_compile_fns: &'a FxHashSet<String>,
+    alloykit_compile_json_fns: &'a FxHashSet<String>,
+    alloykit_compile_stringify_fns: &'a FxHashSet<String>,
     zod_namespaces: &'a FxHashSet<String>,
     candidates: FxHashSet<String>,
     inline_exprs: Vec<(usize, usize, Vec<String>)>,
     compile_sites: Vec<CompileSite>,
+    json_schema_sites: Vec<JsonSchemaSite>,
 }
 
 impl<'a> Visit<'a> for SchemaCallScanner<'_> {
@@ -1248,6 +1635,47 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
                     }
                 }
             }
+            // Static JSON Schema folding: `z.toJSONSchema(S, opts?)` or `S["~standard"].jsonSchema.input/output(opts)`
+            let is_to_json_schema = prop == "toJSONSchema"
+                && !call.arguments.is_empty()
+                && call.arguments.len() <= 2
+                && matches!(
+                    unwrap_parens(&me.object),
+                    Expression::Identifier(obj_id) if self.zod_namespaces.contains(obj_id.name.as_str())
+                );
+            let is_std_json_schema = matches!(prop, "input" | "output")
+                && call.arguments.len() <= 1
+                && matches!(
+                    unwrap_parens(&me.object),
+                    Expression::StaticMemberExpression(inner_me)
+                        if inner_me.property.name.as_str() == "jsonSchema"
+                        && matches!(
+                            unwrap_parens(&inner_me.object),
+                            Expression::ComputedMemberExpression(cme)
+                                if matches!(
+                                    unwrap_parens(&cme.expression),
+                                    Expression::StringLiteral(s) if s.value.as_str() == Some("~standard")
+                                )
+                        )
+                );
+            if is_to_json_schema || is_std_json_schema {
+                let mut rc = RefCollector {
+                    refs: FxHashSet::default(),
+                };
+                rc.visit_call_expression(call);
+                // Only fold if every free identifier inside the call expression is a top-level decl
+                // (prevents folding dynamic parameters like `z.toJSONSchema(S, { target })`!)
+                let all_top_level = rc.refs.iter().all(|r| self.decl_inits.contains_key(r));
+                if all_top_level {
+                    let cs = call.span();
+                    self.json_schema_sites.push(JsonSchemaSite {
+                        call_start: cs.start as usize,
+                        call_end: cs.end as usize,
+                        refs: rc.refs.into_iter().collect(),
+                    });
+                    return;
+                }
+            }
             // Handle Standard Schema RPC builder hooks: `.input(Schema)` / `.output(Schema)`
             if matches!(prop, "input" | "output") && call.arguments.len() == 1 {
                 if let Some(arg0) = call.arguments[0].as_expression() {
@@ -1283,7 +1711,7 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
             }
         }
 
-        // 2. Direct call: zValidator("json", schema) / sValidator / vValidator / compile(S) / safeParse(S, x)
+        // 2. Direct call: zValidator("json", schema) / sValidator / vValidator / compile(S) / compileJson(S) / compileStringify(S) / safeParse(S, x)
         if let Expression::Identifier(fn_id) = callee {
             let fn_name = fn_id.name.as_str();
             if self.hono_wrapper_fns.contains(fn_name)
@@ -1338,6 +1766,42 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
                         arg_end: aspan.end as usize,
                         refs: rc.refs.into_iter().collect(),
                         kind: CompileSiteKind::AlloykitCompile,
+                    });
+                }
+            } else if self.alloykit_compile_json_fns.contains(fn_name) && call.arguments.len() == 1 {
+                if let Some(arg0) = call.arguments[0].as_expression() {
+                    let mut rc = RefCollector {
+                        refs: FxHashSet::default(),
+                    };
+                    rc.visit_expression(arg0);
+                    let cs = call.span();
+                    let aspan = arg0.span();
+                    self.compile_sites.push(CompileSite {
+                        call_start: cs.start as usize,
+                        call_end: cs.end as usize,
+                        arg_start: aspan.start as usize,
+                        arg_end: aspan.end as usize,
+                        refs: rc.refs.into_iter().collect(),
+                        kind: CompileSiteKind::AlloykitCompileJson,
+                    });
+                }
+            } else if self.alloykit_compile_stringify_fns.contains(fn_name)
+                && call.arguments.len() == 1
+            {
+                if let Some(arg0) = call.arguments[0].as_expression() {
+                    let mut rc = RefCollector {
+                        refs: FxHashSet::default(),
+                    };
+                    rc.visit_expression(arg0);
+                    let cs = call.span();
+                    let aspan = arg0.span();
+                    self.compile_sites.push(CompileSite {
+                        call_start: cs.start as usize,
+                        call_end: cs.end as usize,
+                        arg_start: aspan.start as usize,
+                        arg_end: aspan.end as usize,
+                        refs: rc.refs.into_iter().collect(),
+                        kind: CompileSiteKind::AlloykitCompileStringify,
                     });
                 }
             } else if self.zod_compile_fns.contains(fn_name)
@@ -1907,12 +2371,13 @@ thread_local! {
 
 /// Execute the sliced bundle JS inside a pooled sandboxed QuickJS runtime (64 MB RAM cap,
 /// 1500 ms CPU cap, pre-evaluated inspector, isolated `globalThis`) and extract canonical
-/// `SchemaIr` + vendor (or structured fallback reason) for each target variable.
+/// `SchemaIr` + vendor (or structured fallback reason) + static JSON Schemas.
 fn eval_schemas_in_quickjs(
     slice_js: &str,
     target_vars: &[String],
+    json_schema_evals: &[(String, String)],
 ) -> Result<QuickJsInspection, SchemaEvalError> {
-    let entries: Vec<String> = target_vars
+    let mut entries: Vec<String> = target_vars
         .iter()
         .map(|v| {
             let quoted = serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string());
@@ -1922,8 +2387,15 @@ fn eval_schemas_in_quickjs(
         })
         .collect();
 
+    for (tmp, expr_src) in json_schema_evals {
+        let quoted = serde_json::to_string(tmp).unwrap_or_else(|_| "\"\"".to_string());
+        entries.push(format!(
+            "try {{ const __js = ({expr_src}); if (__js && typeof __js === \"object\" && !Array.isArray(__js)) {{ const __s = JSON.stringify(__js); if (typeof __s === \"string\") __jsOut[{quoted}] = __s; }} }} catch (_) {{}}"
+        ));
+    }
+
     let script = format!(
-        "(() => {{\ntry {{\n{slice_js}\nconst __out = {{}};\n{}\nreturn JSON.stringify(__out);\n}} finally {{\n__ak_reset_globals();\n}}\n}})()",
+        "(() => {{\ntry {{\n{slice_js}\nconst __out = {{}}; const __jsOut = {{}};\n{}\nreturn JSON.stringify({{ schemas: __out, jsonSchemas: __jsOut }});\n}} finally {{\n__ak_reset_globals();\n}}\n}})()",
         entries.join("\n")
     );
 
@@ -1940,30 +2412,52 @@ fn eval_schemas_in_quickjs(
         res
     })?;
 
-    let raw_map: FxHashMap<String, serde_json::Value> = serde_json::from_str(&json_str)?;
+    let root_val: serde_json::Value = serde_json::from_str(&json_str)?;
     let mut compiled: FxHashMap<String, InspectedSchema> = FxHashMap::default();
     let mut fallbacks: FxHashMap<String, FallbackSchema> = FxHashMap::default();
-    for (k, v) in raw_map {
-        let Some(vendor) = v.get("vendor").and_then(|x| x.as_str()).map(str::to_string) else {
-            continue;
-        };
-        if let Some(ir_val) = v.get("ir") {
-            if let Ok(ir) = serde_json::from_value::<SchemaIr>(ir_val.clone()) {
-                compiled.insert(k, InspectedSchema { vendor, ir });
+    let mut json_schemas: FxHashMap<String, String> = FxHashMap::default();
+
+    if let Some(schemas_obj) = root_val.get("schemas").and_then(|v| v.as_object()) {
+        for (k, v) in schemas_obj {
+            let Some(vendor) = v.get("vendor").and_then(|x| x.as_str()).map(str::to_string) else {
+                continue;
+            };
+            if let Some(ir_val) = v.get("ir") {
+                if let Ok(mut ir) = serde_json::from_value::<SchemaIr>(ir_val.clone()) {
+                    if ir.verify_closed_fns() {
+                        compiled.insert(k.clone(), InspectedSchema { vendor, ir });
+                    } else {
+                        fallbacks.insert(
+                            k.clone(),
+                            FallbackSchema {
+                                vendor,
+                                reason: "closure".to_string(),
+                            },
+                        );
+                    }
+                }
+            } else if let Some(reason) = v.get("fallback").and_then(|x| x.as_str()) {
+                fallbacks.insert(
+                    k.clone(),
+                    FallbackSchema {
+                        vendor,
+                        reason: reason.to_string(),
+                    },
+                );
             }
-        } else if let Some(reason) = v.get("fallback").and_then(|x| x.as_str()) {
-            fallbacks.insert(
-                k,
-                FallbackSchema {
-                    vendor,
-                    reason: reason.to_string(),
-                },
-            );
+        }
+    }
+    if let Some(js_obj) = root_val.get("jsonSchemas").and_then(|v| v.as_object()) {
+        for (k, v) in js_obj {
+            if let Some(s) = v.as_str() {
+                json_schemas.insert(k.clone(), s.to_string());
+            }
         }
     }
     Ok(QuickJsInspection {
         compiled,
         fallbacks,
+        json_schemas,
     })
 }
 
@@ -2039,20 +2533,12 @@ export function f(x) { return [StaticUser.safeParse(x), DynamicUser.safeParse(x)
             fields: vec![crate::ir::ObjectFieldIr {
                 key: "a".to_string(),
                 schema: SchemaIr::ExactOptional {
-                    inner: Box::new(SchemaIr::String {
-                        min: None,
-                        max: None,
-                        email: false,
-                        url: false,
-                        uuid: false,
-                        trim: false,
-                        to_lower: false,
-                        to_upper: false,
-                        regex: None,
-                    }),
+                    inner: Box::new(SchemaIr::plain_string()),
                 },
             }],
             strict: false,
+            mode: crate::ir::ObjectMode::Strip,
+            catchall: None,
         };
         let obj_parser = emit_zod_parser(&obj_ir, "__t0");
         let res = eval_js_json(&format!(
@@ -2072,17 +2558,7 @@ export function f(x) { return [StaticUser.safeParse(x), DynamicUser.safeParse(x)
         assert_eq!(res["wrongType"], false);
 
         let single_ir = SchemaIr::ExactOptional {
-            inner: Box::new(SchemaIr::String {
-                min: None,
-                max: None,
-                email: false,
-                url: false,
-                uuid: false,
-                trim: false,
-                to_lower: false,
-                to_upper: false,
-                regex: None,
-            }),
+            inner: Box::new(SchemaIr::plain_string()),
         };
         let single_parser = emit_zod_parser(&single_ir, "__t1");
         let single_res = eval_js_json(&format!(
@@ -2130,13 +2606,11 @@ export function run(x) { return v.parse(S, x); }
         let ir = SchemaIr::Object {
             fields: vec![crate::ir::ObjectFieldIr {
                 key: "a".to_string(),
-                schema: SchemaIr::Number {
-                    int: false,
-                    min: None,
-                    max: None,
-                },
+                schema: SchemaIr::plain_number(),
             }],
             strict: false,
+            mode: crate::ir::ObjectMode::Strip,
+            catchall: None,
         };
         let zod_p = emit_zod_parser(&ir, "__s0");
         let val_p = emit_valibot_parser(&ir, "__s1");
@@ -2165,32 +2639,31 @@ export function run(x) { return v.parse(S, x); }
 
     #[test]
     fn recursive_lazy_compiles_with_real_error_stack_and_unsupported_lazy_never_strips_zod() {
+        let mut name_str = SchemaIr::plain_string();
+        if let SchemaIr::String { ref mut steps, .. } = name_str {
+            steps.push(crate::ir::StringStep::Min { n: 1 });
+        }
         let rec_ir = SchemaIr::Rec {
             id: 0,
             body: Box::new(SchemaIr::Object {
                 fields: vec![
                     crate::ir::ObjectFieldIr {
                         key: "name".to_string(),
-                        schema: SchemaIr::String {
-                            min: Some(1),
-                            max: None,
-                            email: false,
-                            url: false,
-                            uuid: false,
-                            trim: false,
-                            to_lower: false,
-                            to_upper: false,
-                            regex: None,
-                        },
+                        schema: name_str,
                     },
                     crate::ir::ObjectFieldIr {
                         key: "children".to_string(),
                         schema: SchemaIr::Array {
                             element: Box::new(SchemaIr::RecRef { id: 0 }),
+                            min: None,
+                            max: None,
+                            exact_len: None,
                         },
                     },
                 ],
                 strict: true,
+                mode: crate::ir::ObjectMode::Strict,
+                catchall: None,
             }),
         };
         let parser = emit_zod_parser(&rec_ir, "__rec0");
@@ -2246,7 +2719,7 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
             globalThis.__leaked_marker = "polluted";
             const S1 = { kind: "schema", type: "string" };
         "#;
-        let r1 = eval_schemas_in_quickjs(slice1, &["S1".to_string()]).expect("first eval");
+        let r1 = eval_schemas_in_quickjs(slice1, &["S1".to_string()], &[]).expect("first eval");
         assert!(r1.compiled.contains_key("S1"));
 
         let slice2 = r#"
@@ -2254,7 +2727,7 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
                 ? { kind: "schema", type: "number" }
                 : { kind: "schema", type: "boolean" };
         "#;
-        let r2 = eval_schemas_in_quickjs(slice2, &["S2".to_string()]).expect("second eval");
+        let r2 = eval_schemas_in_quickjs(slice2, &["S2".to_string()], &[]).expect("second eval");
         assert!(matches!(
             r2.compiled.get("S2").map(|s| &s.ir),
             Some(SchemaIr::Number { .. })
@@ -2263,10 +2736,161 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
 
     #[test]
     fn quickjs_eval_failure_returns_typed_schema_eval_error() {
-        let err = eval_schemas_in_quickjs("const broken = ;", &["broken".to_string()])
+        let err = eval_schemas_in_quickjs("const broken = ;", &["broken".to_string()], &[])
             .expect_err("invalid JS slice must return SchemaEvalError::Eval");
         assert!(matches!(err, SchemaEvalError::Eval(_)));
         assert!(std::error::Error::source(&err).is_some());
         assert!(err.to_string().contains("quickjs eval failed"));
+    }
+
+    #[test]
+    fn closed_fn_verifier_accepts_pure_and_rejects_free_vars_and_forbidden_syntax() {
+        assert!(closed_fn::verify_closed_pure_fn("(x) => typeof x === \"number\" && Number.isFinite(x)").is_some());
+        assert!(closed_fn::verify_closed_pure_fn("({ a, b }) => a <= b && Math.abs(a - b) < 10").is_some());
+        assert!(closed_fn::verify_closed_pure_fn("function(v) { const n = Number(v); return n > 0; }").is_some());
+        // Rejects free variables, this, eval, Function, async, generators
+        assert!(closed_fn::verify_closed_pure_fn("(x) => ALLOWED.has(x)").is_none());
+        assert!(closed_fn::verify_closed_pure_fn("(x) => this.check(x)").is_none());
+        assert!(closed_fn::verify_closed_pure_fn("(x) => eval(x)").is_none());
+        assert!(closed_fn::verify_closed_pure_fn("async (x) => x").is_none());
+        assert!(closed_fn::verify_closed_pure_fn("function*(x) { yield x; }").is_none());
+    }
+
+    #[test]
+    fn discriminated_union_emits_o1_switch_and_intersection_merges_strict_peer_keys() {
+        let union_ir = SchemaIr::Union {
+            discriminator: Some("kind".to_string()),
+            options: vec![
+                SchemaIr::Object {
+                    fields: vec![
+                        crate::ir::ObjectFieldIr {
+                            key: "kind".to_string(),
+                            schema: SchemaIr::Literal {
+                                value: serde_json::json!("click"),
+                            },
+                        },
+                        crate::ir::ObjectFieldIr {
+                            key: "x".to_string(),
+                            schema: SchemaIr::plain_number(),
+                        },
+                    ],
+                    strict: true,
+                    mode: crate::ir::ObjectMode::Strict,
+                    catchall: None,
+                },
+                SchemaIr::Object {
+                    fields: vec![
+                        crate::ir::ObjectFieldIr {
+                            key: "kind".to_string(),
+                            schema: SchemaIr::Literal {
+                                value: serde_json::json!("text"),
+                            },
+                        },
+                        crate::ir::ObjectFieldIr {
+                            key: "msg".to_string(),
+                            schema: SchemaIr::plain_string(),
+                        },
+                    ],
+                    strict: true,
+                    mode: crate::ir::ObjectMode::Strict,
+                    catchall: None,
+                },
+            ],
+        };
+        let parser = emit_zod_parser(&union_ir, "__du");
+        assert!(parser.contains("switch(v.kind)"), "expected O(1) switch dispatch, got: {parser}");
+        let res = eval_js_json(&format!(
+            r#"(() => {{
+                const p = {parser};
+                return {{
+                    click: p.safeParse({{ kind: "click", x: 5 }}).success,
+                    text: p.safeParse({{ kind: "text", msg: "hi" }}).success,
+                    bad: p.safeParse({{ kind: "other" }}).success
+                }};
+            }})()"#
+        ));
+        assert_eq!(res["click"], true);
+        assert_eq!(res["text"], true);
+        assert_eq!(res["bad"], false);
+
+        // Zod strict + strict intersection allows merged peer keys { a, b } and rejects { a, b, c }
+        let inter_ir = SchemaIr::Intersection {
+            allow_peer_keys: true,
+            left: Box::new(SchemaIr::Object {
+                fields: vec![crate::ir::ObjectFieldIr {
+                    key: "a".to_string(),
+                    schema: SchemaIr::plain_string(),
+                }],
+                strict: true,
+                mode: crate::ir::ObjectMode::Strict,
+                catchall: None,
+            }),
+            right: Box::new(SchemaIr::Object {
+                fields: vec![crate::ir::ObjectFieldIr {
+                    key: "b".to_string(),
+                    schema: SchemaIr::plain_number(),
+                }],
+                strict: true,
+                mode: crate::ir::ObjectMode::Strict,
+                catchall: None,
+            }),
+        };
+        let ip = emit_zod_parser(&inter_ir, "__in");
+        let ires = eval_js_json(&format!(
+            r#"(() => {{
+                const p = {ip};
+                return {{
+                    ok: p.safeParse({{ a: "ok", b: 1 }}),
+                    extra: p.safeParse({{ a: "ok", b: 1, c: 2 }}).success
+                }};
+            }})()"#
+        ));
+        assert_eq!(ires["ok"]["success"], true);
+        assert_eq!(ires["ok"]["data"], serde_json::json!({ "a": "ok", "b": 1 }));
+        assert_eq!(ires["extra"], false);
+    }
+
+    #[test]
+    fn json_parser_stringify_and_json_schema_expr_emit_cleanly() {
+        let ir = SchemaIr::Object {
+            fields: vec![
+                crate::ir::ObjectFieldIr {
+                    key: "id".to_string(),
+                    schema: SchemaIr::plain_string(),
+                },
+                crate::ir::ObjectFieldIr {
+                    key: "n".to_string(),
+                    schema: SchemaIr::plain_number(),
+                },
+            ],
+            strict: false,
+            mode: crate::ir::ObjectMode::Strip,
+            catchall: None,
+        };
+        let jp = emit_json_parser(&ir, "__jp");
+        let sf = emit_stringify(&ir, "__sf");
+        let out = eval_js_json(&format!(
+            r#"(() => {{
+                const parseJson = {jp};
+                const stringify = {sf};
+                return {{
+                    ok: parseJson('{{"id":"a","n":7}}'),
+                    badJson: parseJson('{{broken'),
+                    badSchema: parseJson('{{"id":123,"n":7}}'),
+                    str: stringify({{ id: "a", n: 7 }})
+                }};
+            }})()"#
+        ));
+        assert_eq!(out["ok"], serde_json::json!({ "ok": true, "value": { "id": "a", "n": 7 } }));
+        assert_eq!(out["badJson"]["ok"], false);
+        assert_eq!(out["badJson"]["path"], "$");
+        assert_eq!(out["badSchema"]["ok"], false);
+        assert_eq!(out["badSchema"]["path"], "$.id");
+        assert_eq!(out["str"], r#"{"id":"a","n":7}"#);
+
+        // Small JSON Schema -> inline literal; Large (> 2KB) -> JSON.parse(...)
+        assert!(!emit_json_schema_expr(r#"{"type":"string"}"#).contains("JSON.parse"));
+        let big = format!(r#"{{"description":"{}"}}"#, "x".repeat(2500));
+        assert!(emit_json_schema_expr(&big).starts_with("JSON.parse("));
     }
 }

@@ -1,5 +1,5 @@
-use crate::ir::SchemaIr;
-use rustc_hash::FxHashMap;
+use crate::ir::{ObjectMode, SchemaIr, StringStep};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
@@ -32,14 +32,30 @@ fn prop_key(key: &str) -> String {
     }
 }
 
+struct RegexBinding {
+    var: String,
+    pattern: String,
+    flags: String,
+}
+
 #[derive(Default)]
 struct EmitState {
     counter: usize,
     uses_email: bool,
     uses_uuid: bool,
-    regexes: Vec<(String, String)>,
+    regexes: Vec<RegexBinding>,
+    hoisted_fns: Vec<(String, String)>,
     rec_fns: FxHashMap<usize, String>,
     decls: String,
+}
+
+struct EmitCtx<'a> {
+    prefix: &'a str,
+    err_sym: &'a str,
+    fail_fn: &'a str,
+    err_path: &'a str,
+    email_re_var: &'a str,
+    uuid_re_var: &'a str,
 }
 
 /// Emit a zero-eval, monomorphic, V8/JSC-optimized Zod-compatible parser object expression
@@ -61,7 +77,114 @@ pub fn emit_valibot_parser(ir: &SchemaIr, prefix: &str) -> String {
 /// Emit a zero-eval `@alloykit/schema` `CompiledParser` object for `compile(schema)` sites
 /// (`parse`, `safeParse` returning `{ ok, value } | { ok: false, path, message }`, `is`, `~standard`).
 pub fn emit_alloykit_compiled_parser(ir: &SchemaIr, prefix: &str, vendor: &str) -> String {
-    emit_parser_core(ir, prefix, if vendor == "valibot" { "alloykit-valibot" } else { "alloykit-zod" }, false)
+    emit_parser_core(
+        ir,
+        prefix,
+        if vendor == "valibot" {
+            "alloykit-valibot"
+        } else {
+            "alloykit-zod"
+        },
+        false,
+    )
+}
+
+/// Emit a zero-eval `@alloykit/schema` `compileJson(schema)` parser function
+/// (`(json: string) => { ok: true, value } | { ok: false, path, message }`).
+pub fn emit_json_parser(ir: &SchemaIr, prefix: &str) -> String {
+    emit_parser_core(ir, prefix, "alloykit-json", false)
+}
+
+/// Emit a zero-eval schema-specialized JSON stringifier for `compileStringify(schema)`.
+pub fn emit_stringify(ir: &SchemaIr, prefix: &str) -> String {
+    let mut counter = 0usize;
+    let mut decls = String::new();
+    let root_fn = emit_stringify_node(ir, prefix, &mut counter, &mut decls);
+    format!("(() => {{\n{decls}return {root_fn};\n}})()")
+}
+
+/// Emit a static JSON Schema expression for `z.toJSONSchema(S)` folding.
+/// Uses an inline literal for small schemas (<= 2 KB) and hoisted `JSON.parse(...)`
+/// for larger schemas (> 2 KB) so every call allocates a fresh mutable object!
+pub fn emit_json_schema_expr(json_str: &str) -> String {
+    if json_str.len() > 2048 {
+        format!("JSON.parse({})", js_str(json_str))
+    } else {
+        format!("({json_str})")
+    }
+}
+
+fn emit_stringify_node(
+    ir: &SchemaIr,
+    prefix: &str,
+    counter: &mut usize,
+    decls: &mut String,
+) -> String {
+    let id = *counter;
+    *counter += 1;
+    let fn_name = format!("{prefix}_s{id}");
+    let body = match ir {
+        SchemaIr::String { .. } | SchemaIr::Enum { .. } => "return JSON.stringify(v);".to_string(),
+        SchemaIr::Number { .. } => {
+            "return Number.isFinite(v)?\"\"+v:\"null\";".to_string()
+        }
+        SchemaIr::Boolean { .. } => "return v?\"true\":\"false\";".to_string(),
+        SchemaIr::Null => "return \"null\";".to_string(),
+        SchemaIr::Literal { value } => {
+            let lit = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
+            format!("return {};", js_str(&lit))
+        }
+        SchemaIr::Nullable { inner } => {
+            let inner_fn = emit_stringify_node(inner, prefix, counter, decls);
+            format!("return v===null?\"null\":{inner_fn}(v);")
+        }
+        SchemaIr::Optional { inner }
+        | SchemaIr::ExactOptional { inner }
+        | SchemaIr::Default { inner, .. }
+        | SchemaIr::Prefault { inner, .. }
+        | SchemaIr::Catch { inner, .. }
+        | SchemaIr::NonOptional { inner }
+        | SchemaIr::Readonly { inner } => {
+            let inner_fn = emit_stringify_node(inner, prefix, counter, decls);
+            format!("return v===undefined?undefined:{inner_fn}(v);")
+        }
+        SchemaIr::Array { element, .. } => {
+            let el_fn = emit_stringify_node(element, prefix, counter, decls);
+            format!(
+                "let o=\"[\";for(let i=0;i<v.length;i++){{if(i>0)o+=\",\";const s={el_fn}(v[i]);o+=s===undefined?\"null\":s}}return o+\"]\";"
+            )
+        }
+        SchemaIr::Object {
+            fields,
+            mode: ObjectMode::Strip | ObjectMode::Strict,
+            catchall: None,
+            ..
+        } => {
+            let mut b = String::from("let o=\"{\",f=0;");
+            for f in fields {
+                let f_fn = emit_stringify_node(&f.schema, prefix, counter, decls);
+                let read = prop_access("v", &f.key);
+                let k_json = js_str(&format!("{}:", js_str(&f.key)));
+                if matches!(
+                    f.schema,
+                    SchemaIr::Optional { .. } | SchemaIr::ExactOptional { .. }
+                ) {
+                    b.push_str(&format!(
+                        "if({read}!==undefined){{const s={f_fn}({read});if(s!==undefined){{if(f)o+=\",\";f=1;o+={k_json}+s}}}}"
+                    ));
+                } else {
+                    b.push_str(&format!(
+                        "{{const s={f_fn}({read});if(s!==undefined){{if(f)o+=\",\";f=1;o+={k_json}+s}}}}"
+                    ));
+                }
+            }
+            b.push_str("return o+\"}\";");
+            b
+        }
+        _ => "return JSON.stringify(v);".to_string(),
+    };
+    decls.push_str(&format!("function {fn_name}(v){{{body}}}\n"));
+    fn_name
 }
 
 fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: bool) -> String {
@@ -73,16 +196,16 @@ fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: b
     let email_re_var = format!("{prefix}_EMAIL_RE");
     let uuid_re_var = format!("{prefix}_UUID_RE");
 
-    let root_fn = emit_node_fn(
-        ir,
+    let ectx = EmitCtx {
         prefix,
-        &err_sym,
-        &fail_fn,
-        &err_path,
-        &email_re_var,
-        &uuid_re_var,
-        &mut st,
-    );
+        err_sym: &err_sym,
+        fail_fn: &fail_fn,
+        err_path: &err_path,
+        email_re_var: &email_re_var,
+        uuid_re_var: &uuid_re_var,
+    };
+
+    let root_fn = emit_node_fn(ir, &ectx, &mut st);
 
     let mut out = String::new();
     out.push_str("(() => {\n");
@@ -102,8 +225,24 @@ fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: b
             "const {uuid_re_var}=/^[0-9a-fA-F]{{8}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{12}}$/;\n"
         ));
     }
-    for (rvar, rpat) in &st.regexes {
-        out.push_str(&format!("const {rvar}=new RegExp({});\n", js_str(rpat)));
+    for rb in &st.regexes {
+        if rb.flags.is_empty() {
+            out.push_str(&format!(
+                "const {}=new RegExp({});\n",
+                rb.var,
+                js_str(&rb.pattern)
+            ));
+        } else {
+            out.push_str(&format!(
+                "const {}=new RegExp({},{});\n",
+                rb.var,
+                js_str(&rb.pattern),
+                js_str(&rb.flags)
+            ));
+        }
+    }
+    for (fvar, fsrc) in &st.hoisted_fns {
+        out.push_str(&format!("const {fvar}=({fsrc});\n"));
     }
     out.push_str(&st.decls);
 
@@ -114,10 +253,21 @@ fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: b
         return out;
     }
 
-    if vendor == "alloykit-zod" || vendor == "alloykit-valibot" {
-        let std_vendor = if vendor == "alloykit-valibot" { "valibot" } else { "zod" };
+    if vendor == "alloykit-json" {
         out.push_str(
-            "function _fmtPath(p){if(!p||!p.length)return \"$\";let s=\"$\";for(let i=0;i<p.length;i++){const k=p[i];s+=typeof k===\"number\"?\"[\"+k+\"]\":\".\"+k}return s}\n"
+            "function _fmtPath(p){if(!p||!p.length)return \"$\";let s=\"$\";for(let i=0;i<p.length;i++){const k=p[i];s+=typeof k===\"number\"?\"[\"+k+\"]\":\".\"+k}return s}\n",
+        );
+        out.push_str(&format!(
+            "return function(s){{let v;try{{v=JSON.parse(s)}}catch(e){{return{{ok:false,path:\"$\",message:e&&e.message?e.message:\"Invalid JSON\"}}}}const r={root_fn}(v);return r==={err_sym}?{{ok:false,path:_fmtPath({err_path}),message:{err_msg}}}:{{ok:true,value:r}}}};\n}})()"
+        ));
+    } else if vendor == "alloykit-zod" || vendor == "alloykit-valibot" {
+        let std_vendor = if vendor == "alloykit-valibot" {
+            "valibot"
+        } else {
+            "zod"
+        };
+        out.push_str(
+            "function _fmtPath(p){if(!p||!p.length)return \"$\";let s=\"$\";for(let i=0;i<p.length;i++){const k=p[i];s+=typeof k===\"number\"?\"[\"+k+\"]\":\".\"+k}return s}\n",
         );
         out.push_str(&format!(
             "function _p(v){{const r={root_fn}(v);if(r==={err_sym})throw new Error({err_msg});return r}}\n"
@@ -158,17 +308,213 @@ fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: b
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_node_fn(
-    ir: &SchemaIr,
-    prefix: &str,
-    err_sym: &str,
-    fail_fn: &str,
-    err_path: &str,
-    email_re_var: &str,
-    uuid_re_var: &str,
+fn emit_string_steps(
+    steps: &[StringStep],
+    ectx: &EmitCtx<'_>,
+    st: &mut EmitState,
+    b: &mut String,
+) {
+    let fail_fn = ectx.fail_fn;
+    for step in steps {
+        match step {
+            StringStep::Trim => b.push_str("v=v.trim();"),
+            StringStep::TrimStart => b.push_str("v=v.trimStart();"),
+            StringStep::TrimEnd => b.push_str("v=v.trimEnd();"),
+            StringStep::ToLower => b.push_str("v=v.toLowerCase();"),
+            StringStep::ToUpper => b.push_str("v=v.toUpperCase();"),
+            StringStep::Min { n } => {
+                b.push_str(&format!("if(v.length<{n})return {fail_fn}(\"Too small\");"));
+            }
+            StringStep::Max { n } => {
+                b.push_str(&format!("if(v.length>{n})return {fail_fn}(\"Too big\");"));
+            }
+            StringStep::Length { n } => {
+                b.push_str(&format!(
+                    "if(v.length!=={n})return {fail_fn}(\"Invalid length\");"
+                ));
+            }
+            StringStep::StartsWith { prefix } => {
+                b.push_str(&format!(
+                    "if(!v.startsWith({}))return {fail_fn}(\"Invalid string\");",
+                    js_str(prefix)
+                ));
+            }
+            StringStep::EndsWith { suffix } => {
+                b.push_str(&format!(
+                    "if(!v.endsWith({}))return {fail_fn}(\"Invalid string\");",
+                    js_str(suffix)
+                ));
+            }
+            StringStep::Includes { needle } => {
+                b.push_str(&format!(
+                    "if(!v.includes({}))return {fail_fn}(\"Invalid string\");",
+                    js_str(needle)
+                ));
+            }
+            StringStep::Email => {
+                st.uses_email = true;
+                b.push_str(&format!(
+                    "if(!{}.test(v))return {fail_fn}(\"Invalid email\");",
+                    ectx.email_re_var
+                ));
+            }
+            StringStep::Uuid => {
+                st.uses_uuid = true;
+                b.push_str(&format!(
+                    "if(!{}.test(v))return {fail_fn}(\"Invalid uuid\");",
+                    ectx.uuid_re_var
+                ));
+            }
+            StringStep::Url => {
+                b.push_str(&format!(
+                    "try{{new URL(v)}}catch(_){{return {fail_fn}(\"Invalid url\")}}"
+                ));
+            }
+            StringStep::Regex { pattern, flags } => {
+                let ridx = st.regexes.len();
+                let rvar = format!("{}_RE{ridx}", ectx.prefix);
+                let has_stateful_flag = flags.contains('g') || flags.contains('y');
+                st.regexes.push(RegexBinding {
+                    var: rvar.clone(),
+                    pattern: pattern.clone(),
+                    flags: flags.clone(),
+                });
+                if has_stateful_flag {
+                    b.push_str(&format!("{rvar}.lastIndex=0;"));
+                }
+                b.push_str(&format!(
+                    "if(!{rvar}.test(v))return {fail_fn}(\"Invalid string\");"
+                ));
+            }
+        }
+    }
+}
+
+fn try_extract_disc_literal<'a>(opt: &'a SchemaIr, disc_key: &str) -> Option<&'a serde_json::Value> {
+    let SchemaIr::Object { fields, .. } = opt else {
+        return None;
+    };
+    for f in fields {
+        if f.key == disc_key
+            && let SchemaIr::Literal { value } = &f.schema
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn emit_object_body(
+    fields: &[crate::ir::ObjectFieldIr],
+    strict: bool,
+    mode: ObjectMode,
+    catchall: Option<&SchemaIr>,
+    skip_strict_check: bool,
+    ectx: &EmitCtx<'_>,
     st: &mut EmitState,
 ) -> String {
+    let err_sym = ectx.err_sym;
+    let fail_fn = ectx.fail_fn;
+    let err_path = ectx.err_path;
+    let effective_mode = if strict { ObjectMode::Strict } else { mode };
+
+    let mut b = format!(
+        "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");"
+    );
+
+    if effective_mode == ObjectMode::Strict && !skip_strict_check {
+        let allowed: Vec<String> = fields
+            .iter()
+            .map(|f| format!("k!=={}", js_str(&f.key)))
+            .collect();
+        if allowed.is_empty() {
+            b.push_str(&format!(
+                "for(const k in v)if(Object.prototype.hasOwnProperty.call(v,k))return {fail_fn}(\"Unrecognized key\",[k]);"
+            ));
+        } else {
+            b.push_str(&format!(
+                "for(const k in v)if(Object.prototype.hasOwnProperty.call(v,k)&&{})return {fail_fn}(\"Unrecognized key\",[k]);",
+                allowed.join("&&")
+            ));
+        }
+    }
+
+    let has_optional = fields.iter().any(|f| {
+        matches!(
+            f.schema,
+            SchemaIr::Optional { .. } | SchemaIr::ExactOptional { .. }
+        )
+    });
+    let needs_dynamic_out =
+        has_optional || effective_mode == ObjectMode::Passthrough || catchall.is_some();
+
+    if !needs_dynamic_out {
+        let mut literal_entries = Vec::with_capacity(fields.len());
+        for (fi, f) in fields.iter().enumerate() {
+            let f_fn = emit_node_fn(&f.schema, ectx, st);
+            let fv = format!("_f{fi}");
+            let read = prop_access("v", &f.key);
+            let key_js = js_str(&f.key);
+            b.push_str(&format!(
+                "const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}"
+            ));
+            literal_entries.push(format!("{}:{fv}", prop_key(&f.key)));
+        }
+        b.push_str(&format!("return{{{}}};", literal_entries.join(",")));
+    } else {
+        b.push_str("const _o={};");
+        for (fi, f) in fields.iter().enumerate() {
+            let f_fn = emit_node_fn(&f.schema, ectx, st);
+            let fv = format!("_f{fi}");
+            let read = prop_access("v", &f.key);
+            let key_js = js_str(&f.key);
+            let set_expr = if f.key == "__proto__" {
+                format!(
+                    "Object.defineProperty(_o,\"__proto__\",{{value:{fv},enumerable:true,writable:true,configurable:true}})"
+                )
+            } else {
+                format!("{}={fv}", prop_access("_o", &f.key))
+            };
+            if matches!(
+                f.schema,
+                SchemaIr::Optional { .. } | SchemaIr::ExactOptional { .. }
+            ) {
+                b.push_str(&format!(
+                    "if(Object.prototype.hasOwnProperty.call(v,{key_js})){{const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}{set_expr};}}"
+                ));
+            } else {
+                b.push_str(&format!(
+                    "const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}{set_expr};"
+                ));
+            }
+        }
+        if effective_mode == ObjectMode::Passthrough || catchall.is_some() {
+            let known_guard: Vec<String> = fields
+                .iter()
+                .map(|f| format!("k!=={}", js_str(&f.key)))
+                .collect();
+            let guard = if known_guard.is_empty() {
+                "k!==\"__proto__\"".to_string()
+            } else {
+                format!("k!==\"__proto__\"&&{}", known_guard.join("&&"))
+            };
+            if let Some(ca) = catchall {
+                let ca_fn = emit_node_fn(ca, ectx, st);
+                b.push_str(&format!(
+                    "for(const k of Object.keys(v))if({guard}){{const _ca={ca_fn}(v[k]);if(_ca==={err_sym}){{{err_path}={err_path}?[k,...{err_path}]:[k];return {err_sym}}}_o[k]=_ca}}"
+                ));
+            } else {
+                b.push_str(&format!(
+                    "for(const k of Object.keys(v))if({guard})_o[k]=v[k];"
+                ));
+            }
+        }
+        b.push_str("return _o;");
+    }
+    b
+}
+
+fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String {
     if let SchemaIr::RecRef { id } = ir
         && let Some(existing) = st.rec_fns.get(id)
     {
@@ -176,26 +522,23 @@ fn emit_node_fn(
     }
     let id = st.counter;
     st.counter += 1;
-    let fn_name = format!("{prefix}_n{id}");
+    let fn_name = format!("{}_n{id}", ectx.prefix);
     if let SchemaIr::Rec { id: rec_id, body } = ir {
         st.rec_fns.insert(*rec_id, fn_name.clone());
-        let inner_fn = emit_node_fn(
-            body,
-            prefix,
-            err_sym,
-            fail_fn,
-            err_path,
-            email_re_var,
-            uuid_re_var,
-            st,
-        );
+        let inner_fn = emit_node_fn(body, ectx, st);
         st.decls
             .push_str(&format!("function {fn_name}(v){{return {inner_fn}(v)}}\n"));
         return fn_name;
     }
 
+    let err_sym = ectx.err_sym;
+    let fail_fn = ectx.fail_fn;
+    let err_path = ectx.err_path;
+
     let body = match ir {
         SchemaIr::String {
+            coerce,
+            steps,
             min,
             max,
             email,
@@ -206,81 +549,139 @@ fn emit_node_fn(
             to_upper,
             regex,
         } => {
-            let mut b = format!(
-                "if(typeof v!==\"string\")return {fail_fn}(\"Expected string\");"
-            );
-            if *trim {
-                b.push_str("v=v.trim();");
-            }
-            if *to_lower {
-                b.push_str("v=v.toLowerCase();");
-            }
-            if *to_upper {
-                b.push_str("v=v.toUpperCase();");
-            }
-            if let Some(m) = min {
-                b.push_str(&format!(
-                    "if(v.length<{m})return {fail_fn}(\"Too small\");"
-                ));
-            }
-            if let Some(m) = max {
-                b.push_str(&format!(
-                    "if(v.length>{m})return {fail_fn}(\"Too big\");"
-                ));
-            }
-            if *email {
-                st.uses_email = true;
-                b.push_str(&format!(
-                    "if(!{email_re_var}.test(v))return {fail_fn}(\"Invalid email\");"
-                ));
-            }
-            if *uuid {
-                st.uses_uuid = true;
-                b.push_str(&format!(
-                    "if(!{uuid_re_var}.test(v))return {fail_fn}(\"Invalid uuid\");"
-                ));
-            }
-            if *url {
-                b.push_str(&format!(
-                    "try{{new URL(v)}}catch(_){{return {fail_fn}(\"Invalid url\")}}"
-                ));
-            }
-            if let Some(pat) = regex {
-                let ridx = st.regexes.len();
-                let rvar = format!("{prefix}_RE{ridx}");
-                st.regexes.push((rvar.clone(), pat.clone()));
-                b.push_str(&format!(
-                    "if(!{rvar}.test(v))return {fail_fn}(\"Invalid string\");"
-                ));
+            let mut b = if *coerce {
+                format!("if(typeof v!==\"string\"){{try{{v=String(v)}}catch(_){{return {fail_fn}(\"Expected string\")}}}}")
+            } else {
+                format!("if(typeof v!==\"string\")return {fail_fn}(\"Expected string\");")
+            };
+            if !steps.is_empty() {
+                emit_string_steps(steps, ectx, st, &mut b);
+            } else {
+                let mut legacy_steps = Vec::new();
+                if *trim {
+                    legacy_steps.push(StringStep::Trim);
+                }
+                if *to_lower {
+                    legacy_steps.push(StringStep::ToLower);
+                }
+                if *to_upper {
+                    legacy_steps.push(StringStep::ToUpper);
+                }
+                if let Some(m) = min {
+                    legacy_steps.push(StringStep::Min { n: *m });
+                }
+                if let Some(m) = max {
+                    legacy_steps.push(StringStep::Max { n: *m });
+                }
+                if *email {
+                    legacy_steps.push(StringStep::Email);
+                }
+                if *uuid {
+                    legacy_steps.push(StringStep::Uuid);
+                }
+                if *url {
+                    legacy_steps.push(StringStep::Url);
+                }
+                if let Some(pat) = regex {
+                    legacy_steps.push(StringStep::Regex {
+                        pattern: pat.clone(),
+                        flags: String::new(),
+                    });
+                }
+                emit_string_steps(&legacy_steps, ectx, st, &mut b);
             }
             b.push_str("return v;");
             b
         }
-        SchemaIr::Number { int, min, max } => {
-            // R10-5a: Zod v4 z.number() rejects NaN, Infinity, and -Infinity via Number.isFinite(v)!
-            let mut b = format!(
-                "if(typeof v!==\"number\"||!Number.isFinite(v))return {fail_fn}(\"Expected number\");"
-            );
+        SchemaIr::Number {
+            coerce,
+            int,
+            finite,
+            min,
+            min_exclusive,
+            max,
+            max_exclusive,
+            multiple_of,
+        } => {
+            let mut b = String::new();
+            if *coerce {
+                b.push_str(&format!("if(typeof v!==\"number\"){{try{{v=Number(v)}}catch(_){{return {fail_fn}(\"Expected number\")}}}}"));
+            }
+            if *finite {
+                b.push_str(&format!(
+                    "if(typeof v!==\"number\"||!Number.isFinite(v))return {fail_fn}(\"Expected number\");"
+                ));
+            } else {
+                b.push_str(&format!(
+                    "if(typeof v!==\"number\"||Number.isNaN(v))return {fail_fn}(\"Expected number\");"
+                ));
+            }
             if *int {
                 b.push_str(&format!(
                     "if(!Number.isInteger(v))return {fail_fn}(\"Expected integer\");"
                 ));
             }
             if let Some(m) = min {
-                b.push_str(&format!("if(v<{m})return {fail_fn}(\"Number too small\");"));
+                let cmp = if *min_exclusive { "<=" } else { "<" };
+                b.push_str(&format!(
+                    "if(v{cmp}{m})return {fail_fn}(\"Number too small\");"
+                ));
             }
             if let Some(m) = max {
-                b.push_str(&format!("if(v>{m})return {fail_fn}(\"Number too large\");"));
+                let cmp = if *max_exclusive { ">=" } else { ">" };
+                b.push_str(&format!(
+                    "if(v{cmp}{m})return {fail_fn}(\"Number too large\");"
+                ));
+            }
+            if let Some(step) = multiple_of {
+                b.push_str(&format!(
+                    "if(Math.abs(v%{step})>1e-12&&Math.abs(Math.abs(v%{step})-{step})>1e-12)return {fail_fn}(\"Invalid multiple\");"
+                ));
             }
             b.push_str("return v;");
             b
         }
-        SchemaIr::Boolean => {
-            format!("if(typeof v!==\"boolean\")return {fail_fn}(\"Expected boolean\");return v;")
+        SchemaIr::Boolean { coerce } => {
+            if *coerce {
+                "return Boolean(v);".to_string()
+            } else {
+                format!("if(typeof v!==\"boolean\")return {fail_fn}(\"Expected boolean\");return v;")
+            }
+        }
+        SchemaIr::Date {
+            coerce,
+            min_ms,
+            max_ms,
+        } => {
+            let mut b = if *coerce {
+                format!(
+                    "if(!(v instanceof Date)){{if(typeof v!==\"string\"&&typeof v!==\"number\")return {fail_fn}(\"Expected date\");v=new Date(v)}}if(Number.isNaN(v.getTime()))return {fail_fn}(\"Invalid date\");"
+                )
+            } else {
+                format!(
+                    "if(!(v instanceof Date)||Number.isNaN(v.getTime()))return {fail_fn}(\"Expected date\");"
+                )
+            };
+            if let Some(m) = min_ms {
+                b.push_str(&format!(
+                    "if(v.getTime()<{m})return {fail_fn}(\"Date too early\");"
+                ));
+            }
+            if let Some(m) = max_ms {
+                b.push_str(&format!(
+                    "if(v.getTime()>{m})return {fail_fn}(\"Date too late\");"
+                ));
+            }
+            b.push_str("return v;");
+            b
         }
         SchemaIr::Null => {
             format!("if(v!==null)return {fail_fn}(\"Expected null\");return null;")
         }
+        SchemaIr::Undefined => {
+            format!("if(v!==undefined)return {fail_fn}(\"Expected undefined\");return undefined;")
+        }
+        SchemaIr::Never => format!("return {fail_fn}(\"Expected never\");"),
         SchemaIr::Enum { values } => {
             let checks: Vec<String> = values.iter().map(|s| format!("v==={}", js_str(s))).collect();
             if checks.is_empty() {
@@ -293,213 +694,293 @@ fn emit_node_fn(
             }
         }
         SchemaIr::Literal { value } => {
-            let lit = serde_json::to_string(value).unwrap();
+            let lit = serde_json::to_string(value).unwrap_or_else(|_| "undefined".to_string());
             format!("if(v!=={lit})return {fail_fn}(\"Invalid literal\");return v;")
         }
         SchemaIr::Default {
             inner,
             default_value,
         } => {
-            let inner_fn =
-                emit_node_fn(inner, prefix, err_sym, fail_fn, err_path, email_re_var, uuid_re_var, st);
-            let def_lit = serde_json::to_string(default_value).unwrap_or_else(|_| "undefined".to_string());
+            let inner_fn = emit_node_fn(inner, ectx, st);
+            let def_lit =
+                serde_json::to_string(default_value).unwrap_or_else(|_| "undefined".to_string());
             format!("if(v===undefined)return {def_lit};return {inner_fn}(v);")
+        }
+        SchemaIr::Prefault {
+            inner,
+            default_value,
+        } => {
+            let inner_fn = emit_node_fn(inner, ectx, st);
+            let def_lit =
+                serde_json::to_string(default_value).unwrap_or_else(|_| "undefined".to_string());
+            format!("return {inner_fn}(v===undefined?{def_lit}:v);")
         }
         SchemaIr::Catch {
             inner,
             fallback_value,
         } => {
-            let inner_fn =
-                emit_node_fn(inner, prefix, err_sym, fail_fn, err_path, email_re_var, uuid_re_var, st);
-            let fb_lit = serde_json::to_string(fallback_value).unwrap_or_else(|_| "undefined".to_string());
+            let inner_fn = emit_node_fn(inner, ectx, st);
+            let fb_lit =
+                serde_json::to_string(fallback_value).unwrap_or_else(|_| "undefined".to_string());
             format!("const _c={inner_fn}(v);if(_c==={err_sym})return {fb_lit};return _c;")
         }
         SchemaIr::Optional { inner } => {
-            let inner_fn =
-                emit_node_fn(inner, prefix, err_sym, fail_fn, err_path, email_re_var, uuid_re_var, st);
+            let inner_fn = emit_node_fn(inner, ectx, st);
             format!("if(v===undefined)return undefined;return {inner_fn}(v);")
         }
         SchemaIr::ExactOptional { inner } => {
-            let inner_fn =
-                emit_node_fn(inner, prefix, err_sym, fail_fn, err_path, email_re_var, uuid_re_var, st);
+            let inner_fn = emit_node_fn(inner, ectx, st);
             format!("return {inner_fn}(v);")
         }
         SchemaIr::Nullable { inner } => {
-            let inner_fn =
-                emit_node_fn(inner, prefix, err_sym, fail_fn, err_path, email_re_var, uuid_re_var, st);
+            let inner_fn = emit_node_fn(inner, ectx, st);
             format!("if(v===null)return null;return {inner_fn}(v);")
         }
-        SchemaIr::Readonly { inner } => {
-            // R10-15b: Preserve Object.freeze semantics of .readonly()!
-            let inner_fn =
-                emit_node_fn(inner, prefix, err_sym, fail_fn, err_path, email_re_var, uuid_re_var, st);
-            format!("const _ro={inner_fn}(v);if(_ro==={err_sym})return {err_sym};return Object.freeze(_ro);")
-        }
-        SchemaIr::Array { element } => {
-            let elem_fn = emit_node_fn(
-                element,
-                prefix,
-                err_sym,
-                fail_fn,
-                err_path,
-                email_re_var,
-                uuid_re_var,
-                st,
-            );
+        SchemaIr::NonOptional { inner } => {
+            let inner_fn = emit_node_fn(inner, ectx, st);
             format!(
-                "if(!Array.isArray(v))return {fail_fn}(\"Expected array\");const o=new Array(v.length);for(let i=0;i<v.length;i++){{const r={elem_fn}(v[i]);if(r==={err_sym}){{{err_path}={err_path}?[i,...{err_path}]:[i];return {err_sym}}}o[i]=r}}return o;"
+                "if(v===undefined)return {fail_fn}(\"Expected non-undefined\");return {inner_fn}(v);"
             )
         }
-        SchemaIr::Tuple { items } => {
+        SchemaIr::Readonly { inner } => {
+            let inner_fn = emit_node_fn(inner, ectx, st);
+            format!(
+                "const _ro={inner_fn}(v);if(_ro==={err_sym})return {err_sym};return Object.freeze(_ro);"
+            )
+        }
+        SchemaIr::Array {
+            element,
+            min,
+            max,
+            exact_len,
+        } => {
+            let elem_fn = emit_node_fn(element, ectx, st);
+            let mut b = format!("if(!Array.isArray(v))return {fail_fn}(\"Expected array\");");
+            if let Some(n) = exact_len {
+                b.push_str(&format!(
+                    "if(v.length!=={n})return {fail_fn}(\"Invalid array length\");"
+                ));
+            }
+            if let Some(m) = min {
+                b.push_str(&format!(
+                    "if(v.length<{m})return {fail_fn}(\"Array too small\");"
+                ));
+            }
+            if let Some(m) = max {
+                b.push_str(&format!(
+                    "if(v.length>{m})return {fail_fn}(\"Array too large\");"
+                ));
+            }
+            b.push_str(&format!(
+                "const o=new Array(v.length);for(let i=0;i<v.length;i++){{const r={elem_fn}(v[i]);if(r==={err_sym}){{{err_path}={err_path}?[i,...{err_path}]:[i];return {err_sym}}}o[i]=r}}return o;"
+            ));
+            b
+        }
+        SchemaIr::Tuple { items, rest } => {
+            let len_check = if rest.is_some() {
+                format!("v.length<{}", items.len())
+            } else {
+                format!("v.length!=={}", items.len())
+            };
             let mut b = format!(
-                "if(!Array.isArray(v)||v.length!=={})return {fail_fn}(\"Expected tuple\");",
-                items.len()
+                "if(!Array.isArray(v)||{len_check})return {fail_fn}(\"Expected tuple\");"
             );
             let mut elems = Vec::with_capacity(items.len());
             for (i, item) in items.iter().enumerate() {
-                let f_fn = emit_node_fn(
-                    item,
-                    prefix,
-                    err_sym,
-                    fail_fn,
-                    err_path,
-                    email_re_var,
-                    uuid_re_var,
-                    st,
-                );
+                let f_fn = emit_node_fn(item, ectx, st);
                 let tv = format!("_t{i}");
                 b.push_str(&format!(
                     "const {tv}={f_fn}(v[{i}]);if({tv}==={err_sym}){{{err_path}={err_path}?[{i},...{err_path}]:[{i}];return {err_sym}}}"
                 ));
                 elems.push(tv);
             }
-            b.push_str(&format!("return[{}];", elems.join(",")));
+            if let Some(rest_schema) = rest {
+                let r_fn = emit_node_fn(rest_schema, ectx, st);
+                let fixed_len = items.len();
+                b.push_str(&format!(
+                    "const o=[{}];for(let i={fixed_len};i<v.length;i++){{const r={r_fn}(v[i]);if(r==={err_sym}){{{err_path}={err_path}?[i,...{err_path}]:[i];return {err_sym}}}o.push(r)}}return o;",
+                    elems.join(",")
+                ));
+            } else {
+                b.push_str(&format!("return[{}];", elems.join(",")));
+            }
             b
         }
-        SchemaIr::Object { fields, strict } => {
-            let mut b = format!(
-                "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");"
-            );
-            if *strict {
-                let allowed: Vec<String> = fields
-                    .iter()
-                    .map(|f| format!("k!=={}", js_str(&f.key)))
-                    .collect();
-                if allowed.is_empty() {
-                    b.push_str(&format!(
-                        "for(const k in v)if(Object.prototype.hasOwnProperty.call(v,k))return {fail_fn}(\"Unrecognized key\");"
-                    ));
-                } else {
-                    b.push_str(&format!(
-                        "for(const k in v)if(Object.prototype.hasOwnProperty.call(v,k)&&{})return {fail_fn}(\"Unrecognized key\",[k]);",
-                        allowed.join("&&")
-                    ));
-                }
-            }
-            let has_optional = fields.iter().any(|f| {
-                matches!(
-                    f.schema,
-                    SchemaIr::Optional { .. } | SchemaIr::ExactOptional { .. }
+        SchemaIr::Object {
+            fields,
+            strict,
+            mode,
+            catchall,
+        } => emit_object_body(
+            fields,
+            *strict,
+            *mode,
+            catchall.as_deref(),
+            false,
+            ectx,
+            st,
+        ),
+        SchemaIr::Record { value, key } => {
+            let val_fn = emit_node_fn(value, ectx, st);
+            if let Some(key_schema) = key {
+                let key_fn = emit_node_fn(key_schema, ectx, st);
+                format!(
+                    "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const kr={key_fn}(k);if(kr==={err_sym}){{{err_path}=[k];return {err_sym}}}const r={val_fn}(v[k]);if(r==={err_sym}){{{err_path}={err_path}?[k,...{err_path}]:[k];return {err_sym}}}o[kr]=r}}return o;"
                 )
-            });
-            if !has_optional {
-                let mut literal_entries = Vec::with_capacity(fields.len());
-                for (fi, f) in fields.iter().enumerate() {
-                    let f_fn = emit_node_fn(
-                        &f.schema,
-                        prefix,
-                        err_sym,
-                        fail_fn,
-                        err_path,
-                        email_re_var,
-                        uuid_re_var,
-                        st,
-                    );
-                    let fv = format!("_f{fi}");
-                    let read = prop_access("v", &f.key);
-                    let key_js = js_str(&f.key);
-                    b.push_str(&format!(
-                        "const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}"
-                    ));
-                    literal_entries.push(format!("{}:{fv}", prop_key(&f.key)));
-                }
-                b.push_str(&format!("return{{{}}};", literal_entries.join(",")));
             } else {
-                // R10-5b: Omit absent optional() keys from output object (`"b" in out === false`)!
-                b.push_str("const _o={};");
-                for (fi, f) in fields.iter().enumerate() {
-                    let f_fn = emit_node_fn(
-                        &f.schema,
-                        prefix,
-                        err_sym,
-                        fail_fn,
-                        err_path,
-                        email_re_var,
-                        uuid_re_var,
-                        st,
-                    );
-                    let fv = format!("_f{fi}");
-                    let read = prop_access("v", &f.key);
-                    let key_js = js_str(&f.key);
-                    let set_expr = if f.key == "__proto__" {
-                        format!(
-                            "Object.defineProperty(_o,\"__proto__\",{{value:{fv},enumerable:true,writable:true,configurable:true}})"
-                        )
-                    } else {
-                        format!("{}={fv}", prop_access("_o", &f.key))
-                    };
-                    if matches!(
-                        f.schema,
-                        SchemaIr::Optional { .. } | SchemaIr::ExactOptional { .. }
-                    ) {
+                format!(
+                    "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const r={val_fn}(v[k]);if(r==={err_sym}){{{err_path}={err_path}?[k,...{err_path}]:[k];return {err_sym}}}o[k]=r}}return o;"
+                )
+            }
+        }
+        SchemaIr::Union {
+            options,
+            discriminator,
+        } => {
+            // Try O(1) switch dispatch when discriminator is specified and every option has a distinct literal key!
+            let disc_cases: Option<(&str, Vec<(&serde_json::Value, &SchemaIr)>)> =
+                discriminator.as_deref().and_then(|disc| {
+                    let mut cases = Vec::with_capacity(options.len());
+                    let mut seen_lits = FxHashSet::default();
+                    for opt in options {
+                        let lit = try_extract_disc_literal(opt, disc)?;
+                        let lit_str = serde_json::to_string(lit).ok()?;
+                        if !seen_lits.insert(lit_str) {
+                            return None;
+                        }
+                        cases.push((lit, opt));
+                    }
+                    Some((disc, cases))
+                });
+
+            if let Some((disc, cases)) = disc_cases {
+                let disc_read = prop_access("v", disc);
+                let mut b = format!(
+                    "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");switch({disc_read}){{"
+                );
+                for (lit, opt) in cases {
+                    let o_fn = emit_node_fn(opt, ectx, st);
+                    let lit_js =
+                        serde_json::to_string(lit).unwrap_or_else(|_| "undefined".to_string());
+                    b.push_str(&format!("case {lit_js}:return {o_fn}(v);"));
+                }
+                b.push_str(&format!(
+                    "default:return {fail_fn}(\"Invalid discriminator\",[{}]);}}",
+                    js_str(disc)
+                ));
+                b
+            } else {
+                let mut b = String::new();
+                for (oi, opt) in options.iter().enumerate() {
+                    let o_fn = emit_node_fn(opt, ectx, st);
+                    b.push_str(&format!(
+                        "const _u{oi}={o_fn}(v);if(_u{oi}!=={err_sym})return _u{oi};"
+                    ));
+                }
+                b.push_str(&format!("return {fail_fn}(\"Invalid union\");"));
+                b
+            }
+        }
+        SchemaIr::Intersection {
+            left,
+            right,
+            allow_peer_keys,
+        } => {
+            if *allow_peer_keys
+                && let (
+                    SchemaIr::Object {
+                        fields: lf,
+                        strict: ls,
+                        mode: lm,
+                        catchall: lca,
+                    },
+                    SchemaIr::Object {
+                        fields: rf,
+                        strict: rs,
+                        mode: rm,
+                        catchall: rca,
+                    },
+                ) = (left.as_ref(), right.as_ref())
+            {
+                let l_strict = *ls || *lm == ObjectMode::Strict;
+                let r_strict = *rs || *rm == ObjectMode::Strict;
+                let mut b = format!(
+                    "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");"
+                );
+                if l_strict || r_strict {
+                    let mut all_keys: Vec<String> = Vec::new();
+                    for f in lf.iter().chain(rf.iter()) {
+                        if !all_keys.contains(&f.key) {
+                            all_keys.push(f.key.clone());
+                        }
+                    }
+                    let allowed: Vec<String> = all_keys
+                        .iter()
+                        .map(|k| format!("k!=={}", js_str(k)))
+                        .collect();
+                    if allowed.is_empty() {
                         b.push_str(&format!(
-                            "if(Object.prototype.hasOwnProperty.call(v,{key_js})){{const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}{set_expr};}}"
+                            "for(const k in v)if(Object.prototype.hasOwnProperty.call(v,k))return {fail_fn}(\"Unrecognized key\",[k]);"
                         ));
                     } else {
                         b.push_str(&format!(
-                            "const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}{set_expr};"
+                            "for(const k in v)if(Object.prototype.hasOwnProperty.call(v,k)&&{})return {fail_fn}(\"Unrecognized key\",[k]);",
+                            allowed.join("&&")
                         ));
                     }
                 }
-                b.push_str("return _o;");
+                let l_body = emit_object_body(lf, *ls, *lm, lca.as_deref(), true, ectx, st);
+                let l_id = st.counter;
+                st.counter += 1;
+                let l_fn = format!("{}_n{l_id}", ectx.prefix);
+                st.decls.push_str(&format!("function {l_fn}(v){{{l_body}}}\n"));
+
+                let r_body = emit_object_body(rf, *rs, *rm, rca.as_deref(), true, ectx, st);
+                let r_id = st.counter;
+                st.counter += 1;
+                let r_fn = format!("{}_n{r_id}", ectx.prefix);
+                st.decls.push_str(&format!("function {r_fn}(v){{{r_body}}}\n"));
+
+                b.push_str(&format!(
+                    "const _l={l_fn}(v);if(_l==={err_sym})return {err_sym};const _r={r_fn}(v);if(_r==={err_sym})return {err_sym};return Object.assign({{}},_l,_r);"
+                ));
+                b
+            } else {
+                let l_fn = emit_node_fn(left, ectx, st);
+                let r_fn = emit_node_fn(right, ectx, st);
+                format!(
+                    "const _l={l_fn}(v);if(_l==={err_sym})return {err_sym};const _r={r_fn}(v);if(_r==={err_sym})return {err_sym};if(typeof _l===\"object\"&&_l!==null&&!Array.isArray(_l)&&typeof _r===\"object\"&&_r!==null&&!Array.isArray(_r))return Object.assign({{}},_l,_r);if(_l===_r)return _l;return {fail_fn}(\"Intersection conflict\");"
+                )
             }
-            b
         }
-        SchemaIr::Record { value } => {
-            let val_fn = emit_node_fn(
-                value,
-                prefix,
-                err_sym,
-                fail_fn,
-                err_path,
-                email_re_var,
-                uuid_re_var,
-                st,
-            );
-            // R10-4b: Skip "__proto__" matching Zod v4 Record (prevents prototype pollution & matches hasOwnProperty)!
+        SchemaIr::Pipe { input, output } => {
+            let in_fn = emit_node_fn(input, ectx, st);
+            let out_fn = emit_node_fn(output, ectx, st);
+            format!("const _p={in_fn}(v);if(_p==={err_sym})return {err_sym};return {out_fn}(_p);")
+        }
+        SchemaIr::CustomCheck {
+            inner,
+            predicate_js,
+        } => {
+            let inner_fn = emit_node_fn(inner, ectx, st);
+            let fidx = st.hoisted_fns.len();
+            let fvar = format!("{}_CF{fidx}", ectx.prefix);
+            st.hoisted_fns.push((fvar.clone(), predicate_js.clone()));
             format!(
-                "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const r={val_fn}(v[k]);if(r==={err_sym}){{{err_path}={err_path}?[k,...{err_path}]:[k];return {err_sym}}}o[k]=r}}return o;"
+                "const _cv={inner_fn}(v);if(_cv==={err_sym})return {err_sym};if(!{fvar}(_cv))return {fail_fn}(\"Invalid value\");return _cv;"
             )
         }
-        SchemaIr::Union { options } => {
-            let mut b = String::new();
-            for (oi, opt) in options.iter().enumerate() {
-                let o_fn = emit_node_fn(
-                    opt,
-                    prefix,
-                    err_sym,
-                    fail_fn,
-                    err_path,
-                    email_re_var,
-                    uuid_re_var,
-                    st,
-                );
-                b.push_str(&format!(
-                    "const _u{oi}={o_fn}(v);if(_u{oi}!=={err_sym})return _u{oi};"
-                ));
-            }
-            b.push_str(&format!("return {fail_fn}(\"Invalid union\");"));
-            b
+        SchemaIr::CustomTransform {
+            inner,
+            transform_js,
+        } => {
+            let inner_fn = emit_node_fn(inner, ectx, st);
+            let fidx = st.hoisted_fns.len();
+            let fvar = format!("{}_CF{fidx}", ectx.prefix);
+            st.hoisted_fns.push((fvar.clone(), transform_js.clone()));
+            format!(
+                "const _tv={inner_fn}(v);if(_tv==={err_sym})return {err_sym};return {fvar}(_tv);"
+            )
         }
         SchemaIr::Rec { .. } | SchemaIr::RecRef { .. } => {
             format!("return {fail_fn}(\"Unresolved recursive schema\");")
