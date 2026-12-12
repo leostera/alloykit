@@ -1,5 +1,6 @@
 use crate::diagnostics_fmt::{build_file_report, DirectoryReport, FileReport, SavingsSummary};
 use alloyc_adapter::BundleAdapter;
+use alloyc_adapter_drizzle::DrizzleAdapter;
 use alloyc_adapter_hono::HonoAdapter;
 use alloyc_adapter_schema::SchemaAdapter;
 use alloyc_air::TargetProfile;
@@ -201,7 +202,8 @@ fn compile_one_chunk(
 
     let schema = SchemaAdapter;
     let hono = HonoAdapter;
-    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono];
+    let drizzle = DrizzleAdapter;
+    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &drizzle];
     let file_str = rel_path.to_string_lossy();
     let res = compile_bundle(
         &input_code,
