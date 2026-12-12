@@ -81,7 +81,6 @@ dependencies = [
  "alloyc-adapter-zod",
  "alloyc-air",
  "alloyc-opt",
- "alloyc-target-workerd",
  "clap",
  "serde_json",
 ]
@@ -103,7 +102,6 @@ dependencies = [
  "alloyc-adapter-zod",
  "alloyc-air",
  "alloyc-opt",
- "alloyc-target-workerd",
  "napi",
  "napi-build",
  "napi-derive",
@@ -126,6 +124,7 @@ dependencies = [
  "oxc_codegen",
  "oxc_minifier",
  "oxc_parser",
+ "oxc_sourcemap",
  "oxc_span",
  "oxc_syntax",
  "rustc-hash",

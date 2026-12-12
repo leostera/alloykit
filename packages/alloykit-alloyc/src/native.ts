@@ -58,6 +58,7 @@ export interface NativeCompileOptions {
 
 export interface NativeCompileResult {
   readonly code: string;
+  readonly map?: SourceMapV3;
   readonly engine: "rust";
   readonly transport: "napi" | "cli";
   readonly binaryPath: string;
@@ -102,6 +103,7 @@ interface LoadedNapiAddon {
     },
   ): {
     code: string;
+    sourceMap?: string;
     stats: {
       file: string;
       target: string;
@@ -342,8 +344,10 @@ export function compileBundleNapi(
   });
 
   const s = raw.stats;
+  const map = raw.sourceMap ? (JSON.parse(raw.sourceMap) as SourceMapV3) : undefined;
   return {
     code: raw.code,
+    ...(map ? { map } : {}),
     engine: "rust",
     transport: "napi",
     binaryPath: addonPath,
@@ -411,8 +415,13 @@ export async function compileBundleNative(
       ...(mapPath ? { sourceMapPath: mapPath } : {}),
     });
     const outCode = await readFile(outFile, "utf8");
+    const outMapPath = `${outFile}.map`;
+    const outMap = existsSync(outMapPath)
+      ? (JSON.parse(await readFile(outMapPath, "utf8")) as SourceMapV3)
+      : undefined;
     return {
       code: outCode,
+      ...(outMap ? { map: outMap } : {}),
       engine: "rust",
       transport: "cli",
       binaryPath: binPath,
@@ -427,15 +436,10 @@ export async function compileBundleNative(
  * Detect framework features not yet ported to the Rust `alloyc` vertical slice
  * so `"auto"` mode stays 100% lossless during migration to Rust.
  */
-function needsTsFallbackInAutoMode(code: string, options: CompileBundleAutoOptions): boolean {
-  // SourceMap V3 output chaining is not yet emitted by the Rust CLI/NAPI
-  if (options.emitSourceMap === true) return true;
-  // Adapters still being ported from TS to Rust:
+function needsTsFallbackInAutoMode(code: string, _options: CompileBundleAutoOptions): boolean {
+  // Only adapters not yet ported to Rust fall back to TS (Hono, Zod, Valibot, zValidator,
+  // all 9 AIR targets, and SourceMap V3 chaining now run natively in Rust!).
   if (
-    code.includes("zValidator") ||
-    code.includes("zod-validator") ||
-    code.includes("hono/validator") ||
-    code.includes(".req.valid(") ||
     code.includes("initTRPC") ||
     code.includes("createMachine") ||
     code.includes("xstate.init")
@@ -469,6 +473,7 @@ export async function compileBundleAuto(
     });
     return {
       code: res.code,
+      ...(res.map && options.emitSourceMap !== false ? { map: res.map } : {}),
       engine: "rust",
       transport: res.transport,
       binaryPath: res.binaryPath,
@@ -492,13 +497,20 @@ export async function compileBundleAuto(
           ...(options.nativeBinary !== undefined ? { binaryPath: options.nativeBinary } : {}),
           ...(options.nativeAddon !== undefined ? { addonPath: options.nativeAddon } : {}),
         });
-        return {
-          code: res.code,
-          engine: "rust",
-          transport: res.transport,
-          binaryPath: res.binaryPath,
-          nativeStats: res.stats,
-        };
+        // Soundness guard: if Zod was marked erased yet Zod v4's `.derived(` runtime survived
+        // (minified esbuild partial-erasure edge case), fall back to TS so module init never throws.
+        const incompleteZodErase =
+          res.stats.erased_packages.includes("zod") && res.code.includes(".derived(");
+        if (!incompleteZodErase) {
+          return {
+            code: res.code,
+            ...(res.map && options.emitSourceMap !== false ? { map: res.map } : {}),
+            engine: "rust",
+            transport: res.transport,
+            binaryPath: res.binaryPath,
+            nativeStats: res.stats,
+          };
+        }
       } catch {
         // Fall through to TS pipeline if native Rust bails out on an edge case
       }

@@ -1,9 +1,8 @@
 use alloyc_adapter::BundleAdapter;
 use alloyc_adapter_hono::HonoAdapter;
 use alloyc_adapter_zod::ZodAdapter;
-use alloyc_air::target::GENERIC_ES_ANY;
+use alloyc_air::target::{resolve_target_profile, GENERIC_ES_ANY};
 use alloyc_opt::{compile_bundle, CompileOptions};
-use alloyc_target_workerd::resolve_workerd_target;
 use napi::Result;
 use napi_derive::napi;
 
@@ -43,6 +42,7 @@ pub struct NapiCompileStats {
 #[napi(object)]
 pub struct NapiCompileResult {
     pub code: String,
+    pub source_map: Option<String>,
     pub stats: NapiCompileStats,
 }
 
@@ -56,7 +56,7 @@ pub fn compile_bundle_sync(
     let opts = options.unwrap_or_default();
     let file_path = opts.file_path.as_deref().unwrap_or("bundle.mjs");
     let target_name = opts.target.as_deref().unwrap_or("cloudflare-workerd-v8");
-    let target = resolve_workerd_target(target_name).unwrap_or(GENERIC_ES_ANY);
+    let target = resolve_target_profile(target_name).unwrap_or(GENERIC_ES_ANY);
 
     let zod = ZodAdapter;
     let hono = HonoAdapter;
@@ -81,6 +81,7 @@ pub fn compile_bundle_sync(
     let t = res.timings;
     Ok(NapiCompileResult {
         code: res.code,
+        source_map: res.source_map,
         stats: NapiCompileStats {
             file: file_path.to_string(),
             target: target.triple.to_string(),
