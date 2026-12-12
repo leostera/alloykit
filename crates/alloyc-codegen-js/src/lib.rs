@@ -118,30 +118,74 @@ pub fn js_object_property_key(key: &str) -> String {
     }
 }
 
+/// Wrap a JS expression in parentheses if it contains a top-level comma operator
+/// so passing it as a function argument never splits into multiple arguments.
+pub fn js_arg_expr(expr: &str) -> String {
+    let trimmed = expr.trim();
+    if has_top_level_comma(trimmed) {
+        format!("({trimmed})")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn has_top_level_comma(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            i = skip_js_string(bytes, i, b);
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn skip_js_string(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
 /// Default `TargetProfile`-driven JSON response lowering.
 pub fn emit_json_response_for_profile(spec: &JsonResponseSpec, profile: &TargetProfile) -> String {
-    let status = spec.status_js.as_deref().unwrap_or("200");
+    let payload = js_arg_expr(&spec.payload_js);
+    let status = spec
+        .status_js
+        .as_deref()
+        .map(js_arg_expr)
+        .unwrap_or_else(|| "200".to_string());
+    let headers = spec.headers_js.as_deref().map(js_arg_expr);
     if profile.use_fast_json_response {
-        return match (&spec.headers_js, status) {
-            (None, "200") => format!("Response.json({})", spec.payload_js),
-            (None, s) => format!("Response.json({},{{status:{s}}})", spec.payload_js),
-            (Some(h), "200") => format!("Response.json({},{{headers:{h}}})", spec.payload_js),
-            (Some(h), s) => {
-                format!(
-                    "Response.json({},{{status:{s},headers:{h}}})",
-                    spec.payload_js
-                )
-            }
+        return match (&headers, status.as_str()) {
+            (None, "200") => format!("Response.json({payload})"),
+            (None, s) => format!("Response.json({payload},{{status:{s}}})"),
+            (Some(h), "200") => format!("Response.json({payload},{{headers:{h}}})"),
+            (Some(h), s) => format!("Response.json({payload},{{status:{s},headers:{h}}})"),
         };
     }
-    match &spec.headers_js {
-        Some(h) => format!(
-            "new Response(JSON.stringify({}),{{status:{status},headers:{h}}})",
-            spec.payload_js
-        ),
+    match &headers {
+        Some(h) => format!("new Response(JSON.stringify({payload}),{{status:{status},headers:{h}}})"),
         None => format!(
-            "new Response(JSON.stringify({}),{{status:{status},headers:{{\"content-type\":\"application/json\"}}}})",
-            spec.payload_js
+            "new Response(JSON.stringify({payload}),{{status:{status},headers:{{\"content-type\":\"application/json\"}}}})"
         ),
     }
 }
@@ -156,22 +200,29 @@ pub fn emit_string_dispatch_for_profile(
 }
 
 /// Default `TargetProfile`-driven string dispatch lowering split into hoisted table + dispatch statement.
+/// Deduplicates duplicate keys keeping the first arm (preserving first-match-wins semantics).
 pub fn emit_hoisted_string_dispatch_for_profile(
     table: &StringDispatchTable,
     table_var: &str,
     profile: &TargetProfile,
 ) -> EmittedDispatch {
-    if table.arms.len() < profile.string_dispatch_threshold {
+    let mut seen = std::collections::HashSet::with_capacity(table.arms.len());
+    let dedup_arms: Vec<&alloyc_air::StringDispatchArm> = table
+        .arms
+        .iter()
+        .filter(|arm| seen.insert(arm.key.as_str()))
+        .collect();
+
+    if dedup_arms.len() < profile.string_dispatch_threshold {
         return EmittedDispatch {
             hoisted_decl: None,
-            dispatch_stmt: emit_linear_if_dispatch(table),
+            dispatch_stmt: emit_linear_if_dispatch(&table.scrutinee_js, &dedup_arms, table.default_js.as_deref()),
         };
     }
 
     let (hoisted, switch_head) = match profile.string_dispatch_mode {
         StringDispatchMode::NullProtoIntSwitch => {
-            let entries: Vec<String> = table
-                .arms
+            let entries: Vec<String> = dedup_arms
                 .iter()
                 .enumerate()
                 .map(|(i, a)| format!("{}:{i}", js_object_property_key(&a.key)))
@@ -185,8 +236,7 @@ pub fn emit_hoisted_string_dispatch_for_profile(
             )
         }
         StringDispatchMode::MapIntSwitch => {
-            let entries: Vec<String> = table
-                .arms
+            let entries: Vec<String> = dedup_arms
                 .iter()
                 .enumerate()
                 .map(|(i, a)| format!("[{},{i}]", js_string_literal(&a.key)))
@@ -199,7 +249,7 @@ pub fn emit_hoisted_string_dispatch_for_profile(
     };
 
     let mut stmt = switch_head;
-    for (i, arm) in table.arms.iter().enumerate() {
+    for (i, arm) in dedup_arms.iter().enumerate() {
         stmt.push_str(&format!("case {i}:{{{}}}break;", arm.body_js));
     }
     if let Some(def) = &table.default_js {
@@ -213,19 +263,22 @@ pub fn emit_hoisted_string_dispatch_for_profile(
     }
 }
 
-fn emit_linear_if_dispatch(table: &StringDispatchTable) -> String {
+fn emit_linear_if_dispatch(
+    scrutinee_js: &str,
+    arms: &[&alloyc_air::StringDispatchArm],
+    default_js: Option<&str>,
+) -> String {
     let mut out = String::new();
-    for (i, arm) in table.arms.iter().enumerate() {
+    for (i, arm) in arms.iter().enumerate() {
         let kw = if i == 0 { "if" } else { "else if" };
         out.push_str(&format!(
-            "{kw}({}==={}){{{}}}",
-            table.scrutinee_js,
+            "{kw}({scrutinee_js}==={}){{{}}}",
             js_string_literal(&arm.key),
             arm.body_js
         ));
     }
-    if let Some(def) = &table.default_js {
-        if table.arms.is_empty() {
+    if let Some(def) = default_js {
+        if arms.is_empty() {
             out.push_str(def);
         } else {
             out.push_str(&format!("else{{{def}}}"));

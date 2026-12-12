@@ -184,3 +184,261 @@ fn emitted_complete_worker_passes_workerd_constraints() {
         WorkerdConstraintKind::FunctionConstructor
     );
 }
+
+fn find_workerd_binary() -> Option<std::path::PathBuf> {
+    if let Ok(env_path) = std::env::var("WORKERD_BIN") {
+        let p = std::path::PathBuf::from(env_path);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let known = [
+        "/opt/homebrew/Cellar/wrangler/4.148.0/libexec/lib/node_modules/wrangler/node_modules/@cloudflare/workerd-darwin-arm64/bin/workerd",
+        "/opt/homebrew/lib/node_modules/workerd/bin/workerd",
+    ];
+    for candidate in known {
+        let p = std::path::PathBuf::from(candidate);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let which_out = std::process::Command::new("which").arg("workerd").output().ok()?;
+    if which_out.status.success() {
+        let s = String::from_utf8_lossy(&which_out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return Some(std::path::PathBuf::from(s));
+        }
+    }
+    None
+}
+
+#[test]
+fn live_workerd_test_verifies_emitted_primitives_and_edge_cases() {
+    let Some(workerd_bin) = find_workerd_binary() else {
+        eprintln!("skipping live workerd test: workerd binary not found");
+        return;
+    };
+
+    let target = WorkerdTarget::default();
+    let strict_target = target.with_json_undefined_policy(JsonUndefinedPolicy::StrictFetchTypeError);
+
+    let json_ok = target.emit_json_response(&JsonResponseSpec {
+        payload_js: "{ok:true,n:42}".into(),
+        status_js: None,
+        headers_js: None,
+    });
+    let json_comma = target.emit_json_response(&JsonResponseSpec {
+        payload_js: "sideCalls++,{comma:true}".into(),
+        status_js: None,
+        headers_js: None,
+    });
+    let json_headers = target.emit_json_response(&JsonResponseSpec {
+        payload_js: "{err:\"bad\"}".into(),
+        status_js: Some("400".into()),
+        headers_js: Some(r#"{"content-type":"application/problem+json","x-a":"1"}"#.into()),
+    });
+    let json_strict = strict_target.emit_json_response(&JsonResponseSpec {
+        payload_js: "undefined".into(),
+        status_js: None,
+        headers_js: None,
+    });
+    let json_static = target.emit_pre_serialized_json_response(r#"{"static":true}"#, Some("201"));
+
+    // 10-arm table with duplicate key (first-match wins!) and __proto__/constructor/toString
+    let mut arms: Vec<StringDispatchArm> = (0..7)
+        .map(|i| StringDispatchArm {
+            key: format!("/r/{i}"),
+            body_js: format!("return {i};"),
+        })
+        .collect();
+    arms.push(StringDispatchArm {
+        key: "/r/0".into(),
+        body_js: "return 999;".into(),
+    });
+    arms.push(StringDispatchArm {
+        key: "__proto__".into(),
+        body_js: "return 77;".into(),
+    });
+    arms.push(StringDispatchArm {
+        key: "constructor".into(),
+        body_js: "return 88;".into(),
+    });
+    let dispatch = target.emit_hoisted_string_dispatch(
+        &StringDispatchTable {
+            scrutinee_js: "k".into(),
+            arms,
+            default_js: Some("return -1;".into()),
+        },
+        "__wd_rt",
+    );
+    let reclaim_owned = target
+        .emit_buffer_reclaim(&BufferReclaimSpec {
+            binding_js: "buf".into(),
+            kind: BufferKind::TypedArray,
+            static_byte_length: Some(8192),
+            size_var_js: None,
+        })
+        .expect("reclaim owned");
+    let reclaim_dyn = target
+        .emit_buffer_reclaim(&BufferReclaimSpec {
+            binding_js: "view".into(),
+            kind: BufferKind::TypedArray,
+            static_byte_length: None,
+            size_var_js: Some("sz".into()),
+        })
+        .expect("reclaim dyn");
+    let pre_await = target
+        .emit_pre_await_drop(&PreAwaitDropSpec {
+            bindings_js: vec!["heavy".into()],
+        })
+        .expect("pre_await_drop");
+    let url_can_parse = target.emit_url_can_parse(&UrlParseCheckSpec {
+        input_js: "raw".into(),
+    });
+    let url_pathname = target.emit_url_pathname(&UrlPathnameSpec {
+        url_expr_js: "raw".into(),
+    });
+    let digest = target.emit_web_crypto_digest(&WebCryptoDigestSpec {
+        algorithm: CryptoHashAlgorithm::Sha256,
+        data_js: "bytes".into(),
+    });
+    let uuid = target.emit_web_crypto_uuid();
+    let fixed_stream = target.emit_stream_transform(&StreamTransformSpec {
+        fixed_length_js: Some("n".into()),
+    });
+    let ident_stream = target.emit_stream_transform(&StreamTransformSpec {
+        fixed_length_js: None,
+    });
+
+    let test_module = format!(
+        r#"{hoisted}
+function dispatch(k) {{ {dispatch_stmt} }}
+function checkUrl(raw) {{ return {url_can_parse}; }}
+function getPath(raw) {{ return {url_pathname}; }}
+function hash(bytes) {{ return {digest}; }}
+function makeFixed(n) {{ return {fixed_stream}; }}
+function makeIdent() {{ return {ident_stream}; }}
+
+function assert(cond, msg) {{ if (!cond) throw new Error("Assertion failed: " + msg); }}
+
+export default {{
+  async test() {{
+    // 1. JSON fast-paths + comma precedence + custom content-type + strict undefined
+    const rOk = {json_ok};
+    assert(rOk.status === 200 && rOk.headers.get("content-type") === "application/json", "rOk headers");
+    assert(await rOk.text() === '{{"ok":true,"n":42}}', "rOk body");
+
+    let sideCalls = 0;
+    const rComma = {json_comma};
+    assert(sideCalls === 1 && rComma.status === 200 && await rComma.text() === '{{"comma":true}}', "comma expr");
+
+    const rHdr = {json_headers};
+    assert(rHdr.status === 400 && rHdr.headers.get("content-type") === "application/problem+json" && rHdr.headers.get("x-a") === "1", "custom headers");
+
+    let threw = false;
+    try {{ void ({json_strict}); }} catch (e) {{ threw = e instanceof TypeError; }}
+    assert(threw, "strict json throws TypeError on undefined");
+
+    const rStatic = {json_static};
+    assert(rStatic.status === 201 && await rStatic.text() === '{{"static":true}}', "pre-serialized static json");
+
+    // 2. Hoisted NullProtoIntSwitch + first-match dedup + __proto__/constructor safety
+    assert(dispatch("/r/0") === 0, "first-match wins on duplicate key");
+    assert(dispatch("__proto__") === 77, "__proto__ key matches");
+    assert(dispatch("constructor") === 88, "constructor key matches");
+    assert(dispatch("toString") === -1, "inherited Object.prototype key misses");
+    assert(dispatch("/miss") === -1, "unknown key misses");
+
+    // 3. Buffer reclaim: owned freed, borrowed caller preserved
+    const buf = new Uint8Array(8192);
+    buf[0] = 9;
+    try {{ assert(buf[0] === 9, "buf read"); }} finally {{ {reclaim_owned} }}
+    assert(buf.buffer.detached && buf.buffer.byteLength === 0, "owned buf detached");
+
+    const callerAb = new ArrayBuffer(8192);
+    const sz = callerAb;
+    const view = new Uint8Array(sz);
+    try {{ view[0] = 5; }} finally {{ {reclaim_dyn} }}
+    assert(!callerAb.detached && callerAb.byteLength === 8192, "borrowed callerAb preserved");
+
+    // 4. Pre-await drop
+    let heavy = "a".repeat(16384);
+    const len = heavy.length;
+    {pre_await}
+    await Promise.resolve();
+    assert(len === 16384 && heavy === undefined, "pre_await_drop cleared binding");
+
+    // 5. URL.canParse + zero-alloc pathname parity
+    assert(checkUrl("https://example.com/a?b=1") === true, "valid URL");
+    assert(checkUrl("not a url") === false, "invalid URL");
+    for (const u of [
+      "https://example.com",
+      "https://example.com/",
+      "https://example.com?a=1/b",
+      "https://example.com#x/y",
+      "https://example.com/u/1#a?b",
+      "https://[::1]:8787/v1/items?k=v",
+    ]) {{
+      assert(getPath(u) === new URL(u).pathname, "pathname parity for " + u);
+    }}
+
+    // 6. Web Crypto + native JSG Streams
+    const d = await hash(new TextEncoder().encode("workerd"));
+    assert(d.byteLength === 32, "SHA-256 32 bytes");
+    assert(/^[0-9a-f-]{{36}}$/.test({uuid}), "UUID v4");
+
+    const bytes = new TextEncoder().encode("stream-ok");
+    const fixedOut = await new Response(new Response(bytes).body.pipeThrough(makeFixed(bytes.byteLength))).text();
+    const identOut = await new Response(new Response(bytes).body.pipeThrough(makeIdent())).text();
+    assert(fixedOut === "stream-ok" && identOut === "stream-ok", "JSG stream parity");
+  }}
+}};
+"#,
+        hoisted = dispatch.hoisted_decl.expect("hoisted table"),
+        dispatch_stmt = dispatch.dispatch_stmt,
+    );
+
+    let report = target.validate_bundle(&test_module);
+    assert!(
+        report.is_valid(),
+        "test module violated workerd constraints: {:?}",
+        report.violations
+    );
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("alloyc-workerd-test-{stamp}"));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let mod_path = dir.join("test.mjs");
+    let cfg_path = dir.join("config.capnp");
+    std::fs::write(&mod_path, &test_module).expect("write test.mjs");
+    std::fs::write(
+        &cfg_path,
+        r#"using Workerd = import "/workerd/workerd.capnp";
+const config :Workerd.Config = (
+  services = [ (name = "test", worker = .testWorker) ],
+);
+const testWorker :Workerd.Worker = (
+  modules = [ (name = "test.mjs", esModule = embed "test.mjs") ],
+  compatibilityDate = "2026-03-15",
+);
+"#,
+    )
+    .expect("write config.capnp");
+
+    let output = std::process::Command::new(&workerd_bin)
+        .arg("test")
+        .arg(&cfg_path)
+        .output()
+        .expect("spawn workerd test");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        output.status.success(),
+        "workerd test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
