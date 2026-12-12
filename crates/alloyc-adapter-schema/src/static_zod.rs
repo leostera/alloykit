@@ -103,20 +103,31 @@ impl StaticZodEnv {
         // Verified Zod v4 internal core helper -> canonical ctor (e.g. `ia` -> `"string"`).
         let mut zod_core_helpers: FxHashMap<&str, &'static str> = FxHashMap::default();
 
+        let has_zod_marker = source.contains("Zod") || source.contains("_zod");
+        if !has_zod_marker && provenance.is_none() && namespaces.is_empty() {
+            return Self {
+                namespaces,
+                direct_factories,
+            };
+        }
+
         for stmt in &program.body {
             let sp = stmt.span();
             let text = &source[sp.start as usize..sp.end as usize];
             let is_zod_pkg = provenance.is_some_and(|p| p.pkg_at(sp.start as usize) == "zod");
             let looks_zod = is_zod_pkg
-                || text.contains("$Zod")
-                || text.contains("ZodObject")
-                || text.contains("ZodString")
-                || text.contains("ZodNumber")
-                || text.contains("ZodEnum")
-                || text.contains("_zod");
+                || (has_zod_marker
+                    && (text.contains("$Zod")
+                        || text.contains("ZodObject")
+                        || text.contains("ZodString")
+                        || text.contains("ZodNumber")
+                        || text.contains("ZodEnum")
+                        || text.contains("_zod")));
 
             // Detect verified Zod v4 class bindings (`const ps = $constructor("ZodString", ...)`)
-            if let Statement::VariableDeclaration(vd) = stmt {
+            if has_zod_marker
+                && let Statement::VariableDeclaration(vd) = stmt
+            {
                 for d in &vd.declarations {
                     if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
                         if let Some(cls) = extract_zod_class_ctor_name(init) {
@@ -127,7 +138,9 @@ impl StaticZodEnv {
             }
 
             // Detect verified Zod v4 internal core helpers (`function _string(Cls, p) { return new Cls(...{ type: "string" }...); }`)
-            if let Statement::FunctionDeclaration(f) = stmt {
+            if has_zod_marker
+                && let Statement::FunctionDeclaration(f) = stmt
+            {
                 if let (Some(id), Some(body)) = (&f.id, &f.body) {
                     if let Some(core_kind) = detect_zod_core_helper(f, body) {
                         zod_core_helpers.insert(id.name.as_str(), core_kind);

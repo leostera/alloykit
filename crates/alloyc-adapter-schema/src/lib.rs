@@ -1476,6 +1476,17 @@ impl BundleAdapter for SchemaAdapter {
         let mut zod_namespaces: FxHashSet<String> = FxHashSet::default();
         let has_openapi_spec_gen =
             ctx.source.contains("generateSpecs(") || ctx.source.contains("openAPISpecs(");
+        // Precompute whole-source marker presence ONCE so non-matching bundles avoid 8+ substring scans per statement.
+        let has_add_validated_data = ctx.source.contains(".addValidatedData(");
+        let has_tilde_run = ctx.source.contains("~run");
+        let has_ak_compile_marker = ctx.source.contains(
+            "compile() fallback requires a Zod, Valibot, ArkType, Yup, or Standard Schema v1 object",
+        );
+        let has_create_json_parser = ctx.source.contains("createJsonParser(");
+        let has_json_stringify = ctx.source.contains("JSON.stringify(");
+        let has_new_function = ctx.source.contains("new Function");
+        let has_compile_or_json_schema =
+            ctx.source.contains("compile") || ctx.source.contains("toJSONSchema");
 
         // First pass: detect hono/validator + @hono/*-validator + hono-openapi + valibot runners + Zod/AlloyKit helpers
         for stmt in &ctx.program.body {
@@ -1484,11 +1495,16 @@ impl BundleAdapter for SchemaAdapter {
             let pkg = ctx.provenance.map(|p| p.pkg_at(s_span.start as usize));
 
             // Structural fingerprint of hono/validator: contains ".addValidatedData(" and "instanceof Response"
-            if s_text.contains(".addValidatedData(") && s_text.contains("instanceof Response") {
+            if has_add_validated_data
+                && s_text.contains(".addValidatedData(")
+                && s_text.contains("instanceof Response")
+            {
                 collect_top_level_decl_names(stmt, &mut hono_validator_fns);
             }
             // Structural fingerprint of Valibot runner functions (`parse`, `safeParse`, `is`, `parseAsync`, `safeParseAsync`)
-            if let Some(method) = classify_valibot_runner(s_text) {
+            if has_tilde_run
+                && let Some(method) = classify_valibot_runner(s_text)
+            {
                 let mut names = FxHashSet::default();
                 collect_top_level_decl_names(stmt, &mut names);
                 for n in names {
@@ -1496,13 +1512,16 @@ impl BundleAdapter for SchemaAdapter {
                 }
             }
             // Structural fingerprints of @alloykit/schema runtime macro helpers
-            if s_text.contains("compile() fallback requires a Zod, Valibot, ArkType, Yup, or Standard Schema v1 object") {
+            if has_ak_compile_marker
+                && s_text.contains("compile() fallback requires a Zod, Valibot, ArkType, Yup, or Standard Schema v1 object")
+            {
                 collect_top_level_decl_names(stmt, &mut alloykit_compile_fns);
             }
-            if s_text.contains("createJsonParser(") && s_text.len() < 400 {
+            if has_create_json_parser && s_text.len() < 400 && s_text.contains("createJsonParser(") {
                 collect_top_level_decl_names(stmt, &mut alloykit_compile_json_fns);
             }
-            if s_text.contains("JSON.stringify(")
+            if has_json_stringify
+                && s_text.contains("JSON.stringify(")
                 && (s_text.contains("compileStringify")
                     || (!alloykit_compile_fns.is_empty() && s_text.len() < 120))
             {
@@ -1517,7 +1536,7 @@ impl BundleAdapter for SchemaAdapter {
                     collect_top_level_decl_names(stmt, &mut hono_wrapper_fns);
                 }
                 if p == "zod" {
-                    if s_text.contains("new Function") {
+                    if has_new_function && s_text.contains("new Function") {
                         collect_top_level_decl_names(stmt, &mut zod_compile_fns);
                     }
                     if s_text.contains("compile") || s_text.contains("ZodObject") || s_text.contains("__export") || s_text.contains("toJSONSchema") {
@@ -1526,12 +1545,14 @@ impl BundleAdapter for SchemaAdapter {
                 }
             } else {
                 // Without provenance: exact Zod compile/namespace markers (R10-10a: never arbitrary userObj.compile!)
-                if s_text.contains("new Function")
+                if has_new_function
+                    && s_text.contains("new Function")
                     && (s_text.contains("_zod") || s_text.contains("ZodError") || s_text.contains("safeParse"))
                 {
                     collect_top_level_decl_names(stmt, &mut zod_compile_fns);
                 }
-                if (s_text.contains("compile") || s_text.contains("toJSONSchema"))
+                if has_compile_or_json_schema
+                    && (s_text.contains("compile") || s_text.contains("toJSONSchema"))
                     && (s_text.contains("new Function") || s_text.contains("ZodObject") || s_text.contains("$Zod"))
                 {
                     collect_top_level_decl_names(stmt, &mut zod_namespaces);
@@ -1582,11 +1603,12 @@ impl BundleAdapter for SchemaAdapter {
                     if !is_fn_decl_or_fn_var(stmt) {
                         continue;
                     }
-                    let mut rc = RefCollector {
-                        refs: FxHashSet::default(),
+                    let mut finder = ContainsAnyIdent {
+                        targets: &hop1,
+                        found: false,
                     };
-                    rc.visit_statement(stmt);
-                    if rc.refs.iter().any(|r| hop1.contains(r)) {
+                    finder.visit_statement(stmt);
+                    if finder.found {
                         collect_top_level_decl_names(stmt, &mut hono_wrapper_fns);
                     }
                 }
@@ -1642,6 +1664,14 @@ impl BundleAdapter for SchemaAdapter {
         let has_arktype = ctx.source.contains("arkKind")
             || ctx.source.contains("ArkErrors")
             || ctx.source.contains("arktype");
+        let has_yup = ctx.source.contains("__isYupSchema__")
+            || ctx.source.contains(".validateSync(")
+            || ctx.source.contains(".isValidSync(")
+            || ctx.source.contains("yup");
+        let has_valibot = has_tilde_run
+            || !static_valibot_env.is_empty()
+            || !valibot_call_fns.is_empty()
+            || (ctx.source.contains("kind:") && ctx.source.contains("\"schema\""));
 
         // 2. Scan AST for:
         //    - schemaVar.safeParse/parse/safeParseAsync/parseAsync(...), schemaVar["~standard"]
@@ -1661,7 +1691,10 @@ impl BundleAdapter for SchemaAdapter {
             alloykit_compile_stringify_fns: &alloykit_compile_stringify_fns,
             zod_namespaces: &zod_namespaces,
             has_arktype,
+            has_yup,
+            has_valibot,
             has_hono_validator: !hono_validator_fns.is_empty() && !has_openapi_spec_gen,
+            scope: ScopeStack::new(),
             candidates: FxHashSet::default(),
             inline_exprs: Vec::new(),
             compile_sites: Vec::new(),
@@ -2463,17 +2496,78 @@ fn is_valid_hono_target_str(expr: &Expression<'_>) -> bool {
     false
 }
 
-struct SchemaCallScanner<'a> {
-    decl_inits: &'a FxHashMap<String, (usize, usize, usize)>,
-    hono_wrapper_fns: &'a FxHashSet<String>,
-    valibot_call_fns: &'a FxHashMap<String, &'static str>,
-    zod_compile_fns: &'a FxHashSet<String>,
-    alloykit_compile_fns: &'a FxHashSet<String>,
-    alloykit_compile_json_fns: &'a FxHashSet<String>,
-    alloykit_compile_stringify_fns: &'a FxHashSet<String>,
-    zod_namespaces: &'a FxHashSet<String>,
+fn push_scanner_binding_filtered<'a, F: Fn(&str) -> bool>(
+    pat: &BindingPattern<'a>,
+    scope: &mut ScopeStack<'a>,
+    pred: &F,
+) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => scope.push_if(id.name.as_str(), pred),
+        BindingPattern::ObjectPattern(obj) => {
+            for p in &obj.properties {
+                push_scanner_binding_filtered(&p.value, scope, pred);
+            }
+            if let Some(r) = &obj.rest {
+                push_scanner_binding_filtered(&r.argument, scope, pred);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for el in &arr.elements {
+                if let Some(bp) = el.as_binding_pattern() {
+                    push_scanner_binding_filtered(bp, scope, pred);
+                }
+            }
+            if let Some(r) = &arr.rest {
+                push_scanner_binding_filtered(&r.argument, scope, pred);
+            }
+        }
+        BindingPattern::AssignmentPattern(a) => {
+            push_scanner_binding_filtered(&a.left, scope, pred)
+        }
+    }
+}
+
+fn push_scanner_stmt_decls<'a, F: Fn(&str) -> bool>(
+    stmts: &[Statement<'a>],
+    scope: &mut ScopeStack<'a>,
+    pred: &F,
+) {
+    for stmt in stmts {
+        match stmt {
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    push_scanner_binding_filtered(&d.id, scope, pred);
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    scope.push_if(id.name.as_str(), pred);
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    scope.push_if(id.name.as_str(), pred);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct SchemaCallScanner<'a, 's> {
+    decl_inits: &'s FxHashMap<String, (usize, usize, usize)>,
+    hono_wrapper_fns: &'s FxHashSet<String>,
+    valibot_call_fns: &'s FxHashMap<String, &'static str>,
+    zod_compile_fns: &'s FxHashSet<String>,
+    alloykit_compile_fns: &'s FxHashSet<String>,
+    alloykit_compile_json_fns: &'s FxHashSet<String>,
+    alloykit_compile_stringify_fns: &'s FxHashSet<String>,
+    zod_namespaces: &'s FxHashSet<String>,
     has_arktype: bool,
+    has_yup: bool,
+    has_valibot: bool,
     has_hono_validator: bool,
+    scope: ScopeStack<'a>,
     candidates: FxHashSet<String>,
     inline_exprs: Vec<(usize, usize, Vec<String>)>,
     compile_sites: Vec<CompileSite>,
@@ -2482,7 +2576,113 @@ struct SchemaCallScanner<'a> {
     valibot_inline_sites: Vec<ValibotInlineSite>,
 }
 
-impl<'a> Visit<'a> for SchemaCallScanner<'_> {
+impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
+    fn visit_function(
+        &mut self,
+        func: &oxc_ast::ast::Function<'a>,
+        flags: oxc_syntax::scope::ScopeFlags,
+    ) {
+        let mark = self.scope.mark();
+        let decls = self.decl_inits;
+        let pred = |n: &str| decls.contains_key(n);
+        if let Some(id) = &func.id {
+            self.scope.push_if(id.name.as_str(), &pred);
+        }
+        for p in &func.params.items {
+            push_scanner_binding_filtered(&p.pattern, &mut self.scope, &pred);
+        }
+        if let Some(r) = &func.params.rest {
+            push_scanner_binding_filtered(&r.rest.argument, &mut self.scope, &pred);
+        }
+        walk::walk_function(self, func, flags);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_arrow_function_expression(
+        &mut self,
+        arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+    ) {
+        let mark = self.scope.mark();
+        let decls = self.decl_inits;
+        let pred = |n: &str| decls.contains_key(n);
+        for p in &arrow.params.items {
+            push_scanner_binding_filtered(&p.pattern, &mut self.scope, &pred);
+        }
+        if let Some(r) = &arrow.params.rest {
+            push_scanner_binding_filtered(&r.rest.argument, &mut self.scope, &pred);
+        }
+        walk::walk_arrow_function_expression(self, arrow);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_function_body(&mut self, body: &oxc_ast::ast::FunctionBody<'a>) {
+        let mark = self.scope.mark();
+        let decls = self.decl_inits;
+        let pred = |n: &str| decls.contains_key(n);
+        push_scanner_stmt_decls(&body.statements, &mut self.scope, &pred);
+        walk::walk_function_body(self, body);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
+        let mark = self.scope.mark();
+        let decls = self.decl_inits;
+        let pred = |n: &str| decls.contains_key(n);
+        push_scanner_stmt_decls(&block.body, &mut self.scope, &pred);
+        walk::walk_block_statement(self, block);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        let decls = self.decl_inits;
+        let pred = |n: &str| decls.contains_key(n);
+        if let Some(param) = &clause.param {
+            push_scanner_binding_filtered(&param.pattern, &mut self.scope, &pred);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
+        let mark = self.scope.mark();
+        let decls = self.decl_inits;
+        let pred = |n: &str| decls.contains_key(n);
+        if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
+            for d in &vd.declarations {
+                push_scanner_binding_filtered(&d.id, &mut self.scope, &pred);
+            }
+        }
+        walk::walk_for_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
+        let mark = self.scope.mark();
+        let decls = self.decl_inits;
+        let pred = |n: &str| decls.contains_key(n);
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_scanner_binding_filtered(&d.id, &mut self.scope, &pred);
+            }
+        }
+        walk::walk_for_in_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
+        let mark = self.scope.mark();
+        let decls = self.decl_inits;
+        let pred = |n: &str| decls.contains_key(n);
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_scanner_binding_filtered(&d.id, &mut self.scope, &pred);
+            }
+        }
+        walk::walk_for_of_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
     fn visit_computed_member_expression(
         &mut self,
         me: &oxc_ast::ast::ComputedMemberExpression<'a>,
@@ -2491,7 +2691,7 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
             if lit.value.as_str() == Some("~standard") {
                 if let Expression::Identifier(id) = unwrap_parens(&me.object) {
                     let name = id.name.as_str();
-                    if self.decl_inits.contains_key(name) {
+                    if self.decl_inits.contains_key(name) && !self.scope.is_shadowed(name) {
                         self.candidates.insert(name.to_string());
                     }
                 }
@@ -2506,42 +2706,42 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
         // 1. schemaVar.safeParse / .parse / .assert / .allows / .validateSync / .isValidSync / .cast ...
         if let Expression::StaticMemberExpression(me) = callee {
             let prop = me.property.name.as_str();
-            if matches!(
+            let is_schema_method = matches!(
                 prop,
-                "safeParse"
-                    | "parse"
-                    | "safeParseAsync"
-                    | "parseAsync"
-                    | "is"
-                    | "assert"
-                    | "allows"
-                    | "validateSync"
-                    | "isValidSync"
-                    | "validate"
-                    | "isValid"
-                    | "cast"
-            ) {
+                "safeParse" | "parse" | "safeParseAsync" | "parseAsync"
+            ) || (self.has_valibot && prop == "is")
+                || (self.has_arktype && matches!(prop, "assert" | "allows"))
+                || (self.has_yup
+                    && matches!(
+                        prop,
+                        "validateSync" | "isValidSync" | "validate" | "isValid" | "cast"
+                    ));
+            if is_schema_method {
                 if let Expression::Identifier(id) = unwrap_parens(&me.object) {
                     let name = id.name.as_str();
-                    if self.decl_inits.contains_key(name) {
+                    if self.decl_inits.contains_key(name) && !self.scope.is_shadowed(name) {
                         self.candidates.insert(name.to_string());
                     }
                 }
                 // Also handle v.safeParse(Schema, input) / v.parse(Schema, input) / v.is(Schema, input)
                 // (both identifier schemas AND inline expressions like `v.parse(v.object(...), x)`)
-                if let Some(v_method) = match prop {
-                    "safeParse" => Some("safeParse"),
-                    "parse" => Some("parse"),
-                    "safeParseAsync" => Some("safeParseAsync"),
-                    "parseAsync" => Some("parseAsync"),
-                    "is" => Some("is"),
-                    _ => None,
-                } && call.arguments.len() >= 2
+                if self.has_valibot
+                    && let Some(v_method) = match prop {
+                        "safeParse" => Some("safeParse"),
+                        "parse" => Some("parse"),
+                        "safeParseAsync" => Some("safeParseAsync"),
+                        "parseAsync" => Some("parseAsync"),
+                        "is" => Some("is"),
+                        _ => None,
+                    }
+                    && call.arguments.len() >= 2
                 {
                     if let Some(arg0) = call.arguments[0].as_expression() {
                         let a0u = unwrap_parens(arg0);
                         if let Expression::Identifier(id) = a0u {
-                            if self.decl_inits.contains_key(id.name.as_str()) {
+                            if self.decl_inits.contains_key(id.name.as_str())
+                                && !self.scope.is_shadowed(id.name.as_str())
+                            {
                                 self.candidates.insert(id.name.as_str().to_string());
                                 if call.arguments.len() == 2
                                     && let Some(arg1) = call.arguments[1].as_expression()

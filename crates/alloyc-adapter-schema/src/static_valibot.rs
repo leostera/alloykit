@@ -237,104 +237,127 @@ impl StaticValibotEnv {
         let mut namespaces = FxHashSet::default();
         let mut direct_fns: FxHashMap<String, &'static str> = FxHashMap::default();
 
+        // Hoist full-source substring scans ONCE before iterating statements (prevents O(N*M) scans!).
+        let has_tilde_run = source.contains("~run");
+        if provenance.is_none() && !has_tilde_run && !source.contains("kind:") {
+            return Self {
+                namespaces,
+                direct_fns,
+            };
+        }
+
         for stmt in &program.body {
-            let sp = stmt.span();
-            let text = &source[sp.start as usize..sp.end as usize];
-            let is_valibot_pkg = provenance.is_some_and(|p| p.pkg_at(sp.start as usize) == "valibot");
-
-            // 1. Direct function declarations inside valibot package (or structurally recognized without provenance)
-            let is_valibot_fn_body = is_valibot_pkg
-                || text.contains("~run")
-                || (text.contains("kind:")
-                    && (text.contains("\"schema\"")
-                        || text.contains("\"validation\"")
-                        || text.contains("\"transformation\"")
-                        || text.contains("\"metadata\"")));
-            if is_valibot_fn_body
-                && let Statement::FunctionDeclaration(f) = stmt
-                && let Some(id) = &f.id
-            {
-                let raw = id.name.as_str();
-                // Strip esbuild deduplication suffix (`string2`, `object2`)
-                let stripped = raw.trim_end_matches(|c: char| c.is_ascii_digit());
-                if let Some(canon) = canonical_valibot_fn(raw).or_else(|| canonical_valibot_fn(stripped))
-                {
-                    direct_fns.insert(raw.to_string(), canon);
+            match stmt {
+                // 1. Direct function declarations inside valibot package (or structurally recognized without provenance).
+                //    Check canonical Valibot name FIRST (O(1) match) before touching provenance or scanning text!
+                Statement::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        let raw = id.name.as_str();
+                        let stripped = raw.trim_end_matches(|c: char| c.is_ascii_digit());
+                        if let Some(canon) =
+                            canonical_valibot_fn(raw).or_else(|| canonical_valibot_fn(stripped))
+                        {
+                            let sp = stmt.span();
+                            let is_valibot_pkg = provenance
+                                .is_some_and(|p| p.pkg_at(sp.start as usize) == "valibot");
+                            let is_valibot_fn_body = if is_valibot_pkg {
+                                true
+                            } else {
+                                let text = &source[sp.start as usize..sp.end as usize];
+                                (has_tilde_run && text.contains("~run"))
+                                    || (text.contains("kind:")
+                                        && (text.contains("\"schema\"")
+                                            || text.contains("\"validation\"")
+                                            || text.contains("\"transformation\"")
+                                            || text.contains("\"metadata\"")))
+                            };
+                            if is_valibot_fn_body {
+                                direct_fns.insert(raw.to_string(), canon);
+                            }
+                        }
+                    }
                 }
-            }
-
-            // 2. `__export(valibot_exports, { object: () => object, string: () => string, ... })`
-            if (is_valibot_pkg || source.contains("~run"))
-                && let Statement::ExpressionStatement(es) = stmt
-                && let Expression::CallExpression(call) = unwrap_parens(&es.expression)
-                && call.arguments.len() == 2
-                && let (
-                    Some(Expression::Identifier(ns_id)),
-                    Some(Expression::ObjectExpression(obj)),
-                ) = (
-                    call.arguments[0].as_expression().map(unwrap_parens),
-                    call.arguments[1].as_expression().map(unwrap_parens),
-                )
-            {
-                let mut matched_valibot_exports = 0usize;
-                for p in &obj.properties {
-                    if let ObjectPropertyKind::ObjectProperty(op) = p
-                        && let Some(k) = prop_key_name(&op.key)
+                // 2. `__export(valibot_exports, { object: () => object, string: () => string, ... })`
+                Statement::ExpressionStatement(es) => {
+                    if let Expression::CallExpression(call) = unwrap_parens(&es.expression)
+                        && call.arguments.len() == 2
+                        && let (
+                            Some(Expression::Identifier(ns_id)),
+                            Some(Expression::ObjectExpression(obj)),
+                        ) = (
+                            call.arguments[0].as_expression().map(unwrap_parens),
+                            call.arguments[1].as_expression().map(unwrap_parens),
+                        )
                     {
-                        let getter_known = extract_getter_ident(&op.value)
-                            .is_some_and(|fn_name| direct_fns.contains_key(&fn_name));
-                        if getter_known
-                            || matches!(
-                                k.as_str(),
-                                "strictObject"
-                                    | "looseObject"
-                                    | "objectWithRest"
-                                    | "safeParse"
-                                    | "parse"
-                                    | "minLength"
-                                    | "exactOptional"
-                                    | "picklist"
-                                    | "variant"
-                                    | "fallback"
-                                    | "nullish"
-                            )
-                        {
-                            matched_valibot_exports += 1;
+                        let is_valibot_pkg = provenance
+                            .is_some_and(|p| p.pkg_at(stmt.span().start as usize) == "valibot");
+                        if is_valibot_pkg || has_tilde_run {
+                            let mut matched_valibot_exports = 0usize;
+                            for p in &obj.properties {
+                                if let ObjectPropertyKind::ObjectProperty(op) = p
+                                    && let Some(k) = prop_key_name(&op.key)
+                                {
+                                    let getter_known = extract_getter_ident(&op.value)
+                                        .is_some_and(|fn_name| direct_fns.contains_key(&fn_name));
+                                    if getter_known
+                                        || matches!(
+                                            k.as_str(),
+                                            "strictObject"
+                                                | "looseObject"
+                                                | "objectWithRest"
+                                                | "safeParse"
+                                                | "parse"
+                                                | "minLength"
+                                                | "exactOptional"
+                                                | "picklist"
+                                                | "variant"
+                                                | "fallback"
+                                                | "nullish"
+                                        )
+                                    {
+                                        matched_valibot_exports += 1;
+                                    }
+                                }
+                            }
+                            if matched_valibot_exports >= 2 {
+                                namespaces.insert(ns_id.name.as_str().to_string());
+                                for p in &obj.properties {
+                                    if let ObjectPropertyKind::ObjectProperty(op) = p
+                                        && let Some(k) = prop_key_name(&op.key)
+                                        && let Some(canon) = canonical_valibot_fn(&k)
+                                        && let Some(fn_name) = extract_getter_ident(&op.value)
+                                    {
+                                        direct_fns.insert(fn_name, canon);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                if matched_valibot_exports >= 2 {
-                    namespaces.insert(ns_id.name.as_str().to_string());
-                    for p in &obj.properties {
-                        if let ObjectPropertyKind::ObjectProperty(op) = p
-                            && let Some(k) = prop_key_name(&op.key)
-                            && let Some(canon) = canonical_valibot_fn(&k)
-                            && let Some(fn_name) = extract_getter_ident(&op.value)
-                        {
-                            direct_fns.insert(fn_name, canon);
-                        }
-                    }
-                }
+                _ => {}
             }
         }
 
         // Propagate simple namespace aliases (`var v = valibot_exports;`)
-        for _ in 0..3 {
-            let prev = namespaces.len();
-            for stmt in &program.body {
-                if let Statement::VariableDeclaration(vd) = stmt {
-                    for d in &vd.declarations {
-                        if let (BindingPattern::BindingIdentifier(lhs), Some(init)) = (&d.id, &d.init)
-                            && let Expression::Identifier(rhs) = unwrap_parens(init)
-                            && namespaces.contains(rhs.name.as_str())
-                        {
-                            namespaces.insert(lhs.name.as_str().to_string());
+        if !namespaces.is_empty() {
+            for _ in 0..3 {
+                let prev = namespaces.len();
+                for stmt in &program.body {
+                    if let Statement::VariableDeclaration(vd) = stmt {
+                        for d in &vd.declarations {
+                            if let (BindingPattern::BindingIdentifier(lhs), Some(init)) =
+                                (&d.id, &d.init)
+                                && let Expression::Identifier(rhs) = unwrap_parens(init)
+                                && namespaces.contains(rhs.name.as_str())
+                            {
+                                namespaces.insert(lhs.name.as_str().to_string());
+                            }
                         }
                     }
                 }
-            }
-            if namespaces.len() == prev {
-                break;
+                if namespaces.len() == prev {
+                    break;
+                }
             }
         }
 
