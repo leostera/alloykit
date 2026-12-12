@@ -60,11 +60,20 @@ pub enum SchemaCheck {
     MultipleOf(f64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionalKind {
+    Required,
+    /// `Schema.optional(S)`: absent key OR explicit `undefined` allowed.
+    Optional,
+    /// `Schema.optionalKey(S)`: absent key allowed; explicit `undefined` must satisfy `S`.
+    OptionalKey,
+}
+
 #[derive(Debug, Clone)]
 pub struct SchemaProp {
     pub name: String,
     pub schema: SchemaAst,
-    pub optional: bool,
+    pub optional: OptionalKind,
 }
 
 #[derive(Debug, Clone)]
@@ -364,21 +373,24 @@ impl<'a> SchemaParseEnv<'a> {
     fn parse_struct_field<'b>(
         &mut self,
         expr: &'b Expression<'a>,
-    ) -> Result<(SchemaAst, bool), UnsupportedEffect> {
+    ) -> Result<(SchemaAst, OptionalKind), UnsupportedEffect> {
         let u = unwrap_parens(expr);
         if let Expression::CallExpression(call) = u {
-            if matches!(
-                self.schema_member(&call.callee),
-                Some("optional" | "optionalKey")
-            ) && call.arguments.len() == 1
-            {
-                let inner_expr = call.arguments[0].as_expression().ok_or_else(|| {
-                    UnsupportedEffect::new("Schema.optional expects expression")
-                })?;
-                return Ok((self.parse_schema(inner_expr)?, true));
+            if call.arguments.len() == 1 {
+                let kind = match self.schema_member(&call.callee) {
+                    Some("optional") => Some(OptionalKind::Optional),
+                    Some("optionalKey") => Some(OptionalKind::OptionalKey),
+                    _ => None,
+                };
+                if let Some(opt_kind) = kind {
+                    let inner_expr = call.arguments[0].as_expression().ok_or_else(|| {
+                        UnsupportedEffect::new("Schema.optional expects expression")
+                    })?;
+                    return Ok((self.parse_schema(inner_expr)?, opt_kind));
+                }
             }
         }
-        Ok((self.parse_schema(u)?, false))
+        Ok((self.parse_schema(u)?, OptionalKind::Required))
     }
 
     fn parse_array_call<'b>(
@@ -562,7 +574,15 @@ fn parse_schema_check_call(
         "isLessThanOrEqualTo" | "lessThanOrEqualTo" => {
             Ok(SchemaCheck::LessThanOrEqualTo(eval_num(first_expr()?)?))
         }
-        "isMultipleOf" | "multipleOf" => Ok(SchemaCheck::MultipleOf(eval_num(first_expr()?)?)),
+        "isMultipleOf" | "multipleOf" => {
+            let d = eval_num(first_expr()?)?;
+            if !d.is_finite() || d == 0.0 {
+                return Err(UnsupportedEffect::new(
+                    "Schema.isMultipleOf requires finite non-zero divisor",
+                ));
+            }
+            Ok(SchemaCheck::MultipleOf(d.abs()))
+        }
         "isPositive" | "positive" => Ok(SchemaCheck::GreaterThan(0.0)),
         "isNonNegative" | "nonNegative" => Ok(SchemaCheck::GreaterThanOrEqualTo(0.0)),
         "isNegative" | "negative" => Ok(SchemaCheck::LessThan(0.0)),
@@ -768,14 +788,7 @@ fn emit_checks(ctx: &EmitCtx<'_>, v: &str, path_expr: &str, checks: &[SchemaChec
                     )
                 )
             ),
-            SchemaCheck::MultipleOf(d) => format!(
-                "if ({v} % {} !== 0) {}\n",
-                format_js_number(*d),
-                ctx.fail_stmt(
-                    path_expr,
-                    &format!("expected multiple of {}", format_js_number(*d))
-                )
-            ),
+            SchemaCheck::MultipleOf(d) => emit_multiple_of_check(ctx, v, path_expr, *d),
         };
         out.push_str(&line);
     }
@@ -914,7 +927,7 @@ fn emit_struct(
         )
     };
 
-    let has_optional = props.iter().any(|p| p.optional);
+    let has_optional = props.iter().any(|p| p.optional != OptionalKind::Required);
     if !has_optional {
         emit_struct_required(ctx, props, checks, v, path_expr, hints.as_ref(), &mut code);
         return code;
@@ -922,6 +935,31 @@ fn emit_struct(
 
     emit_struct_with_optional(ctx, props, checks, v, path_expr, &mut code);
     code
+}
+
+fn is_object_proto_key(name: &str) -> bool {
+    matches!(
+        name,
+        "__proto__"
+            | "constructor"
+            | "prototype"
+            | "toString"
+            | "valueOf"
+            | "hasOwnProperty"
+            | "isPrototypeOf"
+            | "propertyIsEnumerable"
+            | "toLocaleString"
+    )
+}
+
+fn emit_safe_prop_set(out_var: &str, prop_name: &str, key_lit: &str, val_expr: &str) -> String {
+    if prop_name == "__proto__" {
+        format!(
+            "Object.defineProperty({out_var}, \"__proto__\", {{ value: {val_expr}, enumerable: true, writable: true, configurable: true }});\n"
+        )
+    } else {
+        format!("{out_var}[{key_lit}] = {val_expr};\n")
+    }
 }
 
 fn emit_struct_required(
@@ -947,9 +985,9 @@ fn emit_struct_required(
         }
         let prop_var = ctx.next_var("_p");
         let prop_path = format!("{path_expr} + \".\" + {key_lit}");
-        if !prop.schema.rejects_undefined() {
+        if !prop.schema.rejects_undefined() || is_object_proto_key(&prop.name) {
             code.push_str(&format!(
-                "if (!({key_lit} in {v})) {}\n",
+                "if (!Object.prototype.hasOwnProperty.call({v}, {key_lit})) {}\n",
                 ctx.fail_stmt(&prop_path, "missing required property")
             ));
         }
@@ -981,26 +1019,44 @@ fn emit_struct_with_optional(
         let prop_var = ctx.next_var("_p");
         let prop_path = format!("{path_expr} + \".\" + {key_lit}");
         let prop_check = emit_node(ctx, &prop.schema, &prop_var, &prop_path, None);
-        if prop.optional {
-            code.push_str(&format!("if ({key_lit} in {v}) {{\n"));
-            code.push_str(&format!("  let {prop_var} = {v}[{key_lit}];\n"));
-            code.push_str(&format!(
-                "  if ({prop_var} !== undefined) {{\n{prop_check}  }}\n"
-            ));
-            if rebuild {
-                code.push_str(&format!("  {out_var}[{key_lit}] = {prop_var};\n"));
-            }
-            code.push_str("}\n");
-        } else {
-            if !prop.schema.rejects_undefined() {
+        match prop.optional {
+            OptionalKind::Optional => {
                 code.push_str(&format!(
-                    "if (!({key_lit} in {v})) {}\n",
-                    ctx.fail_stmt(&prop_path, "missing required property")
+                    "if (Object.prototype.hasOwnProperty.call({v}, {key_lit})) {{\n"
                 ));
+                code.push_str(&format!("  let {prop_var} = {v}[{key_lit}];\n"));
+                code.push_str(&format!(
+                    "  if ({prop_var} !== undefined) {{\n{prop_check}  }}\n"
+                ));
+                if rebuild {
+                    code.push_str("  ");
+                    code.push_str(&emit_safe_prop_set(&out_var, &prop.name, &key_lit, &prop_var));
+                }
+                code.push_str("}\n");
             }
-            code.push_str(&format!("let {prop_var} = {v}[{key_lit}];\n{prop_check}"));
-            if rebuild {
-                code.push_str(&format!("{out_var}[{key_lit}] = {prop_var};\n"));
+            OptionalKind::OptionalKey => {
+                code.push_str(&format!(
+                    "if (Object.prototype.hasOwnProperty.call({v}, {key_lit})) {{\n"
+                ));
+                code.push_str(&format!("  let {prop_var} = {v}[{key_lit}];\n"));
+                code.push_str(&prop_check);
+                if rebuild {
+                    code.push_str("  ");
+                    code.push_str(&emit_safe_prop_set(&out_var, &prop.name, &key_lit, &prop_var));
+                }
+                code.push_str("}\n");
+            }
+            OptionalKind::Required => {
+                if !prop.schema.rejects_undefined() || is_object_proto_key(&prop.name) {
+                    code.push_str(&format!(
+                        "if (!Object.prototype.hasOwnProperty.call({v}, {key_lit})) {}\n",
+                        ctx.fail_stmt(&prop_path, "missing required property")
+                    ));
+                }
+                code.push_str(&format!("let {prop_var} = {v}[{key_lit}];\n{prop_check}"));
+                if rebuild {
+                    code.push_str(&emit_safe_prop_set(&out_var, &prop.name, &key_lit, &prop_var));
+                }
             }
         }
     }
@@ -1024,7 +1080,8 @@ fn find_discriminator<'a>(branches: &'a [SchemaAst]) -> Option<&'a str> {
         return None;
     }
     for cand in first_props {
-        if cand.optional || !matches!(cand.schema, SchemaAst::Literal(_)) {
+        if cand.optional != OptionalKind::Required || !matches!(cand.schema, SchemaAst::Literal(_))
+        {
             continue;
         }
         let mut seen = FxHashSet::default();
@@ -1034,7 +1091,9 @@ fn find_discriminator<'a>(branches: &'a [SchemaAst]) -> Option<&'a str> {
                 valid = false;
                 break;
             };
-            let matched = props.iter().find(|p| p.name == cand.name && !p.optional);
+            let matched = props
+                .iter()
+                .find(|p| p.name == cand.name && p.optional == OptionalKind::Required);
             let Some(SchemaProp {
                 schema: SchemaAst::Literal(lit),
                 ..
@@ -1102,8 +1161,19 @@ fn emit_discriminated_union(
     path_expr: &str,
 ) -> String {
     let key_lit = js_str(disc_key);
+    let own_guard = if is_object_proto_key(disc_key) {
+        format!(
+            "if (!Object.prototype.hasOwnProperty.call({v}, {key_lit})) {}\n",
+            ctx.fail_stmt(
+                &format!("{path_expr} + \".\" + {key_lit}"),
+                "unexpected discriminator"
+            )
+        )
+    } else {
+        String::new()
+    };
     let mut code = format!(
-        "if (typeof {v} !== \"object\" || {v} === null || Array.isArray({v})) {}\nswitch ({v}[{key_lit}]) {{\n",
+        "if (typeof {v} !== \"object\" || {v} === null || Array.isArray({v})) {}\n{own_guard}switch ({v}[{key_lit}]) {{\n",
         ctx.fail_stmt(path_expr, "expected object")
     );
     for branch in branches {
@@ -1249,4 +1319,32 @@ fn format_obj_literal_key(name: &str, key_lit: &str) -> String {
     } else {
         key_lit.to_string()
     }
+}
+
+/// Convert a positive finite float to `(digits_str, base10_exponent)` matching Effect v4's
+/// `Number.toScientificInteger(d)` (e.g. `0.1` -> `("1", -1)`, `0.25` -> `("25", -2)`).
+fn float_to_scientific_integer(d: f64) -> (String, i32) {
+    let sci = format!("{:e}", d.abs());
+    let (mant, exp_str) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    let digits: String = mant.chars().filter(|&c| c != '.').collect();
+    let adjusted_exp = exp - (digits.len() as i32) + 1;
+    (digits, adjusted_exp)
+}
+
+/// Emit floating-point-safe `Schema.isMultipleOf(d)` check matching Effect v4's `Number.remainder(v, d) === 0`.
+fn emit_multiple_of_check(ctx: &EmitCtx<'_>, v: &str, path_expr: &str, d: f64) -> String {
+    let d_abs = d.abs();
+    let fail = ctx.fail_stmt(
+        path_expr,
+        &format!("expected multiple of {}", format_js_number(d_abs)),
+    );
+    if d_abs.fract() == 0.0 && d_abs <= 9_007_199_254_740_991.0 {
+        let d_lit = format_js_number(d_abs);
+        return format!("if (!Number.isFinite({v}) || {v} % {d_lit} !== 0) {fail}\n");
+    }
+    let (dc, de) = float_to_scientific_integer(d_abs);
+    format!(
+        "if (!Number.isFinite({v}) || (() => {{ const _s = Math.abs({v}).toExponential(), _i = _s.indexOf(\"e\"), _dg = _s.slice(0, _i).replace(\".\", \"\"); const _sc = BigInt(_dg), _se = Number(_s.slice(_i + 1)) - _dg.length + 1, _ex = Math.min(_se, {de}); return (_sc * 10n ** BigInt(_se - _ex)) % ({dc}n * 10n ** BigInt({de} - _ex)) !== 0n; }})()) {fail}\n"
+    )
 }

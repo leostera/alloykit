@@ -30,6 +30,7 @@ struct SameFnScanner {
     found_yield: bool,
     found_return: bool,
     found_forbidden: bool,
+    arrow_depth: usize,
 }
 
 impl SameFnScanner {
@@ -38,6 +39,7 @@ impl SameFnScanner {
             found_yield: false,
             found_return: false,
             found_forbidden: false,
+            arrow_depth: 0,
         };
         for stmt in stmts {
             s.visit_statement(stmt);
@@ -50,6 +52,7 @@ impl SameFnScanner {
             found_yield: false,
             found_return: false,
             found_forbidden: false,
+            arrow_depth: 0,
         };
         s.visit_statement(stmt);
         s
@@ -60,6 +63,7 @@ impl SameFnScanner {
             found_yield: false,
             found_return: false,
             found_forbidden: false,
+            arrow_depth: 0,
         };
         s.visit_expression(expr);
         s
@@ -72,30 +76,47 @@ impl<'a> Visit<'a> for SameFnScanner {
         _func: &oxc_ast::ast::Function<'a>,
         _flags: oxc_syntax::scope::ScopeFlags,
     ) {
-        // Do not cross nested function boundaries
+        // Do not cross nested non-arrow function boundaries (they bind their own `this`/`arguments`).
     }
 
     fn visit_arrow_function_expression(
         &mut self,
-        _arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
     ) {
-        // Do not cross nested arrow function boundaries
+        // Formal Audit #12 R12-20: Arrow functions inherit lexical `this`, `arguments`, and
+        // `new.target` from the enclosing generator function*, so we MUST descend into them
+        // while keeping `return` scoped to the arrow (`arrow_depth > 0`).
+        self.arrow_depth += 1;
+        walk::walk_arrow_function_expression(self, arrow);
+        self.arrow_depth -= 1;
     }
 
     fn visit_yield_expression(&mut self, y: &oxc_ast::ast::YieldExpression<'a>) {
-        self.found_yield = true;
-        if !y.delegate {
-            self.found_forbidden = true;
+        if self.arrow_depth == 0 {
+            self.found_yield = true;
+            if !y.delegate {
+                self.found_forbidden = true;
+            }
         }
         walk::walk_yield_expression(self, y);
     }
 
     fn visit_return_statement(&mut self, r: &oxc_ast::ast::ReturnStatement<'a>) {
-        self.found_return = true;
+        if self.arrow_depth == 0 {
+            self.found_return = true;
+        }
         walk::walk_return_statement(self, r);
     }
 
     fn visit_this_expression(&mut self, _t: &oxc_ast::ast::ThisExpression) {
+        self.found_forbidden = true;
+    }
+
+    fn visit_super(&mut self, _s: &oxc_ast::ast::Super) {
+        self.found_forbidden = true;
+    }
+
+    fn visit_new_target(&mut self, _nt: &oxc_ast::ast::NewTarget) {
         self.found_forbidden = true;
     }
 

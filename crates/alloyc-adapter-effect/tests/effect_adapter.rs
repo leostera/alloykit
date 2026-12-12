@@ -558,4 +558,101 @@ export function buildCodec(extra) {
     );
 }
 
+#[test]
+fn audit_r12_18_optional_proto_uses_define_property() {
+    let src = r#"
+import { Schema } from "effect";
+const S = Schema.Struct({
+  ["__proto__"]: Schema.optional(Schema.Unknown),
+  ok: Schema.String,
+});
+export const decode = (raw) => Schema.decodeUnknownSync(S)(raw);
+"#;
+    let (_bmap, res, out) = run_effect_adapter(src);
+    assert_eq!(res.compiled_sites, 1, "diagnostics: {:?}", res.diagnostics);
+    assert!(
+        out.contains("Object.defineProperty(") && out.contains("\"__proto__\""),
+        "optional __proto__ MUST use Object.defineProperty: {out}"
+    );
+    assert!(
+        !out.contains("[\"__proto__\"] ="),
+        "MUST NOT assign via _o[\"__proto__\"] = ...: {out}"
+    );
+}
+
+#[test]
+fn audit_r12_19_optional_key_own_prop_and_decimal_multiple_of() {
+    let src = r#"
+import { Schema } from "effect";
+const OptKey = Schema.Struct({ a: Schema.optionalKey(Schema.String) });
+const ToStr = Schema.Struct({ toString: Schema.Unknown });
+const OptToStr = Schema.Struct({ toString: Schema.optional(Schema.Unknown), x: Schema.Number });
+const Mult = Schema.Number.check(Schema.isMultipleOf(0.1));
+export const checkOptKey = (raw) => Schema.is(OptKey)(raw);
+export const checkToStr = (raw) => Schema.is(ToStr)(raw);
+export const decOptToStr = (raw) => Schema.decodeUnknownSync(OptToStr)(raw);
+export const checkMult = (raw) => Schema.is(Mult)(raw);
+"#;
+    let (_bmap, res, out) = run_effect_adapter(src);
+    assert_eq!(res.compiled_sites, 4, "diagnostics: {:?}", res.diagnostics);
+    assert!(
+        out.contains("Object.prototype.hasOwnProperty.call("),
+        "struct property checks MUST use Object.prototype.hasOwnProperty.call: {out}"
+    );
+    assert!(
+        !out.contains(" in "),
+        "MUST NOT use prototype-walking `in` operator: {out}"
+    );
+    assert!(
+        out.contains("toExponential()") && out.contains("BigInt("),
+        "decimal isMultipleOf(0.1) MUST use BigInt scientific remainder: {out}"
+    );
+    assert!(
+        !out.contains("% 0.1"),
+        "MUST NOT use naive floating-point `% 0.1`: {out}"
+    );
+}
+
+#[test]
+fn audit_r12_20_nested_arrow_arguments_and_this_bail_out_in_tier1_and_cps() {
+    // Tier-2 CPS standalone Effect.gen with nested arrow reading `arguments`
+    let cps_src = r#"
+import { Effect } from "effect";
+export function run(a, b) {
+  return Effect.gen(function* () {
+    const getLen = () => arguments.length;
+    const x = yield* externalEff(a + b);
+    return x + getLen();
+  });
+}
+"#;
+    let (_bmap1, res1, out1) = run_effect_adapter(cps_src);
+    assert_eq!(
+        res1.compiled_sites, 0,
+        "CPS must bail out on nested arrow referencing `arguments`: {out1}"
+    );
+    assert!(out1.contains("function*"), "generator must remain native: {out1}");
+
+    // Tier-1 Effect.runSync(Effect.gen(...)) with nested arrow reading `arguments`
+    let tier1_src = r#"
+import { Effect } from "effect";
+export function runSyncWithArrow(a, b, c) {
+  return Effect.runSync(
+    Effect.gen(function* () {
+      const getArgLen = () => arguments.length;
+      const x = yield* Effect.succeed(a + b);
+      return x + getArgLen() + c;
+    }),
+  );
+}
+"#;
+    let (_bmap2, res2, out2) = run_effect_adapter(tier1_src);
+    assert_eq!(
+        res2.compiled_sites, 0,
+        "Tier-1 must bail out on nested arrow referencing `arguments`: {out2}"
+    );
+    assert!(out2.contains("function*"), "generator must remain native: {out2}");
+}
+
+
 

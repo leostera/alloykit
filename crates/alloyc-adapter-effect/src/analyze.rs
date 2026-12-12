@@ -3232,6 +3232,49 @@ fn analyze_gen_call<'b, 'a>(
     analyze_gen_body(&body.statements, env, cg, &next_shadowed, local_svc_vars, extra)
 }
 
+struct LexicalBindingLeakScanner {
+    found: bool,
+}
+
+impl<'a> Visit<'a> for LexicalBindingLeakScanner {
+    fn visit_function(
+        &mut self,
+        _func: &oxc_ast::ast::Function<'a>,
+        _flags: oxc_syntax::scope::ScopeFlags,
+    ) {
+        // Nested non-arrow functions bind their own `this` / `arguments` / `new.target`.
+    }
+
+    fn visit_this_expression(&mut self, _t: &oxc_ast::ast::ThisExpression) {
+        self.found = true;
+    }
+
+    fn visit_super(&mut self, _s: &oxc_ast::ast::Super) {
+        self.found = true;
+    }
+
+    fn visit_new_target(&mut self, _nt: &oxc_ast::ast::NewTarget) {
+        self.found = true;
+    }
+
+    fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
+        if id.name.as_str() == "arguments" {
+            self.found = true;
+        }
+    }
+}
+
+fn gen_body_uses_lexical_this_or_arguments(stmts: &[Statement<'_>]) -> bool {
+    let mut scanner = LexicalBindingLeakScanner { found: false };
+    for stmt in stmts {
+        scanner.visit_statement(stmt);
+        if scanner.found {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn analyze_gen_body<'b, 'a>(
     stmts: &'b [Statement<'a>],
     env: &mut AnalysisEnv<'a>,
@@ -3240,6 +3283,11 @@ pub fn analyze_gen_body<'b, 'a>(
     outer_svc_vars: &FxHashMap<String, String>,
     extra: &AnalyzeExtra,
 ) -> Result<EffectIr, UnsupportedEffect> {
+    if gen_body_uses_lexical_this_or_arguments(stmts) {
+        return Err(UnsupportedEffect::new(
+            "Effect.gen references lexical this/arguments/new.target",
+        ));
+    }
     let mut local_svc_vars = outer_svc_vars.clone();
     let (steps, caps) =
         analyze_gen_stmts(stmts, env, cg, shadowed, &mut local_svc_vars, extra)?;
