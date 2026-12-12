@@ -57,6 +57,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloyc-adapter-effect"
+version = "0.1.0"
+dependencies = [
+ "alloyc-adapter",
+ "alloyc-air",
+ "alloyc-mir",
+ "alloyc-opt",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_span",
+ "oxc_syntax",
+ "rustc-hash",
+ "serde_json",
+]
+
+[[package]]
 name = "alloyc-adapter-hono"
 version = "0.1.0"
 dependencies = [
@@ -144,6 +162,7 @@ version = "0.1.0"
 dependencies = [
  "alloyc-adapter",
  "alloyc-adapter-drizzle",
+ "alloyc-adapter-effect",
  "alloyc-adapter-hono",
  "alloyc-adapter-schema",
  "alloyc-adapter-trpc",
@@ -180,6 +199,7 @@ version = "0.1.0"
 dependencies = [
  "alloyc-adapter",
  "alloyc-adapter-drizzle",
+ "alloyc-adapter-effect",
  "alloyc-adapter-hono",
  "alloyc-adapter-schema",
  "alloyc-adapter-trpc",

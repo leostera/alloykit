@@ -1,5 +1,6 @@
 use alloyc_adapter::{BundleAdapter, Diagnostic, DiagnosticKind, SourceLineIndex};
 use alloyc_adapter_drizzle::DrizzleAdapter;
+use alloyc_adapter_effect::EffectAdapter;
 use alloyc_adapter_hono::HonoAdapter;
 use alloyc_adapter_schema::SchemaAdapter;
 use alloyc_adapter_trpc::TrpcAdapter;
@@ -163,7 +164,8 @@ pub fn compile_bundle_sync(
     let trpc = TrpcAdapter;
     let drizzle = DrizzleAdapter;
     let xstate = XStateAdapter;
-    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &trpc, &drizzle, &xstate];
+    let effect = EffectAdapter;
+    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &trpc, &drizzle, &xstate, &effect];
 
     let res = compile_bundle(
         &bundle_code,
