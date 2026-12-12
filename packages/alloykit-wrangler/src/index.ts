@@ -12,8 +12,13 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import type { AlloyKitTargetInput } from "@alloykit/core";
-import { compileBundleAuto, type CompileBundleAutoOptions } from "@alloykit/alloyc";
+import type { AlloyKitDiagnostic, AlloyKitTargetInput } from "@alloykit/core";
+import {
+  compileBundleAuto,
+  forwardNativeDiagnostics,
+  type CompileBundleAutoOptions,
+  type NativeDiagnostic,
+} from "@alloykit/alloyc";
 
 export interface OptimizeWranglerOptions
   extends Omit<CompileBundleAutoOptions, "filePath" | "sourceMap" | "target"> {
@@ -21,6 +26,8 @@ export interface OptimizeWranglerOptions
   readonly target?: AlloyKitTargetInput;
   /** Optimize all `.js`/`.mjs` files in the directory instead of only the primary entry file (default: false). */
   readonly allChunks?: boolean;
+  /** Structured diagnostic hook invoked per compiled/fallback/warning site emitted by `alloyc`. */
+  readonly onDiagnostic?: (diag: AlloyKitDiagnostic) => void;
 }
 
 export interface OptimizedWranglerFile {
@@ -30,6 +37,7 @@ export interface OptimizedWranglerFile {
   readonly inputBytes: number;
   readonly outputBytes: number;
   readonly totalMs: number;
+  readonly diagnostics?: ReadonlyArray<NativeDiagnostic>;
 }
 
 export interface OptimizeWranglerResult {
@@ -108,6 +116,7 @@ export async function optimizeWranglerOutdir(
     if (compiled.map && hasMap) {
       await writeFile(mapPath, JSON.stringify(compiled.map), "utf8");
     }
+    forwardNativeDiagnostics(compiled, jsPath, options.onDiagnostic);
 
     results.push({
       filePath: jsPath,
@@ -116,6 +125,7 @@ export async function optimizeWranglerOutdir(
       inputBytes: Buffer.byteLength(inputCode, "utf8"),
       outputBytes: Buffer.byteLength(compiled.code, "utf8"),
       totalMs: Number((performance.now() - t0).toFixed(2)),
+      ...(compiled.nativeDiagnostics ? { diagnostics: compiled.nativeDiagnostics } : {}),
     });
   }
 

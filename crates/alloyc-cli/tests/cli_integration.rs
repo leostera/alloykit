@@ -304,3 +304,124 @@ fn cli_directory_mode_parallel_preserves_cross_chunk_imports_exports_sourcemaps_
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cli_explain_and_json_report_schema_fallback_diagnostics_with_spans_and_line_col() {
+    let dir = unique_temp_dir("alloyc-cli-schema-fb");
+    let in_file = dir.join("schema-mixed.mjs");
+    let out_file = dir.join("schema-mixed.opt.mjs");
+
+    // Bundle containing:
+    // 1. `CompiledSchema`: straightforward Zod object -> compiles AOT (`schema.compiled`)
+    // 2. `EscapedSchema`: passed to an opaque external helper -> falls back (`schema.escape.fallback`)
+    // 3. `UnsupportedSchema`: unsupported Zod def type -> falls back (`schema.<reason>.fallback`)
+    // Also includes a Hono app so we exercise mixed Hono + Schema diagnostics in one bundle.
+    let bundle = r#"var SmartRouter = class { name = "SmartRouter"; add() {} match() {} };
+var HonoBase = class { notFoundHandler() {} errorHandler() {} dispatch() {} };
+var Hono = class extends HonoBase { constructor() { super(); this.router = new SmartRouter(); } };
+function makeZodString(min) {
+  return { _zod: { def: { type: "string", checks: [{ _zod: { def: { check: "min_length", minimum: min } } }] } } };
+}
+function makeZodObject(shape) {
+  return { _zod: { def: { type: "object", shape } }, safeParse(v) { return { success: true, data: v }; } };
+}
+function makeUnsupportedZod() {
+  return { _zod: { def: { type: "custom_unsupported_kind" } }, safeParse(v) { return { success: true, data: v }; } };
+}
+var CompiledSchema = makeZodObject({ name: makeZodString(2) });
+var EscapedSchema = makeZodObject({ id: makeZodString(1) });
+var UnsupportedSchema = makeUnsupportedZod();
+var app = new Hono();
+app.get("/ok", (c) => c.json(CompiledSchema.safeParse({ name: "Ada" })));
+export function inspectRuntime(ext) {
+  return [EscapedSchema.safeParse({ id: "a" }), ext(EscapedSchema), UnsupportedSchema.safeParse({})];
+}
+export default { fetch: app.fetch };
+"#;
+    fs::write(&in_file, bundle).expect("write schema-mixed.mjs");
+
+    // 1. `--explain` pretty report shows both `[compiled]` and `[fallback]` with `line:col [bytes start..end]`
+    let explain = Command::new(alloyc_bin())
+        .args([
+            in_file.to_str().expect("in"),
+            "-o",
+            out_file.to_str().expect("out"),
+            "--explain",
+        ])
+        .output()
+        .expect("run alloyc --explain");
+    assert!(
+        explain.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&explain.stderr)
+    );
+    let stderr_pretty = String::from_utf8_lossy(&explain.stderr);
+    assert!(
+        stderr_pretty.contains("[compiled] schema (schema.compiled)"),
+        "expected schema compiled diagnostic:\n{stderr_pretty}"
+    );
+    assert!(
+        stderr_pretty.contains("[fallback] schema (schema.escape.fallback)"),
+        "expected schema.escape.fallback diagnostic:\n{stderr_pretty}"
+    );
+    assert!(
+        stderr_pretty.contains("[compiled] hono"),
+        "expected hono compiled diagnostic:\n{stderr_pretty}"
+    );
+    assert!(
+        stderr_pretty.contains(" at ") && stderr_pretty.contains("[bytes "),
+        "expected line:col and byte span in --explain:\n{stderr_pretty}"
+    );
+
+    // 2. `--diagnostics json` emits exact line/col/span for fallback & compiled sites
+    let json_out = Command::new(alloyc_bin())
+        .args([
+            in_file.to_str().expect("in"),
+            "-o",
+            out_file.to_str().expect("out"),
+            "--diagnostics",
+            "json",
+        ])
+        .output()
+        .expect("run alloyc --diagnostics json");
+    assert!(json_out.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&json_out.stderr).expect("valid JSON report");
+    let diags = report["diagnostics"].as_array().expect("diagnostics array");
+
+    let escape_fb = diags
+        .iter()
+        .find(|d| d["kind"] == "fallback" && d["code"] == "schema.escape.fallback")
+        .expect("schema.escape.fallback entry in JSON diagnostics");
+    // `var EscapedSchema = ...` is on line 14 (1-based)
+    assert_eq!(escape_fb["source"], "schema");
+    assert_eq!(escape_fb["line"], 14);
+    assert!(escape_fb["col"].as_u64().unwrap_or(0) >= 1);
+    assert!(escape_fb["span"].as_array().is_some_and(|a| a.len() == 2));
+
+    let unsupported_fb = diags
+        .iter()
+        .find(|d| {
+            d["kind"] == "fallback"
+                && d["source"] == "schema"
+                && d["code"] != "schema.escape.fallback"
+        })
+        .expect("unsupported schema fallback diagnostic in JSON");
+    assert_eq!(unsupported_fb["line"], 15);
+    assert!(unsupported_fb["span"].as_array().is_some_and(|a| a.len() == 2));
+
+    // Partial erasure guard: `hono` is erased, while `zod` MUST NOT be erased because Zod schemas fell back!
+    let erased: Vec<&str> = report["stats"]["erased_packages"]
+        .as_array()
+        .expect("erased_packages")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(erased.contains(&"hono"), "hono should be erased: {erased:?}");
+    assert!(
+        !erased.contains(&"zod"),
+        "zod must not be erased when a Zod schema fell back: {erased:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -52,7 +52,7 @@ import { transformXStateSource } from "@alloykit/xstate";
 import { transformTrpcSource } from "@alloykit/trpc";
 import { transformHonoSource } from "@alloykit/hono";
 import { runPreStagingConstFold, transformTsSource } from "@alloykit/ts/compiler";
-import { compileBundleAuto, type CompileBundleAutoOptions } from "@alloykit/alloyc";
+import { compileBundleAuto, forwardNativeDiagnostics, type CompileBundleAutoOptions } from "@alloykit/alloyc";
 
 export type AlloyKitEsbuildPostBundleOptions = Omit<
   CompileBundleAutoOptions,
@@ -320,6 +320,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
                   mapFile.contents = enc.encode(mapJson);
                   Object.defineProperty(mapFile, "text", { value: mapJson, configurable: true, enumerable: true });
                 }
+                forwardNativeDiagnostics(res, file.path, options.onDiagnostic);
               } catch (err) {
                 if (options.onUnsupported === "error") throw err;
                 options.onDiagnostic?.({
@@ -381,6 +382,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
               if (res.map && hasMap) {
                 await writeFile(mapPath, JSON.stringify(res.map), "utf8");
               }
+              forwardNativeDiagnostics(res, jsPath, options.onDiagnostic);
             } catch (err) {
               if (options.onUnsupported === "error") throw err;
               options.onDiagnostic?.({

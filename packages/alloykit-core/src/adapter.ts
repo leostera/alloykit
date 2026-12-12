@@ -7,9 +7,14 @@
 export interface AlloyKitDiagnostic {
   readonly adapter: string;
   readonly filePath: string;
-  readonly kind: "compiled" | "fallback";
+  readonly kind: "compiled" | "fallback" | "warning";
   readonly site: string;
   readonly reason?: string;
+  readonly code?: string;
+  readonly line?: number;
+  readonly col?: number;
+  readonly spanStart?: number;
+  readonly spanEnd?: number;
 }
 
 export interface AlloyKitAdapterContext {

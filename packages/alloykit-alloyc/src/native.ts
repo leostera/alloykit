@@ -14,7 +14,12 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveTargetProfile, type AlloyKitTargetInput, type SourceMapV3 } from "@alloykit/core";
+import {
+  resolveTargetProfile,
+  type AlloyKitDiagnostic,
+  type AlloyKitTargetInput,
+  type SourceMapV3,
+} from "@alloykit/core";
 import { compileBundle, type CompileBundleOptions, type CompileBundleResult } from "./pipeline.js";
 
 export type AlloycEngine = "auto" | "rust" | "ts";
@@ -314,6 +319,88 @@ function buildNativeArgs(
   return args;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function parseCliDiagnostics(raw: unknown): NativeDiagnostic[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: NativeDiagnostic[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const source = typeof item.source === "string" ? item.source : "";
+    const kind = typeof item.kind === "string" ? item.kind : "compiled";
+    const code = typeof item.code === "string" ? item.code : "";
+    const message = typeof item.message === "string" ? item.message : "";
+    const span = Array.isArray(item.span) && item.span.length === 2 ? item.span : undefined;
+    const spanStart =
+      typeof item.span_start === "number"
+        ? item.span_start
+        : span && typeof span[0] === "number"
+          ? span[0]
+          : undefined;
+    const spanEnd =
+      typeof item.span_end === "number"
+        ? item.span_end
+        : span && typeof span[1] === "number"
+          ? span[1]
+          : undefined;
+    const line = typeof item.line === "number" ? item.line : undefined;
+    const col = typeof item.col === "number" ? item.col : undefined;
+    out.push({
+      source,
+      kind,
+      code,
+      message,
+      ...(spanStart !== undefined ? { span_start: spanStart } : {}),
+      ...(spanEnd !== undefined ? { span_end: spanEnd } : {}),
+      ...(line !== undefined ? { line } : {}),
+      ...(col !== undefined ? { col } : {}),
+    });
+  }
+  return out;
+}
+
+function parseCliJsonPayload(
+  rawJson: string,
+  fallbackFile: string,
+): { readonly stats: NativeAlloycStats; readonly diagnostics?: ReadonlyArray<NativeDiagnostic> } {
+  const parsed: unknown = JSON.parse(rawJson);
+  if (!isRecord(parsed)) {
+    throw new Error("Unexpected non-object JSON payload from native alloyc CLI");
+  }
+  const diagnostics = parseCliDiagnostics(parsed.diagnostics);
+  if (isRecord(parsed.stats) && isRecord(parsed.timings)) {
+    const s = parsed.stats;
+    const t = parsed.timings;
+    const stats: NativeAlloycStats = {
+      file: typeof parsed.file === "string" ? parsed.file : fallbackFile,
+      target: typeof parsed.target === "string" ? parsed.target : "cloudflare-workerd-v8",
+      input_bytes: typeof s.input_bytes === "number" ? s.input_bytes : 0,
+      output_bytes: typeof s.output_bytes === "number" ? s.output_bytes : 0,
+      ...(typeof s.input_gzip_bytes === "number" ? { input_gzip_bytes: s.input_gzip_bytes } : {}),
+      ...(typeof s.output_gzip_bytes === "number" ? { output_gzip_bytes: s.output_gzip_bytes } : {}),
+      adapter_sites: typeof s.adapter_sites === "number" ? s.adapter_sites : 0,
+      erased_packages: Array.isArray(s.erased_packages)
+        ? s.erased_packages.filter((p): p is string => typeof p === "string")
+        : [],
+      deleted_library_statements:
+        typeof s.deleted_library_statements === "number" ? s.deleted_library_statements : 0,
+      const_fold_sites: typeof s.const_fold_sites === "number" ? s.const_fold_sites : 0,
+      total_ms: typeof t.total_ms === "number" ? t.total_ms : 0,
+      parse_ms: typeof t.parse_ms === "number" ? t.parse_ms : 0,
+      provenance_ms: typeof t.provenance_ms === "number" ? t.provenance_ms : 0,
+      adapters_ms: typeof t.adapters_ms === "number" ? t.adapters_ms : 0,
+      erase_ms: typeof t.erase_ms === "number" ? t.erase_ms : 0,
+      const_fold_ms: typeof t.const_fold_ms === "number" ? t.const_fold_ms : 0,
+      minify_ms: typeof t.minify_ms === "number" ? t.minify_ms : 0,
+    };
+    return { stats, ...(diagnostics ? { diagnostics } : {}) };
+  }
+  const stats = parsed as unknown as NativeAlloycStats;
+  return { stats, ...(diagnostics ? { diagnostics } : {}) };
+}
+
 /**
  * Compile an on-disk JS bundle directly with the native Rust `alloyc` binary.
  */
@@ -321,7 +408,11 @@ export async function compileFileNative(
   inputPath: string,
   outputPath: string,
   options: NativeCompileOptions & { readonly sourceMapPath?: string } = {},
-): Promise<{ readonly binaryPath: string; readonly stats: NativeAlloycStats }> {
+): Promise<{
+  readonly binaryPath: string;
+  readonly stats: NativeAlloycStats;
+  readonly diagnostics?: ReadonlyArray<NativeDiagnostic>;
+}> {
   const binPath = resolveNativeAlloycBinary(options.binaryPath);
   if (!binPath) {
     throw new Error(
@@ -336,8 +427,8 @@ export async function compileFileNative(
   }
 
   const rawStats = stderr.trim() || stdout.trim();
-  const stats = JSON.parse(rawStats) as NativeAlloycStats;
-  return { binaryPath: binPath, stats };
+  const { stats, diagnostics } = parseCliJsonPayload(rawStats, options.filePath ?? inputPath);
+  return { binaryPath: binPath, stats, ...(diagnostics ? { diagnostics } : {}) };
 }
 
 /**
@@ -445,7 +536,7 @@ export async function compileBundleNative(
       await writeFile(mapPath, mapJson, "utf8");
     }
 
-    const { stats } = await compileFileNative(inFile, outFile, {
+    const { stats, diagnostics } = await compileFileNative(inFile, outFile, {
       ...options,
       binaryPath: binPath,
       ...(mapPath ? { sourceMapPath: mapPath } : {}),
@@ -462,6 +553,7 @@ export async function compileBundleNative(
       transport: "cli",
       binaryPath: binPath,
       stats,
+      ...(diagnostics ? { diagnostics } : {}),
     };
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -555,4 +647,34 @@ export async function compileBundleAuto(
     engine: "ts",
     tsResult: tsRes,
   };
+}
+
+function normalizeDiagnosticKind(kind: string): AlloyKitDiagnostic["kind"] {
+  if (kind === "fallback" || kind === "warning") return kind;
+  return "compiled";
+}
+
+/**
+ * Forward structured native Rust `alloyc` diagnostics onto a bundler plugin's `onDiagnostic` hook.
+ */
+export function forwardNativeDiagnostics(
+  res: CompileBundleAutoResult,
+  filePath: string,
+  onDiagnostic?: (diag: AlloyKitDiagnostic) => void,
+): void {
+  if (!onDiagnostic || !res.nativeDiagnostics) return;
+  for (const d of res.nativeDiagnostics) {
+    onDiagnostic({
+      adapter: d.source,
+      filePath,
+      kind: normalizeDiagnosticKind(d.kind),
+      site: d.code,
+      reason: d.message,
+      code: d.code,
+      ...(d.line !== undefined ? { line: d.line } : {}),
+      ...(d.col !== undefined ? { col: d.col } : {}),
+      ...(d.span_start !== undefined ? { spanStart: d.span_start } : {}),
+      ...(d.span_end !== undefined ? { spanEnd: d.span_end } : {}),
+    });
+  }
 }

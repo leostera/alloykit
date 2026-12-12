@@ -12,8 +12,10 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 import { build as viteBuild } from "vite";
+import type { AlloyKitDiagnostic } from "@alloykit/core";
 import {
   compileBundleAuto,
+  compileBundleNative,
   resolveNativeAlloycBinary,
   resolveNativeNapiAddon,
 } from "@alloykit/alloyc";
@@ -472,5 +474,139 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
     // Sibling wasm asset untouched
     const wasmBytes = await readFile(wasmPath);
     expect(wasmBytes.length).toBe(4);
+  });
+
+  test("All 5 post-bundle plugins + CLI transport forward structured native Rust diagnostics (compiled & fallback with line/col/spans)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "alloykit-plugin-diags-"));
+    tempDirs.push(dir);
+    await symlink(join(process.cwd(), "node_modules"), join(dir, "node_modules"));
+
+    const entry = join(dir, "worker.ts");
+    await writeFile(
+      entry,
+      `
+      import { Hono } from "hono";
+      import { z } from "zod";
+
+      const CompiledUser = z.object({ name: z.string().min(2) });
+      const EscapedSchema = z.object({ tag: z.string().min(1) });
+      const app = new Hono();
+      app.get("/ok", (c) => c.json(CompiledUser.safeParse({ name: "Ada" })));
+      export function leak(fn: (s: unknown) => unknown) {
+        return [EscapedSchema.safeParse({ tag: "a" }), fn(EscapedSchema)];
+      }
+      export default { fetch: app.fetch };
+      `,
+    );
+
+    // 1. @alloykit/esbuild (write: false)
+    const esbuildDiags: AlloyKitDiagnostic[] = [];
+    const esbRes = await esbuild.build({
+      entryPoints: [entry],
+      bundle: true,
+      write: false,
+      format: "esm",
+      platform: "neutral",
+      mainFields: ["module", "main"],
+      conditions: ["workerd", "worker", "import", "default"],
+      outfile: join(dir, "esb-mem.mjs"),
+      plugins: [
+        alloykitEsbuild({
+          postBundle: { engine: "rust" },
+          target: "cloudflare-workerd-v8",
+          onDiagnostic: (d) => esbuildDiags.push(d),
+        }),
+      ],
+    });
+    expect(esbRes.outputFiles?.length).toBe(1);
+    expect(esbuildDiags.some((d) => d.adapter === "hono" && d.kind === "compiled")).toBe(true);
+    expect(esbuildDiags.some((d) => d.adapter === "schema" && d.kind === "compiled")).toBe(true);
+    const esbFallback = esbuildDiags.find(
+      (d) => d.adapter === "schema" && d.kind === "fallback" && d.code === "schema.escape.fallback",
+    );
+    expect(esbFallback).toBeDefined();
+    expect(esbFallback?.line).toBeGreaterThanOrEqual(1);
+    expect(esbFallback?.col).toBeGreaterThanOrEqual(1);
+    expect(esbFallback?.spanStart).toBeGreaterThanOrEqual(0);
+    expect(esbFallback?.spanEnd).toBeGreaterThan(esbFallback?.spanStart ?? 0);
+
+    // Build an unoptimized baseline bundle for Vite, Rolldown, Wrangler, and CLI transport checks
+    const baseOut = join(dir, "base-dist", "index.mjs");
+    await esbuild.build({
+      entryPoints: [entry],
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      mainFields: ["module", "main"],
+      conditions: ["workerd", "worker", "import", "default"],
+      outfile: baseOut,
+    });
+    const baseCode = await readFile(baseOut, "utf8");
+
+    // 2. @alloykit/vite (generateBundle)
+    const viteDiags: AlloyKitDiagnostic[] = [];
+    const vitePlugin = alloykitVitePostBundle({
+      engine: "rust",
+      target: "cloudflare-workerd-v8",
+      onDiagnostic: (d) => viteDiags.push(d),
+    }) as unknown as {
+      generateBundle: (opts: unknown, bundle: Record<string, { type: string; isEntry?: boolean; code?: string }>) => Promise<void>;
+    };
+    await vitePlugin.generateBundle({}, { "index.mjs": { type: "chunk", isEntry: true, code: baseCode } });
+    expect(viteDiags.some((d) => d.adapter === "schema" && d.kind === "fallback")).toBe(true);
+    expect(viteDiags.some((d) => d.adapter === "hono" && d.kind === "compiled")).toBe(true);
+
+    // 3. @alloykit/rolldown (generateBundle)
+    const rollDiags: AlloyKitDiagnostic[] = [];
+    const rollPlugin = alloykitRolldown({
+      engine: "rust",
+      target: "cloudflare-workerd-v8",
+      onDiagnostic: (d) => rollDiags.push(d),
+    });
+    await rollPlugin.generateBundle({}, { "index.mjs": { type: "chunk", isEntry: true, code: baseCode } });
+    expect(rollDiags.some((d) => d.adapter === "schema" && d.kind === "fallback")).toBe(true);
+    expect(rollDiags.some((d) => d.adapter === "hono" && d.kind === "compiled")).toBe(true);
+
+    // 4. @alloykit/bun (Bun.build)
+    const bunDiags: AlloyKitDiagnostic[] = [];
+    const bunOutDir = join(dir, "bun-out");
+    const bunRes = await Bun.build({
+      entrypoints: [entry],
+      outdir: bunOutDir,
+      target: "browser",
+      format: "esm",
+      plugins: [
+        alloykitBunPostBundle({
+          engine: "rust",
+          target: "oven-bun-jsc",
+          onDiagnostic: (d) => bunDiags.push(d),
+        }),
+      ],
+    });
+    expect(bunRes.success).toBe(true);
+    expect(bunDiags.some((d) => d.adapter === "schema" && d.kind === "fallback")).toBe(true);
+    expect(bunDiags.some((d) => d.adapter === "hono" && d.kind === "compiled")).toBe(true);
+
+    // 5. @alloykit/wrangler (optimizeWranglerOutdir)
+    const wranglerDiags: AlloyKitDiagnostic[] = [];
+    const wranglerRes = await optimizeWranglerOutdir(join(dir, "base-dist"), {
+      engine: "rust",
+      target: "cloudflare-workerd-v8",
+      onDiagnostic: (d) => wranglerDiags.push(d),
+    });
+    expect(wranglerDiags.some((d) => d.adapter === "schema" && d.kind === "fallback")).toBe(true);
+    expect(wranglerRes.files[0]?.diagnostics?.some((d) => d.source === "schema" && d.kind === "fallback")).toBe(true);
+
+    // 6. CLI transport parity (`compileBundleNative` with explicit `binaryPath`)
+    const binPath = resolveNativeAlloycBinary();
+    expect(binPath).not.toBeNull();
+    const cliRes = await compileBundleNative(baseCode, {
+      filePath: "index.mjs",
+      target: "cloudflare-workerd-v8",
+      ...(binPath ? { binaryPath: binPath } : {}),
+    });
+    expect(cliRes.transport).toBe("cli");
+    expect(cliRes.diagnostics?.some((d) => d.source === "schema" && d.kind === "fallback")).toBe(true);
+    expect(cliRes.diagnostics?.some((d) => d.source === "hono" && d.kind === "compiled")).toBe(true);
   });
 });

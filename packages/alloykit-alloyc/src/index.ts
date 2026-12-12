@@ -43,6 +43,7 @@ export {
   compileBundleNapi,
   compileBundleNative,
   compileFileNative,
+  forwardNativeDiagnostics,
   resolveNativeAlloycBinary,
   resolveNativeNapiAddon,
   type AlloycEngine,
