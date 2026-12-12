@@ -315,7 +315,7 @@ const pos = lookupOriginalPosition(res.map, /* compiledLine */ 4, /* compiledCol
         },
         {
           kind: "p",
-          text: "Across **7 adversarial formal audits**, we caught and fixed **106 compiler edge-case bugs** pre-release (55 formal-audit root causes + 51 cross-adapter bug-hunt fixes covering TDZ ordering, sparse arrays, getter side effects, closure capture in loops, `Object.prototype` shadowing, non-empty `finally` blocks, and more) and validated the compiler end-to-end on real production Cloudflare Workers:",
+          text: "Across **9 adversarial formal audits**, we caught and fixed **119 compiler edge-case bugs** pre-release (68 formal-audit root causes + 51 cross-adapter bug-hunt fixes covering TDZ ordering, sparse arrays, getter side effects, closure capture in loops, `Object.prototype` shadowing, non-empty `finally` blocks, pre-await drop liveness, and more) and validated the compiler end-to-end on real production Cloudflare Workers:",
         },
         {
           kind: "table",
@@ -324,23 +324,23 @@ const pos = lookupOriginalPosition(res.map, /* compiledLine */ 4, /* compiledCol
           rows: [
             [
               "**Lean 4.36.0** (offline proofs)",
-              "11 modules · 4,681 LOC · 126 theorems + 11 non-vacuity witnesses",
+              "11 modules · 4,927 LOC · 135 theorems + 11 non-vacuity witnesses",
               "`0 sorry` · `0 axiom` · `0 native_decide`",
             ],
             [
               "**Spock v0.15.0** (dual-semantics)",
-              "Executable `obs_equiv` specs · 232 models",
-              "**232 / 232 passing**",
+              "64 executable `obs_equiv` specs · 236 models",
+              "**236 / 236 passing**",
             ],
             [
               "**Local differential & fuzz oracles**",
-              "88 test suites across all 12 packages",
-              "**2,670+ assertions passing**",
+              "93 test suites across all 12 packages",
+              "**2,764 / 2,764 assertions**",
             ],
             [
               "**Upstream Effect & Hono suites**",
               "`effect@4.2.1` (1,379) + 3 Effect libs (2,754) + `hono@5.0.0` (619)",
-              "**4,752 / 4,752 passing** (7,422+ core checks)",
+              "**4,752 / 4,752 passing** (7,516 core checks)",
             ],
             [
               "**Cloudflare Workflows** (production)",
