@@ -1,6 +1,6 @@
-use crate::dispatch::{format_safe_object_key, is_simple_js_ident};
+use crate::dispatch::is_simple_js_ident;
 use crate::V8Target;
-use alloyc_codegen_js::js_string_literal;
+use alloyc_codegen_js::{js_arg_expr, js_object_property_key, js_string_literal};
 
 /// A single property in a monomorphic V8 object literal.
 ///
@@ -78,7 +78,7 @@ fn format_member_key(key: &str) -> String {
     if key != "__proto__" && is_simple_js_ident(key) {
         key.to_string()
     } else {
-        format_safe_object_key(key)
+        js_object_property_key(key)
     }
 }
 
@@ -90,7 +90,11 @@ impl V8Target {
             .fields
             .iter()
             .map(|f| {
-                let val = f.value_js.as_deref().unwrap_or("undefined");
+                let val = f
+                    .value_js
+                    .as_deref()
+                    .map(js_arg_expr)
+                    .unwrap_or_else(|| "undefined".to_string());
                 format!("{}:{val}", format_member_key(&f.key))
             })
             .collect();
@@ -141,7 +145,7 @@ impl V8Target {
             src = spec.source_js,
             res = spec.result_var,
             item = spec.item_var,
-            expr = spec.item_expr_js,
+            expr = js_arg_expr(&spec.item_expr_js),
         )
     }
 }

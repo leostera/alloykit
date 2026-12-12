@@ -4,22 +4,29 @@ pub mod json_buffer;
 pub mod memory;
 
 use alloyc_air::{
-    JsonResponseSpec, StringDispatchTable, TargetProfile, GOOGLE_CHROMIUM_V8, NODEJS_NODE_V8,
+    ArrayHoleCheckSpec, BufferReclaimSpec, JsonResponseSpec, ObjectEntriesLoopSpec,
+    PreAwaitDropSpec, StreamTransformSpec, StringDispatchTable, TargetProfile, UrlParseCheckSpec,
+    UrlPathnameSpec, WebCryptoDigestSpec, GOOGLE_CHROMIUM_V8, NODEJS_NODE_V8,
 };
-use alloyc_codegen_js::TargetCodegen;
+use alloyc_codegen_js::{
+    emit_array_hole_check_for_profile, emit_buffer_reclaim_for_profile,
+    emit_object_entries_loop_for_profile, emit_pre_await_drop_for_profile,
+    emit_stream_transform_for_profile, emit_url_can_parse_for_profile,
+    emit_url_pathname_for_profile, emit_web_crypto_digest_for_profile, EmittedDispatch,
+    TargetCodegen,
+};
 
-pub use dispatch::HoistedDispatch;
 pub use hidden_class::{
     ArrayCollectSpec, ClassFieldSpec, ClearPropertySpec, MonomorphicClassSpec,
     MonomorphicObjectSpec, ObjectFieldSpec,
 };
 pub use json_buffer::HoistedJsonResponse;
-pub use memory::{AutoFreeBufferSpec, PreAwaitDropSpec};
+pub use memory::AutoFreeBufferSpec;
 
 /// Concrete V8 host runtime differentiating Node.js-native fast paths from Chromium Web APIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum V8Runtime {
-    /// Node.js V8 (`nodejs-node-v8`): native `Buffer` fast paths, undici `Headers` caching,
+    /// Node.js V8 (`nodejs-node-v8`): native `Buffer` fast paths, undici header tuning,
     /// guaranteed ES2024 `ArrayBuffer.prototype.transfer(0)`.
     NodeJs,
     /// Chromium / Chrome V8 (`google-chromium-v8`): pure Web Platform APIs (`TextEncoder`,
@@ -57,8 +64,8 @@ impl V8Tuning {
             auto_free_min_bytes: NODEJS_NODE_V8.auto_free_min_bytes,
             omit_transfer_feature_check: true,
             pre_await_drop: NODEJS_NODE_V8.pre_await_drop,
-            inline_bytecode_budget: 100,
-            prefer_packed_arrays: true,
+            inline_bytecode_budget: NODEJS_NODE_V8.inline_bytecode_budget,
+            prefer_packed_arrays: !NODEJS_NODE_V8.prefer_new_array_collect,
             use_node_buffer_fast_paths: true,
             max_fast_in_object_properties: 32,
         }
@@ -68,10 +75,10 @@ impl V8Tuning {
         Self {
             string_dispatch_threshold: GOOGLE_CHROMIUM_V8.string_dispatch_threshold,
             auto_free_min_bytes: GOOGLE_CHROMIUM_V8.auto_free_min_bytes,
-            omit_transfer_feature_check: false,
+            omit_transfer_feature_check: GOOGLE_CHROMIUM_V8.omit_transfer_feature_check,
             pre_await_drop: GOOGLE_CHROMIUM_V8.pre_await_drop,
-            inline_bytecode_budget: 100,
-            prefer_packed_arrays: true,
+            inline_bytecode_budget: GOOGLE_CHROMIUM_V8.inline_bytecode_budget,
+            prefer_packed_arrays: !GOOGLE_CHROMIUM_V8.prefer_new_array_collect,
             use_node_buffer_fast_paths: false,
             max_fast_in_object_properties: 32,
         }
@@ -89,10 +96,13 @@ pub struct V8Target {
 impl V8Target {
     /// Target for `nodejs-node-v8` with Node.js native `Buffer` and undici JSON tuning.
     pub const fn node() -> Self {
+        let tuning = V8Tuning::node_default();
+        let mut profile = NODEJS_NODE_V8;
+        profile.omit_transfer_feature_check = tuning.omit_transfer_feature_check;
         Self {
-            profile: NODEJS_NODE_V8,
+            profile,
             runtime: V8Runtime::NodeJs,
-            tuning: V8Tuning::node_default(),
+            tuning,
         }
     }
 
@@ -106,7 +116,7 @@ impl V8Target {
     }
 
     /// Construct a `V8Target` from a `TargetProfile` if it matches `nodejs-node-v8` or
-    /// `google-chromium-v8`.
+    /// `google-chromium-v8`, preserving every profile flag verbatim.
     pub fn from_profile(profile: TargetProfile) -> Option<Self> {
         match profile.triple {
             "nodejs-node-v8" => Some(Self {
@@ -115,7 +125,10 @@ impl V8Target {
                 tuning: V8Tuning {
                     string_dispatch_threshold: profile.string_dispatch_threshold,
                     auto_free_min_bytes: profile.auto_free_min_bytes,
+                    omit_transfer_feature_check: profile.omit_transfer_feature_check,
                     pre_await_drop: profile.pre_await_drop,
+                    inline_bytecode_budget: profile.inline_bytecode_budget,
+                    prefer_packed_arrays: !profile.prefer_new_array_collect,
                     ..V8Tuning::node_default()
                 },
             }),
@@ -125,7 +138,10 @@ impl V8Target {
                 tuning: V8Tuning {
                     string_dispatch_threshold: profile.string_dispatch_threshold,
                     auto_free_min_bytes: profile.auto_free_min_bytes,
+                    omit_transfer_feature_check: profile.omit_transfer_feature_check,
                     pre_await_drop: profile.pre_await_drop,
+                    inline_bytecode_budget: profile.inline_bytecode_budget,
+                    prefer_packed_arrays: !profile.prefer_new_array_collect,
                     ..V8Tuning::chromium_default()
                 },
             }),
@@ -138,7 +154,10 @@ impl V8Target {
         self.tuning = tuning;
         self.profile.string_dispatch_threshold = tuning.string_dispatch_threshold;
         self.profile.auto_free_min_bytes = tuning.auto_free_min_bytes;
+        self.profile.omit_transfer_feature_check = tuning.omit_transfer_feature_check;
         self.profile.pre_await_drop = tuning.pre_await_drop;
+        self.profile.inline_bytecode_budget = tuning.inline_bytecode_budget;
+        self.profile.prefer_new_array_collect = !tuning.prefer_packed_arrays;
         self
     }
 }
@@ -158,19 +177,63 @@ impl TargetCodegen for V8Target {
         self.emit_v8_json_response_expr(spec)
     }
 
-    fn emit_string_dispatch(&self, table: &StringDispatchTable, table_var: &str) -> String {
-        let parts = self.emit_hoisted_string_dispatch(table, table_var);
-        match parts.table_decl {
-            Some(decl) => format!("{decl}{}", parts.dispatch_stmt),
-            None => parts.dispatch_stmt,
-        }
+    fn emit_hoisted_string_dispatch(
+        &self,
+        table: &StringDispatchTable,
+        table_var: &str,
+    ) -> EmittedDispatch {
+        dispatch::emit_v8_hoisted_dispatch(
+            table,
+            table_var,
+            self.profile.string_dispatch_mode,
+            self.tuning.string_dispatch_threshold,
+        )
+    }
+
+    fn emit_buffer_reclaim(&self, spec: &BufferReclaimSpec) -> Option<String> {
+        emit_buffer_reclaim_for_profile(spec, &self.profile())
+    }
+
+    fn emit_pre_await_drop(&self, spec: &PreAwaitDropSpec) -> Option<String> {
+        emit_pre_await_drop_for_profile(spec, &self.profile())
+    }
+
+    fn emit_url_can_parse(&self, spec: &UrlParseCheckSpec) -> String {
+        emit_url_can_parse_for_profile(spec, &self.profile())
+    }
+
+    fn emit_url_pathname(&self, spec: &UrlPathnameSpec) -> String {
+        emit_url_pathname_for_profile(spec, &self.profile())
+    }
+
+    fn emit_web_crypto_digest(&self, spec: &WebCryptoDigestSpec) -> String {
+        emit_web_crypto_digest_for_profile(spec)
+    }
+
+    fn emit_web_crypto_uuid(&self) -> String {
+        "crypto.randomUUID()".to_string()
+    }
+
+    fn emit_stream_transform(&self, spec: &StreamTransformSpec) -> String {
+        emit_stream_transform_for_profile(spec)
+    }
+
+    fn emit_array_hole_check(&self, spec: &ArrayHoleCheckSpec) -> String {
+        emit_array_hole_check_for_profile(spec, &self.profile())
+    }
+
+    fn emit_object_entries_loop(&self, spec: &ObjectEntriesLoopSpec) -> String {
+        emit_object_entries_loop_for_profile(spec, &self.profile())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloyc_air::{StringDispatchArm, CLOUDFLARE_WORKERD_V8, OVEN_BUN_JSC};
+    use alloyc_air::{
+        ArrayHoleCheck, BufferKind, CryptoHashAlgorithm, LoopDeclKind, ObjectEntriesLoop,
+        StringDispatchArm, CLOUDFLARE_WORKERD_V8, OVEN_BUN_JSC,
+    };
 
     fn make_arms(count: usize) -> Vec<StringDispatchArm> {
         (0..count)
@@ -184,13 +247,17 @@ mod tests {
     #[test]
     fn profiles_and_from_profile_match_node_and_chromium() {
         let node = V8Target::node();
-        assert_eq!(node.profile(), NODEJS_NODE_V8);
+        assert_eq!(node.profile().triple, "nodejs-node-v8");
         assert_eq!(node.runtime, V8Runtime::NodeJs);
         assert!(node.tuning.use_node_buffer_fast_paths);
         assert!(node.tuning.omit_transfer_feature_check);
+        assert!(node.profile().omit_transfer_feature_check);
         assert!(node.tuning.pre_await_drop);
         assert_eq!(node.tuning.auto_free_min_bytes, 4096);
         assert_eq!(node.tuning.string_dispatch_threshold, 8);
+        assert_eq!(node.profile().array_hole_check, ArrayHoleCheck::In);
+        assert_eq!(node.profile().object_entries_loop, ObjectEntriesLoop::ForIn);
+        assert!(!node.profile().prefer_new_array_collect);
 
         let chrome = V8Target::chromium();
         assert_eq!(chrome.profile(), GOOGLE_CHROMIUM_V8);
@@ -199,7 +266,9 @@ mod tests {
         assert!(!chrome.tuning.omit_transfer_feature_check);
         assert!(chrome.tuning.pre_await_drop);
 
-        assert_eq!(V8Target::from_profile(NODEJS_NODE_V8), Some(node));
+        let from_node = V8Target::from_profile(NODEJS_NODE_V8).expect("nodejs profile");
+        assert_eq!(from_node.profile(), NODEJS_NODE_V8);
+        assert_eq!(from_node.runtime, V8Runtime::NodeJs);
         assert_eq!(V8Target::from_profile(GOOGLE_CHROMIUM_V8), Some(chrome));
         assert_eq!(V8Target::from_profile(CLOUDFLARE_WORKERD_V8), None);
         assert_eq!(V8Target::from_profile(OVEN_BUN_JSC), None);
@@ -210,25 +279,30 @@ mod tests {
         let mut tuning = V8Tuning::node_default();
         tuning.string_dispatch_threshold = 12;
         tuning.auto_free_min_bytes = 8192;
+        tuning.omit_transfer_feature_check = false;
         tuning.pre_await_drop = false;
+        tuning.inline_bytecode_budget = 140;
 
         let target = V8Target::node().with_tuning(tuning);
         assert_eq!(target.profile().string_dispatch_threshold, 12);
         assert_eq!(target.profile().auto_free_min_bytes, 8192);
+        assert!(!target.profile().omit_transfer_feature_check);
         assert!(!target.profile().pre_await_drop);
+        assert_eq!(target.profile().inline_bytecode_budget, 140);
     }
 
     #[test]
-    fn string_dispatch_switches_at_threshold_and_handles_proto_key() {
+    fn target_codegen_dispatch_handles_threshold_dedup_and_proto() {
         let target = V8Target::node();
+        let codegen: &dyn TargetCodegen = &target;
 
         let small = StringDispatchTable {
             scrutinee_js: "getPath()".to_string(),
             arms: make_arms(3),
             default_js: Some("return -1;".to_string()),
         };
-        let small_out = target.emit_hoisted_string_dispatch(&small, "_d");
-        assert!(small_out.table_decl.is_none());
+        let small_out = codegen.emit_hoisted_string_dispatch(&small, "_d");
+        assert!(small_out.hoisted_decl.is_none());
         assert!(
             small_out
                 .dispatch_stmt
@@ -247,9 +321,10 @@ mod tests {
             arms: large_arms,
             default_js: Some("return -1;".to_string()),
         };
-        let large_out = target.emit_hoisted_string_dispatch(&large, "_rt");
+        let large_out = codegen.emit_hoisted_string_dispatch(&large, "_rt");
         let decl = large_out
-            .table_decl
+            .hoisted_decl
+            .as_deref()
             .expect("table should be hoisted at >= 8 arms");
         assert!(decl.contains("Object.assign(Object.create(null)"));
         assert!(decl.contains("[\"__proto__\"]:0"));
@@ -258,6 +333,10 @@ mod tests {
             "duplicate key must keep first arm"
         );
         assert!(large_out.dispatch_stmt.starts_with("switch(_rt[p]){case 0:"));
+        assert_eq!(
+            codegen.emit_string_dispatch(&large, "_rt"),
+            large_out.into_inline_js()
+        );
     }
 
     #[test]
@@ -306,51 +385,123 @@ mod tests {
     }
 
     #[test]
-    fn auto_free_and_pre_await_drop_respect_thresholds_and_runtime() {
+    fn target_codegen_buffer_reclaim_and_pre_await_drop() {
         let node = V8Target::node();
         let chrome = V8Target::chromium();
 
-        let small = node.emit_auto_free_buffer(&AutoFreeBufferSpec {
-            buffer_expr: "ab".to_string(),
-            known_byte_length: Some(1024),
-            region_body_js: "work(ab);".to_string(),
-        });
-        assert_eq!(small, "work(ab);");
-
-        let large_node = node.emit_auto_free_buffer(&AutoFreeBufferSpec {
-            buffer_expr: "ab".to_string(),
-            known_byte_length: Some(4096),
-            region_body_js: "work(ab);".to_string(),
-        });
         assert_eq!(
-            large_node,
+            node.emit_buffer_reclaim(&BufferReclaimSpec {
+                binding_js: "ab".to_string(),
+                kind: BufferKind::ArrayBuffer,
+                static_byte_length: Some(1024),
+                size_var_js: None,
+            }),
+            None
+        );
+
+        assert_eq!(
+            node.emit_buffer_reclaim(&BufferReclaimSpec {
+                binding_js: "ab".to_string(),
+                kind: BufferKind::ArrayBuffer,
+                static_byte_length: Some(4096),
+                size_var_js: None,
+            }),
+            Some("if(!ab.detached)ab.transfer(0);".to_string())
+        );
+
+        let dyn_typed = chrome
+            .emit_buffer_reclaim(&BufferReclaimSpec {
+                binding_js: "view".to_string(),
+                kind: BufferKind::TypedArray,
+                static_byte_length: None,
+                size_var_js: Some("__sz".to_string()),
+            })
+            .expect("dynamic TypedArray emits reclaim guard");
+        assert!(dyn_typed.contains("typeof __sz===\"number\""));
+        assert!(dyn_typed.contains("view.byteLength>=4096"));
+        assert!(dyn_typed.contains("!view.buffer.detached"));
+        assert!(dyn_typed.contains("typeof view.buffer.transfer===\"function\""));
+
+        assert_eq!(
+            node.emit_auto_free_buffer(&AutoFreeBufferSpec {
+                buffer_expr: "ab".to_string(),
+                known_byte_length: Some(4096),
+                region_body_js: "work(ab);".to_string(),
+            }),
             "try{work(ab);}finally{if(!ab.detached)ab.transfer(0);}"
         );
 
-        let dyn_chrome = chrome.emit_auto_free_buffer(&AutoFreeBufferSpec {
-            buffer_expr: "ab".to_string(),
-            known_byte_length: None,
-            region_body_js: "work(ab);".to_string(),
-        });
-        assert!(dyn_chrome.contains("ab.byteLength>=4096"));
-        assert!(dyn_chrome.contains("typeof ab.transfer===\"function\""));
-
-        let drop_js = node.emit_pre_await_drop(&PreAwaitDropSpec {
-            binding_names: vec!["raw".to_string(), "parsed".to_string()],
-            await_stmt_js: "const res=await fetch(u);".to_string(),
-        });
         assert_eq!(
-            drop_js,
-            "raw=undefined;parsed=undefined;const res=await fetch(u);"
+            node.emit_pre_await_drop(&PreAwaitDropSpec {
+                bindings_js: vec!["raw".to_string(), "parsed".to_string()],
+            }),
+            Some("raw=undefined;parsed=undefined;".to_string())
+        );
+        assert_eq!(
+            node.emit_pre_await_drop(&PreAwaitDropSpec {
+                bindings_js: vec![],
+            }),
+            None
         );
 
         let mut no_drop = V8Tuning::node_default();
         no_drop.pre_await_drop = false;
-        let disabled = node.with_tuning(no_drop).emit_pre_await_drop(&PreAwaitDropSpec {
-            binding_names: vec!["raw".to_string()],
-            await_stmt_js: "const res=await fetch(u);".to_string(),
+        assert_eq!(
+            node.with_tuning(no_drop)
+                .emit_pre_await_drop(&PreAwaitDropSpec {
+                    bindings_js: vec!["raw".to_string()],
+                }),
+            None
+        );
+    }
+
+    #[test]
+    fn target_codegen_web_crypto_url_streams_and_loops() {
+        let node = V8Target::node();
+        let codegen: &dyn TargetCodegen = &node;
+
+        assert_eq!(
+            codegen.emit_url_can_parse(&UrlParseCheckSpec {
+                input_js: "raw".to_string(),
+            }),
+            "URL.canParse(raw)"
+        );
+        assert!(codegen
+            .emit_url_pathname(&UrlPathnameSpec {
+                url_expr_js: "req.url".to_string(),
+            })
+            .contains("u.indexOf(\"://\")"));
+        assert_eq!(
+            codegen.emit_web_crypto_digest(&WebCryptoDigestSpec {
+                algorithm: CryptoHashAlgorithm::Sha256,
+                data_js: "bytes".to_string(),
+            }),
+            "crypto.subtle.digest(\"SHA-256\",bytes)"
+        );
+        assert_eq!(codegen.emit_web_crypto_uuid(), "crypto.randomUUID()");
+        assert_eq!(
+            codegen.emit_stream_transform(&StreamTransformSpec {
+                fixed_length_js: Some("128".to_string()),
+            }),
+            "new TransformStream()"
+        );
+        assert_eq!(
+            codegen.emit_array_hole_check(&ArrayHoleCheckSpec {
+                array_js: "arr".to_string(),
+                index_js: "i".to_string(),
+            }),
+            "(i in arr)"
+        );
+        let loop_js = codegen.emit_object_entries_loop(&ObjectEntriesLoopSpec {
+            object_js: "obj".to_string(),
+            key_var: "k".to_string(),
+            value_var: "v".to_string(),
+            decl_kind: LoopDeclKind::Const,
+            body_js: "acc+=v;".to_string(),
+            uid: 0,
         });
-        assert_eq!(disabled, "const res=await fetch(u);");
+        assert!(loop_js.contains("for(const __ak_ok0 in __ak_oe0)"));
+        assert!(loop_js.contains("Object.prototype.hasOwnProperty.call"));
     }
 
     #[test]
@@ -405,6 +556,20 @@ mod tests {
         assert_eq!(
             chrome.emit_json_buffer("obj"),
             "new TextEncoder().encode(JSON.stringify(obj))"
+        );
+
+        let comma_spec = JsonResponseSpec {
+            payload_js: "track(),data".to_string(),
+            status_js: Some("bump(),201".to_string()),
+            headers_js: None,
+        };
+        assert_eq!(
+            node.emit_json_response(&comma_spec),
+            "new Response(JSON.stringify((track(),data)),{status:(bump(),201),headers:{\"content-type\":\"application/json\"}})"
+        );
+        assert_eq!(
+            node.emit_utf8_encode("a(),b"),
+            "Buffer.from((a(),b),\"utf8\")"
         );
     }
 }

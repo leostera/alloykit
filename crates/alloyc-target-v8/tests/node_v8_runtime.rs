@@ -1,8 +1,12 @@
-use alloyc_air::{JsonResponseSpec, StringDispatchArm, StringDispatchTable};
+use alloyc_air::{
+    ArrayHoleCheckSpec, BufferKind, BufferReclaimSpec, CryptoHashAlgorithm, JsonResponseSpec,
+    LoopDeclKind, ObjectEntriesLoopSpec, PreAwaitDropSpec, StreamTransformSpec, StringDispatchArm,
+    StringDispatchTable, UrlParseCheckSpec, UrlPathnameSpec, WebCryptoDigestSpec,
+};
 use alloyc_codegen_js::TargetCodegen;
 use alloyc_target_v8::{
     ArrayCollectSpec, AutoFreeBufferSpec, ClassFieldSpec, ClearPropertySpec, MonomorphicClassSpec,
-    MonomorphicObjectSpec, ObjectFieldSpec, PreAwaitDropSpec, V8Target,
+    MonomorphicObjectSpec, ObjectFieldSpec, V8Target,
 };
 use std::process::Command;
 
@@ -128,8 +132,8 @@ fn v8_runtime_packed_array_collect_avoids_holey_elements() {
 #[test]
 fn v8_runtime_string_dispatch_semantics_and_proto_pollution_safety() {
     let target = V8Target::node();
+    let codegen: &dyn TargetCodegen = &target;
 
-    // Below threshold: side-effecting scrutinee must evaluate exactly once.
     let small = StringDispatchTable {
         scrutinee_js: "nextKey()".to_string(),
         arms: vec![
@@ -148,9 +152,8 @@ fn v8_runtime_string_dispatch_semantics_and_proto_pollution_safety() {
         ],
         default_js: Some("return -1;".to_string()),
     };
-    let small_stmt = target.emit_string_dispatch(&small, "_sm");
+    let small_stmt = codegen.emit_string_dispatch(&small, "_sm");
 
-    // At/above threshold: hoisted null-proto table + dense int switch with hazardous keys.
     let large = StringDispatchTable {
         scrutinee_js: "k".to_string(),
         arms: vec![
@@ -193,8 +196,8 @@ fn v8_runtime_string_dispatch_semantics_and_proto_pollution_safety() {
         ],
         default_js: Some("return 'miss';".to_string()),
     };
-    let hoisted = target.emit_hoisted_string_dispatch(&large, "_tbl");
-    let decl = hoisted.table_decl.expect("table must be hoisted");
+    let hoisted = codegen.emit_hoisted_string_dispatch(&large, "_tbl");
+    let decl = hoisted.hoisted_decl.expect("table must be hoisted");
 
     let script = format!(
         "let calls=0;let cur='gamma';function nextKey(){{calls++;return cur;}}\
@@ -222,7 +225,7 @@ fn v8_runtime_string_dispatch_semantics_and_proto_pollution_safety() {
 }
 
 #[test]
-fn v8_runtime_auto_free_buffer_detaches_on_normal_and_throw_paths() {
+fn v8_runtime_buffer_reclaim_detaches_owned_and_protects_borrowed() {
     let node = V8Target::node();
     let chrome = V8Target::chromium();
 
@@ -246,46 +249,138 @@ fn v8_runtime_auto_free_buffer_detaches_on_normal_and_throw_paths() {
         known_byte_length: None,
         region_body_js: "new Uint8Array(bDyn)[0]=3;".to_string(),
     });
+    let typed_guard = node
+        .emit_buffer_reclaim(&BufferReclaimSpec {
+            binding_js: "view".to_string(),
+            kind: BufferKind::TypedArray,
+            static_byte_length: None,
+            size_var_js: Some("arg".to_string()),
+        })
+        .expect("dynamic typed array reclaim");
 
     let script = format!(
         "const bSmall=new ArrayBuffer(1024);{small_region}\
          const bLarge=new ArrayBuffer(4096);{large_ok}\
          const bThrow=new ArrayBuffer(8192);let threw=false;try{{{large_throw}}}catch(_){{threw=true;}}\
          function runDyn(sz){{const bDyn=new ArrayBuffer(sz);{dyn_chrome}return bDyn.detached;}}\
+         function runTyped(arg){{const view=new Uint8Array(arg);{typed_guard}return view.buffer.detached;}}\
+         const callerAb=new ArrayBuffer(8192);\
+         const borrowedDetached=runTyped(callerAb);\
+         const ownedDetached=runTyped(8192);\
          console.log(JSON.stringify({{\
            smallDetached:bSmall.detached,\
            largeDetached:bLarge.detached,\
            throwDetached:bThrow.detached,\
            threw,\
            dyn2k:runDyn(2048),\
-           dyn8k:runDyn(8192)\
+           dyn8k:runDyn(8192),\
+           borrowedDetached,\
+           ownedDetached\
          }}));"
     );
 
     let out = run_node_v8(&script, false);
     assert_eq!(
         out,
-        "{\"smallDetached\":false,\"largeDetached\":true,\"throwDetached\":true,\"threw\":true,\"dyn2k\":false,\"dyn8k\":true}"
+        "{\"smallDetached\":false,\"largeDetached\":true,\"throwDetached\":true,\"threw\":true,\"dyn2k\":false,\"dyn8k\":true,\"borrowedDetached\":false,\"ownedDetached\":true}"
     );
 }
 
 #[test]
 fn v8_runtime_pre_await_drop_clears_dead_locals_before_suspension() {
     let target = V8Target::node();
-    let stmt = target.emit_pre_await_drop(&PreAwaitDropSpec {
-        binding_names: vec!["raw".to_string()],
-        await_stmt_js: "const out=await checkDuringAwait();".to_string(),
-    });
+    let drop_stmt = target
+        .emit_pre_await_drop(&PreAwaitDropSpec {
+            bindings_js: vec!["raw".to_string()],
+        })
+        .expect("pre_await_drop must emit on V8");
 
     let script = format!(
         "(async()=>{{let raw='x'.repeat(1024);const len=raw.length;let sawUndefined=false;\
          async function checkDuringAwait(){{sawUndefined=(raw===undefined);return len;}}\
-         {stmt}\
+         {drop_stmt}const out=await checkDuringAwait();\
          console.log(JSON.stringify({{sawUndefined,out}}));}})();"
     );
 
     let out = run_node_v8(&script, false);
     assert_eq!(out, "{\"sawUndefined\":true,\"out\":1024}");
+}
+
+#[test]
+fn v8_runtime_url_crypto_streams_hole_check_and_object_entries() {
+    let target = V8Target::node();
+    let codegen: &dyn TargetCodegen = &target;
+
+    let can_ok = codegen.emit_url_can_parse(&UrlParseCheckSpec {
+        input_js: "'https://example.com/a'".to_string(),
+    });
+    let can_bad = codegen.emit_url_can_parse(&UrlParseCheckSpec {
+        input_js: "'not a url'".to_string(),
+    });
+    let path_q = codegen.emit_url_pathname(&UrlPathnameSpec {
+        url_expr_js: "'https://example.com/v1/items?x=1#top'".to_string(),
+    });
+    let path_root = codegen.emit_url_pathname(&UrlPathnameSpec {
+        url_expr_js: "'https://example.com?x=1'".to_string(),
+    });
+    let digest = codegen.emit_web_crypto_digest(&WebCryptoDigestSpec {
+        algorithm: CryptoHashAlgorithm::Sha256,
+        data_js: "new TextEncoder().encode('alloykit')".to_string(),
+    });
+    let uuid = codegen.emit_web_crypto_uuid();
+    let transform = codegen.emit_stream_transform(&StreamTransformSpec {
+        fixed_length_js: None,
+    });
+    let hole_present = codegen.emit_array_hole_check(&ArrayHoleCheckSpec {
+        array_js: "sparse".to_string(),
+        index_js: "0".to_string(),
+    });
+    let hole_missing = codegen.emit_array_hole_check(&ArrayHoleCheckSpec {
+        array_js: "sparse".to_string(),
+        index_js: "1".to_string(),
+    });
+    let hole_undef = codegen.emit_array_hole_check(&ArrayHoleCheckSpec {
+        array_js: "sparse".to_string(),
+        index_js: "2".to_string(),
+    });
+    let entries_loop = codegen.emit_object_entries_loop(&ObjectEntriesLoopSpec {
+        object_js: "child".to_string(),
+        key_var: "k".to_string(),
+        value_var: "v".to_string(),
+        decl_kind: LoopDeclKind::Const,
+        body_js: "pairs.push(k+':'+v);".to_string(),
+        uid: 1,
+    });
+
+    let script = format!(
+        "(async()=>{{\
+          const sparse=[1,,undefined];\
+          const proto={{inherited:99}};\
+          const child=Object.assign(Object.create(proto),{{a:1,b:2}});\
+          const pairs=[];{entries_loop}\
+          const hashBuf=await {digest};\
+          const ts={transform};\
+          const w=ts.writable.getWriter();const r=ts.readable.getReader();\
+          const wp=w.write('ping');const chunk=await r.read();await wp;await w.close();\
+          console.log(JSON.stringify({{\
+            canOk:{can_ok},\
+            canBad:{can_bad},\
+            pathQ:{path_q},\
+            pathRoot:{path_root},\
+            hashBytes:hashBuf.byteLength,\
+            uuidLen:({uuid}).length,\
+            streamChunk:chunk.value,\
+            holes:[{hole_present},{hole_missing},{hole_undef}],\
+            pairs\
+          }}));\
+        }})();"
+    );
+
+    let out = run_node_v8(&script, false);
+    assert_eq!(
+        out,
+        "{\"canOk\":true,\"canBad\":false,\"pathQ\":\"/v1/items\",\"pathRoot\":\"/\",\"hashBytes\":32,\"uuidLen\":36,\"streamChunk\":\"ping\",\"holes\":[true,false,true],\"pairs\":[\"a:1\",\"b:2\"]}"
+    );
 }
 
 #[test]

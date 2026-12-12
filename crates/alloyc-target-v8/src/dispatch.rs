@@ -1,20 +1,6 @@
-use crate::V8Target;
 use alloyc_air::{StringDispatchArm, StringDispatchMode, StringDispatchTable};
-use alloyc_codegen_js::js_string_literal;
+use alloyc_codegen_js::{js_object_property_key, js_string_literal, EmittedDispatch};
 use std::collections::HashSet;
-
-/// Split string-dispatch lowering separating a one-time hoisted lookup table
-/// declaration from the per-call dispatch statement.
-///
-/// Hoisting the table out of hot functions avoids allocating the lookup object on
-/// every call (measured ~10x-240x faster on V8 14.6 for 4..64 arms).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HoistedDispatch {
-    /// Optional module/closure-scoped table declaration (e.g. `const _t=Object.assign(...);`).
-    pub table_decl: Option<String>,
-    /// Dispatch statement referencing `table_var` (or an inline `if/else if` chain).
-    pub dispatch_stmt: String,
-}
 
 /// Returns true when `expr` is a plain JS identifier safe to evaluate multiple times
 /// without side effects or repeated string slicing.
@@ -27,17 +13,6 @@ pub(crate) fn is_simple_js_ident(expr: &str) -> bool {
         return false;
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-}
-
-/// Format a property key for an object literal so `"__proto__"` always defines an own
-/// data property (computed `["__proto__"]`) instead of triggering Annex B prototype
-/// mutation or silent key loss under `Object.assign(Object.create(null), {...})`.
-pub(crate) fn format_safe_object_key(key: &str) -> String {
-    if key == "__proto__" {
-        "[\"__proto__\"]".to_string()
-    } else {
-        js_string_literal(key)
-    }
 }
 
 /// Deduplicate dispatch arms preserving first-arm-wins semantics (matching `if/else if`
@@ -93,67 +68,71 @@ fn emit_small_chain(
     out
 }
 
-impl V8Target {
-    /// Emit a hoisted `Object.create(null)` + dense integer `switch` string dispatch
-    /// tuned for V8 Maglev/TurboFan inline caches and jump tables.
-    pub fn emit_hoisted_string_dispatch(
-        &self,
-        table: &StringDispatchTable,
-        table_var: &str,
-    ) -> HoistedDispatch {
-        let unique_arms = dedup_arms(&table.arms);
-        if unique_arms.len() < self.tuning.string_dispatch_threshold {
-            return HoistedDispatch {
-                table_decl: None,
-                dispatch_stmt: emit_small_chain(
-                    &table.scrutinee_js,
-                    &unique_arms,
-                    table.default_js.as_deref(),
-                    table_var,
-                ),
-            };
-        }
-
-        let (table_decl, switch_head) = match self.profile.string_dispatch_mode {
-            StringDispatchMode::NullProtoIntSwitch => {
-                let entries: Vec<String> = unique_arms
-                    .iter()
-                    .enumerate()
-                    .map(|(i, arm)| format!("{}:{i}", format_safe_object_key(&arm.key)))
-                    .collect();
-                (
-                    format!(
-                        "const {table_var}=Object.assign(Object.create(null),{{{}}});",
-                        entries.join(",")
-                    ),
-                    format!("switch({table_var}[{}]){{", table.scrutinee_js),
-                )
-            }
-            StringDispatchMode::MapIntSwitch => {
-                let entries: Vec<String> = unique_arms
-                    .iter()
-                    .enumerate()
-                    .map(|(i, arm)| format!("[{},{i}]", js_string_literal(&arm.key)))
-                    .collect();
-                (
-                    format!("const {table_var}=new Map([{}]);", entries.join(",")),
-                    format!("switch({table_var}.get({})){{", table.scrutinee_js),
-                )
-            }
+/// Lower a `StringDispatchTable` into a hoisted lookup table + dense integer `switch`
+/// tuned for V8 Maglev/TurboFan inline caches and jump tables.
+///
+/// Guarantees:
+/// - First-arm-wins key deduplication (exact parity with `if/else if` and `switch`).
+/// - Single-evaluation scrutinee binding below threshold for non-identifier expressions.
+/// - Computed `["__proto__"]` key syntax on null-prototype lookup objects.
+pub(crate) fn emit_v8_hoisted_dispatch(
+    table: &StringDispatchTable,
+    table_var: &str,
+    mode: StringDispatchMode,
+    threshold: usize,
+) -> EmittedDispatch {
+    let unique_arms = dedup_arms(&table.arms);
+    if unique_arms.len() < threshold {
+        return EmittedDispatch {
+            hoisted_decl: None,
+            dispatch_stmt: emit_small_chain(
+                &table.scrutinee_js,
+                &unique_arms,
+                table.default_js.as_deref(),
+                table_var,
+            ),
         };
+    }
 
-        let mut dispatch_stmt = switch_head;
-        for (i, arm) in unique_arms.iter().enumerate() {
-            dispatch_stmt.push_str(&format!("case {i}:{{{}}}break;", arm.body_js));
+    let (hoisted_decl, switch_head) = match mode {
+        StringDispatchMode::NullProtoIntSwitch => {
+            let entries: Vec<String> = unique_arms
+                .iter()
+                .enumerate()
+                .map(|(i, arm)| format!("{}:{i}", js_object_property_key(&arm.key)))
+                .collect();
+            (
+                format!(
+                    "const {table_var}=Object.assign(Object.create(null),{{{}}});",
+                    entries.join(",")
+                ),
+                format!("switch({table_var}[{}]){{", table.scrutinee_js),
+            )
         }
-        if let Some(def) = &table.default_js {
-            dispatch_stmt.push_str(&format!("default:{{{def}}}"));
+        StringDispatchMode::MapIntSwitch => {
+            let entries: Vec<String> = unique_arms
+                .iter()
+                .enumerate()
+                .map(|(i, arm)| format!("[{},{i}]", js_string_literal(&arm.key)))
+                .collect();
+            (
+                format!("const {table_var}=new Map([{}]);", entries.join(",")),
+                format!("switch({table_var}.get({})){{", table.scrutinee_js),
+            )
         }
-        dispatch_stmt.push('}');
+    };
 
-        HoistedDispatch {
-            table_decl: Some(table_decl),
-            dispatch_stmt,
-        }
+    let mut dispatch_stmt = switch_head;
+    for (i, arm) in unique_arms.iter().enumerate() {
+        dispatch_stmt.push_str(&format!("case {i}:{{{}}}break;", arm.body_js));
+    }
+    if let Some(def) = &table.default_js {
+        dispatch_stmt.push_str(&format!("default:{{{def}}}"));
+    }
+    dispatch_stmt.push('}');
+
+    EmittedDispatch {
+        hoisted_decl: Some(hoisted_decl),
+        dispatch_stmt,
     }
 }
