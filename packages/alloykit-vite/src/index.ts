@@ -28,7 +28,7 @@ function resolveAlloyKitRuntime(id: string): string | null {
   }
 }
 import type { Plugin } from "vite";
-import { SourceMapPipeline, runAlloyKitAdapters, type AlloyKitAdapter, type AlloyKitTargetInput } from "@alloykit/core";
+import { SourceMapPipeline, runAlloyKitAdapters, type AlloyKitAdapter, type AlloyKitDiagnostic, type AlloyKitTargetInput } from "@alloykit/core";
 
 function isSkippedLargeOrMinified(code: string): boolean {
   if (code.length > 500_000) return true;
@@ -47,7 +47,9 @@ import { transformTrpcSource } from "@alloykit/trpc";
 import { transformHonoSource } from "@alloykit/hono";
 import { runPreStagingConstFold, transformTsSource } from "@alloykit/ts/compiler";
 
-export interface AlloyKitViteOptions extends EffectTransformOptions {
+export interface AlloyKitViteOptions extends Omit<EffectTransformOptions, "onDiagnostic"> {
+  /** Diagnostic hook invoked per compiled or fallback site with `adapter` populated. */
+  readonly onDiagnostic?: (diag: AlloyKitDiagnostic) => void;
   /** Also compile during `vite dev` (default: false). */
   readonly dev?: boolean;
   /** File filter (default: /\.[cm]?[jt]sx?$/). */
@@ -121,10 +123,15 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
       const emitMap = options.sourcemap !== false;
       const sm = emitMap ? new SourceMapPipeline(cleanId) : null;
 
-      const baseOpts = {
+      const stageOpts = (adapter: string) => ({
         ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
-        ...(options.onDiagnostic ? { onDiagnostic: options.onDiagnostic } : {}),
-      };
+        ...(options.onDiagnostic
+          ? {
+              onDiagnostic: (d: Omit<AlloyKitDiagnostic, "adapter"> & { readonly adapter?: string }) =>
+                options.onDiagnostic!({ ...d, adapter: d.adapter ?? adapter }),
+            }
+          : {}),
+      });
 
       if (options.ts !== false) {
         const preFolded = runPreStagingConstFold(current, cleanId);
@@ -132,13 +139,17 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
       }
 
       if (options.effect !== false) {
-        const effRes = await transformEffectSource(current, cleanId, options);
+        const { onDiagnostic: _od, ...effectOpts } = options;
+        const effRes = await transformEffectSource(current, cleanId, {
+          ...effectOpts,
+          ...stageOpts("effect"),
+        });
         if (effRes) { sm?.recordStage(current, effRes.code); current = effRes.code; changed = true; }
       }
 
       if (options.schema !== false) {
         const schemaRes = await transformSchemaSource(current, cleanId, {
-          ...baseOpts,
+          ...stageOpts("schema"),
           ...(options.target ? { target: options.target } : {}),
           ...(options.schemaRuntimeModule ? { runtimeModule: options.schemaRuntimeModule } : {}),
         });
@@ -147,7 +158,7 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
 
       if (options.drizzle !== false) {
         const drizzleRes = transformDrizzleSource(current, cleanId, {
-          ...baseOpts,
+          ...stageOpts("drizzle"),
           ...(options.drizzleRuntimeModule ? { runtimeModule: options.drizzleRuntimeModule } : {}),
         });
         if (drizzleRes) { sm?.recordStage(current, drizzleRes.code); current = drizzleRes.code; changed = true; }
@@ -155,7 +166,7 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
 
       if (options.xstate !== false) {
         const xstateRes = transformXStateSource(current, cleanId, {
-          ...baseOpts,
+          ...stageOpts("xstate"),
           ...(options.xstateRuntimeModule ? { runtimeModule: options.xstateRuntimeModule } : {}),
         });
         if (xstateRes) { sm?.recordStage(current, xstateRes.code); current = xstateRes.code; changed = true; }
@@ -163,7 +174,7 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
 
       if (options.trpc !== false) {
         const trpcRes = transformTrpcSource(current, cleanId, {
-          ...baseOpts,
+          ...stageOpts("trpc"),
           ...(options.target ? { target: options.target } : {}),
           ...(options.trpcRuntimeModule ? { runtimeModule: options.trpcRuntimeModule } : {}),
         });
@@ -172,7 +183,7 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
 
       if (options.hono !== false) {
         const honoRes = transformHonoSource(current, cleanId, {
-          ...baseOpts,
+          ...stageOpts("hono"),
           ...(options.target ? { target: options.target } : {}),
           ...(options.honoRuntimeModule ? { runtimeModule: options.honoRuntimeModule } : {}),
         });
@@ -182,13 +193,14 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
       if (customAdapters.length > 0) {
         const customRes = await runAlloyKitAdapters(current, cleanId, customAdapters, {
           ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
+          ...(options.onDiagnostic ? { onDiagnostic: options.onDiagnostic } : {}),
         });
         if (customRes !== null) { sm?.recordStage(current, customRes); current = customRes; changed = true; }
       }
 
       if (options.ts !== false) {
         const tsRes = await transformTsSource(current, cleanId, {
-          ...baseOpts,
+          ...stageOpts("ts"),
           ...(options.optimize ? { optimize: options.optimize } : {}),
           ...(options.target ? { target: options.target } : {}),
           ...(emitMap ? { sourcemap: true } : {}),
@@ -202,6 +214,7 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
       } catch (err) {
         if (options.onUnsupported === "error") throw err;
         options.onDiagnostic?.({
+          adapter: "alloykit",
           filePath: cleanId,
           kind: "fallback",
           site: "alloykit:vite",

@@ -31,7 +31,7 @@ function resolveAlloyKitRuntime(id: string): string | null {
   }
 }
 import type { Loader, Plugin } from "esbuild";
-import { SourceMapPipeline, runAlloyKitAdapters, toInlineSourceMapComment, type AlloyKitAdapter, type AlloyKitTargetInput } from "@alloykit/core";
+import { SourceMapPipeline, runAlloyKitAdapters, toInlineSourceMapComment, type AlloyKitAdapter, type AlloyKitDiagnostic, type AlloyKitTargetInput } from "@alloykit/core";
 
 /** Skip huge (>500 KB) or pre-minified single-line files so vendored/generated assets never burn build time. */
 function isSkippedLargeOrMinified(code: string): boolean {
@@ -51,7 +51,9 @@ import { transformTrpcSource } from "@alloykit/trpc";
 import { transformHonoSource } from "@alloykit/hono";
 import { runPreStagingConstFold, transformTsSource } from "@alloykit/ts/compiler";
 
-export interface AlloyKitEsbuildOptions extends EffectTransformOptions {
+export interface AlloyKitEsbuildOptions extends Omit<EffectTransformOptions, "onDiagnostic"> {
+  /** Diagnostic hook invoked per compiled or fallback site with `adapter` populated. */
+  readonly onDiagnostic?: (diag: AlloyKitDiagnostic) => void;
   /** File path filter (default: /\.[cm]?[jt]sx?$/). */
   readonly filter?: RegExp;
   /** Override @alloykit/hono/runtime import path. */
@@ -111,10 +113,15 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
         const emitMap = options.sourcemap ?? Boolean(build.initialOptions.sourcemap);
         const sm = emitMap ? new SourceMapPipeline(args.path) : null;
 
-        const baseOpts = {
+        const stageOpts = (adapter: string) => ({
           ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
-          ...(options.onDiagnostic ? { onDiagnostic: options.onDiagnostic } : {}),
-        };
+          ...(options.onDiagnostic
+            ? {
+                onDiagnostic: (d: Omit<AlloyKitDiagnostic, "adapter"> & { readonly adapter?: string }) =>
+                  options.onDiagnostic!({ ...d, adapter: d.adapter ?? adapter }),
+              }
+            : {}),
+        });
 
         // 0. Pre-staging lightweight const/dead-branch fold (unlocks library adapters on feature-flagged code!)
         if (options.ts !== false) {
@@ -126,8 +133,10 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
 
         // 1. Effect v4 + Effect Schema v4
         if (options.effect !== false) {
+          const { onDiagnostic: _od, ...effectOpts } = options;
           const effRes = await transformEffectSource(current, args.path, {
-            ...options,
+            ...effectOpts,
+            ...stageOpts("effect"),
             ...(nodePaths ? { nodePaths } : {}),
           });
           if (effRes) { sm?.recordStage(current, effRes.code); current = effRes.code; changed = true; }
@@ -136,7 +145,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
         // 2. Standalone Schema (Zod / Valibot / ArkType / Yup)
         if (options.schema !== false) {
           const schemaRes = await transformSchemaSource(current, args.path, {
-            ...baseOpts,
+            ...stageOpts("schema"),
             ...(options.target ? { target: options.target } : {}),
             ...(options.schemaRuntimeModule ? { runtimeModule: options.schemaRuntimeModule } : {}),
             ...(nodePaths ? { nodePaths } : {}),
@@ -147,7 +156,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
         // 3. Drizzle ORM (SQLite/D1 & Postgres)
         if (options.drizzle !== false) {
           const drizzleRes = transformDrizzleSource(current, args.path, {
-            ...baseOpts,
+            ...stageOpts("drizzle"),
             ...(options.drizzleRuntimeModule ? { runtimeModule: options.drizzleRuntimeModule } : {}),
           });
           if (drizzleRes) { sm?.recordStage(current, drizzleRes.code); current = drizzleRes.code; changed = true; }
@@ -156,7 +165,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
         // 4. XState v5 statecharts -> flat FSM
         if (options.xstate !== false) {
           const xstateRes = transformXStateSource(current, args.path, {
-            ...baseOpts,
+            ...stageOpts("xstate"),
             ...(options.xstateRuntimeModule ? { runtimeModule: options.xstateRuntimeModule } : {}),
           });
           if (xstateRes) { sm?.recordStage(current, xstateRes.code); current = xstateRes.code; changed = true; }
@@ -165,7 +174,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
         // 5. tRPC v11 routers & middleware
         if (options.trpc !== false) {
           const trpcRes = transformTrpcSource(current, args.path, {
-            ...baseOpts,
+            ...stageOpts("trpc"),
             ...(options.target ? { target: options.target } : {}),
             ...(options.trpcRuntimeModule ? { runtimeModule: options.trpcRuntimeModule } : {}),
           });
@@ -175,7 +184,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
         // 6. Hono v5 routing & middleware
         if (options.hono !== false) {
           const honoRes = transformHonoSource(current, args.path, {
-            ...baseOpts,
+            ...stageOpts("hono"),
             ...(options.target ? { target: options.target } : {}),
             ...(options.honoRuntimeModule ? { runtimeModule: options.honoRuntimeModule } : {}),
           });
@@ -186,6 +195,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
         if (customAdapters.length > 0) {
           const customRes = await runAlloyKitAdapters(current, args.path, customAdapters, {
             ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
+            ...(options.onDiagnostic ? { onDiagnostic: options.onDiagnostic } : {}),
           });
           if (customRes !== null) { sm?.recordStage(current, customRes); current = customRes; changed = true; }
         }
@@ -193,7 +203,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
         // 8. Default general-purpose TypeScript optimizer (@alloykit/ts)
         if (options.ts !== false) {
           const tsRes = await transformTsSource(current, args.path, {
-            ...baseOpts,
+            ...stageOpts("ts"),
             ...(options.optimize ? { optimize: options.optimize } : {}),
             ...(options.target ? { target: options.target } : {}),
             ...(emitMap ? { sourcemap: true } : {}),
@@ -225,6 +235,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
         } catch (err) {
           if (options.onUnsupported === "error") throw err;
           options.onDiagnostic?.({
+            adapter: "alloykit",
             filePath: args.path,
             kind: "fallback",
             site: "alloykit:esbuild",

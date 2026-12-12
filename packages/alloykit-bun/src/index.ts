@@ -29,7 +29,7 @@ function resolveAlloyKitRuntime(id: string): string | null {
   }
 }
 import type { BunPlugin } from "bun";
-import { SourceMapPipeline, runAlloyKitAdapters, toInlineSourceMapComment, type AlloyKitAdapter, type AlloyKitTargetInput } from "@alloykit/core";
+import { SourceMapPipeline, runAlloyKitAdapters, toInlineSourceMapComment, type AlloyKitAdapter, type AlloyKitDiagnostic, type AlloyKitTargetInput } from "@alloykit/core";
 
 function isSkippedLargeOrMinified(code: string): boolean {
   if (code.length > 500_000) return true;
@@ -48,7 +48,9 @@ import { transformTrpcSource } from "@alloykit/trpc";
 import { transformHonoSource } from "@alloykit/hono";
 import { runPreStagingConstFold, transformTsSource } from "@alloykit/ts/compiler";
 
-export interface AlloyKitBunOptions extends EffectTransformOptions {
+export interface AlloyKitBunOptions extends Omit<EffectTransformOptions, "onDiagnostic"> {
+  /** Diagnostic hook invoked per compiled or fallback site with `adapter` populated. */
+  readonly onDiagnostic?: (diag: AlloyKitDiagnostic) => void;
   /** File path filter (default: /\.[cm]?[jt]sx?$/). */
   readonly filter?: RegExp;
   readonly honoRuntimeModule?: string;
@@ -101,10 +103,15 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
         const emitMap = Boolean(options.sourcemap);
         const sm = emitMap ? new SourceMapPipeline(args.path) : null;
 
-        const baseOpts = {
+        const stageOpts = (adapter: string) => ({
           ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
-          ...(options.onDiagnostic ? { onDiagnostic: options.onDiagnostic } : {}),
-        };
+          ...(options.onDiagnostic
+            ? {
+                onDiagnostic: (d: Omit<AlloyKitDiagnostic, "adapter"> & { readonly adapter?: string }) =>
+                  options.onDiagnostic!({ ...d, adapter: d.adapter ?? adapter }),
+              }
+            : {}),
+        });
 
         if (options.ts !== false) {
           const preFolded = runPreStagingConstFold(current, args.path);
@@ -112,13 +119,17 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
         }
 
         if (options.effect !== false) {
-          const effRes = await transformEffectSource(current, args.path, options);
+          const { onDiagnostic: _od, ...effectOpts } = options;
+          const effRes = await transformEffectSource(current, args.path, {
+            ...effectOpts,
+            ...stageOpts("effect"),
+          });
           if (effRes) { sm?.recordStage(current, effRes.code); current = effRes.code; changed = true; }
         }
 
         if (options.schema !== false) {
           const schemaRes = await transformSchemaSource(current, args.path, {
-            ...baseOpts,
+            ...stageOpts("schema"),
             target: options.target ?? "oven-bun-jsc",
             ...(options.schemaRuntimeModule ? { runtimeModule: options.schemaRuntimeModule } : {}),
           });
@@ -127,7 +138,7 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
 
         if (options.drizzle !== false) {
           const drizzleRes = transformDrizzleSource(current, args.path, {
-            ...baseOpts,
+            ...stageOpts("drizzle"),
             ...(options.drizzleRuntimeModule ? { runtimeModule: options.drizzleRuntimeModule } : {}),
           });
           if (drizzleRes) { sm?.recordStage(current, drizzleRes.code); current = drizzleRes.code; changed = true; }
@@ -135,7 +146,7 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
 
         if (options.xstate !== false) {
           const xstateRes = transformXStateSource(current, args.path, {
-            ...baseOpts,
+            ...stageOpts("xstate"),
             ...(options.xstateRuntimeModule ? { runtimeModule: options.xstateRuntimeModule } : {}),
           });
           if (xstateRes) { sm?.recordStage(current, xstateRes.code); current = xstateRes.code; changed = true; }
@@ -143,7 +154,7 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
 
         if (options.trpc !== false) {
           const trpcRes = transformTrpcSource(current, args.path, {
-            ...baseOpts,
+            ...stageOpts("trpc"),
             target: options.target ?? "oven-bun-jsc",
             ...(options.trpcRuntimeModule ? { runtimeModule: options.trpcRuntimeModule } : {}),
           });
@@ -152,7 +163,7 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
 
         if (options.hono !== false) {
           const honoRes = transformHonoSource(current, args.path, {
-            ...baseOpts,
+            ...stageOpts("hono"),
             target: options.target ?? "oven-bun-jsc",
             ...(options.honoRuntimeModule ? { runtimeModule: options.honoRuntimeModule } : {}),
           });
@@ -162,13 +173,14 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
         if (customAdapters.length > 0) {
           const customRes = await runAlloyKitAdapters(current, args.path, customAdapters, {
             ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
+            ...(options.onDiagnostic ? { onDiagnostic: options.onDiagnostic } : {}),
           });
           if (customRes !== null) { sm?.recordStage(current, customRes); current = customRes; changed = true; }
         }
 
         if (options.ts !== false) {
           const tsRes = await transformTsSource(current, args.path, {
-            ...baseOpts,
+            ...stageOpts("ts"),
             ...(options.optimize ? { optimize: options.optimize } : {}),
             target: options.target ?? "oven-bun-jsc",
             ...(emitMap ? { sourcemap: true } : {}),
@@ -194,6 +206,7 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
         } catch (err) {
           if (options.onUnsupported === "error") throw err;
           options.onDiagnostic?.({
+            adapter: "alloykit",
             filePath: args.path,
             kind: "fallback",
             site: "alloykit:bun",
