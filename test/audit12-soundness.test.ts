@@ -451,4 +451,66 @@ describe("Formal Audit #12 soundness regression suite (R12-1..R12-21)", () => {
       { bundleWithEsbuild: true, minify: false, nodePaths: [SCHEMA_NODE_MODULES, ROOT_NODE_MODULES] },
     );
   });
+
+  test("erase (esbuild __esm + valibot): deleting valibot must NOT delete sibling __esm initializer that assigns a live outer var", async () => {
+    // Repro from real-world Hono + hono-openapi + Valibot Worker (7315db7c):
+    // Sibling @standard-community/standard-openapi __esm module (whose filename contains "valibot")
+    // initializes `openapiVendorMap = new Map()` and registers a vendor via `loadVendor2`,
+    // right next to a compiled & erased real `valibot` bundle!
+    const dir = await mkdtemp(join(tmpdir(), "ak-audit12-esm-valibot-"));
+    tempDirs.push(dir);
+    const f = join(dir, "entry.ts");
+    const b = join(dir, "bundle.mjs");
+    await writeFile(
+      f,
+      `
+      import * as v from "valibot";
+      const UserSchema = v.object({ name: v.string() });
+      export function parseUser(x: unknown) { return v.parse(UserSchema, x); }
+      `,
+      "utf8",
+    );
+    await esbuild.build({
+      entryPoints: [f],
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      mainFields: ["module", "main"],
+      target: "es2022",
+      outfile: b,
+      nodePaths: [SCHEMA_NODE_MODULES, ROOT_NODE_MODULES],
+    });
+    const vSrc = await Bun.file(b).text();
+    const combined =
+      `var __esm = (fn, res) => function __init() { return fn && (res = (0, fn[Object.keys(fn)[0]])(fn = 0)), res; };\n` +
+      vSrc +
+      `
+// node_modules/@standard-community/standard-openapi/dist/valibot-D_HTw1Gn.js
+var init_valibot_D_HTw1Gn = __esm({
+  "node_modules/@standard-community/standard-openapi/dist/valibot-D_HTw1Gn.js"() {
+    loadVendor2("valibot", () => ({ type: "object" }));
+  }
+});
+
+// node_modules/@standard-community/standard-openapi/dist/index-DZEfthgZ.js
+function loadVendor2(vendor, fn) {
+  openapiVendorMap.set(vendor, fn);
+}
+var openapiVendorMap;
+var init_index_DZEfthgZ = __esm({
+  "node_modules/@standard-community/standard-openapi/dist/index-DZEfthgZ.js"() {
+    openapiVendorMap = /* @__PURE__ */ new Map();
+  }
+});
+
+// node_modules/@standard-community/standard-openapi/dist/index.js
+init_index_DZEfthgZ();
+init_valibot_D_HTw1Gn();
+
+export function run(x) {
+  return { user: parseUser(x), hasVendor: openapiVendorMap.has("valibot") };
+}
+`;
+    await runDiff("R12-esm-outer-var", combined, (m) => m.run({ name: "ada" }), { minify: false });
+  });
 });
