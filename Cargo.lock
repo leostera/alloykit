@@ -163,6 +163,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloyc-adapter-solid"
+version = "0.1.0"
+dependencies = [
+ "alloyc-adapter",
+ "alloyc-air",
+ "alloyc-mir",
+ "alloyc-opt",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_sourcemap",
+ "oxc_span",
+ "oxc_syntax",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "alloyc-adapter-trpc"
 version = "0.1.0"
 dependencies = [
@@ -220,6 +241,7 @@ dependencies = [
  "alloyc-adapter-nextjs",
  "alloyc-adapter-react",
  "alloyc-adapter-schema",
+ "alloyc-adapter-solid",
  "alloyc-adapter-trpc",
  "alloyc-adapter-xstate",
  "alloyc-air",
@@ -270,6 +292,7 @@ dependencies = [
  "alloyc-adapter-nextjs",
  "alloyc-adapter-react",
  "alloyc-adapter-schema",
+ "alloyc-adapter-solid",
  "alloyc-adapter-trpc",
  "alloyc-adapter-xstate",
  "alloyc-air",

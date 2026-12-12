@@ -11,6 +11,7 @@ use alloyc_adapter_hono::HonoAdapter;
 use alloyc_adapter_nextjs::NextjsAdapter;
 use alloyc_adapter_react::ReactAdapter;
 use alloyc_adapter_schema::SchemaAdapter;
+use alloyc_adapter_solid::SolidAdapter;
 use alloyc_adapter_trpc::TrpcAdapter;
 use alloyc_adapter_xstate::XStateAdapter;
 use alloyc_air::TargetProfile;
@@ -320,8 +321,10 @@ fn compile_chunk_with_hints(
     let xstate = XStateAdapter;
     let effect = EffectAdapter;
     let react = ReactAdapter;
-    let adapters: [&dyn BundleAdapter; 8] =
-        [&schema, &hono, &nextjs, &trpc, &drizzle, &xstate, &effect, &react];
+    let solid = SolidAdapter;
+    let adapters: [&dyn BundleAdapter; 9] = [
+        &schema, &hono, &nextjs, &trpc, &drizzle, &xstate, &effect, &react, &solid,
+    ];
     let file_str = chunk.rel_path.to_string_lossy();
     compile_bundle_with_hints(
         &chunk.input_code,
