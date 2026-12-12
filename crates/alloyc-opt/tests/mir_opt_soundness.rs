@@ -1,0 +1,201 @@
+use alloyc_air::target::CLOUDFLARE_WORKERD_V8;
+use alloyc_mir::apply_text_edits;
+use alloyc_opt::const_fold::run_const_fold_pass;
+use alloyc_opt::erase::{compute_dead_library_erase, ErasureMarkers};
+use alloyc_opt::minify::minify_js;
+use alloyc_opt::{compile_bundle, CompileOptions};
+use oxc_allocator::Allocator;
+use oxc_parser::Parser;
+use oxc_span::SourceType;
+use rustc_hash::FxHashSet;
+
+fn erase_with_pkg(src: &str, pkg: &str) -> String {
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, src, SourceType::mjs()).parse();
+    assert!(parsed.diagnostics.is_empty(), "parse failed: {:?}", parsed.diagnostics);
+    let mut pkgs = FxHashSet::default();
+    pkgs.insert(pkg.to_string());
+    let markers = ErasureMarkers::default();
+    let out = compute_dead_library_erase(&parsed.program, src, &pkgs, &markers, None, 0);
+    apply_text_edits(src, &out.edits)
+}
+
+fn fold_source(src: &str) -> (String, usize) {
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, src, SourceType::mjs()).parse();
+    assert!(parsed.diagnostics.is_empty(), "parse failed: {:?}", parsed.diagnostics);
+    let out = run_const_fold_pass(&parsed.program, src);
+    (apply_text_edits(src, &out.edits), out.compiled_sites)
+}
+
+#[test]
+fn erase_preserves_destructured_param_defaults_and_computed_keys() {
+    let src = r#"
+const deadLib = /* @__PURE__ */ (() => 0)();
+const defaultCb = () => "default-cb-ok";
+const KEY = "cb";
+const catchKey = "msg";
+const catchFallback = "fallback-msg";
+class Cache {
+  constructor({ [KEY]: cb = defaultCb } = {}, KEY) {
+    this.cb = cb;
+    this.extra = KEY;
+  }
+}
+export function run(x) {
+  try {
+    return new Cache(x).cb();
+  } catch ({ [catchKey]: msg = catchFallback }) {
+    return msg;
+  }
+}
+"#;
+    let out = erase_with_pkg(src, "valibot");
+    assert!(!out.contains("deadLib"), "dead pure lib should be erased");
+    assert!(out.contains("defaultCb"), "destructured param defaultCb must survive:\n{out}");
+    assert!(out.contains("const KEY"), "computed param key KEY must survive even when shadowed by later param:\n{out}");
+    assert!(out.contains("const catchKey"), "computed catch key must survive:\n{out}");
+    assert!(out.contains("const catchFallback"), "catch destructured default must survive:\n{out}");
+}
+
+#[test]
+fn erase_preserves_multi_declarator_destructuring_defaults_and_ns_guards() {
+    let src = r#"
+var deadA = 1, defaultCb = () => "ok", KEY = "cb", { [KEY]: picked = defaultCb } = globalThis;
+var Ns;
+Ns || (Ns = {});
+(function(n) { n.answer = 42; })(Ns);
+export function get() {
+  return [picked(), Ns.answer];
+}
+"#;
+    let out = erase_with_pkg(src, "valibot");
+    assert!(!out.contains("deadA"), "dead declarator deadA should be pruned:\n{out}");
+    assert!(out.contains("defaultCb"), "defaultCb referenced in destructuring id must survive:\n{out}");
+    assert!(out.contains("KEY"), "computed KEY referenced in destructuring id must survive:\n{out}");
+    assert!(out.contains("Ns || (Ns = {})"), "surviving namespace guard must be revived:\n{out}");
+}
+
+#[test]
+fn const_fold_does_not_fold_nested_mutations_or_aliases() {
+    let src = r#"
+const NESTED = { inner: { x: 1 }, items: [1, 2] };
+export function nestedMut() {
+  const ref = NESTED.inner;
+  ref.x = 77;
+  NESTED.items.push(3);
+  return { x: NESTED.inner.x, len: NESTED.items.length };
+}
+
+const DIRECT_NESTED = { inner: { x: 1 }, arr: [1, 2] };
+export function directMut() {
+  DIRECT_NESTED.inner.x = 99;
+  DIRECT_NESTED.arr.push(3);
+  return [DIRECT_NESTED.inner.x, DIRECT_NESTED.arr.length];
+}
+
+const COMPUTED_NESTED = { arr: [1, 2] };
+export function computedMut() {
+  COMPUTED_NESTED["arr"].push(3);
+  return COMPUTED_NESTED.arr.length;
+}
+
+const SHARED = { meta: { tag: "v1" } };
+export function shallowSpread() {
+  const a = { ...SHARED, id: 1 };
+  a.meta.tag = "v2";
+  return SHARED.meta.tag;
+}
+"#;
+    let (out, sites) = fold_source(src);
+    assert_eq!(sites, 0, "mutated/aliased nested containers must not fold:\n{out}");
+    assert!(out.contains("NESTED.inner.x"));
+    assert!(out.contains("NESTED.items.length"));
+    assert!(out.contains("DIRECT_NESTED.inner.x"));
+    assert!(out.contains("DIRECT_NESTED.arr.length"));
+    assert!(out.contains("COMPUTED_NESTED.arr.length"));
+    assert!(out.contains("SHARED.meta.tag"));
+}
+
+#[test]
+fn const_fold_still_folds_readonly_nested_primitives_and_respects_switch_shadowing() {
+    let src = r#"
+const CFG = { nested: { version: "2.0" }, roles: ["admin", "viewer"], flag: true };
+const FLAT = { a: 10, b: 20 };
+export function read(role, k) {
+  const copy = { ...FLAT, c: 30 };
+  switch (k) {
+    case 1: {
+      const CFG = { nested: { version: "shadowed" } };
+      return [CFG.nested.version, copy];
+    }
+    default:
+      return [CFG.nested.version, CFG.roles.includes(role), FLAT.a, copy];
+  }
+}
+"#;
+    let (out, sites) = fold_source(src);
+    assert!(sites >= 3, "expected readonly nested primitive, .includes(), and flat const to fold:\n{out}");
+    assert!(out.contains("\"2.0\""), "CFG.nested.version should fold:\n{out}");
+    assert!(out.contains("=== \"admin\""), "CFG.roles.includes should unroll:\n{out}");
+    assert!(out.contains("10"), "FLAT.a should fold even when FLAT is spread:\n{out}");
+    assert!(
+        out.contains("CFG.nested.version"),
+        "shadowed CFG inside switch block must NOT fold to outer value:\n{out}"
+    );
+}
+
+#[test]
+fn minify_preserves_tdz_closure_and_has_zero_overhead_on_normal_code() {
+    let tdz_src = r#"
+const x = 123;
+export function a8_3_tdzClosure() {
+  const u = new Uint8Array(4096);
+  const read = () => x;
+  let err = "";
+  try { read(); } catch (e) { err = e.name; }
+  const x = u[0] + 5;
+  return [err, x];
+}
+export function a8_3_tdzShorthand() {
+  const read = () => ({ x });
+  let err = "";
+  try { read(); } catch (e) { err = e.name; }
+  const x = 42;
+  return [err, read().x];
+}
+"#;
+    let min_tdz = minify_js(tdz_src, true).expect("minify_js should succeed on TDZ code");
+    assert!(
+        min_tdz.contains("try") && min_tdz.contains("catch"),
+        "try/catch guarding TDZ closure read must NOT be eliminated:\n{min_tdz}"
+    );
+
+    let res = compile_bundle(
+        tdz_src,
+        &[],
+        &CompileOptions {
+            file_path: "tdz.mjs",
+            source_map_json: None,
+            target: CLOUDFLARE_WORKERD_V8,
+            enable_adapters: false,
+            enable_const_fold: true,
+            minify: true,
+            compute_gzip_stats: false,
+        },
+    )
+    .expect("compile_bundle should succeed");
+    assert!(res.code.contains("try") && res.code.contains("catch"), "TDZ try/catch lost:\n{}", res.code);
+
+    // Normal mutually-recursive module helpers must NOT trigger TDZ guard overhead!
+    let normal_src = r#"
+const a = (n) => (n <= 0 ? 1 : b(n - 1));
+const b = (n) => (n <= 0 ? 2 : a(n - 1));
+export { a };
+"#;
+    let min_normal = minify_js(normal_src, true).expect("minify normal should succeed");
+    assert!(
+        !min_normal.contains("arguments"),
+        "normal mutually recursive functions without intervening sync calls must not emit TDZ guard:\n{min_normal}"
+    );
+}
