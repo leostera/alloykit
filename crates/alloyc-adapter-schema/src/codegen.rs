@@ -1,4 +1,5 @@
 use crate::ir::SchemaIr;
+use rustc_hash::FxHashMap;
 
 fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
@@ -37,6 +38,7 @@ struct EmitState {
     uses_email: bool,
     uses_uuid: bool,
     regexes: Vec<(String, String)>,
+    rec_fns: FxHashMap<usize, String>,
     decls: String,
 }
 
@@ -54,6 +56,12 @@ pub fn emit_zod_compile_fn(ir: &SchemaIr, prefix: &str) -> String {
 /// Emit a zero-eval Valibot-compatible parser object (with structured `PathItem[]` issues!).
 pub fn emit_valibot_parser(ir: &SchemaIr, prefix: &str) -> String {
     emit_parser_core(ir, prefix, "valibot", false)
+}
+
+/// Emit a zero-eval `@alloykit/schema` `CompiledParser` object for `compile(schema)` sites
+/// (`parse`, `safeParse` returning `{ ok, value } | { ok: false, path, message }`, `is`, `~standard`).
+pub fn emit_alloykit_compiled_parser(ir: &SchemaIr, prefix: &str, vendor: &str) -> String {
+    emit_parser_core(ir, prefix, if vendor == "valibot" { "alloykit-valibot" } else { "alloykit-zod" }, false)
 }
 
 fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: bool) -> String {
@@ -106,10 +114,24 @@ fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: b
         return out;
     }
 
-    if vendor == "valibot" {
+    if vendor == "alloykit-zod" || vendor == "alloykit-valibot" {
+        let std_vendor = if vendor == "alloykit-valibot" { "valibot" } else { "zod" };
+        out.push_str(
+            "function _fmtPath(p){if(!p||!p.length)return \"$\";let s=\"$\";for(let i=0;i<p.length;i++){const k=p[i];s+=typeof k===\"number\"?\"[\"+k+\"]\":\".\"+k}return s}\n"
+        );
         out.push_str(&format!(
-            "function _mkVPath(p){{if(!p||!p.length)return undefined;return p.map(k=>({{type:typeof k===\"number\"?\"array\":\"object\",origin:\"value\",key:k}}))}}\n"
+            "function _p(v){{const r={root_fn}(v);if(r==={err_sym})throw new Error({err_msg});return r}}\n"
         ));
+        out.push_str(&format!(
+            "function _sp(v){{const r={root_fn}(v);return r==={err_sym}?{{ok:false,path:_fmtPath({err_path}),message:{err_msg}}}:{{ok:true,value:r}}}}\n"
+        ));
+        out.push_str(&format!(
+            "return{{\n  parse:_p,\n  safeParse:_sp,\n  is(v){{return {root_fn}(v)!=={err_sym}}},\n  \"~standard\":{{version:1,vendor:\"{std_vendor}\",validate(v){{const r={root_fn}(v);return r==={err_sym}?{{issues:[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}:{{value:r}}}}}}\n}};\n}})()"
+        ));
+    } else if vendor == "valibot" {
+        out.push_str(
+            "function _mkVPath(p){if(!p||!p.length)return undefined;return p.map(k=>({type:typeof k===\"number\"?\"array\":\"object\",origin:\"value\",key:k}))}\n",
+        );
         out.push_str(&format!(
             "function _sp(v){{const r={root_fn}(v);if(r==={err_sym})return{{typed:false,success:false,output:v,issues:[{{kind:\"validation\",type:\"custom\",input:v,expected:\"valid\",received:typeof v,message:{err_msg},path:_mkVPath({err_path})}}]}};return{{typed:true,success:true,output:r,issues:undefined}}}}\n"
         ));
@@ -117,7 +139,7 @@ fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: b
             "function _p(v){{const r={root_fn}(v);if(r==={err_sym})throw new Error({err_msg});return r}}\n"
         ));
         out.push_str(&format!(
-            "return{{\n  parse:_p,\n  safeParse:_sp,\n  parseAsync(v){{try{{return Promise.resolve(_p(v))}}catch(e){{return Promise.reject(e)}}}},\n  safeParseAsync(v){{return Promise.resolve(_sp(v))}},\n  is(v){{return {root_fn}(v)!=={err_sym}}},\n  \"~run\"(d){{const r={root_fn}(d.value);if(r==={err_sym}){{d.typed=false;d.issues=[{{kind:\"validation\",type:\"custom\",input:d.value,expected:\"valid\",received:typeof d.value,message:{err_msg},path:_mkVPath({err_path})}}];return d}}d.typed=true;d.value=r;return d}},\n  \"~standard\":{{version:1,vendor:\"valibot\",validate(v){{const r={root_fn}(v);return r==={err_sym}?{{issues:[{{message:{err_msg},path:_mkVPath({err_path})}}]}}:{{value:r}}}}}}\n}};\n}})()"
+            "return{{\n  parse:_p,\n  safeParse:_sp,\n  parseAsync(v){{try{{return Promise.resolve(_p(v))}}catch(e){{return Promise.reject(e)}}}},\n  safeParseAsync(v){{return Promise.resolve(_sp(v))}},\n  is(v){{return {root_fn}(v)!=={err_sym}}},\n  \"~run\"(d){{const r={root_fn}(d.value);if(r==={err_sym}){{d.typed=false;d.issues=[{{kind:\"validation\",type:\"custom\",input:d.value,expected:\"valid\",received:typeof d.value,message:{err_msg},path:_mkVPath({err_path})}}];return d}}d.typed=true;d.value=r;return d}},\n  \"~standard\":{{version:1,vendor:\"valibot\",validate(v){{const r={root_fn}(v);return r==={err_sym}?{{issues:[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}:{{value:r}}}}}}\n}};\n}})()"
         ));
     } else {
         out.push_str(&format!(
@@ -130,7 +152,7 @@ fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: b
             "function _sp(v){{const r={root_fn}(v);return r==={err_sym}?{{success:false,error:_mkErr()}}:{{success:true,data:r}}}}\n"
         ));
         out.push_str(&format!(
-            "return{{\n  parse:_p,\n  safeParse:_sp,\n  parseAsync(v){{try{{return Promise.resolve(_p(v))}}catch(e){{return Promise.reject(e)}}}},\n  safeParseAsync(v){{return Promise.resolve(_sp(v))}},\n  is(v){{return {root_fn}(v)!=={err_sym}}},\n  \"~standard\":{{version:1,vendor:\"zod\",validate(v){{const r={root_fn}(v);return r==={err_sym}?{{issues:[{{message:{err_msg},path:{err_path}||[]}}]}}:{{value:r}}}}}}\n}};\n}})()"
+            "return{{\n  parse:_p,\n  safeParse:_sp,\n  parseAsync(v){{try{{return Promise.resolve(_p(v))}}catch(e){{return Promise.reject(e)}}}},\n  safeParseAsync(v){{return Promise.resolve(_sp(v))}},\n  is(v){{return {root_fn}(v)!=={err_sym}}},\n  \"~standard\":{{version:1,vendor:\"zod\",validate(v){{const r={root_fn}(v);return r==={err_sym}?{{issues:[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}:{{value:r}}}}}}\n}};\n}})()"
         ));
     }
     out
@@ -147,9 +169,30 @@ fn emit_node_fn(
     uuid_re_var: &str,
     st: &mut EmitState,
 ) -> String {
+    if let SchemaIr::RecRef { id } = ir
+        && let Some(existing) = st.rec_fns.get(id)
+    {
+        return existing.clone();
+    }
     let id = st.counter;
     st.counter += 1;
     let fn_name = format!("{prefix}_n{id}");
+    if let SchemaIr::Rec { id: rec_id, body } = ir {
+        st.rec_fns.insert(*rec_id, fn_name.clone());
+        let inner_fn = emit_node_fn(
+            body,
+            prefix,
+            err_sym,
+            fail_fn,
+            err_path,
+            email_re_var,
+            uuid_re_var,
+            st,
+        );
+        st.decls
+            .push_str(&format!("function {fn_name}(v){{return {inner_fn}(v)}}\n"));
+        return fn_name;
+    }
 
     let body = match ir {
         SchemaIr::String {
@@ -259,13 +302,27 @@ fn emit_node_fn(
         } => {
             let inner_fn =
                 emit_node_fn(inner, prefix, err_sym, fail_fn, err_path, email_re_var, uuid_re_var, st);
-            let def_lit = serde_json::to_string(default_value).unwrap();
+            let def_lit = serde_json::to_string(default_value).unwrap_or_else(|_| "undefined".to_string());
             format!("if(v===undefined)return {def_lit};return {inner_fn}(v);")
+        }
+        SchemaIr::Catch {
+            inner,
+            fallback_value,
+        } => {
+            let inner_fn =
+                emit_node_fn(inner, prefix, err_sym, fail_fn, err_path, email_re_var, uuid_re_var, st);
+            let fb_lit = serde_json::to_string(fallback_value).unwrap_or_else(|_| "undefined".to_string());
+            format!("const _c={inner_fn}(v);if(_c==={err_sym})return {fb_lit};return _c;")
         }
         SchemaIr::Optional { inner } => {
             let inner_fn =
                 emit_node_fn(inner, prefix, err_sym, fail_fn, err_path, email_re_var, uuid_re_var, st);
             format!("if(v===undefined)return undefined;return {inner_fn}(v);")
+        }
+        SchemaIr::ExactOptional { inner } => {
+            let inner_fn =
+                emit_node_fn(inner, prefix, err_sym, fail_fn, err_path, email_re_var, uuid_re_var, st);
+            format!("return {inner_fn}(v);")
         }
         SchemaIr::Nullable { inner } => {
             let inner_fn =
@@ -339,9 +396,12 @@ fn emit_node_fn(
                     ));
                 }
             }
-            let has_optional = fields
-                .iter()
-                .any(|f| matches!(f.schema, SchemaIr::Optional { .. }));
+            let has_optional = fields.iter().any(|f| {
+                matches!(
+                    f.schema,
+                    SchemaIr::Optional { .. } | SchemaIr::ExactOptional { .. }
+                )
+            });
             if !has_optional {
                 let mut literal_entries = Vec::with_capacity(fields.len());
                 for (fi, f) in fields.iter().enumerate() {
@@ -388,7 +448,10 @@ fn emit_node_fn(
                     } else {
                         format!("{}={fv}", prop_access("_o", &f.key))
                     };
-                    if matches!(f.schema, SchemaIr::Optional { .. }) {
+                    if matches!(
+                        f.schema,
+                        SchemaIr::Optional { .. } | SchemaIr::ExactOptional { .. }
+                    ) {
                         b.push_str(&format!(
                             "if(Object.prototype.hasOwnProperty.call(v,{key_js})){{const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}{set_expr};}}"
                         ));
@@ -437,6 +500,9 @@ fn emit_node_fn(
             }
             b.push_str(&format!("return {fail_fn}(\"Invalid union\");"));
             b
+        }
+        SchemaIr::Rec { .. } | SchemaIr::RecRef { .. } => {
+            format!("return {fail_fn}(\"Unresolved recursive schema\");")
         }
         SchemaIr::Any => "return v;".to_string(),
     };

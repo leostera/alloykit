@@ -44,7 +44,14 @@ pub enum SchemaIr {
         inner: Box<SchemaIr>,
         default_value: serde_json::Value,
     },
+    Catch {
+        inner: Box<SchemaIr>,
+        fallback_value: serde_json::Value,
+    },
     Optional {
+        inner: Box<SchemaIr>,
+    },
+    ExactOptional {
         inner: Box<SchemaIr>,
     },
     Nullable {
@@ -69,6 +76,13 @@ pub enum SchemaIr {
     },
     Union {
         options: Vec<SchemaIr>,
+    },
+    Rec {
+        id: usize,
+        body: Box<SchemaIr>,
+    },
+    RecRef {
+        id: usize,
     },
     Any,
 }
