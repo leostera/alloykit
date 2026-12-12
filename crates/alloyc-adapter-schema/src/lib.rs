@@ -2342,6 +2342,9 @@ impl BundleAdapter for SchemaAdapter {
             erasure_decl_markers.push("~run");
         }
         if erased_pkgs.contains("arktype") {
+            erased_pkgs.insert("@ark/schema".to_string());
+            erased_pkgs.insert("@ark/util".to_string());
+            erased_pkgs.insert("arkregex".to_string());
             erasure_init_markers.extend_from_slice(&[
                 "ArkErrors",
                 "StampedFirst.prototype",
@@ -2360,14 +2363,20 @@ impl BundleAdapter for SchemaAdapter {
                 "$arkTypeRegistry",
                 "arkExports",
                 "typeAttachments",
+                "rootSchemaScope",
+                "intrinsicBases",
+                "intrinsicRoots",
+                "Object.assign(regex,",
                 "Object.defineProperty(type, \"Record\"",
             ]);
             erasure_decl_markers.extend_from_slice(&[
                 "arkKind",
                 "ArkErrors",
+                "InternalArktypeError",
                 "$arkTypeRegistry",
                 "arkExports",
                 "nodeImplementationsByKind",
+                "rootSchemaScope",
             ]);
         }
         if erased_pkgs.contains("yup") {
@@ -3430,7 +3439,8 @@ impl PooledQuickJs {
 
         let ctx = Context::full(&rt).map_err(SchemaEvalError::ContextInit)?;
         let bootstrap = format!(
-            "{SCHEMA_INSPECTOR_JS}\n\
+            "for (const _k of [\"Blob\",\"File\",\"FormData\",\"Headers\",\"URL\",\"URLSearchParams\",\"Request\",\"Response\"]) {{ if (typeof globalThis[_k] === \"undefined\") globalThis[_k] = class {{}}; }}\n\
+            {SCHEMA_INSPECTOR_JS}\n\
             const __ak_base_globals = new Set(Object.getOwnPropertyNames(globalThis));\n\
             function __ak_reset_globals() {{\n\
               for (const k of Object.getOwnPropertyNames(globalThis)) {{\n\

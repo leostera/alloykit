@@ -304,7 +304,7 @@ fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: b
     } else if vendor == "yup" {
         let cast_fn = yup_cast_fn.as_deref().unwrap_or(root_fn.as_str());
         out.push_str(&format!(
-            "function _mkYupErr(){{const e=new Error({err_msg});e.name=\"ValidationError\";e.errors=[{err_msg}];e.path=({err_path}&&{err_path}.length)?{err_path}.join(\".\"):\"\";return e}}\n"
+            "function _mkYupErr(){{const e=new Error({err_msg});e.errors=[{err_msg}];e.path=({err_path}&&{err_path}.length)?{err_path}.join(\".\"):\"\";return e}}\n"
         ));
         out.push_str(&format!(
             "function _vs(v){{const r={root_fn}(v);if(r==={err_sym})throw _mkYupErr();return r}}\n"

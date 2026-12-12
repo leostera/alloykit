@@ -839,6 +839,19 @@ pub fn compute_dead_library_erase<'a>(
                     is_root = true;
                 }
             }
+            Statement::ForOfStatement(_)
+            | Statement::ForInStatement(_)
+            | Statement::WhileStatement(_)
+            | Statement::IfStatement(_) => {
+                if let Some(prov) = provenance {
+                    let orig_pos = start.saturating_sub(prefix_shift);
+                    if !erased_pkgs.contains(prov.pkg_at(orig_pos)) {
+                        is_root = true;
+                    }
+                } else if !is_known_lib_init(&source[start..end], markers) {
+                    is_root = true;
+                }
+            }
             _ => {
                 is_root = true;
             }
