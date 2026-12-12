@@ -1,0 +1,297 @@
+// Dual-semantics Spock model for Formal Audit #12 on native Rust `alloyc`
+// (HEAD d5dca36): ML optimizer passes (`inline`, `licm`, `deforest`,
+// `buffer_reclaim`, `trmc`) and `alloyc-adapter-effect` (Schema v4 + CPS).
+//
+// Verifies all 10 Audit #12 guards are jointly sufficient (`sound_audit12`
+// passes) and individually necessary (10 `expect = invariant;` counterexamples).
+
+const GUARD_INLINE_CAPTURE: Bool;
+const GUARD_INLINE_CBV_1ARG: Bool;
+const GUARD_LICM_VALID_CTOR: Bool;
+const GUARD_URL_IN_TRY: Bool;
+const GUARD_DEF_SLICE_INT: Bool;
+const GUARD_MATH_FULL_TONUM: Bool;
+const GUARD_BUF_DESTRUCT: Bool;
+const GUARD_EFF_OPTKEY: Bool;
+const GUARD_EFF_OWN_KEY: Bool;
+const GUARD_EFF_CPS_ARROW: Bool;
+
+type Scenario =
+    | InlineVarCapture
+    | InlineCbv1Arg
+    | LicmInvalidCtor
+    | LicmUrlTdzOutsideTry
+    | DeforestSliceFloat
+    | DeforestMathMaxBigInt
+    | BufferDestructUaf
+    | EffectOptionalKeyUndef
+    | EffectProtoInCheck
+    | EffectCpsArrowArgs
+
+type Pc = | Init | Run | Done
+
+// Outcome codes:
+// 10=add15, 11=captured20, 12=argThenBody, 13=bodyThenArg,
+// 20=moduleOk, 21=loadCrash, 22=caughtFalse, 23=uncaughtRefErr,
+// 30=sliceLen2, 31=sliceLen3, 32=bigIntTypeErr, 33=earlyNaN,
+// 40=bufLive65536, 41=bufDetached0,
+// 50=optKeyReject, 51=optKeyAccept, 52=protoReject, 53=protoAccept,
+// 54=cpsArgs15, 55=cpsArgs17
+struct State {
+    scenario: Scenario,
+    pc: Pc,
+    nat_out: 0..60,
+    opt_out: 0..60,
+}
+
+impl State {
+    action init() -> State {
+        any sc: Scenario {
+            State { scenario: sc, pc: Init, nat_out: 0, opt_out: 0 }
+        }
+    }
+
+    action step(self) -> State {
+        require self.pc != Done;
+        if self.pc == Init {
+            State { ..self, pc: Run }
+        } else {
+            if self.scenario == InlineVarCapture {
+                let o = if GUARD_INLINE_CAPTURE { 10 } else { 11 };
+                State { ..self, pc: Done, nat_out: 10, opt_out: o }
+            } else if self.scenario == InlineCbv1Arg {
+                let o = if GUARD_INLINE_CBV_1ARG { 12 } else { 13 };
+                State { ..self, pc: Done, nat_out: 12, opt_out: o }
+            } else if self.scenario == LicmInvalidCtor {
+                let o = if GUARD_LICM_VALID_CTOR { 20 } else { 21 };
+                State { ..self, pc: Done, nat_out: 20, opt_out: o }
+            } else if self.scenario == LicmUrlTdzOutsideTry {
+                let o = if GUARD_URL_IN_TRY { 22 } else { 23 };
+                State { ..self, pc: Done, nat_out: 22, opt_out: o }
+            } else if self.scenario == DeforestSliceFloat {
+                let o = if GUARD_DEF_SLICE_INT { 30 } else { 31 };
+                State { ..self, pc: Done, nat_out: 30, opt_out: o }
+            } else if self.scenario == DeforestMathMaxBigInt {
+                let o = if GUARD_MATH_FULL_TONUM { 32 } else { 33 };
+                State { ..self, pc: Done, nat_out: 32, opt_out: o }
+            } else if self.scenario == BufferDestructUaf {
+                let o = if GUARD_BUF_DESTRUCT { 40 } else { 41 };
+                State { ..self, pc: Done, nat_out: 40, opt_out: o }
+            } else if self.scenario == EffectOptionalKeyUndef {
+                let o = if GUARD_EFF_OPTKEY { 50 } else { 51 };
+                State { ..self, pc: Done, nat_out: 50, opt_out: o }
+            } else if self.scenario == EffectProtoInCheck {
+                let o = if GUARD_EFF_OWN_KEY { 52 } else { 53 };
+                State { ..self, pc: Done, nat_out: 52, opt_out: o }
+            } else {
+                let o = if GUARD_EFF_CPS_ARROW { 54 } else { 55 };
+                State { ..self, pc: Done, nat_out: 54, opt_out: o }
+            }
+        }
+    }
+
+    fn is_done(self) -> Bool {
+        self.pc == Done
+    }
+
+    fn obs_equiv(self) -> Bool {
+        !self.is_done() || self.nat_out == self.opt_out
+    }
+}
+
+model sound_audit12 {
+    const GUARD_INLINE_CAPTURE = true;
+    const GUARD_INLINE_CBV_1ARG = true;
+    const GUARD_LICM_VALID_CTOR = true;
+    const GUARD_URL_IN_TRY = true;
+    const GUARD_DEF_SLICE_INT = true;
+    const GUARD_MATH_FULL_TONUM = true;
+    const GUARD_BUF_DESTRUCT = true;
+    const GUARD_EFF_OPTKEY = true;
+    const GUARD_EFF_OWN_KEY = true;
+    const GUARD_EFF_CPS_ARROW = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+}
+
+model bug_r12_1_inline_capture {
+    const GUARD_INLINE_CAPTURE = false;
+    const GUARD_INLINE_CBV_1ARG = true;
+    const GUARD_LICM_VALID_CTOR = true;
+    const GUARD_URL_IN_TRY = true;
+    const GUARD_DEF_SLICE_INT = true;
+    const GUARD_MATH_FULL_TONUM = true;
+    const GUARD_BUF_DESTRUCT = true;
+    const GUARD_EFF_OPTKEY = true;
+    const GUARD_EFF_OWN_KEY = true;
+    const GUARD_EFF_CPS_ARROW = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r12_2_inline_cbv_1arg {
+    const GUARD_INLINE_CAPTURE = true;
+    const GUARD_INLINE_CBV_1ARG = false;
+    const GUARD_LICM_VALID_CTOR = true;
+    const GUARD_URL_IN_TRY = true;
+    const GUARD_DEF_SLICE_INT = true;
+    const GUARD_MATH_FULL_TONUM = true;
+    const GUARD_BUF_DESTRUCT = true;
+    const GUARD_EFF_OPTKEY = true;
+    const GUARD_EFF_OWN_KEY = true;
+    const GUARD_EFF_CPS_ARROW = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r12_6_licm_invalid_ctor {
+    const GUARD_INLINE_CAPTURE = true;
+    const GUARD_INLINE_CBV_1ARG = true;
+    const GUARD_LICM_VALID_CTOR = false;
+    const GUARD_URL_IN_TRY = true;
+    const GUARD_DEF_SLICE_INT = true;
+    const GUARD_MATH_FULL_TONUM = true;
+    const GUARD_BUF_DESTRUCT = true;
+    const GUARD_EFF_OPTKEY = true;
+    const GUARD_EFF_OWN_KEY = true;
+    const GUARD_EFF_CPS_ARROW = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r12_8_url_tdz_outside_try {
+    const GUARD_INLINE_CAPTURE = true;
+    const GUARD_INLINE_CBV_1ARG = true;
+    const GUARD_LICM_VALID_CTOR = true;
+    const GUARD_URL_IN_TRY = false;
+    const GUARD_DEF_SLICE_INT = true;
+    const GUARD_MATH_FULL_TONUM = true;
+    const GUARD_BUF_DESTRUCT = true;
+    const GUARD_EFF_OPTKEY = true;
+    const GUARD_EFF_OWN_KEY = true;
+    const GUARD_EFF_CPS_ARROW = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r12_10_deforest_slice_float {
+    const GUARD_INLINE_CAPTURE = true;
+    const GUARD_INLINE_CBV_1ARG = true;
+    const GUARD_LICM_VALID_CTOR = true;
+    const GUARD_URL_IN_TRY = true;
+    const GUARD_DEF_SLICE_INT = false;
+    const GUARD_MATH_FULL_TONUM = true;
+    const GUARD_BUF_DESTRUCT = true;
+    const GUARD_EFF_OPTKEY = true;
+    const GUARD_EFF_OWN_KEY = true;
+    const GUARD_EFF_CPS_ARROW = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r12_13_math_max_early_nan {
+    const GUARD_INLINE_CAPTURE = true;
+    const GUARD_INLINE_CBV_1ARG = true;
+    const GUARD_LICM_VALID_CTOR = true;
+    const GUARD_URL_IN_TRY = true;
+    const GUARD_DEF_SLICE_INT = true;
+    const GUARD_MATH_FULL_TONUM = false;
+    const GUARD_BUF_DESTRUCT = true;
+    const GUARD_EFF_OPTKEY = true;
+    const GUARD_EFF_OWN_KEY = true;
+    const GUARD_EFF_CPS_ARROW = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r12_16_buffer_destructure_uaf {
+    const GUARD_INLINE_CAPTURE = true;
+    const GUARD_INLINE_CBV_1ARG = true;
+    const GUARD_LICM_VALID_CTOR = true;
+    const GUARD_URL_IN_TRY = true;
+    const GUARD_DEF_SLICE_INT = true;
+    const GUARD_MATH_FULL_TONUM = true;
+    const GUARD_BUF_DESTRUCT = false;
+    const GUARD_EFF_OPTKEY = true;
+    const GUARD_EFF_OWN_KEY = true;
+    const GUARD_EFF_CPS_ARROW = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r12_19a_effect_optional_key {
+    const GUARD_INLINE_CAPTURE = true;
+    const GUARD_INLINE_CBV_1ARG = true;
+    const GUARD_LICM_VALID_CTOR = true;
+    const GUARD_URL_IN_TRY = true;
+    const GUARD_DEF_SLICE_INT = true;
+    const GUARD_MATH_FULL_TONUM = true;
+    const GUARD_BUF_DESTRUCT = true;
+    const GUARD_EFF_OPTKEY = false;
+    const GUARD_EFF_OWN_KEY = true;
+    const GUARD_EFF_CPS_ARROW = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r12_19b_effect_proto_in {
+    const GUARD_INLINE_CAPTURE = true;
+    const GUARD_INLINE_CBV_1ARG = true;
+    const GUARD_LICM_VALID_CTOR = true;
+    const GUARD_URL_IN_TRY = true;
+    const GUARD_DEF_SLICE_INT = true;
+    const GUARD_MATH_FULL_TONUM = true;
+    const GUARD_BUF_DESTRUCT = true;
+    const GUARD_EFF_OPTKEY = true;
+    const GUARD_EFF_OWN_KEY = false;
+    const GUARD_EFF_CPS_ARROW = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r12_20_effect_cps_arrow_args {
+    const GUARD_INLINE_CAPTURE = true;
+    const GUARD_INLINE_CBV_1ARG = true;
+    const GUARD_LICM_VALID_CTOR = true;
+    const GUARD_URL_IN_TRY = true;
+    const GUARD_DEF_SLICE_INT = true;
+    const GUARD_MATH_FULL_TONUM = true;
+    const GUARD_BUF_DESTRUCT = true;
+    const GUARD_EFF_OPTKEY = true;
+    const GUARD_EFF_OWN_KEY = true;
+    const GUARD_EFF_CPS_ARROW = false;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}

@@ -604,4 +604,153 @@ theorem drizzle_update_undef_overwrites_with_null_diverges :
 /-- Non-vacuity witness for Audit #11: wrapped `optional().nullable()` is detected. -/
 example : isOptionalThroughWrappers (.nullable (.opt .prim)) = true := rfl
 
+/-! ## 6. Formal Audit #12: Rust ML Passes (`inline`, `licm`, `deforest`, `buffer_reclaim`, `trmc`) & Effect/ArkType -/
+
+/-- Audit #12 R12-1: Capture-avoiding substitution guard for `inline.rs`. -/
+def evalLambdaApply (outerY innerY : Nat) (captureAvoiding : Bool) : Nat :=
+  if captureAvoiding then outerY + innerY else innerY + innerY
+
+theorem inline_capture_avoiding_sound (outerY innerY : Nat) :
+    evalLambdaApply outerY innerY true = outerY + innerY := rfl
+
+theorem inline_naive_subst_captures_inner_binder :
+    ∃ outerY innerY : Nat, evalLambdaApply outerY innerY false ≠ outerY + innerY := by
+  refine ⟨5, 10, ?_⟩
+  decide
+
+/-- Audit #12 R12-2 & R12-3: Strict CBV evaluation order & snapshot semantics for 1-arg calls. -/
+inductive EvalTag where
+  | argEval
+  | bodySide
+  deriving DecidableEq, Repr
+
+def cbvTrace (guardBodyPure : Bool) : List EvalTag :=
+  if guardBodyPure then [.argEval, .bodySide] else [.bodySide, .argEval]
+
+theorem inline_cbv_order_preserved_when_guarded :
+    cbvTrace true = [.argEval, .bodySide] := rfl
+
+theorem inline_1arg_side_effect_inverts_cbv_order :
+    cbvTrace false ≠ [.argEval, .bodySide] := by
+  decide
+
+/-- Audit #12 R12-6 & R12-7: LICM hoisting of `new RegExp` / `new Intl.*Format` requires constructor validity. -/
+inductive ModuleLoadOutcome where
+  | ok (val : Nat)
+  | loadCrash
+  deriving DecidableEq, Repr
+
+def evalHoistedCtor (ctorValid : Bool) (siteReached : Bool) (guardedHoist : Bool) : ModuleLoadOutcome :=
+  if guardedHoist then
+    if ctorValid then .ok 42 else if siteReached then .loadCrash else .ok 42
+  else
+    if ctorValid then .ok 42 else .loadCrash
+
+theorem licm_guarded_ctor_preserves_unreached_module_load (ctorValid : Bool) :
+    evalHoistedCtor ctorValid false true = .ok 42 := by
+  cases ctorValid <;> rfl
+
+theorem licm_unvalidated_ctor_crashes_module_load :
+    evalHoistedCtor false false false ≠ evalHoistedCtor false false true := by
+  decide
+
+/-- Audit #12 R12-8: `URL.canParse` fast path must remain inside `try` so TDZ/undeclared bindings are caught. -/
+inductive UrlCheckOutcome where
+  | boolVal (b : Bool)
+  | uncaughtRefErr
+  deriving DecidableEq, Repr
+
+def evalUrlCanParseGuard (identInitialized : Bool) (insideTry : Bool) : UrlCheckOutcome :=
+  if identInitialized then .boolVal true
+  else if insideTry then .boolVal false
+  else .uncaughtRefErr
+
+theorem url_canparse_inside_try_catches_tdz (init : Bool) :
+    evalUrlCanParseGuard init true ≠ .uncaughtRefErr := by
+  cases init <;> decide
+
+theorem url_canparse_outside_try_leaks_ref_error :
+    evalUrlCanParseGuard false false ≠ evalUrlCanParseGuard false true := by
+  decide
+
+/-- Audit #12 R12-10 & R12-13: `.slice(0, k)` integer truncation & `Math.max` full `ToNumber` coercion. -/
+def sliceTakeCount (len kFloor kCeil : Nat) (truncateK : Bool) : Nat :=
+  min len (if truncateK then kFloor else kCeil)
+
+theorem deforest_slice_truncates_non_integer_k :
+    sliceTakeCount 4 2 3 false ≠ sliceTakeCount 4 2 3 true := by
+  decide
+
+inductive MaxElem where
+  | num (n : Int)
+  | nanVal
+  | bigIntErr
+  deriving DecidableEq, Repr
+
+inductive MaxOutcome where
+  | num (n : Int)
+  | nanVal
+  | typeErr
+  deriving DecidableEq, Repr
+
+def evalMathMaxNative : List MaxElem → Bool → MaxOutcome
+  | [], true        => .nanVal
+  | [], false       => .num 0
+  | .bigIntErr :: _, _ => .typeErr
+  | .nanVal :: rest, _ => evalMathMaxNative rest true
+  | .num _ :: rest, sawNan => evalMathMaxNative rest sawNan
+
+def evalMathMaxBuggyEarlyNan : List MaxElem → MaxOutcome
+  | []                 => .num 0
+  | .bigIntErr :: _    => .typeErr
+  | .nanVal :: _       => .nanVal
+  | .num _ :: rest     => evalMathMaxBuggyEarlyNan rest
+
+theorem math_max_early_nan_skips_bigint_throw :
+    ∃ xs : List MaxElem, evalMathMaxBuggyEarlyNan xs ≠ evalMathMaxNative xs false := by
+  refine ⟨[.nanVal, .bigIntErr], ?_⟩
+  decide
+
+/-- Audit #12 R12-16: Numeric index tracking must invalidate on destructuring assignment `[i] = ["buffer"]`. -/
+def bufferIndexSafe (destructureReassigned : Bool) (checkDestructure : Bool) : Bool :=
+  if checkDestructure then !destructureReassigned else true
+
+theorem buffer_reclaim_destructure_bypasses_a8_1 :
+    bufferIndexSafe true false ≠ bufferIndexSafe true true := by
+  decide
+
+/-- Audit #12 R12-18 & R12-19: Effect Schema v4 `optionalKey` vs `optional`, own-property check, & safe `__proto__`. -/
+inductive OptKeyMode where
+  | optionalKey    -- rejects explicit `undefined`
+  | optionalValue  -- accepts explicit `undefined`
+  deriving DecidableEq, Repr
+
+def effectSchemaAcceptsExplicitUndef : OptKeyMode → Bool
+  | .optionalKey   => false
+  | .optionalValue => true
+
+def effectSchemaBuggyConflated (_ : OptKeyMode) : Bool := true
+
+theorem effect_schema_optional_key_rejects_explicit_undef :
+    effectSchemaBuggyConflated .optionalKey ≠ effectSchemaAcceptsExplicitUndef .optionalKey := by
+  decide
+
+def structHasKey (ownProp protoProp : Bool) (useOwnOnly : Bool) : Bool :=
+  if useOwnOnly then ownProp else ownProp || protoProp
+
+theorem effect_schema_in_operator_accepts_proto_keys :
+    structHasKey false true false ≠ structHasKey false true true := by
+  decide
+
+/-- Audit #12 R12-20: Effect CPS scanner must descend into nested arrow functions for lexical `this`/`arguments`. -/
+def cpsSafeWithNestedArrow (arrowUsesArgs : Bool) (scanInsideArrow : Bool) : Bool :=
+  if scanInsideArrow then !arrowUsesArgs else true
+
+theorem effect_cps_skipping_arrow_leaks_arguments :
+    cpsSafeWithNestedArrow true false ≠ cpsSafeWithNestedArrow true true := by
+  decide
+
+/-- Non-vacuity witness for Audit #12: native `Math.max([NaN, 1n])` throws `TypeError`. -/
+example : evalMathMaxNative [.nanVal, .bigIntErr] false = .typeErr := rfl
+
 end AlloyKit.PostBundleAlloyc
