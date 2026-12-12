@@ -1217,6 +1217,16 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
                     }
                 }
             }
+            // Handle Standard Schema RPC builder hooks: `.input(Schema)` / `.output(Schema)`
+            if matches!(prop, "input" | "output") && call.arguments.len() == 1 {
+                if let Some(arg0) = call.arguments[0].as_expression() {
+                    if let Expression::Identifier(id) = unwrap_parens(arg0) {
+                        if self.decl_inits.contains_key(id.name.as_str()) {
+                            self.candidates.insert(id.name.as_str().to_string());
+                        }
+                    }
+                }
+            }
             // R10-10a: ONLY rewrite `obj.compile(Schema, opts?)` if `obj` is a verified Zod namespace!
             if prop == "compile" && !call.arguments.is_empty() && call.arguments.len() <= 2 {
                 if let Expression::Identifier(obj_id) = unwrap_parens(&me.object) {
@@ -1530,6 +1540,19 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'a> {
                     self.visit_argument(arg);
                 }
                 return;
+            }
+        }
+        if let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) {
+            if matches!(me.property.name.as_str(), "input" | "output") && call.arguments.len() == 1 {
+                if let Some(Expression::Identifier(sid)) =
+                    call.arguments[0].as_expression().map(unwrap_parens)
+                {
+                    let sname = sid.name.as_str();
+                    if self.safe_vars.contains(sname) && !self.scope.is_shadowed(sname) {
+                        self.visit_expression(&call.callee);
+                        return;
+                    }
+                }
             }
         }
         walk::walk_call_expression(self, call);

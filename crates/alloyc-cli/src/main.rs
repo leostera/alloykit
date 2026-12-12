@@ -1,6 +1,7 @@
 use alloyc_adapter::BundleAdapter;
 use alloyc_adapter_hono::HonoAdapter;
 use alloyc_adapter_schema::SchemaAdapter;
+use alloyc_adapter_trpc::TrpcAdapter;
 use alloyc_air::target::{resolve_target_profile, GENERIC_ES_ANY};
 use alloyc_opt::{compile_bundle, CompileOptions};
 use clap::Parser;
@@ -157,7 +158,8 @@ fn main() -> ExitCode {
     let target = resolve_target_profile(&cli.target).unwrap_or(GENERIC_ES_ANY);
     let schema = SchemaAdapter;
     let hono = HonoAdapter;
-    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono];
+    let trpc = TrpcAdapter;
+    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &trpc];
 
     let file_str = input_path.to_string_lossy();
     let opts = CompileOptions {

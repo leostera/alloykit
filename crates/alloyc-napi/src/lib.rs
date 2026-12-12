@@ -1,6 +1,7 @@
 use alloyc_adapter::BundleAdapter;
 use alloyc_adapter_hono::HonoAdapter;
 use alloyc_adapter_schema::SchemaAdapter;
+use alloyc_adapter_trpc::TrpcAdapter;
 use alloyc_air::target::{resolve_target_profile, GENERIC_ES_ANY};
 use alloyc_opt::{compile_bundle, CompileOptions};
 use napi::Result;
@@ -60,7 +61,8 @@ pub fn compile_bundle_sync(
 
     let schema = SchemaAdapter;
     let hono = HonoAdapter;
-    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono];
+    let trpc = TrpcAdapter;
+    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &trpc];
 
     let res = compile_bundle(
         &bundle_code,
