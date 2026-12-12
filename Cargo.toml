@@ -18,6 +18,7 @@ members = [
     "crates/alloyc-adapter-xstate",
     "crates/alloyc-adapter-react",
     "crates/alloyc-adapter-solid",
+    "crates/alloyc-adapter-svelte",
     "crates/alloyc-opt",
     "crates/alloyc-cli",
     "crates/alloyc-napi",

@@ -9,6 +9,7 @@ use alloyc_adapter_nextjs::NextjsAdapter;
 use alloyc_adapter_react::ReactAdapter;
 use alloyc_adapter_schema::SchemaAdapter;
 use alloyc_adapter_solid::SolidAdapter;
+use alloyc_adapter_svelte::SvelteAdapter;
 use alloyc_adapter_trpc::TrpcAdapter;
 use alloyc_adapter_xstate::XStateAdapter;
 use alloyc_air::target::{resolve_target_profile, GENERIC_ES_ANY};
@@ -176,8 +177,10 @@ fn run_single_file(cli: &Cli, input_path: &Path, out_path: Option<&Path>) -> Res
     let effect = EffectAdapter;
     let react = ReactAdapter;
     let solid = SolidAdapter;
-    let adapters: Vec<&dyn BundleAdapter> =
-        vec![&schema, &hono, &nextjs, &trpc, &drizzle, &xstate, &effect, &react, &solid];
+    let svelte = SvelteAdapter;
+    let adapters: Vec<&dyn BundleAdapter> = vec![
+        &schema, &hono, &nextjs, &trpc, &drizzle, &xstate, &effect, &react, &solid, &svelte,
+    ];
     let file_str = input_path.to_string_lossy();
 
     let res = compile_bundle(
