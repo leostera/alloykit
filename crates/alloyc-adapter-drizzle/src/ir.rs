@@ -2,11 +2,12 @@
 //! Zero dependency on Oxc, Drizzle, or any bundler.
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::fmt;
+use thiserror::Error;
 
 /// Typed error for unsupported Drizzle constructs that must safely fall back to native runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DrizzleError {
+    #[error("{0}")]
     Unsupported(String),
 }
 
@@ -15,16 +16,6 @@ impl DrizzleError {
         Self::Unsupported(msg.into())
     }
 }
-
-impl fmt::Display for DrizzleError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unsupported(msg) => f.write_str(msg),
-        }
-    }
-}
-
-impl std::error::Error for DrizzleError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DrizzleDialect {

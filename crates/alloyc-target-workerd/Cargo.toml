@@ -8,3 +8,4 @@ description = "Cloudflare Workers (workerd / V8) target profile and JS lowering 
 [dependencies]
 alloyc-air = { path = "../alloyc-air" }
 alloyc-codegen-js = { path = "../alloyc-codegen-js" }
+thiserror = "2"

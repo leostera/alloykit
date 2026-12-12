@@ -1,4 +1,4 @@
-use crate::error::CompileError;
+use crate::error::{CompileError, CompileStage};
 use crate::sourcemap::{compose_source_maps, ChainedSourceContext};
 use alloyc_mir::{apply_text_edits, pick_safe_prefix, TextEdit};
 use oxc_allocator::Allocator;
@@ -84,10 +84,10 @@ pub fn minify_js_with_parsed_chain(
 ) -> Result<MinifyOutput, CompileError> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
-    if !parsed.diagnostics.is_empty() {
+    if let Some(diag) = parsed.diagnostics.into_iter().next() {
         return Err(CompileError::Parse {
-            stage: "minify",
-            message: parsed.diagnostics[0].to_string(),
+            stage: CompileStage::Minify,
+            source: Box::new(diag),
         });
     }
     minify_program_with_chain(
@@ -116,10 +116,10 @@ pub fn minify_program_with_chain<'a>(
     {
         let guarded_alloc = Allocator::default();
         let guarded_parsed = Parser::new(&guarded_alloc, &guarded_owned, SourceType::mjs()).parse();
-        if !guarded_parsed.diagnostics.is_empty() {
+        if let Some(diag) = guarded_parsed.diagnostics.into_iter().next() {
             return Err(CompileError::Parse {
-                stage: "minify",
-                message: guarded_parsed.diagnostics[0].to_string(),
+                stage: CompileStage::TdzGuard,
+                source: Box::new(diag),
             });
         }
         return finish_minify_program(

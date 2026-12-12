@@ -1,5 +1,6 @@
 use crate::config::WorkerdIsolateLimits;
 use std::fmt;
+use thiserror::Error;
 
 /// Categories of runtime constraints enforced by Cloudflare Workers (`workerd`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +38,8 @@ impl fmt::Display for WorkerdConstraintKind {
 }
 
 /// A single static Workers runtime constraint violation located in emitted JS.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{kind} at line {line} (byte {byte_offset}): {snippet}")]
 pub struct WorkerdConstraintViolation {
     pub kind: WorkerdConstraintKind,
     pub byte_offset: usize,

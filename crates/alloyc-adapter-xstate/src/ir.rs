@@ -3,10 +3,11 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Map as JsonMap, Value as JsonValue};
-use std::fmt;
+use thiserror::Error;
 
 /// Error returned when an XState v5 construct cannot be statically lowered.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{message}")]
 pub struct XStateUnsupportedError {
     pub message: String,
 }
@@ -18,14 +19,6 @@ impl XStateUnsupportedError {
         }
     }
 }
-
-impl fmt::Display for XStateUnsupportedError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for XStateUnsupportedError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateNodeKind {

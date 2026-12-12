@@ -1,0 +1,16 @@
+% Enforce typed `thiserror::Error` enums everywhere in `crates/*/src/` (both public and private functions).
+% Stringified errors are permitted ONLY at human-facing display/warning/CLI/NAPI boundaries.
+
+violation(File, Line, "Use a typed `thiserror::Error` enum instead of stringy `Result<_, String>` / `Result<_, &str>` errors (public and private functions)") :-
+  rust:returns(Sym, Ret),
+  defined_at(Sym, File, Line),
+  matchesRegex(File, "^crates/[^/]+/src/"),
+  matchesRegex(Ret, "Result<.*,[ ]*(String|&('static )?str|Cow<.*>|Box<dyn.*)>$").
+
+violation(File, Line, "Derive `thiserror::Error` instead of hand-rolling `impl std::error::Error` in `crates/*/src/`") :-
+  rust:trait_impl(ImplSym, _, Trait),
+  defined_at(ImplSym, File, Line),
+  matchesRegex(File, "^crates/[^/]+/src/"),
+  matchesRegex(Trait, "(^|::)Error$").
+
+violation(File, Line, Msg)

@@ -3,7 +3,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use thiserror::Error;
 
 /// Source byte span `(start, end)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -23,7 +23,8 @@ impl ByteSpan {
 }
 
 /// Structured unsupported-construct error emitted during static tRPC analysis.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{message}")]
 pub struct TrpcUnsupportedError {
     pub code: &'static str,
     pub message: String,
@@ -39,14 +40,6 @@ impl TrpcUnsupportedError {
         }
     }
 }
-
-impl fmt::Display for TrpcUnsupportedError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.message)
-    }
-}
-
-impl std::error::Error for TrpcUnsupportedError {}
 
 /// Procedure kind (`query` vs `mutation`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

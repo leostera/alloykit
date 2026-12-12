@@ -55,6 +55,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -92,6 +93,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -111,6 +113,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -131,6 +134,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -149,6 +153,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -227,6 +232,7 @@ dependencies = [
  "oxc_ast",
  "oxc_ast_visit",
  "oxc_codegen",
+ "oxc_diagnostics",
  "oxc_minifier",
  "oxc_parser",
  "oxc_sourcemap",
@@ -268,6 +274,7 @@ version = "0.1.0"
 dependencies = [
  "alloyc-air",
  "alloyc-codegen-js",
+ "thiserror",
 ]
 
 [[package]]
