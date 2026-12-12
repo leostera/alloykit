@@ -68,6 +68,13 @@ export function hostileLength(cfg) {
   u[0] = 42;
   return u[0];
 }
+// Self-returning TypedArray methods (`fill`/`reverse`/`sort`/`copyWithin`) whose
+// return value is captured (`const alias = u.fill(4)`) MUST NOT auto-free!
+export function escapedFillReturn() {
+  const u = new Uint8Array(4096);
+  const alias = u.fill(4);
+  return alias;
+}
 // A9-5 (GUARD_CONST_MUT): const reassignment must NOT rewrite const -> let!
 export async function mutatedConstPreAwait(fetchFn) {
   const payload = JSON.parse('{"x":1}');

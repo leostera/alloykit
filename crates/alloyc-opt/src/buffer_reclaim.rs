@@ -74,14 +74,11 @@ fn is_safe_scalar_prop(prop: &str) -> bool {
     )
 }
 
-fn is_safe_typed_array_method(m: &str) -> bool {
+/// TypedArray methods whose return value never aliases `this` or `this.buffer`.
+fn is_safe_typed_array_value_method(m: &str) -> bool {
     matches!(
         m,
-        "fill"
-            | "set"
-            | "copyWithin"
-            | "reverse"
-            | "sort"
+        "set"
             | "slice"
             | "indexOf"
             | "lastIndexOf"
@@ -90,7 +87,16 @@ fn is_safe_typed_array_method(m: &str) -> bool {
             | "join"
             | "toString"
             | "toLocaleString"
+            | "toReversed"
+            | "toSorted"
+            | "with"
     )
+}
+
+/// TypedArray methods that return `this` — safe ONLY when their return value is
+/// completely discarded (bare `ExpressionStatement`), NEVER when assigned/returned/passed!
+fn is_self_returning_typed_array_method(m: &str) -> bool {
+    matches!(m, "fill" | "copyWithin" | "reverse" | "sort")
 }
 
 fn is_safe_callback_method(m: &str) -> bool {
@@ -322,6 +328,7 @@ struct BufferUseScan<'a> {
     in_closure: usize,
     scope: ScopeStack<'a>,
     numeric_vars: FxHashSet<String>,
+    stmt_expr_call_span: Option<(u32, u32)>,
 }
 
 impl<'a> BufferUseScan<'a> {
@@ -454,15 +461,29 @@ impl<'a> Visit<'a> for BufferUseScan<'a> {
         walk::walk_static_member_expression(self, me);
     }
 
+    fn visit_expression_statement(&mut self, es: &oxc_ast::ast::ExpressionStatement<'a>) {
+        let prev = self.stmt_expr_call_span;
+        self.stmt_expr_call_span = match unwrap_parens(&es.expression) {
+            Expression::CallExpression(c) => Some((c.span.start, c.span.end)),
+            _ => None,
+        };
+        walk::walk_expression_statement(self, es);
+        self.stmt_expr_call_span = prev;
+    }
+
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if self.in_closure == 0 {
             if let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) {
                 if self.is_target(&me.object) {
                     let method = me.property.name.as_str();
+                    let return_discarded =
+                        self.stmt_expr_call_span == Some((call.span.start, call.span.end));
                     let safe = if self.is_array_buffer {
                         method == "slice"
-                    } else if is_safe_typed_array_method(method) {
+                    } else if is_safe_typed_array_value_method(method) {
                         true
+                    } else if is_self_returning_typed_array_method(method) {
+                        return_discarded
                     } else if is_safe_callback_method(method) {
                         call.arguments.len() == 1
                             && call.arguments[0]
@@ -723,6 +744,7 @@ impl<'a> BufferReclaimVisitor<'a> {
                 in_closure: 0,
                 scope: ScopeStack::new(),
                 numeric_vars: FxHashSet::default(),
+                stmt_expr_call_span: None,
             };
             for (j, s) in stmts.iter().enumerate().skip(idx + 1) {
                 use_scan.cur_stmt = j;

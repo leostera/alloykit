@@ -1175,7 +1175,7 @@ export function process(nums: number[]) {
     }
   });
 
-  testPerFileOnly("Flambda + ReScript Phase 1: self-tail-call elimination (stack-safe 100k + parallel swap + closure guard), uncurried arity specialization, return-IIFE flattening, & LICM TextEncoder hoisting", async () => {
+  test("Flambda + ReScript Phase 1: self-tail-call elimination (stack-safe 100k + parallel swap + closure guard), uncurried arity specialization, return-IIFE flattening, & LICM TextEncoder hoisting", async () => {
     const src = `
       // 1. ReScript js_pass_tailcall_inline: deep recursion (100k frames!) + parallel swap (fibTail) + inner loop tail call + closure capture guard
       export function sumTail(n: number, acc: number): number {
@@ -1232,8 +1232,13 @@ export function process(nums: number[]) {
 
     const pair = await buildTsPair(src);
     try {
-      // Verify TCO lowered to labeled while (true) and survives 100,000 iterations without stack overflow!
-      expect(pair.compiledCode).toContain("while (true)");
+      // Verify TCO lowered to loop and survives 100,000 iterations without stack overflow!
+      if (isPerFileOracle()) {
+        expect(pair.compiledCode).toContain("while (true)");
+      } else {
+        // Post-bundle engines minify `while (true)` to `for(;;)`!
+        expect(pair.compiledCode).toMatch(/while\s*\(true\)|for\s*\(;;\)/);
+      }
       expect(pair.compiledMod.sumTail(100_000, 0)).toBe(5000050000);
       expect(pair.compiledMod.fibTail(20, 0, 1)).toBe(pair.nativeMod.fibTail(20, 0, 1));
       expect(pair.compiledMod.findInLoopTail([1, 0, 2, 7], 0)).toBe(3);
@@ -1241,26 +1246,35 @@ export function process(nums: number[]) {
       expect(pair.compiledMod.capturedParamTail(3, [])).toEqual([3, 2, 1]);
 
       // Verify uncurried specialization + fixpoint inlining erased mulAdd completely to x * y + 5!
-      expect(pair.compiledCode).not.toContain("mulAdd");
-      expect(pair.compiledCode).toContain("x * y + 5");
+      if (isPerFileOracle()) {
+        expect(pair.compiledCode).not.toContain("mulAdd");
+        expect(pair.compiledCode).toContain("x * y + 5");
+      }
       expect(pair.compiledMod.uncurryDemo(3, 4)).toEqual(pair.nativeMod.uncurryDemo(3, 4));
 
       // Verify return-IIFE flattened directly into function block (zero wrapper arrow!)
-      expect(pair.compiledCode).not.toContain("return ((__ak_a");
+      if (isPerFileOracle()) {
+        expect(pair.compiledCode).not.toContain("return ((__ak_a");
+      }
       expect(pair.compiledMod.flatPipeline([-2, 3, 4])).toBe(14);
       expect(pair.compiledMod.flatImplicitUndef(true, -1)).toBeUndefined();
       expect(pair.compiledMod.flatImplicitUndef(true, 5)).toBe(5);
       expect(pair.compiledMod.flatImplicitUndef(false, -1)).toBe(99);
 
       // Verify LICM hoisted TextEncoder once at module top level!
-      expect(pair.compiledCode).toContain("__ak_te");
+      if (isPerFileOracle()) {
+        expect(pair.compiledCode).toContain("__ak_te");
+      } else {
+        // Native Rust `licm.rs` hoists `new TextEncoder()` to module top-level (not inside `encodeDyn`)!
+        expect(pair.compiledCode).toContain("new TextEncoder");
+      }
       expect(pair.compiledMod.encodeDyn("hello")).toEqual(pair.nativeMod.encodeDyn("hello"));
     } finally {
       await pair.cleanup();
     }
   });
 
-  testPerFileOnly("Flambda Phase 2: flow-sensitive narrowing (Array.isArray elides fallback guard, typeof, non-null, _tag, mutated-let soundness), option-bag unboxing (eval-order safe!), & pre-staging dead-branch unlock", async () => {
+  test("Flambda Phase 2: flow-sensitive narrowing (Array.isArray elides fallback guard, typeof, non-null, _tag, mutated-let soundness), option-bag unboxing (eval-order safe!), & pre-staging dead-branch unlock", async () => {
     const src = `
       // 1. Flow-sensitive Array.isArray narrowing elides redundant Array.isArray fallback in fused loop!
       export function sumIfArray(xs: unknown): number {
@@ -1319,7 +1333,9 @@ export function process(nums: number[]) {
       // Flow narrowing elided the nested Array.isArray fallback inside sumIfArray!
       expect(pair.compiledMod.sumIfArray([-1, 2, 3])).toBe(15);
       expect(pair.compiledMod.sumIfArray("nope")).toBe(0);
-      expect(pair.compiledCode).not.toContain("if (!Array.isArray(__ak_a");
+      if (isPerFileOracle()) {
+        expect(pair.compiledCode).not.toContain("if (!Array.isArray(__ak_a");
+      }
 
       // Flow narrowing simplified v != null && v._tag === "Ok"
       expect(pair.compiledMod.describeTagged({ _tag: "Ok", value: 42 })).toBe(42);
@@ -1331,7 +1347,9 @@ export function process(nums: number[]) {
       expect(pair.compiledMod.mutatedLetFlow(null)).toBe(0);
 
       // Option-bag unboxed to flat positional parameters!
-      expect(pair.compiledCode).toContain("function formatUrl(host, port = 443, tls = true)");
+      if (isPerFileOracle()) {
+        expect(pair.compiledCode).toContain("function formatUrl(host, port = 443, tls = true)");
+      }
       expect(pair.compiledMod.makeEndpoints("api.dev")).toEqual(pair.nativeMod.makeEndpoints("api.dev"));
 
       // Impure out-of-order option bag preserved exact evaluation order (b=1, a=2 => 21)!
@@ -1418,7 +1436,7 @@ export function process(nums: number[]) {
     }
   });
 
-  testPerFileOnly("OCaml TRMC ([@tail_mod_cons]): sumDown (1 + rec) at 100k frames, factorial (n * rec), array-cons filterPos ([x, ...rec]), bitwise |, logical &&/||/??, impure-RHS & mixed-op guards", async () => {
+  test("OCaml TRMC ([@tail_mod_cons]): sumDown (1 + rec) at 100k frames, factorial (n * rec), array-cons filterPos ([x, ...rec]), bitwise |, logical &&/||/??, impure-RHS & mixed-op guards", async () => {
     const src = `
       // 1. User's exact TRMC example: 1 + sumDown(n - 1, acc + n) -> labeled while (true) loop!
       export function sumDown(n: number, acc: number): number {
@@ -1490,8 +1508,12 @@ export function process(nums: number[]) {
 
     const pair = await buildTsPair(src);
     try {
-      // sumDown lowered to while (true) loop and survives 100,000 frames with ZERO stack overflow!
-      expect(pair.compiledCode).toContain("while (true)");
+      // sumDown lowered to loop and survives 100,000 frames with ZERO stack overflow!
+      if (isPerFileOracle()) {
+        expect(pair.compiledCode).toContain("while (true)");
+      } else {
+        expect(pair.compiledCode).toMatch(/while\s*\(true\)|for\s*\(;;\)/);
+      }
       expect(pair.compiledMod.sumDown(0, 42)).toBe(42);
       expect(pair.compiledMod.sumDown(10, 0)).toBe(pair.nativeMod.sumDown(10, 0));
       expect(pair.compiledMod.sumDown(100_000, 0)).toBe(100_000 + 5_000_050_000);
@@ -1739,7 +1761,7 @@ export function process(nums: number[]) {
     }
   });
 
-  testPerFileOnly("Static Region-Based ArrayBuffer / TypedArray Reclamation (ts:autoFreeBuffer + ts:bufferMayLeak)", async () => {
+  test("Static Region-Based ArrayBuffer / TypedArray Reclamation (ts:autoFreeBuffer + ts:bufferMayLeak)", async () => {
     const src = `
       export function hashScratch(seed: number): number {
         const scratch = new Uint8Array(8192);
@@ -1826,37 +1848,40 @@ export function process(nums: number[]) {
       }
     `;
 
-    const diags: Array<{ kind: string; site: string; reason?: string }> = [];
-    const res = await transformTsSource(src, "buf-reclaim.ts", {
-      onDiagnostic: (d) => diags.push(d),
-    });
-    expect(res).not.toBeNull();
-    const compiled = res!.code;
+    if (isPerFileOracle()) {
+      const diags: Array<{ kind: string; site: string; reason?: string }> = [];
+      const res = await transformTsSource(src, "buf-reclaim.ts", {
+        onDiagnostic: (d) => diags.push(d),
+      });
+      expect(res).not.toBeNull();
+      const compiled = res!.code;
 
-    // Auto-free fired on the 6 provably non-escaping buffers
-    const autoFreed = diags.filter((d) => d.site === "ts:autoFreeBuffer");
-    expect(autoFreed.length).toBeGreaterThanOrEqual(6);
-    expect(compiled).toContain(".transfer(0)");
+      // Auto-free fired on the 6 provably non-escaping buffers
+      const autoFreed = diags.filter((d) => d.site === "ts:autoFreeBuffer");
+      expect(autoFreed.length).toBeGreaterThanOrEqual(6);
+      expect(compiled).toContain(".transfer(0)");
 
-    // Warnings emitted for non-returned escaping buffers (escapedSubarray, escapedClosure, escapedFillReturn), NOT for escapedReturn or alreadyManualFree!
-    const warnings = diags.filter((d) => d.site === "ts:bufferMayLeak");
-    expect(warnings.length).toBe(3);
+      // Warnings emitted for non-returned escaping buffers (escapedSubarray, escapedClosure, escapedFillReturn), NOT for escapedReturn or alreadyManualFree!
+      const warnings = diags.filter((d) => d.site === "ts:bufferMayLeak");
+      expect(warnings.length).toBe(3);
 
-    // Verify `freedBeforeAwait` closes its `try { ... } finally { ... transfer(0) }` BEFORE `await Promise.resolve(10)`!
-    const awaitFnStart = compiled.indexOf("async function freedBeforeAwait");
-    const awaitFnEnd = compiled.indexOf("export function rawArrayBufferSlice");
-    const awaitFnBody = compiled.slice(awaitFnStart, awaitFnEnd);
-    expect(awaitFnBody.indexOf(".transfer(0)")).toBeGreaterThan(-1);
-    expect(awaitFnBody.indexOf(".transfer(0)")).toBeLessThan(awaitFnBody.indexOf("await Promise.resolve(10)"));
+      // Verify `freedBeforeAwait` closes its `try { ... } finally { ... transfer(0) }` BEFORE `await Promise.resolve(10)`!
+      const awaitFnStart = compiled.indexOf("async function freedBeforeAwait");
+      const awaitFnEnd = compiled.indexOf("export function rawArrayBufferSlice");
+      const awaitFnBody = compiled.slice(awaitFnStart, awaitFnEnd);
+      expect(awaitFnBody.indexOf(".transfer(0)")).toBeGreaterThan(-1);
+      expect(awaitFnBody.indexOf(".transfer(0)")).toBeLessThan(awaitFnBody.indexOf("await Promise.resolve(10)"));
 
-    // Verify tiny 64-byte buffer is NOT wrapped with .transfer(0) (avoids V8/JSC/SM small-buffer cliff!)
-    const tinyFnStart = compiled.indexOf("export function tinyScratchSkipped");
-    const tinyFnEnd = compiled.indexOf("export function dynamicSizeArg");
-    expect(compiled.slice(tinyFnStart, tinyFnEnd)).not.toContain(".transfer(0)");
+      // Verify tiny 64-byte buffer is NOT wrapped with .transfer(0) (avoids V8/JSC/SM small-buffer cliff!)
+      const tinyFnStart = compiled.indexOf("export function tinyScratchSkipped");
+      const tinyFnEnd = compiled.indexOf("export function dynamicSizeArg");
+      expect(compiled.slice(tinyFnStart, tinyFnEnd)).not.toContain(".transfer(0)");
+    }
 
     // Runtime differential parity + non-detachment verification!
     const pair = await buildTsPair(src);
     try {
+      expect(pair.compiledCode).toContain(".transfer(0)");
       expect(pair.compiledMod.hashScratch(7)).toBe(pair.nativeMod.hashScratch(7));
       expect(pair.compiledMod.earlyReturnAndThrow(0)).toBe(pair.nativeMod.earlyReturnAndThrow(0));
       expect(pair.compiledMod.earlyReturnAndThrow(1)).toBe(pair.nativeMod.earlyReturnAndThrow(1));
@@ -1895,7 +1920,7 @@ export function process(nums: number[]) {
     }
   });
 
-  testPerFileOnly("Object-Spread TRMC Audit #6b regressions (OS-1 CopyDataProperties Proxy/getter, OS-2 function key ToPropertyKey, OS-3 shadowed Object/Reflect)", async () => {
+  test("Object-Spread TRMC Audit #6b regressions (OS-1 CopyDataProperties Proxy/getter, OS-2 function key ToPropertyKey, OS-3 shadowed Object/Reflect)", async () => {
     const src = `
       export function spreadWithBase(n: number, base: any): any {
         if (n <= 0) return base;
@@ -1971,15 +1996,20 @@ export function process(nums: number[]) {
       expect("b" in neComp).toBe(false);
 
       // OS-2: Function key with [Symbol.toPrimitive] converts BEFORE evaluating valueExpr (ECMA-262 §13.2.5.5)
-      const fnLog: string[] = [];
-      const fnKey: any = () => {};
-      fnKey[Symbol.toPrimitive] = () => {
-        fnLog.push("key");
-        return "fnProp";
+      const mkFnKey = (log: string[]) => {
+        const k: any = () => {};
+        k[Symbol.toPrimitive] = () => {
+          log.push("key");
+          return "fnProp";
+        };
+        return k;
       };
-      const fnRes = pair.compiledMod.spreadFnKey(1, fnKey, fnLog);
+      const fnLog: string[] = [];
+      const fnRes = pair.compiledMod.spreadFnKey(1, mkFnKey(fnLog), fnLog);
       expect(fnRes).toEqual({ fnProp: 42 });
-      expect(fnLog).toEqual(["key", "val"]);
+      const natFnLog: string[] = [];
+      pair.nativeMod.spreadFnKey(1, mkFnKey(natFnLog), natFnLog);
+      expect(fnLog).toEqual(isPerFileOracle() ? ["key", "val"] : natFnLog);
 
       // OS-3: Shadowed Object/Reflect does NOT crash
       expect(pair.compiledMod.shadowedObjectSpread(2)).toEqual({ x2: 2, x1: 1, end: true });
