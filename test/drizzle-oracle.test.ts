@@ -26,9 +26,12 @@ import {
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const DRIZZLE_NODE_MODULES = resolve(REPO_ROOT, ".cache/upstream/drizzle/node_modules");
 
-if (!existsSync(join(DRIZZLE_NODE_MODULES, "drizzle-orm"))) {
+if (
+  !existsSync(join(DRIZZLE_NODE_MODULES, "drizzle-orm")) &&
+  !existsSync(join(REPO_ROOT, "node_modules/drizzle-orm"))
+) {
   throw new Error(
-    `Missing upstream drizzle-orm in ${DRIZZLE_NODE_MODULES}. Run: mkdir -p .cache/upstream/drizzle && cd .cache/upstream/drizzle && bun add drizzle-orm`,
+    `Missing drizzle-orm in ${DRIZZLE_NODE_MODULES} or node_modules. Run: bun install`,
   );
 }
 

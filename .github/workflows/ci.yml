@@ -18,6 +18,7 @@ jobs:
         with:
           node-version: "24"
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Run Rust alloyc workspace tests
         run: cargo test --workspace --locked
       - name: Build native Rust alloyc CLI & N-API addon
@@ -30,7 +31,7 @@ jobs:
           bun run build
           bun run check
       - name: Run AlloyKit oracle suite & all 5 post-bundle plugins
-        run: bun test --timeout 30000 test/oracle.test.ts test/equivalence.test.ts test/fuzz.test.ts test/hono-oracle.test.ts test/ts-oracle.test.ts test/plugins-postbundle.test.ts test/alloyc-oracle.test.ts test/audit10-soundness.test.ts test/audit11-soundness.test.ts test/audit12-soundness.test.ts test/audit13-soundness.test.ts
+        run: bun test --timeout 30000 test/oracle.test.ts test/equivalence.test.ts test/fuzz.test.ts test/hono-oracle.test.ts test/ts-oracle.test.ts test/trpc-oracle.test.ts test/xstate-oracle.test.ts test/drizzle-oracle.test.ts test/plugins-postbundle.test.ts test/alloyc-oracle.test.ts test/audit10-soundness.test.ts test/audit11-soundness.test.ts test/audit12-soundness.test.ts test/audit13-soundness.test.ts
       - name: Dry-run package publish tarballs
         run: bun run publish:all --dry-run
 

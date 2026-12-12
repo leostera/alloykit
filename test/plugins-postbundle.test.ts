@@ -135,11 +135,21 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
     // Verify spock-style staging script stages the current platform + NAPI addon cleanly
     const stageOut = await mkdtemp(join(tmpdir(), "alloyc-stage-"));
     tempDirs.push(stageOut);
+    const hostTarget =
+      process.platform === "darwin"
+        ? process.arch === "arm64"
+          ? "aarch64-apple-darwin"
+          : "x86_64-apple-darwin"
+        : process.platform === "win32"
+          ? "x86_64-pc-windows-msvc"
+          : process.arch === "arm64"
+            ? "aarch64-unknown-linux-gnu"
+            : "x86_64-unknown-linux-gnu";
     const p1 = Bun.spawnSync([
       "node",
       "scripts/stage-alloyc-npm.mjs",
       "--target",
-      "aarch64-apple-darwin",
+      hostTarget,
       "--binary",
       bin!,
       "--napi",
@@ -391,9 +401,7 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
     const baseFile = join(dir, "base.mjs");
     const optFile = join(dir, "opt.mjs");
 
-    const { rolldown } = (await import(
-      join(process.cwd(), "node_modules/.bun/rolldown@1.4.0/node_modules/rolldown/dist/index.mjs")
-    )) as {
+    const { rolldown } = (await import("rolldown")) as unknown as {
       rolldown: (opts: Record<string, unknown>) => Promise<{
         write: (outOpts: Record<string, unknown>) => Promise<unknown>;
         close: () => Promise<void>;

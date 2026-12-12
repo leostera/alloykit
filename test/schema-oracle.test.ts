@@ -798,8 +798,9 @@ describe("@alloykit/schema differential oracle", () => {
       }
 
       // External caller passing a native Valibot schema to named-exported helper MUST work!
-      const dynValibot = (await import(resolve(UPSTREAM_NODE_MODULES, "valibot/dist/index.mjs"))).object({
-        c: (await import(resolve(UPSTREAM_NODE_MODULES, "valibot/dist/index.mjs"))).number(),
+      const valibotMod = await import("valibot");
+      const dynValibot = valibotMod.object({
+        c: valibotMod.number(),
       });
       expect((pair.compiledMod.exportedHelper!({ c: 9 }, dynValibot) as { success: boolean }).success).toBe(true);
       expect(pair.compiledMod.callExported!({ a: "hi" })).toEqual(pair.nativeMod.callExported!({ a: "hi" }));
