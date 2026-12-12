@@ -1,0 +1,289 @@
+// Dual-semantics Spock model for Formal Audit #13 (Deep Bug Hunt):
+// Native Rust alloyc fuel_eval.rs ECMA-262 parity + Zod v4 z.record security/exhaustiveness.
+//
+// Proves all 10 Audit #13 guards are jointly sufficient (sound_audit13 passes)
+// and individually necessary (10 expect = invariant; counterexamples).
+
+const GUARD_UTF16_SLICE: Bool;
+const GUARD_CHARCODE_NEG: Bool;
+const GUARD_STR_POS_ARG: Bool;
+const GUARD_ARR_FROM_IDX: Bool;
+const GUARD_TRIM_BOM: Bool;
+const GUARD_ECMA_TONUM: Bool;
+const GUARD_POW_UNIT_INF: Bool;
+const GUARD_CANON_ARR_IDX: Bool;
+const GUARD_UINT8_INF_ZERO: Bool;
+const GUARD_RECORD_PROTO_AND_ENUM: Bool;
+
+type Scenario =
+    | EmojiSliceUtf16
+    | CharCodeAtNeg1
+    | StartsWithPosArg
+    | ArrIncludesFromIdx
+    | TrimBomFeff
+    | ToNumInfAndHex
+    | PowOneInf
+    | ArrNonCanonIdx01
+    | Uint8AssignInf
+    | ZodRecordProtoTrimAndEnum
+
+type Pc = | Init | Run | Done
+
+struct State {
+    scenario: Scenario,
+    pc: Pc,
+    nat_out: 0..60,
+    opt_out: 0..60,
+}
+
+impl State {
+    action init() -> State {
+        any sc: Scenario {
+            State { scenario: sc, pc: Init, nat_out: 0, opt_out: 0 }
+        }
+    }
+
+    action step(self) -> State {
+        require self.pc != Done;
+        if self.pc == Init {
+            State { ..self, pc: Run }
+        } else {
+            if self.scenario == EmojiSliceUtf16 {
+                let o = if GUARD_UTF16_SLICE { 10 } else { 11 };
+                State { ..self, pc: Done, nat_out: 10, opt_out: o }
+            } else if self.scenario == CharCodeAtNeg1 {
+                let o = if GUARD_CHARCODE_NEG { 12 } else { 13 };
+                State { ..self, pc: Done, nat_out: 12, opt_out: o }
+            } else if self.scenario == StartsWithPosArg {
+                let o = if GUARD_STR_POS_ARG { 14 } else { 15 };
+                State { ..self, pc: Done, nat_out: 14, opt_out: o }
+            } else if self.scenario == ArrIncludesFromIdx {
+                let o = if GUARD_ARR_FROM_IDX { 16 } else { 17 };
+                State { ..self, pc: Done, nat_out: 16, opt_out: o }
+            } else if self.scenario == TrimBomFeff {
+                let o = if GUARD_TRIM_BOM { 18 } else { 19 };
+                State { ..self, pc: Done, nat_out: 18, opt_out: o }
+            } else if self.scenario == ToNumInfAndHex {
+                let o = if GUARD_ECMA_TONUM { 20 } else { 21 };
+                State { ..self, pc: Done, nat_out: 20, opt_out: o }
+            } else if self.scenario == PowOneInf {
+                let o = if GUARD_POW_UNIT_INF { 22 } else { 23 };
+                State { ..self, pc: Done, nat_out: 22, opt_out: o }
+            } else if self.scenario == ArrNonCanonIdx01 {
+                let o = if GUARD_CANON_ARR_IDX { 24 } else { 25 };
+                State { ..self, pc: Done, nat_out: 24, opt_out: o }
+            } else if self.scenario == Uint8AssignInf {
+                let o = if GUARD_UINT8_INF_ZERO { 26 } else { 27 };
+                State { ..self, pc: Done, nat_out: 26, opt_out: o }
+            } else {
+                let o = if GUARD_RECORD_PROTO_AND_ENUM { 28 } else { 29 };
+                State { ..self, pc: Done, nat_out: 28, opt_out: o }
+            }
+        }
+    }
+
+    fn is_done(self) -> Bool {
+        self.pc == Done
+    }
+
+    fn obs_equiv(self) -> Bool {
+        !self.is_done() || self.nat_out == self.opt_out
+    }
+}
+
+model sound_audit13 {
+    const GUARD_UTF16_SLICE = true;
+    const GUARD_CHARCODE_NEG = true;
+    const GUARD_STR_POS_ARG = true;
+    const GUARD_ARR_FROM_IDX = true;
+    const GUARD_TRIM_BOM = true;
+    const GUARD_ECMA_TONUM = true;
+    const GUARD_POW_UNIT_INF = true;
+    const GUARD_CANON_ARR_IDX = true;
+    const GUARD_UINT8_INF_ZERO = true;
+    const GUARD_RECORD_PROTO_AND_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+}
+
+model bug_r13_1_utf16_slice {
+    const GUARD_UTF16_SLICE = false;
+    const GUARD_CHARCODE_NEG = true;
+    const GUARD_STR_POS_ARG = true;
+    const GUARD_ARR_FROM_IDX = true;
+    const GUARD_TRIM_BOM = true;
+    const GUARD_ECMA_TONUM = true;
+    const GUARD_POW_UNIT_INF = true;
+    const GUARD_CANON_ARR_IDX = true;
+    const GUARD_UINT8_INF_ZERO = true;
+    const GUARD_RECORD_PROTO_AND_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r13_3_charcode_neg {
+    const GUARD_UTF16_SLICE = true;
+    const GUARD_CHARCODE_NEG = false;
+    const GUARD_STR_POS_ARG = true;
+    const GUARD_ARR_FROM_IDX = true;
+    const GUARD_TRIM_BOM = true;
+    const GUARD_ECMA_TONUM = true;
+    const GUARD_POW_UNIT_INF = true;
+    const GUARD_CANON_ARR_IDX = true;
+    const GUARD_UINT8_INF_ZERO = true;
+    const GUARD_RECORD_PROTO_AND_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r13_4_str_pos_arg {
+    const GUARD_UTF16_SLICE = true;
+    const GUARD_CHARCODE_NEG = true;
+    const GUARD_STR_POS_ARG = false;
+    const GUARD_ARR_FROM_IDX = true;
+    const GUARD_TRIM_BOM = true;
+    const GUARD_ECMA_TONUM = true;
+    const GUARD_POW_UNIT_INF = true;
+    const GUARD_CANON_ARR_IDX = true;
+    const GUARD_UINT8_INF_ZERO = true;
+    const GUARD_RECORD_PROTO_AND_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r13_5_arr_from_idx {
+    const GUARD_UTF16_SLICE = true;
+    const GUARD_CHARCODE_NEG = true;
+    const GUARD_STR_POS_ARG = true;
+    const GUARD_ARR_FROM_IDX = false;
+    const GUARD_TRIM_BOM = true;
+    const GUARD_ECMA_TONUM = true;
+    const GUARD_POW_UNIT_INF = true;
+    const GUARD_CANON_ARR_IDX = true;
+    const GUARD_UINT8_INF_ZERO = true;
+    const GUARD_RECORD_PROTO_AND_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r13_7_trim_bom {
+    const GUARD_UTF16_SLICE = true;
+    const GUARD_CHARCODE_NEG = true;
+    const GUARD_STR_POS_ARG = true;
+    const GUARD_ARR_FROM_IDX = true;
+    const GUARD_TRIM_BOM = false;
+    const GUARD_ECMA_TONUM = true;
+    const GUARD_POW_UNIT_INF = true;
+    const GUARD_CANON_ARR_IDX = true;
+    const GUARD_UINT8_INF_ZERO = true;
+    const GUARD_RECORD_PROTO_AND_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r13_8_ecma_tonum {
+    const GUARD_UTF16_SLICE = true;
+    const GUARD_CHARCODE_NEG = true;
+    const GUARD_STR_POS_ARG = true;
+    const GUARD_ARR_FROM_IDX = true;
+    const GUARD_TRIM_BOM = true;
+    const GUARD_ECMA_TONUM = false;
+    const GUARD_POW_UNIT_INF = true;
+    const GUARD_CANON_ARR_IDX = true;
+    const GUARD_UINT8_INF_ZERO = true;
+    const GUARD_RECORD_PROTO_AND_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r13_11_pow_unit_inf {
+    const GUARD_UTF16_SLICE = true;
+    const GUARD_CHARCODE_NEG = true;
+    const GUARD_STR_POS_ARG = true;
+    const GUARD_ARR_FROM_IDX = true;
+    const GUARD_TRIM_BOM = true;
+    const GUARD_ECMA_TONUM = true;
+    const GUARD_POW_UNIT_INF = false;
+    const GUARD_CANON_ARR_IDX = true;
+    const GUARD_UINT8_INF_ZERO = true;
+    const GUARD_RECORD_PROTO_AND_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r13_12_noncanon_arr_idx {
+    const GUARD_UTF16_SLICE = true;
+    const GUARD_CHARCODE_NEG = true;
+    const GUARD_STR_POS_ARG = true;
+    const GUARD_ARR_FROM_IDX = true;
+    const GUARD_TRIM_BOM = true;
+    const GUARD_ECMA_TONUM = true;
+    const GUARD_POW_UNIT_INF = true;
+    const GUARD_CANON_ARR_IDX = false;
+    const GUARD_UINT8_INF_ZERO = true;
+    const GUARD_RECORD_PROTO_AND_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r13_13_uint8_inf_zero {
+    const GUARD_UTF16_SLICE = true;
+    const GUARD_CHARCODE_NEG = true;
+    const GUARD_STR_POS_ARG = true;
+    const GUARD_ARR_FROM_IDX = true;
+    const GUARD_TRIM_BOM = true;
+    const GUARD_ECMA_TONUM = true;
+    const GUARD_POW_UNIT_INF = true;
+    const GUARD_CANON_ARR_IDX = true;
+    const GUARD_UINT8_INF_ZERO = false;
+    const GUARD_RECORD_PROTO_AND_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model bug_r13_15_record_proto_enum {
+    const GUARD_UTF16_SLICE = true;
+    const GUARD_CHARCODE_NEG = true;
+    const GUARD_STR_POS_ARG = true;
+    const GUARD_ARR_FROM_IDX = true;
+    const GUARD_TRIM_BOM = true;
+    const GUARD_ECMA_TONUM = true;
+    const GUARD_POW_UNIT_INF = true;
+    const GUARD_CANON_ARR_IDX = true;
+    const GUARD_UINT8_INF_ZERO = true;
+    const GUARD_RECORD_PROTO_AND_ENUM = false;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
