@@ -1,11 +1,17 @@
 # `alloyc-air`
 
-Pure **Alloy Intermediate Representation (AIR)** data types and runtime **`TargetProfile`** metadata shared across all adapters and codegen backends.
+Pure, 100% framework-agnostic **Alloy Intermediate Representation (AIR)** lowering specs and runtime **`TargetProfile`** metadata shared across all adapters, codegen backends, and target crates.
 
 ## Responsibilities
-- Canonical framework IR definitions (`hono::HonoAppIr`, `schema::SchemaIr`, path parsing/joining utilities).
-- Runtime engine & platform target profiles (`TargetProfile`, `CLOUDFLARE_WORKERD_V8`, `resolve_target_profile` for 9 triples across V8, JSC, SpiderMonkey, Hermes, and QuickJS).
+- Runtime engine & platform target profiles (`TargetProfile`, `CLOUDFLARE_WORKERD_V8`, `NODEJS_NODE_V8`, `GOOGLE_CHROMIUM_V8`, `OVEN_BUN_JSC`, `APPLE_WEBKIT_JSC`, `MOZILLA_FIREFOX_SPIDERMONKEY`, `ORACLE_GRAALJS`, `GENERIC_ES_ANY`, `resolve_target_profile`).
+- Framework-agnostic lowering specs:
+  - `dispatch`: `StringDispatchTable`, `StringDispatchArm`
+  - `json`: `JsonResponseSpec`
+  - `memory`: `BufferReclaimSpec`, `BufferKind`, `PreAwaitDropSpec`
+  - `web`: `UrlParseCheckSpec`, `UrlPathnameSpec`, `WebCryptoDigestSpec`, `CryptoHashAlgorithm`, `StreamTransformSpec`
+  - `loops`: `ArrayHoleCheckSpec`, `ObjectEntriesLoopSpec`, `LoopDeclKind`
 
 ## Boundaries (Enforced by `semguard`)
-- **Zero codegen:** No JS string emission or runtime helper generation (lives in `alloyc-codegen-js`).
+- **Zero framework code:** All framework-specific IR lives strictly in `alloyc-adapter-*`.
+- **Zero codegen:** No JS string emission or runtime helper generation (lives in `alloyc-codegen-js` / `alloyc-target-*`).
 - **Zero parser/runtime deps:** Must not depend on `oxc_*`, `rquickjs`, `alloyc-mir`, `alloyc-adapter*`, or `alloyc-opt`.
