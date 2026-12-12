@@ -251,8 +251,8 @@ describe("alloykit.leostera.dev worker", () => {
     expect(postHtml).toContain("[@tail_mod_cons]");
     expect(postHtml).toContain("Source Map V3");
     expect(postHtml).toContain("Zero Lean or Spock dependency in your builds");
-    expect(postHtml).toContain("4,927 LOC");
-    expect(postHtml).toContain("236 / 236 passing");
+    expect(postHtml).toContain("5,413 LOC");
+    expect(postHtml).toContain("251 / 251 passing");
     expect(postHtml).not.toContain("**");
 
     // Canonical 301 redirects

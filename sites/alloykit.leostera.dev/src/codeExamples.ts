@@ -381,7 +381,7 @@ export const ARCHITECTURE_TABS: readonly ArchitectureTab[] = [
       { kind: "pass", text: "  pass  honojs/hono@5.0.0 (19 suites, AOT)     619 / 619" },
       { kind: "pass", text: "  pass  Local oracle + fuzz (95/95 suites)   2,812 / 2,812" },
       { kind: "pass", text: "  pass  CF Workflows (22 Vite 8 Workers)     2,850+ / 0 regr." },
-      { kind: "pass", text: "  pass  Lean 4.36.0 (offline) & Spock        11/11 · 236/236" },
+      { kind: "pass", text: "  pass  Lean 4.36.0 (offline) & Spock        12/12 · 251/251" },
       { kind: "accent", text: "total   7,564 core checks · 2,850+ CF Workflows · 0 semguard errors" },
     ],
   },

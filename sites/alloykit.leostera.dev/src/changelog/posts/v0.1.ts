@@ -324,13 +324,13 @@ const pos = lookupOriginalPosition(res.map, /* compiledLine */ 4, /* compiledCol
           rows: [
             [
               "**Lean 4.36.0** (offline proofs)",
-              "11 modules · 4,927 LOC · 135 theorems + 11 non-vacuity witnesses",
+              "12 modules · 5,413 LOC · 158 theorems + 14 non-vacuity witnesses",
               "`0 sorry` · `0 axiom` · `0 native_decide`",
             ],
             [
               "**Spock v0.15.0** (dual-semantics)",
-              "64 executable `obs_equiv` specs · 236 models",
-              "**236 / 236 passing**",
+              "67 executable `obs_equiv` specs · 251 models",
+              "**251 / 251 passing**",
             ],
             [
               "**Local differential & fuzz oracles**",
