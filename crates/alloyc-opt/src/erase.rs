@@ -1,6 +1,9 @@
 use alloyc_adapter::ProvenanceIndex;
 use alloyc_mir::{ReachabilityGraph, StmtNode, TextEdit};
-use oxc_ast::ast::{BindingPattern, Program, Statement, VariableDeclarationKind};
+use oxc_ast::ast::{
+    BindingPattern, ClassElement, Expression, ObjectPropertyKind, Program, Statement,
+    VariableDeclarationKind,
+};
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -229,6 +232,100 @@ fn is_known_lib_init(text: &str) -> bool {
     false
 }
 
+/// Pure top-level initializer check: safe to drop even in mutual cycles (`HonoRequest <-> parseBody`)
+/// when another symbol from the same package survives.
+fn is_pure_initializer_expr(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::ParenthesizedExpression(p) => is_pure_initializer_expr(&p.expression),
+        Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::FunctionExpression(_)
+        | Expression::ArrowFunctionExpression(_) => true,
+        Expression::Identifier(id) => matches!(id.name.as_str(), "undefined" | "NaN" | "Infinity"),
+        Expression::TemplateLiteral(t) => t.expressions.iter().all(is_pure_initializer_expr),
+        Expression::ClassExpression(c) => {
+            c.heritage
+                .as_ref()
+                .is_none_or(|h| matches!(&h.expression, Expression::Identifier(_)))
+                && c.body
+                    .body
+                    .iter()
+                    .all(|el| !matches!(el, ClassElement::StaticBlock(_)))
+        }
+        Expression::ArrayExpression(arr) => arr
+            .elements
+            .iter()
+            .all(|el| el.as_expression().is_none_or(is_pure_initializer_expr)),
+        Expression::ObjectExpression(obj) => obj.properties.iter().all(|prop| match prop {
+            ObjectPropertyKind::ObjectProperty(p) => {
+                !p.key.is_expression() && is_pure_initializer_expr(&p.value)
+            }
+            ObjectPropertyKind::MethodProperty(m) => !m.key.is_expression(),
+            ObjectPropertyKind::SpreadProperty(_) => false,
+        }),
+        Expression::UnaryExpression(u) => is_pure_initializer_expr(&u.argument),
+        Expression::CallExpression(call) => {
+            if let Expression::Identifier(id) = &call.callee {
+                if id.name.as_str() == "Symbol" {
+                    return call
+                        .arguments
+                        .iter()
+                        .all(|a| a.as_expression().is_some_and(is_pure_initializer_expr));
+                }
+            }
+            if let Expression::StaticMemberExpression(me) = &call.callee {
+                if let Expression::Identifier(obj) = &me.object {
+                    if obj.name.as_str() == "Object"
+                        && matches!(me.property.name.as_str(), "freeze" | "create")
+                    {
+                        return call
+                            .arguments
+                            .iter()
+                            .all(|a| a.as_expression().is_some_and(is_pure_initializer_expr));
+                    }
+                }
+            }
+            false
+        }
+        Expression::NewExpression(ne) => {
+            if let Expression::Identifier(id) = &ne.callee {
+                if matches!(id.name.as_str(), "RegExp" | "Set" | "Map" | "WeakMap" | "WeakSet") {
+                    return ne
+                        .arguments
+                        .iter()
+                        .all(|a| a.as_expression().is_some_and(is_pure_initializer_expr));
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn is_pure_top_level_decl_stmt(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::FunctionDeclaration(_) => true,
+        Statement::ClassDeclaration(c) => {
+            c.heritage
+                .as_ref()
+                .is_none_or(|h| matches!(&h.expression, Expression::Identifier(_)))
+                && c.body
+                    .body
+                    .iter()
+                    .all(|el| !matches!(el, ClassElement::StaticBlock(_)))
+        }
+        Statement::VariableDeclaration(vd) => vd
+            .declarations
+            .iter()
+            .all(|d| d.init.as_ref().is_none_or(is_pure_initializer_expr)),
+        _ => false,
+    }
+}
+
 pub struct EraseOutput {
     pub edits: Vec<TextEdit>,
     pub deleted_statements: usize,
@@ -301,11 +398,12 @@ pub fn compute_dead_library_erase(
             }
         }
 
-        let belongs_to_erased_pkg = provenance.map_or(true, |prov| {
-            let orig_pos = start.saturating_sub(prefix_shift);
-            let pkg = prov.pkg_at(orig_pos);
-            erased_pkgs.contains(pkg) || pkg == "<unmapped>"
-        });
+        let belongs_to_erased_pkg = is_pure_top_level_decl_stmt(stmt)
+            || provenance.map_or(true, |prov| {
+                let orig_pos = start.saturating_sub(prefix_shift);
+                let pkg = prov.pkg_at(orig_pos);
+                erased_pkgs.contains(pkg) || pkg == "<unmapped>"
+            });
 
         let refs = collect_refs_stmt(stmt);
         nodes.push(StmtNode {

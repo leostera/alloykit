@@ -1,6 +1,6 @@
 use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter};
-use alloyc_air::{emit_zod_parser, SchemaIr};
-use alloyc_mir::{pick_safe_prefix, TextEdit};
+use alloyc_air::schema::{emit_valibot_parser, emit_zod_compile_fn, emit_zod_parser, SchemaIr};
+use alloyc_mir::TextEdit;
 use oxc_ast::ast::{BindingPattern, CallExpression, Expression, Program, Statement};
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
@@ -8,66 +8,83 @@ use rquickjs::{Context, Runtime};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::time::{Duration, Instant};
 
-/// Post-bundle Zod v3/v4 AOT adapter backed by an in-process sandboxed QuickJS runtime.
-///
-/// Slices minimal transitive schema statements directly from the bundle (zero `node_modules`,
-/// zero temp files, zero filesystem/network access), evaluates them inside a memory- and
-/// time-bounded QuickJS sandbox, inspects live Zod `_zod.def` graphs into canonical AIR
-/// `SchemaIr`, and emits zero-eval monomorphic validators.
 pub struct ZodAdapter;
 
-/// Embedded JS inspector executed inside the QuickJS sandbox to serialize live
-/// Zod v4 (`_zod.def`) and Zod v3 (`_def`) schema objects into canonical `SchemaIr` JSON.
-const ZOD_INSPECTOR_JS: &str = r#"
+const SCHEMA_INSPECTOR_JS: &str = r#"
+function __ak_is_identity_fn(fn) {
+  if (typeof fn !== "function") return false;
+  const src = String(fn).replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "").trim();
+  const arrow = src.match(/^(?:\(\s*([A-Za-z_$][\w$]*)\s*\)|([A-Za-z_$][\w$]*))\s*=>\s*(?:\{\s*return\s+([A-Za-z_$][\w$]*)\s*;?\s*\}|\(?\s*([A-Za-z_$][\w$]*)\s*\)?)$/);
+  if (arrow) {
+    const p = arrow[1] || arrow[2];
+    const r = arrow[3] || arrow[4];
+    return p === r;
+  }
+  const fnExpr = src.match(/^function(?:\s+[A-Za-z_$][\w$]*)?\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\{\s*return\s+([A-Za-z_$][\w$]*)\s*;?\s*\}$/);
+  if (fnExpr) return fnExpr[1] === fnExpr[2];
+  return false;
+}
+
 function __ak_inspect_zod(s) {
   if (!s || typeof s !== "object") return null;
-  const def = (s._zod && s._zod.def) || s._def;
+  const def = (s._zod && s._zod.def) || s._def || s.def;
   if (!def || typeof def !== "object") return null;
   const t = def.type || def.typeName;
   if (t === "string" || t === "ZodString") {
-    let min = null, max = null, email = false;
+    let min = null, max = null, email = false, url = false, uuid = false, trim = false, to_lower = false, to_upper = false, regex = null;
     const checks = def.checks || [];
     for (const c of checks) {
       const cd = (c && c._zod && c._zod.def) || c;
       if (!cd) continue;
       if (cd.check === "min_length" || cd.kind === "min") min = cd.minimum ?? cd.value ?? min;
       else if (cd.check === "max_length" || cd.kind === "max") max = cd.maximum ?? cd.value ?? max;
-      else if (cd.format === "email" || cd.kind === "email" || cd.check === "string_format" && cd.format === "email") email = true;
+      else if (cd.check === "string_format") {
+        if (cd.format === "email") email = true;
+        else if (cd.format === "url") url = true;
+        else if (cd.format === "uuid") uuid = true;
+        else if (cd.format === "regex" && cd.pattern instanceof RegExp && !cd.pattern.flags) regex = cd.pattern.source;
+        else return null;
+      } else if (cd.kind === "email") email = true;
+      else if (cd.kind === "url") url = true;
+      else if (cd.kind === "uuid") uuid = true;
+      else if (cd.kind === "regex" && cd.regex instanceof RegExp && !cd.regex.flags) regex = cd.regex.source;
+      else if (cd.kind === "trim") trim = true;
+      else if (cd.kind === "toLowerCase") to_lower = true;
+      else if (cd.kind === "toUpperCase") to_upper = true;
+      else return null;
     }
-    if (def.format === "email") email = true;
-    return { kind: "string", min, max, email };
+    return { kind: "string", min, max, email, url, uuid, trim, to_lower, to_upper, regex };
   }
-  if (t === "number" || t === "int" || t === "ZodNumber") {
-    let int = (t === "int") || def.format === "safeint" || def.format === "int32";
+  if (t === "number" || t === "ZodNumber" || t === "int") {
+    let isInt = t === "int" || def.format === "safeint";
     let min = null, max = null;
     const checks = def.checks || [];
     for (const c of checks) {
       const cd = (c && c._zod && c._zod.def) || c;
       if (!cd) continue;
-      if (cd.check === "number_format" && (cd.format === "safeint" || cd.format === "int32")) int = true;
-      else if (cd.kind === "int") int = true;
-      else if (cd.check === "greater_than" || cd.kind === "min") min = cd.value ?? min;
-      else if (cd.check === "less_than" || cd.kind === "max") max = cd.value ?? max;
+      if (cd.check === "number_format" && (cd.format === "safeint" || cd.format === "int32")) isInt = true;
+      else if (cd.kind === "int") isInt = true;
+      else if (cd.check === "greater_than" && cd.inclusive !== false) min = cd.value;
+      else if (cd.check === "less_than" && cd.inclusive !== false) max = cd.value;
+      else if (cd.kind === "min" && cd.inclusive !== false) min = cd.value;
+      else if (cd.kind === "max" && cd.inclusive !== false) max = cd.value;
+      else return null;
     }
-    return { kind: "number", int, min, max };
+    return { kind: "number", int: isInt, min, max };
   }
   if (t === "boolean" || t === "ZodBoolean") return { kind: "boolean" };
+  if (t === "null" || t === "ZodNull") return { kind: "null" };
   if (t === "enum" || t === "ZodEnum") {
-    const vals = Array.isArray(def.values)
-      ? def.values
-      : def.entries ? Object.values(def.entries) : [];
-    if (!vals.every((x) => typeof x === "string")) return null;
+    const vals = Array.isArray(def.values) ? def.values : (def.entries ? Object.values(def.entries) : null);
+    if (!vals || !vals.every(v => typeof v === "string")) return null;
     return { kind: "enum", values: vals };
   }
   if (t === "literal" || t === "ZodLiteral") {
-    const val = Array.isArray(def.values) && def.values.length === 1 ? def.values[0] : def.value;
-    return { kind: "literal", value: val };
-  }
-  if (t === "default" || t === "ZodDefault") {
-    const inner = __ak_inspect_zod(def.innerType);
-    if (!inner) return null;
-    const dv = typeof def.defaultValue === "function" ? def.defaultValue() : def.defaultValue;
-    return { kind: "default", inner, default_value: dv };
+    const val = "value" in def ? def.value : (Array.isArray(def.values) && def.values.length === 1 ? def.values[0] : undefined);
+    if (typeof val === "string" || typeof val === "number" || typeof val === "boolean" || val === null) {
+      return { kind: "literal", value: val };
+    }
+    return null;
   }
   if (t === "optional" || t === "ZodOptional") {
     const inner = __ak_inspect_zod(def.innerType);
@@ -77,27 +94,198 @@ function __ak_inspect_zod(s) {
     const inner = __ak_inspect_zod(def.innerType);
     return inner ? { kind: "nullable", inner } : null;
   }
+  if (t === "readonly" || t === "ZodReadonly") {
+    return __ak_inspect_zod(def.innerType);
+  }
+  if (t === "default" || t === "ZodDefault") {
+    const inner = __ak_inspect_zod(def.innerType);
+    if (!inner) return null;
+    const dv = typeof def.defaultValue === "function" ? def.defaultValue() : def.defaultValue;
+    if (typeof dv === "string" || typeof dv === "number" || typeof dv === "boolean" || dv === null) {
+      return { kind: "default", inner, default_value: dv };
+    }
+    return null;
+  }
+  if (t === "pipe") {
+    const outDef = def.out && ((def.out._zod && def.out._zod.def) || def.out._def || def.out.def);
+    if (outDef && outDef.type === "transform" && __ak_is_identity_fn(outDef.transform)) {
+      return __ak_inspect_zod(def.in);
+    }
+    return null;
+  }
+  if (t === "ZodEffects") {
+    if (def.effect && def.effect.type === "transform" && __ak_is_identity_fn(def.effect.transform)) {
+      return __ak_inspect_zod(def.schema);
+    }
+    return null;
+  }
   if (t === "array" || t === "ZodArray") {
-    const element = __ak_inspect_zod(def.element || def.type);
-    return element ? { kind: "array", element } : null;
+    const el = __ak_inspect_zod(def.element || def.type);
+    return el ? { kind: "array", element: el } : null;
+  }
+  if (t === "tuple" || t === "ZodTuple") {
+    if (def.rest) return null;
+    const items = [];
+    for (const it of (def.items || [])) {
+      const sub = __ak_inspect_zod(it);
+      if (!sub) return null;
+      items.push(sub);
+    }
+    return { kind: "tuple", items };
   }
   if (t === "object" || t === "ZodObject") {
     const shape = typeof def.shape === "function" ? def.shape() : def.shape;
     if (!shape || typeof shape !== "object") return null;
+    const catchallDef = def.catchall && ((def.catchall._zod && def.catchall._zod.def) || def.catchall._def);
+    const strict = def.unknownKeys === "strict" || (catchallDef && (catchallDef.type === "never" || catchallDef.typeName === "ZodNever"));
+    if (def.unknownKeys === "passthrough" || (catchallDef && !strict)) return null;
     const fields = [];
     for (const k of Object.keys(shape)) {
-      const f = __ak_inspect_zod(shape[k]);
-      if (!f) return null;
-      fields.push({ key: k, schema: f });
+      const sub = __ak_inspect_zod(shape[k]);
+      if (!sub) return null;
+      fields.push({ key: k, schema: sub });
     }
-    return { kind: "object", fields };
+    return { kind: "object", fields, strict: !!strict };
   }
-  if (t === "any" || t === "unknown" || t === "ZodAny" || t === "ZodUnknown") {
-    return { kind: "any" };
+  if (t === "record" || t === "ZodRecord") {
+    const kIr = def.keyType ? __ak_inspect_zod(def.keyType) : { kind: "string" };
+    if (!kIr || kIr.kind !== "string" || kIr.min != null || kIr.max != null || kIr.email || kIr.regex) return null;
+    const vIr = __ak_inspect_zod(def.valueType);
+    return vIr ? { kind: "record", value: vIr } : null;
   }
+  if (t === "union" || t === "ZodUnion" || t === "ZodDiscriminatedUnion") {
+    const opts = [];
+    const list = def.options || [];
+    for (const o of list) {
+      const sub = __ak_inspect_zod(o);
+      if (!sub) return null;
+      opts.push(sub);
+    }
+    return opts.length ? { kind: "union", options: opts } : null;
+  }
+  if (t === "any" || t === "unknown" || t === "ZodAny" || t === "ZodUnknown") return { kind: "any" };
+  return null;
+}
+
+function __ak_inspect_valibot(s) {
+  if (!s || typeof s !== "object" || s.kind !== "schema") return null;
+  if (Array.isArray(s.pipe) && s.pipe.length > 0) {
+    const base = __ak_inspect_valibot(s.pipe[0]);
+    if (!base) return null;
+    if (base.kind === "string") {
+      for (let i = 1; i < s.pipe.length; i++) {
+        const act = s.pipe[i];
+        if (!act || typeof act !== "object") return null;
+        if (act.type === "min_length") base.min = act.requirement;
+        else if (act.type === "max_length") base.max = act.requirement;
+        else if (act.type === "email") base.email = true;
+        else if (act.type === "url") base.url = true;
+        else if (act.type === "uuid") base.uuid = true;
+        else if (act.type === "trim") base.trim = true;
+        else if (act.type === "to_lower_case") base.to_lower = true;
+        else if (act.type === "to_upper_case") base.to_upper = true;
+        else if (act.type === "regex" && act.requirement instanceof RegExp && !act.requirement.flags) base.regex = act.requirement.source;
+        else return null;
+      }
+      return base;
+    }
+    if (base.kind === "number") {
+      for (let i = 1; i < s.pipe.length; i++) {
+        const act = s.pipe[i];
+        if (!act || typeof act !== "object") return null;
+        if (act.type === "integer") base.int = true;
+        else if (act.type === "min_value") base.min = act.requirement;
+        else if (act.type === "max_value") base.max = act.requirement;
+        else return null;
+      }
+      return base;
+    }
+    return null;
+  }
+  switch (s.type) {
+    case "string": return { kind: "string" };
+    case "number": return { kind: "number" };
+    case "boolean": return { kind: "boolean" };
+    case "null": return { kind: "null" };
+    case "any":
+    case "unknown": return { kind: "any" };
+    case "literal":
+      if (typeof s.literal === "string" || typeof s.literal === "number" || typeof s.literal === "boolean" || s.literal === null) {
+        return { kind: "literal", value: s.literal };
+      }
+      return null;
+    case "picklist":
+      if (Array.isArray(s.options) && s.options.every(v => typeof v === "string")) {
+        return { kind: "enum", values: s.options };
+      }
+      return null;
+    case "optional": {
+      const inner = __ak_inspect_valibot(s.wrapped);
+      if (!inner) return null;
+      if (s.default !== undefined) {
+        const dv = typeof s.default === "function" ? s.default() : s.default;
+        if (typeof dv === "string" || typeof dv === "number" || typeof dv === "boolean" || dv === null) {
+          return { kind: "default", inner, default_value: dv };
+        }
+        return null;
+      }
+      return { kind: "optional", inner };
+    }
+    case "nullable": {
+      const inner = __ak_inspect_valibot(s.wrapped);
+      return inner ? { kind: "nullable", inner } : null;
+    }
+    case "array": {
+      const el = __ak_inspect_valibot(s.item);
+      return el ? { kind: "array", element: el } : null;
+    }
+    case "tuple": {
+      const items = [];
+      for (const it of (s.items || [])) {
+        const sub = __ak_inspect_valibot(it);
+        if (!sub) return null;
+        items.push(sub);
+      }
+      return { kind: "tuple", items };
+    }
+    case "object":
+    case "strict_object": {
+      if (!s.entries || typeof s.entries !== "object") return null;
+      const fields = [];
+      for (const k of Object.keys(s.entries)) {
+        const sub = __ak_inspect_valibot(s.entries[k]);
+        if (!sub) return null;
+        fields.push({ key: k, schema: sub });
+      }
+      return { kind: "object", fields, strict: s.type === "strict_object" };
+    }
+    case "union": {
+      const opts = [];
+      for (const o of (s.options || [])) {
+        const sub = __ak_inspect_valibot(o);
+        if (!sub) return null;
+        opts.push(sub);
+      }
+      return opts.length ? { kind: "union", options: opts } : null;
+    }
+    default:
+      return null;
+  }
+}
+
+function __ak_inspect_any(s) {
+  const z = __ak_inspect_zod(s);
+  if (z) return { vendor: "zod", ir: z };
+  const v = __ak_inspect_valibot(s);
+  if (v) return { vendor: "valibot", ir: v };
   return null;
 }
 "#;
+
+struct InspectedSchema {
+    vendor: String,
+    ir: SchemaIr,
+}
 
 impl BundleAdapter for ZodAdapter {
     fn name(&self) -> &'static str {
@@ -105,58 +293,147 @@ impl BundleAdapter for ZodAdapter {
     }
 
     fn transform(&self, ctx: &AdapterContext<'_>) -> AdapterResult {
-        if !ctx.source.contains("_zod") && !ctx.source.contains("safeParse") {
+        if !(ctx.source.contains(".safeParse(")
+            || ctx.source.contains(".parse(")
+            || ctx.source.contains(".safeParseAsync(")
+            || ctx.source.contains(".parseAsync(")
+            || ctx.source.contains(".compile(")
+            || ctx.source.contains("addValidatedData")
+            || ctx.source.contains("~run")
+            || ctx.source.contains("zValidator")
+            || ctx.source.contains("sValidator")
+            || ctx.source.contains("vValidator"))
+        {
             return AdapterResult::default();
         }
 
-        // 1. Index top-level call-initialized variable declarations
+        // 1. Collect all top-level const/let/var declarations with initializers (plus provenance pkg)
         let mut decl_inits: FxHashMap<String, (usize, usize, usize)> = FxHashMap::default();
+        let mut valibot_call_fns: FxHashSet<String> = FxHashSet::default();
+        let mut hono_validator_fns: FxHashSet<String> = FxHashSet::default();
+        let mut hono_wrapper_fns: FxHashSet<String> = FxHashSet::default();
+        let mut zod_compile_fns: FxHashSet<String> = FxHashSet::default();
+
+        // First pass: detect hono/validator + @hono/*-validator + valibot safeParse/parse + z.compile helpers
         for stmt in &ctx.program.body {
-            if let Statement::VariableDeclaration(vd) = stmt {
-                for d in &vd.declarations {
+            let s_span = stmt.span();
+            let s_text = &ctx.source[s_span.start as usize..s_span.end as usize];
+            let pkg = ctx
+                .provenance
+                .map(|p| p.pkg_at(s_span.start as usize).to_string());
+
+            // Structural fingerprint of hono/validator: contains ".addValidatedData(" and "instanceof Response"
+            if s_text.contains(".addValidatedData(") && s_text.contains("instanceof Response") {
+                collect_top_level_decl_names(stmt, &mut hono_validator_fns);
+            }
+            if let Some(ref p) = pkg {
+                if matches!(
+                    p.as_str(),
+                    "@hono/zod-validator" | "@hono/standard-validator" | "@hono/valibot-validator"
+                ) {
+                    collect_top_level_decl_names(stmt, &mut hono_wrapper_fns);
+                }
+                if p == "valibot" && (s_text.contains("~run") && s_text.contains(".issues")) {
+                    collect_top_level_decl_names(stmt, &mut valibot_call_fns);
+                }
+                if p == "zod" && s_text.contains("new Function") {
+                    collect_top_level_decl_names(stmt, &mut zod_compile_fns);
+                }
+            }
+        }
+
+        // Structural fingerprint of @hono/*-validator wrapper functions (call a hono/validator fn)
+        if !hono_validator_fns.is_empty() {
+            for stmt in &ctx.program.body {
+                let mut rc = RefCollector {
+                    refs: FxHashSet::default(),
+                };
+                rc.visit_statement(stmt);
+                if rc.refs.iter().any(|r| hono_validator_fns.contains(r)) {
+                    collect_top_level_decl_names(stmt, &mut hono_wrapper_fns);
+                }
+            }
+        }
+
+        for (stmt_idx, stmt) in ctx.program.body.iter().enumerate() {
+            if let Statement::VariableDeclaration(decl) = stmt {
+                for d in &decl.declarations {
                     if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
-                        if matches!(unwrap_parens(init), Expression::CallExpression(_)) {
-                            let ispan = init.span();
-                            decl_inits.insert(
-                                id.name.as_str().to_string(),
-                                (id.span.start as usize, ispan.start as usize, ispan.end as usize),
-                            );
-                        }
+                        let span = init.span();
+                        decl_inits.insert(
+                            id.name.as_str().to_string(),
+                            (stmt_idx, span.start as usize, span.end as usize),
+                        );
                     }
                 }
             }
         }
 
-        // 2. Find candidate schema vars whose `.safeParse(...)` or `.parse(...)` is called
-        let mut scanner = ZodCallScanner {
+        // 2. Scan AST for:
+        //    - schemaVar.safeParse/parse/safeParseAsync/parseAsync(...)
+        //    - zValidator("json", schemaVar) or zValidator("json", <inline schema expr>)
+        //    - z.compile(schemaVar | <inline expr>, opts?)
+        //    - valibot safeParse(schemaVar, val) / parse(schemaVar, val)
+        let mut scanner = SchemaCallScanner {
             decl_inits: &decl_inits,
+            hono_wrapper_fns: &hono_wrapper_fns,
+            valibot_call_fns: &valibot_call_fns,
+            zod_compile_fns: &zod_compile_fns,
             candidates: FxHashSet::default(),
+            inline_exprs: Vec::new(),
+            compile_sites: Vec::new(),
         };
         scanner.visit_program(ctx.program);
 
-        let mut target_vars: Vec<String> = scanner
-            .candidates
-            .into_iter()
-            .filter(|name| {
-                if let (Some(prov), Some(&(name_start, _, _))) = (ctx.provenance, decl_inits.get(name)) {
-                    let pkg = prov.pkg_at(name_start);
-                    pkg == "<user>" || pkg == "<unmapped>"
-                } else {
-                    true
-                }
-            })
-            .collect();
-        target_vars.sort();
-
-        if target_vars.is_empty() {
+        if scanner.candidates.is_empty()
+            && scanner.inline_exprs.is_empty()
+            && scanner.compile_sites.is_empty()
+        {
             return AdapterResult::default();
         }
 
-        // 3. Slice minimal transitive top-level statements directly from the bundle
-        let slice_js = slice_in_bundle_vars(ctx.program, ctx.source, &target_vars);
+        // 3. Build pure-Rust transitive slice including all candidate vars + any refs from inline/compile expressions
+        let mut root_vars: Vec<String> = scanner.candidates.into_iter().collect();
+        let mut extra_eval_vars: Vec<(String, String)> = Vec::new();
+        let mut inline_targets: Vec<(String, usize, usize, bool)> = Vec::new(); // (tmp_var, start, end, is_compile_site)
 
-        // 4. Execute slice inside sandboxed in-process QuickJS (64 MB cap, 200 ms CPU cap!)
-        let Ok(inspected_map) = eval_zod_in_quickjs(&slice_js, &target_vars) else {
+        for (i, (start, end, refs)) in scanner.inline_exprs.iter().enumerate() {
+            for r in refs {
+                if decl_inits.contains_key(r) {
+                    root_vars.push(r.clone());
+                }
+            }
+            let tmp = format!("__ak_inl_{i}");
+            extra_eval_vars.push((tmp.clone(), ctx.source[*start..*end].to_string()));
+            inline_targets.push((tmp, *start, *end, false));
+        }
+
+        for (i, (call_start, call_end, arg_start, arg_end, refs)) in
+            scanner.compile_sites.iter().enumerate()
+        {
+            for r in refs {
+                if decl_inits.contains_key(r) {
+                    root_vars.push(r.clone());
+                }
+            }
+            let tmp = format!("__ak_cmp_{i}");
+            extra_eval_vars.push((tmp.clone(), ctx.source[*arg_start..*arg_end].to_string()));
+            inline_targets.push((tmp, *call_start, *call_end, true));
+        }
+
+        root_vars.sort();
+        root_vars.dedup();
+
+        let slice_js = slice_in_bundle_vars(ctx.program, ctx.source, &root_vars);
+
+        let mut all_eval_targets: Vec<String> = root_vars.clone();
+        let mut full_slice = slice_js;
+        for (tmp, expr_src) in &extra_eval_vars {
+            full_slice.push_str(&format!("const {tmp} = ({expr_src});\n"));
+            all_eval_targets.push(tmp.clone());
+        }
+
+        let Ok(inspected_map) = eval_schemas_in_quickjs(&full_slice, &all_eval_targets) else {
             return AdapterResult::default();
         };
 
@@ -164,38 +441,90 @@ impl BundleAdapter for ZodAdapter {
             return AdapterResult::default();
         }
 
-        // 5. Emit zero-eval monomorphic JS validators from AIR `SchemaIr`
-        let base_prefix = pick_safe_prefix(ctx.source, "__ak_rz");
-        let mut helper_decls = String::new();
+        // 4. Emit monomorphic parsers for every compiled schema var, inline zValidator schema, and z.compile() site
         let mut edits = Vec::new();
-        let mut compiled = 0usize;
+        let mut compiled_sites = 0usize;
+        let mut erased_pkgs = FxHashSet::default();
 
-        for (idx, var_name) in target_vars.iter().enumerate() {
-            let Some(ir) = inspected_map.get(var_name) else {
+        for (idx, var_name) in root_vars.iter().enumerate() {
+            let Some(insp) = inspected_map.get(var_name) else {
                 continue;
             };
             let Some(&(_, init_start, init_end)) = decl_inits.get(var_name) else {
                 continue;
             };
-            let emitted = emit_zod_parser(ir, &format!("{base_prefix}_{idx}"));
-            helper_decls.push_str(&emitted.helper_decls);
-            edits.push(TextEdit::new(init_start, init_end, emitted.expr));
-            compiled += 1;
+            let prefix = format!("__ak_z{idx}");
+            let parser_expr = if insp.vendor == "valibot" {
+                erased_pkgs.insert("valibot".to_string());
+                emit_valibot_parser(&insp.ir, &prefix)
+            } else {
+                erased_pkgs.insert("zod".to_string());
+                emit_zod_parser(&insp.ir, &prefix)
+            };
+            edits.push(TextEdit::new(init_start, init_end, parser_expr));
+            compiled_sites += 1;
         }
 
-        if compiled == 0 {
-            return AdapterResult::default();
+        for (idx, (tmp, start, end, is_compile)) in inline_targets.iter().enumerate() {
+            let Some(insp) = inspected_map.get(tmp) else {
+                continue;
+            };
+            let prefix = format!("__ak_zi{idx}");
+            let replacement = if *is_compile {
+                erased_pkgs.insert("zod".to_string());
+                emit_zod_compile_fn(&insp.ir, &prefix)
+            } else if insp.vendor == "valibot" {
+                erased_pkgs.insert("valibot".to_string());
+                emit_valibot_parser(&insp.ir, &prefix)
+            } else {
+                erased_pkgs.insert("zod".to_string());
+                emit_zod_parser(&insp.ir, &prefix)
+            };
+            edits.push(TextEdit::new(*start, *end, replacement));
+            compiled_sites += 1;
         }
 
-        edits.push(TextEdit::insert(0, helper_decls));
-        let mut erased = FxHashSet::default();
-        erased.insert("zod".to_string());
+        // Filter any overlapping edits (e.g. an inline expr inside a replaced top-level var)
+        edits.sort_by_key(|e| (e.start, std::cmp::Reverse(e.end)));
+        let mut non_overlapping: Vec<TextEdit> = Vec::with_capacity(edits.len());
+        let mut last_end = 0usize;
+        for e in edits {
+            if e.start >= last_end {
+                last_end = e.end;
+                non_overlapping.push(e);
+            }
+        }
 
         AdapterResult {
-            edits,
-            compiled_sites: compiled,
-            erased_packages: erased,
+            edits: non_overlapping,
+            compiled_sites,
+            erased_packages: erased_pkgs,
         }
+    }
+}
+
+fn collect_top_level_decl_names(stmt: &Statement<'_>, out: &mut FxHashSet<String>) {
+    let mut names = Vec::new();
+    match stmt {
+        Statement::VariableDeclaration(vd) => {
+            for d in &vd.declarations {
+                collect_binding_names(&d.id, &mut names);
+            }
+        }
+        Statement::FunctionDeclaration(f) => {
+            if let Some(id) = &f.id {
+                names.push(id.name.as_str().to_string());
+            }
+        }
+        Statement::ClassDeclaration(c) => {
+            if let Some(id) = &c.id {
+                names.push(id.name.as_str().to_string());
+            }
+        }
+        _ => {}
+    }
+    for n in names {
+        out.insert(n);
     }
 }
 
@@ -206,23 +535,133 @@ fn unwrap_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
     expr
 }
 
-struct ZodCallScanner<'a> {
-    decl_inits: &'a FxHashMap<String, (usize, usize, usize)>,
-    candidates: FxHashSet<String>,
+fn is_valid_hono_target_str(expr: &Expression<'_>) -> bool {
+    if let Expression::StringLiteral(s) = unwrap_parens(expr) {
+        return matches!(
+            s.value.as_str(),
+            Some("json" | "query" | "param" | "header" | "cookie" | "form")
+        );
+    }
+    false
 }
 
-impl<'a> Visit<'a> for ZodCallScanner<'_> {
+struct SchemaCallScanner<'a> {
+    decl_inits: &'a FxHashMap<String, (usize, usize, usize)>,
+    hono_wrapper_fns: &'a FxHashSet<String>,
+    valibot_call_fns: &'a FxHashSet<String>,
+    zod_compile_fns: &'a FxHashSet<String>,
+    candidates: FxHashSet<String>,
+    inline_exprs: Vec<(usize, usize, Vec<String>)>,
+    compile_sites: Vec<(usize, usize, usize, usize, Vec<String>)>,
+}
+
+impl<'a> Visit<'a> for SchemaCallScanner<'_> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) {
-            if matches!(me.property.name.as_str(), "safeParse" | "parse") {
+        let callee = unwrap_parens(&call.callee);
+
+        // 1. schemaVar.safeParse / .parse / .safeParseAsync / .parseAsync(...)
+        if let Expression::StaticMemberExpression(me) = callee {
+            let prop = me.property.name.as_str();
+            if matches!(prop, "safeParse" | "parse" | "safeParseAsync" | "parseAsync") {
                 if let Expression::Identifier(id) = unwrap_parens(&me.object) {
                     let name = id.name.as_str();
                     if self.decl_inits.contains_key(name) {
                         self.candidates.insert(name.to_string());
                     }
                 }
+                // Also handle v.safeParse(Schema, input) / v.parse(Schema, input)
+                if call.arguments.len() >= 2 {
+                    if let Some(arg0) = call.arguments[0].as_expression() {
+                        if let Expression::Identifier(id) = unwrap_parens(arg0) {
+                            if self.decl_inits.contains_key(id.name.as_str()) {
+                                self.candidates.insert(id.name.as_str().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            // z.compile(Schema, opts?)
+            if prop == "compile" && !call.arguments.is_empty() && call.arguments.len() <= 2 {
+                if let Some(arg0) = call.arguments[0].as_expression() {
+                    let mut rc = RefCollector {
+                        refs: FxHashSet::default(),
+                    };
+                    rc.visit_expression(arg0);
+                    let cs = call.span();
+                    let aspan = arg0.span();
+                    self.compile_sites.push((
+                        cs.start as usize,
+                        cs.end as usize,
+                        aspan.start as usize,
+                        aspan.end as usize,
+                        rc.refs.into_iter().collect(),
+                    ));
+                }
             }
         }
+
+        // 2. Direct call: zValidator("json", schema) / sValidator / vValidator / compile(S) / safeParse(S, x)
+        if let Expression::Identifier(fn_id) = callee {
+            let fn_name = fn_id.name.as_str();
+            if self.hono_wrapper_fns.contains(fn_name)
+                || matches!(fn_name, "zValidator" | "sValidator" | "vValidator")
+            {
+                if call.arguments.len() >= 2 {
+                    if let (Some(a0), Some(a1)) = (
+                        call.arguments[0].as_expression(),
+                        call.arguments[1].as_expression(),
+                    ) {
+                        if is_valid_hono_target_str(a0) {
+                            let a1u = unwrap_parens(a1);
+                            if let Expression::Identifier(sid) = a1u {
+                                if self.decl_inits.contains_key(sid.name.as_str()) {
+                                    self.candidates.insert(sid.name.as_str().to_string());
+                                }
+                            } else {
+                                let mut rc = RefCollector {
+                                    refs: FxHashSet::default(),
+                                };
+                                rc.visit_expression(a1u);
+                                let sp = a1.span();
+                                self.inline_exprs.push((
+                                    sp.start as usize,
+                                    sp.end as usize,
+                                    rc.refs.into_iter().collect(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else if self.valibot_call_fns.contains(fn_name) && call.arguments.len() >= 2 {
+                if let Some(arg0) = call.arguments[0].as_expression() {
+                    if let Expression::Identifier(sid) = unwrap_parens(arg0) {
+                        if self.decl_inits.contains_key(sid.name.as_str()) {
+                            self.candidates.insert(sid.name.as_str().to_string());
+                        }
+                    }
+                }
+            } else if (self.zod_compile_fns.contains(fn_name) || fn_name == "compile")
+                && !call.arguments.is_empty()
+                && call.arguments.len() <= 2
+            {
+                if let Some(arg0) = call.arguments[0].as_expression() {
+                    let mut rc = RefCollector {
+                        refs: FxHashSet::default(),
+                    };
+                    rc.visit_expression(arg0);
+                    let cs = call.span();
+                    let aspan = arg0.span();
+                    self.compile_sites.push((
+                        cs.start as usize,
+                        cs.end as usize,
+                        aspan.start as usize,
+                        aspan.end as usize,
+                        rc.refs.into_iter().collect(),
+                    ));
+                }
+            }
+        }
+
         walk::walk_call_expression(self, call);
     }
 }
@@ -391,12 +830,12 @@ fn slice_in_bundle_vars(program: &Program<'_>, source: &str, target_vars: &[Stri
     out
 }
 
-/// Execute the sliced bundle JS inside a sandboxed QuickJS runtime (64 MB RAM cap, 200 ms CPU cap)
-/// and extract canonical `SchemaIr` for each target variable.
-fn eval_zod_in_quickjs(
+/// Execute the sliced bundle JS inside a sandboxed QuickJS runtime (64 MB RAM cap, 250 ms CPU cap)
+/// and extract canonical `SchemaIr` + vendor for each target variable.
+fn eval_schemas_in_quickjs(
     slice_js: &str,
     target_vars: &[String],
-) -> Result<FxHashMap<String, SchemaIr>, String> {
+) -> Result<FxHashMap<String, InspectedSchema>, String> {
     let rt = Runtime::new().map_err(|e| format!("quickjs runtime init failed: {e}"))?;
     rt.set_memory_limit(64 * 1024 * 1024);
     let deadline = Instant::now() + Duration::from_millis(250);
@@ -408,14 +847,14 @@ fn eval_zod_in_quickjs(
         .iter()
         .map(|v| {
             format!(
-                "try {{ const __ir = __ak_inspect_zod({v}); if (__ir) __out[{}] = __ir; }} catch (_) {{}}",
+                "try {{ const __ir = __ak_inspect_any({v}); if (__ir) __out[{}] = __ir; }} catch (_) {{}}",
                 serde_json::to_string(v).unwrap()
             )
         })
         .collect();
 
     let script = format!(
-        "(() => {{\n{slice_js}\n{ZOD_INSPECTOR_JS}\nconst __out = {{}};\n{}\nreturn JSON.stringify(__out);\n}})()",
+        "(() => {{\n{slice_js}\n{SCHEMA_INSPECTOR_JS}\nconst __out = {{}};\n{}\nreturn JSON.stringify(__out);\n}})()",
         entries.join("\n")
     );
 
@@ -423,7 +862,19 @@ fn eval_zod_in_quickjs(
         .with(|ctx| ctx.eval::<String, _>(script))
         .map_err(|e| format!("quickjs eval failed: {e}"))?;
 
-    let parsed: FxHashMap<String, SchemaIr> =
+    let raw_map: FxHashMap<String, serde_json::Value> =
         serde_json::from_str(&json_str).map_err(|e| format!("schema ir decode failed: {e}"))?;
+    let mut parsed: FxHashMap<String, InspectedSchema> = FxHashMap::default();
+    for (k, v) in raw_map {
+        let Some(vendor) = v.get("vendor").and_then(|x| x.as_str()).map(str::to_string) else {
+            continue;
+        };
+        let Some(ir_val) = v.get("ir") else {
+            continue;
+        };
+        if let Ok(ir) = serde_json::from_value::<SchemaIr>(ir_val.clone()) {
+            parsed.insert(k, InspectedSchema { vendor, ir });
+        }
+    }
     Ok(parsed)
 }

@@ -1,6 +1,6 @@
 use crate::const_fold::run_const_fold_pass;
 use crate::erase::compute_dead_library_erase;
-use crate::minify::minify_js;
+use crate::minify::minify_js_with_map;
 use alloyc_adapter::{AdapterContext, BundleAdapter, ProvenanceIndex};
 use alloyc_air::TargetProfile;
 use alloyc_mir::apply_text_edits;
@@ -48,6 +48,7 @@ pub struct CompileStats {
 
 pub struct CompileResult {
     pub code: String,
+    pub source_map: Option<String>,
     pub target: TargetProfile,
     pub stats: CompileStats,
     pub timings: CompileTimings,
@@ -196,11 +197,16 @@ pub fn compile_bundle(
     }
     let const_fold_ms = round_ms(t_cf.elapsed());
 
-    // 5. Native Oxc Minifier + Codegen (dead code + DCE + mangle)
+    // 5. Native Oxc Minifier + Codegen (dead code + DCE + mangle + chained Source Map V3)
     let t_min = Instant::now();
-    if options.minify {
-        code = minify_js(&code, true)?;
-    }
+    let source_map = if options.minify || options.source_map_json.is_some() {
+        let (out_code, out_map) =
+            minify_js_with_map(&code, options.file_path, options.minify, options.source_map_json)?;
+        code = out_code;
+        out_map
+    } else {
+        None
+    };
     let minify_ms = round_ms(t_min.elapsed());
 
     let total_ms = round_ms(t_total.elapsed());
@@ -215,6 +221,7 @@ pub fn compile_bundle(
 
     Ok(CompileResult {
         code,
+        source_map,
         target: options.target,
         stats: CompileStats {
             input_bytes,

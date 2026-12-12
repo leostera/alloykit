@@ -1,19 +1,19 @@
 use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter};
-use alloyc_air::{
-    emit_hono_fetch, parse_hono_path, CompiledHandlerIr, HonoAppIr, HonoRuntimeRefs, HttpMethod,
-    RouteEntryIr,
+use alloyc_air::hono::{
+    emit_hono_fetch, join_hono_paths, parse_hono_path, CompiledHandlerIr, HonoAppIr,
+    HonoRuntimeRefs, HttpMethod, RouteEntryIr, ValidatorSpecIr,
 };
-use alloyc_mir::{apply_text_edits, pick_safe_prefix, TextEdit};
+use alloyc_mir::{apply_text_edits, TextEdit};
 use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, BindingPattern, CallExpression, Expression, MemberExpression,
-    Statement, VariableDeclarationKind,
+    Argument, ArrowFunctionBody, BindingPattern, CallExpression, ExportDefaultDeclarationKind,
+    Expression, FunctionBody, MemberExpression, ObjectPropertyKind, PropertyKey, Statement,
+    VariableDeclarationKind,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
 
-/// Pure-Rust post-bundle Hono v4/v5 compiler adapter.
 pub struct HonoAdapter;
 
 impl BundleAdapter for HonoAdapter {
@@ -22,7 +22,7 @@ impl BundleAdapter for HonoAdapter {
     }
 
     fn pre_normalize(&self, ctx: &AdapterContext<'_>) -> Vec<TextEdit> {
-        let hono_classes = detect_hono_classes(ctx);
+        let hono_classes = find_hono_classes(ctx);
         if hono_classes.is_empty() {
             return Vec::new();
         }
@@ -30,172 +30,112 @@ impl BundleAdapter for HonoAdapter {
     }
 
     fn transform(&self, ctx: &AdapterContext<'_>) -> AdapterResult {
-        let hono_classes = detect_hono_classes(ctx);
+        let hono_classes = find_hono_classes(ctx);
         if hono_classes.is_empty() {
             return AdapterResult::default();
         }
 
-        let apps = analyze_hono_apps(ctx, &hono_classes);
-        if apps.is_empty() {
+        let (hono_wrapper_fns, validator_pkgs) = detect_hono_validators(ctx);
+        let analyzed = analyze_hono_apps(ctx, &hono_classes, &hono_wrapper_fns);
+        if analyzed.apps.is_empty() && analyzed.mounted_only_apps.is_empty() {
             return AdapterResult::default();
         }
 
         let prefix = pick_safe_prefix(ctx.source, "__ak_rh");
-        let rt_refs = HonoRuntimeRefs::with_prefix(&prefix);
+        let rt = HonoRuntimeRefs::with_prefix(&prefix);
 
         let mut edits = Vec::new();
-        let mut all_used: BTreeSet<&'static str> = BTreeSet::new();
-        let mut runtime_decls = String::new();
-        let mut compiled = 0usize;
+        let mut all_used_runtime: BTreeSet<&'static str> = BTreeSet::new();
+        let mut fetch_decls = Vec::new();
+        let mut compiled_sites = 0usize;
+        let mut used_validator = false;
 
-        for (idx, app) in apps.iter().enumerate() {
+        for (idx, app) in analyzed.apps.iter().enumerate() {
             let fn_name = format!("{prefix}_fetch_{idx}");
-            let emitted = emit_hono_fetch(&app.ir, &fn_name, &rt_refs, &app.used_runtime, ctx.target);
-            all_used.extend(emitted.used_runtime.iter().copied());
-            runtime_decls = emitted.runtime_decls;
+            if app
+                .ir
+                .routes
+                .iter()
+                .any(|r| r.handlers.iter().any(|h| h.validator.is_some()))
+            {
+                used_validator = true;
+            }
+            let emitted = emit_hono_fetch(&app.ir, &fn_name, &rt, &app.used_runtime, ctx.target);
+            all_used_runtime.extend(emitted.used_runtime);
+            fetch_decls.push(emitted.fetch_fn_decl);
 
+            // Replace `new Hono(...)` (or chained `new Hono().get(...)`) with `make_app(fn_name)`
             edits.push(TextEdit::new(
                 app.init_start,
                 app.init_end,
-                format!(
-                    "(() => {{\n{}\nreturn {}({});\n}})()",
-                    emitted.fetch_fn_decl, rt_refs.make_app, fn_name
-                ),
+                format!("{}({fn_name})", rt.make_app),
             ));
+
+            // Remove route/middleware registration statements
             for &(s, e) in &app.reg_spans {
-                edits.push(TextEdit::delete(s, e));
+                edits.push(TextEdit::new(s, e, String::new()));
             }
-            compiled += 1;
+            compiled_sites += 1;
         }
 
-        if compiled == 0 {
-            return AdapterResult::default();
+        // Erase mounted-only sub-apps (`const sub = new Hono() -> const sub = void 0` + remove regs)
+        for sub in &analyzed.mounted_only_apps {
+            edits.push(TextEdit::new(sub.init_start, sub.init_end, "void 0".to_string()));
+            for &(s, e) in &sub.reg_spans {
+                edits.push(TextEdit::new(s, e, String::new()));
+            }
         }
 
-        // Re-emit combined minimal runtime covering all compiled apps once at offset 0
-        if apps.len() > 1 {
+        // Emit shared inline runtime + fetch functions once at top of bundle
+        if !all_used_runtime.is_empty() {
             let dummy = HonoAppIr {
                 var_name: String::new(),
                 routes: Vec::new(),
+                on_error_handler: None,
+                not_found_handler: None,
+                strict_trailing_slash: true,
             };
-            runtime_decls = emit_hono_fetch(&dummy, "__unused", &rt_refs, &all_used, ctx.target).runtime_decls;
-        }
-        if !runtime_decls.is_empty() {
-            edits.push(TextEdit::insert(0, format!("{runtime_decls}\n")));
+            let runtime_only =
+                emit_hono_fetch(&dummy, "__unused", &rt, &all_used_runtime, ctx.target);
+            let prelude = format!(
+                "{}\n{}\n",
+                runtime_only.runtime_decls,
+                fetch_decls.join("\n")
+            );
+            edits.push(TextEdit::new(0, 0, prelude));
         }
 
-        let mut erased = FxHashSet::default();
-        erased.insert("hono".to_string());
+        let mut erased_packages = FxHashSet::default();
+        erased_packages.insert("hono".to_string());
+        if used_validator {
+            for pkg in validator_pkgs {
+                erased_packages.insert(pkg);
+            }
+            erased_packages.insert("@hono/zod-validator".to_string());
+            erased_packages.insert("@hono/standard-validator".to_string());
+            erased_packages.insert("@hono/valibot-validator".to_string());
+        }
+
         AdapterResult {
             edits,
-            compiled_sites: compiled,
-            erased_packages: erased,
+            compiled_sites,
+            erased_packages,
         }
     }
 }
 
-/// Detect bundled `Hono` / `HonoBase` class identifier names via SourceMap V3 provenance
-/// AND structural AST fingerprinting (`SmartRouter` / `HonoBase` inheritance chain).
-fn detect_hono_classes(ctx: &AdapterContext<'_>) -> FxHashSet<String> {
-    let mut hono_classes = FxHashSet::default();
-    let mut router_names = FxHashSet::default();
-    let mut hono_base_names = FxHashSet::default();
-    let mut class_infos: Vec<(String, String, Option<String>)> = Vec::new();
-
-    for stmt in &ctx.program.body {
-        match stmt {
-            Statement::VariableDeclaration(decl) => {
-                for d in &decl.declarations {
-                    let BindingPattern::BindingIdentifier(id) = &d.id else {
-                        continue;
-                    };
-                    let name = id.name.as_str().to_string();
-                    if let Some(prov) = ctx.provenance {
-                        if let Some((pkg, orig)) = prov.lookup_symbol(id.span.start as usize) {
-                            if pkg == "hono" && matches!(orig, Some("Hono" | "HonoBase")) {
-                                hono_classes.insert(name.clone());
-                            }
-                        }
-                    }
-                    if let Some(init) = &d.init {
-                        let span = init.span();
-                        let text = &ctx.source[span.start as usize..span.end as usize];
-                        if text.contains("\"SmartRouter\"")
-                            || text.contains("`SmartRouter`")
-                            || text.contains("'SmartRouter'")
-                        {
-                            router_names.insert(name.clone());
-                        }
-                        if text.contains("notFoundHandler")
-                            && text.contains("errorHandler")
-                            && text.contains("dispatch")
-                        {
-                            hono_base_names.insert(name.clone());
-                        }
-                        if let Expression::ClassExpression(cls) = unwrap_parens(init) {
-                            let super_name = cls.heritage.as_ref().and_then(|h| {
-                                if let Expression::Identifier(id) = unwrap_parens(&h.expression) {
-                                    Some(id.name.as_str().to_string())
-                                } else {
-                                    None
-                                }
-                            });
-                            class_infos.push((name, text.to_string(), super_name));
-                        }
-                    }
-                }
-            }
-            Statement::ClassDeclaration(cls) => {
-                if let Some(id) = &cls.id {
-                    let name = id.name.as_str().to_string();
-                    let span = cls.span;
-                    let text = &ctx.source[span.start as usize..span.end as usize];
-                    if text.contains("\"SmartRouter\"")
-                        || text.contains("`SmartRouter`")
-                        || text.contains("'SmartRouter'")
-                    {
-                        router_names.insert(name.clone());
-                    }
-                    if text.contains("notFoundHandler")
-                        && text.contains("errorHandler")
-                        && text.contains("dispatch")
-                    {
-                        hono_base_names.insert(name.clone());
-                    }
-                    let super_name = cls.heritage.as_ref().and_then(|h| {
-                        if let Expression::Identifier(id) = unwrap_parens(&h.expression) {
-                            Some(id.name.as_str().to_string())
-                        } else {
-                            None
-                        }
-                    });
-                    class_infos.push((name, text.to_string(), super_name));
-                }
-            }
-            _ => {}
-        }
+fn pick_safe_prefix(source: &str, base: &str) -> String {
+    if !source.contains(base) {
+        return base.to_string();
     }
-
-    // Any class instantiating `new <SmartRouter>` is a Hono / HonoBase class
-    for (name, text, _) in &class_infos {
-        for rn in &router_names {
-            let needle = format!("new {rn}");
-            if text.contains(&needle) {
-                hono_classes.insert(name.clone());
-                hono_base_names.insert(name.clone());
-            }
+    let mut n = 1;
+    loop {
+        let cand = format!("{base}{n}");
+        if !source.contains(&cand) {
+            return cand;
         }
+        n += 1;
     }
-    // Any class extending a HonoBase class is a Hono class
-    for (name, _, super_name) in &class_infos {
-        if let Some(sn) = super_name {
-            if hono_base_names.contains(sn) || hono_classes.contains(sn) {
-                hono_classes.insert(name.clone());
-            }
-        }
-    }
-
-    hono_classes
 }
 
 fn unwrap_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
@@ -207,19 +147,198 @@ fn unwrap_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
 
 fn get_static_string(expr: &Expression<'_>) -> Option<String> {
     match unwrap_parens(expr) {
-        Expression::StringLiteral(s) => s.value.as_str().map(ToString::to_string),
-        Expression::TemplateLiteral(t) if t.expressions.is_empty() => t
-            .quasis
-            .first()
-            .and_then(|q| q.value.cooked.as_ref())
-            .and_then(|c| c.as_str())
-            .map(ToString::to_string),
+        Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => {
+            t.quasis[0]
+                .value
+                .cooked
+                .as_ref()
+                .and_then(|c| c.as_str())
+                .map(str::to_string)
+        }
         _ => None,
     }
 }
 
-/// Unfold minified multi-declarator `var ..., Xr = new Io, ...` and comma-chained
-/// `kc.get(...), kc.post(...);` statements into individual statements.
+/// Detect bundled `Hono` / `HonoBase` class identifiers via Source Map provenance + AST fingerprinting.
+fn find_hono_classes(ctx: &AdapterContext<'_>) -> FxHashSet<String> {
+    let mut hono_classes = FxHashSet::default();
+    let mut hono_base_names = FxHashSet::default();
+    let mut router_names = FxHashSet::default();
+    let mut class_infos: Vec<(String, String, Option<String>)> = Vec::new();
+
+    for stmt in &ctx.program.body {
+        let s_span = stmt.span();
+        let pkg = ctx.provenance.map(|p| p.pkg_at(s_span.start as usize));
+        let mut inspect_class = |name: &str, text: &str, super_name: Option<String>| {
+            if text.contains("\"SmartRouter\"")
+                || text.contains("`SmartRouter`")
+                || text.contains("'SmartRouter'")
+            {
+                router_names.insert(name.to_string());
+            }
+            if (text.contains("notFoundHandler")
+                && text.contains("errorHandler")
+                && text.contains("dispatch"))
+                || (text.contains("this.router") && text.contains("basePath"))
+                || (pkg == Some("hono") && matches!(name, "HonoBase" | "Hono"))
+            {
+                hono_base_names.insert(name.to_string());
+                hono_classes.insert(name.to_string());
+            }
+            class_infos.push((name.to_string(), text.to_string(), super_name));
+        };
+
+        match stmt {
+            Statement::ClassDeclaration(cls) => {
+                if let Some(id) = &cls.id {
+                    let span = cls.span;
+                    let text = &ctx.source[span.start as usize..span.end as usize];
+                    let super_name = cls.heritage.as_ref().and_then(|h| {
+                        if let Expression::Identifier(sid) = unwrap_parens(&h.expression) {
+                            Some(sid.name.as_str().to_string())
+                        } else {
+                            None
+                        }
+                    });
+                    inspect_class(id.name.as_str(), text, super_name);
+                }
+            }
+            Statement::VariableDeclaration(decl) => {
+                for d in &decl.declarations {
+                    if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
+                        if let Expression::ClassExpression(cls) = unwrap_parens(init) {
+                            let span = cls.span;
+                            let text = &ctx.source[span.start as usize..span.end as usize];
+                            let super_name = cls.heritage.as_ref().and_then(|h| {
+                                if let Expression::Identifier(sid) = unwrap_parens(&h.expression) {
+                                    Some(sid.name.as_str().to_string())
+                                } else {
+                                    None
+                                }
+                            });
+                            inspect_class(id.name.as_str(), text, super_name);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (name, text, _) in &class_infos {
+        for rn in &router_names {
+            let needle = format!("new {rn}");
+            if text.contains(&needle) {
+                hono_classes.insert(name.clone());
+                hono_base_names.insert(name.clone());
+            }
+        }
+    }
+    for (name, _, super_name) in &class_infos {
+        if let Some(sn) = super_name {
+            if hono_base_names.contains(sn) || hono_classes.contains(sn) {
+                hono_classes.insert(name.clone());
+            }
+        }
+    }
+
+    hono_classes
+}
+
+/// Detect bundled `hono/validator` + `@hono/*-validator` (`zValidator`, `sValidator`, `vValidator`) functions.
+fn detect_hono_validators(ctx: &AdapterContext<'_>) -> (FxHashSet<String>, Vec<String>) {
+    let mut hono_validator_fns = FxHashSet::default();
+    let mut wrapper_fns = FxHashSet::default();
+    let mut pkgs = FxHashSet::default();
+
+    for stmt in &ctx.program.body {
+        let s_span = stmt.span();
+        let src = &ctx.source[s_span.start as usize..s_span.end as usize];
+        let pkg = ctx.provenance.map(|p| p.pkg_at(s_span.start as usize));
+
+        if src.contains(".addValidatedData(") && src.contains("instanceof Response") {
+            collect_stmt_decl_names(stmt, &mut hono_validator_fns);
+        }
+        if let Some(p) = pkg {
+            if matches!(
+                p,
+                "@hono/zod-validator" | "@hono/standard-validator" | "@hono/valibot-validator"
+            ) {
+                pkgs.insert(p.to_string());
+                collect_stmt_decl_names(stmt, &mut wrapper_fns);
+            }
+        }
+    }
+
+    if !hono_validator_fns.is_empty() {
+        for stmt in &ctx.program.body {
+            let mut rc = RefCollector::default();
+            rc.visit_statement(stmt);
+            if rc.refs.iter().any(|r| hono_validator_fns.contains(r)) {
+                collect_stmt_decl_names(stmt, &mut wrapper_fns);
+            }
+        }
+    }
+
+    wrapper_fns.insert("zValidator".to_string());
+    wrapper_fns.insert("sValidator".to_string());
+    wrapper_fns.insert("vValidator".to_string());
+
+    (wrapper_fns, pkgs.into_iter().collect())
+}
+
+fn collect_stmt_decl_names(stmt: &Statement<'_>, out: &mut FxHashSet<String>) {
+    match stmt {
+        Statement::VariableDeclaration(vd) => {
+            for d in &vd.declarations {
+                collect_binding_names(&d.id, out);
+            }
+        }
+        Statement::FunctionDeclaration(f) => {
+            if let Some(id) = &f.id {
+                out.insert(id.name.as_str().to_string());
+            }
+        }
+        Statement::ClassDeclaration(c) => {
+            if let Some(id) = &c.id {
+                out.insert(id.name.as_str().to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Default)]
+struct RefCollector {
+    refs: FxHashSet<String>,
+}
+
+impl<'a> Visit<'a> for RefCollector {
+    fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+        self.refs.insert(it.name.as_str().to_string());
+    }
+}
+
+fn is_new_hono_root<'a>(expr: &'a Expression<'a>, hono_classes: &FxHashSet<String>) -> bool {
+    let mut cur = unwrap_parens(expr);
+    while let Expression::CallExpression(call) = cur {
+        if let Some(me) = call.callee.as_member_expression() {
+            cur = unwrap_parens(me.object());
+        } else {
+            break;
+        }
+    }
+    if let Expression::NewExpression(ne) = cur {
+        if let Expression::Identifier(callee) = unwrap_parens(&ne.callee) {
+            return hono_classes.contains(callee.name.as_str());
+        }
+    }
+    false
+}
+
+/// Unfold minified multi-declarator `var ..., Xr = new Io, ...`, comma-chained
+/// `kc.get(...), kc.post(...);` statements, AND factory comma-returns `return s.get(...), s;`.
 fn compute_unfold_edits(ctx: &AdapterContext<'_>, hono_classes: &FxHashSet<String>) -> Vec<TextEdit> {
     let mut edits = Vec::new();
     let mut app_names = FxHashSet::default();
@@ -229,13 +348,9 @@ fn compute_unfold_edits(ctx: &AdapterContext<'_>, hono_classes: &FxHashSet<Strin
             let mut has_hono = false;
             for d in &decl.declarations {
                 if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
-                    if let Expression::NewExpression(ne) = unwrap_parens(init) {
-                        if let Expression::Identifier(callee) = unwrap_parens(&ne.callee) {
-                            if hono_classes.contains(callee.name.as_str()) {
-                                app_names.insert(id.name.as_str().to_string());
-                                has_hono = true;
-                            }
-                        }
+                    if is_new_hono_root(init, hono_classes) {
+                        app_names.insert(id.name.as_str().to_string());
+                        has_hono = true;
                     }
                 }
             }
@@ -261,46 +376,153 @@ fn compute_unfold_edits(ctx: &AdapterContext<'_>, hono_classes: &FxHashSet<Strin
                 ));
             }
         }
-    }
-
-    if app_names.is_empty() {
-        return edits;
-    }
-
-    for stmt in &ctx.program.body {
-        if let Statement::ExpressionStatement(es) = stmt {
-            if let Expression::SequenceExpression(seq) = unwrap_parens(&es.expression) {
-                let touches_app = seq.expressions.iter().any(|e| {
-                    let mut cur = unwrap_parens(e);
-                    while let Expression::CallExpression(call) = cur {
-                        if let Some(me) = call.callee.as_member_expression() {
-                            cur = unwrap_parens(me.object());
-                        } else {
-                            break;
+        // Unfold factory functions containing `var s = new Hono(), ...` or `return s.get(...), s;`
+        if let Statement::FunctionDeclaration(f) = stmt {
+            if let Some(body) = &f.body {
+                unfold_function_body(body, ctx.source, hono_classes, &mut edits);
+            }
+        }
+        if let Statement::VariableDeclaration(decl) = stmt {
+            for d in &decl.declarations {
+                if let Some(init) = &d.init {
+                    match unwrap_parens(init) {
+                        Expression::FunctionExpression(f) => {
+                            if let Some(body) = &f.body {
+                                unfold_function_body(body, ctx.source, hono_classes, &mut edits);
+                            }
                         }
+                        Expression::ArrowFunctionExpression(a) => {
+                            if let ArrowFunctionBody::FunctionBody(body) = &a.body {
+                                unfold_function_body(body, ctx.source, hono_classes, &mut edits);
+                            }
+                        }
+                        _ => {}
                     }
-                    matches!(cur, Expression::Identifier(id) if app_names.contains(id.name.as_str()))
-                });
-                if touches_app {
-                    let split: Vec<String> = seq
-                        .expressions
-                        .iter()
-                        .map(|e| {
-                            let s = e.span();
-                            format!("{};", &ctx.source[s.start as usize..s.end as usize])
-                        })
-                        .collect();
-                    edits.push(TextEdit::new(
-                        es.span.start as usize,
-                        es.span.end as usize,
-                        split.join("\n"),
-                    ));
                 }
             }
         }
     }
 
-    edits
+    if !app_names.is_empty() {
+        for stmt in &ctx.program.body {
+            if let Statement::ExpressionStatement(es) = stmt {
+                if let Expression::SequenceExpression(seq) = unwrap_parens(&es.expression) {
+                    let touches_app = seq.expressions.iter().any(|e| {
+                        let mut cur = unwrap_parens(e);
+                        while let Expression::CallExpression(call) = cur {
+                            if let Some(me) = call.callee.as_member_expression() {
+                                cur = unwrap_parens(me.object());
+                            } else {
+                                break;
+                            }
+                        }
+                        matches!(cur, Expression::Identifier(id) if app_names.contains(id.name.as_str()))
+                    });
+                    if touches_app {
+                        let split: Vec<String> = seq
+                            .expressions
+                            .iter()
+                            .map(|e| {
+                                let s = e.span();
+                                format!("{};", &ctx.source[s.start as usize..s.end as usize])
+                            })
+                            .collect();
+                        edits.push(TextEdit::new(
+                            es.span.start as usize,
+                            es.span.end as usize,
+                            split.join("\n"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Deduplicate/filter overlapping edits
+    edits.sort_by_key(|e| (e.start, std::cmp::Reverse(e.end)));
+    let mut out: Vec<TextEdit> = Vec::with_capacity(edits.len());
+    let mut last_end = 0usize;
+    for e in edits {
+        if e.start >= last_end {
+            last_end = e.end;
+            out.push(e);
+        }
+    }
+    out
+}
+
+fn unfold_function_body(
+    body: &FunctionBody<'_>,
+    source: &str,
+    hono_classes: &FxHashSet<String>,
+    edits: &mut Vec<TextEdit>,
+) {
+    let mut local_apps = FxHashSet::default();
+    for stmt in &body.statements {
+        if let Statement::VariableDeclaration(decl) = stmt {
+            let mut has_hono = false;
+            for d in &decl.declarations {
+                if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
+                    if is_new_hono_root(init, hono_classes) {
+                        local_apps.insert(id.name.as_str().to_string());
+                        has_hono = true;
+                    }
+                }
+            }
+            if has_hono && decl.declarations.len() > 1 {
+                let kw = match decl.kind {
+                    VariableDeclarationKind::Const => "const",
+                    VariableDeclarationKind::Let => "let",
+                    VariableDeclarationKind::Var => "var",
+                    _ => "var",
+                };
+                let split: Vec<String> = decl
+                    .declarations
+                    .iter()
+                    .map(|d| {
+                        let s = d.span();
+                        format!("{kw} {};", &source[s.start as usize..s.end as usize])
+                    })
+                    .collect();
+                edits.push(TextEdit::new(
+                    decl.span.start as usize,
+                    decl.span.end as usize,
+                    split.join("\n"),
+                ));
+            }
+        }
+    }
+    if local_apps.is_empty() {
+        return;
+    }
+    for stmt in &body.statements {
+        if let Statement::ReturnStatement(ret) = stmt {
+            if let Some(arg) = &ret.argument {
+                if let Expression::SequenceExpression(seq) = unwrap_parens(arg) {
+                    if seq.expressions.len() >= 2 {
+                        let last = seq.expressions.last().unwrap();
+                        if matches!(unwrap_parens(last), Expression::Identifier(id) if local_apps.contains(id.name.as_str()))
+                        {
+                            let mut parts: Vec<String> = seq.expressions[..seq.expressions.len() - 1]
+                                .iter()
+                                .map(|e| {
+                                    let s = e.span();
+                                    format!("{};", &source[s.start as usize..s.end as usize])
+                                })
+                                .collect();
+                            let ls = last.span();
+                            parts.push(format!("return {};", &source[ls.start as usize..ls.end as usize]));
+                            edits.push(TextEdit::new(
+                                ret.span.start as usize,
+                                ret.span.end as usize,
+                                parts.join("\n"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct AnalyzedHonoApp {
@@ -311,39 +533,832 @@ struct AnalyzedHonoApp {
     used_runtime: BTreeSet<&'static str>,
 }
 
+struct MountedOnlyApp {
+    init_start: usize,
+    init_end: usize,
+    reg_spans: Vec<(usize, usize)>,
+}
+
+struct HonoAnalysisResult {
+    apps: Vec<AnalyzedHonoApp>,
+    mounted_only_apps: Vec<MountedOnlyApp>,
+}
+
+#[derive(Clone)]
+struct FactorySubAppIr {
+    routes: Vec<RouteEntryIr>,
+    on_error_handler: Option<String>,
+    used_runtime: BTreeSet<&'static str>,
+}
+
+/// Extract `strict: false` from `new Hono({ strict: false })`.
+fn extract_strict_option(ne: &oxc_ast::ast::NewExpression<'_>) -> Option<bool> {
+    if ne.arguments.is_empty() {
+        return Some(true);
+    }
+    if ne.arguments.len() != 1 {
+        return None;
+    }
+    let Some(Expression::ObjectExpression(obj)) = ne.arguments[0].as_expression().map(unwrap_parens)
+    else {
+        return None;
+    };
+    let mut strict = true;
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+            return None;
+        };
+        let key_name = match &p.key {
+            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+            PropertyKey::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+            _ => return None,
+        };
+        if key_name == "strict" {
+            if let Expression::BooleanLiteral(b) = unwrap_parens(&p.value) {
+                strict = b.value;
+            } else {
+                return None;
+            }
+        } else {
+            // Unknown Hono constructor option (e.g. custom router) -> bail soundly
+            return None;
+        }
+    }
+    Some(strict)
+}
+
+/// Try to parse a `zValidator("json", schema, hook?)` / `sValidator` / `vValidator` call expression.
+fn try_parse_validator(
+    expr: &Expression<'_>,
+    source: &str,
+    hono_wrapper_fns: &FxHashSet<String>,
+) -> Option<ValidatorSpecIr> {
+    let Expression::CallExpression(call) = unwrap_parens(expr) else {
+        return None;
+    };
+    let Expression::Identifier(callee) = unwrap_parens(&call.callee) else {
+        return None;
+    };
+    if !hono_wrapper_fns.contains(callee.name.as_str()) {
+        return None;
+    }
+    if call.arguments.len() < 2 || call.arguments.len() > 3 {
+        return None;
+    }
+    let target = get_static_string(call.arguments[0].as_expression()?)?;
+    if !matches!(
+        target.as_str(),
+        "json" | "query" | "param" | "header" | "cookie" | "form"
+    ) {
+        return None;
+    }
+    let schema_span = call.arguments[1].as_expression()?.span();
+    let schema_expr = source[schema_span.start as usize..schema_span.end as usize].to_string();
+    let hook_expr = if call.arguments.len() == 3 {
+        let hs = call.arguments[2].as_expression()?.span();
+        Some(source[hs.start as usize..hs.end as usize].to_string())
+    } else {
+        None
+    };
+    Some(ValidatorSpecIr {
+        target,
+        schema_expr,
+        hook_expr,
+    })
+}
+
+fn compile_handler_arg(
+    expr: &Expression<'_>,
+    source: &str,
+    rt: &HonoRuntimeRefs,
+    hono_wrapper_fns: &FxHashSet<String>,
+    used_runtime: &mut BTreeSet<&'static str>,
+    allow_scalarize: bool,
+) -> CompiledHandlerIr {
+    if let Some(val) = try_parse_validator(expr, source, hono_wrapper_fns) {
+        let s = expr.span();
+        return CompiledHandlerIr {
+            raw_fn_source: source[s.start as usize..s.end as usize].to_string(),
+            scalar_body_js: None,
+            scalar_is_async: false,
+            scalar_uses_query: false,
+            needs_full_ctx: true,
+            validator: Some(val),
+        };
+    }
+    if allow_scalarize {
+        if let Some(scalar) = scalarize_handler(expr, source, rt, used_runtime) {
+            return scalar;
+        }
+    }
+    let s = expr.span();
+    CompiledHandlerIr {
+        raw_fn_source: source[s.start as usize..s.end as usize].to_string(),
+        scalar_body_js: None,
+        scalar_is_async: false,
+        scalar_uses_query: false,
+        needs_full_ctx: true,
+        validator: None,
+    }
+}
+
+/// Apply a sequence of chained calls (`app.get(...).post(...).route(...)`) to an app's route list.
+#[allow(clippy::too_many_arguments)]
+fn apply_hono_calls(
+    calls: &[&CallExpression<'_>],
+    source: &str,
+    rt: &HonoRuntimeRefs,
+    hono_wrapper_fns: &FxHashSet<String>,
+    base_prefix: &str,
+    routes: &mut Vec<RouteEntryIr>,
+    on_error: &mut Option<String>,
+    not_found: &mut Option<String>,
+    used_runtime: &mut BTreeSet<&'static str>,
+    known_sub_apps: &FxHashMap<String, (Vec<RouteEntryIr>, Option<String>, BTreeSet<&'static str>)>,
+    factory_sub_apps: &FxHashMap<String, FactorySubAppIr>,
+    mounted_sub_names: &mut FxHashSet<String>,
+) -> bool {
+    let mut cur_prefix = base_prefix.to_string();
+
+    for call in calls {
+        let Some(method_name) = call
+            .callee
+            .as_member_expression()
+            .and_then(MemberExpression::static_property_name)
+            .and_then(|s| s.as_str())
+        else {
+            return false;
+        };
+
+        if method_name == "basePath" {
+            if call.arguments.len() != 1 {
+                return false;
+            }
+            let Some(p) = call.arguments[0].as_expression().and_then(get_static_string) else {
+                return false;
+            };
+            cur_prefix = join_hono_paths(&cur_prefix, &p);
+            continue;
+        }
+
+        if method_name == "onError" {
+            if call.arguments.len() != 1 {
+                return false;
+            }
+            let Some(e) = call.arguments[0].as_expression() else {
+                return false;
+            };
+            let s = e.span();
+            *on_error = Some(source[s.start as usize..s.end as usize].to_string());
+            continue;
+        }
+
+        if method_name == "notFound" {
+            if call.arguments.len() != 1 {
+                return false;
+            }
+            let Some(e) = call.arguments[0].as_expression() else {
+                return false;
+            };
+            let s = e.span();
+            *not_found = Some(source[s.start as usize..s.end as usize].to_string());
+            continue;
+        }
+
+        if method_name == "use" {
+            if call.arguments.is_empty() {
+                return false;
+            }
+            let (raw_path, start_idx) = if let Some(p) = call.arguments[0]
+                .as_expression()
+                .and_then(get_static_string)
+            {
+                (p, 1)
+            } else {
+                ("*".to_string(), 0)
+            };
+            if start_idx >= call.arguments.len() {
+                return false;
+            }
+            let full_path = if raw_path == "*" || raw_path == "/*" {
+                if cur_prefix.is_empty() || cur_prefix == "/" {
+                    "*".to_string()
+                } else {
+                    join_hono_paths(&cur_prefix, "*")
+                }
+            } else {
+                join_hono_paths(&cur_prefix, &raw_path)
+            };
+            let mut handlers = Vec::new();
+            for arg in &call.arguments[start_idx..] {
+                let Some(e) = arg.as_expression() else {
+                    return false;
+                };
+                handlers.push(compile_handler_arg(
+                    e,
+                    source,
+                    rt,
+                    hono_wrapper_fns,
+                    used_runtime,
+                    false,
+                ));
+            }
+            routes.push(RouteEntryIr {
+                method: HttpMethod::All,
+                path: parse_hono_path(&full_path),
+                handlers,
+                is_middleware: true,
+                sub_on_error: None,
+            });
+            continue;
+        }
+
+        if method_name == "route" {
+            if call.arguments.len() != 2 {
+                return false;
+            }
+            let Some(sub_prefix) = call.arguments[0]
+                .as_expression()
+                .and_then(get_static_string)
+            else {
+                return false;
+            };
+            let Some(sub_arg) = call.arguments[1].as_expression() else {
+                return false;
+            };
+            let joined_prefix = join_hono_paths(&cur_prefix, &sub_prefix);
+
+            // Case 1: `app.route("/prefix", subVar)`
+            if let Expression::Identifier(sub_id) = unwrap_parens(sub_arg) {
+                let sname = sub_id.name.as_str();
+                if let Some((sub_routes, sub_err, sub_rt)) = known_sub_apps.get(sname) {
+                    mounted_sub_names.insert(sname.to_string());
+                    used_runtime.extend(sub_rt.iter().copied());
+                    for r in sub_routes {
+                        let mut cloned = r.clone();
+                        let np = if cloned.path.raw == "*" || cloned.path.raw == "/*" {
+                            if joined_prefix == "/" {
+                                "*".to_string()
+                            } else {
+                                join_hono_paths(&joined_prefix, "*")
+                            }
+                        } else {
+                            join_hono_paths(&joined_prefix, &cloned.path.raw)
+                        };
+                        cloned.path = parse_hono_path(&np);
+                        if cloned.sub_on_error.is_none() {
+                            cloned.sub_on_error = sub_err.clone();
+                        }
+                        routes.push(cloned);
+                    }
+                    continue;
+                }
+            }
+
+            // Case 2: `app.route("/prefix", createSub())` (zero-arg factory call!)
+            if let Expression::CallExpression(fc) = unwrap_parens(sub_arg) {
+                if fc.arguments.is_empty() {
+                    if let Expression::Identifier(fid) = unwrap_parens(&fc.callee) {
+                        if let Some(fac) = factory_sub_apps.get(fid.name.as_str()) {
+                            used_runtime.extend(fac.used_runtime.iter().copied());
+                            for r in &fac.routes {
+                                let mut cloned = r.clone();
+                                let np = if cloned.path.raw == "*" || cloned.path.raw == "/*" {
+                                    if joined_prefix == "/" {
+                                        "*".to_string()
+                                    } else {
+                                        join_hono_paths(&joined_prefix, "*")
+                                    }
+                                } else {
+                                    join_hono_paths(&joined_prefix, &cloned.path.raw)
+                                };
+                                cloned.path = parse_hono_path(&np);
+                                if cloned.sub_on_error.is_none() {
+                                    cloned.sub_on_error = fac.on_error_handler.clone();
+                                }
+                                routes.push(cloned);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        if method_name == "on" {
+            if call.arguments.len() < 3 {
+                return false;
+            }
+            let Some(m_arg) = call.arguments[0].as_expression() else {
+                return false;
+            };
+            let mut methods = Vec::new();
+            if let Some(ms) = get_static_string(m_arg) {
+                let Some(hm) = HttpMethod::from_hono_method(&ms) else {
+                    return false;
+                };
+                methods.push(hm);
+            } else if let Expression::ArrayExpression(arr) = unwrap_parens(m_arg) {
+                for el in &arr.elements {
+                    let Some(ms) = el.as_expression().and_then(get_static_string) else {
+                        return false;
+                    };
+                    let Some(hm) = HttpMethod::from_hono_method(&ms) else {
+                        return false;
+                    };
+                    methods.push(hm);
+                }
+            } else {
+                return false;
+            }
+            let Some(raw_path) = call.arguments[1].as_expression().and_then(get_static_string)
+            else {
+                return false;
+            };
+            let full_path = join_hono_paths(&cur_prefix, &raw_path);
+            let mut handlers = Vec::new();
+            for arg in &call.arguments[2..] {
+                let Some(e) = arg.as_expression() else {
+                    return false;
+                };
+                handlers.push(compile_handler_arg(
+                    e,
+                    source,
+                    rt,
+                    hono_wrapper_fns,
+                    used_runtime,
+                    false,
+                ));
+            }
+            for hm in methods {
+                routes.push(RouteEntryIr {
+                    method: hm,
+                    path: parse_hono_path(&full_path),
+                    handlers: handlers.clone(),
+                    is_middleware: false,
+                    sub_on_error: None,
+                });
+            }
+            continue;
+        }
+
+        // Standard HTTP methods: get/post/put/delete/patch/options/all
+        let Some(http_method) = HttpMethod::from_hono_method(method_name) else {
+            return false;
+        };
+        if call.arguments.len() < 2 {
+            return false;
+        }
+        let Some(raw_path) = call.arguments[0].as_expression().and_then(get_static_string) else {
+            return false;
+        };
+        let full_path = join_hono_paths(&cur_prefix, &raw_path);
+        let single_handler = call.arguments.len() == 2;
+        let mut handlers = Vec::new();
+        for arg in &call.arguments[1..] {
+            let Some(e) = arg.as_expression() else {
+                return false;
+            };
+            handlers.push(compile_handler_arg(
+                e,
+                source,
+                rt,
+                hono_wrapper_fns,
+                used_runtime,
+                single_handler,
+            ));
+        }
+        routes.push(RouteEntryIr {
+            method: http_method,
+            path: parse_hono_path(&full_path),
+            handlers,
+            is_middleware: false,
+            sub_on_error: None,
+        });
+    }
+    true
+}
+
+/// Unwind a chained expression `new Hono(...).get(...).post(...)` into `(NewExpression, calls_in_order)`.
+fn unwind_new_hono_chain<'a>(
+    expr: &'a Expression<'a>,
+    hono_classes: &FxHashSet<String>,
+) -> Option<(&'a oxc_ast::ast::NewExpression<'a>, Vec<&'a CallExpression<'a>>)> {
+    let mut calls: Vec<&'a CallExpression<'a>> = Vec::new();
+    let mut cur = unwrap_parens(expr);
+    while let Expression::CallExpression(call) = cur {
+        if let Some(me) = call.callee.as_member_expression() {
+            calls.push(call.as_ref());
+            cur = unwrap_parens(me.object());
+        } else {
+            return None;
+        }
+    }
+    let Expression::NewExpression(ne) = cur else {
+        return None;
+    };
+    let Expression::Identifier(callee) = unwrap_parens(&ne.callee) else {
+        return None;
+    };
+    if !hono_classes.contains(callee.name.as_str()) {
+        return None;
+    }
+    calls.reverse();
+    Some((ne, calls))
+}
+
+/// Pass 0: Bottom-up fixpoint extraction of zero-arg factory sub-routers:
+/// - `function createSub() { const s = new Hono(); s.get(...); return s; }`
+/// - `function createSub() { return new Hono().get(...); }`
+/// - `const createSub = () => new Hono().get(...);`
+fn extract_factory_sub_apps(
+    ctx: &AdapterContext<'_>,
+    hono_classes: &FxHashSet<String>,
+    hono_wrapper_fns: &FxHashSet<String>,
+    rt: &HonoRuntimeRefs,
+) -> FxHashMap<String, FactorySubAppIr> {
+    let mut factories: FxHashMap<String, FactorySubAppIr> = FxHashMap::default();
+    let empty_subs = FxHashMap::default();
+
+    for _round in 0..4 {
+        let prev_len = factories.len();
+        for stmt in &ctx.program.body {
+            let (fname, params_empty, body_opt, expr_opt): (
+                Option<&str>,
+                bool,
+                Option<&FunctionBody<'_>>,
+                Option<&Expression<'_>>,
+            ) = match stmt {
+                Statement::FunctionDeclaration(f) => (
+                    f.id.as_ref().map(|i| i.name.as_str()),
+                    f.params.items.is_empty() && f.params.rest.is_none(),
+                    f.body.as_deref(),
+                    None,
+                ),
+                Statement::VariableDeclaration(vd) if vd.declarations.len() == 1 => {
+                    let d = &vd.declarations[0];
+                    if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
+                        match unwrap_parens(init) {
+                            Expression::FunctionExpression(f) => (
+                                Some(id.name.as_str()),
+                                f.params.items.is_empty() && f.params.rest.is_none(),
+                                f.body.as_deref(),
+                                None,
+                            ),
+                            Expression::ArrowFunctionExpression(a) => match &a.body {
+                                ArrowFunctionBody::FunctionBody(fb) => (
+                                    Some(id.name.as_str()),
+                                    a.params.items.is_empty() && a.params.rest.is_none(),
+                                    Some(fb.as_ref()),
+                                    None,
+                                ),
+                                other => (
+                                    Some(id.name.as_str()),
+                                    a.params.items.is_empty() && a.params.rest.is_none(),
+                                    None,
+                                    other.as_expression(),
+                                ),
+                            },
+                            _ => (None, false, None, None),
+                        }
+                    } else {
+                        (None, false, None, None)
+                    }
+                }
+                _ => (None, false, None, None),
+            };
+
+            let Some(name) = fname else { continue };
+            if !params_empty || factories.contains_key(name) {
+                continue;
+            }
+
+            let mut routes = Vec::new();
+            let mut on_error = None;
+            let mut not_found = None;
+            let mut used_rt = BTreeSet::new();
+            let mut mounted = FxHashSet::default();
+
+            // Expression-body arrow: `() => new Hono().get(...)`
+            if let Some(expr) = expr_opt {
+                if let Some((ne, calls)) = unwind_new_hono_chain(expr, hono_classes) {
+                    if extract_strict_option(ne).is_some()
+                        && apply_hono_calls(
+                            &calls,
+                            ctx.source,
+                            rt,
+                            hono_wrapper_fns,
+                            "",
+                            &mut routes,
+                            &mut on_error,
+                            &mut not_found,
+                            &mut used_rt,
+                            &empty_subs,
+                            &factories,
+                            &mut mounted,
+                        )
+                        && not_found.is_none()
+                    {
+                        factories.insert(
+                            name.to_string(),
+                            FactorySubAppIr {
+                                routes,
+                                on_error_handler: on_error,
+                                used_runtime: used_rt,
+                            },
+                        );
+                    }
+                }
+                continue;
+            }
+
+            let Some(fb) = body_opt else { continue };
+            if fb.statements.is_empty() {
+                continue;
+            }
+
+            // Single-statement `return new Hono().get(...)`
+            if fb.statements.len() == 1 {
+                if let Statement::ReturnStatement(ret) = &fb.statements[0] {
+                    if let Some(arg) = &ret.argument {
+                        if let Some((ne, calls)) = unwind_new_hono_chain(arg, hono_classes) {
+                            if extract_strict_option(ne).is_some()
+                                && apply_hono_calls(
+                                    &calls,
+                                    ctx.source,
+                                    rt,
+                                    hono_wrapper_fns,
+                                    "",
+                                    &mut routes,
+                                    &mut on_error,
+                                    &mut not_found,
+                                    &mut used_rt,
+                                    &empty_subs,
+                                    &factories,
+                                    &mut mounted,
+                                )
+                                && not_found.is_none()
+                            {
+                                factories.insert(
+                                    name.to_string(),
+                                    FactorySubAppIr {
+                                        routes,
+                                        on_error_handler: on_error,
+                                        used_runtime: used_rt,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Multi-statement `const s = new Hono(); s.get(...); return s;`
+            let Statement::VariableDeclaration(first_vd) = &fb.statements[0] else {
+                continue;
+            };
+            if first_vd.declarations.len() != 1 {
+                continue;
+            }
+            let fd = &first_vd.declarations[0];
+            let (BindingPattern::BindingIdentifier(local_id), Some(init)) = (&fd.id, &fd.init)
+            else {
+                continue;
+            };
+            let Some((ne, init_calls)) = unwind_new_hono_chain(init, hono_classes) else {
+                continue;
+            };
+            if extract_strict_option(ne).is_none() {
+                continue;
+            }
+            let local_name = local_id.name.as_str();
+            let Statement::ReturnStatement(last_ret) = fb.statements.last().unwrap() else {
+                continue;
+            };
+            let Some(ret_arg) = &last_ret.argument else {
+                continue;
+            };
+            if !matches!(unwrap_parens(ret_arg), Expression::Identifier(rid) if rid.name.as_str() == local_name)
+            {
+                continue;
+            }
+
+            let mut ok = apply_hono_calls(
+                &init_calls,
+                ctx.source,
+                rt,
+                hono_wrapper_fns,
+                "",
+                &mut routes,
+                &mut on_error,
+                &mut not_found,
+                &mut used_rt,
+                &empty_subs,
+                &factories,
+                &mut mounted,
+            );
+            if ok {
+                for mid in &fb.statements[1..fb.statements.len() - 1] {
+                    let Statement::ExpressionStatement(es) = mid else {
+                        ok = false;
+                        break;
+                    };
+                    let mut calls: Vec<&CallExpression<'_>> = Vec::new();
+                    let mut cur = unwrap_parens(&es.expression);
+                    while let Expression::CallExpression(c) = cur {
+                        if let Some(me) = c.callee.as_member_expression() {
+                            calls.push(c.as_ref());
+                            cur = unwrap_parens(me.object());
+                        } else {
+                            break;
+                        }
+                    }
+                    if !matches!(cur, Expression::Identifier(id) if id.name.as_str() == local_name)
+                        || calls.is_empty()
+                    {
+                        ok = false;
+                        break;
+                    }
+                    calls.reverse();
+                    if !apply_hono_calls(
+                        &calls,
+                        ctx.source,
+                        rt,
+                        hono_wrapper_fns,
+                        "",
+                        &mut routes,
+                        &mut on_error,
+                        &mut not_found,
+                        &mut used_rt,
+                        &empty_subs,
+                        &factories,
+                        &mut mounted,
+                    ) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && not_found.is_none() {
+                factories.insert(
+                    name.to_string(),
+                    FactorySubAppIr {
+                        routes,
+                        on_error_handler: on_error,
+                        used_runtime: used_rt,
+                    },
+                );
+            }
+        }
+        if factories.len() == prev_len {
+            break;
+        }
+    }
+
+    factories
+}
+
+/// Detect top-level functions whose parameter is only accessed via `.fetch` (or `new Proxy(param, ...)`).
+fn collect_fetch_only_wrappers(program: &oxc_ast::ast::Program<'_>) -> FxHashSet<String> {
+    let mut wrappers = FxHashSet::default();
+    wrappers.insert("withSentry".to_string());
+    wrappers.insert("instrument".to_string());
+
+    for stmt in &program.body {
+        if let Statement::FunctionDeclaration(f) = stmt {
+            if let (Some(id), Some(body)) = (&f.id, &f.body) {
+                if f.params.items.len() <= 2 && body_uses_param_fetch_only(f, body) {
+                    wrappers.insert(id.name.as_str().to_string());
+                }
+            }
+        }
+    }
+    wrappers
+}
+
+fn body_uses_param_fetch_only(f: &oxc_ast::ast::Function<'_>, body: &FunctionBody<'_>) -> bool {
+    for p in &f.params.items {
+        if let BindingPattern::BindingIdentifier(pid) = &p.pattern {
+            let pname = pid.name.as_str();
+            let mut v = ParamFetchOnlyVisitor {
+                param: pname,
+                saw_fetch_or_proxy: false,
+                escaped: false,
+            };
+            v.visit_function_body(body);
+            if v.saw_fetch_or_proxy && !v.escaped {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct ParamFetchOnlyVisitor<'a> {
+    param: &'a str,
+    saw_fetch_or_proxy: bool,
+    escaped: bool,
+}
+
+impl<'a> Visit<'a> for ParamFetchOnlyVisitor<'_> {
+    fn visit_static_member_expression(&mut self, me: &oxc_ast::ast::StaticMemberExpression<'a>) {
+        if let Expression::Identifier(id) = unwrap_parens(&me.object) {
+            if id.name.as_str() == self.param {
+                if matches!(me.property.name.as_str(), "fetch" | "request") {
+                    self.saw_fetch_or_proxy = true;
+                    return;
+                } else {
+                    self.escaped = true;
+                    return;
+                }
+            }
+        }
+        walk::walk_static_member_expression(self, me);
+    }
+
+    fn visit_new_expression(&mut self, ne: &oxc_ast::ast::NewExpression<'a>) {
+        if let Expression::Identifier(cid) = unwrap_parens(&ne.callee) {
+            if cid.name.as_str() == "Proxy" {
+                if let Some(a0) = ne.arguments.first().and_then(|a| a.as_expression()) {
+                    if matches!(unwrap_parens(a0), Expression::Identifier(id) if id.name.as_str() == self.param)
+                    {
+                        self.saw_fetch_or_proxy = true;
+                        for arg in ne.arguments.iter().skip(1) {
+                            self.visit_argument(arg);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        walk::walk_new_expression(self, ne);
+    }
+
+    fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
+        if id.name.as_str() == self.param {
+            self.escaped = true;
+        }
+    }
+}
+
 fn analyze_hono_apps(
     ctx: &AdapterContext<'_>,
     hono_classes: &FxHashSet<String>,
-) -> Vec<AnalyzedHonoApp> {
+    hono_wrapper_fns: &FxHashSet<String>,
+) -> HonoAnalysisResult {
     let prefix = pick_safe_prefix(ctx.source, "__ak_rh");
     let rt = HonoRuntimeRefs::with_prefix(&prefix);
+
+    // Pass 0: Factory sub-routers
+    let factory_sub_apps = extract_factory_sub_apps(ctx, hono_classes, hono_wrapper_fns, &rt);
+    let fetch_wrappers = collect_fetch_only_wrappers(ctx.program);
 
     struct AppState {
         var_name: String,
         decl_stmt_idx: usize,
         init_start: usize,
         init_end: usize,
+        strict_trailing_slash: bool,
         routes: Vec<RouteEntryIr>,
+        on_error_handler: Option<String>,
+        not_found_handler: Option<String>,
         reg_spans: Vec<(usize, usize)>,
         reg_stmt_indices: FxHashSet<usize>,
         used_runtime: BTreeSet<&'static str>,
         unsupported: bool,
+        is_factory_alias: bool,
     }
 
     let mut apps: FxHashMap<String, AppState> = FxHashMap::default();
     let mut order: Vec<String> = Vec::new();
+    let mut mounted_sub_names: FxHashSet<String> = FxHashSet::default();
+    let mut export_default_aliases: FxHashSet<String> = FxHashSet::default();
 
-    // Pass 1: Collect top-level `const/let/var app = new <HonoClass>()` and route registrations
+    // Detect `export { entry_default as default }` alias variables
+    for stmt in &ctx.program.body {
+        if let Statement::ExportNamedDeclaration(exp) = stmt {
+            for spec in &exp.specifiers {
+                if spec.exported.name().as_str() == "default" {
+                    export_default_aliases.insert(spec.local.name().as_str().to_string());
+                }
+            }
+        }
+    }
+
+    // Pass 1: Collect top-level Hono apps (`new Hono(...)`, chained `new Hono().get(...)`, or `const sub = createSub()`)
     for (stmt_idx, stmt) in ctx.program.body.iter().enumerate() {
         if let Statement::VariableDeclaration(decl) = stmt {
             if decl.declarations.len() == 1 {
                 let d = &decl.declarations[0];
                 if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
-                    if let Expression::NewExpression(ne) = unwrap_parens(init) {
-                        if ne.arguments.is_empty() {
-                            if let Expression::Identifier(callee) = unwrap_parens(&ne.callee) {
-                                if hono_classes.contains(callee.name.as_str()) {
-                                    let var_name = id.name.as_str().to_string();
+                    let var_name = id.name.as_str().to_string();
+                    // Check `const sub = createSub()` (factory alias for multi-mount!)
+                    if let Expression::CallExpression(fc) = unwrap_parens(init) {
+                        if fc.arguments.is_empty() {
+                            if let Expression::Identifier(fid) = unwrap_parens(&fc.callee) {
+                                if let Some(fac) = factory_sub_apps.get(fid.name.as_str()) {
                                     let span = init.span();
                                     order.push(var_name.clone());
                                     apps.insert(
@@ -353,11 +1368,15 @@ fn analyze_hono_apps(
                                             decl_stmt_idx: stmt_idx,
                                             init_start: span.start as usize,
                                             init_end: span.end as usize,
-                                            routes: Vec::new(),
+                                            strict_trailing_slash: true,
+                                            routes: fac.routes.clone(),
+                                            on_error_handler: fac.on_error_handler.clone(),
+                                            not_found_handler: None,
                                             reg_spans: Vec::new(),
                                             reg_stmt_indices: FxHashSet::default(),
-                                            used_runtime: BTreeSet::new(),
+                                            used_runtime: fac.used_runtime.clone(),
                                             unsupported: false,
+                                            is_factory_alias: true,
                                         },
                                     );
                                     continue;
@@ -365,12 +1384,77 @@ fn analyze_hono_apps(
                             }
                         }
                     }
+
+                    // Check `const app = new Hono(...)` or `const app = new Hono().get(...)`
+                    if let Some((ne, init_calls)) = unwind_new_hono_chain(init, hono_classes) {
+                        if let Some(strict) = extract_strict_option(ne) {
+                            let span = init.span();
+                            let mut routes = Vec::new();
+                            let mut on_error = None;
+                            let mut not_found = None;
+                            let mut used_rt = BTreeSet::new();
+                            let sub_snapshot: FxHashMap<
+                                String,
+                                (Vec<RouteEntryIr>, Option<String>, BTreeSet<&'static str>),
+                            > = apps
+                                .iter()
+                                .filter(|(_, a)| !a.unsupported)
+                                .map(|(k, a)| {
+                                    (
+                                        k.clone(),
+                                        (
+                                            a.routes.clone(),
+                                            a.on_error_handler.clone(),
+                                            a.used_runtime.clone(),
+                                        ),
+                                    )
+                                })
+                                .collect();
+                            let ok = if init_calls.is_empty() {
+                                true
+                            } else {
+                                apply_hono_calls(
+                                    &init_calls,
+                                    ctx.source,
+                                    &rt,
+                                    hono_wrapper_fns,
+                                    "",
+                                    &mut routes,
+                                    &mut on_error,
+                                    &mut not_found,
+                                    &mut used_rt,
+                                    &sub_snapshot,
+                                    &factory_sub_apps,
+                                    &mut mounted_sub_names,
+                                )
+                            };
+                            order.push(var_name.clone());
+                            apps.insert(
+                                var_name.clone(),
+                                AppState {
+                                    var_name,
+                                    decl_stmt_idx: stmt_idx,
+                                    init_start: span.start as usize,
+                                    init_end: span.end as usize,
+                                    strict_trailing_slash: strict,
+                                    routes,
+                                    on_error_handler: on_error,
+                                    not_found_handler: not_found,
+                                    reg_spans: Vec::new(),
+                                    reg_stmt_indices: FxHashSet::default(),
+                                    used_runtime: used_rt,
+                                    unsupported: !ok,
+                                    is_factory_alias: false,
+                                },
+                            );
+                            continue;
+                        }
+                    }
                 }
             }
         }
 
         if let Statement::ExpressionStatement(es) = stmt {
-            // Unwind chained `app.get(...).post(...)`
             let mut calls: Vec<&CallExpression<'_>> = Vec::new();
             let mut cur = unwrap_parens(&es.expression);
             while let Expression::CallExpression(call) = cur {
@@ -383,61 +1467,48 @@ fn analyze_hono_apps(
             }
             if !calls.is_empty() {
                 if let Expression::Identifier(root_id) = cur {
-                    if let Some(app) = apps.get_mut(root_id.name.as_str()) {
-                        if app.unsupported {
-                            continue;
-                        }
-                        calls.reverse();
-                        for call in calls {
-                            let Some(method_name) = call
-                                .callee
-                                .as_member_expression()
-                                .and_then(MemberExpression::static_property_name)
-                                .and_then(|s| s.as_str())
-                            else {
-                                app.unsupported = true;
-                                break;
-                            };
-                            let Some(http_method) = HttpMethod::from_hono_method(method_name) else {
-                                app.unsupported = true;
-                                break;
-                            };
-                            if call.arguments.len() != 2 {
-                                app.unsupported = true;
-                                break;
-                            }
-                            let Some(path_expr) = call.arguments[0].as_expression() else {
-                                app.unsupported = true;
-                                break;
-                            };
-                            let Some(path_str) = get_static_string(path_expr) else {
-                                app.unsupported = true;
-                                break;
-                            };
-                            let Some(handler_expr) = call.arguments[1].as_expression() else {
-                                app.unsupported = true;
-                                break;
-                            };
-
-                            let parsed_path = parse_hono_path(&path_str);
-                            let Some(handler_ir) = scalarize_handler(
-                                handler_expr,
+                    let root_name = root_id.name.as_str();
+                    if apps.contains_key(root_name) {
+                        let sub_snapshot: FxHashMap<
+                            String,
+                            (Vec<RouteEntryIr>, Option<String>, BTreeSet<&'static str>),
+                        > = apps
+                            .iter()
+                            .filter(|(k, a)| k.as_str() != root_name && !a.unsupported)
+                            .map(|(k, a)| {
+                                (
+                                    k.clone(),
+                                    (
+                                        a.routes.clone(),
+                                        a.on_error_handler.clone(),
+                                        a.used_runtime.clone(),
+                                    ),
+                                )
+                            })
+                            .collect();
+                        let app = apps.get_mut(root_name).unwrap();
+                        if !app.unsupported {
+                            calls.reverse();
+                            let ok = apply_hono_calls(
+                                &calls,
                                 ctx.source,
                                 &rt,
+                                hono_wrapper_fns,
+                                "",
+                                &mut app.routes,
+                                &mut app.on_error_handler,
+                                &mut app.not_found_handler,
                                 &mut app.used_runtime,
-                            ) else {
+                                &sub_snapshot,
+                                &factory_sub_apps,
+                                &mut mounted_sub_names,
+                            );
+                            if ok {
+                                app.reg_spans.push((es.span.start as usize, es.span.end as usize));
+                                app.reg_stmt_indices.insert(stmt_idx);
+                            } else {
                                 app.unsupported = true;
-                                break;
-                            };
-                            app.routes.push(RouteEntryIr {
-                                method: http_method,
-                                path: parsed_path,
-                                handler: handler_ir,
-                            });
-                        }
-                        if !app.unsupported {
-                            app.reg_spans.push((es.span.start as usize, es.span.end as usize));
-                            app.reg_stmt_indices.insert(stmt_idx);
+                            }
                         }
                     }
                 }
@@ -445,15 +1516,20 @@ fn analyze_hono_apps(
         }
     }
 
-    // Pass 2: Lexical-shadowing-aware escape check (only `app.fetch` / `app.request` allowed!)
+    // Pass 2: Lexical-shadowing-aware escape check (allowing `.fetch`, `.request`,
+    // `export default app`, `entry_default = app`, `withSentry`/`Sentry.withSentry`, and parent `.route(..., sub)`!)
     let app_names: FxHashSet<String> = apps.keys().cloned().collect();
+    let mut non_route_refs: FxHashSet<String> = FxHashSet::default();
     for (stmt_idx, stmt) in ctx.program.body.iter().enumerate() {
         let mut checker = EscapeChecker {
             app_names: &app_names,
+            fetch_wrappers: &fetch_wrappers,
+            export_default_aliases: &export_default_aliases,
             shadowed: FxHashSet::default(),
             escaped: FxHashSet::default(),
+            safe_fetch_used: FxHashSet::default(),
+            inside_parent_route_arg: false,
         };
-        // Skip each app's own decl and registration statements when checking THAT app
         checker.visit_statement(stmt);
         for esc_name in checker.escaped {
             if let Some(app) = apps.get_mut(&esc_name) {
@@ -462,16 +1538,38 @@ fn analyze_hono_apps(
                 }
             }
         }
+        for used_name in checker.safe_fetch_used {
+            if let Some(app) = apps.get(&used_name) {
+                if app.decl_stmt_idx != stmt_idx && !app.reg_stmt_indices.contains(&stmt_idx) {
+                    non_route_refs.insert(used_name);
+                }
+            }
+        }
     }
 
-    let mut out = Vec::new();
+    let mut compiled_apps = Vec::new();
+    let mut mounted_only_apps = Vec::new();
     for name in order {
         if let Some(app) = apps.remove(&name) {
-            if !app.unsupported && !app.routes.is_empty() {
-                out.push(AnalyzedHonoApp {
+            if app.unsupported {
+                continue;
+            }
+            if mounted_sub_names.contains(&name) && !non_route_refs.contains(&name) {
+                mounted_only_apps.push(MountedOnlyApp {
+                    init_start: app.init_start,
+                    init_end: app.init_end,
+                    reg_spans: app.reg_spans,
+                });
+                continue;
+            }
+            if !app.routes.is_empty() && !app.is_factory_alias {
+                compiled_apps.push(AnalyzedHonoApp {
                     ir: HonoAppIr {
                         var_name: app.var_name,
                         routes: app.routes,
+                        on_error_handler: app.on_error_handler,
+                        not_found_handler: app.not_found_handler,
+                        strict_trailing_slash: app.strict_trailing_slash,
                     },
                     init_start: app.init_start,
                     init_end: app.init_end,
@@ -481,20 +1579,44 @@ fn analyze_hono_apps(
             }
         }
     }
-    out
+    HonoAnalysisResult {
+        apps: compiled_apps,
+        mounted_only_apps,
+    }
 }
 
-/// Shadowing-aware escape detector: marks an app escaped if referenced anywhere
-/// outside `<app>.fetch` or `<app>.request` (respecting parameter/local shadowing
-/// like HonoBase's `route(path, app)`!).
+fn is_safe_wrapper_callee(callee: &Expression<'_>, fetch_wrappers: &FxHashSet<String>) -> bool {
+    let c = unwrap_parens(callee);
+    match c {
+        Expression::Identifier(id) => fetch_wrappers.contains(id.name.as_str()),
+        Expression::StaticMemberExpression(me) => {
+            matches!(me.property.name.as_str(), "withSentry" | "instrument")
+        }
+        // `(0, Sentry.withSentry)(opts, app)`
+        Expression::SequenceExpression(seq) => seq
+            .expressions
+            .last()
+            .is_some_and(|last| is_safe_wrapper_callee(last, fetch_wrappers)),
+        _ => false,
+    }
+}
+
 struct EscapeChecker<'a> {
     app_names: &'a FxHashSet<String>,
+    fetch_wrappers: &'a FxHashSet<String>,
+    export_default_aliases: &'a FxHashSet<String>,
     shadowed: FxHashSet<String>,
     escaped: FxHashSet<String>,
+    safe_fetch_used: FxHashSet<String>,
+    inside_parent_route_arg: bool,
 }
 
 impl<'a> Visit<'a> for EscapeChecker<'_> {
-    fn visit_function(&mut self, func: &oxc_ast::ast::Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+    fn visit_function(
+        &mut self,
+        func: &oxc_ast::ast::Function<'a>,
+        flags: oxc_syntax::scope::ScopeFlags,
+    ) {
         let prev = self.shadowed.clone();
         if let Some(id) = &func.id {
             self.shadowed.insert(id.name.as_str().to_string());
@@ -509,7 +1631,10 @@ impl<'a> Visit<'a> for EscapeChecker<'_> {
         self.shadowed = prev;
     }
 
-    fn visit_arrow_function_expression(&mut self, arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
+    fn visit_arrow_function_expression(
+        &mut self,
+        arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+    ) {
         let prev = self.shadowed.clone();
         for p in &arrow.params.items {
             collect_binding_names(&p.pattern, &mut self.shadowed);
@@ -521,6 +1646,80 @@ impl<'a> Visit<'a> for EscapeChecker<'_> {
         self.shadowed = prev;
     }
 
+    fn visit_export_default_declaration(
+        &mut self,
+        it: &oxc_ast::ast::ExportDefaultDeclaration<'a>,
+    ) {
+        if let Some(expr) = it.declaration.as_expression() {
+            if let Expression::Identifier(id) = unwrap_parens(expr) {
+                let name = id.name.as_str();
+                if self.app_names.contains(name) && !self.shadowed.contains(name) {
+                    self.safe_fetch_used.insert(name.to_string());
+                    return;
+                }
+            }
+        }
+        if let ExportDefaultDeclarationKind::Identifier(id) = &it.declaration {
+            let name = id.name.as_str();
+            if self.app_names.contains(name) && !self.shadowed.contains(name) {
+                self.safe_fetch_used.insert(name.to_string());
+                return;
+            }
+        }
+        walk::walk_export_default_declaration(self, it);
+    }
+
+    fn visit_variable_declarator(&mut self, it: &oxc_ast::ast::VariableDeclarator<'a>) {
+        if let (BindingPattern::BindingIdentifier(lhs), Some(init)) = (&it.id, &it.init) {
+            if self.export_default_aliases.contains(lhs.name.as_str()) {
+                if let Expression::Identifier(rhs) = unwrap_parens(init) {
+                    let name = rhs.name.as_str();
+                    if self.app_names.contains(name) && !self.shadowed.contains(name) {
+                        self.safe_fetch_used.insert(name.to_string());
+                        return;
+                    }
+                }
+            }
+        }
+        walk::walk_variable_declarator(self, it);
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        // Safe `{ fetch }` wrapper call: `withSentry(opts, app)` / `Sentry.withSentry(opts, app)` / `instrument(app, opts)`
+        if is_safe_wrapper_callee(&call.callee, self.fetch_wrappers) {
+            for arg in &call.arguments {
+                if let Some(e) = arg.as_expression() {
+                    if let Expression::Identifier(id) = unwrap_parens(e) {
+                        let name = id.name.as_str();
+                        if self.app_names.contains(name) && !self.shadowed.contains(name) {
+                            self.safe_fetch_used.insert(name.to_string());
+                            continue;
+                        }
+                    }
+                }
+                self.visit_argument(arg);
+            }
+            return;
+        }
+
+        // Safe `parentApp.route("/prefix", subApp)` mount
+        if let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) {
+            if me.property.name.as_str() == "route" && call.arguments.len() == 2 {
+                if let Expression::Identifier(pid) = unwrap_parens(&me.object) {
+                    if self.app_names.contains(pid.name.as_str()) {
+                        let prev = self.inside_parent_route_arg;
+                        self.inside_parent_route_arg = true;
+                        walk::walk_call_expression(self, call);
+                        self.inside_parent_route_arg = prev;
+                        return;
+                    }
+                }
+            }
+        }
+
+        walk::walk_call_expression(self, call);
+    }
+
     fn visit_static_member_expression(&mut self, it: &oxc_ast::ast::StaticMemberExpression<'a>) {
         if let Expression::Identifier(id) = unwrap_parens(&it.object) {
             let name = id.name.as_str();
@@ -528,7 +1727,8 @@ impl<'a> Visit<'a> for EscapeChecker<'_> {
                 && !self.shadowed.contains(name)
                 && matches!(it.property.name.as_str(), "fetch" | "request")
             {
-                return; // Safe `app.fetch` / `app.request` access!
+                self.safe_fetch_used.insert(name.to_string());
+                return;
             }
         }
         walk::walk_static_member_expression(self, it);
@@ -537,6 +1737,9 @@ impl<'a> Visit<'a> for EscapeChecker<'_> {
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
         let name = it.name.as_str();
         if self.app_names.contains(name) && !self.shadowed.contains(name) {
+            if self.inside_parent_route_arg {
+                return;
+            }
             self.escaped.insert(name.to_string());
         }
     }
@@ -610,7 +1813,9 @@ fn scalarize_handler(
 
     if params.items.is_empty() {
         let raw_body = match body_kind {
-            BodyKind::Block(fb) => source[fb.span.start as usize + 1..fb.span.end as usize - 1].to_string(),
+            BodyKind::Block(fb) => {
+                source[fb.span.start as usize + 1..fb.span.end as usize - 1].to_string()
+            }
             BodyKind::Expr(e) => {
                 let s = e.span();
                 format!("return {};", &source[s.start as usize..s.end as usize])
@@ -622,6 +1827,7 @@ fn scalarize_handler(
             scalar_is_async: is_async,
             scalar_uses_query: false,
             needs_full_ctx: false,
+            validator: None,
         });
     }
 
@@ -676,6 +1882,7 @@ fn scalarize_handler(
         scalar_is_async: is_async,
         scalar_uses_query: scalarizer.uses_query,
         needs_full_ctx: false,
+        validator: None,
     })
 }
 
@@ -719,7 +1926,11 @@ impl<'a> CtxScalarizer<'a> {
 }
 
 impl<'a> Visit<'a> for CtxScalarizer<'a> {
-    fn visit_function(&mut self, func: &oxc_ast::ast::Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+    fn visit_function(
+        &mut self,
+        func: &oxc_ast::ast::Function<'a>,
+        flags: oxc_syntax::scope::ScopeFlags,
+    ) {
         if self.failed {
             return;
         }
@@ -731,7 +1942,10 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
         self.shadowed = prev;
     }
 
-    fn visit_arrow_function_expression(&mut self, arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
+    fn visit_arrow_function_expression(
+        &mut self,
+        arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+    ) {
         if self.failed {
             return;
         }
@@ -749,9 +1963,9 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
         }
         if let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) {
             let method = me.property.name.as_str();
-            // 1. c.json(...) / c.text(...) / c.html(...) / c.redirect(...) / c.notFound()
             if self.is_ctx_ident(&me.object) {
-                let rendered_args: Vec<String> = call.arguments.iter().map(|a| self.render_arg(a)).collect();
+                let rendered_args: Vec<String> =
+                    call.arguments.iter().map(|a| self.render_arg(a)).collect();
                 if self.failed {
                     return;
                 }
@@ -782,11 +1996,14 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
                         return;
                     }
                 };
-                self.edits.push(TextEdit::new(call.span.start as usize, call.span.end as usize, repl));
+                self.edits.push(TextEdit::new(
+                    call.span.start as usize,
+                    call.span.end as usize,
+                    repl,
+                ));
                 return;
             }
 
-            // 2. c.req.param("id") / c.req.query("k") / c.req.json() / c.req.text() / c.req.header("h")
             if self.is_ctx_req(&me.object) {
                 let repl = match method {
                     "param" if call.arguments.len() == 1 => {
@@ -803,7 +2020,8 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
                     "query" => {
                         self.used_runtime.insert("query");
                         self.uses_query = true;
-                        let rendered: Vec<String> = call.arguments.iter().map(|a| self.render_arg(a)).collect();
+                        let rendered: Vec<String> =
+                            call.arguments.iter().map(|a| self.render_arg(a)).collect();
                         if rendered.is_empty() {
                             format!("{}(__ak_req.url)", self.rt.query)
                         } else {
@@ -812,7 +2030,9 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
                     }
                     "json" if call.arguments.is_empty() => "__ak_req.json()".to_string(),
                     "text" if call.arguments.is_empty() => "__ak_req.text()".to_string(),
-                    "arrayBuffer" if call.arguments.is_empty() => "__ak_req.arrayBuffer()".to_string(),
+                    "arrayBuffer" if call.arguments.is_empty() => {
+                        "__ak_req.arrayBuffer()".to_string()
+                    }
                     "blob" if call.arguments.is_empty() => "__ak_req.blob()".to_string(),
                     "header" if call.arguments.len() == 1 => {
                         let a = self.render_arg(&call.arguments[0]);
@@ -823,7 +2043,11 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
                         return;
                     }
                 };
-                self.edits.push(TextEdit::new(call.span.start as usize, call.span.end as usize, repl));
+                self.edits.push(TextEdit::new(
+                    call.span.start as usize,
+                    call.span.end as usize,
+                    repl,
+                ));
                 return;
             }
         }
@@ -845,7 +2069,11 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
                     return;
                 }
             };
-            self.edits.push(TextEdit::new(me.span.start as usize, me.span.end as usize, repl));
+            self.edits.push(TextEdit::new(
+                me.span.start as usize,
+                me.span.end as usize,
+                repl,
+            ));
             return;
         }
         if self.is_ctx_ident(&me.object) {
@@ -857,7 +2085,11 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
                     return;
                 }
             };
-            self.edits.push(TextEdit::new(me.span.start as usize, me.span.end as usize, repl));
+            self.edits.push(TextEdit::new(
+                me.span.start as usize,
+                me.span.end as usize,
+                repl,
+            ));
             return;
         }
         walk::walk_static_member_expression(self, me);
@@ -865,7 +2097,6 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
 
     fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
         if id.name.as_str() == self.ctx_param && !self.shadowed.contains(self.ctx_param) {
-            // Bare `c` escaped to unknown expression -> fall back cleanly!
             self.failed = true;
         }
     }
