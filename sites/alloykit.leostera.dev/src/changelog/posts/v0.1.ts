@@ -334,13 +334,13 @@ const pos = lookupOriginalPosition(res.map, /* compiledLine */ 4, /* compiledCol
             ],
             [
               "**Local differential & fuzz oracles**",
-              "93 test suites across all 12 packages",
-              "**2,764 / 2,764 assertions**",
+              "95 test suites across all 12 packages",
+              "**2,812 / 2,812 assertions**",
             ],
             [
               "**Upstream Effect & Hono suites**",
               "`effect@4.2.1` (1,379) + 3 Effect libs (2,754) + `hono@5.0.0` (619)",
-              "**4,752 / 4,752 passing** (7,516 core checks)",
+              "**4,752 / 4,752 passing** (7,564 core checks)",
             ],
             [
               "**Cloudflare Workflows** (production)",
