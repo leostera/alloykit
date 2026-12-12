@@ -538,7 +538,12 @@ ${nf.scalarBodyJs}
     if (matcher.setup) {
       for (const sl of matcher.setup.split("\n")) lines.push(`      ${sl}`);
     }
-    const entryParams = matcher.paramVars.size === 0 ? rt.EMPTY_PARAMS : buildParamsObject(matcher.paramVars);
+    let entryParams = matcher.paramVars.size === 0 ? rt.EMPTY_PARAMS : buildParamsObject(matcher.paramVars);
+    if (matcher.paramVars.size > 0 && entry.handlers.length > 1) {
+      const pObjVar = `${id}_ps`;
+      lines.push(`      const ${pObjVar} = ${entryParams};`);
+      entryParams = pObjVar;
+    }
     const pushArgs = entry.handlers
       .map((h) => `${hoistFn(h.rawFnSource, entry.stmtIdx ?? -1)}, ${entryParams}`)
       .join(", ");
@@ -612,16 +617,21 @@ ${nf.scalarBodyJs}
         const id = `__ak_e${matchIdx++}`;
         if (!r.path.isStatic && r.path.paramNames.length > 0) used.add("dec");
         const matcher = emitPathMatcher(r.path, "__ak_path", rt.dec, id);
-        const entryParams = matcher.paramVars.size === 0 ? rt.EMPTY_PARAMS : buildParamsObject(matcher.paramVars);
-        const pushArgs = r.handlers
-          .map((h) => `${hoistFn(h.rawFnSource, r.stmtIdx ?? -1)}, ${entryParams}`)
-          .join(", ");
+        let entryParams = matcher.paramVars.size === 0 ? rt.EMPTY_PARAMS : buildParamsObject(matcher.paramVars);
         const cond = needHitFlag && ri > 0 ? `!__ak_hit && (${matcher.cond})` : matcher.cond;
         if (matcher.declVar) lines.push(`      let ${matcher.declVar};`);
         lines.push(`      if (${cond}) {`);
         if (matcher.setup) {
           for (const sl of matcher.setup.split("\n")) lines.push(`        ${sl}`);
         }
+        if (matcher.paramVars.size > 0 && r.handlers.length > 1) {
+          const pObjVar = `${id}_ps`;
+          lines.push(`        const ${pObjVar} = ${entryParams};`);
+          entryParams = pObjVar;
+        }
+        const pushArgs = r.handlers
+          .map((h) => `${hoistFn(h.rawFnSource, r.stmtIdx ?? -1)}, ${entryParams}`)
+          .join(", ");
         if (pushArgs.length > 0) lines.push(`        __ak_chain.push(${pushArgs});`);
         if (needHitFlag && ri < list.length - 1) lines.push(`        __ak_hit = true;`);
         lines.push(`      }`);

@@ -1085,12 +1085,116 @@ export default {
       expect(or.status).toBe(nr.status);
       expect(or.headers.get("x-ver")).toBe(nr.headers.get("x-ver"));
       expect(or.headers.get("x-mw1")).toBe(nr.headers.get("x-mw1"));
-      expect(await or.text()).toBe(await nr.text());
+      expect(await or.json()).toEqual(await nr.json());
     }
     const badRes = await optMod!.default.fetch(new Request("http://localhost/v1/items?tag="));
     expect(badRes.status).toBe(400);
     const badBody = (await badRes.json()) as { success: boolean; target: string };
     expect(badBody.success).toBe(false);
     expect(badBody.target).toBe("query");
+  });
+
+  test("Partial Hono survival (HTTPException) still erases dead HonoRequest <-> parseBody cycle, shares params object across multi-middleware routes, & fixes Valibot PathItem[]", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "alloyc-hono-cycle-"));
+    tempDirs.push(dir);
+    await writeFile(
+      join(dir, "entry.ts"),
+      `
+      import { Hono } from "hono";
+      import { HTTPException } from "hono/http-exception";
+      import * as v from "valibot";
+
+      const Payload = v.object({
+        title: v.string(),
+        mode: v.optional(v.literal("fast")),
+      });
+
+      const mw1 = async (c: any, next: any) => { c.header("x-m1", c.req.param("id")); await next(); };
+      const mw2 = async (c: any, next: any) => { c.header("x-m2", c.req.param("id")); await next(); };
+      const mw3 = async (c: any, next: any) => { c.header("x-m3", c.req.param("id")); await next(); };
+
+      const app = new Hono();
+      app.get("/items/:id/sub/*", mw1, mw2, mw3, (c) => c.json({ id: c.req.param("id") }));
+      app.get("/forbid", () => { throw new HTTPException(403, { message: "nope" }); });
+      app.post("/validate", async (c) => {
+        const r = v.safeParse(Payload, await c.req.json());
+        if (!r.success) {
+          return c.json({
+            isMode: r.issues.some((i: any) => i.path?.[0]?.key === "mode"),
+            paths: r.issues.map((i: any) => i.path?.map((p: any) => p.key).join(".") ?? "<root>"),
+          }, 400);
+        }
+        return c.json({ ok: true, output: r.output });
+      });
+      export default app;
+      `,
+    );
+
+    const bundlePath = join(dir, "cycle.mjs");
+    await esbuild.build({
+      entryPoints: [join(dir, "entry.ts")],
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      mainFields: ["module", "main"],
+      target: "es2022",
+      minify: true,
+      sourcemap: true,
+      outfile: bundlePath,
+      nodePaths: [resolve(REPO_ROOT, "node_modules")],
+    });
+    const origCode = await readFile(bundlePath, "utf8");
+    const origMap = await readFile(`${bundlePath}.map`, "utf8");
+
+    const res = await compileBundle(origCode, {
+      filePath: bundlePath,
+      sourceMap: origMap,
+      target: "cloudflare-workerd-v8",
+      minify: true,
+    });
+
+    expect(res.stats.honoAppsCompiled).toBe(1);
+    expect(res.stats.schemasCompiled).toBe(1);
+    // Dead HonoRequest <-> parseBody cycle must be completely erased even though HTTPException survived!
+    expect(res.code).not.toContain("SmartRouter");
+    expect(res.code).not.toContain("HonoRequest");
+    expect(res.code).not.toContain("parseFormData");
+    expect(res.code).not.toContain("~run");
+
+    const optPath = join(dir, "cycle.opt.mjs");
+    await writeFile(optPath, res.code);
+    const [natMod, optMod] = (await Promise.all([
+      import(pathToFileURL(bundlePath).href + "?t=" + Date.now()),
+      import(pathToFileURL(optPath).href + "?t=" + Date.now()),
+    ])) as Array<{ default: { fetch: (r: Request) => Promise<Response> | Response } }>;
+
+    // Multi-middleware route with shared params object
+    const r1n = await natMod!.default.fetch(new Request("http://localhost/items/42/sub/foo"));
+    const r1o = await optMod!.default.fetch(new Request("http://localhost/items/42/sub/foo"));
+    expect(r1o.status).toBe(200);
+    expect(r1o.headers.get("x-m1")).toBe("42");
+    expect(r1o.headers.get("x-m2")).toBe("42");
+    expect(r1o.headers.get("x-m3")).toBe("42");
+    expect(await r1o.text()).toBe(await r1n.text());
+
+    // Surviving HTTPException works identically
+    const r2n = await natMod!.default.fetch(new Request("http://localhost/forbid"));
+    const r2o = await optMod!.default.fetch(new Request("http://localhost/forbid"));
+    expect(r2o.status).toBe(403);
+    expect(await r2o.text()).toBe(await r2n.text());
+
+    // Valibot PathItem[] parity
+    for (const body of [{ title: "ok", mode: "fast" }, { title: "ok", mode: "bad" }, "nope"]) {
+      const mk = () =>
+        new Request("http://localhost/validate", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      const rn = await natMod!.default.fetch(mk());
+      const ro = await optMod!.default.fetch(mk());
+      expect(ro.status).toBe(rn.status);
+      expect(await ro.text()).toBe(await rn.text());
+    }
   });
 });

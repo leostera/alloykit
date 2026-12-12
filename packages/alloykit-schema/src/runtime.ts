@@ -242,6 +242,19 @@ function _parseStdPath(raw: string): ReadonlyArray<string | number> | undefined 
   return out.length > 0 ? out : undefined;
 }
 
+/** Parse internal path string (`.users[0].name`) into Valibot `PathItem[] | undefined`. */
+function _parseValibotPath(
+  raw: string,
+): ReadonlyArray<{ readonly type: "object" | "array"; readonly origin: "value"; readonly key: string | number }> | undefined {
+  const segs = _parseStdPath(raw);
+  if (!segs) return undefined;
+  return segs.map((k) => ({
+    type: typeof k === "number" ? "array" : "object",
+    origin: "value",
+    key: k,
+  }));
+}
+
 function _makeStandard<T = unknown>(fn: RawFn): StandardSchemaV1Props<unknown, T> {
   return {
     version: 1,
@@ -318,7 +331,7 @@ export function _wrapValibot(fn: RawFn) {
     safeParse(v: unknown) {
       const r = fn(v);
       return r === _ERR
-        ? { typed: false as const, success: false as const, output: v, issues: [{ path: "$" + _errPath, message: _errMsg }] }
+        ? { typed: false as const, success: false as const, output: v, issues: [{ path: _parseValibotPath(_errPath), message: _errMsg }] }
         : { typed: true as const, success: true as const, output: r, issues: undefined };
     },
     is(v: unknown): boolean {

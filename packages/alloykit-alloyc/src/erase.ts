@@ -119,6 +119,104 @@ function isGenericBundlerInitExpr(text: string): boolean {
   return false;
 }
 
+/**
+ * Conservative purity check for top-level library declarations.
+ * Allows erasing unreachable pure declarations & mutual cycles (e.g. `HonoRequest <-> parseBody`
+ * + `GET_MATCH_RESULT = Symbol()`) even when another export from the same package (like
+ * `HTTPException`, `createMiddleware`, or `every`) legitimately survives in user code, while
+ * preserving any side-effecting library init calls (like `var _e = config(en())` in Zod).
+ */
+function isPureClassLike(node: ts.ClassLikeDeclaration): boolean {
+  if (node.heritageClauses) {
+    for (const hc of node.heritageClauses) {
+      for (const t of hc.types) {
+        if (!ts.isIdentifier(t.expression)) return false;
+      }
+    }
+  }
+  for (const m of node.members) {
+    if (ts.isClassStaticBlockDeclaration(m)) return false;
+    if (m.name && ts.isComputedPropertyName(m.name) && !isPureInitializerExpr(m.name.expression)) {
+      return false;
+    }
+    if (
+      ts.isPropertyDeclaration(m) &&
+      ts.getModifiers(m)?.some((mod) => mod.kind === ts.SyntaxKind.StaticKeyword) &&
+      m.initializer &&
+      !isPureInitializerExpr(m.initializer)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isPureInitializerExpr(expr: ts.Expression): boolean {
+  let e = expr;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (
+    ts.isArrowFunction(e) ||
+    ts.isFunctionExpression(e) ||
+    ts.isStringLiteral(e) ||
+    ts.isNumericLiteral(e) ||
+    ts.isNoSubstitutionTemplateLiteral(e) ||
+    ts.isRegularExpressionLiteral(e) ||
+    ts.isBigIntLiteral(e) ||
+    e.kind === ts.SyntaxKind.TrueKeyword ||
+    e.kind === ts.SyntaxKind.FalseKeyword ||
+    e.kind === ts.SyntaxKind.NullKeyword
+  ) {
+    return true;
+  }
+  if (ts.isIdentifier(e)) return true;
+  if (ts.isClassExpression(e)) return isPureClassLike(e);
+  if (ts.isVoidExpression(e)) return isPureInitializerExpr(e.expression);
+  if (ts.isPrefixUnaryExpression(e)) return isPureInitializerExpr(e.operand);
+  if (ts.isArrayLiteralExpression(e)) {
+    return e.elements.every((el) => (ts.isOmittedExpression(el) ? true : !ts.isSpreadElement(el) && isPureInitializerExpr(el)));
+  }
+  if (ts.isObjectLiteralExpression(e)) {
+    return e.properties.every((p) => {
+      if (ts.isPropertyAssignment(p)) {
+        const keyPure = !ts.isComputedPropertyName(p.name) || isPureInitializerExpr(p.name.expression);
+        return keyPure && isPureInitializerExpr(p.initializer);
+      }
+      return ts.isShorthandPropertyAssignment(p) || ts.isMethodDeclaration(p) || ts.isAccessor(p);
+    });
+  }
+  if (ts.isCallExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "Symbol") {
+    return e.arguments.every((a) => isPureInitializerExpr(a));
+  }
+  if (
+    ts.isCallExpression(e) &&
+    ts.isPropertyAccessExpression(e.expression) &&
+    ts.isIdentifier(e.expression.expression) &&
+    e.expression.expression.text === "Object" &&
+    (e.expression.name.text === "create" || e.expression.name.text === "freeze")
+  ) {
+    return e.arguments.every((a) => isPureInitializerExpr(a));
+  }
+  if (
+    ts.isNewExpression(e) &&
+    ts.isIdentifier(e.expression) &&
+    (e.expression.text === "Set" || e.expression.text === "Map" || e.expression.text === "RegExp")
+  ) {
+    return !e.arguments || e.arguments.every((a) => isPureInitializerExpr(a));
+  }
+  return false;
+}
+
+function isPureTopLevelDeclStmt(stmt: ts.Statement): boolean {
+  if (ts.isFunctionDeclaration(stmt)) return true;
+  if (ts.isClassDeclaration(stmt)) return isPureClassLike(stmt);
+  if (ts.isVariableStatement(stmt)) {
+    return stmt.declarationList.declarations.every(
+      (d) => d.initializer === undefined || isPureInitializerExpr(d.initializer),
+    );
+  }
+  return false;
+}
+
 export interface EraseLibraryResult {
   readonly edits: TextEdit[];
   readonly deletedStatements: number;
@@ -366,9 +464,16 @@ export function computeDeadLibraryEraseEdits(
   // to keep MUST be added to `liveStmts` and re-traced so we NEVER delete a symbol
   // referenced by a kept statement (zero ReferenceError invariant!).
   const stmtBelongsToErasedPkg = (idx: number): boolean => {
-    if (!provenance) return survivingPkgs.size === 0;
-    const pkg = provenance.pkgAt(sf.statements[idx]!.getStart(sf));
-    if (survivingPkgs.has(pkg)) return false;
+    const stmt = sf.statements[idx]!;
+    if (!provenance) {
+      return survivingPkgs.size === 0 || isPureTopLevelDeclStmt(stmt);
+    }
+    const pkg = provenance.pkgAt(stmt.getStart(sf));
+    if (survivingPkgs.has(pkg)) {
+      // Even when another export from `pkg` survives (e.g. Hono's `HTTPException` / `createMiddleware`),
+      // unreachable pure declarations & dead mutual cycles (`HonoRequest <-> parseBody`) are 100% safe to erase!
+      return erasedPkgs.has(pkg) && isPureTopLevelDeclStmt(stmt);
+    }
     return erasedPkgs.has(pkg) || pkg === "<unmapped>";
   };
 
@@ -445,11 +550,12 @@ export function computeDeadLibraryEraseEdits(
             return total > self;
           });
           const declPkg = provenance ? provenance.pkgAt(d.getStart(sf)) : null;
+          const declIsPure = d.initializer === undefined || isPureInitializerExpr(d.initializer);
           const mustKeepPkg =
             declPkg !== null
-              ? survivingPkgs.has(declPkg) ||
+              ? (survivingPkgs.has(declPkg) && !declIsPure) ||
                 (!erasedPkgs.has(declPkg) && declPkg !== "<user>" && declPkg !== "<unmapped>")
-              : survivingPkgs.size > 0;
+              : survivingPkgs.size > 0 && !declIsPure;
           if (neededExternally || mustKeepPkg) {
             keep.add(di);
             lq.push(di);

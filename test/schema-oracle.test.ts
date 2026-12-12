@@ -1620,4 +1620,40 @@ describe("@alloykit/schema differential oracle", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("Valibot safeParse issues[i].path emits PathItem[] ({ type, origin, key }) or undefined at root, matching native Valibot", async () => {
+    const pair = await buildPair(`
+      import * as v from "valibot";
+      const Schema = v.object({
+        title: v.string(),
+        mode: v.optional(v.literal("fast")),
+        nested: v.optional(v.object({ id: v.string() })),
+        items: v.optional(v.array(v.object({ id: v.number() }))),
+      });
+      export function check(x: unknown) {
+        const r = v.safeParse(Schema, x);
+        if (r.success) return { ok: true, output: r.output };
+        return {
+          ok: false,
+          isMode: r.issues.some((i: any) => i.path?.[0]?.key === "mode"),
+          paths: r.issues.map((i: any) => i.path?.map((p: any) => p.key).join(".") ?? "<root>"),
+          types: r.issues.map((i: any) => i.path?.map((p: any) => p.type) ?? null),
+        };
+      }
+    `);
+    try {
+      expect(pair.compiledCode).not.toContain("~run");
+      for (const inp of [
+        { title: "ok", mode: "fast", nested: { id: "a" }, items: [{ id: 1 }] },
+        { title: "ok", mode: "bad" },
+        { title: "ok", nested: { id: 42 } },
+        { title: "ok", items: [{ id: "nope" }] },
+        "not-an-object",
+      ]) {
+        expect(pair.compiledMod.check!(inp)).toEqual(pair.nativeMod.check!(inp));
+      }
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });
