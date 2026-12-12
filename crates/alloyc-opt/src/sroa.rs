@@ -117,7 +117,7 @@ impl<'a> SroaVisitor<'a> {
     }
 
     fn process_stmt_list(&mut self, stmts: &[Statement<'a>]) {
-        if self.fn_depth == 0 || stmts.len() < 2 {
+        if self.fn_depth == 0 || stmts.len() < 2 || stmts.len() > 256 {
             return;
         }
 

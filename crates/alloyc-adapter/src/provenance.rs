@@ -69,10 +69,14 @@ impl ChunkImportProvenance {
     }
 
     pub fn imports_package(&self, pkg: &str) -> bool {
-        self.symbols.values().any(|o| o.package == pkg)
+        self.has_any_package(|p| p == pkg)
+    }
+
+    pub fn has_any_package(&self, pred: impl Fn(&str) -> bool) -> bool {
+        self.symbols.values().any(|o| pred(&o.package))
             || self.namespaces.values().any(|ns| {
-                ns.sole_package.as_deref() == Some(pkg)
-                    || ns.members.values().any(|o| o.package == pkg)
+                ns.sole_package.as_deref().is_some_and(&pred)
+                    || ns.members.values().any(|o| pred(&o.package))
             })
     }
 }
@@ -273,6 +277,13 @@ impl BundleProvenanceIndex {
         } else {
             Some(Self::from_cross_chunk_imports(self.cross_chunk.clone()))
         }
+    }
+
+    /// Returns `true` when any source-map entry or resolved cross-chunk import belongs to a
+    /// package matching `pred`. O(#sources + #imports), never scans tokens or AST.
+    #[inline]
+    pub fn has_any_package(&self, pred: impl Fn(&str) -> bool) -> bool {
+        self.source_pkgs.iter().any(|p| pred(p)) || self.cross_chunk.has_any_package(pred)
     }
 
     /// Returns `true` when a Source Map V3 payload is present for byte-offset lookups.

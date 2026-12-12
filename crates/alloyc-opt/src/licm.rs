@@ -1096,7 +1096,7 @@ impl<'a> LicmVisitor<'a, '_> {
     /// `const m = new Map([[constPrim, constPrim], ...])` declarations inside functions/loops
     /// to module scope (deduplicated!).
     fn hoist_readonly_local_collections(&mut self, stmts: &[Statement<'a>]) {
-        if self.depth == 0 || stmts.len() < 2 {
+        if self.depth == 0 || stmts.len() < 2 || stmts.len() > 256 {
             return;
         }
         for stmt in stmts {

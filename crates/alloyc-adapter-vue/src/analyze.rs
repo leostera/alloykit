@@ -153,7 +153,10 @@ pub fn has_vue_signal(source: &str) -> bool {
 /// Detect all Vue 3 runtime/shared/SSR bindings in `ctx`.
 pub fn detect_vue_symbols(ctx: &AdapterContext<'_>) -> VueSymbols {
     let mut syms = VueSymbols::default();
-    if ctx.provenance.is_none() && !has_vue_signal(ctx.source) {
+    let has_prov = ctx.provenance.is_some_and(|p| {
+        p.has_any_package(|pkg| pkg == "vue" || pkg.starts_with("@vue/"))
+    });
+    if !has_prov && !has_vue_signal(ctx.source) {
         return syms;
     }
 

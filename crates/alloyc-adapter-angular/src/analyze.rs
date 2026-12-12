@@ -175,7 +175,10 @@ pub fn compute_pre_normalize_edits(ctx: &AdapterContext<'_>) -> Vec<TextEdit> {
 /// and zero-provenance structural AST fingerprinting.
 pub fn detect_angular_bindings(ctx: &AdapterContext<'_>) -> AngularBindings {
     let mut bindings = AngularBindings::default();
-    if !has_angular_signal(ctx.source) && ctx.provenance.is_none() {
+    let has_prov = ctx
+        .provenance
+        .is_some_and(|p| p.has_any_package(is_angular_core_specifier));
+    if !has_prov && !has_angular_signal(ctx.source) {
         return bindings;
     }
 

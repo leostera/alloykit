@@ -167,7 +167,10 @@ fn stmt_decl_has_solid_hint(text: &str, bindings: &SolidBindings) -> bool {
 ///    and clean template deduplication.
 /// 2. Unwraps CJS indirect calls `(0, ns.fn)(...)` -> `ns.fn(...)` for detected Solid namespaces.
 pub fn compute_pre_normalize_edits(ctx: &AdapterContext<'_>) -> Vec<TextEdit> {
-    if ctx.provenance.is_none() && !has_solid_signal(ctx.source) {
+    let has_prov = ctx
+        .provenance
+        .is_some_and(|p| p.has_any_package(|pkg| pkg == "solid-js" || pkg.starts_with("solid-js/")));
+    if !has_prov && !has_solid_signal(ctx.source) {
         return Vec::new();
     }
     let bindings = detect_solid_bindings(ctx);
@@ -259,7 +262,10 @@ impl<'a> Visit<'a> for CjsIndirectCallUnwrapper<'a, '_> {
 /// and multi-pass structural Oxc AST fingerprinting.
 pub fn detect_solid_bindings(ctx: &AdapterContext<'_>) -> SolidBindings {
     let mut bindings = SolidBindings::default();
-    if ctx.provenance.is_none() && !has_solid_signal(ctx.source) {
+    let has_prov = ctx
+        .provenance
+        .is_some_and(|p| p.has_any_package(|pkg| pkg == "solid-js" || pkg.starts_with("solid-js/")));
+    if !has_prov && !has_solid_signal(ctx.source) {
         return bindings;
     }
 

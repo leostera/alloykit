@@ -468,10 +468,38 @@ impl<'a> Visit<'a> for PayloadParamScanner {
     }
 }
 
+fn has_svelte_signal(ctx: &AdapterContext<'_>) -> bool {
+    if ctx
+        .provenance
+        .is_some_and(|p| p.has_any_package(|pkg| pkg == "svelte" || pkg.starts_with("svelte/")))
+    {
+        return true;
+    }
+    let s = ctx.source;
+    s.contains("svelte/internal")
+        || s.contains("$$payload")
+        || s.contains("create_fragment_from_html")
+        || s.contains("from_html")
+        || s.contains("template_effect")
+        || s.contains("disclose-version")
+        || s.contains("<!--[-->")
+        || s.contains("<!--]-->")
+        || s.contains("attr_class")
+        || s.contains("until-found")
+        || s.contains(".__t")
+        || s.contains(".__attributes")
+        || s.contains("active_reaction")
+        || s.contains("render_effect(")
+        || s.contains("<!>")
+}
+
 /// Detect all Svelte 5 server & client bindings via ESM imports, CJS requires,
 /// SourceMap V3 provenance, and structural Oxc AST fingerprinting.
 pub fn detect_svelte_bindings(ctx: &AdapterContext<'_>) -> DetectedSvelteBindings {
     let mut bindings = DetectedSvelteBindings::default();
+    if !has_svelte_signal(ctx) {
+        return bindings;
+    }
 
     // Check SourceMap V3 source list for svelte internal paths.
     if let Some(prov) = ctx.provenance

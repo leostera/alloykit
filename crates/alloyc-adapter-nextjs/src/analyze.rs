@@ -67,6 +67,9 @@ pub struct NextjsAnalysis {
 /// Split top-level multi-declarator `var`/`let`/`const` statements when one declarator is a
 /// bundled `NextResponse`/`NextRequest` class so dead-library erasure can drop it cleanly.
 pub fn pre_normalize_nextjs(ctx: &AdapterContext<'_>) -> Vec<TextEdit> {
+    if !has_nextjs_signal(ctx) {
+        return Vec::new();
+    }
     let mut edits = Vec::new();
     for stmt in &ctx.program.body {
         let Statement::VariableDeclaration(vd) = stmt else {
@@ -199,8 +202,35 @@ fn looks_like_next_request_expr(expr: &Expression<'_>, text: &str) -> bool {
 
 /// Detect all Next.js bindings across ESM imports, CJS requires, SourceMap V3 provenance,
 /// and zero-provenance AST fingerprinting.
+fn has_nextjs_signal(ctx: &AdapterContext<'_>) -> bool {
+    if ctx
+        .provenance
+        .is_some_and(|p| p.has_any_package(|pkg| pkg == "next" || pkg.starts_with("next/")))
+    {
+        return true;
+    }
+    let s = ctx.source;
+    s.contains("next/server")
+        || s.contains("next/headers")
+        || s.contains("next/navigation")
+        || s.contains("next/cache")
+        || s.contains("NextResponse")
+        || s.contains("NextRequest")
+        || s.contains("nextUrl")
+        || s.contains("x-middleware-")
+        || s.contains("next.response")
+        || s.contains("next.request")
+        || s.contains("generateMetadata")
+        || s.contains("export const metadata")
+        || s.contains("export const viewport")
+        || s.contains("matcher")
+}
+
 pub fn detect_nextjs_bindings(ctx: &AdapterContext<'_>) -> NextBindings {
     let mut bindings = NextBindings::default();
+    if !has_nextjs_signal(ctx) {
+        return bindings;
+    }
 
     for stmt in &ctx.program.body {
         match stmt {

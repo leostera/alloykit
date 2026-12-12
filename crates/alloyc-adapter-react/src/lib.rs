@@ -51,7 +51,15 @@ impl BundleAdapter for ReactAdapter {
     }
 
     fn transform(&self, ctx: &AdapterContext<'_>) -> AdapterResult {
-        if ctx.provenance.is_none() && !source_might_contain_react(ctx.source) {
+        let has_prov = ctx.provenance.is_some_and(|p| {
+            p.has_any_package(|pkg| {
+                pkg == "react"
+                    || pkg == "react-dom"
+                    || pkg.starts_with("react/")
+                    || pkg.starts_with("react-dom/")
+            })
+        });
+        if !has_prov && !source_might_contain_react(ctx.source) {
             return AdapterResult::default();
         }
 
