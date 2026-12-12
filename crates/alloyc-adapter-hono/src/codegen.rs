@@ -17,7 +17,7 @@ fn emit_inline_runtime(
     let mut parts: Vec<String> = Vec::new();
     if used.contains("path") {
         parts.push(format!(
-            "function {}(u){{const s=u.indexOf(\"://\");const a=s===-1?0:u.indexOf(\"/\",s+3);if(a===-1)return\"/\";const q=u.indexOf(\"?\",a);const h=u.indexOf(\"#\",a);const e=q===-1?h:(h===-1?q:(q<h?q:h));return e===-1?u.slice(a):u.slice(a,e)}}",
+            "function {}(u){{const s=u.indexOf(\"://\");const a=s===-1?0:u.indexOf(\"/\",s+3);if(a===-1)return\"/\";const q=u.indexOf(\"?\",a);const h=u.indexOf(\"#\",a);const e=q===-1?h:(h===-1?q:(q<h?q:h));const p=e===-1?u.slice(a):u.slice(a,e);if(p.indexOf(\"%\")===-1)return p;try{{return decodeURI(p.indexOf(\"%25\")===-1?p:p.replace(/%25/g,\"%2525\"))}}catch(_){{return p}}}}",
             rt.path
         ));
     }
@@ -55,8 +55,8 @@ fn emit_inline_runtime(
     }
     if used.contains("text") {
         parts.push(format!(
-            "const {}_TH={{\"content-type\":\"text/plain; charset=UTF-8\"}};function {}(t,s,h){{return new Response(t,{{status:s||200,headers:h?{{...{}_TH,...h}}:{}_TH}})}}",
-            rt.text, rt.text, rt.text, rt.text
+            "const {}_TH={{\"content-type\":\"text/plain; charset=UTF-8\"}};function {}(t,s,h){{if(!s&&!h)return new Response(t);if(typeof s===\"object\"){{const hd=new Headers(s.headers);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"text/plain; charset=UTF-8\");return new Response(t,{{...s,headers:hd}})}}if(h){{const hd=new Headers(h);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"text/plain; charset=UTF-8\");return new Response(t,{{status:s||200,headers:hd}})}}return new Response(t,{{status:s||200,headers:{}_TH}})}}",
+            rt.text, rt.text, rt.text
         ));
     }
     if used.contains("html") {
@@ -91,7 +91,8 @@ fn emit_inline_runtime(
     }
     if used.contains("ctx_class") {
         // Monomorphic V8-friendly _HonoReq (R10-11 body memoization!) + _HonoCtx
-        // (R10-13d Headers/tuple/object _mkH, R10-13e ordered append-preserving _h for Set-Cookie!)
+        // Exact Hono v5 parity: destructurable getters, _res header merging + Vary, c.res=undefined reset,
+        // Hono v5 fast-path c.text(s) returning bare new Response(s), ordered Set-Cookie, custom notFound.
         parts.push(format!(
             "class {c}_Req{{\
 constructor(r,p,path){{this.raw=r;this._p=p||{{}};this.path=path;this._v=null;this._bcJ=undefined;this._bcT=undefined;this._bcA=undefined;this._bcB=undefined;this._bcF=undefined;this.routeIndex=0;this._mr=[]}}\
@@ -106,6 +107,7 @@ header(k){{if(k===undefined){{const o={{}};this.raw.headers.forEach((v,n)=>{{o[n
 json(){{return this._bcJ??(this._bcJ=this.raw.json())}}\
 text(){{return this._bcT??(this._bcT=this.raw.text())}}\
 arrayBuffer(){{return this._bcA??(this._bcA=this.raw.arrayBuffer())}}\
+bytes(){{return this.arrayBuffer().then(b=>new Uint8Array(b))}}\
 blob(){{return this._bcB??(this._bcB=this.raw.blob())}}\
 formData(){{return this._bcF??(this._bcF=this.raw.formData())}}\
 async parseBody(){{const ct=this.raw.headers.get(\"content-type\")||\"\";if(ct.includes(\"multipart/form-data\")||ct.includes(\"application/x-www-form-urlencoded\")){{const fd=await this.formData();const o={{}};fd.forEach((v,k)=>{{o[k]=v}});return o}}return{{}}}}\
@@ -113,24 +115,28 @@ addValidatedData(t,d){{if(!this._v)this._v={{}};this._v[t]=d}}\
 valid(t){{return this._v?this._v[t]:undefined}}\
 }}\
 class {c}{{\
-constructor(r,env,ec,p,path){{this.req=new {c}_Req(r,p,path);this.env=env;this._ec=ec;this._st=200;this._h=null;this._res=undefined;this._var=null;this.finalized=false;this.error=undefined}}\
+constructor(r,env,ec,p,path,nf){{this.req=new {c}_Req(r,p,path);this.env=env;this._ec=ec;this._nf=nf;this._st=undefined;this._h=null;this._res=undefined;this._var=null;this._rnd=null;this.finalized=false;this.error=undefined}}\
 get executionCtx(){{return this._ec}}\
-get res(){{if(!this._res)this._res=new Response(null,{{status:404}});return this._res}}\
-set res(v){{if(v){{if(this._h&&this._h.length){{const h=new Headers(v.headers);this._applyH(h);this._h=null;v=new Response(v.body,{{status:v.status,statusText:v.statusText,headers:h}})}}this._res=v;this.finalized=true}}}}\
+get res(){{if(!this._res){{const h=new Headers();this._applyH(h);this._h=null;this._res=new Response(null,{{status:404,headers:h}})}}return this._res}}\
+set res(v){{if(this._res&&v&&v!==this._res){{const h=new Headers(v.headers);this._res.headers.forEach((val,k)=>{{const lk=k.toLowerCase();if(lk===\"content-type\")return;if(lk===\"set-cookie\")h.append(k,val);else if(lk===\"vary\"){{const cur=h.get(\"vary\");if(!cur)h.set(\"vary\",val);else if(!cur.includes(val))h.set(\"vary\",val+\", \"+cur)}}else if(!h.has(k))h.set(k,val)}});this._applyH(h);this._h=null;v=new Response(v.body,{{status:v.status,statusText:v.statusText,headers:h}})}}else if(v&&this._h&&this._h.length){{const h=new Headers(v.headers);this._applyH(h);this._h=null;v=new Response(v.body,{{status:v.status,statusText:v.statusText,headers:h}})}}this._res=v;this.finalized=true}}\
 _applyH(h){{if(!this._h)return;for(let i=0;i<this._h.length;i++){{const[k,val,app]=this._h[i];if(val===undefined)h.delete(k);else if(app)h.append(k,val);else if(!h.has(k)||k.toLowerCase()!==\"set-cookie\")h.set(k,val);else h.append(k,val)}}}}\
-status(s){{this._st=s}}\
-header(k,v,o){{const app=!!(o&&o.append);if(this._res){{if(v===undefined)this._res.headers.delete(k);else if(app)this._res.headers.append(k,v);else this._res.headers.set(k,v);return}}if(!this._h)this._h=[];this._h.push([k,v,app])}}\
-get(k){{return this._var?this._var.get(k):undefined}}\
-set(k,v){{if(!this._var)this._var=new Map();this._var.set(k,v)}}\
+get status(){{return s=>{{this._st=s}}}}\
+get header(){{return(k,v,o)=>{{const app=!!(o&&o.append);if(this._res){{try{{if(v===undefined)this._res.headers.delete(k);else if(app)this._res.headers.append(k,v);else this._res.headers.set(k,v)}}catch(_){{const h=new Headers(this._res.headers);if(v===undefined)h.delete(k);else if(app)h.append(k,v);else h.set(k,v);this._res=new Response(this._res.body,{{status:this._res.status,statusText:this._res.statusText,headers:h}})}}return}}if(!this._h)this._h=[];this._h.push([k,v,app])}}}}\
+get get(){{return k=>this._var?this._var.get(k):undefined}}\
+get set(){{return(k,v)=>{{if(!this._var)this._var=new Map();this._var.set(k,v)}}}}\
 get var(){{return this._var?Object.fromEntries(this._var.entries()):{{}}}}\
-_mkH(ct,extra){{if(!this._h&&!extra)return ct?{{\"content-type\":ct}}:undefined;const h=new Headers();if(ct)h.set(\"content-type\",ct);this._applyH(h);this._h=null;if(extra){{const eh=new Headers(extra);eh.forEach((v,k)=>{{if(k.toLowerCase()===\"set-cookie\")h.append(k,v);else h.set(k,v)}})}}return h}}\
-json(d,s,h){{const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");const st=typeof s===\"number\"?s:(s&&s.status)||this._st;const r=new Response(b,{{status:st,headers:this._mkH(\"application/json\",h||(s&&s.headers))}});this._res=r;this.finalized=true;return r}}\
-text(t,s,h){{const st=typeof s===\"number\"?s:(s&&s.status)||this._st;const r=new Response(t,{{status:st,headers:this._mkH(\"text/plain; charset=UTF-8\",h||(s&&s.headers))}});this._res=r;this.finalized=true;return r}}\
-html(t,s,h){{const st=typeof s===\"number\"?s:(s&&s.status)||this._st;const r=new Response(t,{{status:st,headers:this._mkH(\"text/html; charset=UTF-8\",h||(s&&s.headers))}});this._res=r;this.finalized=true;return r}}\
-body(d,s,h){{const st=typeof s===\"number\"?s:(s&&s.status)||this._st;const r=new Response(d,{{status:st,headers:this._mkH(null,h||(s&&s.headers))}});this._res=r;this.finalized=true;return r}}\
-redirect(l,s=302){{const h=this._mkH(null,null)||new Headers();h.set(\"location\",l);const r=new Response(null,{{status:s,headers:h}});this._res=r;this.finalized=true;return r}}\
-notFound(){{return new Response(\"404 Not Found\",{{status:404,headers:{{\"content-type\":\"text/plain; charset=UTF-8\"}}}})}}}}\
-const {c}_RV=Promise.resolve();const {c}_EP={{}};",
+_mkH(ct,extra){{if(!this._h&&!this._res&&!extra)return ct?{{\"content-type\":ct}}:undefined;const h=this._res?new Headers(this._res.headers):new Headers();this._applyH(h);this._h=null;if(ct)h.set(\"content-type\",ct);if(extra){{const eh=new Headers(extra);eh.forEach((v,k)=>{{if(k.toLowerCase()===\"set-cookie\")h.append(k,v);else h.set(k,v)}})}}return h}}\
+_fin(r){{if(!this.finalized){{this._res=r;this.finalized=true}}return r}}\
+get json(){{return(d,s,h)=>{{const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(b,{{status:st,headers:this._mkH(\"application/json\",h||(s&&s.headers))}}))}}}}\
+get text(){{return(t,s,h)=>{{if(!this._h&&!this._res&&!this._st&&!s&&!h&&!this.finalized)return this._fin(new Response(t));const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(t,{{status:st,headers:this._mkH(\"text/plain; charset=UTF-8\",h||(s&&s.headers))}}))}}}}\
+get html(){{return(t,s,h)=>{{const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(t,{{status:st,headers:this._mkH(\"text/html; charset=UTF-8\",h||(s&&s.headers))}}))}}}}\
+get body(){{return(d,s,h)=>{{const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(d,{{status:st,headers:this._mkH(null,h||(s&&s.headers))}}))}}}}\
+get newResponse(){{return(d,s,h)=>this.body(d,s,h)}}\
+get redirect(){{return(l,s=302)=>{{const h=this._mkH(null,null)||new Headers();h.set(\"location\",String(l));return this._fin(new Response(null,{{status:s,headers:h}}))}}}}\
+get notFound(){{return()=>this._nf?this._nf(this):new Response(\"404 Not Found\",{{status:404,headers:{{\"content-type\":\"text/plain; charset=UTF-8\"}}}})}}\
+get setRenderer(){{return f=>{{this._rnd=f}}}}\
+get render(){{return(x,...a)=>this._rnd?this._rnd(x,...a):this.html(x)}}}}\
+const {c}_RV=Promise.resolve();const {c}_EP={{}};function {c}_E(e){{return e instanceof Error?e:new Error(typeof e===\"string\"?e:undefined,{{cause:e}})}}",
             c = rt.ctx_class
         ));
     }
@@ -141,8 +147,8 @@ const {c}_RV=Promise.resolve();const {c}_EP={{}};",
             "function {rc}(c,hs,nf,oe,mr){{\
 if(mr)c.req._mr=mr;\
 let i=-1,reachedEnd=false;\
-function handleErr(e){{c._h=null;c.error=e;const er=oe(e,c);if(er&&typeof er.then===\"function\")return er.then(r=>{{if(r instanceof Response){{c._res=r;c.finalized=true}}}});if(er instanceof Response){{c._res=er;c.finalized=true}}return {c}_RV}}\
-function runNf(){{try{{const nfr=nf(c);if(nfr&&typeof nfr.then===\"function\")return nfr.then(r=>{{if(r instanceof Response){{c._res=r;c.finalized=true}}}},handleErr);if(nfr instanceof Response){{c._res=nfr;c.finalized=true}}return {c}_RV}}catch(e){{return handleErr(e)}}}}\
+function handleErr(rawE){{const e={c}_E(rawE);c._h=null;c.error=e;const er=oe(e,c);if(er&&typeof er.then===\"function\")return er.then(r=>{{if(r instanceof Response){{c._res=r;c.finalized=true}}}});if(er instanceof Response){{c._res=er;c.finalized=true}}return {c}_RV}}\
+function runNf(){{try{{const nfr=nf(c);if(nfr&&typeof nfr.then===\"function\")return nfr.then(r=>{{if(r instanceof Response){{c.res=r}}}},handleErr);if(nfr instanceof Response){{c.res=nfr}}return {c}_RV}}catch(e){{return handleErr(e)}}}}\
 function step(k){{\
 if(k<=i)return Promise.reject(new Error(\"next() called multiple times\"));\
 i=k;\
@@ -153,9 +159,9 @@ const prevIdx=c.req.routeIndex,prevP=c.req._p;\
 c.req.routeIndex=k;c.req._p=ep;\
 try{{\
 const r=h(c,()=>step(k+1));\
-if(r&&typeof r.then===\"function\")return r.then(v=>{{c.req.routeIndex=prevIdx;c.req._p=prevP;if(v instanceof Response&&!c.finalized){{c._res=v;c.finalized=true}}}},e=>{{c.req.routeIndex=prevIdx;c.req._p=prevP;return handleErr(e)}});\
+if(r&&typeof r.then===\"function\")return r.then(v=>{{c.req.routeIndex=prevIdx;c.req._p=prevP;if(v instanceof Response&&!c.finalized){{c.res=v}}}},e=>{{c.req.routeIndex=prevIdx;c.req._p=prevP;return handleErr(e)}});\
 c.req.routeIndex=prevIdx;c.req._p=prevP;\
-if(r instanceof Response&&!c.finalized){{c._res=r;c.finalized=true}}\
+if(r instanceof Response&&!c.finalized){{c.res=r}}\
 return {c}_RV;\
 }}catch(e){{c.req.routeIndex=prevIdx;c.req._p=prevP;return handleErr(e)}}\
 }}\
@@ -198,13 +204,14 @@ return next();\
     }
     if used.contains("wrap_sub_err") {
         parts.push(format!(
-            "function {w}(eh,h){{return function(c,n){{try{{const r=h(c,n);if(r&&typeof r.then===\"function\")return r.catch(e=>eh(e,c));return r}}catch(e){{return eh(e,c)}}}}}}",
-            w = rt.wrap_sub_err
+            "function {w}(eh,h){{return function(c,n){{const onE=e=>{{const er={c}_E(e);c.error=er;return eh(er,c)}};try{{const r=h(c,n);if(r&&typeof r.then===\"function\")return r.catch(onE);return r}}catch(e){{return onE(e)}}}}}}",
+            w = rt.wrap_sub_err,
+            c = rt.ctx_class
         ));
     }
     if used.contains("make_app") {
         parts.push(format!(
-            "function {}(f){{return{{fetch:f,request(i,init,env,ctx){{const r=i instanceof Request?i:new Request(typeof i===\"string\"&&i.startsWith(\"/\")?\"http://localhost\"+i:i,init);return f(r,env,ctx)}}}}}}",
+            "function {}(f){{return{{fetch:f,request(i,init,env,ctx){{if(i instanceof Request)return f(init?new Request(i,init):i,env,ctx);const s=String(i);return f(new Request(/^https?:\\/\\//.test(s)?s:(s.startsWith(\"/\")?\"http://localhost\"+s:\"http://localhost/\"+s),init),env,ctx)}}}}}}",
             rt.make_app
         ));
     }
@@ -268,9 +275,16 @@ pub fn emit_hono_fetch(
     }
 
     let mut body = String::new();
+    let path_init = if app.strict_trailing_slash {
+        format!("const __ak_p = {}(__ak_req.url);\n", rt.path)
+    } else {
+        format!(
+            "const __ak_rp = {}(__ak_req.url);\nconst __ak_p = (__ak_rp.length > 1 && __ak_rp.charCodeAt(__ak_rp.length - 1) === 47) ? __ak_rp.slice(0, -1) : __ak_rp;\n",
+            rt.path
+        )
+    };
     body.push_str(&format!(
-        "const __ak_m = __ak_req.method;\nconst __ak_isHead = __ak_m === \"HEAD\";\nconst __ak_em = __ak_isHead ? \"GET\" : __ak_m;\nconst __ak_p = {}(__ak_req.url);\nconst __ak_hs = [];\n{}",
-        rt.path,
+        "const __ak_m = __ak_req.method;\nconst __ak_isHead = __ak_m === \"HEAD\";\nconst __ak_em = __ak_isHead ? \"GET\" : __ak_m;\n{path_init}const __ak_hs = [];\n{}",
         if app.track_route_meta { "const __ak_mr = [];\n" } else { "" }
     ));
 
@@ -331,34 +345,12 @@ pub fn emit_hono_fetch(
         if route.path.is_static {
             let push_stmts = make_push_stmts(&ep_ref);
             let path_lit = serde_json::to_string(&route.path.raw).unwrap();
-            let path_cond = if route.is_middleware {
-                let prefix_slash = if route.path.raw == "/" {
-                    "/".to_string()
-                } else {
-                    format!("{}/", route.path.raw.trim_end_matches('/'))
-                };
-                if route.path.raw == "/" {
-                    "true".to_string()
-                } else {
-                    format!(
-                        "(__ak_p === {path_lit} || __ak_p.startsWith({}))",
-                        serde_json::to_string(&prefix_slash).unwrap()
-                    )
-                }
-            } else if !app.strict_trailing_slash && route.path.raw != "/" {
-                let alt = format!("{}/", route.path.raw.trim_end_matches('/'));
-                format!(
-                    "(__ak_p === {path_lit} || __ak_p === {})",
-                    serde_json::to_string(&alt).unwrap()
-                )
-            } else {
-                format!("__ak_p === {path_lit}")
-            };
+            let path_cond = format!("__ak_p === {path_lit}");
             body.push_str(&format!(
                 "if ({method_cond} && {path_cond}) {{ {push_stmts} }}\n"
             ));
         } else {
-            let (re_src, param_names) = build_route_regex(&route.path, route.is_middleware);
+            let (re_src, param_names) = build_route_regex(&route.path);
             let re_lit = serde_json::to_string(&re_src).unwrap();
             let m_var = format!("__ak_rm{ri}");
             if !param_names.is_empty() {
@@ -367,18 +359,20 @@ pub fn emit_hono_fetch(
             let (param_decl, params_ref) = if param_names.is_empty() {
                 (String::new(), ep_ref.clone())
             } else {
-                let entries: Vec<String> = param_names
-                    .iter()
-                    .enumerate()
-                    .map(|(pi, pname)| {
-                        format!(
-                            "{}: {}({m_var}[{}] || \"\")",
-                            serde_json::to_string(pname).unwrap(),
-                            rt.dec,
-                            pi + 1
-                        )
-                    })
-                    .collect();
+                // Hono v5 parity: duplicate param names keep the FIRST match; optional absent params stay `undefined`.
+                let mut seen = BTreeSet::new();
+                let mut entries: Vec<String> = Vec::new();
+                for (pi, pname) in param_names.iter().enumerate() {
+                    if !seen.insert(pname.as_str()) {
+                        continue;
+                    }
+                    let g = pi + 1;
+                    entries.push(format!(
+                        "{}: {m_var}[{g}] === undefined ? undefined : {}({m_var}[{g}])",
+                        serde_json::to_string(pname).unwrap(),
+                        rt.dec
+                    ));
+                }
                 let pv = format!("__ak_ps{ri}");
                 (format!("const {pv} = {{ {} }}; ", entries.join(", ")), pv)
             };
@@ -401,7 +395,7 @@ pub fn emit_hono_fetch(
     };
 
     body.push_str(&format!(
-        "const __ak_c = new {}(__ak_req, __ak_env, __ak_ctx, {ep_ref}, __ak_p);\n",
+        "const __ak_c = new {}(__ak_req, __ak_env, __ak_ctx, {ep_ref}, __ak_p, {nf_expr});\n",
         rt.ctx_class
     ));
     body.push_str(&format!(
@@ -442,7 +436,7 @@ fn escape_regex_literal(s: &str) -> String {
 
 /// Build an exact Hono-compatible regex for parametric/wildcard paths, including
 /// trailing regex slash parity (e.g. `/:rest{.+}` matching across `/`).
-fn build_route_regex(path: &ParsedPath, is_middleware: bool) -> (String, Vec<String>) {
+fn build_route_regex(path: &ParsedPath) -> (String, Vec<String>) {
     let mut re = String::from("^");
     let mut names = Vec::new();
     let len = path.segments.len();
@@ -480,11 +474,7 @@ fn build_route_regex(path: &ParsedPath, is_middleware: bool) -> (String, Vec<Str
         }
     }
 
-    if is_middleware && !path.has_wildcard {
-        re.push_str("(?:/.*)?$");
-    } else {
-        re.push('$');
-    }
+    re.push('$');
     (re, names)
 }
 
@@ -499,21 +489,28 @@ fn emit_scalar_fast_path(
     used.insert("on_error");
 
     let mut body = String::new();
+    let path_init = if app.strict_trailing_slash {
+        format!("const __ak_p = {}(__ak_req.url);\n", rt.path)
+    } else {
+        format!(
+            "const __ak_rp = {}(__ak_req.url);\nconst __ak_p = (__ak_rp.length > 1 && __ak_rp.charCodeAt(__ak_rp.length - 1) === 47) ? __ak_rp.slice(0, -1) : __ak_rp;\n",
+            rt.path
+        )
+    };
     body.push_str(&format!(
-        "const __ak_m = __ak_req.method;\nconst __ak_isHead = __ak_m === \"HEAD\";\nconst __ak_em = __ak_isHead ? \"GET\" : __ak_m;\nconst __ak_p = {}(__ak_req.url);\n",
-        rt.path
+        "const __ak_m = __ak_req.method;\nconst __ak_isHead = __ak_m === \"HEAD\";\nconst __ak_em = __ak_isHead ? \"GET\" : __ak_m;\n{path_init}"
     ));
 
     let wrap_return = |expr: &str, is_head_eligible: bool| -> String {
         if is_head_eligible {
             format!(
-                "return Promise.resolve({expr}).then((__ak_r) => (__ak_isHead ? {}(__ak_r) : __ak_r)).catch((__ak_e) => {}(__ak_e));",
-                rt.head, rt.on_error
+                "return Promise.resolve({expr}).then((__ak_r) => {{ const __ak_v = __ak_r == null ? {}() : __ak_r; return __ak_isHead ? {}(__ak_v) : __ak_v; }}).catch((__ak_e) => {}(__ak_e));",
+                rt.not_found, rt.head, rt.on_error
             )
         } else {
             format!(
-                "return Promise.resolve({expr}).catch((__ak_e) => {}(__ak_e));",
-                rt.on_error
+                "return Promise.resolve({expr}).then((__ak_r) => (__ak_r == null ? {}() : __ak_r)).catch((__ak_e) => {}(__ak_e));",
+                rt.not_found, rt.on_error
             )
         }
     };
@@ -553,7 +550,7 @@ fn emit_scalar_fast_path(
             }
             if needs_regex {
                 // R10-12d: Use regex for custom-regex/wildcard/optional routes (e.g. /files/:rest{.+})!
-                let (re_src, param_names) = build_route_regex(&route.path, false);
+                let (re_src, param_names) = build_route_regex(&route.path);
                 let re_lit = serde_json::to_string(&re_src).unwrap();
                 let m_var = format!("__ak_sm{idx}");
                 let mut param_binds = String::new();

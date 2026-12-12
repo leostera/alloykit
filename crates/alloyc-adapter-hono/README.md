@@ -1,11 +1,12 @@
 # `alloyc-adapter-hono`
 
-Post-bundle **Hono v5** framework adapter (`HonoAdapter`).
+Post-bundle **Hono v4/v5** framework adapter (`HonoAdapter`).
 
 ## Responsibilities
-- Detects bundled `Hono` classes (with or without SourceMap V3 provenance), unfolds chained route registrations (`pre_normalize`), and scalarizes `c.req` / `c.json` / `c.text` / `c.html` / `c.redirect` handlers.
-- Compiles route trees, middleware chains, sub-routers (`app.route`), `hono/route` (`matchedRoutes`, `routePath`), `@hono/{zod,standard,valibot}-validator` hooks, `onError`, `notFound`, and `{ fetch }` wrappers (`Sentry.withSentry`, `instrument`) into `alloyc_air::hono::HonoAppIr`, lowered via `alloyc-codegen-js`.
-- Declares Hono erasure markers on `AdapterResult` so `alloyc-opt` remains framework-agnostic.
+- Detects bundled `Hono` / `HonoBase` classes (with or without SourceMap V3 provenance), unfolds minified comma-chained route registrations and factory comma-returns (`pre_normalize`), and scalarizes `c.req` / `c.json` / `c.text` / `c.html` / `c.redirect` handlers (`scalarize.rs`).
+- Compiles top-level and function-scoped route trees (including `createApp()` factories returning `Sentry.withSentry(opts, app)` or `instrument(app, opts)`), middleware chains, sub-routers (`app.route`), `hono/route` (`matchedRoutes`, `routePath`), `hono/factory` (`createFactory().createHandlers(...)`, `createMiddleware`, `createApp`), `@hono/{zod,standard,valibot}-validator` hooks, `hono-openapi` (`describeRoute` pure-metadata elision, `generateSpecs` sound bailout), `onError`, and `notFound` into `crate::ir::HonoAppIr`, lowered directly via `crate::codegen::emit_hono_fetch`.
+- Enforces fixpoint sub-router bailout whenever a sub-router is mounted into an uncompiled parent, emits Hono erasure markers and `erased_packages: ["hono"]` strictly when zero uncompiled Hono instances remain, and reports structured `Diagnostic`s (`hono.app.compiled`, `hono.subapp.inlined`, `hono.app.fallback`, `hono.partial.no_erasure`).
 
 ## Boundaries (Enforced by `semguard`)
+- All Hono-specific IR, analysis, scalarization, and JS codegen live strictly inside this crate.
 - Must not depend on `alloyc-opt`, `rquickjs`, or sibling adapters (`alloyc-adapter-schema`, etc.).
