@@ -1,6 +1,9 @@
+mod static_zod;
+
 use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter};
-use alloyc_air::schema::{emit_valibot_parser, emit_zod_parser, SchemaIr};
-use alloyc_mir::TextEdit;
+use alloyc_air::schema::SchemaIr;
+use alloyc_codegen_js::{emit_valibot_parser, emit_zod_parser};
+use alloyc_mir::{ScopeStack, TextEdit};
 use oxc_ast::ast::{BindingPattern, CallExpression, Expression, Program, Statement};
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
@@ -8,7 +11,10 @@ use rquickjs::{Context, Runtime};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::time::{Duration, Instant};
 
-pub struct ZodAdapter;
+pub struct SchemaAdapter;
+
+/// Backwards-compatible alias for `SchemaAdapter`.
+pub type ZodAdapter = SchemaAdapter;
 
 const SCHEMA_INSPECTOR_JS: &str = r#"
 function __ak_is_identity_fn(fn) {
@@ -305,9 +311,9 @@ struct InspectedSchema {
     ir: SchemaIr,
 }
 
-impl BundleAdapter for ZodAdapter {
+impl BundleAdapter for SchemaAdapter {
     fn name(&self) -> &'static str {
-        "zod"
+        "schema"
     }
 
     fn transform(&self, ctx: &AdapterContext<'_>) -> AdapterResult {
@@ -480,18 +486,151 @@ impl BundleAdapter for ZodAdapter {
         root_vars.sort();
         root_vars.dedup();
 
-        let slice_js = slice_in_bundle_vars(ctx.program, ctx.source, &root_vars);
+        // 3a. Pure-Rust static Zod AST fast-path: resolve straightforward `z.object(...)` /
+        //     `z.string().email()` / etc. schemas directly from the Oxc AST with ZERO QuickJS startup!
+        //     Only unresolved targets fall back to the QuickJS sandbox.
+        let mut inspected_map: FxHashMap<String, InspectedSchema> = FxHashMap::default();
+        let static_env = static_zod::StaticZodEnv::detect(
+            ctx.program,
+            ctx.source,
+            &zod_namespaces,
+            ctx.provenance,
+        );
+        if !static_env.is_empty() {
+            // Collect initializer AST expressions by var name
+            let mut decl_exprs: FxHashMap<&str, &Expression<'_>> = FxHashMap::default();
+            for stmt in &ctx.program.body {
+                if let Statement::VariableDeclaration(vd) = stmt {
+                    for d in &vd.declarations {
+                        if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init)
+                        {
+                            decl_exprs.insert(id.name.as_str(), init);
+                        }
+                    }
+                }
+            }
 
-        let mut all_eval_targets: Vec<String> = root_vars.clone();
-        let mut full_slice = slice_js;
-        for (tmp, expr_src) in &extra_eval_vars {
-            full_slice.push_str(&format!("const {tmp} = ({expr_src});\n"));
-            all_eval_targets.push(tmp.clone());
+            // Fixpoint extract root_vars (handles `const A = z.string(); const B = z.object({ a: A })`)
+            let mut resolved_ir: FxHashMap<String, SchemaIr> = FxHashMap::default();
+            for _ in 0..8 {
+                let prev = resolved_ir.len();
+                for v in &root_vars {
+                    if resolved_ir.contains_key(v) {
+                        continue;
+                    }
+                    if let Some(&init_expr) = decl_exprs.get(v.as_str()) {
+                        if let Some(ir) =
+                            static_zod::try_extract_zod_expr(init_expr, &static_env, &resolved_ir)
+                        {
+                            resolved_ir.insert(v.clone(), ir);
+                        }
+                    }
+                }
+                if resolved_ir.len() == prev {
+                    break;
+                }
+            }
+            for (v, ir) in &resolved_ir {
+                inspected_map.insert(
+                    v.clone(),
+                    InspectedSchema {
+                        vendor: "zod".to_string(),
+                        ir: ir.clone(),
+                    },
+                );
+            }
+
+            // Extract inline / compile-arg expressions in-place during a single AST walk
+            let mut span_to_tmp: FxHashMap<(usize, usize), String> = FxHashMap::default();
+            for (i, &(s, e, _)) in scanner.inline_exprs.iter().enumerate() {
+                span_to_tmp.insert((s, e), format!("__ak_inl_{i}"));
+            }
+            for (i, &(_, _, as_, ae, _)) in scanner.compile_sites.iter().enumerate() {
+                span_to_tmp.insert((as_, ae), format!("__ak_cmp_{i}"));
+            }
+            if !span_to_tmp.is_empty() {
+                struct InlineStaticExtractor<'b> {
+                    span_to_tmp: &'b FxHashMap<(usize, usize), String>,
+                    env: &'b static_zod::StaticZodEnv,
+                    resolved: &'b FxHashMap<String, SchemaIr>,
+                    out: &'b mut FxHashMap<String, InspectedSchema>,
+                }
+                impl<'a> Visit<'a> for InlineStaticExtractor<'_> {
+                    fn visit_expression(&mut self, expr: &Expression<'a>) {
+                        let sp = expr.span();
+                        if let Some(tmp) = self.span_to_tmp.get(&(sp.start as usize, sp.end as usize))
+                        {
+                            if let Some(ir) =
+                                static_zod::try_extract_zod_expr(expr, self.env, self.resolved)
+                            {
+                                self.out.insert(
+                                    tmp.clone(),
+                                    InspectedSchema {
+                                        vendor: "zod".to_string(),
+                                        ir,
+                                    },
+                                );
+                            }
+                        }
+                        walk::walk_expression(self, expr);
+                    }
+                }
+                let mut ext = InlineStaticExtractor {
+                    span_to_tmp: &span_to_tmp,
+                    env: &static_env,
+                    resolved: &resolved_ir,
+                    out: &mut inspected_map,
+                };
+                ext.visit_program(ctx.program);
+            }
         }
 
-        let Ok(inspected_map) = eval_schemas_in_quickjs(&full_slice, &all_eval_targets) else {
-            return AdapterResult::default();
-        };
+        // 3b. QuickJS sandbox fallback ONLY for targets not resolved statically above!
+        let mut fallback_roots: Vec<String> = Vec::new();
+        let mut fallback_extras: Vec<(String, String)> = Vec::new();
+        let mut fallback_targets: Vec<String> = Vec::new();
+
+        for v in &root_vars {
+            if !inspected_map.contains_key(v) {
+                fallback_roots.push(v.clone());
+                fallback_targets.push(v.clone());
+            }
+        }
+        for (i, (tmp, expr_src)) in extra_eval_vars.iter().enumerate() {
+            if !inspected_map.contains_key(tmp) {
+                if i < scanner.inline_exprs.len() {
+                    for r in &scanner.inline_exprs[i].2 {
+                        if decl_inits.contains_key(r) {
+                            fallback_roots.push(r.clone());
+                        }
+                    }
+                } else {
+                    let ci = i - scanner.inline_exprs.len();
+                    for r in &scanner.compile_sites[ci].4 {
+                        if decl_inits.contains_key(r) {
+                            fallback_roots.push(r.clone());
+                        }
+                    }
+                }
+                fallback_extras.push((tmp.clone(), expr_src.clone()));
+                fallback_targets.push(tmp.clone());
+            }
+        }
+
+        if !fallback_targets.is_empty() {
+            fallback_roots.sort();
+            fallback_roots.dedup();
+            let slice_js = slice_in_bundle_vars(ctx.program, ctx.source, &fallback_roots);
+            let mut full_slice = slice_js;
+            for (tmp, expr_src) in &fallback_extras {
+                full_slice.push_str(&format!("const {tmp} = ({expr_src});\n"));
+            }
+            if let Ok(qjs_map) = eval_schemas_in_quickjs(&full_slice, &fallback_targets) {
+                for (k, v) in qjs_map {
+                    inspected_map.entry(k).or_insert(v);
+                }
+            }
+        }
 
         if inspected_map.is_empty() {
             return AdapterResult::default();
@@ -534,7 +673,7 @@ impl BundleAdapter for ZodAdapter {
                 hono_wrapper_fns: &hono_wrapper_fns,
                 valibot_call_fns: &valibot_call_fns,
                 skip_spans: &skip_spans,
-                shadowed: FxHashSet::default(),
+                scope: ScopeStack::new(),
                 escaped: FxHashSet::default(),
             };
             esc.visit_program(ctx.program);
@@ -613,10 +752,30 @@ impl BundleAdapter for ZodAdapter {
             }
         }
 
+        let mut erasure_init_markers: Vec<&'static str> = Vec::new();
+        let mut erasure_decl_markers: Vec<&'static str> = Vec::new();
+        if erased_pkgs.contains("zod") {
+            erasure_init_markers.push("__zod_global");
+            erasure_decl_markers.extend_from_slice(&[
+                "$Zod",
+                "ZodError",
+                "ZodType",
+                "ZodString",
+                "ZodObject",
+                "_zod",
+                "new WeakSet([Object.prototype",
+            ]);
+        }
+        if erased_pkgs.contains("valibot") {
+            erasure_decl_markers.push("~run");
+        }
+
         AdapterResult {
             edits: non_overlapping,
             compiled_sites,
             erased_packages: erased_pkgs,
+            erasure_init_markers,
+            erasure_decl_markers,
         }
     }
 }
@@ -789,12 +948,66 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
     }
 }
 
+fn push_binding_names_filtered<'a, F: Fn(&str) -> bool>(
+    pat: &BindingPattern<'a>,
+    scope: &mut ScopeStack<'a>,
+    pred: &F,
+) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => scope.push_if(id.name.as_str(), pred),
+        BindingPattern::ObjectPattern(obj) => {
+            for p in &obj.properties {
+                push_binding_names_filtered(&p.value, scope, pred);
+            }
+            if let Some(r) = &obj.rest {
+                push_binding_names_filtered(&r.argument, scope, pred);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for el in &arr.elements {
+                if let Some(bp) = el.as_binding_pattern() {
+                    push_binding_names_filtered(bp, scope, pred);
+                }
+            }
+            if let Some(r) = &arr.rest {
+                push_binding_names_filtered(&r.argument, scope, pred);
+            }
+        }
+        BindingPattern::AssignmentPattern(a) => push_binding_names_filtered(&a.left, scope, pred),
+    }
+}
+
+fn push_stmt_decl_names_filtered<'a, F: Fn(&str) -> bool>(
+    stmt: &Statement<'a>,
+    scope: &mut ScopeStack<'a>,
+    pred: &F,
+) {
+    match stmt {
+        Statement::VariableDeclaration(vd) => {
+            for d in &vd.declarations {
+                push_binding_names_filtered(&d.id, scope, pred);
+            }
+        }
+        Statement::FunctionDeclaration(f) => {
+            if let Some(id) = &f.id {
+                scope.push_if(id.name.as_str(), pred);
+            }
+        }
+        Statement::ClassDeclaration(c) => {
+            if let Some(id) = &c.id {
+                scope.push_if(id.name.as_str(), pred);
+            }
+        }
+        _ => {}
+    }
+}
+
 struct SchemaEscapeVisitor<'a> {
     safe_vars: &'a FxHashSet<String>,
     hono_wrapper_fns: &'a FxHashSet<String>,
     valibot_call_fns: &'a FxHashSet<String>,
     skip_spans: &'a [(usize, usize)],
-    shadowed: FxHashSet<String>,
+    scope: ScopeStack<'a>,
     escaped: FxHashSet<String>,
 }
 
@@ -806,55 +1019,61 @@ impl SchemaEscapeVisitor<'_> {
     }
 }
 
-impl<'a> Visit<'a> for SchemaEscapeVisitor<'_> {
+impl<'a> Visit<'a> for SchemaEscapeVisitor<'a> {
     fn visit_function(
         &mut self,
         func: &oxc_ast::ast::Function<'a>,
         flags: oxc_syntax::scope::ScopeFlags,
     ) {
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
+        let pred = |n: &str| self.safe_vars.contains(n);
         if let Some(id) = &func.id {
-            self.shadowed.insert(id.name.as_str().to_string());
+            self.scope.push_if(id.name.as_str(), &pred);
         }
         for p in &func.params.items {
-            let mut ns = Vec::new();
-            collect_binding_names(&p.pattern, &mut ns);
-            self.shadowed.extend(ns);
+            push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
+        }
+        if let Some(r) = &func.params.rest {
+            push_binding_names_filtered(&r.rest.argument, &mut self.scope, &pred);
         }
         walk::walk_function(self, func, flags);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_arrow_function_expression(
         &mut self,
         arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
     ) {
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
+        let pred = |n: &str| self.safe_vars.contains(n);
         for p in &arrow.params.items {
-            let mut ns = Vec::new();
-            collect_binding_names(&p.pattern, &mut ns);
-            self.shadowed.extend(ns);
+            push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
+        }
+        if let Some(r) = &arrow.params.rest {
+            push_binding_names_filtered(&r.rest.argument, &mut self.scope, &pred);
         }
         walk::walk_arrow_function_expression(self, arrow);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_function_body(&mut self, body: &oxc_ast::ast::FunctionBody<'a>) {
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
+        let pred = |n: &str| self.safe_vars.contains(n);
         for s in &body.statements {
-            collect_top_level_decl_names(s, &mut self.shadowed);
+            push_stmt_decl_names_filtered(s, &mut self.scope, &pred);
         }
         walk::walk_function_body(self, body);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
+        let pred = |n: &str| self.safe_vars.contains(n);
         for s in &block.body {
-            collect_top_level_decl_names(s, &mut self.shadowed);
+            push_stmt_decl_names_filtered(s, &mut self.scope, &pred);
         }
         walk::walk_block_statement(self, block);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_expression(&mut self, expr: &Expression<'a>) {
@@ -869,7 +1088,7 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'_> {
         if let Expression::Identifier(id) = unwrap_parens(&me.object) {
             let name = id.name.as_str();
             if self.safe_vars.contains(name)
-                && !self.shadowed.contains(name)
+                && !self.scope.is_shadowed(name)
                 && matches!(
                     me.property.name.as_str(),
                     "parse" | "safeParse" | "parseAsync" | "safeParseAsync" | "is"
@@ -923,7 +1142,7 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'_> {
 
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
         let name = it.name.as_str();
-        if self.safe_vars.contains(name) && !self.shadowed.contains(name) {
+        if self.safe_vars.contains(name) && !self.scope.is_shadowed(name) {
             self.escaped.insert(name.to_string());
         }
     }

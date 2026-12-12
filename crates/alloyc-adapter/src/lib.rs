@@ -14,6 +14,13 @@ pub struct AdapterResult {
     pub edits: Vec<TextEdit>,
     pub compiled_sites: usize,
     pub erased_packages: FxHashSet<String>,
+    /// Framework-specific top-level init statement substrings safe to drop when the package
+    /// is erased (e.g. `"__zod_global"`, `"SmartRouter"`). Declared by each adapter so
+    /// `alloyc-opt` remains 100% framework-agnostic.
+    pub erasure_init_markers: Vec<&'static str>,
+    /// Framework-specific declaration substrings identifying library code when SourceMap V3
+    /// provenance is unavailable (e.g. `"$Zod"`, `"HonoBase"`, `"~run"`).
+    pub erasure_decl_markers: Vec<&'static str>,
 }
 
 /// Shared read-only context passed to every `BundleAdapter`.
@@ -26,7 +33,7 @@ pub struct AdapterContext<'a> {
 
 /// Pluggable post-bundle framework adapter contract (mirrors `@alloykit/core`'s `AlloyKitAdapter`).
 pub trait BundleAdapter: Send + Sync {
-    /// Human-readable adapter identifier (e.g. `"hono"`, `"zod"`, `"trpc"`).
+    /// Human-readable adapter identifier (e.g. `"hono"`, `"schema"`, `"trpc"`).
     fn name(&self) -> &'static str;
 
     /// Optional source normalization pass before main analysis (e.g., unfolding

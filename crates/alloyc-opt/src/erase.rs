@@ -1,5 +1,5 @@
 use alloyc_adapter::ProvenanceIndex;
-use alloyc_mir::{ReachabilityGraph, StmtNode, TextEdit};
+use alloyc_mir::{ReachabilityGraph, ScopeStack, StmtNode, TextEdit};
 use oxc_ast::ast::{
     BindingPattern, ClassElement, Expression, ObjectPropertyKind, Program, Statement,
     VariableDeclarationKind,
@@ -8,159 +8,159 @@ use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-/// Lexically scope-aware free-identifier reference collector so minified function
-/// parameters (`e`, `t`, `n`, `r`, `i`) never falsely pin top-level minified library vars!
-struct RefCollector {
-    refs: FxHashSet<String>,
-    shadowed: FxHashSet<String>,
+/// Framework-supplied marker substrings declaring which top-level init statements and
+/// unmapped library declarations belong to erased packages. Passed in from `BundleAdapter`
+/// results so `alloyc-opt` remains 100% framework-agnostic.
+#[derive(Debug, Default)]
+pub struct ErasureMarkers<'a> {
+    pub init_markers: &'a [&'static str],
+    pub decl_markers: &'a [&'static str],
 }
 
-impl<'a> Visit<'a> for RefCollector {
+fn push_binding_names<'a>(pat: &BindingPattern<'a>, scope: &mut ScopeStack<'a>) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => scope.push(id.name.as_str()),
+        BindingPattern::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                push_binding_names(&prop.value, scope);
+            }
+            if let Some(rest) = &obj.rest {
+                push_binding_names(&rest.argument, scope);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for elem in &arr.elements {
+                if let Some(bp) = elem.as_binding_pattern() {
+                    push_binding_names(bp, scope);
+                }
+            }
+            if let Some(rest) = &arr.rest {
+                push_binding_names(&rest.argument, scope);
+            }
+        }
+        BindingPattern::AssignmentPattern(assign) => push_binding_names(&assign.left, scope),
+    }
+}
+
+fn push_block_decls<'a>(stmts: &[Statement<'a>], scope: &mut ScopeStack<'a>) {
+    for s in stmts {
+        match s {
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    push_binding_names(&d.id, scope);
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    scope.push(id.name.as_str());
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    scope.push(id.name.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Lexically scope-aware free-identifier reference collector using zero-copy `ScopeStack<'a>`
+/// so minified function parameters (`e`, `t`, `n`, `r`, `i`) never falsely pin top-level
+/// library vars and entering/exiting scopes performs ZERO `HashSet::clone()` calls.
+struct RefCollector<'a> {
+    refs: FxHashSet<&'a str>,
+    scope: ScopeStack<'a>,
+}
+
+impl<'a> Visit<'a> for RefCollector<'a> {
     fn visit_function(&mut self, func: &oxc_ast::ast::Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
         if let Some(id) = &func.id {
-            self.shadowed.insert(id.name.as_str().to_string());
+            self.scope.push(id.name.as_str());
         }
         for p in &func.params.items {
-            let mut names = Vec::new();
-            collect_binding_names(&p.pattern, &mut names);
-            self.shadowed.extend(names);
+            push_binding_names(&p.pattern, &mut self.scope);
         }
         if let Some(rest) = &func.params.rest {
-            let mut names = Vec::new();
-            collect_binding_names(&rest.rest.argument, &mut names);
-            self.shadowed.extend(names);
+            push_binding_names(&rest.rest.argument, &mut self.scope);
         }
         walk::walk_function(self, func, flags);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_arrow_function_expression(&mut self, arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
         for p in &arrow.params.items {
-            let mut names = Vec::new();
-            collect_binding_names(&p.pattern, &mut names);
-            self.shadowed.extend(names);
+            push_binding_names(&p.pattern, &mut self.scope);
         }
         if let Some(rest) = &arrow.params.rest {
-            let mut names = Vec::new();
-            collect_binding_names(&rest.rest.argument, &mut names);
-            self.shadowed.extend(names);
+            push_binding_names(&rest.rest.argument, &mut self.scope);
         }
         walk::walk_arrow_function_expression(self, arrow);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_function_body(&mut self, body: &oxc_ast::ast::FunctionBody<'a>) {
-        let prev = self.shadowed.clone();
-        for s in &body.statements {
-            match s {
-                Statement::VariableDeclaration(vd) => {
-                    for d in &vd.declarations {
-                        let mut names = Vec::new();
-                        collect_binding_names(&d.id, &mut names);
-                        self.shadowed.extend(names);
-                    }
-                }
-                Statement::FunctionDeclaration(f) => {
-                    if let Some(id) = &f.id {
-                        self.shadowed.insert(id.name.as_str().to_string());
-                    }
-                }
-                Statement::ClassDeclaration(c) => {
-                    if let Some(id) = &c.id {
-                        self.shadowed.insert(id.name.as_str().to_string());
-                    }
-                }
-                _ => {}
-            }
-        }
+        let mark = self.scope.mark();
+        push_block_decls(&body.statements, &mut self.scope);
         walk::walk_function_body(self, body);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
-        let prev = self.shadowed.clone();
-        for s in &block.body {
-            match s {
-                Statement::VariableDeclaration(vd) => {
-                    for d in &vd.declarations {
-                        let mut names = Vec::new();
-                        collect_binding_names(&d.id, &mut names);
-                        self.shadowed.extend(names);
-                    }
-                }
-                Statement::FunctionDeclaration(f) => {
-                    if let Some(id) = &f.id {
-                        self.shadowed.insert(id.name.as_str().to_string());
-                    }
-                }
-                Statement::ClassDeclaration(c) => {
-                    if let Some(id) = &c.id {
-                        self.shadowed.insert(id.name.as_str().to_string());
-                    }
-                }
-                _ => {}
-            }
-        }
+        let mark = self.scope.mark();
+        push_block_decls(&block.body, &mut self.scope);
         walk::walk_block_statement(self, block);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
         if let Some(param) = &clause.param {
-            let mut names = Vec::new();
-            collect_binding_names(&param.pattern, &mut names);
-            self.shadowed.extend(names);
+            push_binding_names(&param.pattern, &mut self.scope);
         }
         walk::walk_catch_clause(self, clause);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
         if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
             for d in &vd.declarations {
-                let mut names = Vec::new();
-                collect_binding_names(&d.id, &mut names);
-                self.shadowed.extend(names);
+                push_binding_names(&d.id, &mut self.scope);
             }
         }
         walk::walk_for_statement(self, stmt);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
         if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
             for d in &vd.declarations {
-                let mut names = Vec::new();
-                collect_binding_names(&d.id, &mut names);
-                self.shadowed.extend(names);
+                push_binding_names(&d.id, &mut self.scope);
             }
         }
         walk::walk_for_in_statement(self, stmt);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
         if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
             for d in &vd.declarations {
-                let mut names = Vec::new();
-                collect_binding_names(&d.id, &mut names);
-                self.shadowed.extend(names);
+                push_binding_names(&d.id, &mut self.scope);
             }
         }
         walk::walk_for_of_statement(self, stmt);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
         let name = it.name.as_str();
-        if !self.shadowed.contains(name) {
-            self.refs.insert(name.to_string());
+        if !self.scope.is_shadowed(name) {
+            self.refs.insert(name);
         }
     }
 }
@@ -168,19 +168,19 @@ impl<'a> Visit<'a> for RefCollector {
 fn collect_refs_stmt(stmt: &Statement<'_>) -> FxHashSet<String> {
     let mut c = RefCollector {
         refs: FxHashSet::default(),
-        shadowed: FxHashSet::default(),
+        scope: ScopeStack::new(),
     };
     c.visit_statement(stmt);
-    c.refs
+    c.refs.into_iter().map(str::to_string).collect()
 }
 
 fn collect_refs_expr(expr: &oxc_ast::ast::Expression<'_>) -> FxHashSet<String> {
     let mut c = RefCollector {
         refs: FxHashSet::default(),
-        shadowed: FxHashSet::default(),
+        scope: ScopeStack::new(),
     };
     c.visit_expression(expr);
-    c.refs
+    c.refs.into_iter().map(str::to_string).collect()
 }
 
 fn collect_binding_names(pat: &BindingPattern<'_>, out: &mut Vec<String>) {
@@ -208,13 +208,11 @@ fn collect_binding_names(pat: &BindingPattern<'_>, out: &mut Vec<String>) {
     }
 }
 
-fn is_known_lib_init(text: &str) -> bool {
+fn is_known_lib_init(text: &str, markers: &ErasureMarkers<'_>) -> bool {
     let t = text.trim();
-    if t.contains("__zod_global")
-        || t.contains("__export(")
-        || t.contains("SmartRouter")
-        || t.contains("xstate.init")
+    if t.contains("__export(")
         || (t.starts_with("init_") && t.ends_with("();"))
+        || markers.init_markers.iter().any(|m| t.contains(m))
     {
         return true;
     }
@@ -349,38 +347,12 @@ fn is_pure_top_level_decl_stmt(stmt: &Statement<'_>) -> bool {
     }
 }
 
-fn looks_like_erased_lib_decl(text: &str, erased_pkgs: &FxHashSet<String>) -> bool {
-    if text.contains("/* @__PURE__ */")
+fn looks_like_erased_lib_decl(text: &str, markers: &ErasureMarkers<'_>) -> bool {
+    text.contains("/* @__PURE__ */")
         || text.contains("/*#__PURE__*/")
         || text.contains("__esm(")
         || text.contains("__commonJS(")
-    {
-        return true;
-    }
-    if erased_pkgs.contains("zod")
-        && (text.contains("$Zod")
-            || text.contains("ZodError")
-            || text.contains("ZodType")
-            || text.contains("ZodString")
-            || text.contains("ZodObject")
-            || text.contains("_zod")
-            || text.contains("new WeakSet([Object.prototype"))
-    {
-        return true;
-    }
-    if erased_pkgs.contains("hono")
-        && (text.contains("SmartRouter")
-            || text.contains("HonoBase")
-            || text.contains("RegExpRouter")
-            || text.contains("LinearRouter")
-            || text.contains("TrieRouter"))
-    {
-        return true;
-    }
-    if erased_pkgs.contains("valibot") && text.contains("~run") {
-        return true;
-    }
-    false
+        || markers.decl_markers.iter().any(|m| text.contains(m))
 }
 
 /// Identify bundler `__export` runtime helper identifiers (both unminified `__export`
@@ -456,6 +428,7 @@ pub fn compute_dead_library_erase(
     program: &Program<'_>,
     source: &str,
     erased_pkgs: &FxHashSet<String>,
+    markers: &ErasureMarkers<'_>,
     provenance: Option<&ProvenanceIndex>,
     prefix_shift: usize,
 ) -> EraseOutput {
@@ -468,14 +441,19 @@ pub fn compute_dead_library_erase(
 
     let export_helpers = collect_export_helper_names(program, source);
 
-    // Without provenance, transitively identify erased-library declarations so internal Zod/Hono
-    // helper vars (e.g. `var X = zodHelper(...)`) are not falsely marked as user side-effect roots,
-    // while user side-effecting decls (`var unused = bump()`, `class C { static x = (ran = true) }`)
-    // ALWAYS stay roots (R10-1 & R10-3)!
+    // Collect free refs once per statement so we never walk the AST twice.
+    let mut cached_refs: Vec<Option<FxHashSet<String>>> = program
+        .body
+        .iter()
+        .map(|stmt| Some(collect_refs_stmt(stmt)))
+        .collect();
+
+    // Without provenance, transitively identify erased-library declarations using adapter-declared
+    // markers so internal library helpers are not falsely marked as user side-effect roots,
+    // while user side-effecting decls ALWAYS stay roots (R10-1 & R10-3).
     let mut lib_decl_stmts: FxHashSet<usize> = FxHashSet::default();
     if provenance.is_none() {
         let mut stmt_decl_names: Vec<Vec<String>> = Vec::with_capacity(program.body.len());
-        let mut stmt_ref_sets: Vec<FxHashSet<String>> = Vec::with_capacity(program.body.len());
         let mut lib_names: FxHashSet<String> = FxHashSet::default();
         for (idx, stmt) in program.body.iter().enumerate() {
             let mut ds = Vec::new();
@@ -503,12 +481,11 @@ pub fn compute_dead_library_erase(
                 lib_decl_stmts.insert(idx);
                 lib_names.insert(ns);
             }
-            if looks_like_erased_lib_decl(text, erased_pkgs) || is_known_lib_init(text) {
+            if looks_like_erased_lib_decl(text, markers) || is_known_lib_init(text, markers) {
                 lib_decl_stmts.insert(idx);
                 lib_names.extend(ds.iter().cloned());
             }
             stmt_decl_names.push(ds);
-            stmt_ref_sets.push(collect_refs_stmt(stmt));
         }
         // Fixpoint: any decl statement referencing a known erased-library symbol is also library code
         // (excluding statements with our own compiled adapter markers `__ak_`)
@@ -529,7 +506,10 @@ pub fn compute_dead_library_erase(
                     if text.contains("__ak_") {
                         continue;
                     }
-                    if stmt_ref_sets[idx].iter().any(|r| lib_names.contains(r)) {
+                    if cached_refs[idx]
+                        .as_ref()
+                        .is_some_and(|rs| rs.iter().any(|r| lib_names.contains(r)))
+                    {
                         lib_decl_stmts.insert(idx);
                         lib_names.extend(stmt_decl_names[idx].iter().cloned());
                     }
@@ -615,7 +595,7 @@ pub fn compute_dead_library_erase(
                     if !erased_pkgs.contains(pkg) {
                         is_root = true;
                     }
-                } else if !is_export_call && !is_known_lib_init(text) {
+                } else if !is_export_call && !is_known_lib_init(text, markers) {
                     is_root = true;
                 }
             }
@@ -631,7 +611,7 @@ pub fn compute_dead_library_erase(
                 erased_pkgs.contains(pkg) || pkg == "<unmapped>"
             });
 
-        let refs = collect_refs_stmt(stmt);
+        let refs = cached_refs[idx].take().unwrap_or_default();
         nodes.push(StmtNode {
             index: idx,
             start,

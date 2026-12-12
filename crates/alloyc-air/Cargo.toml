@@ -3,7 +3,7 @@ name = "alloyc-air"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "AlloyKit Intermediate Representation (AIR): target profiles, HonoAppIR, and pure JS codegen."
+description = "Pure AlloyKit Intermediate Representation (AIR): domain IR data structures and TargetProfile metadata (zero codegen, zero parser deps)."
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

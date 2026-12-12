@@ -25,5 +25,4 @@ serde_json = "1"
 
 [dev-dependencies]
 alloyc-adapter-hono = { path = "../alloyc-adapter-hono" }
-alloyc-adapter-zod = { path = "../alloyc-adapter-zod" }
-alloyc-target-workerd = { path = "../alloyc-target-workerd" }
+alloyc-adapter-schema = { path = "../alloyc-adapter-schema" }

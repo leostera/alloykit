@@ -1,13 +1,14 @@
 [package]
-name = "alloyc-adapter-zod"
+name = "alloyc-adapter-schema"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Post-bundle Zod v3/v4 AOT compiler adapter for alloyc using sandboxed in-process QuickJS (rquickjs) + AIR SchemaIR."
+description = "Post-bundle schema AOT adapter (Zod v3/v4, Valibot, z.compile, zValidator) using pure-Rust AST fast-path + sandboxed QuickJS fallback -> AIR SchemaIr."
 
 [dependencies]
 alloyc-adapter = { path = "../alloyc-adapter" }
 alloyc-air = { path = "../alloyc-air" }
+alloyc-codegen-js = { path = "../alloyc-codegen-js" }
 alloyc-mir = { path = "../alloyc-mir" }
 oxc_ast = "0.162"
 oxc_ast_visit = "0.162"

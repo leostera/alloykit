@@ -1,8 +1,8 @@
 use alloyc_adapter::BundleAdapter;
 use alloyc_adapter_hono::HonoAdapter;
-use alloyc_adapter_zod::ZodAdapter;
+use alloyc_adapter_schema::SchemaAdapter;
+use alloyc_air::target::CLOUDFLARE_WORKERD_V8;
 use alloyc_opt::{compile_bundle, CompileOptions};
-use alloyc_target_workerd::CLOUDFLARE_WORKERD_V8;
 
 #[test]
 fn vertical_slice_erases_hono_and_folds_consts_on_workerd() {
@@ -76,7 +76,7 @@ export function validateUser(input) {
 }
 "#;
 
-    let zod = ZodAdapter;
+    let zod = SchemaAdapter;
     let adapters: Vec<&dyn BundleAdapter> = vec![&zod];
     let res = compile_bundle(
         bundled,
@@ -160,7 +160,7 @@ const Sentry = { withSentry: (opts, handler) => handler };
 export default Sentry.withSentry(() => ({}), app);
 "#;
 
-    let zod = ZodAdapter;
+    let zod = SchemaAdapter;
     let hono = HonoAdapter;
     let adapters: Vec<&dyn BundleAdapter> = vec![&zod, &hono];
     let res = compile_bundle(
@@ -211,7 +211,7 @@ const ValiUser = {
 export function checkVali(x) { return ValiUser.safeParse(x); }
 "#;
 
-    let zod = ZodAdapter;
+    let zod = SchemaAdapter;
     let adapters: Vec<&dyn BundleAdapter> = vec![&zod];
     let res = compile_bundle(
         bundled,

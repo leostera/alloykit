@@ -1,5 +1,5 @@
 use crate::const_fold::run_const_fold_pass;
-use crate::erase::compute_dead_library_erase;
+use crate::erase::{compute_dead_library_erase, ErasureMarkers};
 use crate::minify::minify_js_with_map;
 use alloyc_adapter::{AdapterContext, BundleAdapter, ProvenanceIndex};
 use alloyc_air::TargetProfile;
@@ -94,10 +94,14 @@ pub fn compile_bundle(
     let mut adapters_ms = 0.0;
     let mut adapter_sites = 0usize;
     let mut erased_packages = FxHashSet::default();
+    let mut erasure_init_markers: Vec<&'static str> = Vec::new();
+    let mut erasure_decl_markers: Vec<&'static str> = Vec::new();
 
-    // 2. Framework Adapters (pre_normalize + transform; single parse when no pre_normalize edits!)
+    // 2. Framework Adapters (pre_normalize + sequential transform; reuse parsed AST whenever unchanged!)
     if options.enable_adapters && !adapters.is_empty() {
-        let norm_edits = {
+        let mut prov_valid = provenance.is_some();
+
+        let (start_idx, pending_edits) = {
             let t_p0 = Instant::now();
             let alloc0 = Allocator::default();
             let parsed0 = Parser::new(&alloc0, &code, SourceType::mjs()).parse();
@@ -107,44 +111,77 @@ pub fn compile_bundle(
             let ctx0 = AdapterContext {
                 source: &code,
                 program: &parsed0.program,
-                provenance: provenance.as_ref(),
-                target: &options.target,
-            };
-            let mut edits = Vec::new();
-            for adapter in adapters {
-                edits.extend(adapter.pre_normalize(&ctx0));
-            }
-            adapters_ms += round_ms(t_ad.elapsed());
-            edits
-        };
-
-        let mut prov_valid = provenance.is_some();
-        if !norm_edits.is_empty() {
-            code = apply_text_edits(&code, &norm_edits);
-            prov_valid = false;
-        }
-
-        // Run each adapter sequentially so downstream adapters (e.g. HonoAdapter) see
-        // upstream replacements (e.g. ZodAdapter compiling inline `zValidator("json", z.object(...))`!).
-        for adapter in adapters {
-            let t_pa = Instant::now();
-            let alloc_a = Allocator::default();
-            let parsed_a = Parser::new(&alloc_a, &code, SourceType::mjs()).parse();
-            parse_ms += round_ms(t_pa.elapsed());
-
-            let t_ad = Instant::now();
-            let ctx_a = AdapterContext {
-                source: &code,
-                program: &parsed_a.program,
                 provenance: if prov_valid { provenance.as_ref() } else { None },
                 target: &options.target,
             };
-            let res = adapter.transform(&ctx_a);
+            let mut norm_edits = Vec::new();
+            for adapter in adapters {
+                norm_edits.extend(adapter.pre_normalize(&ctx0));
+            }
             adapters_ms += round_ms(t_ad.elapsed());
-            if res.compiled_sites > 0 && !res.edits.is_empty() {
-                adapter_sites += res.compiled_sites;
-                erased_packages.extend(res.erased_packages);
-                code = apply_text_edits(&code, &res.edits);
+
+            if !norm_edits.is_empty() {
+                (0usize, Some(norm_edits))
+            } else {
+                let mut next_idx = 0usize;
+                let mut first_edits = None;
+                for (i, adapter) in adapters.iter().enumerate() {
+                    let t_ad_i = Instant::now();
+                    let res = adapter.transform(&ctx0);
+                    adapters_ms += round_ms(t_ad_i.elapsed());
+                    next_idx = i + 1;
+                    if res.compiled_sites > 0 && !res.edits.is_empty() {
+                        adapter_sites += res.compiled_sites;
+                        erased_packages.extend(res.erased_packages);
+                        erasure_init_markers.extend(res.erasure_init_markers);
+                        erasure_decl_markers.extend(res.erasure_decl_markers);
+                        first_edits = Some(res.edits);
+                        break;
+                    }
+                }
+                (next_idx, first_edits)
+            }
+        };
+
+        if let Some(edits) = pending_edits {
+            code = apply_text_edits(&code, &edits);
+            prov_valid = false;
+        }
+
+        let mut idx = start_idx;
+        while idx < adapters.len() {
+            let pending = {
+                let t_pa = Instant::now();
+                let alloc_a = Allocator::default();
+                let parsed_a = Parser::new(&alloc_a, &code, SourceType::mjs()).parse();
+                parse_ms += round_ms(t_pa.elapsed());
+
+                let ctx_a = AdapterContext {
+                    source: &code,
+                    program: &parsed_a.program,
+                    provenance: if prov_valid { provenance.as_ref() } else { None },
+                    target: &options.target,
+                };
+
+                let mut applied_edits = None;
+                while idx < adapters.len() {
+                    let t_ad = Instant::now();
+                    let res = adapters[idx].transform(&ctx_a);
+                    adapters_ms += round_ms(t_ad.elapsed());
+                    idx += 1;
+                    if res.compiled_sites > 0 && !res.edits.is_empty() {
+                        adapter_sites += res.compiled_sites;
+                        erased_packages.extend(res.erased_packages);
+                        erasure_init_markers.extend(res.erasure_init_markers);
+                        erasure_decl_markers.extend(res.erasure_decl_markers);
+                        applied_edits = Some(res.edits);
+                        break;
+                    }
+                }
+                applied_edits
+            };
+            if let Some(edits) = pending {
+                code = apply_text_edits(&code, &edits);
                 prov_valid = false;
             }
         }
@@ -156,7 +193,18 @@ pub fn compile_bundle(
     if !erased_packages.is_empty() {
         let alloc = Allocator::default();
         let parsed = Parser::new(&alloc, &code, SourceType::mjs()).parse();
-        let out = compute_dead_library_erase(&parsed.program, &code, &erased_packages, None, 0);
+        let markers = ErasureMarkers {
+            init_markers: &erasure_init_markers,
+            decl_markers: &erasure_decl_markers,
+        };
+        let out = compute_dead_library_erase(
+            &parsed.program,
+            &code,
+            &erased_packages,
+            &markers,
+            None,
+            0,
+        );
         if !out.edits.is_empty() {
             code = apply_text_edits(&code, &out.edits);
             deleted_library_statements = out.deleted_statements;

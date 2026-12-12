@@ -41,6 +41,7 @@ version = "0.1.0"
 dependencies = [
  "alloyc-adapter",
  "alloyc-air",
+ "alloyc-codegen-js",
  "alloyc-mir",
  "oxc_ast",
  "oxc_ast_visit",
@@ -50,11 +51,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "alloyc-adapter-zod"
+name = "alloyc-adapter-schema"
 version = "0.1.0"
 dependencies = [
  "alloyc-adapter",
  "alloyc-air",
+ "alloyc-codegen-js",
  "alloyc-mir",
  "oxc_ast",
  "oxc_ast_visit",
@@ -79,10 +81,18 @@ version = "0.1.0"
 dependencies = [
  "alloyc-adapter",
  "alloyc-adapter-hono",
- "alloyc-adapter-zod",
+ "alloyc-adapter-schema",
  "alloyc-air",
  "alloyc-opt",
  "clap",
+ "serde_json",
+]
+
+[[package]]
+name = "alloyc-codegen-js"
+version = "0.1.0"
+dependencies = [
+ "alloyc-air",
  "serde_json",
 ]
 
@@ -100,7 +110,7 @@ version = "0.1.0"
 dependencies = [
  "alloyc-adapter",
  "alloyc-adapter-hono",
- "alloyc-adapter-zod",
+ "alloyc-adapter-schema",
  "alloyc-air",
  "alloyc-opt",
  "napi",
@@ -114,10 +124,9 @@ version = "0.1.0"
 dependencies = [
  "alloyc-adapter",
  "alloyc-adapter-hono",
- "alloyc-adapter-zod",
+ "alloyc-adapter-schema",
  "alloyc-air",
  "alloyc-mir",
- "alloyc-target-workerd",
  "flate2",
  "oxc_allocator",
  "oxc_ast",
@@ -131,13 +140,6 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "alloyc-target-workerd"
-version = "0.1.0"
-dependencies = [
- "alloyc-air",
 ]
 
 [[package]]

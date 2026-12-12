@@ -1,0 +1,10 @@
+[package]
+name = "alloyc-codegen-js"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Target-parameterized JavaScript code generator lowering AlloyKit AIR (Hono, Schema, ...) into zero-eval ES2022 JS."
+
+[dependencies]
+alloyc-air = { path = "../alloyc-air" }
+serde_json = "1"

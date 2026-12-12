@@ -1,9 +1,10 @@
 use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter};
 use alloyc_air::hono::{
-    emit_hono_fetch, join_hono_paths, parse_hono_path, CompiledHandlerIr, HonoAppIr,
-    HonoRuntimeRefs, HttpMethod, RouteEntryIr, ValidatorSpecIr,
+    join_hono_paths, parse_hono_path, CompiledHandlerIr, HonoAppIr, HonoRuntimeRefs, HttpMethod,
+    RouteEntryIr, ValidatorSpecIr,
 };
-use alloyc_mir::{apply_text_edits, TextEdit};
+use alloyc_codegen_js::emit_hono_fetch;
+use alloyc_mir::{apply_text_edits, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, BindingPattern, CallExpression, ExportDefaultDeclarationKind,
     Expression, FunctionBody, MemberExpression, ObjectPropertyKind, PropertyKey, Statement,
@@ -128,6 +129,14 @@ impl BundleAdapter for HonoAdapter {
             edits,
             compiled_sites,
             erased_packages,
+            erasure_init_markers: vec!["SmartRouter"],
+            erasure_decl_markers: vec![
+                "SmartRouter",
+                "HonoBase",
+                "RegExpRouter",
+                "LinearRouter",
+                "TrieRouter",
+            ],
         }
     }
 }
@@ -1624,7 +1633,7 @@ fn analyze_hono_apps(
             app_names: &app_names,
             fetch_wrappers: &fetch_wrappers,
             export_default_aliases: &export_default_aliases,
-            shadowed: FxHashSet::default(),
+            scope: ScopeStack::new(),
             escaped: FxHashSet::default(),
             safe_fetch_used: FxHashSet::default(),
             inside_parent_route_arg: false,
@@ -1705,63 +1714,123 @@ struct EscapeChecker<'a> {
     app_names: &'a FxHashSet<String>,
     fetch_wrappers: &'a FxHashSet<String>,
     export_default_aliases: &'a FxHashSet<String>,
-    shadowed: FxHashSet<String>,
+    scope: ScopeStack<'a>,
     escaped: FxHashSet<String>,
     safe_fetch_used: FxHashSet<String>,
     inside_parent_route_arg: bool,
 }
 
-impl<'a> Visit<'a> for EscapeChecker<'_> {
+fn push_binding_names_filtered<'a, F: Fn(&str) -> bool>(
+    pat: &BindingPattern<'a>,
+    scope: &mut ScopeStack<'a>,
+    pred: &F,
+) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => scope.push_if(id.name.as_str(), pred),
+        BindingPattern::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                push_binding_names_filtered(&prop.value, scope, pred);
+            }
+            if let Some(rest) = &obj.rest {
+                push_binding_names_filtered(&rest.argument, scope, pred);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for elem in &arr.elements {
+                if let Some(bp) = elem.as_binding_pattern() {
+                    push_binding_names_filtered(bp, scope, pred);
+                }
+            }
+            if let Some(rest) = &arr.rest {
+                push_binding_names_filtered(&rest.argument, scope, pred);
+            }
+        }
+        BindingPattern::AssignmentPattern(assign) => {
+            push_binding_names_filtered(&assign.left, scope, pred);
+        }
+    }
+}
+
+fn push_stmt_decl_names_filtered<'a, F: Fn(&str) -> bool>(
+    stmt: &Statement<'a>,
+    scope: &mut ScopeStack<'a>,
+    pred: &F,
+) {
+    match stmt {
+        Statement::VariableDeclaration(vd) => {
+            for d in &vd.declarations {
+                push_binding_names_filtered(&d.id, scope, pred);
+            }
+        }
+        Statement::FunctionDeclaration(f) => {
+            if let Some(id) = &f.id {
+                scope.push_if(id.name.as_str(), pred);
+            }
+        }
+        Statement::ClassDeclaration(c) => {
+            if let Some(id) = &c.id {
+                scope.push_if(id.name.as_str(), pred);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl<'a> Visit<'a> for EscapeChecker<'a> {
     fn visit_function(
         &mut self,
         func: &oxc_ast::ast::Function<'a>,
         flags: oxc_syntax::scope::ScopeFlags,
     ) {
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
+        let pred = |n: &str| self.app_names.contains(n);
         if let Some(id) = &func.id {
-            self.shadowed.insert(id.name.as_str().to_string());
+            self.scope.push_if(id.name.as_str(), &pred);
         }
         for p in &func.params.items {
-            collect_binding_names(&p.pattern, &mut self.shadowed);
+            push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
         }
         if let Some(rest) = &func.params.rest {
-            collect_binding_names(&rest.rest.argument, &mut self.shadowed);
+            push_binding_names_filtered(&rest.rest.argument, &mut self.scope, &pred);
         }
         walk::walk_function(self, func, flags);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_arrow_function_expression(
         &mut self,
         arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
     ) {
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
+        let pred = |n: &str| self.app_names.contains(n);
         for p in &arrow.params.items {
-            collect_binding_names(&p.pattern, &mut self.shadowed);
+            push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
         }
         if let Some(rest) = &arrow.params.rest {
-            collect_binding_names(&rest.rest.argument, &mut self.shadowed);
+            push_binding_names_filtered(&rest.rest.argument, &mut self.scope, &pred);
         }
         walk::walk_arrow_function_expression(self, arrow);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_function_body(&mut self, body: &oxc_ast::ast::FunctionBody<'a>) {
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
+        let pred = |n: &str| self.app_names.contains(n);
         for s in &body.statements {
-            collect_stmt_decl_names(s, &mut self.shadowed);
+            push_stmt_decl_names_filtered(s, &mut self.scope, &pred);
         }
         walk::walk_function_body(self, body);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
+        let pred = |n: &str| self.app_names.contains(n);
         for s in &block.body {
-            collect_stmt_decl_names(s, &mut self.shadowed);
+            push_stmt_decl_names_filtered(s, &mut self.scope, &pred);
         }
         walk::walk_block_statement(self, block);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_export_default_declaration(
@@ -1771,7 +1840,7 @@ impl<'a> Visit<'a> for EscapeChecker<'_> {
         if let Some(expr) = it.declaration.as_expression() {
             if let Expression::Identifier(id) = unwrap_parens(expr) {
                 let name = id.name.as_str();
-                if self.app_names.contains(name) && !self.shadowed.contains(name) {
+                if self.app_names.contains(name) && !self.scope.is_shadowed(name) {
                     self.safe_fetch_used.insert(name.to_string());
                     return;
                 }
@@ -1779,7 +1848,7 @@ impl<'a> Visit<'a> for EscapeChecker<'_> {
         }
         if let ExportDefaultDeclarationKind::Identifier(id) = &it.declaration {
             let name = id.name.as_str();
-            if self.app_names.contains(name) && !self.shadowed.contains(name) {
+            if self.app_names.contains(name) && !self.scope.is_shadowed(name) {
                 self.safe_fetch_used.insert(name.to_string());
                 return;
             }
@@ -1792,7 +1861,7 @@ impl<'a> Visit<'a> for EscapeChecker<'_> {
             if self.export_default_aliases.contains(lhs.name.as_str()) {
                 if let Expression::Identifier(rhs) = unwrap_parens(init) {
                     let name = rhs.name.as_str();
-                    if self.app_names.contains(name) && !self.shadowed.contains(name) {
+                    if self.app_names.contains(name) && !self.scope.is_shadowed(name) {
                         self.safe_fetch_used.insert(name.to_string());
                         return;
                     }
@@ -1809,7 +1878,7 @@ impl<'a> Visit<'a> for EscapeChecker<'_> {
                 if let Some(e) = arg.as_expression() {
                     if let Expression::Identifier(id) = unwrap_parens(e) {
                         let name = id.name.as_str();
-                        if self.app_names.contains(name) && !self.shadowed.contains(name) {
+                        if self.app_names.contains(name) && !self.scope.is_shadowed(name) {
                             self.safe_fetch_used.insert(name.to_string());
                             continue;
                         }
@@ -1842,7 +1911,7 @@ impl<'a> Visit<'a> for EscapeChecker<'_> {
         if let Expression::Identifier(id) = unwrap_parens(&it.object) {
             let name = id.name.as_str();
             if self.app_names.contains(name)
-                && !self.shadowed.contains(name)
+                && !self.scope.is_shadowed(name)
                 && matches!(it.property.name.as_str(), "fetch" | "request")
             {
                 self.safe_fetch_used.insert(name.to_string());
@@ -1854,7 +1923,7 @@ impl<'a> Visit<'a> for EscapeChecker<'_> {
 
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
         let name = it.name.as_str();
-        if self.app_names.contains(name) && !self.shadowed.contains(name) {
+        if self.app_names.contains(name) && !self.scope.is_shadowed(name) {
             if self.inside_parent_route_arg {
                 return;
             }
@@ -1965,7 +2034,7 @@ fn scalarize_handler(
         ctx_param: &ctx_param,
         rt,
         param_index: &param_index,
-        shadowed: FxHashSet::default(),
+        scope: ScopeStack::new(),
         edits: Vec::new(),
         used_runtime: BTreeSet::new(),
         uses_query: false,
@@ -2016,7 +2085,7 @@ struct CtxScalarizer<'a> {
     ctx_param: &'a str,
     rt: &'a HonoRuntimeRefs,
     param_index: &'a FxHashMap<String, usize>,
-    shadowed: FxHashSet<String>,
+    scope: ScopeStack<'a>,
     edits: Vec<TextEdit>,
     used_runtime: BTreeSet<&'static str>,
     uses_query: bool,
@@ -2040,7 +2109,7 @@ impl<'a> CtxScalarizer<'a> {
     }
 
     fn is_ctx_ident(&self, expr: &Expression<'_>) -> bool {
-        matches!(unwrap_parens(expr), Expression::Identifier(id) if id.name.as_str() == self.ctx_param && !self.shadowed.contains(self.ctx_param))
+        matches!(unwrap_parens(expr), Expression::Identifier(id) if id.name.as_str() == self.ctx_param && !self.scope.is_shadowed(self.ctx_param))
     }
 
     fn is_ctx_req(&self, expr: &Expression<'_>) -> bool {
@@ -2060,12 +2129,16 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
         if self.failed {
             return;
         }
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
+        let pred = |n: &str| n == self.ctx_param;
         for p in &func.params.items {
-            collect_binding_names(&p.pattern, &mut self.shadowed);
+            push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
+        }
+        if let Some(rest) = &func.params.rest {
+            push_binding_names_filtered(&rest.rest.argument, &mut self.scope, &pred);
         }
         walk::walk_function(self, func, flags);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_arrow_function_expression(
@@ -2075,12 +2148,16 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
         if self.failed {
             return;
         }
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
+        let pred = |n: &str| n == self.ctx_param;
         for p in &arrow.params.items {
-            collect_binding_names(&p.pattern, &mut self.shadowed);
+            push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
+        }
+        if let Some(rest) = &arrow.params.rest {
+            push_binding_names_filtered(&rest.rest.argument, &mut self.scope, &pred);
         }
         walk::walk_arrow_function_expression(self, arrow);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_function_body(&mut self, body: &oxc_ast::ast::FunctionBody<'a>) {
@@ -2088,78 +2165,84 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
             return;
         }
         // R10-18: Track local const/let/var/function/class declarations inside function bodies!
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
+        let pred = |n: &str| n == self.ctx_param;
         for s in &body.statements {
-            collect_stmt_decl_names(s, &mut self.shadowed);
+            push_stmt_decl_names_filtered(s, &mut self.scope, &pred);
         }
         walk::walk_function_body(self, body);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
         if self.failed {
             return;
         }
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
+        let pred = |n: &str| n == self.ctx_param;
         for s in &block.body {
-            collect_stmt_decl_names(s, &mut self.shadowed);
+            push_stmt_decl_names_filtered(s, &mut self.scope, &pred);
         }
         walk::walk_block_statement(self, block);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
         if self.failed {
             return;
         }
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
+        let pred = |n: &str| n == self.ctx_param;
         if let Some(p) = &clause.param {
-            collect_binding_names(&p.pattern, &mut self.shadowed);
+            push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
         }
         walk::walk_catch_clause(self, clause);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
         if self.failed {
             return;
         }
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
+        let pred = |n: &str| n == self.ctx_param;
         if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
             for d in &vd.declarations {
-                collect_binding_names(&d.id, &mut self.shadowed);
+                push_binding_names_filtered(&d.id, &mut self.scope, &pred);
             }
         }
         walk::walk_for_statement(self, stmt);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
         if self.failed {
             return;
         }
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
+        let pred = |n: &str| n == self.ctx_param;
         if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
             for d in &vd.declarations {
-                collect_binding_names(&d.id, &mut self.shadowed);
+                push_binding_names_filtered(&d.id, &mut self.scope, &pred);
             }
         }
         walk::walk_for_in_statement(self, stmt);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
         if self.failed {
             return;
         }
-        let prev = self.shadowed.clone();
+        let mark = self.scope.mark();
+        let pred = |n: &str| n == self.ctx_param;
         if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
             for d in &vd.declarations {
-                collect_binding_names(&d.id, &mut self.shadowed);
+                push_binding_names_filtered(&d.id, &mut self.scope, &pred);
             }
         }
         walk::walk_for_of_statement(self, stmt);
-        self.shadowed = prev;
+        self.scope.pop_to(mark);
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
@@ -2305,7 +2388,7 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
     }
 
     fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
-        if id.name.as_str() == self.ctx_param && !self.shadowed.contains(self.ctx_param) {
+        if id.name.as_str() == self.ctx_param && !self.scope.is_shadowed(self.ctx_param) {
             self.failed = true;
         }
     }

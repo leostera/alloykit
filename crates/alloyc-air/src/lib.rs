@@ -3,8 +3,8 @@ pub mod schema;
 pub mod target;
 
 pub use hono::{
-    emit_hono_fetch, join_hono_paths, parse_hono_path, CompiledHandlerIr, EmitHonoResult,
-    HonoAppIr, HonoRuntimeRefs, HttpMethod, ParsedPath, RouteEntryIr,
+    join_hono_paths, parse_hono_path, CompiledHandlerIr, HonoAppIr, HonoRuntimeRefs, HttpMethod,
+    ParsedPath, PathSegment, RouteEntryIr, ValidatorSpecIr,
 };
-pub use schema::{emit_valibot_parser, emit_zod_compile_fn, emit_zod_parser, ObjectFieldIr, SchemaIr};
+pub use schema::{ObjectFieldIr, SchemaIr};
 pub use target::{resolve_target_profile, StringDispatchMode, TargetEngine, TargetProfile};

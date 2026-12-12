@@ -1,0 +1,52 @@
+% Enforce strict layered architecture across Rust `crates/alloyc-*`.
+%
+% Layer 0: alloyc-air        (pure IR + TargetProfile; no Oxc, QuickJS, codegen, MIR, adapters, opt)
+% Layer 1: alloyc-codegen-js (pure AIR -> JS emitters; no Oxc, QuickJS, MIR, adapters, opt)
+%          alloyc-mir        (framework-agnostic MIR; no AIR, codegen, adapters, opt, QuickJS)
+% Layer 2: alloyc-adapter    (traits + ProvenanceIndex; no concrete adapters, codegen, opt, QuickJS)
+% Layer 3: alloyc-adapter-*  (isolated framework adapters; no opt, no sibling adapters; only schema may use rquickjs)
+% Layer 4: alloyc-opt        (100% framework-agnostic pipeline; no concrete adapters, codegen, QuickJS, or hardcoded framework markers)
+
+violation(File, Line, "alloyc-air must remain pure IR + TargetProfile (no Oxc, QuickJS, codegen, MIR, adapters, or opt)") :-
+  defined_at(Key, File, Line),
+  File = "crates/alloyc-air/Cargo.toml",
+  matchesRegex(Key, "#dependencies\\.(oxc_|rquickjs|alloyc-)").
+
+violation(File, Line, "alloyc-codegen-js may only depend on alloyc-air (no Oxc, QuickJS, MIR, adapters, or opt)") :-
+  defined_at(Key, File, Line),
+  File = "crates/alloyc-codegen-js/Cargo.toml",
+  matchesRegex(Key, "#dependencies\\.(oxc_|rquickjs|alloyc-mir|alloyc-adapter|alloyc-opt)").
+
+violation(File, Line, "alloyc-mir must remain framework-agnostic (no AIR, codegen, adapters, opt, or QuickJS)") :-
+  defined_at(Key, File, Line),
+  File = "crates/alloyc-mir/Cargo.toml",
+  matchesRegex(Key, "#dependencies\\.(rquickjs|alloyc-air|alloyc-codegen|alloyc-adapter|alloyc-opt)").
+
+violation(File, Line, "alloyc-adapter must not depend on concrete adapters, codegen, opt, or QuickJS") :-
+  defined_at(Key, File, Line),
+  File = "crates/alloyc-adapter/Cargo.toml",
+  matchesRegex(Key, "#dependencies\\.(rquickjs|alloyc-adapter-|alloyc-codegen|alloyc-opt)").
+
+violation(File, Line, "alloyc-opt must remain framework-agnostic in [dependencies] (no concrete adapters, codegen, or QuickJS)") :-
+  defined_at(Key, File, Line),
+  File = "crates/alloyc-opt/Cargo.toml",
+  matchesRegex(Key, "#dependencies\\.(rquickjs|alloyc-adapter-|alloyc-codegen)").
+
+violation(File, Line, "concrete alloyc-adapter-* crates must not depend on alloyc-opt or sibling adapters") :-
+  defined_at(Key, File, Line),
+  matchesRegex(File, "^crates/alloyc-adapter-[^/]+/Cargo\\.toml$"),
+  matchesRegex(Key, "#dependencies\\.(alloyc-opt|alloyc-adapter-)").
+
+violation(File, Line, "only alloyc-adapter-schema may depend on rquickjs") :-
+  defined_at(Key, File, Line),
+  matchesRegex(File, "^crates/alloyc-[^/]+/Cargo\\.toml$"),
+  File != "crates/alloyc-adapter-schema/Cargo.toml",
+  matchesRegex(Key, "#dependencies\\.rquickjs").
+
+violation(File, Line, "crates/alloyc-opt/src must not hardcode framework-specific library markers (declare them on BundleAdapter instead)") :-
+  rust:text(NodeId, Text),
+  rust:node(NodeId, "string_literal", File, Line, _),
+  matchesRegex(File, "^crates/alloyc-opt/src/"),
+  matchesRegex(Text, "(SmartRouter|HonoBase|RegExpRouter|LinearRouter|TrieRouter|__zod_global|\\$Zod|ZodError|ZodType|ZodString|ZodObject|xstate\\.init)").
+
+violation(File, Line, Msg)
