@@ -9,6 +9,7 @@ members = [
     "crates/alloyc-target-bun",
     "crates/alloyc-mir",
     "crates/alloyc-adapter",
+    "crates/alloyc-adapter-drizzle",
     "crates/alloyc-adapter-hono",
     "crates/alloyc-adapter-schema",
     "crates/alloyc-opt",

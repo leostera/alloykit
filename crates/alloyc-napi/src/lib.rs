@@ -1,4 +1,5 @@
 use alloyc_adapter::BundleAdapter;
+use alloyc_adapter_drizzle::DrizzleAdapter;
 use alloyc_adapter_hono::HonoAdapter;
 use alloyc_adapter_schema::SchemaAdapter;
 use alloyc_air::target::{resolve_target_profile, GENERIC_ES_ANY};
@@ -60,7 +61,8 @@ pub fn compile_bundle_sync(
 
     let schema = SchemaAdapter;
     let hono = HonoAdapter;
-    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono];
+    let drizzle = DrizzleAdapter;
+    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &drizzle];
 
     let res = compile_bundle(
         &bundle_code,
