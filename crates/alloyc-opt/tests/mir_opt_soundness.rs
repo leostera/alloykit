@@ -287,3 +287,18 @@ export { loadVendor2 };
         "live __esm initializers & top-level calls for @standard-community/standard-openapi must survive:\n{out}"
     );
 }
+
+#[test]
+fn minify_preserves_string_literal_in_dynamic_import() {
+    let src = r#"export async function load() { return await import("cloudflare:sockets"); }"#;
+    let out = minify_js(src, true).expect("minify should succeed");
+    assert!(
+        !out.contains("import(`cloudflare:sockets`)"),
+        "dynamic import must not rewrite StringLiteral to TemplateLiteral:\n{out}"
+    );
+    assert!(
+        out.contains("import(\"cloudflare:sockets\")") || out.contains("import('cloudflare:sockets')"),
+        "dynamic import must keep quoted StringLiteral:\n{out}"
+    );
+}
+

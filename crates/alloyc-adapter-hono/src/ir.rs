@@ -185,6 +185,9 @@ pub struct RouteEntryIr {
     pub is_middleware: bool,
     /// Optional sub-app `.onError()` handler source wrapping this route's handlers.
     pub sub_on_error: Option<String>,
+    /// Source span `(start, end)` of the registration statement/chain where this route's
+    /// handler expressions must be evaluated once (never re-invoked per request).
+    pub eval_span: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -192,7 +195,9 @@ pub struct HonoAppIr {
     pub var_name: String,
     pub routes: Vec<RouteEntryIr>,
     pub on_error_handler: Option<String>,
+    pub on_error_span: Option<(usize, usize)>,
     pub not_found_handler: Option<String>,
+    pub not_found_span: Option<(usize, usize)>,
     pub strict_trailing_slash: bool,
     pub track_route_meta: bool,
 }
@@ -212,6 +217,7 @@ pub struct HonoRuntimeRefs {
     pub not_found: String,
     pub on_error: String,
     pub make_app: String,
+    pub make_app_h: String,
     pub ctx_class: String,
     pub run_chain: String,
     pub validate: String,
@@ -234,6 +240,7 @@ impl HonoRuntimeRefs {
             not_found: format!("{prefix}_nf"),
             on_error: format!("{prefix}_err"),
             make_app: format!("{prefix}_app"),
+            make_app_h: format!("{prefix}_apph"),
             ctx_class: format!("{prefix}_Ctx"),
             run_chain: format!("{prefix}_run"),
             validate: format!("{prefix}_val"),

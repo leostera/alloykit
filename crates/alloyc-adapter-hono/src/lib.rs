@@ -4,7 +4,7 @@ mod scalarize;
 #[cfg(test)]
 mod tests;
 
-use crate::codegen::emit_hono_fetch;
+use crate::codegen::{emit_hono_fetch, emit_hono_fetch_with_hoist, HandlerHoistSink};
 use crate::ir::{
     join_hono_paths, parse_hono_path, CompiledHandlerIr, HonoAppIr, HonoRuntimeRefs, HttpMethod,
     RouteEntryIr, ValidatorSpecIr,
@@ -127,6 +127,46 @@ impl BundleAdapter for HonoAdapter {
         let mut used_validator = false;
         let mut diagnostics = analyzed.diagnostics;
 
+        // Shared top-level handler hoist registry: deduplicates handlers across sub-apps
+        // mounted multiple times (or both standalone and mounted) so every factory runs ONCE!
+        let mut top_next_id: usize = 0;
+        let mut top_dedup: FxHashMap<(Option<(usize, usize)>, String), String> =
+            FxHashMap::default();
+        let mut top_slot_decls: Vec<String> = Vec::new();
+        let mut top_assigns_by_span: FxHashMap<(usize, usize), Vec<(String, String)>> =
+            FxHashMap::default();
+
+        // Inline (function-scoped) apps keep per-instance handler arrays so repeated
+        // factory calls never collide on shared module state.
+        let mut inline_span_assigns: FxHashMap<(usize, usize), Vec<(String, String)>> =
+            FxHashMap::default();
+        let mut inline_used_sub_vars: FxHashSet<String> = FxHashSet::default();
+        let mut sub_var_by_span: FxHashMap<(usize, usize), String> = FxHashMap::default();
+        for sub in &analyzed.mounted_only_apps {
+            sub_var_by_span.insert((sub.init_start, sub.init_end), sub.var_name.clone());
+            for &(s, e, _) in &sub.reg_spans {
+                sub_var_by_span.insert((s, e), sub.var_name.clone());
+            }
+        }
+
+        // Track emitted app edits in two passes so every top-level / inline app populates
+        // `top_assigns_by_span` / `inline_span_assigns` BEFORE we emit span replacements
+        // for `mounted_only_apps` or shared sub-app registrations.
+        struct PendingAppEmit {
+            init_start: usize,
+            init_end: usize,
+            reg_spans: Vec<(usize, usize, bool)>,
+            is_inline: bool,
+            fn_name: String,
+            fetch_fn_decl: String,
+            fallback_init_assigns: Vec<(String, String)>,
+            inline_uses_app_h: bool,
+            inline_init_assigns: Vec<(String, String)>,
+            var_name: String,
+            route_count: usize,
+        }
+        let mut pending_apps: Vec<PendingAppEmit> = Vec::with_capacity(analyzed.apps.len());
+
         for (idx, app) in analyzed.apps.iter().enumerate() {
             let fn_name = format!("{prefix}_fetch_{idx}");
             if app
@@ -139,68 +179,225 @@ impl BundleAdapter for HonoAdapter {
             }
             let mut app_ir = app.ir.clone();
             app_ir.track_route_meta = track_route_meta;
-            let emitted = emit_hono_fetch(&app_ir, &fn_name, &rt, &app.used_runtime, ctx.target);
-            all_used_runtime.extend(emitted.used_runtime);
-            hoisted_decls.extend(emitted.hoisted_decls);
 
             if app.is_inline {
-                // Emit fetch function inline at `new Hono(...)` so enclosing function parameters
-                // and local closure bindings remain in lexical scope.
-                edits.push(TextEdit::new(
-                    app.init_start,
-                    app.init_end,
-                    format!("{}({})", rt.make_app, emitted.fetch_fn_decl),
-                ));
+                let app_reg_set: FxHashSet<(usize, usize)> =
+                    app.reg_spans.iter().map(|&(s, e, _)| (s, e)).collect();
+                let mut next_app_slot: usize = 0;
+                let mut next_sub_slot: FxHashMap<String, usize> = FxHashMap::default();
+                let mut inline_dedup: FxHashMap<(Option<(usize, usize)>, String), String> =
+                    FxHashMap::default();
+                let mut inline_init_assigns: Vec<(String, String)> = Vec::new();
+                let mut inline_uses_app_h = false;
+                let mut sink = HandlerHoistSink::Inline {
+                    app_var: &app.ir.var_name,
+                    app_reg_spans: &app_reg_set,
+                    sub_var_by_span: &sub_var_by_span,
+                    next_app_slot: &mut next_app_slot,
+                    next_sub_slot: &mut next_sub_slot,
+                    dedup: &mut inline_dedup,
+                    init_assigns: &mut inline_init_assigns,
+                    span_assigns: &mut inline_span_assigns,
+                    used_sub_vars: &mut inline_used_sub_vars,
+                    uses_app_h: &mut inline_uses_app_h,
+                };
+                let emitted = emit_hono_fetch_with_hoist(
+                    &app_ir,
+                    &fn_name,
+                    &rt,
+                    &app.used_runtime,
+                    ctx.target,
+                    Some(&mut sink),
+                );
+                all_used_runtime.extend(emitted.used_runtime);
+                if inline_uses_app_h && !app.reg_spans.is_empty() {
+                    all_used_runtime.insert("make_app_h");
+                }
+                hoisted_decls.extend(emitted.hoisted_decls);
+                pending_apps.push(PendingAppEmit {
+                    init_start: app.init_start,
+                    init_end: app.init_end,
+                    reg_spans: app.reg_spans.clone(),
+                    is_inline: true,
+                    fn_name,
+                    fetch_fn_decl: emitted.fetch_fn_decl,
+                    fallback_init_assigns: Vec::new(),
+                    inline_uses_app_h,
+                    inline_init_assigns,
+                    var_name: app.ir.var_name.clone(),
+                    route_count: app.ir.routes.len(),
+                });
             } else {
+                let mut fallback_init_assigns: Vec<(String, String)> = Vec::new();
+                let mut sink = HandlerHoistSink::TopLevel {
+                    prefix: &prefix,
+                    next_id: &mut top_next_id,
+                    dedup: &mut top_dedup,
+                    slot_decls: &mut top_slot_decls,
+                    assigns_by_span: &mut top_assigns_by_span,
+                    fallback_init_assigns: &mut fallback_init_assigns,
+                };
+                let emitted = emit_hono_fetch_with_hoist(
+                    &app_ir,
+                    &fn_name,
+                    &rt,
+                    &app.used_runtime,
+                    ctx.target,
+                    Some(&mut sink),
+                );
+                all_used_runtime.extend(emitted.used_runtime);
+                hoisted_decls.extend(emitted.hoisted_decls);
                 fetch_decls.push(emitted.fetch_fn_decl);
-                edits.push(TextEdit::new(
-                    app.init_start,
-                    app.init_end,
-                    format!("{}({fn_name})", rt.make_app),
-                ));
+                pending_apps.push(PendingAppEmit {
+                    init_start: app.init_start,
+                    init_end: app.init_end,
+                    reg_spans: app.reg_spans.clone(),
+                    is_inline: false,
+                    fn_name,
+                    fetch_fn_decl: String::new(),
+                    fallback_init_assigns,
+                    inline_uses_app_h: false,
+                    inline_init_assigns: Vec::new(),
+                    var_name: app.ir.var_name.clone(),
+                    route_count: app.ir.routes.len(),
+                });
             }
+        }
 
-            for &(s, e, as_zero) in &app.reg_spans {
-                edits.push(TextEdit::new(
-                    s,
-                    e,
-                    if as_zero {
+        let format_assigns = |assigns: &[(String, String)]| -> String {
+            assigns
+                .iter()
+                .map(|(lhs, expr)| format!("{lhs}=({expr})"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+
+        for app in pending_apps {
+            if app.is_inline {
+                let init_expr = if app.inline_uses_app_h {
+                    let init_stmts = if app.inline_init_assigns.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{};", format_assigns(&app.inline_init_assigns))
+                    };
+                    if app.reg_spans.is_empty() {
+                        format!(
+                            "(()=>{{const __ak_h=[];{init_stmts}return {}({});}})()",
+                            rt.make_app, app.fetch_fn_decl
+                        )
+                    } else {
+                        format!(
+                            "{}((__ak_h)=>{{{init_stmts}return {};}})",
+                            rt.make_app_h, app.fetch_fn_decl
+                        )
+                    }
+                } else {
+                    format!("{}({})", rt.make_app, app.fetch_fn_decl)
+                };
+                edits.push(TextEdit::new(app.init_start, app.init_end, init_expr));
+
+                for &(s, e, as_zero) in &app.reg_spans {
+                    let rep = if let Some(assigns) = inline_span_assigns.remove(&(s, e)) {
+                        let joined = format_assigns(&assigns);
+                        if as_zero {
+                            format!("({joined},0)")
+                        } else {
+                            format!("{joined};")
+                        }
+                    } else if as_zero {
                         "0".to_string()
                     } else {
                         String::new()
-                    },
-                ));
+                    };
+                    edits.push(TextEdit::new(s, e, rep));
+                }
+            } else {
+                let mut init_assigns = top_assigns_by_span
+                    .remove(&(app.init_start, app.init_end))
+                    .unwrap_or_default();
+                init_assigns.extend(app.fallback_init_assigns);
+                let make_call = format!("{}({})", rt.make_app, app.fn_name);
+                let init_expr = if init_assigns.is_empty() {
+                    make_call
+                } else {
+                    format!("({},{make_call})", format_assigns(&init_assigns))
+                };
+                edits.push(TextEdit::new(app.init_start, app.init_end, init_expr));
+
+                for &(s, e, as_zero) in &app.reg_spans {
+                    let rep = if let Some(assigns) = top_assigns_by_span.remove(&(s, e)) {
+                        let joined = format_assigns(&assigns);
+                        if as_zero {
+                            format!("({joined},0)")
+                        } else {
+                            format!("{joined};")
+                        }
+                    } else if as_zero {
+                        "0".to_string()
+                    } else {
+                        String::new()
+                    };
+                    edits.push(TextEdit::new(s, e, rep));
+                }
             }
+
             diagnostics.push(Diagnostic::compiled(
                 "hono",
                 "hono.app.compiled",
                 format!(
                     "Compiled Hono app `{}` ({} route(s))",
-                    app.ir.var_name,
-                    app.ir.routes.len()
+                    app.var_name, app.route_count
                 ),
                 Some((app.init_start, app.init_end)),
             ));
             compiled_sites += 1;
         }
 
-        // Erase mounted-only sub-apps (`const sub = new Hono() -> const sub = void 0` + remove regs)
+        // Erase mounted-only sub-apps (`const sub = new Hono() -> const sub = void 0` + eval any hoisted handler slots)
         for sub in &analyzed.mounted_only_apps {
-            edits.push(TextEdit::new(
-                sub.init_start,
-                sub.init_end,
-                "void 0".to_string(),
-            ));
+            let is_inline_sub = inline_used_sub_vars.contains(&sub.var_name);
+            let init_rep = if is_inline_sub {
+                if let Some(assigns) = inline_span_assigns.remove(&(sub.init_start, sub.init_end)) {
+                    let joined = assigns
+                        .iter()
+                        .map(|(lhs, expr)| {
+                            let local_lhs = lhs
+                                .strip_prefix(&sub.var_name)
+                                .map_or_else(|| lhs.clone(), |rest| format!("__ak_s{rest}"));
+                            format!("{local_lhs}=({expr})")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!("((__ak_s)=>({joined},__ak_s))([])")
+                } else {
+                    "[]".to_string()
+                }
+            } else if let Some(assigns) = top_assigns_by_span.remove(&(sub.init_start, sub.init_end))
+            {
+                format!("({},void 0)", format_assigns(&assigns))
+            } else {
+                "void 0".to_string()
+            };
+            edits.push(TextEdit::new(sub.init_start, sub.init_end, init_rep));
             for &(s, e, as_zero) in &sub.reg_spans {
-                edits.push(TextEdit::new(
-                    s,
-                    e,
+                let assigns_opt = if is_inline_sub {
+                    inline_span_assigns.remove(&(s, e))
+                } else {
+                    top_assigns_by_span.remove(&(s, e))
+                };
+                let rep = if let Some(assigns) = assigns_opt {
+                    let joined = format_assigns(&assigns);
                     if as_zero {
-                        "0".to_string()
+                        format!("({joined},0)")
                     } else {
-                        String::new()
-                    },
-                ));
+                        format!("{joined};")
+                    }
+                } else if as_zero {
+                    "0".to_string()
+                } else {
+                    String::new()
+                };
+                edits.push(TextEdit::new(s, e, rep));
             }
             diagnostics.push(Diagnostic::compiled(
                 "hono",
@@ -210,13 +407,19 @@ impl BundleAdapter for HonoAdapter {
             ));
         }
 
-        // Emit shared inline runtime + hoisted RegExp constants + top-level fetch functions once at top of bundle
+        if !top_slot_decls.is_empty() {
+            hoisted_decls.push(format!("let {};", top_slot_decls.join(",")));
+        }
+
+        // Emit shared inline runtime + hoisted RegExp constants + hoisted handler slots + top-level fetch functions once at top of bundle
         if !all_used_runtime.is_empty() {
             let dummy = HonoAppIr {
                 var_name: String::new(),
                 routes: Vec::new(),
                 on_error_handler: None,
+                on_error_span: None,
                 not_found_handler: None,
+                not_found_span: None,
                 strict_trailing_slash: true,
                 track_route_meta: false,
             };
@@ -1036,7 +1239,9 @@ struct CallApplyEnv<'a> {
 struct CallApplyTarget {
     routes: Vec<RouteEntryIr>,
     on_error: Option<String>,
+    on_error_span: Option<(usize, usize)>,
     not_found: Option<String>,
+    not_found_span: Option<(usize, usize)>,
     used_runtime: BTreeSet<&'static str>,
     mounted_subs: Vec<String>,
     mounted_arg_spans: Vec<(usize, usize)>,
@@ -1049,11 +1254,15 @@ fn mount_sub_routes(
     sub_routes: &[RouteEntryIr],
     sub_err: &Option<String>,
     sub_rt: &BTreeSet<&'static str>,
+    mount_eval_span: Option<(usize, usize)>,
     target: &mut CallApplyTarget,
 ) {
     target.used_runtime.extend(sub_rt.iter().copied());
     for r in sub_routes {
         let mut cloned = r.clone();
+        if cloned.eval_span.is_none() {
+            cloned.eval_span = mount_eval_span;
+        }
         let np = if cloned.path.raw == "*" || cloned.path.raw == "/*" {
             if joined_prefix == "/" {
                 "*".to_string()
@@ -1083,6 +1292,7 @@ fn apply_hono_calls<'a>(
     calls: &[&'a CallExpression<'a>],
     env: &CallApplyEnv<'a>,
     base_prefix: &str,
+    eval_span: Option<(usize, usize)>,
     target: &mut CallApplyTarget,
 ) -> Result<(), HonoFallbackError> {
     let mut cur_prefix = base_prefix.to_string();
@@ -1133,6 +1343,7 @@ fn apply_hono_calls<'a>(
             };
             let s = e.span();
             target.on_error = Some(env.source[s.start as usize..s.end as usize].to_string());
+            target.on_error_span = eval_span;
             continue;
         }
 
@@ -1151,6 +1362,7 @@ fn apply_hono_calls<'a>(
             };
             let s = e.span();
             target.not_found = Some(env.source[s.start as usize..s.end as usize].to_string());
+            target.not_found_span = eval_span;
             continue;
         }
 
@@ -1217,6 +1429,7 @@ fn apply_hono_calls<'a>(
                 handlers,
                 is_middleware: true,
                 sub_on_error: None,
+                eval_span,
             });
             continue;
         }
@@ -1258,6 +1471,7 @@ fn apply_hono_calls<'a>(
                         &sub.routes,
                         &sub.on_error_handler,
                         &sub.used_runtime,
+                        eval_span,
                         target,
                     );
                     continue;
@@ -1274,6 +1488,7 @@ fn apply_hono_calls<'a>(
                                 &fac.routes,
                                 &fac.on_error_handler,
                                 &fac.used_runtime,
+                                eval_span,
                                 target,
                             );
                             continue;
@@ -1367,6 +1582,7 @@ fn apply_hono_calls<'a>(
                     handlers: handlers.clone(),
                     is_middleware: false,
                     sub_on_error: None,
+                    eval_span,
                 });
             }
             continue;
@@ -1467,6 +1683,7 @@ fn apply_hono_calls<'a>(
             handlers,
             is_middleware: false,
             sub_on_error: None,
+            eval_span,
         });
     }
     target.final_prefix = cur_prefix;
@@ -1633,7 +1850,9 @@ fn extract_factory_sub_apps<'a>(
                 let mut target = CallApplyTarget {
                     routes: Vec::new(),
                     on_error: None,
+                    on_error_span: None,
                     not_found: None,
+                    not_found_span: None,
                     used_runtime: BTreeSet::new(),
                     mounted_subs: Vec::new(),
                     mounted_arg_spans: Vec::new(),
@@ -1645,7 +1864,8 @@ fn extract_factory_sub_apps<'a>(
                 if let Some(expr) = expr_opt {
                     if let Some(unwound) =
                         unwind_new_hono_chain(expr, hono_classes, top_factory_vars)
-                        && apply_hono_calls(&unwound.calls, &apply_env, "", &mut target).is_ok()
+                        && apply_hono_calls(&unwound.calls, &apply_env, "", None, &mut target)
+                            .is_ok()
                         && target.not_found.is_none()
                     {
                         factories.insert(
@@ -1672,7 +1892,8 @@ fn extract_factory_sub_apps<'a>(
                         && let Some(arg) = &ret.argument
                         && let Some(unwound) =
                             unwind_new_hono_chain(arg, hono_classes, top_factory_vars)
-                        && apply_hono_calls(&unwound.calls, &apply_env, "", &mut target).is_ok()
+                        && apply_hono_calls(&unwound.calls, &apply_env, "", None, &mut target)
+                            .is_ok()
                         && target.not_found.is_none()
                     {
                         factories.insert(
@@ -1746,7 +1967,7 @@ fn extract_factory_sub_apps<'a>(
                     _ => continue,
                 }
 
-                ok = apply_hono_calls(&unwound.calls, &apply_env, "", &mut target).is_ok();
+                ok = apply_hono_calls(&unwound.calls, &apply_env, "", None, &mut target).is_ok();
                 let base_prefix = target.final_prefix.clone();
                 if ok {
                     for expr in reg_exprs {
@@ -1767,7 +1988,8 @@ fn extract_factory_sub_apps<'a>(
                             break;
                         }
                         calls.reverse();
-                        if apply_hono_calls(&calls, &apply_env, &base_prefix, &mut target).is_err()
+                        if apply_hono_calls(&calls, &apply_env, &base_prefix, None, &mut target)
+                            .is_err()
                         {
                             ok = false;
                             break;
@@ -1952,7 +2174,9 @@ struct AppState {
     base_path: String,
     routes: Vec<RouteEntryIr>,
     on_error_handler: Option<String>,
+    on_error_span: Option<(usize, usize)>,
     not_found_handler: Option<String>,
+    not_found_span: Option<(usize, usize)>,
     /// `(start, end, replace_with_zero)` for each accepted route registration.
     reg_spans: Vec<(usize, usize, bool)>,
     /// Exact byte spans of the root `app` receiver identifiers in `app.get(...)` registration statements.
@@ -2042,6 +2266,13 @@ fn pass1_collect_scope<'a>(
                         && let Some(fac) = factory_sub_apps.get(fid.name.as_str())
                     {
                         let span = init.span();
+                        let init_span = (span.start as usize, span.end as usize);
+                        let mut fac_routes = fac.routes.clone();
+                        for r in &mut fac_routes {
+                            if r.eval_span.is_none() {
+                                r.eval_span = Some(init_span);
+                            }
+                        }
                         order.push(var_name.clone());
                         apps.insert(
                             var_name.clone(),
@@ -2052,9 +2283,11 @@ fn pass1_collect_scope<'a>(
                                 init_end: span.end as usize,
                                 strict_trailing_slash: true,
                                 base_path: String::new(),
-                                routes: fac.routes.clone(),
+                                routes: fac_routes,
                                 on_error_handler: fac.on_error_handler.clone(),
+                                on_error_span: Some(init_span),
                                 not_found_handler: None,
+                                not_found_span: None,
                                 reg_spans: Vec::new(),
                                 reg_receiver_spans: FxHashSet::default(),
                                 mounted_arg_spans: Vec::new(),
@@ -2073,6 +2306,7 @@ fn pass1_collect_scope<'a>(
                         unwind_new_hono_chain(init, hono_classes, &factory_vars)
                     {
                         let span = init.span();
+                        let init_span = (span.start as usize, span.end as usize);
                         let sub_snapshot = build_sub_snapshot(&apps, None);
                         let apply_env = CallApplyEnv {
                             source,
@@ -2088,7 +2322,9 @@ fn pass1_collect_scope<'a>(
                         let mut target = CallApplyTarget {
                             routes: Vec::new(),
                             on_error: None,
+                            on_error_span: None,
                             not_found: None,
+                            not_found_span: None,
                             used_runtime: BTreeSet::new(),
                             mounted_subs: Vec::new(),
                             mounted_arg_spans: Vec::new(),
@@ -2098,7 +2334,14 @@ fn pass1_collect_scope<'a>(
                         let fallback_reason = if unwound.calls.is_empty() {
                             None
                         } else {
-                            apply_hono_calls(&unwound.calls, &apply_env, "", &mut target).err()
+                            apply_hono_calls(
+                                &unwound.calls,
+                                &apply_env,
+                                "",
+                                Some(init_span),
+                                &mut target,
+                            )
+                            .err()
                         };
                         order.push(var_name.clone());
                         apps.insert(
@@ -2112,7 +2355,9 @@ fn pass1_collect_scope<'a>(
                                 base_path: target.final_prefix,
                                 routes: target.routes,
                                 on_error_handler: target.on_error,
+                                on_error_span: target.on_error_span,
                                 not_found_handler: target.not_found,
+                                not_found_span: target.not_found_span,
                                 reg_spans: Vec::new(),
                                 reg_receiver_spans: FxHashSet::default(),
                                 mounted_arg_spans: target.mounted_arg_spans,
@@ -2208,17 +2453,27 @@ fn pass1_collect_scope<'a>(
                     let mut target = CallApplyTarget {
                         routes: std::mem::take(&mut app.routes),
                         on_error: app.on_error_handler.take(),
+                        on_error_span: app.on_error_span.take(),
                         not_found: app.not_found_handler.take(),
+                        not_found_span: app.not_found_span.take(),
                         used_runtime: std::mem::take(&mut app.used_runtime),
                         mounted_subs: std::mem::take(&mut app.mounted_subs),
                         mounted_arg_spans: std::mem::take(&mut app.mounted_arg_spans),
                         elided_openapi: app.elided_openapi,
                         final_prefix: base_prefix.clone(),
                     };
-                    let res = apply_hono_calls(&calls, &apply_env, &base_prefix, &mut target);
+                    let res = apply_hono_calls(
+                        &calls,
+                        &apply_env,
+                        &base_prefix,
+                        Some((span_start, span_end)),
+                        &mut target,
+                    );
                     app.routes = target.routes;
                     app.on_error_handler = target.on_error;
+                    app.on_error_span = target.on_error_span;
                     app.not_found_handler = target.not_found;
+                    app.not_found_span = target.not_found_span;
                     app.used_runtime = target.used_runtime;
                     app.mounted_subs = target.mounted_subs;
                     app.mounted_arg_spans = target.mounted_arg_spans;
@@ -2715,7 +2970,9 @@ impl<'a, 'b> Visit<'a> for NestedScopeAnalyzer<'a, 'b> {
                                 var_name: app.var_name,
                                 routes: app.routes,
                                 on_error_handler: app.on_error_handler,
+                                on_error_span: app.on_error_span,
                                 not_found_handler: app.not_found_handler,
+                                not_found_span: app.not_found_span,
                                 strict_trailing_slash: app.strict_trailing_slash,
                                 track_route_meta: false,
                             },
@@ -3100,7 +3357,9 @@ fn analyze_hono_apps(
                         var_name: app.var_name,
                         routes: app.routes,
                         on_error_handler: app.on_error_handler,
+                        on_error_span: app.on_error_span,
                         not_found_handler: app.not_found_handler,
+                        not_found_span: app.not_found_span,
                         strict_trailing_slash: app.strict_trailing_slash,
                         track_route_meta: false,
                     },

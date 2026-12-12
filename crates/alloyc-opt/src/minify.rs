@@ -197,7 +197,10 @@ fn finish_minify_program<'a>(
     if let Some(sc) = scoping {
         cg = cg.with_scoping(sc);
     }
-    let printed = cg.build(&program);
+    let mut printed = cg.build(&program);
+    if options.mangle {
+        fix_minified_import_backticks(&mut printed.code);
+    }
 
     let out_map = match (printed.map, parsed_input_map, options.input_map_json) {
         (Some(gen_map), Some(in_map), _) => Some(compose_source_maps(
@@ -225,6 +228,58 @@ fn finish_minify_program<'a>(
         code: printed.code,
         source_map: out_map,
     })
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Dynamic `import("...")` StringLiteral Preservation (Miniflare / workerd compat)
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// `oxc_codegen` 0.162 prints constant `StringLiteral`s inside `ImportExpression`
+// with `allow_backtick: true` when `minify: true`, rewriting `import("cloudflare:sockets")`
+// to ``import(`cloudflare:sockets`)``. Miniflare / workerd's ES module loader rejects
+// `TemplateLiteral` specifiers inside `ImportExpression` with `ERR_MODULE_DYNAMIC_SPEC`.
+// This AST-exact post-codegen pass restores any no-substitution `TemplateLiteral` inside
+// `ImportExpression.source` back to a double-quoted `StringLiteral` (1-for-1 byte replace
+// for normal specifiers, preserving SourceMap V3 columns).
+
+fn fix_minified_import_backticks(code: &mut String) {
+    if !code.contains("import(") || !code.contains('`') {
+        return;
+    }
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, code, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return;
+    }
+
+    struct ImportBacktickCollector {
+        edits: Vec<TextEdit>,
+    }
+
+    impl<'a> Visit<'a> for ImportBacktickCollector {
+        fn visit_import_expression(&mut self, it: &oxc_ast::ast::ImportExpression<'a>) {
+            if let Expression::TemplateLiteral(tpl) = &it.source
+                && tpl.expressions.is_empty()
+                && tpl.quasis.len() == 1
+                && let Some(cooked) = &tpl.quasis[0].value.cooked
+                && let Some(cooked_str) = cooked.as_str()
+                && let Ok(quoted) = serde_json::to_string(cooked_str)
+            {
+                self.edits.push(TextEdit::new(
+                    tpl.span.start as usize,
+                    tpl.span.end as usize,
+                    quoted,
+                ));
+            }
+            walk::walk_import_expression(self, it);
+        }
+    }
+
+    let mut collector = ImportBacktickCollector { edits: Vec::new() };
+    collector.visit_program(&parsed.program);
+    if !collector.edits.is_empty() {
+        *code = apply_text_edits(code, &collector.edits);
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

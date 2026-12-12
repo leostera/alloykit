@@ -1,4 +1,4 @@
-use crate::ir::{HonoAppIr, HonoRuntimeRefs, HttpMethod, ParsedPath, PathSegment};
+use crate::ir::{HonoAppIr, HonoRuntimeRefs, HttpMethod, ParsedPath, PathSegment, RouteEntryIr};
 use alloyc_air::{
     JsonResponseSpec, StringDispatchArm, StringDispatchTable, TargetEngine, TargetProfile,
 };
@@ -7,7 +7,128 @@ use alloyc_codegen_js::{
     emit_hoisted_headers_for_profile, emit_hoisted_string_dispatch_for_profile,
     emit_json_response_for_profile,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
+
+/// Deduplication map for hoisted handler expressions keyed by `(eval_span, expr_js)`.
+pub type HandlerDedupMap = FxHashMap<(Option<(usize, usize)>, String), String>;
+
+/// Map from registration statement span `(start, end)` to hoisted `(lhs, rhs)` assignments.
+pub type SpanAssignsMap = FxHashMap<(usize, usize), Vec<(String, String)>>;
+
+/// Strategy for hoisting Hono middleware / handler / validator expressions so every
+/// factory call (`makeMw("a")`, `zValidator(...)`, etc.) executes ONCE at registration
+/// time instead of per-request inside `fetch()`.
+pub enum HandlerHoistSink<'a> {
+    /// Module-scoped app: declares `let <prefix>_hN` at bundle top (zero TDZ) and emits
+    /// `<prefix>_hN = (<expr>)` at the exact registration statement span.
+    TopLevel {
+        prefix: &'a str,
+        next_id: &'a mut usize,
+        dedup: &'a mut HandlerDedupMap,
+        slot_decls: &'a mut Vec<String>,
+        assigns_by_span: &'a mut SpanAssignsMap,
+        fallback_init_assigns: &'a mut Vec<(String, String)>,
+    },
+    /// Function-scoped (`is_inline`) app: stores per-instance handlers in closure-local
+    /// `__ak_h` (or mounted local sub-app array) so repeated factory calls never collide.
+    Inline {
+        app_var: &'a str,
+        app_reg_spans: &'a FxHashSet<(usize, usize)>,
+        sub_var_by_span: &'a FxHashMap<(usize, usize), String>,
+        next_app_slot: &'a mut usize,
+        next_sub_slot: &'a mut FxHashMap<String, usize>,
+        dedup: &'a mut HandlerDedupMap,
+        init_assigns: &'a mut Vec<(String, String)>,
+        span_assigns: &'a mut SpanAssignsMap,
+        used_sub_vars: &'a mut FxHashSet<String>,
+        uses_app_h: &'a mut bool,
+    },
+}
+
+impl HandlerHoistSink<'_> {
+    fn hoist(&mut self, eval_span: Option<(usize, usize)>, expr_js: String) -> String {
+        match self {
+            Self::TopLevel {
+                prefix,
+                next_id,
+                dedup,
+                slot_decls,
+                assigns_by_span,
+                fallback_init_assigns,
+            } => {
+                let key = (eval_span, expr_js.clone());
+                if let Some(existing) = dedup.get(&key) {
+                    return existing.clone();
+                }
+                let slot = format!("{prefix}_h{}", **next_id);
+                **next_id += 1;
+                dedup.insert(key, slot.clone());
+                slot_decls.push(slot.clone());
+                if let Some(sp) = eval_span {
+                    assigns_by_span
+                        .entry(sp)
+                        .or_default()
+                        .push((slot.clone(), expr_js));
+                } else {
+                    fallback_init_assigns.push((slot.clone(), expr_js));
+                }
+                slot
+            }
+            Self::Inline {
+                app_var,
+                app_reg_spans,
+                sub_var_by_span,
+                next_app_slot,
+                next_sub_slot,
+                dedup,
+                init_assigns,
+                span_assigns,
+                used_sub_vars,
+                uses_app_h,
+            } => {
+                let key = (eval_span, expr_js.clone());
+                if let Some(existing) = dedup.get(&key) {
+                    return existing.clone();
+                }
+                if let Some(sp) = eval_span {
+                    if app_reg_spans.contains(&sp) {
+                        let k = **next_app_slot;
+                        **next_app_slot += 1;
+                        **uses_app_h = true;
+                        let slot = format!("__ak_h[{k}]");
+                        dedup.insert(key, slot.clone());
+                        span_assigns
+                            .entry(sp)
+                            .or_default()
+                            .push((format!("{app_var}._h[{k}]"), expr_js));
+                        return slot;
+                    }
+                    if let Some(sub_var) = sub_var_by_span.get(&sp) {
+                        let counter = next_sub_slot.entry(sub_var.clone()).or_insert(0);
+                        let k = *counter;
+                        *counter += 1;
+                        used_sub_vars.insert(sub_var.clone());
+                        let slot = format!("{sub_var}[{k}]");
+                        dedup.insert(key, slot.clone());
+                        span_assigns
+                            .entry(sp)
+                            .or_default()
+                            .push((slot.clone(), expr_js));
+                        return slot;
+                    }
+                }
+                let k = **next_app_slot;
+                **next_app_slot += 1;
+                **uses_app_h = true;
+                let slot = format!("__ak_h[{k}]");
+                dedup.insert(key, slot.clone());
+                init_assigns.push((slot.clone(), expr_js));
+                slot
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct EmitHonoResult {
@@ -306,6 +427,13 @@ return next();\
             rt.make_app
         ));
     }
+    if used.contains("make_app_h") {
+        parts.push(format!(
+            "function {mh}(mk){{const h=[];const a={m}(mk(h));a._h=h;return a}}",
+            mh = rt.make_app_h,
+            m = rt.make_app
+        ));
+    }
     parts.join("\n")
 }
 
@@ -316,6 +444,20 @@ pub fn emit_hono_fetch(
     rt: &HonoRuntimeRefs,
     extra_used: &BTreeSet<&'static str>,
     target: &TargetProfile,
+) -> EmitHonoResult {
+    emit_hono_fetch_with_hoist(app, fn_name, rt, extra_used, target, None)
+}
+
+/// Emit a straight-line, zero-Hono Fetch dispatcher function from `HonoAppIr`,
+/// optionally hoisting all middleware / handler / validator expressions to execute ONCE
+/// at app registration time via `hoist_sink`.
+pub fn emit_hono_fetch_with_hoist(
+    app: &HonoAppIr,
+    fn_name: &str,
+    rt: &HonoRuntimeRefs,
+    extra_used: &BTreeSet<&'static str>,
+    target: &TargetProfile,
+    mut hoist_sink: Option<&mut HandlerHoistSink<'_>>,
 ) -> EmitHonoResult {
     let mut used: BTreeSet<&'static str> = extra_used.clone();
     used.insert("path");
@@ -382,110 +524,259 @@ pub fn emit_hono_fetch(
 
     let ep_ref = format!("{}_EP", rt.ctx_class);
 
-    // Stride-2 __ak_hs: [handler0, params0, handler1, params1, ...] (R10-12a: isolated per-route params!)
+    // Precompute hoisted handler expressions & hoisted route descriptors once per route so
+    // middleware factories (`makeMw(...)`), validators (`zValidator(...)`), and route
+    // descriptors (`{ method, path, basePath }`) NEVER re-execute or allocate per request!
+    let mut route_push_fn_data: Vec<(Vec<String>, Option<String>)> =
+        Vec::with_capacity(app.routes.len());
     for (ri, route) in app.routes.iter().enumerate() {
+        let meta_var = if app.track_route_meta {
+            let rd_var = format!("{fn_name}_rd{ri}");
+            hoisted_decls.push(format!(
+                "const {rd_var}={{method:{},path:{},basePath:\"/\"}};",
+                serde_json::to_string(route.method.as_str()).unwrap(),
+                serde_json::to_string(&route.path.raw).unwrap()
+            ));
+            Some(rd_var)
+        } else {
+            None
+        };
+
+        let mut handler_refs: Vec<String> = Vec::with_capacity(route.handlers.len());
+        for h in &route.handlers {
+            let raw_expr = if let Some(val) = &h.validator {
+                let target_lit = serde_json::to_string(&val.target).unwrap();
+                if let Some(hk) = &val.hook_expr {
+                    format!("{}({target_lit}, {}, {hk})", rt.validate, val.schema_expr)
+                } else {
+                    format!("{}({target_lit}, {})", rt.validate, val.schema_expr)
+                }
+            } else {
+                h.raw_fn_source.clone()
+            };
+            let h_ref = if let Some(sink) = hoist_sink.as_deref_mut() {
+                sink.hoist(route.eval_span, raw_expr)
+            } else if h.validator.is_some() {
+                raw_expr
+            } else {
+                format!("({raw_expr})")
+            };
+            let final_h = if let Some(sub_err) = &route.sub_on_error {
+                format!("{}({sub_err}, {h_ref})", rt.wrap_sub_err)
+            } else {
+                h_ref
+            };
+            handler_refs.push(final_h);
+        }
+        route_push_fn_data.push((handler_refs, meta_var));
+    }
+
+    let make_push_stmts = |ri: usize, params_expr: &str| -> String {
+        let (handler_refs, meta_var) = &route_push_fn_data[ri];
+        let mut s = String::new();
+        for h_ref in handler_refs {
+            s.push_str(&format!("__ak_hs.push({h_ref}, {params_expr});"));
+            if let Some(rd_var) = meta_var {
+                s.push_str(&format!("__ak_mr.push({rd_var});"));
+            }
+        }
+        s
+    };
+
+    let mut emit_non_static_route = |ri: usize,
+                                     route: &RouteEntryIr,
+                                     include_method_guard: bool,
+                                     hoisted: &mut Vec<String>,
+                                     out: &mut String| {
         let method_cond = match route.method {
             HttpMethod::All => "true".to_string(),
             HttpMethod::Get => "__ak_em === \"GET\"".to_string(),
             m => format!("__ak_m === \"{}\"", m.as_str()),
         };
-
-        let meta_desc = if app.track_route_meta {
-            format!(
-                "{{method:{},path:{},basePath:\"/\"}}",
-                serde_json::to_string(route.method.as_str()).unwrap(),
-                serde_json::to_string(&route.path.raw).unwrap()
-            )
-        } else {
-            String::new()
-        };
-
-        let make_push_stmts = |params_expr: &str| -> String {
-            let mut s = String::new();
-            for h in &route.handlers {
-                let mut h_expr = if let Some(val) = &h.validator {
-                    let target_lit = serde_json::to_string(&val.target).unwrap();
-                    if let Some(hk) = &val.hook_expr {
-                        format!("{}({target_lit}, {}, {hk})", rt.validate, val.schema_expr)
-                    } else {
-                        format!("{}({target_lit}, {})", rt.validate, val.schema_expr)
-                    }
-                } else {
-                    format!("({})", h.raw_fn_source)
-                };
-                if let Some(sub_err) = &route.sub_on_error {
-                    h_expr = format!("{}({sub_err}, {h_expr})", rt.wrap_sub_err);
-                }
-                s.push_str(&format!("__ak_hs.push({h_expr}, {params_expr});"));
-                if app.track_route_meta {
-                    s.push_str(&format!("__ak_mr.push({meta_desc});"));
-                }
-            }
-            s
-        };
-
         if route.path.raw == "*" || route.path.raw == "/*" {
-            let push_stmts = make_push_stmts(&ep_ref);
-            if route.method == HttpMethod::All {
-                body.push_str(&format!("{push_stmts}\n"));
+            let push_stmts = make_push_stmts(ri, &ep_ref);
+            if !include_method_guard || route.method == HttpMethod::All {
+                out.push_str(&format!("{push_stmts}\n"));
             } else {
-                body.push_str(&format!("if ({method_cond}) {{ {push_stmts} }}\n"));
+                out.push_str(&format!("if ({method_cond}) {{ {push_stmts} }}\n"));
             }
+            return;
+        }
+        if route.path.is_static {
+            let push_stmts = make_push_stmts(ri, &ep_ref);
+            let path_lit = serde_json::to_string(&route.path.raw).unwrap();
+            if include_method_guard && route.method != HttpMethod::All {
+                out.push_str(&format!(
+                    "if ({method_cond} && __ak_p === {path_lit}) {{ {push_stmts} }}\n"
+                ));
+            } else {
+                out.push_str(&format!("if (__ak_p === {path_lit}) {{ {push_stmts} }}\n"));
+            }
+            return;
+        }
+        let (re_src, param_names) = build_route_regex(&route.path);
+        let re_lit = serde_json::to_string(&re_src).unwrap();
+        let m_var = format!("__ak_rm{ri}");
+        if !param_names.is_empty() {
+            used.insert("dec");
+        }
+        let (param_decl, params_ref) = if param_names.is_empty() {
+            (String::new(), ep_ref.clone())
+        } else {
+            // Hono v5 parity: duplicate param names keep the FIRST match; optional absent params stay `undefined`.
+            let mut seen = BTreeSet::new();
+            let mut entries: Vec<String> = Vec::new();
+            for (pi, pname) in param_names.iter().enumerate() {
+                if !seen.insert(pname.as_str()) {
+                    continue;
+                }
+                let g = pi + 1;
+                entries.push(format!(
+                    "{}: {m_var}[{g}] === undefined ? undefined : {}({m_var}[{g}])",
+                    serde_json::to_string(pname).unwrap(),
+                    rt.dec
+                ));
+            }
+            let pv = format!("__ak_ps{ri}");
+            (format!("const {pv} = {{ {} }}; ", entries.join(", ")), pv)
+        };
+        let push_stmts = make_push_stmts(ri, &params_ref);
+        let re_var = format!("{fn_name}_re{ri}");
+        hoisted.push(format!("const {re_var} = new RegExp({re_lit});"));
+        let exec_body = format!(
+            "const {m_var} = {re_var}.exec(__ak_p); if ({m_var}) {{ {param_decl}{push_stmts} }}"
+        );
+        if include_method_guard && route.method != HttpMethod::All {
+            out.push_str(&format!("if ({method_cond}) {{ {exec_body} }}\n"));
+        } else {
+            out.push_str(&format!("{{ {exec_body} }}\n"));
+        }
+    };
+
+    // Stride-2 __ak_hs: [handler0, params0, handler1, params1, ...] (R10-12a: isolated per-route params!)
+    // Group contiguous non-ALL/non-HEAD runs by HTTP method (`if / else if` or `switch (__ak_em)`)
+    // and dispatch contiguous static runs inside each method via `emit_hoisted_string_dispatch_for_profile`.
+    let mut ri = 0usize;
+    let mut table_counter = 0usize;
+    while ri < app.routes.len() {
+        if matches!(app.routes[ri].method, HttpMethod::All | HttpMethod::Head) {
+            emit_non_static_route(ri, &app.routes[ri], true, &mut hoisted_decls, &mut body);
+            ri += 1;
             continue;
         }
-
-        if route.path.is_static {
-            let push_stmts = make_push_stmts(&ep_ref);
-            let path_lit = serde_json::to_string(&route.path.raw).unwrap();
-            let path_cond = format!("__ak_p === {path_lit}");
-            body.push_str(&format!(
-                "if ({method_cond} && {path_cond}) {{ {push_stmts} }}\n"
-            ));
-        } else {
-            let (re_src, param_names) = build_route_regex(&route.path);
-            let re_lit = serde_json::to_string(&re_src).unwrap();
-            let m_var = format!("__ak_rm{ri}");
-            if !param_names.is_empty() {
-                used.insert("dec");
+        let run_start = ri;
+        while ri < app.routes.len()
+            && !matches!(app.routes[ri].method, HttpMethod::All | HttpMethod::Head)
+        {
+            ri += 1;
+        }
+        let mut method_order: Vec<HttpMethod> = Vec::new();
+        for route in &app.routes[run_start..ri] {
+            if !method_order.contains(&route.method) {
+                method_order.push(route.method);
             }
-            let (param_decl, params_ref) = if param_names.is_empty() {
-                (String::new(), ep_ref.clone())
-            } else {
-                // Hono v5 parity: duplicate param names keep the FIRST match; optional absent params stay `undefined`.
-                let mut seen = BTreeSet::new();
-                let mut entries: Vec<String> = Vec::new();
-                for (pi, pname) in param_names.iter().enumerate() {
-                    if !seen.insert(pname.as_str()) {
-                        continue;
+        }
+
+        let mut method_bodies: Vec<(HttpMethod, String)> = Vec::with_capacity(method_order.len());
+        for method in method_order {
+            let m_indices: Vec<usize> = (run_start..ri)
+                .filter(|&idx| app.routes[idx].method == method)
+                .collect();
+            let mut m_body = String::new();
+            let mut mi = 0usize;
+            while mi < m_indices.len() {
+                let r_idx = m_indices[mi];
+                let r = &app.routes[r_idx];
+                if r.path.is_static && r.path.raw != "*" && r.path.raw != "/*" {
+                    let s_start = mi;
+                    while mi < m_indices.len()
+                        && app.routes[m_indices[mi]].path.is_static
+                        && app.routes[m_indices[mi]].path.raw != "*"
+                        && app.routes[m_indices[mi]].path.raw != "/*"
+                    {
+                        mi += 1;
                     }
-                    let g = pi + 1;
-                    entries.push(format!(
-                        "{}: {m_var}[{g}] === undefined ? undefined : {}({m_var}[{g}])",
-                        serde_json::to_string(pname).unwrap(),
-                        rt.dec
-                    ));
+                    // Merge duplicate static paths within this contiguous sub-run in registration order.
+                    let mut arm_order: Vec<String> = Vec::new();
+                    let mut arm_bodies: FxHashMap<String, String> = FxHashMap::default();
+                    for &s_ri in &m_indices[s_start..mi] {
+                        let key = app.routes[s_ri].path.raw.clone();
+                        let push_stmts = make_push_stmts(s_ri, &ep_ref);
+                        if let Some(existing) = arm_bodies.get_mut(&key) {
+                            existing.push_str(&push_stmts);
+                        } else {
+                            arm_order.push(key.clone());
+                            arm_bodies.insert(key, push_stmts);
+                        }
+                    }
+                    let arms: Vec<StringDispatchArm> = arm_order
+                        .into_iter()
+                        .map(|key| {
+                            let body_js = arm_bodies.remove(&key).unwrap_or_default();
+                            StringDispatchArm { key, body_js }
+                        })
+                        .collect();
+                    let table_var = format!("{fn_name}_fst{table_counter}");
+                    table_counter += 1;
+                    let dispatched = emit_hoisted_string_dispatch_for_profile(
+                        &StringDispatchTable {
+                            scrutinee_js: "__ak_p".to_string(),
+                            arms,
+                            default_js: None,
+                        },
+                        &table_var,
+                        target,
+                    );
+                    if let Some(decl) = dispatched.hoisted_decl {
+                        hoisted_decls.push(decl);
+                    }
+                    m_body.push_str(&dispatched.dispatch_stmt);
+                    m_body.push('\n');
+                } else {
+                    emit_non_static_route(r_idx, r, false, &mut hoisted_decls, &mut m_body);
+                    mi += 1;
                 }
-                let pv = format!("__ak_ps{ri}");
-                (format!("const {pv} = {{ {} }}; ", entries.join(", ")), pv)
-            };
-            let push_stmts = make_push_stmts(&params_ref);
-            let re_var = format!("{fn_name}_re{ri}");
-            hoisted_decls.push(format!("const {re_var} = new RegExp({re_lit});"));
-            body.push_str(&format!(
-                "if ({method_cond}) {{ const {m_var} = {re_var}.exec(__ak_p); if ({m_var}) {{ {param_decl}{push_stmts} }} }}\n"
-            ));
+            }
+            method_bodies.push((method, m_body));
+        }
+
+        if method_bodies.len() >= 3 {
+            body.push_str("switch (__ak_em) {\n");
+            for (method, m_body) in method_bodies {
+                let m_lit = serde_json::to_string(method.as_str()).unwrap();
+                body.push_str(&format!("case {m_lit}: {{\n{m_body}}} break;\n"));
+            }
+            body.push_str("}\n");
+        } else {
+            for (bi, (method, m_body)) in method_bodies.into_iter().enumerate() {
+                let method_cond = if method == HttpMethod::Get {
+                    "__ak_em === \"GET\"".to_string()
+                } else {
+                    format!("__ak_m === \"{}\"", method.as_str())
+                };
+                let kw = if bi == 0 { "if" } else { "else if" };
+                body.push_str(&format!("{kw} ({method_cond}) {{\n{m_body}}}\n"));
+            }
         }
     }
 
     let nf_expr = if let Some(nf) = &app.not_found_handler {
-        format!("(c) => ({nf})(c)")
+        if let Some(sink) = hoist_sink.as_deref_mut() {
+            sink.hoist(app.not_found_span, nf.clone())
+        } else {
+            format!("(c) => ({nf})(c)")
+        }
     } else {
-        format!("() => {}()", rt.not_found)
+        rt.not_found.clone()
     };
     let oe_expr = if let Some(oe) = &app.on_error_handler {
-        format!("(e, c) => ({oe})(e, c)")
+        if let Some(sink) = hoist_sink {
+            sink.hoist(app.on_error_span, oe.clone())
+        } else {
+            format!("(e, c) => ({oe})(e, c)")
+        }
     } else {
-        format!("(e) => {}(e)", rt.on_error)
+        rt.on_error.clone()
     };
 
     body.push_str(&format!(
@@ -672,13 +963,10 @@ fn emit_scalar_fast_path(
                     method_order.push(r.method);
                 }
             }
+            let mut method_dispatches: Vec<(HttpMethod, String)> =
+                Vec::with_capacity(method_order.len());
             for method in method_order {
                 let is_head_eligible = method == HttpMethod::Get;
-                let method_cond = if method == HttpMethod::Get {
-                    "__ak_em === \"GET\"".to_string()
-                } else {
-                    format!("__ak_m === \"{}\"", method.as_str())
-                };
                 let arms: Vec<StringDispatchArm> = run
                     .iter()
                     .filter(|r| r.method == method)
@@ -707,10 +995,25 @@ fn emit_scalar_fast_path(
                 if let Some(decl) = dispatched.hoisted_decl {
                     hoisted_decls.push(decl);
                 }
-                body.push_str(&format!(
-                    "if ({method_cond}) {{\n  {}\n}}\n",
-                    dispatched.dispatch_stmt
-                ));
+                method_dispatches.push((method, dispatched.dispatch_stmt));
+            }
+            if method_dispatches.len() >= 3 {
+                body.push_str("switch (__ak_em) {\n");
+                for (method, dispatch_stmt) in method_dispatches {
+                    let m_lit = serde_json::to_string(method.as_str()).unwrap();
+                    body.push_str(&format!("case {m_lit}: {{\n  {dispatch_stmt}\n}} break;\n"));
+                }
+                body.push_str("}\n");
+            } else {
+                for (bi, (method, dispatch_stmt)) in method_dispatches.into_iter().enumerate() {
+                    let method_cond = if method == HttpMethod::Get {
+                        "__ak_em === \"GET\"".to_string()
+                    } else {
+                        format!("__ak_m === \"{}\"", method.as_str())
+                    };
+                    let kw = if bi == 0 { "if" } else { "else if" };
+                    body.push_str(&format!("{kw} ({method_cond}) {{\n  {dispatch_stmt}\n}}\n"));
+                }
             }
             continue;
         }

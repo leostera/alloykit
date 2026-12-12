@@ -126,7 +126,9 @@ fn oracle_bug5_factory_returning_sentry_wrapped_app_compiles_and_erases_hono() {
     assert!(out.contains("/v1/items"));
     assert!(out.contains("/v2/items"));
     assert!(out.contains("/v1/boom"));
-    assert!(out.contains("void 0"));
+    // Sub-app `createSubApp()` is replaced by an inline hoisted handler array instead of `new Hono()`
+    assert!(!out.contains("sub = createSubApp()"));
+    assert!(out.contains("((__ak_s)=>("));
     assert!(res
         .diagnostics
         .iter()
@@ -462,3 +464,38 @@ fn m2_hoisted_string_dispatch_uses_target_profile_null_proto_on_workerd_and_map_
     let b_tbl = bun_out.find("const __ak_rh_fetch_0_st0=").unwrap();
     assert!(b_tbl < b_fetch, "Map jump table must be hoisted before fetch");
 }
+
+#[test]
+fn middleware_factories_hoist_once_at_registration_and_methods_group_into_switch() {
+    let src = r#"
+        const makeMw = (tag) => async (c, next) => { c.header("x-" + tag, "1"); await next(); };
+        const app = new Hono();
+        app.get("/a", makeMw("g"), (c) => c.json({ ok: 1 }));
+        app.post("/b", makeMw("p1"), makeMw("p2"), (c) => c.json({ ok: 2 }));
+        app.delete("/c", makeMw("d"), (c) => c.json({ ok: 3 }));
+        app.get("/meta", (c) => c.text(c.req.routePath));
+        export default app;
+    "#;
+    let (out, res) = run_adapter_for_target(src, &CLOUDFLARE_WORKERD_V8);
+    assert_eq!(res.compiled_sites, 1);
+    let fetch_pos = out.find("function __ak_rh_fetch_0(").unwrap();
+    let fetch_end = out[fetch_pos..].find("return __ak_out;\n}").unwrap();
+    let fetch_body = &out[fetch_pos..fetch_pos + fetch_end];
+    assert!(
+        !fetch_body.contains("makeMw("),
+        "middleware factories must NEVER be invoked inside fetch():\n{fetch_body}"
+    );
+    assert!(
+        fetch_body.contains("switch (__ak_em)"),
+        "3+ HTTP methods must group into switch(__ak_em):\n{fetch_body}"
+    );
+    assert!(
+        out.contains("const __ak_rh_fetch_0_rd0="),
+        "route descriptors must be hoisted once at module top:\n{out}"
+    );
+    assert!(
+        out.contains("let __ak_rh_h0,"),
+        "handler slots must be declared at top without TDZ:\n{out}"
+    );
+}
+
