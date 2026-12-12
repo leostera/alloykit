@@ -56,9 +56,10 @@ function makeRuntimeRefMap(prefix: string): HonoRuntimeRefs {
 }
 
 /**
- * Unfold minified multi-declarator `var ..., app = new Hono, ...` and comma-separated
- * registration statements `app.get(...), app.post(...);` into separate statements so
- * `@alloykit/hono`'s `analyzeHonoModule` sees each registration cleanly.
+ * Unfold minified multi-declarator `var ..., app = new Hono, ...`, comma-separated
+ * registration statements `app.get(...), app.post(...);`, and minified factory returns
+ * `return s.get(...), s.post(...), s;` into separate statements so `@alloykit/hono`'s
+ * `analyzeHonoModule` sees each registration cleanly.
  */
 export function computeUnfoldHonoEdits(
   sf: ts.SourceFile,
@@ -67,37 +68,6 @@ export function computeUnfoldHonoEdits(
 ): TextEdit[] {
   if (honoClasses.size === 0) return [];
   const edits: TextEdit[] = [];
-  const appNames = new Set<string>();
-
-  for (const stmt of sf.statements) {
-    if (!ts.isVariableStatement(stmt)) continue;
-    const decls = stmt.declarationList.declarations;
-    let hasHono = false;
-    for (const d of decls) {
-      if (
-        ts.isIdentifier(d.name) &&
-        d.initializer &&
-        ts.isNewExpression(d.initializer) &&
-        ts.isIdentifier(d.initializer.expression) &&
-        honoClasses.has(d.initializer.expression.text)
-      ) {
-        appNames.add(d.name.text);
-        hasHono = true;
-      }
-    }
-    if (hasHono && decls.length > 1) {
-      const flags = stmt.declarationList.flags;
-      const kw = (flags & ts.NodeFlags.Const)
-        ? "const"
-        : (flags & ts.NodeFlags.Let)
-          ? "let"
-          : "var";
-      const split = decls.map((d) => `${kw} ${source.slice(d.getStart(sf), d.getEnd())};`).join("\n");
-      edits.push({ start: stmt.getStart(sf), end: stmt.getEnd(), replacement: split });
-    }
-  }
-
-  if (appNames.size === 0) return edits;
 
   const flattenComma = (e: ts.Expression, out: ts.Expression[]): void => {
     if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.CommaToken) {
@@ -108,26 +78,93 @@ export function computeUnfoldHonoEdits(
     }
   };
 
-  for (const stmt of sf.statements) {
-    if (!ts.isExpressionStatement(stmt)) continue;
-    if (
-      !ts.isBinaryExpression(stmt.expression) ||
-      stmt.expression.operatorToken.kind !== ts.SyntaxKind.CommaToken
-    ) {
-      continue;
-    }
-    const parts: ts.Expression[] = [];
-    flattenComma(stmt.expression, parts);
-    const touchesApp = parts.some((p) => {
+  const touchesAnyApp = (parts: ReadonlyArray<ts.Expression>, appNames: ReadonlySet<string>): boolean =>
+    parts.some((p) => {
       let cur: ts.Expression = p;
       while (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
         cur = cur.expression.expression;
       }
       return ts.isIdentifier(cur) && appNames.has(cur.text);
     });
-    if (touchesApp) {
-      const split = parts.map((p) => `${source.slice(p.getStart(sf), p.getEnd())};`).join("\n");
-      edits.push({ start: stmt.getStart(sf), end: stmt.getEnd(), replacement: split });
+
+  const unfoldBlockStmts = (stmts: ts.NodeArray<ts.Statement>): void => {
+    const appNames = new Set<string>();
+
+    for (const stmt of stmts) {
+      if (!ts.isVariableStatement(stmt)) continue;
+      const decls = stmt.declarationList.declarations;
+      let hasHono = false;
+      for (const d of decls) {
+        if (
+          ts.isIdentifier(d.name) &&
+          d.initializer &&
+          ts.isNewExpression(d.initializer) &&
+          ts.isIdentifier(d.initializer.expression) &&
+          honoClasses.has(d.initializer.expression.text)
+        ) {
+          appNames.add(d.name.text);
+          hasHono = true;
+        }
+      }
+      if (hasHono && decls.length > 1) {
+        const flags = stmt.declarationList.flags;
+        const kw = (flags & ts.NodeFlags.Const)
+          ? "const"
+          : (flags & ts.NodeFlags.Let)
+            ? "let"
+            : "var";
+        const split = decls.map((d) => `${kw} ${source.slice(d.getStart(sf), d.getEnd())};`).join("\n");
+        edits.push({ start: stmt.getStart(sf), end: stmt.getEnd(), replacement: split });
+      }
+    }
+
+    if (appNames.size === 0) return;
+
+    for (const stmt of stmts) {
+      if (
+        ts.isExpressionStatement(stmt) &&
+        ts.isBinaryExpression(stmt.expression) &&
+        stmt.expression.operatorToken.kind === ts.SyntaxKind.CommaToken
+      ) {
+        const parts: ts.Expression[] = [];
+        flattenComma(stmt.expression, parts);
+        if (touchesAnyApp(parts, appNames)) {
+          const split = parts.map((p) => `${source.slice(p.getStart(sf), p.getEnd())};`).join("\n");
+          edits.push({ start: stmt.getStart(sf), end: stmt.getEnd(), replacement: split });
+        }
+        continue;
+      }
+      if (
+        ts.isReturnStatement(stmt) &&
+        stmt.expression &&
+        ts.isBinaryExpression(stmt.expression) &&
+        stmt.expression.operatorToken.kind === ts.SyntaxKind.CommaToken
+      ) {
+        const parts: ts.Expression[] = [];
+        flattenComma(stmt.expression, parts);
+        if (parts.length >= 2 && touchesAnyApp(parts, appNames)) {
+          const prefixStmts = parts.slice(0, -1).map((p) => `${source.slice(p.getStart(sf), p.getEnd())};`);
+          const retPart = parts[parts.length - 1]!;
+          const split = [...prefixStmts, `return ${source.slice(retPart.getStart(sf), retPart.getEnd())};`].join("\n");
+          edits.push({ start: stmt.getStart(sf), end: stmt.getEnd(), replacement: split });
+        }
+      }
+    }
+  };
+
+  unfoldBlockStmts(sf.statements);
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.body) {
+      unfoldBlockStmts(stmt.body.statements);
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const d of stmt.declarationList.declarations) {
+        if (!d.initializer) continue;
+        let u: ts.Expression = d.initializer;
+        while (ts.isParenthesizedExpression(u)) u = u.expression;
+        if ((ts.isArrowFunction(u) || ts.isFunctionExpression(u)) && ts.isBlock(u.body)) {
+          unfoldBlockStmts(u.body.statements);
+        }
+      }
     }
   }
 

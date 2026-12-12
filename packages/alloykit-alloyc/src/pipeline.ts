@@ -155,10 +155,18 @@ function computePromoteTopLevelVarEdits(sf: ts.SourceFile, source: string): Text
     }
   });
 
+const FRAMEWORK_VAR_HINT_RE =
+  /\b(?:new\s+|initTRPC|createMachine|createActor|setup\s*\(|router\s*\(|procedure|mergeRouters|Hono|object\s*\(|strictObject\s*\(|safeParse|parse\s*\(|validate|type\s*\()/;
+
   const edits: TextEdit[] = [];
   sf.statements.forEach((stmt, stmtIdx) => {
     if (!ts.isVariableStatement(stmt)) return;
     if ((stmt.declarationList.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) !== 0) return;
+    // Fast skip: on large 2-3 MB bundles, avoid promoting thousands of unrelated library `var`s
+    // (which burns source-map shifting time with zero framework-AOT benefit; `@alloykit/ts` handles
+    // esbuild `var`-as-`const` natively in Stage 4!).
+    const stmtText = source.slice(stmt.getStart(sf), stmt.getEnd());
+    if (!FRAMEWORK_VAR_HINT_RE.test(stmtText)) return;
     const safe = stmt.declarationList.declarations.every(
       (d) =>
         ts.isIdentifier(d.name) &&
@@ -231,24 +239,32 @@ export async function compileBundle(
 
   let needsVirtualRuntimeBundle = false;
 
-  // --- STAGE 0: Promote unmutated top-level `var` -> `const` BEFORE framework analysis ---
-  // Bundlers like esbuild emit `var t = initTRPC.create()`, `var orderMachine = ...`.
-  // (`@alloykit/ts` handles esbuild `var`-as-const natively in Stage 4; this bridge is
-  // scoped strictly to framework analyzers that require `const` bindings.)
+  // Reuse parsed SourceFile across stages whenever `code` has not changed (avoids 3-5 redundant
+  // multi-MB `ts.createSourceFile` parses on large real-world Worker bundles!).
+  let curSf: ts.SourceFile | null = null;
+  const getSf = (): ts.SourceFile => {
+    if (!curSf) curSf = ts.createSourceFile(filePath, code, ts.ScriptTarget.Latest, true);
+    return curSf;
+  };
+  const applyStageEdits = (edits: ReadonlyArray<TextEdit>): void => {
+    const next = applyEditsWithMap(code, edits, filePath, currentMap);
+    code = next.code;
+    currentMap = next.map;
+    curSf = null;
+  };
+
+  // --- STAGE 0: Promote unmutated framework-relevant top-level `var` -> `const` ---
   if (enableFrameworks) {
-    const sfPreProm = ts.createSourceFile(filePath, code, ts.ScriptTarget.Latest, true);
-    const prePromEdits = computePromoteTopLevelVarEdits(sfPreProm, code);
+    const prePromEdits = computePromoteTopLevelVarEdits(getSf(), code);
     if (prePromEdits.length > 0) {
-      const next = applyEditsWithMap(code, prePromEdits, filePath, currentMap);
-      code = next.code;
-      currentMap = next.map;
+      applyStageEdits(prePromEdits);
     }
   }
 
   // --- STAGE 1 + 2: Framework Detection & AOT Compilation ---
   if (enableFrameworks) {
     const tDetect0 = performance.now();
-    const sf0 = ts.createSourceFile(filePath, code, ts.ScriptTarget.Latest, true);
+    const sf0 = getSf();
     const prov0 = currentMap && parsedInputMap ? new BundleProvenanceIndex(code, currentMap) : undefined;
     const fp = fingerprintBundle(sf0, code, prov0);
     detectMs = roundMs(performance.now() - tDetect0);
@@ -257,9 +273,7 @@ export async function compileBundle(
     const tSchema0 = performance.now();
     const schemaRes = await compileBundledSchemas(sf0, code, fp, targetProfile);
     if (schemaRes.edits.length > 0) {
-      const next = applyEditsWithMap(code, schemaRes.edits, filePath, currentMap);
-      code = next.code;
-      currentMap = next.map;
+      applyStageEdits(schemaRes.edits);
       schemasCompiled = schemaRes.compiledCount;
       for (const pkg of schemaRes.erasedPackages) erasedPackages.add(pkg);
       needsVirtualRuntimeBundle = true;
@@ -269,19 +283,13 @@ export async function compileBundle(
     // 2b. Hono AOT
     const tHono0 = performance.now();
     if (fp.honoClasses.size > 0) {
-      const sfU = ts.createSourceFile(filePath, code, ts.ScriptTarget.Latest, true);
-      const unfoldEdits = computeUnfoldHonoEdits(sfU, code, fp.honoClasses);
+      const unfoldEdits = computeUnfoldHonoEdits(getSf(), code, fp.honoClasses);
       if (unfoldEdits.length > 0) {
-        const next = applyEditsWithMap(code, unfoldEdits, filePath, currentMap);
-        code = next.code;
-        currentMap = next.map;
+        applyStageEdits(unfoldEdits);
       }
-      const sfH = ts.createSourceFile(filePath, code, ts.ScriptTarget.Latest, true);
-      const honoRes = compileBundledHono(sfH, code, fp.honoClasses, targetProfile);
+      const honoRes = compileBundledHono(getSf(), code, fp.honoClasses, targetProfile);
       if (honoRes.edits.length > 0) {
-        const next = applyEditsWithMap(code, honoRes.edits, filePath, currentMap);
-        code = next.code;
-        currentMap = next.map;
+        applyStageEdits(honoRes.edits);
         honoAppsCompiled = honoRes.compiledApps;
         erasedPackages.add("hono");
         needsVirtualRuntimeBundle = true;
@@ -292,19 +300,13 @@ export async function compileBundle(
     // 2c. XState AOT (run before tRPC so compiled machines inside tRPC handlers are lowered cleanly!)
     const tXs0 = performance.now();
     if (fp.xstate.namespaces.size > 0 || fp.xstate.byOriginal.size > 0) {
-      const sfXn = ts.createSourceFile(filePath, code, ts.ScriptTarget.Latest, true);
-      const normEdits = computeNormalizeXStateCjsEdits(sfXn, code, fp.xstate.namespaces);
+      const normEdits = computeNormalizeXStateCjsEdits(getSf(), code, fp.xstate.namespaces);
       if (normEdits.length > 0) {
-        const next = applyEditsWithMap(code, normEdits, filePath, currentMap);
-        code = next.code;
-        currentMap = next.map;
+        applyStageEdits(normEdits);
       }
-      const sfX = ts.createSourceFile(filePath, code, ts.ScriptTarget.Latest, true);
-      const xsRes = compileBundledXState(sfX, code, fp.xstate);
+      const xsRes = compileBundledXState(getSf(), code, fp.xstate);
       if (xsRes.edits.length > 0) {
-        const next = applyEditsWithMap(code, xsRes.edits, filePath, currentMap);
-        code = next.code;
-        currentMap = next.map;
+        applyStageEdits(xsRes.edits);
         xstateMachinesCompiled = xsRes.compiledMachines;
         xstateActorsCompiled = xsRes.compiledActors;
         if (xsRes.canEraseLibrary) erasedPackages.add("xstate");
@@ -320,12 +322,9 @@ export async function compileBundle(
       fp.trpc.fetchHandlerNames.size > 0 ||
       fp.trpc.trpcNamespaces.size > 0
     ) {
-      const sfT = ts.createSourceFile(filePath, code, ts.ScriptTarget.Latest, true);
-      const trpcRes = compileBundledTrpc(sfT, code, fp.trpc, targetProfile);
+      const trpcRes = compileBundledTrpc(getSf(), code, fp.trpc, targetProfile);
       if (trpcRes.edits.length > 0) {
-        const next = applyEditsWithMap(code, trpcRes.edits, filePath, currentMap);
-        code = next.code;
-        currentMap = next.map;
+        applyStageEdits(trpcRes.edits);
         trpcRoutersCompiled = trpcRes.compiledRouters;
         if (trpcRes.canEraseLibrary) erasedPackages.add("@trpc/server");
         needsVirtualRuntimeBundle = true;
@@ -337,13 +336,11 @@ export async function compileBundle(
   // --- STAGE 3A: Reachability-Based Dead Library Erasure ---
   const tErase0 = performance.now();
   if (erasedPackages.size > 0) {
-    const sfErase = ts.createSourceFile(filePath, code, ts.ScriptTarget.Latest, true);
+    const sfErase = getSf();
     const provCur = currentMap && parsedInputMap ? new BundleProvenanceIndex(code, currentMap) : undefined;
     const eraseRes = computeDeadLibraryEraseEdits(sfErase, code, erasedPackages, provCur);
     if (eraseRes.edits.length > 0) {
-      const next = applyEditsWithMap(code, eraseRes.edits, filePath, currentMap);
-      code = next.code;
-      currentMap = next.map;
+      applyStageEdits(eraseRes.edits);
       deletedLibraryStatements = eraseRes.deletedStatements;
     }
   }

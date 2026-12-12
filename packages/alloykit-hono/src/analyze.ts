@@ -479,6 +479,231 @@ function unwrapHonoChain(
   return null;
 }
 
+interface FactorySubAppInfo {
+  readonly entries: ReadonlyArray<RouteEntryIR>;
+  readonly usedRuntime: ReadonlySet<keyof HonoRuntimeRefs>;
+}
+
+interface HonoModuleIndex {
+  readonly blocksWithHono: Set<ts.Block>;
+  readonly fnDeclsByName: Map<string, ts.FunctionLikeDeclaration>;
+  readonly defaultExportedNames: Set<string>;
+  readonly namedExportedNames: Set<string>;
+  readonly getIdentRefs: (name: string) => ReadonlyArray<ts.Identifier>;
+  readonly factorySubApps: Map<string, FactorySubAppInfo>;
+}
+
+function buildHonoModuleIndex(
+  sf: ts.SourceFile,
+  honoClassNames: ReadonlySet<string>,
+): HonoModuleIndex {
+  const blocksWithHono = new Set<ts.Block>();
+  const fnDeclsByName = new Map<string, ts.FunctionLikeDeclaration>();
+  const defaultExportedNames = new Set<string>();
+  const namedExportedNames = new Set<string>();
+
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+      fnDeclsByName.set(stmt.name.text, stmt);
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const d of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.initializer) {
+          const u = unwrapParens(d.initializer);
+          if (ts.isArrowFunction(u) || ts.isFunctionExpression(u)) {
+            fnDeclsByName.set(d.name.text, u);
+          }
+        }
+      }
+    } else if (ts.isExportDeclaration(stmt) && !stmt.moduleSpecifier && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+      for (const el of stmt.exportClause.elements) {
+        const orig = (el.propertyName ?? el.name).text;
+        if (el.name.text === "default") defaultExportedNames.add(orig);
+        else namedExportedNames.add(orig);
+      }
+    }
+  }
+
+  const blockStack: ts.Block[] = [];
+  const walkBlocks = (n: ts.Node): void => {
+    if (ts.isTypeNode(n)) return;
+    if (ts.isBlock(n)) {
+      blockStack.push(n);
+      ts.forEachChild(n, walkBlocks);
+      blockStack.pop();
+      return;
+    }
+    if (
+      ts.isNewExpression(n) &&
+      ts.isIdentifier(n.expression) &&
+      honoClassNames.has(n.expression.text)
+    ) {
+      for (const blk of blockStack) blocksWithHono.add(blk);
+    }
+    ts.forEachChild(n, walkBlocks);
+  };
+  walkBlocks(sf);
+
+  // Build identifier-reference index lazily ONCE only if `canSafelyReturnHonoApp` is ever invoked
+  let cachedRefs: Map<string, ts.Identifier[]> | null = null;
+  const getIdentRefs = (name: string): ReadonlyArray<ts.Identifier> => {
+    if (!cachedRefs) {
+      cachedRefs = new Map();
+      const scanRefs = (n: ts.Node): void => {
+        if (ts.isTypeNode(n)) return;
+        if (ts.isIdentifier(n) && isValueIdentifierReference(n)) {
+          let arr = cachedRefs!.get(n.text);
+          if (!arr) {
+            arr = [];
+            cachedRefs!.set(n.text, arr);
+          }
+          arr.push(n);
+        }
+        ts.forEachChild(n, scanRefs);
+      };
+      scanRefs(sf);
+    }
+    return cachedRefs.get(name) ?? [];
+  };
+
+  return {
+    blocksWithHono,
+    fnDeclsByName,
+    defaultExportedNames,
+    namedExportedNames,
+    getIdentRefs,
+    factorySubApps: new Map(),
+  };
+}
+
+const SAFE_WORKER_HANDLER_IN_PROPS = new Set(["fetch", "request", "scheduled", "queue", "tail", "email", "trace"]);
+
+/**
+ * Verify that parameter `argIdx` of an in-file wrapper function `fn` ONLY accesses
+ * Worker ExportedHandler `{ fetch }` properties (never Hono-internal `.routes`/`.route`/`.get`).
+ */
+function isFunctionParamFetchOnly(
+  fn: ts.FunctionLikeDeclaration,
+  argIdx: number,
+  allowProxyInDefaultExport: boolean,
+): boolean {
+  if (argIdx < 0 || argIdx >= fn.parameters.length) return false;
+  const param = fn.parameters[argIdx]!;
+  if (param.dotDotDotToken || !ts.isIdentifier(param.name) || !fn.body) return false;
+  const pName = param.name.text;
+  let safe = true;
+  let sawRef = false;
+
+  const scan = (n: ts.Node, shadowed: ReadonlySet<string>): void => {
+    if (!safe || ts.isTypeNode(n)) return;
+    if (ts.isIdentifier(n) && n.text === pName && !shadowed.has(pName) && isValueIdentifierReference(n)) {
+      sawRef = true;
+      const p = n.parent;
+      if (
+        ts.isPropertyAccessExpression(p) &&
+        p.expression === n &&
+        (p.name.text === "fetch" || p.name.text === "request")
+      ) {
+        return;
+      }
+      if (ts.isTypeOfExpression(p) || (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken)) {
+        return;
+      }
+      if (ts.isBinaryExpression(p)) {
+        const op = p.operatorToken.kind;
+        if (
+          op === ts.SyntaxKind.InKeyword &&
+          p.right === n &&
+          ts.isStringLiteral(p.left) &&
+          SAFE_WORKER_HANDLER_IN_PROPS.has(p.left.text)
+        ) {
+          return;
+        }
+        if (
+          op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+          op === ts.SyntaxKind.EqualsEqualsToken ||
+          op === ts.SyntaxKind.ExclamationEqualsToken ||
+          (op === ts.SyntaxKind.AmpersandAmpersandToken && p.left === n)
+        ) {
+          return;
+        }
+      }
+      if ((ts.isIfStatement(p) && p.expression === n) || (ts.isConditionalExpression(p) && p.condition === n)) {
+        return;
+      }
+      if (ts.isSpreadAssignment(p) && p.expression === n) {
+        return;
+      }
+      // Proxy-based Cloudflare Worker entrypoint wrappers (e.g. `@sentry/cloudflare`'s `withSentry`,
+      // even after minification!) when the call itself is directly the module's default export:
+      if (
+        allowProxyInDefaultExport &&
+        ts.isNewExpression(p) &&
+        ts.isIdentifier(p.expression) &&
+        p.expression.text === "Proxy" &&
+        p.arguments?.[0] === n
+      ) {
+        return;
+      }
+      safe = false;
+      return;
+    }
+    const nextShadow = extendShadowedScope(n, shadowed);
+    ts.forEachChild(n, (c) => scan(c, nextShadow));
+  };
+  scan(fn.body, new Set());
+  return safe && sawRef;
+}
+
+/**
+ * Recognize `{ fetch }`-only Cloudflare Worker entrypoint wrappers around `app`, e.g.:
+ *   - `export default withSentry(opts, app)` / `var entry_default = withSentry(opts, app); export { entry_default as default }`
+ *   - `export default instrument(app, opts)`
+ *   - Any in-file / bundled wrapper function whose parameter at `argIdx` is verified `{ fetch }`-only!
+ */
+function isSafeFetchWrapperArg(
+  ident: ts.Identifier,
+  idx: HonoModuleIndex,
+): boolean {
+  let cur: ts.Node = ident;
+  while (cur.parent && ts.isParenthesizedExpression(cur.parent)) cur = cur.parent;
+  const call = cur.parent;
+  if (!call || !ts.isCallExpression(call)) return false;
+  const argIdx = call.arguments.indexOf(cur as ts.Expression);
+  if (argIdx < 0) return false;
+
+  const callee = unwrapParens(call.expression);
+  if (!ts.isIdentifier(callee)) return false;
+  const calleeName = callee.text;
+
+  let cp: ts.Node = call;
+  while (cp.parent && ts.isParenthesizedExpression(cp.parent)) cp = cp.parent;
+  const p = cp.parent;
+  const inDefaultExportPos = Boolean(
+    (p && ts.isExportAssignment(p) && !p.isExportEquals && p.expression === cp) ||
+    (p &&
+      ts.isVariableDeclaration(p) &&
+      p.initializer === cp &&
+      ts.isIdentifier(p.name) &&
+      idx.defaultExportedNames.has(p.name.text)),
+  );
+
+  // 1. Interprocedural body verification (works even when minified, including Proxy-based wrappers!)
+  const fnDecl = idx.fnDeclsByName.get(calleeName);
+  if (fnDecl && isFunctionParamFetchOnly(fnDecl, argIdx, inDefaultExportPos)) {
+    return true;
+  }
+
+  // 2. Known external Cloudflare Worker `{ fetch }` wrappers in top-level default-export position
+  const isKnownWrapper =
+    (/^withSentry(?:_\d+)?$/.test(calleeName) && argIdx === 1) ||
+    (/^instrument(?:_\d+)?$/.test(calleeName) && argIdx === 0);
+  if (isKnownWrapper && inDefaultExportPos) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Analyze all top-level static `new Hono()` instances in a module.
  */
@@ -490,6 +715,57 @@ export function analyzeHonoModule(
 ): AnalyzedHonoApp[] {
   const results: AnalyzedHonoApp[] = [];
   let appCounter = 0;
+  const modIdx = buildHonoModuleIndex(sf, imports.honoClassNames);
+
+  // Pass 0: Collect zero-parameter, zero-extra-local-var factory sub-router functions
+  // (`function createSubApp() { const s = new Hono(); ... return s; }`) in bottom-up fixpoint
+  // so `app.route("/v1/api", createSubApp())` and multi-mount `const sub = createSubApp();
+  // app.route("/v1/api", sub); app.route("/edge/v1/api", sub);` inline cleanly into `app`!
+  let factoryChanged = true;
+  while (factoryChanged) {
+    factoryChanged = false;
+    for (const [fnName, fn] of modIdx.fnDeclsByName) {
+      if (modIdx.factorySubApps.has(fnName)) continue;
+      if (fn.parameters.length !== 0 || fn.asteriskToken) continue;
+      if (!fn.body || !ts.isBlock(fn.body)) continue;
+      if (!modIdx.blocksWithHono.has(fn.body)) continue;
+      const bodyStmts = fn.body.statements;
+      if (bodyStmts.length < 2) continue;
+      const lastStmt = bodyStmts[bodyStmts.length - 1]!;
+      if (!ts.isReturnStatement(lastStmt) || !lastStmt.expression) continue;
+      const retId = unwrapParens(lastStmt.expression);
+      if (!ts.isIdentifier(retId)) continue;
+
+      const analyzed = analyzeScopeStatements(
+        bodyStmts,
+        false,
+        false,
+        sf,
+        source,
+        imports,
+        rt,
+        () => appCounter++,
+        modIdx,
+        fn.body,
+        true,
+      );
+      const retApp = analyzed.find((a) => a.ir.varName === retId.text);
+      if (!retApp || retApp.ir.onErrorHandler || retApp.ir.notFoundHandler) continue;
+      // Ensure ZERO extra statements (e.g. local state/closures) exist inside the factory body!
+      const coveredStmts = new Set<ts.Statement>([lastStmt]);
+      for (const a of analyzed) {
+        coveredStmts.add(a.declStmt);
+        for (const rs of a.registrationStmts) coveredStmts.add(rs);
+      }
+      if (!bodyStmts.every((s) => coveredStmts.has(s))) continue;
+
+      modIdx.factorySubApps.set(fnName, {
+        entries: retApp.ir.entries,
+        usedRuntime: new Set(retApp.usedRuntime),
+      });
+      factoryChanged = true;
+    }
+  }
 
   const analyzeStmtList = (
     stmts: ts.NodeArray<ts.Statement>,
@@ -497,11 +773,25 @@ export function analyzeHonoModule(
     inExportedFn: boolean,
     enclosingBlock?: ts.Block,
   ): void => {
-    const localApps = analyzeScopeStatements(stmts, isTopLevel, inExportedFn, sf, source, imports, rt, () => appCounter++, enclosingBlock);
+    const localApps = analyzeScopeStatements(
+      stmts,
+      isTopLevel,
+      inExportedFn,
+      sf,
+      source,
+      imports,
+      rt,
+      () => appCounter++,
+      modIdx,
+      enclosingBlock,
+      false,
+    );
     for (const a of localApps) results.push(a);
 
     const visitBlocks = (n: ts.Node, expFn: boolean): void => {
       if (ts.isBlock(n)) {
+        // Fast skip: ignore all blocks (99%+ of large bundles!) that contain zero `new Hono()` calls!
+        if (!modIdx.blocksWithHono.has(n)) return;
         analyzeStmtList(n.statements, false, expFn, n);
         return;
       }
@@ -519,19 +809,12 @@ export function analyzeHonoModule(
 
 /**
  * Determine whether a non-exported factory function returning `app` (`return app;`)
- * is provably ONLY consumed via `.fetch` / `.request` across `sf`.
- *
- * In merged post-bundle JS (alloyc), module-exported sub-router factories like
- * `function createSubApp() { const app = new Hono(); ... return app; }` lose their
- * `export` keyword and get passed into `outer.route("/sub", createSubApp())`.
- * Compiling `createSubApp` to `_makeApp(...)` while `outer` remains a real `Hono`
- * crashes `outer.route()` reading `subApp.routes.map`. Only allow `return app;` when
- * every single call site of the factory exclusively reads `.fetch` or `.request`!
+ * is provably ONLY consumed via `.fetch` / `.request` across `sf` (O(uses) via `modIdx`!).
  */
 function canSafelyReturnHonoApp(
   enclosingBlock: ts.Block | undefined,
   inExportedFn: boolean,
-  sf: ts.SourceFile,
+  modIdx: HonoModuleIndex,
 ): boolean {
   if (inExportedFn || !enclosingBlock) return false;
   const fn = enclosingBlock.parent;
@@ -551,81 +834,53 @@ function canSafelyReturnHonoApp(
     fnDeclId = fn.parent.name;
   }
   if (!fnName) return false;
+  if (modIdx.namedExportedNames.has(fnName) || modIdx.defaultExportedNames.has(fnName)) return false;
 
   const isVarFetchOnly = (varId: ts.Identifier): boolean => {
     const varName = varId.text;
-    let safe = true;
-    const scanVar = (n: ts.Node): void => {
-      if (!safe || ts.isTypeNode(n)) return;
-      if (ts.isExportDeclaration(n) && n.exportClause && ts.isNamedExports(n.exportClause)) {
-        for (const el of n.exportClause.elements) {
-          if ((el.propertyName ?? el.name).text === varName && el.name.text !== "default") {
-            safe = false;
-            return;
-          }
-        }
-        return;
+    if (modIdx.namedExportedNames.has(varName)) return false;
+    const refs = modIdx.getIdentRefs(varName);
+    for (const n of refs) {
+      if (n === varId) continue;
+      const p = n.parent;
+      if (
+        ts.isPropertyAccessExpression(p) &&
+        p.expression === n &&
+        (p.name.text === "fetch" || p.name.text === "request")
+      ) {
+        continue;
       }
-      if (ts.isIdentifier(n) && n.text === varName && n !== varId && isValueIdentifierReference(n)) {
-        const p = n.parent;
-        if (
-          ts.isPropertyAccessExpression(p) &&
-          p.expression === n &&
-          (p.name.text === "fetch" || p.name.text === "request")
-        ) {
-          return;
-        }
-        if (ts.isExportAssignment(p) && !p.isExportEquals && p.expression === n) {
-          return;
-        }
-        safe = false;
-        return;
+      if (ts.isExportAssignment(p) && !p.isExportEquals && p.expression === n) {
+        continue;
       }
-      ts.forEachChild(n, scanVar);
-    };
-    scanVar(sf);
-    return safe;
+      if (isSafeFetchWrapperArg(n, modIdx)) {
+        continue;
+      }
+      return false;
+    }
+    return true;
   };
 
-  let safe = true;
-  const scanFn = (n: ts.Node): void => {
-    if (!safe || ts.isTypeNode(n)) return;
-    if (ts.isExportDeclaration(n) && n.exportClause && ts.isNamedExports(n.exportClause)) {
-      for (const el of n.exportClause.elements) {
-        if ((el.propertyName ?? el.name).text === fnName) {
-          safe = false;
-          return;
-        }
-      }
-      return;
+  const fnRefs = modIdx.getIdentRefs(fnName);
+  for (const n of fnRefs) {
+    if (n === fnDeclId) continue;
+    const p = n.parent;
+    if (!ts.isCallExpression(p) || p.expression !== n) return false;
+    const cp = p.parent;
+    if (
+      ts.isPropertyAccessExpression(cp) &&
+      cp.expression === p &&
+      (cp.name.text === "fetch" || cp.name.text === "request")
+    ) {
+      continue;
     }
-    if (ts.isIdentifier(n) && n.text === fnName && n !== fnDeclId && isValueIdentifierReference(n)) {
-      const p = n.parent;
-      if (!ts.isCallExpression(p) || p.expression !== n) {
-        safe = false;
-        return;
-      }
-      const cp = p.parent;
-      if (
-        ts.isPropertyAccessExpression(cp) &&
-        cp.expression === p &&
-        (cp.name.text === "fetch" || cp.name.text === "request")
-      ) {
-        return;
-      }
-      if (ts.isVariableDeclaration(cp) && cp.initializer === p && ts.isIdentifier(cp.name)) {
-        if (!isVarFetchOnly(cp.name)) {
-          safe = false;
-        }
-        return;
-      }
-      safe = false;
-      return;
+    if (ts.isVariableDeclaration(cp) && cp.initializer === p && ts.isIdentifier(cp.name)) {
+      if (!isVarFetchOnly(cp.name)) return false;
+      continue;
     }
-    ts.forEachChild(n, scanFn);
-  };
-  scanFn(sf);
-  return safe;
+    return false;
+  }
+  return true;
 }
 
 function analyzeScopeStatements(
@@ -637,7 +892,9 @@ function analyzeScopeStatements(
   imports: HonoImportInfo,
   rt: HonoRuntimeRefs,
   nextId: () => number,
+  modIdx: HonoModuleIndex,
   enclosingBlock?: ts.Block,
+  factorySubAppProbe = false,
 ): AnalyzedHonoApp[] {
   const apps = new Map<
     string,
@@ -652,6 +909,7 @@ function analyzeScopeStatements(
       registrationStmts: ts.Statement[];
       usedRuntime: Set<keyof HonoRuntimeRefs>;
       mountedIntoParent: boolean;
+      isFactoryAlias: boolean;
       escaped: boolean;
       unsupportedReason?: string | undefined;
     }
@@ -817,20 +1075,39 @@ function analyzeScopeStatements(
       return;
     }
 
-    // app.route("/prefix", subApp) -> inline subApp entries with prefix!
+    // app.route("/prefix", subApp) OR app.route("/prefix", createSubApp()) -> inline subApp entries with prefix!
     if (method === "route" && args.length === 2) {
       const pfx = getStringLiteral(args[0]);
-      const subId = unwrapParens(args[1]!);
-      if (pfx === null || !ts.isIdentifier(subId)) {
-        app.unsupportedReason = "Hono .route() requires static prefix and local subApp identifier";
-        return;
-      }
-      const sub = apps.get(subId.text);
-      if (!sub || sub.unsupportedReason || sub.onErrorHandler || sub.notFoundHandler) {
-        app.unsupportedReason = `Sub-app ${subId.text} requires native Hono routing`;
+      const subArg = unwrapParens(args[1]!);
+      if (pfx === null) {
+        app.unsupportedReason = "Hono .route() requires static prefix";
         return;
       }
       const fullPrefix = joinHonoPaths(app.basePath, pfx);
+
+      // Case A: direct call to pure zero-arg factory sub-router `app.route("/v1", createSubApp())`
+      if (ts.isCallExpression(subArg) && subArg.arguments.length === 0 && ts.isIdentifier(subArg.expression)) {
+        const fac = modIdx.factorySubApps.get(subArg.expression.text);
+        if (fac) {
+          for (const e of fac.entries) {
+            const joined = parseHonoPath(joinHonoPaths(fullPrefix, e.path.raw));
+            app.entries.push({ ...e, path: joined, stmtIdx });
+          }
+          for (const r of fac.usedRuntime) app.usedRuntime.add(r);
+          return;
+        }
+      }
+
+      // Case B: local subApp variable (`const sub = new Hono()` or `const sub = createSubApp()` — supports multi-mount!)
+      if (!ts.isIdentifier(subArg)) {
+        app.unsupportedReason = "Hono .route() requires static prefix and local subApp identifier or pure factory call";
+        return;
+      }
+      const sub = apps.get(subArg.text);
+      if (!sub || sub.unsupportedReason || sub.onErrorHandler || sub.notFoundHandler) {
+        app.unsupportedReason = `Sub-app ${subArg.text} requires native Hono routing`;
+        return;
+      }
       for (const e of sub.entries) {
         const joined = parseHonoPath(joinHonoPaths(fullPrefix, e.path.raw));
         app.entries.push({ ...e, path: joined, stmtIdx });
@@ -843,7 +1120,7 @@ function analyzeScopeStatements(
     app.unsupportedReason = `Unsupported Hono method .${method}()`;
   };
 
-  // Pass 1: collect `const app = new Hono()...` and `app.get(...)` statements in this scope
+  // Pass 1: collect `const app = new Hono()...`, `const sub = createSubApp()`, and `app.get(...)` statements
   for (const stmt of stmts) {
     if (ts.isVariableStatement(stmt) && stmt.declarationList.declarations.length === 1) {
       const decl = stmt.declarationList.declarations[0]!;
@@ -861,6 +1138,7 @@ function analyzeScopeStatements(
             registrationStmts: [] as ts.Statement[],
             usedRuntime: new Set<keyof HonoRuntimeRefs>(),
             mountedIntoParent: false,
+            isFactoryAlias: false,
             escaped: false,
             unsupportedReason:
               optsArgs && optsArgs.length > 0 ? "Custom new Hono(options) falls back to native Hono" : undefined,
@@ -878,6 +1156,28 @@ function analyzeScopeStatements(
           }
           apps.set(appState.varName, appState);
           continue;
+        }
+
+        // Pure zero-arg factory sub-router binding: `const sub = createSubApp();` (enables multi-mount!)
+        const uInit = unwrapParens(decl.initializer);
+        if (ts.isCallExpression(uInit) && uInit.arguments.length === 0 && ts.isIdentifier(uInit.expression)) {
+          const fac = modIdx.factorySubApps.get(uInit.expression.text);
+          if (fac) {
+            apps.set(decl.name.text, {
+              varName: decl.name.text,
+              basePath: "",
+              declStmt: stmt,
+              declInit: decl.initializer,
+              entries: [...fac.entries],
+              registrationStmts: [],
+              usedRuntime: new Set(fac.usedRuntime),
+              mountedIntoParent: false,
+              isFactoryAlias: true,
+              escaped: false,
+              unsupportedReason: undefined,
+            });
+            continue;
+          }
         }
       }
     }
@@ -973,13 +1273,14 @@ function analyzeScopeStatements(
       if (ts.isExportDeclaration(stmt)) continue;
       // Returning a Hono app from ANY factory function (exported OR bundled internal helper)
       // may feed real Hono's `outer.route(prefix, createSubApp())` (which reads `subApp.routes.map(...)`).
-      // Only allow `return app;` when every call site of the enclosing factory exclusively uses `.fetch`/`.request`!
+      // Only allow `return app;` during Pass 0 factory-sub-app probing OR when every call site of
+      // the enclosing factory exclusively uses `.fetch`/`.request`!
       if (
         !isTopLevel &&
         ts.isReturnStatement(stmt) &&
         stmt.expression &&
         ts.isIdentifier(unwrapParens(stmt.expression)) &&
-        canSafelyReturnHonoApp(enclosingBlock, inExportedFn, sf)
+        (factorySubAppProbe || canSafelyReturnHonoApp(enclosingBlock, inExportedFn, modIdx))
       ) {
         continue;
       }
@@ -996,6 +1297,9 @@ function analyzeScopeStatements(
         if (ts.isIdentifier(n) && isValueIdentifierReference(n) && !shadowed.has(n.text)) {
           const app = apps.get(n.text);
           if (app && !app.unsupportedReason) {
+            if (isSafeFetchWrapperArg(n, modIdx)) {
+              return;
+            }
             app.escaped = true;
             app.unsupportedReason = `Hono app ${n.text} escapes to dynamic expression`;
             escapeChanged = true;
@@ -1091,6 +1395,10 @@ function analyzeScopeStatements(
   const out: AnalyzedHonoApp[] = [];
   for (const [, app] of apps) {
     if (app.unsupportedReason) continue;
+    // Never emit a factory alias (`const sub = createSubApp()`) standalone; only emit it
+    // with `isSubAppOnly: true` once mounted into a compiled parent so `compile-hono` erases
+    // the now-dead `createSubApp()` call cleanly!
+    if (app.isFactoryAlias && !app.mountedIntoParent) continue;
     out.push({
       id: `${app.varName}_${nextId()}`,
       ir: {

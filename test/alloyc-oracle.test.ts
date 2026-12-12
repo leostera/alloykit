@@ -697,4 +697,117 @@ export default {
       expect(await or.text()).toBe(await nr.text());
     }
   });
+
+  test("Production Hono+Zod unlocks: withSentry wrapper + multi-mount factory sub-routers compile & erase hono + zod 100%", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "alloyc-prod-unlock-"));
+    tempDirs.push(dir);
+    await writeFile(
+      join(dir, "sentry.ts"),
+      `
+      export function withSentry(opts: { dsn: string }, handler: { fetch: (r: Request, e?: any, c?: any) => any }) {
+        return new Proxy(handler, {
+          get(target, prop, receiver) {
+            if (prop === "fetch") {
+              return (req: Request, env?: any, ctx?: any) => target.fetch(req, env, ctx);
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+      }
+      `,
+    );
+    await writeFile(
+      join(dir, "sub.ts"),
+      `
+      import { Hono } from "hono";
+      import { z } from "zod";
+      const ItemSchema = z.object({ name: z.string().min(1) });
+      export function createSubApp() {
+        const sub = new Hono();
+        sub.get("/ping", (c) => c.json({ ok: true }));
+        sub.post("/items", async (c) => {
+          const parsed = ItemSchema.safeParse(await c.req.json());
+          return parsed.success ? c.json({ item: parsed.data }, 201) : c.json({ error: "bad" }, 400);
+        });
+        return sub;
+      }
+      export function createHealthSub() {
+        const h = new Hono();
+        h.get("/ready", (c) => c.text("ready"));
+        return h;
+      }
+      `,
+    );
+    await writeFile(
+      join(dir, "index.ts"),
+      `
+      import { Hono } from "hono";
+      import { withSentry } from "./sentry";
+      import { createSubApp, createHealthSub } from "./sub";
+      const app = new Hono();
+      const sub = createSubApp();
+      app.route("/v1/api", sub);
+      app.route("/edge/v1/api", sub);
+      app.route("/health", createHealthSub());
+      export default withSentry({ dsn: "https://example.invalid/1" }, app);
+      `,
+    );
+
+    const bundlePath = join(dir, "prod.mjs");
+    await esbuild.build({
+      entryPoints: [join(dir, "index.ts")],
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      mainFields: ["module", "main"],
+      target: "es2022",
+      minify: true,
+      sourcemap: true,
+      outfile: bundlePath,
+      nodePaths: [resolve(REPO_ROOT, "node_modules")],
+    });
+    const bundleCode = await readFile(bundlePath, "utf8");
+    const bundleMap = await readFile(`${bundlePath}.map`, "utf8");
+
+    const res = await compileBundle(bundleCode, {
+      filePath: bundlePath,
+      sourceMap: bundleMap,
+      target: "cloudflare-workerd-v8",
+      minify: true,
+    });
+
+    expect(res.stats.honoAppsCompiled).toBe(1);
+    expect(res.stats.schemasCompiled).toBe(1);
+    expect(res.stats.erasedPackages).toContain("hono");
+    expect(res.stats.erasedPackages).toContain("zod");
+    expect(res.code).not.toContain("SmartRouter");
+    expect(res.code).not.toContain("ZodObject");
+    expect(res.stats.outputBytes).toBeLessThan(8_000);
+
+    const optPath = join(dir, "prod.opt.mjs");
+    await writeFile(optPath, res.code);
+    const [natMod, optMod] = (await Promise.all([
+      import(pathToFileURL(bundlePath).href + "?t=" + Date.now()),
+      import(pathToFileURL(optPath).href + "?t=" + Date.now()),
+    ])) as Array<{ default: { fetch: (r: Request) => Promise<Response> | Response } }>;
+
+    for (const [method, path, body] of [
+      ["GET", "/v1/api/ping", undefined],
+      ["GET", "/edge/v1/api/ping", undefined],
+      ["GET", "/health/ready", undefined],
+      ["POST", "/v1/api/items", { name: "widget" }],
+      ["POST", "/edge/v1/api/items", { name: "" }],
+      ["GET", "/nope", undefined],
+    ] as const) {
+      const mk = () =>
+        new Request(`http://localhost${path}`, {
+          method,
+          ...(body ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}),
+        });
+      const nr = await natMod!.default.fetch(mk());
+      const or = await optMod!.default.fetch(mk());
+      expect(or.status).toBe(nr.status);
+      expect(await or.text()).toBe(await nr.text());
+    }
+  });
 });
