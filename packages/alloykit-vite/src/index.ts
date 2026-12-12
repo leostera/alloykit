@@ -28,7 +28,7 @@ function resolveAlloyKitRuntime(id: string): string | null {
   }
 }
 import type { Plugin } from "vite";
-import { runAlloyKitAdapters, type AlloyKitAdapter } from "@alloykit/core";
+import { SourceMapPipeline, runAlloyKitAdapters, type AlloyKitAdapter } from "@alloykit/core";
 import { transformEffectSource, type EffectTransformOptions } from "@alloykit/effect";
 import { transformSchemaSource } from "@alloykit/schema";
 import { transformDrizzleSource } from "@alloykit/drizzle";
@@ -61,6 +61,8 @@ export interface AlloyKitViteOptions extends EffectTransformOptions {
   readonly hono?: boolean;
   /** General-purpose TypeScript optimizations (default: true). */
   readonly ts?: boolean;
+  /** Emit Source Map V3 mapping compiled code back to original source (default: true). */
+  readonly sourcemap?: boolean;
   /** Additional custom AlloyKit adapters to run in the pipeline. */
   readonly adapters?: ReadonlyArray<AlloyKitAdapter>;
 }
@@ -93,6 +95,8 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
 
       let current = code;
       let changed = false;
+      const emitMap = options.sourcemap !== false;
+      const sm = emitMap ? new SourceMapPipeline(cleanId) : null;
 
       const baseOpts = {
         ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
@@ -101,12 +105,12 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
 
       if (options.ts !== false) {
         const preFolded = runPreStagingConstFold(current, cleanId);
-        if (preFolded !== null) { current = preFolded; changed = true; }
+        if (preFolded !== null) { sm?.recordStage(current, preFolded); current = preFolded; changed = true; }
       }
 
       if (options.effect !== false) {
         const effRes = await transformEffectSource(current, cleanId, options);
-        if (effRes) { current = effRes.code; changed = true; }
+        if (effRes) { sm?.recordStage(current, effRes.code); current = effRes.code; changed = true; }
       }
 
       if (options.schema !== false) {
@@ -114,7 +118,7 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
           ...baseOpts,
           ...(options.schemaRuntimeModule ? { runtimeModule: options.schemaRuntimeModule } : {}),
         });
-        if (schemaRes) { current = schemaRes.code; changed = true; }
+        if (schemaRes) { sm?.recordStage(current, schemaRes.code); current = schemaRes.code; changed = true; }
       }
 
       if (options.drizzle !== false) {
@@ -122,7 +126,7 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
           ...baseOpts,
           ...(options.drizzleRuntimeModule ? { runtimeModule: options.drizzleRuntimeModule } : {}),
         });
-        if (drizzleRes) { current = drizzleRes.code; changed = true; }
+        if (drizzleRes) { sm?.recordStage(current, drizzleRes.code); current = drizzleRes.code; changed = true; }
       }
 
       if (options.xstate !== false) {
@@ -130,7 +134,7 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
           ...baseOpts,
           ...(options.xstateRuntimeModule ? { runtimeModule: options.xstateRuntimeModule } : {}),
         });
-        if (xstateRes) { current = xstateRes.code; changed = true; }
+        if (xstateRes) { sm?.recordStage(current, xstateRes.code); current = xstateRes.code; changed = true; }
       }
 
       if (options.trpc !== false) {
@@ -138,7 +142,7 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
           ...baseOpts,
           ...(options.trpcRuntimeModule ? { runtimeModule: options.trpcRuntimeModule } : {}),
         });
-        if (trpcRes) { current = trpcRes.code; changed = true; }
+        if (trpcRes) { sm?.recordStage(current, trpcRes.code); current = trpcRes.code; changed = true; }
       }
 
       if (options.hono !== false) {
@@ -146,26 +150,28 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
           ...baseOpts,
           ...(options.honoRuntimeModule ? { runtimeModule: options.honoRuntimeModule } : {}),
         });
-        if (honoRes) { current = honoRes.code; changed = true; }
+        if (honoRes) { sm?.recordStage(current, honoRes.code); current = honoRes.code; changed = true; }
       }
 
       if (customAdapters.length > 0) {
         const customRes = await runAlloyKitAdapters(current, cleanId, customAdapters, {
           ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
         });
-        if (customRes !== null) { current = customRes; changed = true; }
+        if (customRes !== null) { sm?.recordStage(current, customRes); current = customRes; changed = true; }
       }
 
       if (options.ts !== false) {
         const tsRes = await transformTsSource(current, cleanId, {
           ...baseOpts,
           ...(options.optimize ? { optimize: options.optimize } : {}),
+          ...(emitMap ? { sourcemap: true } : {}),
         });
-        if (tsRes) { current = tsRes.code; changed = true; }
+        if (tsRes) { sm?.recordStage(current, tsRes.code, tsRes.map); current = tsRes.code; changed = true; }
       }
 
       if (!changed) return null;
-      return { code: current, map: null };
+      const finalMap = sm?.getMap();
+      return { code: current, map: finalMap ? { ...finalMap, sources: [...finalMap.sources], sourcesContent: [...finalMap.sourcesContent], names: [...finalMap.names] } : null };
     },
   };
 }

@@ -10,6 +10,21 @@ export {
 export { evaluateExpressionSlice, evaluateExpressionSlices, sliceExpressionSource, type BatchedSliceOutcome } from "./eval-slice.js";
 export { pruneDeadCode, type PruneOptions } from "./pruning.js";
 export {
+  SourceMapPipeline,
+  composeSourceMaps,
+  decodeSourceMapMappings,
+  encodeMappings,
+  encodeVlq,
+  generateSourceMapFromEdits,
+  generateSourceMapFromStrings,
+  lookupOriginalPosition,
+  recoverOriginalSource,
+  toInlineSourceMapComment,
+  type DecodedSegment,
+  type OriginalPosition,
+  type SourceMapV3,
+} from "./sourcemap.js";
+export {
   getModuleSummary,
   getSharedSourceFile,
   readCachedSourceFile,

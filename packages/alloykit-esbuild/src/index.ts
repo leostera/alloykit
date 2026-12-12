@@ -31,7 +31,7 @@ function resolveAlloyKitRuntime(id: string): string | null {
   }
 }
 import type { Plugin } from "esbuild";
-import { runAlloyKitAdapters, type AlloyKitAdapter } from "@alloykit/core";
+import { SourceMapPipeline, runAlloyKitAdapters, toInlineSourceMapComment, type AlloyKitAdapter } from "@alloykit/core";
 import { transformEffectSource, type EffectTransformOptions } from "@alloykit/effect";
 import { transformSchemaSource } from "@alloykit/schema";
 import { transformDrizzleSource } from "@alloykit/drizzle";
@@ -63,6 +63,8 @@ export interface AlloyKitEsbuildOptions extends EffectTransformOptions {
   readonly ts?: boolean;
   /** Extra module resolution paths forwarded to build-time schema evaluation. */
   readonly nodePaths?: ReadonlyArray<string>;
+  /** Chain Source Map V3 into esbuild's output `.js.map` (default: auto-enabled whenever esbuild `sourcemap` is truthy). */
+  readonly sourcemap?: boolean;
   /** Additional custom AlloyKit adapters to run in the pipeline. */
   readonly adapters?: ReadonlyArray<AlloyKitAdapter>;
 }
@@ -91,6 +93,8 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
         if (args.path.includes("node_modules")) return null;
         let current = await readFile(args.path, "utf8");
         let changed = false;
+        const emitMap = options.sourcemap ?? Boolean(build.initialOptions.sourcemap);
+        const sm = emitMap ? new SourceMapPipeline(args.path) : null;
 
         const baseOpts = {
           ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
@@ -100,13 +104,13 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
         // 0. Pre-staging lightweight const/dead-branch fold (unlocks library adapters on feature-flagged code!)
         if (options.ts !== false) {
           const preFolded = runPreStagingConstFold(current, args.path);
-          if (preFolded !== null) { current = preFolded; changed = true; }
+          if (preFolded !== null) { sm?.recordStage(current, preFolded); current = preFolded; changed = true; }
         }
 
         // 1. Effect v4 + Effect Schema v4
         if (options.effect !== false) {
           const effRes = await transformEffectSource(current, args.path, options);
-          if (effRes) { current = effRes.code; changed = true; }
+          if (effRes) { sm?.recordStage(current, effRes.code); current = effRes.code; changed = true; }
         }
 
         // 2. Standalone Schema (Zod / Valibot / ArkType / Yup)
@@ -117,7 +121,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
             ...(options.schemaRuntimeModule ? { runtimeModule: options.schemaRuntimeModule } : {}),
             ...(nodePaths ? { nodePaths } : {}),
           });
-          if (schemaRes) { current = schemaRes.code; changed = true; }
+          if (schemaRes) { sm?.recordStage(current, schemaRes.code); current = schemaRes.code; changed = true; }
         }
 
         // 3. Drizzle ORM (SQLite/D1 & Postgres)
@@ -126,7 +130,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
             ...baseOpts,
             ...(options.drizzleRuntimeModule ? { runtimeModule: options.drizzleRuntimeModule } : {}),
           });
-          if (drizzleRes) { current = drizzleRes.code; changed = true; }
+          if (drizzleRes) { sm?.recordStage(current, drizzleRes.code); current = drizzleRes.code; changed = true; }
         }
 
         // 4. XState v5 statecharts -> flat FSM
@@ -135,7 +139,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
             ...baseOpts,
             ...(options.xstateRuntimeModule ? { runtimeModule: options.xstateRuntimeModule } : {}),
           });
-          if (xstateRes) { current = xstateRes.code; changed = true; }
+          if (xstateRes) { sm?.recordStage(current, xstateRes.code); current = xstateRes.code; changed = true; }
         }
 
         // 5. tRPC v11 routers & middleware
@@ -144,7 +148,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
             ...baseOpts,
             ...(options.trpcRuntimeModule ? { runtimeModule: options.trpcRuntimeModule } : {}),
           });
-          if (trpcRes) { current = trpcRes.code; changed = true; }
+          if (trpcRes) { sm?.recordStage(current, trpcRes.code); current = trpcRes.code; changed = true; }
         }
 
         // 6. Hono v5 routing & middleware
@@ -153,7 +157,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
             ...baseOpts,
             ...(options.honoRuntimeModule ? { runtimeModule: options.honoRuntimeModule } : {}),
           });
-          if (honoRes) { current = honoRes.code; changed = true; }
+          if (honoRes) { sm?.recordStage(current, honoRes.code); current = honoRes.code; changed = true; }
         }
 
         // 7. User-supplied custom adapters (deduped against enabled built-ins)
@@ -161,7 +165,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
           const customRes = await runAlloyKitAdapters(current, args.path, customAdapters, {
             ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
           });
-          if (customRes !== null) { current = customRes; changed = true; }
+          if (customRes !== null) { sm?.recordStage(current, customRes); current = customRes; changed = true; }
         }
 
         // 8. Default general-purpose TypeScript optimizer (@alloykit/ts)
@@ -169,11 +173,16 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
           const tsRes = await transformTsSource(current, args.path, {
             ...baseOpts,
             ...(options.optimize ? { optimize: options.optimize } : {}),
+            ...(emitMap ? { sourcemap: true } : {}),
           });
-          if (tsRes) { current = tsRes.code; changed = true; }
+          if (tsRes) { sm?.recordStage(current, tsRes.code, tsRes.map); current = tsRes.code; changed = true; }
         }
 
         if (!changed) return null;
+        const finalMap = sm?.getMap();
+        if (finalMap) {
+          current += toInlineSourceMapComment(finalMap);
+        }
 
         const loader = args.path.endsWith(".tsx")
           ? "tsx"

@@ -29,7 +29,7 @@ function resolveAlloyKitRuntime(id: string): string | null {
   }
 }
 import type { BunPlugin } from "bun";
-import { runAlloyKitAdapters, type AlloyKitAdapter } from "@alloykit/core";
+import { SourceMapPipeline, runAlloyKitAdapters, toInlineSourceMapComment, type AlloyKitAdapter } from "@alloykit/core";
 import { transformEffectSource, type EffectTransformOptions } from "@alloykit/effect";
 import { transformSchemaSource } from "@alloykit/schema";
 import { transformDrizzleSource } from "@alloykit/drizzle";
@@ -54,6 +54,8 @@ export interface AlloyKitBunOptions extends EffectTransformOptions {
   readonly hono?: boolean;
   /** General-purpose TypeScript optimizations (default: true). */
   readonly ts?: boolean;
+  /** Chain Source Map V3 into Bun.build's output `.js.map` (default: false). */
+  readonly sourcemap?: boolean;
   /** Additional custom AlloyKit adapters to run in the pipeline. */
   readonly adapters?: ReadonlyArray<AlloyKitAdapter>;
 }
@@ -82,6 +84,8 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
         if (args.path.includes("node_modules")) return undefined;
         let current = await readFile(args.path, "utf8");
         let changed = false;
+        const emitMap = Boolean(options.sourcemap);
+        const sm = emitMap ? new SourceMapPipeline(args.path) : null;
 
         const baseOpts = {
           ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
@@ -90,12 +94,12 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
 
         if (options.ts !== false) {
           const preFolded = runPreStagingConstFold(current, args.path);
-          if (preFolded !== null) { current = preFolded; changed = true; }
+          if (preFolded !== null) { sm?.recordStage(current, preFolded); current = preFolded; changed = true; }
         }
 
         if (options.effect !== false) {
           const effRes = await transformEffectSource(current, args.path, options);
-          if (effRes) { current = effRes.code; changed = true; }
+          if (effRes) { sm?.recordStage(current, effRes.code); current = effRes.code; changed = true; }
         }
 
         if (options.schema !== false) {
@@ -103,7 +107,7 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
             ...baseOpts,
             ...(options.schemaRuntimeModule ? { runtimeModule: options.schemaRuntimeModule } : {}),
           });
-          if (schemaRes) { current = schemaRes.code; changed = true; }
+          if (schemaRes) { sm?.recordStage(current, schemaRes.code); current = schemaRes.code; changed = true; }
         }
 
         if (options.drizzle !== false) {
@@ -111,7 +115,7 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
             ...baseOpts,
             ...(options.drizzleRuntimeModule ? { runtimeModule: options.drizzleRuntimeModule } : {}),
           });
-          if (drizzleRes) { current = drizzleRes.code; changed = true; }
+          if (drizzleRes) { sm?.recordStage(current, drizzleRes.code); current = drizzleRes.code; changed = true; }
         }
 
         if (options.xstate !== false) {
@@ -119,7 +123,7 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
             ...baseOpts,
             ...(options.xstateRuntimeModule ? { runtimeModule: options.xstateRuntimeModule } : {}),
           });
-          if (xstateRes) { current = xstateRes.code; changed = true; }
+          if (xstateRes) { sm?.recordStage(current, xstateRes.code); current = xstateRes.code; changed = true; }
         }
 
         if (options.trpc !== false) {
@@ -127,7 +131,7 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
             ...baseOpts,
             ...(options.trpcRuntimeModule ? { runtimeModule: options.trpcRuntimeModule } : {}),
           });
-          if (trpcRes) { current = trpcRes.code; changed = true; }
+          if (trpcRes) { sm?.recordStage(current, trpcRes.code); current = trpcRes.code; changed = true; }
         }
 
         if (options.hono !== false) {
@@ -135,25 +139,30 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
             ...baseOpts,
             ...(options.honoRuntimeModule ? { runtimeModule: options.honoRuntimeModule } : {}),
           });
-          if (honoRes) { current = honoRes.code; changed = true; }
+          if (honoRes) { sm?.recordStage(current, honoRes.code); current = honoRes.code; changed = true; }
         }
 
         if (customAdapters.length > 0) {
           const customRes = await runAlloyKitAdapters(current, args.path, customAdapters, {
             ...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
           });
-          if (customRes !== null) { current = customRes; changed = true; }
+          if (customRes !== null) { sm?.recordStage(current, customRes); current = customRes; changed = true; }
         }
 
         if (options.ts !== false) {
           const tsRes = await transformTsSource(current, args.path, {
             ...baseOpts,
             ...(options.optimize ? { optimize: options.optimize } : {}),
+            ...(emitMap ? { sourcemap: true } : {}),
           });
-          if (tsRes) { current = tsRes.code; changed = true; }
+          if (tsRes) { sm?.recordStage(current, tsRes.code, tsRes.map); current = tsRes.code; changed = true; }
         }
 
         if (!changed) return undefined;
+        const finalMap = sm?.getMap();
+        if (finalMap) {
+          current += toInlineSourceMapComment(finalMap);
+        }
 
         const loader = args.path.endsWith(".tsx")
           ? "tsx"

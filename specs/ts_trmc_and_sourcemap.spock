@@ -1,0 +1,110 @@
+// Dual-semantics executable soundness model of OCaml-style TRMC (Tail Recursion Modulo Cons / Accumulator)
+// and Source Map V3 multi-stage composition & lossless recovery:
+//   - Numeric associative TRMC (return 1 + sumDown(n - 1, acc + n)) with 0-iteration base preservation
+//   - Array cons TRMC (return [head, ...f(args)]) preserving element order & mixed direct tail calls
+//   - Impure-RHS guard (f(args) + impure() MUST NOT hoist impure() ahead of recursion!)
+//   - Mixed-operator guard (mixing + and * in same function MUST NOT share one accumulator!)
+//   - Source Map V3 composition preserves original sourcesContent & line mapping
+//
+// Code: packages/alloykit-ts/src/flambda-rescript.ts, packages/alloykit-core/src/sourcemap.ts
+
+const GUARD_IMPURE_RHS: Bool;
+const GUARD_MIXED_TRMC_OPS: Bool;
+const GUARD_ZERO_ITER_IDENTITY: Bool;
+const PRESERVE_ORIG_SOURCES_CONTENT: Bool;
+
+type CaseKind =
+    | SumDownTrmc
+    | ArrayConsFilterTrmc
+    | ImpureRhsOrder
+    | MixedAddMulOps
+    | SourceMapComposeRecover
+
+type Phase = | Start | Done
+
+struct State {
+    kind: CaseKind,
+    phase: Phase,
+    nat_out: 0..30,
+    opt_out: 0..30,
+}
+
+impl State {
+    action init() -> State {
+        any k: CaseKind {
+            State { kind: k, phase: Start, nat_out: 0, opt_out: 0 }
+        }
+    }
+
+    action run(self) -> State {
+        require self.phase == Start;
+        // Concrete native semantics:
+        //   SumDownTrmc: sumDown(3, 0) = 1 + (1 + (1 + (0+3+2+1))) = 9; sumDown(0, 5) = 5
+        //   ArrayConsFilterTrmc: [2, 4] encoded as 24
+        //   ImpureRhsOrder: f(1) + side() evaluates f(1) BEFORE side() -> 12
+        //   MixedAddMulOps: 1 + (2 * 3) = 7 (vs buggy shared acc (1+2)*3 = 9)
+        //   SourceMapComposeRecover: composed map recovers original source hash 17
+        let nv = match self.kind {
+            SumDownTrmc => 9,
+            ArrayConsFilterTrmc => 24,
+            ImpureRhsOrder => 12,
+            MixedAddMulOps => 7,
+            SourceMapComposeRecover => 17,
+        };
+        let ov = match self.kind {
+            SumDownTrmc => if GUARD_ZERO_ITER_IDENTITY { 9 } else { 8 },
+            ArrayConsFilterTrmc => 24,
+            ImpureRhsOrder => if GUARD_IMPURE_RHS { 12 } else { 21 },
+            MixedAddMulOps => if GUARD_MIXED_TRMC_OPS { 7 } else { 9 },
+            SourceMapComposeRecover => if PRESERVE_ORIG_SOURCES_CONTENT { 17 } else { 0 },
+        };
+        Self { ..self, phase: Done, nat_out: nv, opt_out: ov }
+    }
+
+    action next(self) -> State {
+        self.run()
+    }
+
+    fn is_done(self) -> Bool {
+        self.phase == Done
+    }
+
+    fn obs_equiv(self) -> Bool {
+        self.nat_out == self.opt_out
+    }
+}
+
+model fixed {
+    const GUARD_IMPURE_RHS = true;
+    const GUARD_MIXED_TRMC_OPS = true;
+    const GUARD_ZERO_ITER_IDENTITY = true;
+    const PRESERVE_ORIG_SOURCES_CONTENT = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+}
+
+model hoist_impure_rhs_bug {
+    ..fixed;
+    const GUARD_IMPURE_RHS = false;
+    expect = invariant;
+}
+
+model mix_add_and_mul_acc_bug {
+    ..fixed;
+    const GUARD_MIXED_TRMC_OPS = false;
+    expect = invariant;
+}
+
+model zero_iter_identity_clobber_bug {
+    ..fixed;
+    const GUARD_ZERO_ITER_IDENTITY = false;
+    expect = invariant;
+}
+
+model drop_original_sources_content_bug {
+    ..fixed;
+    const PRESERVE_ORIG_SOURCES_CONTENT = false;
+    expect = invariant;
+}

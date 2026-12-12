@@ -6,12 +6,13 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 import { alloykitEsbuild } from "@alloykit/esbuild";
+import { lookupOriginalPosition, recoverOriginalSource, type SourceMapV3 } from "@alloykit/core";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const TS_PKG_ENTRY = resolve(REPO_ROOT, "packages/alloykit-ts/src/index.ts");
@@ -1356,6 +1357,151 @@ export function process(nums: number[]) {
       expect(pair.compiledMod.f9ProtoRun(7)).toEqual(["function", 7]);
     } finally {
       await pair.cleanup();
+    }
+  });
+
+  test("OCaml TRMC ([@tail_mod_cons]): sumDown (1 + rec) at 100k frames, factorial (n * rec), array-cons filterPos ([x, ...rec]), bitwise |, logical &&/||/??, impure-RHS & mixed-op guards", async () => {
+    const src = `
+      // 1. User's exact TRMC example: 1 + sumDown(n - 1, acc + n) -> labeled while (true) loop!
+      export function sumDown(n: number, acc: number): number {
+        if (n <= 0) return acc;
+        return 1 + sumDown(n - 1, acc + n);
+      }
+
+      // 2. Multiplicative TRMC: n * fact(n - 1)
+      export function fact(n: number): number {
+        if (n <= 1) return 1;
+        return n * fact(n - 1);
+      }
+
+      // 3. OCaml List.filter [@tail_mod_cons]: array cons mixed with direct tail call!
+      export function filterPos(arr: number[], i: number): number[] {
+        if (i >= arr.length) return [];
+        const v = arr[i]!;
+        if (v > 0) return [v, ...filterPos(arr, i + 1)];
+        return filterPos(arr, i + 1);
+      }
+
+      // 4. Bitwise OR TRMC
+      export function orBits(n: number): number {
+        if (n <= 0) return 0;
+        return (1 << (n % 20)) | orBits(n - 1);
+      }
+
+      // 5. Short-circuit logical && TRMC (all positive check, stack-safe!)
+      export function allPos(arr: number[], i: number): boolean {
+        if (i >= arr.length) return true;
+        return arr[i]! > 0 && allPos(arr, i + 1);
+      }
+
+      // 6. Adversarial guard: impure RHS f(n - 1) + bump() MUST preserve unwind eval order!
+      export function impureRhsCheck(n: number): { val: number; log: number[] } {
+        const log: number[] = [];
+        function bump(k: number): number { log.push(k); return k; }
+        function rec(k: number): number {
+          if (k <= 0) return 0;
+          return rec(k - 1) + bump(k);
+        }
+        return { val: rec(n), log };
+      }
+
+      // 7. Adversarial guard: mixing + and * in the same function MUST NOT share one accumulator!
+      export function mixedOps(n: number): number {
+        if (n <= 0) return 1;
+        if (n % 2 === 0) return 1 + mixedOps(n - 1);
+        return 2 * mixedOps(n - 1);
+      }
+    `;
+
+    const pair = await buildTsPair(src);
+    try {
+      // sumDown lowered to while (true) loop and survives 100,000 frames with ZERO stack overflow!
+      expect(pair.compiledCode).toContain("while (true)");
+      expect(pair.compiledMod.sumDown(0, 42)).toBe(42);
+      expect(pair.compiledMod.sumDown(10, 0)).toBe(pair.nativeMod.sumDown(10, 0));
+      expect(pair.compiledMod.sumDown(100_000, 0)).toBe(100_000 + 5_000_050_000);
+
+      // fact & bitwise OR & logical &&
+      expect(pair.compiledMod.fact(10)).toBe(pair.nativeMod.fact(10));
+      expect(pair.compiledMod.orBits(15)).toBe(pair.nativeMod.orBits(15));
+      expect(pair.compiledMod.allPos([1, 2, 3, 4], 0)).toBe(true);
+      expect(pair.compiledMod.allPos([1, -2, 3], 0)).toBe(false);
+
+      // Array cons TRMC survives 50,000 elements with ZERO stack overflow!
+      const big = Array.from({ length: 50_000 }, (_, i) => (i % 2 === 0 ? i : -i));
+      const filtered = pair.compiledMod.filterPos(big, 0);
+      expect(filtered.length).toBe(24_999);
+      expect(filtered[0]).toBe(2);
+      expect(filtered[filtered.length - 1]).toBe(49_998);
+
+      // Adversarial guards held 100%!
+      expect(pair.compiledMod.impureRhsCheck(3)).toEqual(pair.nativeMod.impureRhsCheck(3));
+      expect(pair.compiledMod.impureRhsCheck(3).log).toEqual([1, 2, 3]);
+      expect(pair.compiledMod.mixedOps(5)).toBe(pair.nativeMod.mixedOps(5));
+    } finally {
+      await pair.cleanup();
+    }
+  });
+
+  test("Source Map V3 (.js.map): separate recoverable source map maps compiled output -> original TS lines AND losslessly recovers original source", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "alloykit-sm-"));
+    try {
+      const originalSource = [
+        `// Original TypeScript source for source map recovery test`,
+        `export function sumDown(n: number, acc: number): number {`,
+        `  if (n <= 0) return acc;`,
+        `  return 1 + sumDown(n - 1, acc + n);`,
+        `}`,
+        `export function doublePos(xs: number[]): number {`,
+        `  return xs.filter((n) => n > 0).map((n) => n * 2).reduce((a, b) => a + b, 0);`,
+        `}`,
+      ].join("\n");
+
+      const entry = join(dir, "app.ts");
+      const outfile = join(dir, "app.mjs");
+      await writeFile(entry, originalSource, "utf8");
+
+      // Build with esbuild `sourcemap: true` -> emits separate `app.mjs.map` chained through AlloyKit!
+      await esbuild.build({
+        entryPoints: [entry],
+        bundle: true,
+        format: "esm",
+        platform: "neutral",
+        sourcemap: true,
+        outfile,
+        plugins: [alloykitEsbuild({ effect: false, schema: false, drizzle: false, xstate: false, trpc: false, hono: false })],
+      });
+
+      const compiledCode = await readFile(outfile, "utf8");
+      const mapJson = await readFile(`${outfile}.map`, "utf8");
+      const map = JSON.parse(mapJson) as SourceMapV3;
+
+      // 1. Separate .mjs.map file exists, is standard Source Map V3, and compiled code is TRMC-optimized!
+      expect(map.version).toBe(3);
+      expect(compiledCode).toContain("while (true)");
+      expect(compiledCode).toContain("//# sourceMappingURL=app.mjs.map");
+
+      // 2. Lossless original-source recovery directly from the .map file!
+      const recovered = recoverOriginalSource(mapJson);
+      expect(recovered).toBe(originalSource);
+
+      // 3. Generated lines inside compiled sumDown & doublePos map back to their exact original TS lines!
+      const compLines = compiledCode.split("\n");
+      const whileLineIdx = compLines.findIndex((l) => l.includes("while (true)"));
+      expect(whileLineIdx).toBeGreaterThan(-1);
+      const origPos = lookupOriginalPosition(map, whileLineIdx + 1, 2);
+      expect(origPos).not.toBeNull();
+      expect(origPos!.source).toContain("app.ts");
+      expect(origPos!.line).toBeGreaterThanOrEqual(2);
+      expect(origPos!.line).toBeLessThanOrEqual(5);
+
+      const doublePosLineIdx = compLines.findIndex((l) => l.includes("function doublePos("));
+      expect(doublePosLineIdx).toBeGreaterThan(-1);
+      const origDoublePos = lookupOriginalPosition(map, doublePosLineIdx + 1, 0);
+      expect(origDoublePos).not.toBeNull();
+      expect(origDoublePos!.line).toBe(6);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

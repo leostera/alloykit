@@ -27,14 +27,18 @@ import { readFileSync, statSync } from "node:fs";
 import ts from "typescript";
 import {
   applyTextEdits,
+  composeSourceMaps,
   evaluateExpressionSlice,
   extendShadowedScope,
+  generateSourceMapFromEdits,
+  generateSourceMapFromStrings,
   getSharedSourceFile,
   isExportedStatement,
   isValueIdentifierReference,
   pruneDeadCode,
   type AlloyKitAdapter,
   type OptimizePreset,
+  type SourceMapV3,
   type TextEdit,
 } from "@alloykit/core";
 import {
@@ -93,6 +97,8 @@ import {
 export interface TsTransformOptions {
   readonly onUnsupported?: "fallback" | "warn" | "error";
   readonly optimize?: OptimizePreset;
+  /** Generate a Source Map V3 (`result.map`) mapping compiled output back to original source. */
+  readonly sourcemap?: boolean;
   readonly onDiagnostic?: (diag: {
     readonly filePath: string;
     readonly kind: "compiled" | "fallback";
@@ -104,6 +110,8 @@ export interface TsTransformOptions {
 export interface TsTransformResult {
   readonly code: string;
   readonly compiledSites: number;
+  /** Standard Source Map V3 (with lossless `sourcesContent`) when `options.sourcemap` is enabled. */
+  readonly map?: SourceMapV3;
 }
 
 const PURE_MATH_METHODS = new Set([
@@ -1418,7 +1426,7 @@ async function runTsPass(
   filePath: string,
   options: TsTransformOptions,
   passIndex: number,
-): Promise<{ readonly code: string; readonly sites: number } | null> {
+): Promise<{ readonly code: string; readonly sites: number; readonly map?: SourceMapV3 } | null> {
   const sf = getSharedSourceFile(filePath, source);
 
   // Detect `import { comptime } from "@alloykit/comptime"` or `"@alloykit/ts"`
@@ -2610,7 +2618,12 @@ async function runTsPass(
 
   if (edits.length === 0) return null;
 
-  let transformed = applyTextEdits(source, edits);
+  const edited = applyTextEdits(source, edits);
+  let passMap: SourceMapV3 | undefined = options.sourcemap
+    ? generateSourceMapFromEdits(source, edits, filePath)
+    : undefined;
+  let transformed = edited;
+
   if (hoistedDecls.length > 0) {
     // Insert hoisted module-level Sets right after the last import declaration
     const sf2 = ts.createSourceFile(filePath, transformed, ts.ScriptTarget.Latest, true);
@@ -2620,7 +2633,14 @@ async function runTsPass(
       else break;
     }
     const hoistBlock = `\n${hoistedDecls.join("\n")}\n`;
+    const beforeHoist = transformed;
     transformed = transformed.slice(0, insertPos) + hoistBlock + transformed.slice(insertPos);
+    if (passMap) {
+      passMap = composeSourceMaps(
+        passMap,
+        generateSourceMapFromEdits(beforeHoist, [{ start: insertPos, end: insertPos, replacement: hoistBlock }], filePath),
+      );
+    }
   }
 
   // Mark immutable non-exported consts prunable if all reads were folded away
@@ -2629,13 +2649,17 @@ async function runTsPass(
   }
 
   if (comptimeNames.size > 0 || prunableBindings.size > 0 || constImportedModules.size > 0 || importedHelperModules.size > 0) {
+    const beforePrune = transformed;
     transformed = pruneDeadCode(transformed, filePath, {
       prunableModules: (spec) => spec === "@alloykit/comptime" || spec === "@alloykit/ts" || constImportedModules.has(spec) || importedHelperModules.has(spec),
       prunableBindings,
     });
+    if (passMap && transformed !== beforePrune) {
+      passMap = composeSourceMaps(passMap, generateSourceMapFromStrings(beforePrune, transformed, filePath));
+    }
   }
 
-  return { code: transformed, sites };
+  return passMap ? { code: transformed, sites, map: passMap } : { code: transformed, sites };
 }
 
 /**
@@ -2649,16 +2673,22 @@ export async function transformTsSource(
 ): Promise<TsTransformResult | null> {
   let current = source;
   let totalSites = 0;
+  let composedMap: SourceMapV3 | undefined;
 
   for (let pass = 0; pass < 3; pass++) {
     const res = await runTsPass(current, filePath, options, pass);
     if (!res || res.code === current) break;
+    if (res.map) {
+      composedMap = composedMap ? composeSourceMaps(composedMap, res.map) : res.map;
+    }
     current = res.code;
     totalSites += res.sites;
   }
 
   if (totalSites === 0) return null;
-  return { code: current, compiledSites: totalSites };
+  return composedMap
+    ? { code: current, compiledSites: totalSites, map: composedMap }
+    : { code: current, compiledSites: totalSites };
 }
 
 /**
