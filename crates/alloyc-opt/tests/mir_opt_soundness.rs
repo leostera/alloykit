@@ -231,3 +231,51 @@ export const out = check({ toJSON: 1 }) + (k.length > 0 ? 1 : 0);
         "for-statement var init must never contain `in` operator (JSC parser bug):\n{out}"
     );
 }
+
+#[test]
+fn erase_revives_esm_initializer_and_call_when_assigned_outer_var_is_live() {
+    // Regression from real-world Hono + hono-openapi + @standard-community/standard-openapi Worker:
+    // erasing dead `valibot` must NEVER delete a sibling `__esm` module initializer (`init_index`)
+    // and its top-level `init_index();` call when an outer `var` it initializes (`openapiVendorMap`)
+    // is still read by a live function (`loadVendor2`).
+    let src = r#"
+var __esm = (fn, res) => function __init() { return fn && (res = (0, fn[Object.keys(fn)[0]])(fn = 0)), res; };
+var init_valibot_dead = __esm({
+  "valibot.js"() {
+    deadValibotVar = { "~run": () => {} };
+  }
+});
+var deadValibotVar;
+init_valibot_dead();
+
+function loadVendor2(vendor, fn) {
+  openapiVendorMap.set(vendor, fn);
+}
+var openapiVendorMap;
+var init_index_DZEfthgZ = __esm({
+  "@standard-community/standard-openapi/dist/index.js"() {
+    openapiVendorMap = /* @__PURE__ */ new Map();
+  }
+});
+init_index_DZEfthgZ();
+export { loadVendor2 };
+"#;
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, src, SourceType::mjs()).parse();
+    let mut erased = FxHashSet::default();
+    erased.insert("valibot".to_string());
+    let markers = ErasureMarkers {
+        init_markers: &[],
+        decl_markers: &["~run"],
+    };
+    let erase_res = compute_dead_library_erase(&parsed.program, src, &erased, &markers, None, 0);
+    let out = apply_text_edits(src, &erase_res.edits);
+    assert!(
+        !out.contains("init_valibot_dead"),
+        "truly dead valibot __esm should still be erased:\n{out}"
+    );
+    assert!(
+        out.contains("init_index_DZEfthgZ = __esm") && out.contains("init_index_DZEfthgZ();"),
+        "live __esm initializer & top-level call initializing live openapiVendorMap must survive:\n{out}"
+    );
+}

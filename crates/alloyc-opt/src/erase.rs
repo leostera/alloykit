@@ -364,6 +364,89 @@ fn is_namespace_guard_target(text: &str) -> Option<&str> {
     }
 }
 
+/// Collect top-level identifiers assigned inside an esbuild `__esm(...)` wrapper body
+/// (e.g. `var init_x = __esm({ "..."() { openapiVendorMap = new Map(); } })`), so if ANY
+/// assigned outer variable remains live, both `init_x` and its top-level `init_x();` call
+/// stay live too.
+fn collect_esm_assigned_outer_vars<'a>(
+    stmt: &'a Statement<'a>,
+    defs_by_name: &FxHashMap<&'a str, Vec<usize>>,
+) -> Vec<&'a str> {
+    let Statement::VariableDeclaration(vd) = stmt else {
+        return Vec::new();
+    };
+    let has_esm_call = vd.declarations.iter().any(|d| {
+        matches!(
+            d.init.as_ref().map(|e| e.without_parentheses()),
+            Some(Expression::CallExpression(c))
+                if matches!(c.callee.without_parentheses(), Expression::Identifier(id) if id.name.as_str() == "__esm")
+        )
+    });
+    if !has_esm_call {
+        return Vec::new();
+    }
+
+    struct AssignScan<'a, 'b> {
+        defs: &'b FxHashMap<&'a str, Vec<usize>>,
+        out: Vec<&'a str>,
+        seen: FxHashSet<&'a str>,
+    }
+    impl<'a> Visit<'a> for AssignScan<'a, '_> {
+        fn visit_simple_assignment_target(
+            &mut self,
+            it: &oxc_ast::ast::SimpleAssignmentTarget<'a>,
+        ) {
+            if let oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = it {
+                let name = id.name.as_str();
+                if self.defs.contains_key(name) && self.seen.insert(name) {
+                    self.out.push(name);
+                }
+            }
+            walk::walk_simple_assignment_target(self, it);
+        }
+        fn visit_assignment_target_property_identifier(
+            &mut self,
+            it: &oxc_ast::ast::AssignmentTargetPropertyIdentifier<'a>,
+        ) {
+            let name = it.binding.name.as_str();
+            if self.defs.contains_key(name) && self.seen.insert(name) {
+                self.out.push(name);
+            }
+            walk::walk_assignment_target_property_identifier(self, it);
+        }
+    }
+
+    let mut scan = AssignScan {
+        defs: defs_by_name,
+        out: Vec::new(),
+        seen: FxHashSet::default(),
+    };
+    scan.visit_statement(stmt);
+    scan.out
+}
+
+/// Extract the callee identifier of a bare top-level `init_foo();` call statement so that
+/// if `init_foo` survives erasure, its top-level invocation `init_foo();` is revived too.
+fn extract_zero_arg_init_call<'a>(stmt: &'a Statement<'a>) -> Option<&'a str> {
+    let Statement::ExpressionStatement(es) = stmt else {
+        return None;
+    };
+    let Expression::CallExpression(call) = es.expression.without_parentheses() else {
+        return None;
+    };
+    if !call.arguments.is_empty() {
+        return None;
+    }
+    let Expression::Identifier(id) = call.callee.without_parentheses() else {
+        return None;
+    };
+    if id.name.as_str().starts_with("init_") {
+        Some(id.name.as_str())
+    } else {
+        None
+    }
+}
+
 fn is_known_lib_init(text: &str, markers: &ErasureMarkers<'_>) -> bool {
     let t = text.trim();
     t.contains("__export(")
@@ -762,6 +845,11 @@ pub fn compute_dead_library_erase<'a>(
         match stmt {
             Statement::VariableDeclaration(_) => {
                 is_decl_stmt[idx] = true;
+                // Keep `var init_X = __esm({ ... outerVar = ... })` alive whenever ANY
+                // assigned outer variable stays live!
+                for outer_var in collect_esm_assigned_outer_vars(stmt, &defs_by_name) {
+                    export_init_for_ns.entry(outer_var).or_default().push(idx);
+                }
                 // R10-1: Side-effecting user top-level VariableDeclaration MUST remain a root!
                 if !is_pure_decl {
                     if let Some(prov) = provenance {
@@ -821,6 +909,12 @@ pub fn compute_dead_library_erase<'a>(
             }
             Statement::ExpressionStatement(_) => {
                 let text = &source[start..end];
+                if let Some(init_callee) = extract_zero_arg_init_call(stmt) {
+                    export_init_for_ns
+                        .entry(init_callee)
+                        .or_default()
+                        .push(idx);
+                }
                 let is_ns_init =
                     if let Some(ns) = extract_ns_init_target_ast(stmt, text, &export_helpers) {
                         export_init_for_ns.entry(ns).or_default().push(idx);
