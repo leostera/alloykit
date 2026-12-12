@@ -1364,6 +1364,76 @@ struct ValibotCallSite {
     arg_end: usize,
 }
 
+struct ValibotInlineSite {
+    call_start: usize,
+    call_end: usize,
+    schema_start: usize,
+    schema_end: usize,
+    method: &'static str,
+    val_start: usize,
+    val_end: usize,
+    refs: Vec<String>,
+}
+
+/// Fingerprint Valibot runner functions (`parse`, `safeParse`, `parseAsync`, `safeParseAsync`, `is`)
+/// by body structure so detection works with or without SourceMap provenance and even after minification.
+fn classify_valibot_runner(stmt_text: &str) -> Option<&'static str> {
+    if !stmt_text.contains("~run") || !stmt_text.contains(".issues") {
+        return None;
+    }
+    // Exclude Valibot schema factories (`object`, `strictObject`, `pipe`, etc.)
+    if stmt_text.contains("kind:") || stmt_text.contains("_standardSchema") {
+        return None;
+    }
+    let is_async = stmt_text.contains("async ") || stmt_text.contains("await ");
+    if stmt_text.contains("success:") {
+        Some(if is_async {
+            "safeParseAsync"
+        } else {
+            "safeParse"
+        })
+    } else if stmt_text.contains("throw new") || stmt_text.contains("ValiError") {
+        Some(if is_async { "parseAsync" } else { "parse" })
+    } else if stmt_text.contains("return !") || stmt_text.contains("return!") {
+        Some("is")
+    } else {
+        None
+    }
+}
+
+fn is_fn_decl_or_fn_var(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::FunctionDeclaration(_) => true,
+        Statement::VariableDeclaration(vd) => vd.declarations.iter().any(|d| {
+            d.init.as_ref().is_some_and(|init| {
+                matches!(
+                    unwrap_parens(init),
+                    Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+                )
+            })
+        }),
+        _ => false,
+    }
+}
+
+fn compute_hoist_insert_pos(program: &Program<'_>) -> usize {
+    let mut pos = 0usize;
+    for stmt in &program.body {
+        match stmt {
+            Statement::ImportDeclaration(imp) => {
+                pos = imp.span.end as usize;
+            }
+            Statement::ExpressionStatement(es)
+                if matches!(unwrap_parens(&es.expression), Expression::StringLiteral(_)) =>
+            {
+                pos = es.span.end as usize;
+            }
+            _ => break,
+        }
+    }
+    pos
+}
+
 impl BundleAdapter for SchemaAdapter {
     fn name(&self) -> &'static str {
         "schema"
@@ -1396,7 +1466,7 @@ impl BundleAdapter for SchemaAdapter {
 
         // 1. Collect all top-level const/let/var declarations with initializers (plus provenance pkg)
         let mut decl_inits: FxHashMap<String, (usize, usize, usize)> = FxHashMap::default();
-        let mut valibot_call_fns: FxHashSet<String> = FxHashSet::default();
+        let mut valibot_call_fns: FxHashMap<String, &'static str> = FxHashMap::default();
         let mut hono_validator_fns: FxHashSet<String> = FxHashSet::default();
         let mut hono_wrapper_fns: FxHashSet<String> = FxHashSet::default();
         let mut zod_compile_fns: FxHashSet<String> = FxHashSet::default();
@@ -1404,8 +1474,10 @@ impl BundleAdapter for SchemaAdapter {
         let mut alloykit_compile_json_fns: FxHashSet<String> = FxHashSet::default();
         let mut alloykit_compile_stringify_fns: FxHashSet<String> = FxHashSet::default();
         let mut zod_namespaces: FxHashSet<String> = FxHashSet::default();
+        let has_openapi_spec_gen =
+            ctx.source.contains("generateSpecs(") || ctx.source.contains("openAPISpecs(");
 
-        // First pass: detect hono/validator + @hono/*-validator + valibot safeParse/parse + Zod/AlloyKit helpers
+        // First pass: detect hono/validator + @hono/*-validator + hono-openapi + valibot runners + Zod/AlloyKit helpers
         for stmt in &ctx.program.body {
             let s_span = stmt.span();
             let s_text = &ctx.source[s_span.start as usize..s_span.end as usize];
@@ -1414,6 +1486,14 @@ impl BundleAdapter for SchemaAdapter {
             // Structural fingerprint of hono/validator: contains ".addValidatedData(" and "instanceof Response"
             if s_text.contains(".addValidatedData(") && s_text.contains("instanceof Response") {
                 collect_top_level_decl_names(stmt, &mut hono_validator_fns);
+            }
+            // Structural fingerprint of Valibot runner functions (`parse`, `safeParse`, `is`, `parseAsync`, `safeParseAsync`)
+            if let Some(method) = classify_valibot_runner(s_text) {
+                let mut names = FxHashSet::default();
+                collect_top_level_decl_names(stmt, &mut names);
+                for n in names {
+                    valibot_call_fns.insert(n, method);
+                }
             }
             // Structural fingerprints of @alloykit/schema runtime macro helpers
             if s_text.contains("compile() fallback requires a Zod, Valibot, ArkType, Yup, or Standard Schema v1 object") {
@@ -1432,11 +1512,9 @@ impl BundleAdapter for SchemaAdapter {
                 if matches!(
                     p,
                     "@hono/zod-validator" | "@hono/standard-validator" | "@hono/valibot-validator"
-                ) {
+                ) || (!has_openapi_spec_gen && p == "hono-openapi")
+                {
                     collect_top_level_decl_names(stmt, &mut hono_wrapper_fns);
-                }
-                if p == "valibot" && (s_text.contains("~run") && s_text.contains(".issues")) {
-                    collect_top_level_decl_names(stmt, &mut valibot_call_fns);
                 }
                 if p == "zod" {
                     if s_text.contains("new Function") {
@@ -1447,10 +1525,7 @@ impl BundleAdapter for SchemaAdapter {
                     }
                 }
             } else {
-                // Without provenance: recognize Valibot ~run callers & exact Zod compile/namespace markers (R10-10a: never arbitrary userObj.compile!)
-                if s_text.contains("~run") && s_text.contains(".issues") {
-                    collect_top_level_decl_names(stmt, &mut valibot_call_fns);
-                }
+                // Without provenance: exact Zod compile/namespace markers (R10-10a: never arbitrary userObj.compile!)
                 if s_text.contains("new Function")
                     && (s_text.contains("_zod") || s_text.contains("ZodError") || s_text.contains("safeParse"))
                 {
@@ -1464,7 +1539,30 @@ impl BundleAdapter for SchemaAdapter {
             }
         }
 
-        // Structural fingerprint of @hono/*-validator wrapper functions (call a hono/validator fn,
+        // Propagate top-level Valibot runner aliases (`var p = parse;`)
+        if !valibot_call_fns.is_empty() {
+            for _ in 0..3 {
+                let prev = valibot_call_fns.len();
+                for stmt in &ctx.program.body {
+                    if let Statement::VariableDeclaration(vd) = stmt {
+                        for d in &vd.declarations {
+                            if let (BindingPattern::BindingIdentifier(lhs), Some(init)) = (&d.id, &d.init)
+                                && let Expression::Identifier(rhs) = unwrap_parens(init)
+                                && let Some(&m) = valibot_call_fns.get(rhs.name.as_str())
+                            {
+                                valibot_call_fns.insert(lhs.name.as_str().to_string(), m);
+                            }
+                        }
+                    }
+                }
+                if valibot_call_fns.len() == prev {
+                    break;
+                }
+            }
+        }
+
+        // Structural fingerprint of @hono/*-validator and hono-openapi wrapper functions
+        // (1-hop from hono/validator -> sValidator/zValidator/vValidator, and 2-hop -> hono-openapi's validator,
         // plus minified esbuild aliases like `var zo = nv;`!)
         if !hono_validator_fns.is_empty() {
             for stmt in &ctx.program.body {
@@ -1475,6 +1573,22 @@ impl BundleAdapter for SchemaAdapter {
                 finder.visit_statement(stmt);
                 if finder.found {
                     collect_top_level_decl_names(stmt, &mut hono_wrapper_fns);
+                }
+            }
+            // 2-hop: hono-openapi's `validator(target, schema, hook?)` wraps `sValidator` (unless runtime generateSpecs is active)
+            if !has_openapi_spec_gen && !hono_wrapper_fns.is_empty() {
+                let hop1 = hono_wrapper_fns.clone();
+                for stmt in &ctx.program.body {
+                    if !is_fn_decl_or_fn_var(stmt) {
+                        continue;
+                    }
+                    let mut rc = RefCollector {
+                        refs: FxHashSet::default(),
+                    };
+                    rc.visit_statement(stmt);
+                    if rc.refs.iter().any(|r| hop1.contains(r)) {
+                        collect_top_level_decl_names(stmt, &mut hono_wrapper_fns);
+                    }
                 }
             }
             // Propagate top-level aliases (`var zo = nv;`)
@@ -1547,11 +1661,13 @@ impl BundleAdapter for SchemaAdapter {
             alloykit_compile_stringify_fns: &alloykit_compile_stringify_fns,
             zod_namespaces: &zod_namespaces,
             has_arktype,
+            has_hono_validator: !hono_validator_fns.is_empty() && !has_openapi_spec_gen,
             candidates: FxHashSet::default(),
             inline_exprs: Vec::new(),
             compile_sites: Vec::new(),
             json_schema_sites: Vec::new(),
             valibot_call_sites: Vec::new(),
+            valibot_inline_sites: Vec::new(),
         };
         scanner.visit_program(ctx.program);
 
@@ -1559,6 +1675,7 @@ impl BundleAdapter for SchemaAdapter {
             && scanner.inline_exprs.is_empty()
             && scanner.compile_sites.is_empty()
             && scanner.json_schema_sites.is_empty()
+            && scanner.valibot_inline_sites.is_empty()
         {
             return AdapterResult::default();
         }
@@ -1598,6 +1715,19 @@ impl BundleAdapter for SchemaAdapter {
                 end: site.call_end,
                 kind: site.kind,
             });
+        }
+
+        for (i, site) in scanner.valibot_inline_sites.iter().enumerate() {
+            for r in &site.refs {
+                if decl_inits.contains_key(r) {
+                    root_vars.push(r.clone());
+                }
+            }
+            let tmp = format!("__ak_vi_{i}");
+            extra_eval_vars.push((
+                tmp.clone(),
+                ctx.source[site.schema_start..site.schema_end].to_string(),
+            ));
         }
 
         root_vars.sort();
@@ -1748,6 +1878,12 @@ impl BundleAdapter for SchemaAdapter {
                         span_to_tmp.insert((site.arg_start, site.arg_end), tmp);
                     }
                 }
+                for (i, site) in scanner.valibot_inline_sites.iter().enumerate() {
+                    let tmp = format!("__ak_vi_{i}");
+                    if !inspected_map.contains_key(&tmp) {
+                        span_to_tmp.insert((site.schema_start, site.schema_end), tmp);
+                    }
+                }
                 if !span_to_tmp.is_empty() {
                     struct InlineValibotExtractor<'b> {
                         span_to_tmp: &'b FxHashMap<(usize, usize), String>,
@@ -1809,18 +1945,18 @@ impl BundleAdapter for SchemaAdapter {
         }
         for (i, (tmp, expr_src)) in extra_eval_vars.iter().enumerate() {
             if !inspected_map.contains_key(tmp) {
-                if i < scanner.inline_exprs.len() {
-                    for r in &scanner.inline_exprs[i].2 {
-                        if decl_inits.contains_key(r) {
-                            fallback_roots.push(r.clone());
-                        }
-                    }
+                let inline_end = scanner.inline_exprs.len();
+                let compile_end = inline_end + scanner.compile_sites.len();
+                let refs: &[String] = if i < inline_end {
+                    &scanner.inline_exprs[i].2
+                } else if i < compile_end {
+                    &scanner.compile_sites[i - inline_end].refs
                 } else {
-                    let ci = i - scanner.inline_exprs.len();
-                    for r in &scanner.compile_sites[ci].refs {
-                        if decl_inits.contains_key(r) {
-                            fallback_roots.push(r.clone());
-                        }
+                    &scanner.valibot_inline_sites[i - compile_end].refs
+                };
+                for r in refs {
+                    if decl_inits.contains_key(r) {
+                        fallback_roots.push(r.clone());
                     }
                 }
                 fallback_extras.push((tmp.clone(), expr_src.clone()));
@@ -1945,6 +2081,11 @@ impl BundleAdapter for SchemaAdapter {
                 compiled_inline_spans.push((site.call_start, site.call_end));
             }
         }
+        for (i, site) in scanner.valibot_inline_sites.iter().enumerate() {
+            if inspected_map.contains_key(&format!("__ak_vi_{i}")) {
+                compiled_inline_spans.push((site.schema_start, site.schema_end));
+            }
+        }
 
         let arktype_vars: FxHashSet<String> = inspected_map
             .iter()
@@ -1963,6 +2104,7 @@ impl BundleAdapter for SchemaAdapter {
                 safe_vars: &safe_root_vars,
                 arktype_vars: &arktype_vars,
                 hono_wrapper_fns: &hono_wrapper_fns,
+                has_hono_validator: !hono_validator_fns.is_empty() && !has_openapi_spec_gen,
                 valibot_call_fns: &valibot_call_fns,
                 skip_spans: &skip_spans,
                 scope: ScopeStack::new(),
@@ -2130,6 +2272,38 @@ impl BundleAdapter for SchemaAdapter {
             }
         }
 
+        // Hoist & rewrite inline 2-arg Valibot calls `v.parse(v.object(...), x)` / `parse(object(...), x)`
+        let mut hoisted_decls = String::new();
+        for (i, site) in scanner.valibot_inline_sites.iter().enumerate() {
+            let tmp = format!("__ak_vi_{i}");
+            let Some(insp) = inspected_map.get(&tmp) else {
+                continue;
+            };
+            if insp.vendor != "valibot" {
+                continue;
+            }
+            compiled_vendors.insert("valibot".to_string());
+            let parser_expr = emit_valibot_parser(&insp.ir, &tmp);
+            hoisted_decls.push_str(&format!("\nconst {tmp} = {parser_expr};\n"));
+            let val_src = &ctx.source[site.val_start..site.val_end];
+            edits.push(TextEdit::new(
+                site.call_start,
+                site.call_end,
+                format!("{tmp}.{}({val_src})", site.method),
+            ));
+            diagnostics.push(Diagnostic::compiled(
+                "schema",
+                "schema.compiled",
+                format!("Compiled inline valibot `{}` site AOT", site.method),
+                Some((site.call_start, site.call_end)),
+            ));
+            compiled_sites += 1;
+        }
+        if !hoisted_decls.is_empty() {
+            let hoist_pos = compute_hoist_insert_pos(ctx.program);
+            edits.push(TextEdit::new(hoist_pos, hoist_pos, hoisted_decls));
+        }
+
         // Filter any overlapping edits (e.g. an inline expr inside a replaced top-level var)
         edits.sort_by_key(|e| (e.start, std::cmp::Reverse(e.end)));
         let mut non_overlapping: Vec<TextEdit> = Vec::with_capacity(edits.len());
@@ -2283,18 +2457,20 @@ fn is_valid_hono_target_str(expr: &Expression<'_>) -> bool {
 struct SchemaCallScanner<'a> {
     decl_inits: &'a FxHashMap<String, (usize, usize, usize)>,
     hono_wrapper_fns: &'a FxHashSet<String>,
-    valibot_call_fns: &'a FxHashSet<String>,
+    valibot_call_fns: &'a FxHashMap<String, &'static str>,
     zod_compile_fns: &'a FxHashSet<String>,
     alloykit_compile_fns: &'a FxHashSet<String>,
     alloykit_compile_json_fns: &'a FxHashSet<String>,
     alloykit_compile_stringify_fns: &'a FxHashSet<String>,
     zod_namespaces: &'a FxHashSet<String>,
     has_arktype: bool,
+    has_hono_validator: bool,
     candidates: FxHashSet<String>,
     inline_exprs: Vec<(usize, usize, Vec<String>)>,
     compile_sites: Vec<CompileSite>,
     json_schema_sites: Vec<JsonSchemaSite>,
     valibot_call_sites: Vec<ValibotCallSite>,
+    valibot_inline_sites: Vec<ValibotInlineSite>,
 }
 
 impl<'a> Visit<'a> for SchemaCallScanner<'_> {
@@ -2343,6 +2519,7 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
                     }
                 }
                 // Also handle v.safeParse(Schema, input) / v.parse(Schema, input) / v.is(Schema, input)
+                // (both identifier schemas AND inline expressions like `v.parse(v.object(...), x)`)
                 if let Some(v_method) = match prop {
                     "safeParse" => Some("safeParse"),
                     "parse" => Some("parse"),
@@ -2353,7 +2530,8 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
                 } && call.arguments.len() >= 2
                 {
                     if let Some(arg0) = call.arguments[0].as_expression() {
-                        if let Expression::Identifier(id) = unwrap_parens(arg0) {
+                        let a0u = unwrap_parens(arg0);
+                        if let Expression::Identifier(id) = a0u {
                             if self.decl_inits.contains_key(id.name.as_str()) {
                                 self.candidates.insert(id.name.as_str().to_string());
                                 if call.arguments.len() == 2
@@ -2371,8 +2549,67 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
                                     });
                                 }
                             }
+                        } else if matches!(a0u, Expression::CallExpression(_)) {
+                            let mut rc = RefCollector {
+                                refs: FxHashSet::default(),
+                            };
+                            rc.visit_expression(a0u);
+                            let s_sp = arg0.span();
+                            if call.arguments.len() == 2
+                                && let Some(arg1) = call.arguments[1].as_expression()
+                            {
+                                let cs = call.span();
+                                let a1 = arg1.span();
+                                self.valibot_inline_sites.push(ValibotInlineSite {
+                                    call_start: cs.start as usize,
+                                    call_end: cs.end as usize,
+                                    schema_start: s_sp.start as usize,
+                                    schema_end: s_sp.end as usize,
+                                    method: v_method,
+                                    val_start: a1.start as usize,
+                                    val_end: a1.end as usize,
+                                    refs: rc.refs.into_iter().collect(),
+                                });
+                            } else {
+                                self.inline_exprs.push((
+                                    s_sp.start as usize,
+                                    s_sp.end as usize,
+                                    rc.refs.into_iter().collect(),
+                                ));
+                            }
                         }
                     }
+                }
+            }
+            // Handle namespace Hono validator calls (`ns.validator("json", schema)` / `ns.sValidator(...)`)
+            if (matches!(prop, "zValidator" | "sValidator" | "vValidator")
+                || (prop == "validator" && self.has_hono_validator))
+                && call.arguments.len() >= 2
+                && let (Some(a0), Some(a1)) = (
+                    call.arguments[0].as_expression(),
+                    call.arguments[1].as_expression(),
+                )
+                && is_valid_hono_target_str(a0)
+            {
+                let a1u = unwrap_parens(a1);
+                if let Expression::Identifier(sid) = a1u {
+                    if self.decl_inits.contains_key(sid.name.as_str()) {
+                        self.candidates.insert(sid.name.as_str().to_string());
+                    }
+                } else if !matches!(
+                    a1u,
+                    Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+                ) {
+                    let mut rc = RefCollector {
+                        refs: FxHashSet::default(),
+                    };
+                    rc.visit_expression(a1u);
+                    let sp = a1.span();
+                    self.inline_exprs.push((
+                        sp.start as usize,
+                        sp.end as usize,
+                        rc.refs.into_iter().collect(),
+                    ));
                 }
             }
             // Static JSON Schema folding: `z.toJSONSchema(S, opts?)` or `S["~standard"].jsonSchema.input/output(opts)`
@@ -2451,12 +2688,14 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
             }
         }
 
-        // 2. Direct call: zValidator("json", schema) / sValidator / vValidator / compile(S) / compileJson(S) / compileStringify(S) / safeParse(S, x)
+        // 2. Direct call: zValidator("json", schema) / sValidator / vValidator / hono-openapi validator / compile / valibot parse/safeParse/is
         if let Expression::Identifier(fn_id) = callee {
             let fn_name = fn_id.name.as_str();
-            if self.hono_wrapper_fns.contains(fn_name)
+            let is_hono_validator_call = self.hono_wrapper_fns.contains(fn_name)
                 || matches!(fn_name, "zValidator" | "sValidator" | "vValidator")
-            {
+                || (self.has_hono_validator
+                    && fn_name.trim_end_matches(|c: char| c.is_ascii_digit()) == "validator");
+            if is_hono_validator_call {
                 if call.arguments.len() >= 2 {
                     if let (Some(a0), Some(a1)) = (
                         call.arguments[0].as_expression(),
@@ -2468,7 +2707,11 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
                                 if self.decl_inits.contains_key(sid.name.as_str()) {
                                     self.candidates.insert(sid.name.as_str().to_string());
                                 }
-                            } else {
+                            } else if !matches!(
+                                a1u,
+                                Expression::ArrowFunctionExpression(_)
+                                    | Expression::FunctionExpression(_)
+                            ) {
                                 let mut rc = RefCollector {
                                     refs: FxHashSet::default(),
                                 };
@@ -2483,20 +2726,15 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
                         }
                     }
                 }
-            } else if self.valibot_call_fns.contains(fn_name) && call.arguments.len() >= 2 {
+            } else if let Some(&v_method) = self.valibot_call_fns.get(fn_name)
+                && call.arguments.len() >= 2
+            {
                 if let Some(arg0) = call.arguments[0].as_expression() {
-                    if let Expression::Identifier(sid) = unwrap_parens(arg0) {
+                    let a0u = unwrap_parens(arg0);
+                    if let Expression::Identifier(sid) = a0u {
                         if self.decl_inits.contains_key(sid.name.as_str()) {
                             self.candidates.insert(sid.name.as_str().to_string());
-                            let stripped = fn_name.trim_end_matches(|c: char| c.is_ascii_digit());
-                            if let Some(v_method) = match stripped {
-                                "safeParse" => Some("safeParse"),
-                                "parse" => Some("parse"),
-                                "safeParseAsync" => Some("safeParseAsync"),
-                                "parseAsync" => Some("parseAsync"),
-                                "is" => Some("is"),
-                                _ => None,
-                            } && call.arguments.len() == 2
+                            if call.arguments.len() == 2
                                 && let Some(arg1) = call.arguments[1].as_expression()
                             {
                                 let cs = call.span();
@@ -2510,6 +2748,34 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
                                     arg_end: a1.end as usize,
                                 });
                             }
+                        }
+                    } else if matches!(a0u, Expression::CallExpression(_)) {
+                        let mut rc = RefCollector {
+                            refs: FxHashSet::default(),
+                        };
+                        rc.visit_expression(a0u);
+                        let s_sp = arg0.span();
+                        if call.arguments.len() == 2
+                            && let Some(arg1) = call.arguments[1].as_expression()
+                        {
+                            let cs = call.span();
+                            let a1 = arg1.span();
+                            self.valibot_inline_sites.push(ValibotInlineSite {
+                                call_start: cs.start as usize,
+                                call_end: cs.end as usize,
+                                schema_start: s_sp.start as usize,
+                                schema_end: s_sp.end as usize,
+                                method: v_method,
+                                val_start: a1.start as usize,
+                                val_end: a1.end as usize,
+                                refs: rc.refs.into_iter().collect(),
+                            });
+                        } else {
+                            self.inline_exprs.push((
+                                s_sp.start as usize,
+                                s_sp.end as usize,
+                                rc.refs.into_iter().collect(),
+                            ));
                         }
                     }
                 }
@@ -2656,7 +2922,8 @@ struct SchemaEscapeVisitor<'a> {
     safe_vars: &'a FxHashSet<String>,
     arktype_vars: &'a FxHashSet<String>,
     hono_wrapper_fns: &'a FxHashSet<String>,
-    valibot_call_fns: &'a FxHashSet<String>,
+    has_hono_validator: bool,
+    valibot_call_fns: &'a FxHashMap<String, &'static str>,
     skip_spans: &'a [(usize, usize)],
     scope: ScopeStack<'a>,
     escaped: FxHashSet<String>,
@@ -2793,7 +3060,9 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'a> {
                 return;
             }
             if (self.hono_wrapper_fns.contains(fn_name)
-                || matches!(fn_name, "zValidator" | "sValidator" | "vValidator"))
+                || matches!(fn_name, "zValidator" | "sValidator" | "vValidator")
+                || (self.has_hono_validator
+                    && fn_name.trim_end_matches(|c: char| c.is_ascii_digit()) == "validator"))
                 && call.arguments.len() >= 2
             {
                 for (ai, arg) in call.arguments.iter().enumerate() {
@@ -2810,7 +3079,7 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'a> {
                 }
                 return;
             }
-            if self.valibot_call_fns.contains(fn_name) && call.arguments.len() >= 2 {
+            if self.valibot_call_fns.contains_key(fn_name) && call.arguments.len() >= 2 {
                 for (ai, arg) in call.arguments.iter().enumerate() {
                     if ai == 0 {
                         if let Some(Expression::Identifier(sid)) =
@@ -2826,14 +3095,36 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'a> {
                 return;
             }
         } else if let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) {
+            let prop = me.property.name.as_str();
             if matches!(
-                me.property.name.as_str(),
+                prop,
                 "parse" | "safeParse" | "parseAsync" | "safeParseAsync" | "is"
             ) && call.arguments.len() >= 2
             {
                 self.visit_expression(&me.object);
                 for (ai, arg) in call.arguments.iter().enumerate() {
                     if ai == 0 {
+                        if let Some(Expression::Identifier(sid)) =
+                            arg.as_expression().map(unwrap_parens)
+                        {
+                            if self.safe_vars.contains(sid.name.as_str())
+                                && !self.scope.is_shadowed(sid.name.as_str())
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                    self.visit_argument(arg);
+                }
+                return;
+            }
+            if (matches!(prop, "zValidator" | "sValidator" | "vValidator")
+                || (prop == "validator" && self.has_hono_validator))
+                && call.arguments.len() >= 2
+            {
+                self.visit_expression(&me.object);
+                for (ai, arg) in call.arguments.iter().enumerate() {
+                    if ai == 1 {
                         if let Some(Expression::Identifier(sid)) =
                             arg.as_expression().map(unwrap_parens)
                         {
@@ -3868,6 +4159,138 @@ export function run(x) { return valibot_exports.safeParse(S, x); }
 "#;
         let res = run_adapter(src);
         assert_eq!(res.compiled_sites, 1, "static valibot fast-path should compile S with zero QuickJS!");
+        assert!(res.erased_packages.contains("valibot"));
+    }
+
+    #[test]
+    fn bundled_valibot_standalone_and_inline_parse_without_provenance() {
+        // Simulates tree-shaken & minified esbuild Valibot bundle with NO SourceMap provenance:
+        // - standalone direct `p(S, x)` (minified `parse`)
+        // - standalone `sp(S, x)` (minified `safeParse`)
+        // - standalone `chk(S, x)` (minified `is`)
+        // - inline `p(object({ title: string() }), x)`
+        // - namespace `v.parse(v.object({ n: v.number() }), x)`
+        let src = r#"
+function _standardSchema(s) {
+  s["~standard"] = { version: 1, vendor: "valibot", validate: (v) => s["~run"]({ value: v }, {}) };
+  return s;
+}
+function string() {
+  return _standardSchema({ kind: "schema", type: "string", async: false, "~run"(d) { d.typed = typeof d.value === "string"; if (!d.typed) d.issues = [{ message: "str" }]; return d; } });
+}
+function number() {
+  return _standardSchema({ kind: "schema", type: "number", async: false, "~run"(d) { d.typed = typeof d.value === "number"; if (!d.typed) d.issues = [{ message: "num" }]; return d; } });
+}
+function object(entries) {
+  return _standardSchema({ kind: "schema", type: "object", async: false, entries, "~run"(d) { return d; } });
+}
+class ValiError extends Error { constructor(issues) { super(issues[0].message); this.issues = issues; } }
+function p(schema, input) {
+  const dataset = schema["~run"]({ value: input }, {});
+  if (dataset.issues) throw new ValiError(dataset.issues);
+  return dataset.value;
+}
+function sp(schema, input) {
+  const dataset = schema["~run"]({ value: input }, {});
+  return { typed: dataset.typed, success: !dataset.issues, output: dataset.value, issues: dataset.issues };
+}
+function chk(schema, input) {
+  return !schema["~run"]({ value: input }, {}).issues;
+}
+var v = {};
+__export(v, { object: () => object, string: () => string, number: () => number, parse: () => p });
+const S = object({ id: string(), count: number() });
+export function runParse(x) { return p(S, x); }
+export function runSafe(x) { return sp(S, x); }
+export function runIs(x) { return chk(S, x); }
+export function runInlineDirect(x) { return p(object({ title: string() }), x); }
+export function runInlineNs(x) { return v.parse(v.object({ n: v.number() }), x); }
+"#;
+        let res = run_adapter(src);
+        assert_eq!(
+            res.compiled_sites, 3,
+            "expected S + inline direct + inline ns to compile AOT, diagnostics: {:?}",
+            res.diagnostics
+        );
+        assert!(res.erased_packages.contains("valibot"));
+        let transformed = alloyc_mir::apply_text_edits(src, &res.edits);
+        assert!(transformed.contains("S.parse(x)"), "expected minified p(S, x) -> S.parse(x), got:\n{transformed}");
+        assert!(transformed.contains("S.safeParse(x)"), "expected minified sp(S, x) -> S.safeParse(x)");
+        assert!(transformed.contains("S.is(x)"), "expected minified chk(S, x) -> S.is(x)");
+        assert!(transformed.contains("__ak_vi_0.parse(x)"), "expected inline direct parse hoisted & rewritten");
+        assert!(transformed.contains("__ak_vi_1.parse(x)"), "expected inline ns v.parse hoisted & rewritten");
+
+        // Verify runtime behavior of the compiled output in QuickJS
+        let runnable = transformed
+            .replace("__export(v, { object: () => object, string: () => string, number: () => number, parse: () => p });", "")
+            .replace("export function ", "function ");
+        let out = eval_js_json(&format!(
+            r#"(() => {{
+                {runnable}
+                return {{
+                    ok: runParse({{ id: "a", count: 3 }}),
+                    safeBad: runSafe({{ id: 1, count: 3 }}).success,
+                    isOk: runIs({{ id: "a", count: 3 }}),
+                    isBad: runIs({{ id: "a", count: "bad" }}),
+                    inlDirect: runInlineDirect({{ title: "hi" }}),
+                    inlNs: runInlineNs({{ n: 42 }})
+                }};
+            }})()"#
+        ));
+        assert_eq!(out["ok"], serde_json::json!({ "id": "a", "count": 3 }));
+        assert_eq!(out["safeBad"], false);
+        assert_eq!(out["isOk"], true);
+        assert_eq!(out["isBad"], false);
+        assert_eq!(out["inlDirect"], serde_json::json!({ "title": "hi" }));
+        assert_eq!(out["inlNs"], serde_json::json!({ "n": 42 }));
+    }
+
+    #[test]
+    fn hono_openapi_validator_with_valibot_schema_compiles_aot() {
+        // Simulates bundled Hono + hono/validator + @hono/standard-validator + hono-openapi's 2-hop
+        // `validator("json" | "query", valibotSchema)` with NO SourceMap provenance.
+        let src = r#"
+function _standardSchema(s) {
+  s["~standard"] = { version: 1, vendor: "valibot", validate: (v) => s["~run"]({ value: v }, {}) };
+  return s;
+}
+function string() {
+  return _standardSchema({ kind: "schema", type: "string", async: false, "~run"(d) { d.typed = typeof d.value === "string"; if (!d.typed) d.issues = [{ message: "str" }]; return d; } });
+}
+function object(entries) {
+  return _standardSchema({ kind: "schema", type: "object", async: false, entries, "~run"(d) { return d; } });
+}
+function honoValidator(target, validationFunction) {
+  return async (c, next) => {
+    const res = await validationFunction({}, c);
+    if (res instanceof Response) return res;
+    c.req.addValidatedData(target, res);
+    await next();
+  };
+}
+function sValidator(target, schema, hook) {
+  return honoValidator(target, async (value) => schema["~standard"].validate(value));
+}
+function validator2(target, schema, hook) {
+  return Object.assign(sValidator(target, schema, hook), { meta: target });
+}
+const BodySchema = object({ name: string() });
+export const mw1 = validator2("json", BodySchema);
+export const mw2 = validator2("query", object({ q: string() }));
+"#;
+        let res = run_adapter(src);
+        assert_eq!(
+            res.compiled_sites, 2,
+            "expected both BodySchema and inline query schema in hono-openapi validator() to compile AOT, diagnostics: {:?}",
+            res.diagnostics
+        );
+        assert!(
+            res.diagnostics
+                .iter()
+                .all(|d| d.kind != DiagnosticKind::Fallback),
+            "expected zero fallbacks for hono-openapi validator(valibotSchema), got: {:?}",
+            res.diagnostics
+        );
         assert!(res.erased_packages.contains("valibot"));
     }
 }

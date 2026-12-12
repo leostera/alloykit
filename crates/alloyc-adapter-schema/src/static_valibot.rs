@@ -241,9 +241,6 @@ impl StaticValibotEnv {
             let sp = stmt.span();
             let text = &source[sp.start as usize..sp.end as usize];
             let is_valibot_pkg = provenance.is_some_and(|p| p.pkg_at(sp.start as usize) == "valibot");
-            let looks_valibot = is_valibot_pkg
-                || (text.contains("kind:") && text.contains("\"schema\"") && text.contains("~run"))
-                || (text.contains("ValiError") || text.contains("_getStandardProps"));
 
             // 1. Direct function declarations inside valibot package (or structurally recognized without provenance)
             let is_valibot_fn_body = is_valibot_pkg
@@ -267,7 +264,7 @@ impl StaticValibotEnv {
             }
 
             // 2. `__export(valibot_exports, { object: () => object, string: () => string, ... })`
-            if (looks_valibot || text.contains("strictObject") || text.contains("minLength"))
+            if (is_valibot_pkg || source.contains("~run"))
                 && let Statement::ExpressionStatement(es) = stmt
                 && let Expression::CallExpression(call) = unwrap_parens(&es.expression)
                 && call.arguments.len() == 2
@@ -279,23 +276,34 @@ impl StaticValibotEnv {
                     call.arguments[1].as_expression().map(unwrap_parens),
                 )
             {
-                let mut has_strict_or_pipe = false;
-                let mut has_object = false;
-                let mut has_safe_parse = false;
+                let mut matched_valibot_exports = 0usize;
                 for p in &obj.properties {
                     if let ObjectPropertyKind::ObjectProperty(op) = p
                         && let Some(k) = prop_key_name(&op.key)
                     {
-                        if k == "strictObject" || k == "pipe" || k == "minLength" {
-                            has_strict_or_pipe = true;
-                        } else if k == "object" {
-                            has_object = true;
-                        } else if k == "safeParse" || k == "parse" {
-                            has_safe_parse = true;
+                        let getter_known = extract_getter_ident(&op.value)
+                            .is_some_and(|fn_name| direct_fns.contains_key(&fn_name));
+                        if getter_known
+                            || matches!(
+                                k.as_str(),
+                                "strictObject"
+                                    | "looseObject"
+                                    | "objectWithRest"
+                                    | "safeParse"
+                                    | "parse"
+                                    | "minLength"
+                                    | "exactOptional"
+                                    | "picklist"
+                                    | "variant"
+                                    | "fallback"
+                                    | "nullish"
+                            )
+                        {
+                            matched_valibot_exports += 1;
                         }
                     }
                 }
-                if has_object && (has_strict_or_pipe || has_safe_parse) && (is_valibot_pkg || source.contains("~run")) {
+                if matched_valibot_exports >= 2 {
                     namespaces.insert(ns_id.name.as_str().to_string());
                     for p in &obj.properties {
                         if let ObjectPropertyKind::ObjectProperty(op) = p
