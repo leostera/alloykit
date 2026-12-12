@@ -12,6 +12,7 @@ use alloyc_adapter_schema::SchemaAdapter;
 use alloyc_adapter_solid::SolidAdapter;
 use alloyc_adapter_svelte::SvelteAdapter;
 use alloyc_adapter_trpc::TrpcAdapter;
+use alloyc_adapter_vue::VueAdapter;
 use alloyc_adapter_xstate::XStateAdapter;
 use alloyc_air::target::{resolve_target_profile, GENERIC_ES_ANY};
 use alloyc_opt::{compile_bundle, CompileOptions};
@@ -180,9 +181,10 @@ fn run_single_file(cli: &Cli, input_path: &Path, out_path: Option<&Path>) -> Res
     let solid = SolidAdapter;
     let svelte = SvelteAdapter;
     let angular = AngularAdapter;
+    let vue = VueAdapter;
     let adapters: Vec<&dyn BundleAdapter> = vec![
         &schema, &hono, &nextjs, &trpc, &drizzle, &xstate, &effect, &react, &solid, &svelte,
-        &angular,
+        &angular, &vue,
     ];
     let file_str = input_path.to_string_lossy();
 

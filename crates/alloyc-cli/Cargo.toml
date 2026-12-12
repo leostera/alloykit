@@ -21,6 +21,7 @@ alloyc-adapter-schema = { path = "../alloyc-adapter-schema" }
 alloyc-adapter-solid = { path = "../alloyc-adapter-solid" }
 alloyc-adapter-svelte = { path = "../alloyc-adapter-svelte" }
 alloyc-adapter-trpc = { path = "../alloyc-adapter-trpc" }
+alloyc-adapter-vue = { path = "../alloyc-adapter-vue" }
 alloyc-adapter-xstate = { path = "../alloyc-adapter-xstate" }
 alloyc-air = { path = "../alloyc-air" }
 alloyc-mir = { path = "../alloyc-mir" }

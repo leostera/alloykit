@@ -1,0 +1,25 @@
+[package]
+name = "alloyc-adapter-vue"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Post-bundle Vue 3 AOT adapter for alloyc: static VNode hoisting, createStaticVNode fusion, normalizeClass/normalizeStyle partial evaluation, and SSR AOT compilation."
+
+[dependencies]
+alloyc-adapter = { path = "../alloyc-adapter" }
+alloyc-air = { path = "../alloyc-air" }
+alloyc-mir = { path = "../alloyc-mir" }
+oxc_ast = "0.162"
+oxc_ast_visit = "0.162"
+oxc_span = "0.162"
+oxc_syntax = "0.162"
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+alloyc-opt = { path = "../alloyc-opt" }
+oxc_allocator = "0.162"
+oxc_parser = "0.162"
+oxc_sourcemap = "11.0"

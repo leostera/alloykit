@@ -16,6 +16,7 @@ members = [
     "crates/alloyc-adapter-schema",
     "crates/alloyc-adapter-effect",
     "crates/alloyc-adapter-trpc",
+    "crates/alloyc-adapter-vue",
     "crates/alloyc-adapter-xstate",
     "crates/alloyc-adapter-react",
     "crates/alloyc-adapter-solid",
