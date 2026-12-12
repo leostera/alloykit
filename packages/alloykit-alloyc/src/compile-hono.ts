@@ -7,7 +7,7 @@
  */
 
 import ts from "typescript";
-import { GENERIC_ES_ANY, pickSafePrefix, type TargetProfile, type TextEdit } from "@alloykit/core";
+import { GENERIC_ES_ANY, isValueIdentifierReference, pickSafePrefix, type TargetProfile, type TextEdit } from "@alloykit/core";
 import {
   analyzeHonoModule,
   emitHonoFetch,
@@ -173,12 +173,72 @@ export function compileBundledHono(
     if (!insidePrior) accepted.push(app);
   }
 
+  // Detect sub-routers that are ONLY mounted into a compiled parent app via `parent.route(...)`
+  // with zero other value references anywhere in `sf`. Skipping standalone `_makeApp(...)`
+  // emission avoids duplicate dead route tables & double-executing sub-router factories!
+  const parentRegSpans: Array<{ readonly start: number; readonly end: number; readonly appId: string }> = [];
+  for (const app of accepted) {
+    for (const rs of app.registrationStmts) {
+      parentRegSpans.push({ start: rs.getStart(sf), end: rs.getEnd(), appId: app.id });
+    }
+  }
+  const subAppCandidates = new Map<string, typeof accepted[number]>();
+  for (const app of accepted) {
+    if (app.isSubAppOnly && app.isTopLevel) {
+      subAppCandidates.set(app.ir.varName, app);
+    }
+  }
+  const externalRefSubApps = new Set<string>();
+  if (subAppCandidates.size > 0) {
+    const scanRefs = (n: ts.Node): void => {
+      if (ts.isTypeNode(n)) return;
+      if (ts.isIdentifier(n) && subAppCandidates.has(n.text) && isValueIdentifierReference(n)) {
+        const name = n.text;
+        const app = subAppCandidates.get(name)!;
+        const pos = n.getStart(sf);
+        const insideOwnDecl = pos >= app.declStmt.getStart(sf) && pos <= app.declStmt.getEnd();
+        const insideCompiledReg = parentRegSpans.some((r) => pos >= r.start && pos <= r.end);
+        if (!insideOwnDecl && !insideCompiledReg) {
+          externalRefSubApps.add(name);
+        }
+        return;
+      }
+      if (ts.isExportDeclaration(n) && n.exportClause && ts.isNamedExports(n.exportClause)) {
+        for (const el of n.exportClause.elements) {
+          const orig = (el.propertyName ?? el.name).text;
+          if (subAppCandidates.has(orig)) externalRefSubApps.add(orig);
+        }
+        return;
+      }
+      ts.forEachChild(n, scanRefs);
+    };
+    scanRefs(sf);
+  }
+
   const edits: TextEdit[] = [];
   const allUsedRuntime = new Set<keyof HonoRuntimeRefs>();
   const helperDecls: string[] = [];
   let compiledApps = 0;
 
   for (const app of accepted) {
+    if (app.isSubAppOnly && app.isTopLevel && !externalRefSubApps.has(app.ir.varName)) {
+      // Sub-router was fully inlined into its compiled parent app and has zero other uses:
+      // erase its initializer and registration statements directly (no dead duplicate `_makeApp`).
+      edits.push({
+        start: app.declInit.getStart(sf),
+        end: app.declInit.getEnd(),
+        replacement: "void 0",
+      });
+      for (const regStmt of app.registrationStmts) {
+        edits.push({
+          start: regStmt.getFullStart(),
+          end: regStmt.getEnd(),
+          replacement: "",
+        });
+      }
+      continue;
+    }
+
     const fnName = `${prefix}_fetch_${app.id}`;
     const emitted = emitHonoFetch(app.ir, fnName, rtMap, target);
     for (const r of app.usedRuntime) allUsedRuntime.add(r);
@@ -213,12 +273,13 @@ export function compileBundledHono(
         replacement: `(() => {\n${initPrefix}${emitted.fetchFnDecl}\nreturn ${rtMap.makeApp}(${fnName});\n})()`,
       });
     } else if (app.isTopLevel) {
-      // Emit the compiled fetch function right inside `app.declInit` (as an IIFE or inline fn)
-      // so its source map provenance points directly to the user's `const app = new Hono()` site!
+      // Emit the compiled fetch function right inside `app.declInit` (as a PURE IIFE)
+      // so its source map provenance points directly to the user's `const app = new Hono()` site
+      // and unused compiled apps tree-shake cleanly!
       edits.push({
         start: app.declInit.getStart(sf),
         end: app.declInit.getEnd(),
-        replacement: `(() => {\n${emitted.fetchFnDecl}\nreturn ${rtMap.makeApp}(${fnName});\n})()`,
+        replacement: `/*#__PURE__*/ (() => {\n${emitted.fetchFnDecl}\nreturn ${rtMap.makeApp}(${fnName});\n})()`,
       });
     } else {
       edits.push({

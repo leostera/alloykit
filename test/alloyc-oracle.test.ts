@@ -506,4 +506,117 @@ export default {
     expect(jOk.ok).toBe(true);
     expect(jOk.h.length).toBe(8);
   });
+
+  test("Multi-file Hono app.route() sub-routers + barrel-exported Zod schemas strip BOTH hono & zod 100% with zero duplicate sub-router code", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "alloyc-multifile-"));
+    tempDirs.push(dir);
+    await writeFile(
+      join(dir, "schemas.ts"),
+      `
+      import { z } from "zod";
+      export const CreateUserSchema = z.object({ name: z.string().min(1), email: z.string().email() });
+      export const CreateRepoSchema = z.object({ name: z.string().min(1), isPrivate: z.boolean().default(false) });
+      `,
+    );
+    await writeFile(join(dir, "barrel.ts"), `export { CreateUserSchema, CreateRepoSchema } from "./schemas";`);
+    await writeFile(
+      join(dir, "users.ts"),
+      `
+      import { Hono } from "hono";
+      import { CreateUserSchema } from "./barrel";
+      export const usersRouter = new Hono();
+      usersRouter.post("/", async (c) => {
+        const raw = await c.req.json();
+        const parsed = CreateUserSchema.safeParse(raw);
+        if (!parsed.success) return c.json({ error: "bad_user" }, 400);
+        return c.json({ ok: true, user: parsed.data }, 201);
+      });
+      `,
+    );
+    await writeFile(
+      join(dir, "repos.ts"),
+      `
+      import { Hono } from "hono";
+      import { CreateRepoSchema } from "./barrel";
+      export const reposRouter = new Hono();
+      reposRouter.post("/", async (c) => {
+        const raw = await c.req.json();
+        const parsed = CreateRepoSchema.safeParse(raw);
+        if (!parsed.success) return c.json({ error: "bad_repo" }, 400);
+        return c.json({ ok: true, repo: parsed.data }, 201);
+      });
+      `,
+    );
+    await writeFile(
+      join(dir, "index.ts"),
+      `
+      import { Hono } from "hono";
+      import { usersRouter } from "./users";
+      import { reposRouter } from "./repos";
+      const app = new Hono();
+      app.get("/health", (c) => c.json({ ok: true }));
+      app.route("/api/users", usersRouter);
+      app.route("/api/repos", reposRouter);
+      export default { fetch: app.fetch };
+      `,
+    );
+
+    for (const minify of [false, true]) {
+      const bundlePath = join(dir, `multi-${minify}.mjs`);
+      await esbuild.build({
+        entryPoints: [join(dir, "index.ts")],
+        bundle: true,
+        format: "esm",
+        platform: "neutral",
+        mainFields: ["module", "main"],
+        target: "es2022",
+        minify,
+        sourcemap: true,
+        outfile: bundlePath,
+        nodePaths: [resolve(REPO_ROOT, "node_modules")],
+      });
+      const bundleCode = await readFile(bundlePath, "utf8");
+      const bundleMap = await readFile(`${bundlePath}.map`, "utf8");
+
+      const res = await compileBundle(bundleCode, {
+        filePath: bundlePath,
+        sourceMap: bundleMap,
+        target: "cloudflare-workerd-v8",
+        minify: true,
+      });
+
+      // Mounted-only sub-routers are fully inlined into `app` (honoAppsCompiled === 1, NOT 3!)
+      expect(res.stats.honoAppsCompiled).toBe(1);
+      expect(res.stats.schemasCompiled).toBe(2);
+      expect(res.stats.erasedPackages).toContain("hono");
+      expect(res.stats.erasedPackages).toContain("zod");
+      expect(res.code).not.toContain("SmartRouter");
+      expect(res.code).not.toContain("ZodObject");
+      expect(res.stats.outputBytes).toBeLessThan(8_000);
+
+      const optPath = join(dir, `multi-${minify}.opt.mjs`);
+      await writeFile(optPath, res.code);
+      const [natMod, optMod] = (await Promise.all([
+        import(pathToFileURL(bundlePath).href + "?t=" + Date.now()),
+        import(pathToFileURL(optPath).href + "?t=" + Date.now()),
+      ])) as Array<{ default: { fetch: (r: Request) => Promise<Response> | Response } }>;
+      for (const [method, path, body] of [
+        ["GET", "/health", undefined],
+        ["POST", "/api/users", { name: "Ada", email: "ada@example.com" }],
+        ["POST", "/api/users", { name: "", email: "nope" }],
+        ["POST", "/api/repos", { name: "alloykit" }],
+        ["POST", "/api/repos", { name: "" }],
+      ] as const) {
+        const mk = () =>
+          new Request(`http://localhost${path}`, {
+            method,
+            ...(body ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}),
+          });
+        const nr = await natMod!.default.fetch(mk());
+        const or = await optMod!.default.fetch(mk());
+        expect(or.status).toBe(nr.status);
+        expect(await or.text()).toBe(await nr.text());
+      }
+    }
+  });
 });
