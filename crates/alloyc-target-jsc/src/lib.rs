@@ -3,20 +3,25 @@ pub mod compat;
 pub mod dispatch;
 pub mod osr;
 
-use alloyc_air::{JsonResponseSpec, StringDispatchTable, TargetProfile, APPLE_WEBKIT_JSC};
-use alloyc_codegen_js::TargetCodegen;
+use alloyc_air::{
+    ArrayHoleCheckSpec, BufferReclaimSpec, JsonResponseSpec, ObjectEntriesLoopSpec,
+    PreAwaitDropSpec, StreamTransformSpec, StringDispatchTable, TargetProfile, UrlParseCheckSpec,
+    UrlPathnameSpec, WebCryptoDigestSpec, APPLE_WEBKIT_JSC,
+};
+use alloyc_codegen_js::{
+    emit_array_hole_check_for_profile, emit_buffer_reclaim_for_profile,
+    emit_object_entries_loop_for_profile, emit_pre_await_drop_for_profile,
+    emit_stream_transform_for_profile, emit_url_pathname_for_profile,
+    emit_web_crypto_digest_for_profile, EmittedDispatch, TargetCodegen,
+};
 
 pub use allocation::{
-    emit_array_collect, emit_array_hole_check, emit_fixed_shape_object, emit_object_entries_loop,
-    fits_inline_storage, ArrayCollectLength, ArrayCollectSpec, ArrayHoleCheckSpec,
-    ObjectEntriesLoopSpec, ObjectFieldSpec, JSC_CONTIGUOUS_ARRAY_LIMIT,
-    JSC_INLINE_PROPERTY_CAPACITY,
+    emit_array_collect, emit_fixed_shape_object, fits_inline_storage, ArrayCollectLength,
+    ArrayCollectSpec, ObjectFieldSpec, JSC_CONTIGUOUS_ARRAY_LIMIT, JSC_INLINE_PROPERTY_CAPACITY,
 };
-pub use compat::{
-    emit_buffer_reclaim, emit_json_response, emit_url_can_parse, BufferReclaimSpec, WebKitCompat,
-};
+pub use compat::{emit_json_response, emit_url_can_parse, WebKitCompat};
 pub use dispatch::{
-    emit_split_string_dispatch, JscTuning, SplitStringDispatch, DEFAULT_MAP_DISPATCH_THRESHOLD,
+    emit_hoisted_string_dispatch, JscTuning, DEFAULT_MAP_DISPATCH_THRESHOLD,
     DEFAULT_STRING_SWITCH_MIN_ARMS,
 };
 pub use osr::{
@@ -25,6 +30,15 @@ pub use osr::{
 };
 
 /// Apple WebKit / JavaScriptCore (`apple-webkit-jsc`) target lowering backend.
+///
+/// Implements the unified `TargetCodegen` contract with JSC-specific lowerings:
+/// - 3-tier string dispatch (`if/else if` -> `op_switch_string` -> hoisted `Map` +
+///   `!== undefined`-narrowed `SpecInt32Only` dense integer `switch`)
+/// - WebKit/Safari compatibility tiers (`Safari15Plus` feature guards vs `Safari17_4Plus`
+///   native `Response.json`, ungated `ArrayBuffer.prototype.transfer`, and `URL.canParse`)
+/// - JSC Butterfly/Structure primitives (inline-slot fixed-shape literals, pre-sized
+///   `new Array(n)` collects, `(i in arr)` hole checks, `for-in` entries loops, no `delete`)
+/// - No-op pre-`await` local drops (`pre_await_drop == false`)
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct JscTarget {
     pub compat: WebKitCompat,
@@ -40,7 +54,7 @@ impl JscTarget {
                 string_switch_min_arms: DEFAULT_STRING_SWITCH_MIN_ARMS,
                 map_dispatch_threshold: DEFAULT_MAP_DISPATCH_THRESHOLD,
                 contiguous_array_limit: JSC_CONTIGUOUS_ARRAY_LIMIT,
-                inline_bytecode_budget: 700,
+                inline_bytecode_budget: APPLE_WEBKIT_JSC.inline_bytecode_budget,
             },
         }
     }
@@ -54,7 +68,7 @@ impl JscTarget {
                 string_switch_min_arms: DEFAULT_STRING_SWITCH_MIN_ARMS,
                 map_dispatch_threshold: DEFAULT_MAP_DISPATCH_THRESHOLD,
                 contiguous_array_limit: JSC_CONTIGUOUS_ARRAY_LIMIT,
-                inline_bytecode_budget: 700,
+                inline_bytecode_budget: APPLE_WEBKIT_JSC.inline_bytecode_budget,
             },
         }
     }
@@ -64,51 +78,67 @@ impl JscTarget {
         Self { compat, tuning }
     }
 
-    /// Emit a split string dispatch so callers can hoist the `Map` declaration outside hot functions.
-    pub fn emit_split_string_dispatch(
-        &self,
-        table: &StringDispatchTable,
-        table_var: &str,
-    ) -> SplitStringDispatch {
-        emit_split_string_dispatch(table, table_var, self.tuning)
-    }
-
-    /// Emit a Butterfly-friendly fixed-length array collection loop.
+    /// Emit a Butterfly-friendly fixed-length array collection loop capped at `contiguous_array_limit`.
     pub fn emit_array_collect(&self, spec: &ArrayCollectSpec<'_>) -> String {
         emit_array_collect(spec, self.tuning.contiguous_array_limit)
-    }
-
-    /// Emit an `ArrayBuffer.prototype.transfer(0)` reclamation statement gated by `self.compat`.
-    pub fn emit_buffer_reclaim(&self, spec: &BufferReclaimSpec<'_>) -> String {
-        emit_buffer_reclaim(spec, self.compat)
-    }
-
-    /// Emit a URL validity check expression safe for `self.compat`.
-    pub fn emit_url_can_parse(&self, url_js: &str) -> String {
-        emit_url_can_parse(url_js, self.compat)
-    }
-
-    /// Pre-await variable drops are a no-op on JSC (`pre_await_drop == false`).
-    pub const fn emit_pre_await_drop(&self, _var_js: &str) -> &'static str {
-        ""
     }
 }
 
 impl TargetCodegen for JscTarget {
     fn profile(&self) -> TargetProfile {
-        TargetProfile {
-            string_dispatch_threshold: self.tuning.map_dispatch_threshold,
-            use_fast_json_response: self.compat.supports_response_json(),
-            ..APPLE_WEBKIT_JSC
-        }
+        let mut profile = APPLE_WEBKIT_JSC;
+        profile.string_dispatch_threshold = self.tuning.map_dispatch_threshold;
+        profile.inline_bytecode_budget = self.tuning.inline_bytecode_budget;
+        profile.use_fast_json_response = self.compat.supports_response_json();
+        profile.omit_transfer_feature_check = self.compat.supports_array_buffer_transfer();
+        profile
     }
 
     fn emit_json_response(&self, spec: &JsonResponseSpec) -> String {
         emit_json_response(spec, self.compat)
     }
 
-    fn emit_string_dispatch(&self, table: &StringDispatchTable, table_var: &str) -> String {
-        self.emit_split_string_dispatch(table, table_var)
-            .into_inline_statement()
+    fn emit_hoisted_string_dispatch(
+        &self,
+        table: &StringDispatchTable,
+        table_var: &str,
+    ) -> EmittedDispatch {
+        emit_hoisted_string_dispatch(table, table_var, self.tuning)
+    }
+
+    fn emit_buffer_reclaim(&self, spec: &BufferReclaimSpec) -> Option<String> {
+        emit_buffer_reclaim_for_profile(spec, &self.profile())
+    }
+
+    fn emit_pre_await_drop(&self, spec: &PreAwaitDropSpec) -> Option<String> {
+        emit_pre_await_drop_for_profile(spec, &self.profile())
+    }
+
+    fn emit_url_can_parse(&self, spec: &UrlParseCheckSpec) -> String {
+        emit_url_can_parse(spec, self.compat)
+    }
+
+    fn emit_url_pathname(&self, spec: &UrlPathnameSpec) -> String {
+        emit_url_pathname_for_profile(spec, &self.profile())
+    }
+
+    fn emit_web_crypto_digest(&self, spec: &WebCryptoDigestSpec) -> String {
+        emit_web_crypto_digest_for_profile(spec)
+    }
+
+    fn emit_web_crypto_uuid(&self) -> String {
+        "crypto.randomUUID()".to_string()
+    }
+
+    fn emit_stream_transform(&self, spec: &StreamTransformSpec) -> String {
+        emit_stream_transform_for_profile(spec)
+    }
+
+    fn emit_array_hole_check(&self, spec: &ArrayHoleCheckSpec) -> String {
+        emit_array_hole_check_for_profile(spec, &self.profile())
+    }
+
+    fn emit_object_entries_loop(&self, spec: &ObjectEntriesLoopSpec) -> String {
+        emit_object_entries_loop_for_profile(spec, &self.profile())
     }
 }
