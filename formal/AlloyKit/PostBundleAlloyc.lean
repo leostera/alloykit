@@ -581,6 +581,26 @@ theorem tdz_guard_unrecorded_shift_corrupts_sourcemap :
     composeLineWithTdzShift 10 1 false ≠ 10 := by
   decide
 
+/-- Audit #11b R11-8: Drizzle `insert({ id: maybeUndef })` with `$defaultFn` must invoke default lazily. -/
+def drizzleInsertWithDefaultFn (val : Option Nat) (defaultVal : Nat) (honorDefault : Bool) : Option Nat :=
+  match val with
+  | some v => some v
+  | none   => if honorDefault then some defaultVal else none
+
+theorem drizzle_default_fn_ignored_on_runtime_undef_diverges :
+    drizzleInsertWithDefaultFn none 1 false ≠ drizzleInsertWithDefaultFn none 1 true := by
+  decide
+
+/-- Audit #11b R11-10: Drizzle `update().set({ bio: undefined })` must preserve existing column value, not overwrite with NULL. -/
+def drizzleUpdateSet (existing : Option String) (patch : Option String) (skipUndef : Bool) : Option String :=
+  match patch with
+  | some v => some v
+  | none   => if skipUndef then existing else none
+
+theorem drizzle_update_undef_overwrites_with_null_diverges :
+    drizzleUpdateSet (some "orig-bio") none false ≠ drizzleUpdateSet (some "orig-bio") none true := by
+  decide
+
 /-- Non-vacuity witness for Audit #11: wrapped `optional().nullable()` is detected. -/
 example : isOptionalThroughWrappers (.nullable (.opt .prim)) = true := rfl
 

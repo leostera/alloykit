@@ -12,6 +12,8 @@ const GUARD_SAFE_INT: Bool;
 const GUARD_TRPC_TRY_QP: Bool;
 const GUARD_TRPC_CALLER_ERR: Bool;
 const GUARD_TDZ_SMAP_CHAIN: Bool;
+const GUARD_DRIZZLE_DEFAULT_FN: Bool;
+const GUARD_DRIZZLE_UPDATE_UNDEF: Bool;
 
 type Scenario =
     | ObjProtoNoOpt
@@ -20,6 +22,8 @@ type Scenario =
     | TrpcMalformedBatchQp
     | TrpcCallerRawError
     | MinifyTdzSourceMap
+    | DrizzleRuntimeUndefDefaultFn
+    | DrizzleUpdateUndefKey
 
 type Pc = | Init | Run | Done
 
@@ -60,9 +64,15 @@ impl State {
             } else if self.scenario == TrpcCallerRawError {
                 let o = if GUARD_TRPC_CALLER_ERR { 40 } else { 41 };
                 State { ..self, pc: Done, nat_out: 40, opt_out: o }
-            } else {
+            } else if self.scenario == MinifyTdzSourceMap {
                 let o = if GUARD_TDZ_SMAP_CHAIN { 50 } else { 51 };
                 State { ..self, pc: Done, nat_out: 50, opt_out: o }
+            } else if self.scenario == DrizzleRuntimeUndefDefaultFn {
+                let o = if GUARD_DRIZZLE_DEFAULT_FN { 52 } else { 53 };
+                State { ..self, pc: Done, nat_out: 52, opt_out: o }
+            } else {
+                let o = if GUARD_DRIZZLE_UPDATE_UNDEF { 54 } else { 55 };
+                State { ..self, pc: Done, nat_out: 54, opt_out: o }
             }
         }
     }
@@ -83,6 +93,8 @@ model sound_audit11 {
     const GUARD_TRPC_TRY_QP = true;
     const GUARD_TRPC_CALLER_ERR = true;
     const GUARD_TDZ_SMAP_CHAIN = true;
+    const GUARD_DRIZZLE_DEFAULT_FN = true;
+    const GUARD_DRIZZLE_UPDATE_UNDEF = true;
     init = State::init;
     next = State::step;
     terminal = State::is_done;
@@ -96,6 +108,8 @@ model buggy_r11_1_obj_proto_pollution {
     const GUARD_TRPC_TRY_QP = true;
     const GUARD_TRPC_CALLER_ERR = true;
     const GUARD_TDZ_SMAP_CHAIN = true;
+    const GUARD_DRIZZLE_DEFAULT_FN = true;
+    const GUARD_DRIZZLE_UPDATE_UNDEF = true;
     init = State::init;
     next = State::step;
     terminal = State::is_done;
@@ -110,6 +124,8 @@ model buggy_r11_2_str_min_then_trim {
     const GUARD_TRPC_TRY_QP = true;
     const GUARD_TRPC_CALLER_ERR = true;
     const GUARD_TDZ_SMAP_CHAIN = true;
+    const GUARD_DRIZZLE_DEFAULT_FN = true;
+    const GUARD_DRIZZLE_UPDATE_UNDEF = true;
     init = State::init;
     next = State::step;
     terminal = State::is_done;
@@ -124,6 +140,8 @@ model buggy_r11_3_num_int_unbounded {
     const GUARD_TRPC_TRY_QP = true;
     const GUARD_TRPC_CALLER_ERR = true;
     const GUARD_TDZ_SMAP_CHAIN = true;
+    const GUARD_DRIZZLE_DEFAULT_FN = true;
+    const GUARD_DRIZZLE_UPDATE_UNDEF = true;
     init = State::init;
     next = State::step;
     terminal = State::is_done;
@@ -138,6 +156,8 @@ model buggy_r11_5_trpc_raw_qp_uri_err {
     const GUARD_TRPC_TRY_QP = false;
     const GUARD_TRPC_CALLER_ERR = true;
     const GUARD_TDZ_SMAP_CHAIN = true;
+    const GUARD_DRIZZLE_DEFAULT_FN = true;
+    const GUARD_DRIZZLE_UPDATE_UNDEF = true;
     init = State::init;
     next = State::step;
     terminal = State::is_done;
@@ -152,6 +172,8 @@ model buggy_r11_6_trpc_caller_raw_err {
     const GUARD_TRPC_TRY_QP = true;
     const GUARD_TRPC_CALLER_ERR = false;
     const GUARD_TDZ_SMAP_CHAIN = true;
+    const GUARD_DRIZZLE_DEFAULT_FN = true;
+    const GUARD_DRIZZLE_UPDATE_UNDEF = true;
     init = State::init;
     next = State::step;
     terminal = State::is_done;
@@ -166,6 +188,40 @@ model buggy_r11_7_tdz_sourcemap_shift {
     const GUARD_TRPC_TRY_QP = true;
     const GUARD_TRPC_CALLER_ERR = true;
     const GUARD_TDZ_SMAP_CHAIN = false;
+    const GUARD_DRIZZLE_DEFAULT_FN = true;
+    const GUARD_DRIZZLE_UPDATE_UNDEF = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_r11_8_drizzle_default_fn_null {
+    const GUARD_OBJ_PROTO = true;
+    const GUARD_STR_ORDER = true;
+    const GUARD_SAFE_INT = true;
+    const GUARD_TRPC_TRY_QP = true;
+    const GUARD_TRPC_CALLER_ERR = true;
+    const GUARD_TDZ_SMAP_CHAIN = true;
+    const GUARD_DRIZZLE_DEFAULT_FN = false;
+    const GUARD_DRIZZLE_UPDATE_UNDEF = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_r11_10_drizzle_update_undef_null {
+    const GUARD_OBJ_PROTO = true;
+    const GUARD_STR_ORDER = true;
+    const GUARD_SAFE_INT = true;
+    const GUARD_TRPC_TRY_QP = true;
+    const GUARD_TRPC_CALLER_ERR = true;
+    const GUARD_TDZ_SMAP_CHAIN = true;
+    const GUARD_DRIZZLE_DEFAULT_FN = true;
+    const GUARD_DRIZZLE_UPDATE_UNDEF = false;
     init = State::init;
     next = State::step;
     terminal = State::is_done;
