@@ -3,7 +3,7 @@
  */
 
 import ts from "typescript";
-import { applyTextEdits, pruneDeadCode, type TextEdit } from "@alloykit/core";
+import { applyTextEdits, pruneDeadCode, resolveTargetProfile, type AlloyKitTargetInput, type TextEdit } from "@alloykit/core";
 import { analyzeHonoModule, collectHonoImports, HONO_VALIDATOR_MODULES, isHonoModuleSpecifier } from "./analyze.js";
 import { emitHonoFetch, type HonoRuntimeRefs } from "./codegen.js";
 import { AlloyHonoUnsupportedError } from "./ir.js";
@@ -12,6 +12,7 @@ export interface HonoTransformOptions {
   readonly runtimeModule?: string;
   readonly isHonoModule?: (specifier: string) => boolean;
   readonly onUnsupported?: "fallback" | "warn" | "error";
+  readonly target?: AlloyKitTargetInput;
   readonly onDiagnostic?: (diag: {
     readonly filePath: string;
     readonly kind: "compiled" | "fallback";
@@ -106,7 +107,7 @@ export function transformHonoSource(
 
   for (const app of accepted) {
     const fnName = `__ak_hono_fetch_${app.id}`;
-    const emitted = emitHonoFetch(app.ir, fnName, RUNTIME_REF_MAP);
+    const emitted = emitHonoFetch(app.ir, fnName, RUNTIME_REF_MAP, resolveTargetProfile(options.target));
 
     for (const r of app.usedRuntime) allUsedRuntime.add(r);
     for (const r of emitted.usedRuntime) allUsedRuntime.add(r);

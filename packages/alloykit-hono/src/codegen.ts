@@ -4,6 +4,7 @@
  * Zero dependency on TypeScript, Hono, or any bundler.
  */
 
+import { GENERIC_ES_ANY, type TargetProfile } from "@alloykit/core";
 import type { CompiledHandlerIR, HonoAppIR, HttpMethod, ParsedPath, RouteEntryIR } from "./ir.js";
 
 export interface HonoRuntimeRefs {
@@ -192,6 +193,7 @@ export function emitHonoFetch(
   app: HonoAppIR,
   fnName: string,
   rt: HonoRuntimeRefs,
+  target: TargetProfile = GENERIC_ES_ANY,
 ): EmitHonoResult {
   const used = new Set<keyof HonoRuntimeRefs>(["path", "makeApp", "head"]);
   const middlewares = app.entries.filter((e) => e.kind === "middleware");
@@ -214,6 +216,47 @@ export function emitHonoFetch(
     factoryVars.push({ varName: v, exprSrc: src, stmtIdx });
     return v;
   };
+  let tblIdx = 0;
+  // #4: Target-driven O(1) string dispatch: Map.get + dense switch(id) on V8/workerd/generic,
+  // Object.create(null) + dense switch(id) on JSC/SpiderMonkey, plain switch(str) below threshold!
+  const emitStaticDispatch = (
+    keys: ReadonlyArray<string>,
+    emitCase: (idx: number, caseIndent: string) => string[],
+    baseIndent: string,
+    guardPrefix = "",
+  ): string[] => {
+    const out: string[] = [];
+    if (keys.length >= target.stringDispatchThreshold) {
+      const tblVar = `${fnName}_rt${tblIdx++}`;
+      if (target.stringDispatchMode === "map-int-switch") {
+        const pairs = keys.map((k, idx) => `[${JSON.stringify(k)}, ${idx}]`).join(", ");
+        factoryVars.push({ varName: tblVar, exprSrc: `new Map([${pairs}])`, stmtIdx: -1 });
+        out.push(`${baseIndent}${guardPrefix}switch (${tblVar}.get(__ak_path)) {`);
+      } else {
+        const props = keys
+          .map((k, idx) => `${k === "__proto__" ? '["__proto__"]' : JSON.stringify(k)}: ${idx}`)
+          .join(", ");
+        factoryVars.push({ varName: tblVar, exprSrc: `Object.assign(Object.create(null), { ${props} })`, stmtIdx: -1 });
+        out.push(`${baseIndent}${guardPrefix}switch (${tblVar}[__ak_path]) {`);
+      }
+      for (let idx = 0; idx < keys.length; idx++) {
+        out.push(`${baseIndent}  case ${idx}: {`);
+        out.push(...emitCase(idx, `${baseIndent}    `));
+        out.push(`${baseIndent}  }`);
+      }
+      out.push(`${baseIndent}}`);
+      return out;
+    }
+    out.push(`${baseIndent}${guardPrefix}switch (__ak_path) {`);
+    for (let idx = 0; idx < keys.length; idx++) {
+      out.push(`${baseIndent}  case ${JSON.stringify(keys[idx]!)}: {`);
+      out.push(...emitCase(idx, `${baseIndent}    `));
+      out.push(`${baseIndent}  }`);
+    }
+    out.push(`${baseIndent}}`);
+    return out;
+  };
+
   const hoistedOnError = app.onErrorHandler ? hoistFn(app.onErrorHandler.rawFnSource, app.onErrorHandler.stmtIdx ?? -1) : undefined;
   const hoistedNotFound = app.notFoundHandler ? hoistFn(app.notFoundHandler.rawFnSource, app.notFoundHandler.stmtIdx ?? -1) : undefined;
 
@@ -274,13 +317,15 @@ ${nf.scalarBodyJs}
             j++;
           }
           if (batch.length >= 2) {
-            lines.push(`${baseIndent}switch (__ak_path) {`);
-            for (const br of batch) {
-              lines.push(`${baseIndent}  case ${JSON.stringify(br.path.raw)}: {`);
-              lines.push(emitSingleHandlerReturn(br.handlers[0]!, new Map(), canBeHead, rt, used, errorCall, notFoundCall, nfArg, `${baseIndent}    `));
-              lines.push(`${baseIndent}  }`);
-            }
-            lines.push(`${baseIndent}}`);
+            lines.push(
+              ...emitStaticDispatch(
+                batch.map((br) => br.path.raw),
+                (idx, ci) => [
+                  emitSingleHandlerReturn(batch[idx]!.handlers[0]!, new Map(), canBeHead, rt, used, errorCall, notFoundCall, nfArg, ci),
+                ],
+                baseIndent,
+              ),
+            );
             i = j;
             continue;
           }
@@ -351,13 +396,15 @@ ${nf.scalarBodyJs}
           if (batch.length >= 2) {
             const mCond = method === "GET" ? `__ak_method === "GET" || __ak_isHead` : `__ak_method === ${JSON.stringify(method)}`;
             lines.push(`    if (${mCond}) {`);
-            lines.push(`      switch (__ak_path) {`);
-            for (const br of batch) {
-              lines.push(`        case ${JSON.stringify(br.path.raw)}: {`);
-              lines.push(emitSingleHandlerReturn(br.handlers[0]!, new Map(), method === "GET", rt, used, errorCall, notFoundCall, nfArg, "          "));
-              lines.push(`        }`);
-            }
-            lines.push(`      }`);
+            lines.push(
+              ...emitStaticDispatch(
+                batch.map((br) => br.path.raw),
+                (idx, ci) => [
+                  emitSingleHandlerReturn(batch[idx]!.handlers[0]!, new Map(), method === "GET", rt, used, errorCall, notFoundCall, nfArg, ci),
+                ],
+                "      ",
+              ),
+            );
             lines.push(`    }`);
             i = j;
             continue;
@@ -461,13 +508,19 @@ ${nf.scalarBodyJs}
       }
       if (byPathRaw.size >= 2) {
         const mCond = method === "GET" ? `__ak_method === "GET" || __ak_isHead` : `__ak_method === ${JSON.stringify(method)}`;
+        const entriesArr = [...byPathRaw.entries()];
         lines.push(`    if (${mCond}) {`);
-        lines.push(`      switch (__ak_path) {`);
-        for (const [p, hs] of byPathRaw) {
-          const pushArgs = hs.map((x) => `${hoistFn(x.src, x.stmtIdx)}, ${rt.EMPTY_PARAMS}`).join(", ");
-          lines.push(`        case ${JSON.stringify(p)}: __ak_chain.push(${pushArgs}); break;`);
-        }
-        lines.push(`      }`);
+        lines.push(
+          ...emitStaticDispatch(
+            entriesArr.map(([p]) => p),
+            (idx, ci) => {
+              const hs = entriesArr[idx]![1];
+              const pushArgs = hs.map((x) => `${hoistFn(x.src, x.stmtIdx)}, ${rt.EMPTY_PARAMS}`).join(", ");
+              return [`${ci}__ak_chain.push(${pushArgs}); break;`];
+            },
+            "      ",
+          ),
+        );
         lines.push(`    }`);
         ei = ej;
         continue;
@@ -536,15 +589,21 @@ ${nf.scalarBodyJs}
           }
           if (batch.length >= 2) {
             const guardPrefix = needHitFlag && ri > 0 ? "if (!__ak_hit) " : "";
-            lines.push(`      ${guardPrefix}switch (__ak_path) {`);
-            for (const br of batch) {
-              const pushArgs = br.handlers
-                .map((h) => `${hoistFn(h.rawFnSource, br.stmtIdx ?? -1)}, ${rt.EMPTY_PARAMS}`)
-                .join(", ");
-              const setHit = needHitFlag && rj < list.length ? " __ak_hit = true;" : "";
-              lines.push(`        case ${JSON.stringify(br.path.raw)}: __ak_chain.push(${pushArgs});${setHit} break;`);
-            }
-            lines.push(`      }`);
+            const setHit = needHitFlag && rj < list.length ? " __ak_hit = true;" : "";
+            lines.push(
+              ...emitStaticDispatch(
+                batch.map((br) => br.path.raw),
+                (idx, ci) => {
+                  const br = batch[idx]!;
+                  const pushArgs = br.handlers
+                    .map((h) => `${hoistFn(h.rawFnSource, br.stmtIdx ?? -1)}, ${rt.EMPTY_PARAMS}`)
+                    .join(", ");
+                  return [`${ci}__ak_chain.push(${pushArgs});${setHit} break;`];
+                },
+                "      ",
+                guardPrefix,
+              ),
+            );
             ri = rj;
             continue;
           }
@@ -573,6 +632,11 @@ ${nf.scalarBodyJs}
     }
   }
 
+  // Graal PEA Allocation Sinking: when zero middlewares/routes matched (404), return immediately
+  // without allocating _HonoCtx, _HonoReq, or the 3 dispatch closures!
+  if (!hasCustomNotFound) {
+    lines.push(`    if (__ak_chain.length === 0) { const __ak_nf0 = ${rt.notFound}(); return __ak_isHead ? ${rt.head}(__ak_nf0) : __ak_nf0; }`);
+  }
   const nfArg = hasCustomNotFound ? `, ${hoistedNotFound!}` : "";
   lines.push(`    const __ak_c = new ${rt.HonoCtx}(__ak_req, __ak_path, ${rt.EMPTY_PARAMS}, __ak_env, __ak_ctx${nfArg});`);
   lines.push(`    const __ak_handleErr = (__ak_e) => {`);

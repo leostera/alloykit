@@ -7,7 +7,9 @@ import {
   applyTextEdits,
   pickSafePrefix,
   pruneDeadCode,
+  resolveTargetProfile,
   type AlloyKitAdapter,
+  type AlloyKitTargetInput,
   type TextEdit,
 } from "@alloykit/core";
 import { analyzeTrpcModule, collectTrpcImports, isTrpcModuleSpecifier } from "./analyze.js";
@@ -23,6 +25,7 @@ export interface TrpcTransformOptions {
   readonly runtimeModule?: string;
   readonly isTrpcModule?: (specifier: string) => boolean;
   readonly onUnsupported?: "fallback" | "warn" | "error";
+  readonly target?: AlloyKitTargetInput;
   readonly onDiagnostic?: (diag: {
     readonly filePath: string;
     readonly kind: "compiled" | "fallback";
@@ -118,7 +121,7 @@ export function transformTrpcSource(
   for (const [routerVarName, routerIr] of analyzed.routers.entries()) {
     const fnName = `${safePrefix}_dispatch_${dispatchIdx++}`;
     dispatchFnNames.set(routerVarName, fnName);
-    const emitted = emitTrpcDispatch(routerIr, fnName, runtimeRefs, safePrefix);
+    const emitted = emitTrpcDispatch(routerIr, fnName, runtimeRefs, safePrefix, resolveTargetProfile(options.target));
     helperDecls.push(emitted.dispatchFnDecl);
     for (const r of emitted.usedRuntime) allUsedRuntime.add(r);
     options.onDiagnostic?.({

@@ -29,7 +29,17 @@ function resolveAlloyKitRuntime(id: string): string | null {
   }
 }
 import type { BunPlugin } from "bun";
-import { SourceMapPipeline, runAlloyKitAdapters, toInlineSourceMapComment, type AlloyKitAdapter } from "@alloykit/core";
+import { SourceMapPipeline, runAlloyKitAdapters, toInlineSourceMapComment, type AlloyKitAdapter, type AlloyKitTargetInput } from "@alloykit/core";
+
+function isSkippedLargeOrMinified(code: string): boolean {
+  if (code.length > 500_000) return true;
+  if (code.length > 20_000) {
+    let lines = 1;
+    for (let i = 0; i < code.length; i++) if (code.charCodeAt(i) === 10) lines++;
+    if (code.length / lines > 500) return true;
+  }
+  return false;
+}
 import { transformEffectSource, type EffectTransformOptions } from "@alloykit/effect";
 import { transformSchemaSource } from "@alloykit/schema";
 import { transformDrizzleSource } from "@alloykit/drizzle";
@@ -56,6 +66,8 @@ export interface AlloyKitBunOptions extends EffectTransformOptions {
   readonly ts?: boolean;
   /** Chain Source Map V3 into Bun.build's output `.js.map` (default: false). */
   readonly sourcemap?: boolean;
+  /** Target triple or short alias (defaults to "oven-bun-jsc"). */
+  readonly target?: AlloyKitTargetInput;
   /** Additional custom AlloyKit adapters to run in the pipeline. */
   readonly adapters?: ReadonlyArray<AlloyKitAdapter>;
 }
@@ -83,6 +95,8 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
       build.onLoad({ filter }, async (args) => {
         if (args.path.includes("node_modules")) return undefined;
         let current = await readFile(args.path, "utf8");
+        if (isSkippedLargeOrMinified(current)) return undefined;
+        try {
         let changed = false;
         const emitMap = Boolean(options.sourcemap);
         const sm = emitMap ? new SourceMapPipeline(args.path) : null;
@@ -105,6 +119,7 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
         if (options.schema !== false) {
           const schemaRes = await transformSchemaSource(current, args.path, {
             ...baseOpts,
+            target: options.target ?? "oven-bun-jsc",
             ...(options.schemaRuntimeModule ? { runtimeModule: options.schemaRuntimeModule } : {}),
           });
           if (schemaRes) { sm?.recordStage(current, schemaRes.code); current = schemaRes.code; changed = true; }
@@ -129,6 +144,7 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
         if (options.trpc !== false) {
           const trpcRes = transformTrpcSource(current, args.path, {
             ...baseOpts,
+            target: options.target ?? "oven-bun-jsc",
             ...(options.trpcRuntimeModule ? { runtimeModule: options.trpcRuntimeModule } : {}),
           });
           if (trpcRes) { sm?.recordStage(current, trpcRes.code); current = trpcRes.code; changed = true; }
@@ -137,6 +153,7 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
         if (options.hono !== false) {
           const honoRes = transformHonoSource(current, args.path, {
             ...baseOpts,
+            target: options.target ?? "oven-bun-jsc",
             ...(options.honoRuntimeModule ? { runtimeModule: options.honoRuntimeModule } : {}),
           });
           if (honoRes) { sm?.recordStage(current, honoRes.code); current = honoRes.code; changed = true; }
@@ -153,6 +170,7 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
           const tsRes = await transformTsSource(current, args.path, {
             ...baseOpts,
             ...(options.optimize ? { optimize: options.optimize } : {}),
+            target: options.target ?? "oven-bun-jsc",
             ...(emitMap ? { sourcemap: true } : {}),
           });
           if (tsRes) { sm?.recordStage(current, tsRes.code, tsRes.map); current = tsRes.code; changed = true; }
@@ -173,6 +191,16 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
               : "js";
 
         return { contents: current, loader };
+        } catch (err) {
+          if (options.onUnsupported === "error") throw err;
+          options.onDiagnostic?.({
+            filePath: args.path,
+            kind: "fallback",
+            site: "alloykit:bun",
+            reason: err instanceof Error ? err.message : String(err),
+          });
+          return undefined;
+        }
       });
     },
   };

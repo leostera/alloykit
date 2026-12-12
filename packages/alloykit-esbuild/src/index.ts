@@ -30,8 +30,19 @@ function resolveAlloyKitRuntime(id: string): string | null {
     }
   }
 }
-import type { Plugin } from "esbuild";
-import { SourceMapPipeline, runAlloyKitAdapters, toInlineSourceMapComment, type AlloyKitAdapter } from "@alloykit/core";
+import type { Loader, Plugin } from "esbuild";
+import { SourceMapPipeline, runAlloyKitAdapters, toInlineSourceMapComment, type AlloyKitAdapter, type AlloyKitTargetInput } from "@alloykit/core";
+
+/** Skip huge (>500 KB) or pre-minified single-line files so vendored/generated assets never burn build time. */
+function isSkippedLargeOrMinified(code: string): boolean {
+  if (code.length > 500_000) return true;
+  if (code.length > 20_000) {
+    let lines = 1;
+    for (let i = 0; i < code.length; i++) if (code.charCodeAt(i) === 10) lines++;
+    if (code.length / lines > 500) return true;
+  }
+  return false;
+}
 import { transformEffectSource, type EffectTransformOptions } from "@alloykit/effect";
 import { transformSchemaSource } from "@alloykit/schema";
 import { transformDrizzleSource } from "@alloykit/drizzle";
@@ -65,6 +76,8 @@ export interface AlloyKitEsbuildOptions extends EffectTransformOptions {
   readonly nodePaths?: ReadonlyArray<string>;
   /** Chain Source Map V3 into esbuild's output `.js.map` (default: auto-enabled whenever esbuild `sourcemap` is truthy). */
   readonly sourcemap?: boolean;
+  /** Target triple or short alias (e.g. "cloudflare-workerd-v8", "nodejs-node-v8"). */
+  readonly target?: AlloyKitTargetInput;
   /** Additional custom AlloyKit adapters to run in the pipeline. */
   readonly adapters?: ReadonlyArray<AlloyKitAdapter>;
 }
@@ -89,9 +102,11 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
         return resolved ? { path: resolved } : null;
       });
 
-      build.onLoad({ filter }, async (args) => {
+      build.onLoad({ filter, namespace: "file" }, async (args) => {
         if (args.path.includes("node_modules")) return null;
         let current = await readFile(args.path, "utf8");
+        if (isSkippedLargeOrMinified(current)) return null;
+        try {
         let changed = false;
         const emitMap = options.sourcemap ?? Boolean(build.initialOptions.sourcemap);
         const sm = emitMap ? new SourceMapPipeline(args.path) : null;
@@ -122,6 +137,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
         if (options.schema !== false) {
           const schemaRes = await transformSchemaSource(current, args.path, {
             ...baseOpts,
+            ...(options.target ? { target: options.target } : {}),
             ...(options.schemaRuntimeModule ? { runtimeModule: options.schemaRuntimeModule } : {}),
             ...(nodePaths ? { nodePaths } : {}),
           });
@@ -150,6 +166,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
         if (options.trpc !== false) {
           const trpcRes = transformTrpcSource(current, args.path, {
             ...baseOpts,
+            ...(options.target ? { target: options.target } : {}),
             ...(options.trpcRuntimeModule ? { runtimeModule: options.trpcRuntimeModule } : {}),
           });
           if (trpcRes) { sm?.recordStage(current, trpcRes.code); current = trpcRes.code; changed = true; }
@@ -159,6 +176,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
         if (options.hono !== false) {
           const honoRes = transformHonoSource(current, args.path, {
             ...baseOpts,
+            ...(options.target ? { target: options.target } : {}),
             ...(options.honoRuntimeModule ? { runtimeModule: options.honoRuntimeModule } : {}),
           });
           if (honoRes) { sm?.recordStage(current, honoRes.code); current = honoRes.code; changed = true; }
@@ -177,6 +195,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
           const tsRes = await transformTsSource(current, args.path, {
             ...baseOpts,
             ...(options.optimize ? { optimize: options.optimize } : {}),
+            ...(options.target ? { target: options.target } : {}),
             ...(emitMap ? { sourcemap: true } : {}),
           });
           if (tsRes) { sm?.recordStage(current, tsRes.code, tsRes.map); current = tsRes.code; changed = true; }
@@ -188,15 +207,31 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
           current += toInlineSourceMapComment(finalMap);
         }
 
-        const loader = args.path.endsWith(".tsx")
-          ? "tsx"
-          : args.path.endsWith(".jsx")
-            ? "jsx"
-            : args.path.endsWith(".ts") || args.path.endsWith(".mts") || args.path.endsWith(".cts")
-              ? "ts"
-              : "js";
+        // Respect esbuild's configured extension loader (e.g. .js -> "jsx") before falling back to extension default
+        const dotIdx = args.path.lastIndexOf(".");
+        const ext = dotIdx !== -1 ? args.path.slice(dotIdx) : "";
+        const configuredLoader = ext ? build.initialOptions.loader?.[ext] : undefined;
+        const loader: Loader = configuredLoader ?? (
+          args.path.endsWith(".tsx")
+            ? "tsx"
+            : args.path.endsWith(".jsx")
+              ? "jsx"
+              : args.path.endsWith(".ts") || args.path.endsWith(".mts") || args.path.endsWith(".cts")
+                ? "ts"
+                : "js"
+        );
 
         return { contents: current, loader };
+        } catch (err) {
+          if (options.onUnsupported === "error") throw err;
+          options.onDiagnostic?.({
+            filePath: args.path,
+            kind: "fallback",
+            site: "alloykit:esbuild",
+            reason: err instanceof Error ? err.message : String(err),
+          });
+          return null;
+        }
       });
     },
   };

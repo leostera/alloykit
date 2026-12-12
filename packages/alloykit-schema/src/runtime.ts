@@ -659,8 +659,10 @@ const IPV6_ALPHABET_RE = /^[0-9a-fA-F:.]+$/;
 
 export function _checkIPv6(raw: string): boolean {
   if (!IPV6_ALPHABET_RE.test(raw)) return false;
+  const candidate = `http://[${raw}]`;
+  if (typeof URL.canParse === "function") return URL.canParse(candidate);
   try {
-    new URL(`http://[${raw}]`);
+    new URL(candidate);
     return true;
   } catch {
     return false;

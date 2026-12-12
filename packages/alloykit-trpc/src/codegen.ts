@@ -4,6 +4,7 @@
  * Emits an O(1) switch (procedurePath) dispatch function + optional nested caller factory.
  */
 
+import { GENERIC_ES_ANY, type TargetProfile } from "@alloykit/core";
 import type { ProcedureIR, TrpcRouterIR } from "./ir.js";
 
 export interface TrpcRuntimeRefs {
@@ -29,6 +30,7 @@ function emitProcedureCase(
   used: Set<keyof TrpcRuntimeRefs>,
   hoistedStageDecls: string[],
   procIdx: number,
+  caseLabel: string,
 ): string {
   const pathLit = JSON.stringify(proc.path);
   const kindLit = JSON.stringify(proc.kind);
@@ -43,7 +45,7 @@ function emitProcedureCase(
 
   used.add("methodError");
   const lines: string[] = [
-    `    case ${pathLit}: {`,
+    `    case ${caseLabel}: {`,
     `      if (${vMethod} !== null && ${vMethod} !== "${expectedMethod}") throw ${refs.methodError}(${vMethod}, ${kindLit}, ${pathLit});`,
   ];
 
@@ -110,12 +112,13 @@ function emitProcedureCase(
   return lines.join("\n");
 }
 
-/** Emit an O(1) switch-based procedure dispatcher for a statically analyzed tRPC router. */
+/** Emit a target-specialized O(1) procedure dispatcher for a statically analyzed tRPC router. */
 export function emitTrpcDispatch(
   ir: TrpcRouterIR,
   fnName: string,
   refs: TrpcRuntimeRefs,
   safePrefix = "__ak_trpc",
+  target: TargetProfile = GENERIC_ES_ANY,
 ): EmittedTrpcDispatch {
   const used = new Set<keyof TrpcRuntimeRefs>();
   used.add("notFoundError");
@@ -126,13 +129,29 @@ export function emitTrpcDispatch(
   const vMethod = `${safePrefix}_method`;
 
   const hoistedStageDecls: string[] = [];
+  const useIntTable = ir.procedures.length >= target.stringDispatchThreshold;
+  let switchExpr = vPath;
+  if (useIntTable) {
+    const tblVar = `${fnName}_pt`;
+    if (target.stringDispatchMode === "map-int-switch") {
+      const pairs = ir.procedures.map((p, idx) => `[${JSON.stringify(p.path)}, ${idx}]`).join(", ");
+      hoistedStageDecls.push(`var ${tblVar};`);
+      switchExpr = `(${tblVar} ?? (${tblVar} = new Map([${pairs}]))).get(${vPath})`;
+    } else {
+      const props = ir.procedures
+        .map((p, idx) => `${p.path === "__proto__" ? '["__proto__"]' : JSON.stringify(p.path)}: ${idx}`)
+        .join(", ");
+      hoistedStageDecls.push(`var ${tblVar};`);
+      switchExpr = `(${tblVar} ?? (${tblVar} = Object.assign(Object.create(null), { ${props} })))[${vPath}]`;
+    }
+  }
   const cases = ir.procedures.map((proc, idx) =>
-    emitProcedureCase(proc, refs, safePrefix, used, hoistedStageDecls, idx),
+    emitProcedureCase(proc, refs, safePrefix, used, hoistedStageDecls, idx, useIntTable ? String(idx) : JSON.stringify(proc.path)),
   );
   const dispatchFnDecl = [
     ...hoistedStageDecls,
     `async function ${fnName}(${vPath}, ${vCtx}, ${vGetRaw}, ${vMethod}) {`,
-    `  switch (${vPath}) {`,
+    `  switch (${switchExpr}) {`,
     ...cases,
     `    default:`,
     `      throw ${refs.notFoundError}(${vPath});`,

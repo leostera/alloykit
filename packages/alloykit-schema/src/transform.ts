@@ -18,7 +18,9 @@ import {
   isValueIdentifierReference,
   pickSafePrefix,
   pruneDeadCode,
+  resolveTargetProfile,
   type AlloyKitAdapter,
+  type AlloyKitTargetInput,
   type AlloyKitAdapterContext,
   type BatchedSliceOutcome,
   type TextEdit,
@@ -44,6 +46,8 @@ export interface SchemaTransformOptions {
   readonly auto?: boolean;
   /** How to handle uncompilable schemas (default: "fallback"). */
   readonly onUnsupported?: "fallback" | "warn" | "error";
+  /** Target triple or short alias (e.g. "cloudflare-workerd-v8", "oven-bun-jsc", "mozilla-firefox-spidermonkey"). */
+  readonly target?: AlloyKitTargetInput;
   /** Extra node_modules paths for build-time schema evaluation. */
   readonly nodePaths?: ReadonlyArray<string>;
   /** Diagnostic callback. */
@@ -1446,6 +1450,7 @@ export async function transformSchemaSource(
                 kind: site.kind === "macro_json" ? "json" : "parser",
                 resultStyle: resolvedStyle,
                 sharedRegistry,
+                target: resolveTargetProfile(options.target),
               });
 
         for (const rtName of emitted.usedRuntime) {
@@ -1610,6 +1615,7 @@ export async function transformSchemaSource(
             kind: "parser",
             resultStyle: h.style,
             sharedRegistry,
+            target: resolveTargetProfile(options.target),
           });
           for (const rtName of emitted.usedRuntime) allUsedRuntime.add(rtName);
           parserVar = `${basePrefix}P${id}`;

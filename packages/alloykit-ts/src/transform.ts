@@ -36,7 +36,9 @@ import {
   isExportedStatement,
   isValueIdentifierReference,
   pruneDeadCode,
+  resolveTargetProfile,
   type AlloyKitAdapter,
+  type AlloyKitTargetInput,
   type OptimizePreset,
   type SourceMapV3,
   type TextEdit,
@@ -84,7 +86,7 @@ import {
   trySimplifyBooleanContext,
   tryStripUnusedRestParam,
 } from "./wave6.js";
-import { collectBufferReclaimPlan, TYPED_ARRAY_CTORS } from "./buffer-reclaim.js";
+import { collectBufferReclaimPlan, collectPreAwaitDropPlan, TYPED_ARRAY_CTORS } from "./buffer-reclaim.js";
 import {
   collectImmutableConsts,
   evalStaticExpr,
@@ -98,6 +100,10 @@ import {
 export interface TsTransformOptions {
   readonly onUnsupported?: "fallback" | "warn" | "error";
   readonly optimize?: OptimizePreset;
+  /** Target triple or short alias (e.g. "cloudflare-workerd-v8", "oven-bun-jsc", "mozilla-firefox-spidermonkey"). */
+  readonly target?: AlloyKitTargetInput;
+  /** Drop dead heap locals (x = undefined) immediately before await in async functions (default: target-driven). */
+  readonly preAwaitDrop?: boolean;
   /** Generate a Source Map V3 (`result.map`) mapping compiled output back to original source. */
   readonly sourcemap?: boolean;
   /**
@@ -1537,6 +1543,7 @@ async function runTsPass(
   };
   collectTypedArrayBindings(sf);
 
+  const targetProfile = resolveTargetProfile(options.target);
   const edits: TextEdit[] = [];
   const hoistedDecls: string[] = [];
   const comptimeCalls: Array<{ readonly node: ts.CallExpression; readonly fnArg: ts.Expression }> = [];
@@ -1802,7 +1809,7 @@ async function runTsPass(
       }
       const pipeIr = matchArrayPipeline(innerCall, sf, source, 1, { kind: "count" }, { prefix: "", suffix: ".length" }, flowEnv);
       if (pipeIr && pipeIr.stages.some((s) => s.kind === "filter" || s.kind === "flatMap")) {
-        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++, targetProfile) });
         sites++;
         options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:fusedFilterLength" });
         return;
@@ -1820,7 +1827,7 @@ async function runTsPass(
         const innerCall = unwrapParens(node.expression) as ts.CallExpression;
         const pipeIr = matchArrayPipeline(innerCall, sf, source, 1, { kind: "first" }, { prefix: "", suffix: "[0]" }, flowEnv);
         if (pipeIr && pipeIr.stages.some((s) => s.kind === "filter" || s.kind === "flatMap")) {
-          edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
+          edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++, targetProfile) });
           sites++;
           options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:fusedFirst" });
           return;
@@ -1941,7 +1948,10 @@ async function runTsPass(
             const declKw = (init.flags & ts.NodeFlags.Const) !== 0 ? "const" : "let";
             const objSrc = source.slice(expr.arguments[0]!.getStart(sf), expr.arguments[0]!.getEnd());
             const bodySrc = source.slice(node.statement.getStart(sf), node.statement.getEnd());
-            const replacement = `{ const ${oVar} = ${objSrc}; if (${oVar} == null) Object.entries(${oVar}); for (const ${kVar} in ${oVar}) { if (!Object.prototype.hasOwnProperty.call(${oVar}, ${kVar})) continue; ${declKw} ${kName} = ${kVar}, ${vName} = ${oVar}[${kVar}]; ${bodySrc} } }`;
+            const replacement =
+              targetProfile.objectEntriesLoop === "keys-indexed"
+                ? `{ const ${oVar} = ${objSrc}; const __ak_ks${id} = Object.keys(${oVar}); for (let __ak_ki${id} = 0, __ak_kn${id} = __ak_ks${id}.length; __ak_ki${id} < __ak_kn${id}; __ak_ki${id}++) { const ${kVar} = __ak_ks${id}[__ak_ki${id}]; ${declKw} ${kName} = ${kVar}, ${vName} = ${oVar}[${kVar}]; ${bodySrc} } }`
+                : `{ const ${oVar} = ${objSrc}; if (${oVar} == null) Object.entries(${oVar}); for (const ${kVar} in ${oVar}) { if (!Object.prototype.hasOwnProperty.call(${oVar}, ${kVar})) continue; ${declKw} ${kName} = ${kVar}, ${vName} = ${oVar}[${kVar}]; ${bodySrc} } }`;
             edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement });
             sites++;
             options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:forOfObjectEntries" });
@@ -2079,7 +2089,7 @@ async function runTsPass(
             { prefix: `new ${ctor}(`, suffix: ")" },
           );
           if (pipeIr) {
-            edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
+            edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++, targetProfile) });
             sites++;
             options.onDiagnostic?.({ filePath, kind: "compiled", site: `ts:fusedNew${ctor}` });
             return;
@@ -2321,7 +2331,7 @@ async function runTsPass(
             suffix: ")",
           });
           if (pipeIr) {
-            edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
+            edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++, targetProfile) });
             sites++;
             options.onDiagnostic?.({ filePath, kind: "compiled", site: `ts:fusedMath${op}` });
             return;
@@ -2338,7 +2348,7 @@ async function runTsPass(
           if (idxVal && idxVal.kind === "prim" && idxVal.value === 0) {
             const pipeIr = matchArrayPipeline(innerCall, sf, source, 1, { kind: "first" }, { prefix: "", suffix: ".at(0)" });
             if (pipeIr && pipeIr.stages.some((s) => s.kind === "filter" || s.kind === "flatMap")) {
-              edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
+              edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++, targetProfile) });
               sites++;
               options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:fusedAt0" });
               return;
@@ -2361,7 +2371,7 @@ async function runTsPass(
               { prefix: "", suffix: `.slice(0, ${endVal.value})` },
             );
             if (pipeIr && pipeIr.stages.some((s) => s.kind === "filter" || s.kind === "flatMap")) {
-              edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
+              edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++, targetProfile) });
               sites++;
               options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:fusedTake" });
               return;
@@ -2450,10 +2460,14 @@ async function runTsPass(
           const strVal = evalStaticExpr(node.arguments[0]!, localConsts, shadowed);
           if (strVal && strVal.kind === "prim" && typeof strVal.value === "string") {
             const bytes = new TextEncoder().encode(strVal.value);
+            // workerd Exp 1: hoisted /*#__PURE__*/ new Uint8Array([...]) + .slice() is 1.38x faster
+            // than inline new Uint8Array([...]), returns a fresh mutable buffer, and is STARTUP_SNAPSHOT-safe!
+            const u8Var = `__ak_u8_${uid++}`;
+            hoistedDecls.push(`const ${u8Var} = /*#__PURE__*/ new Uint8Array([${Array.from(bytes).join(", ")}]);`);
             edits.push({
               start: node.getStart(sf),
               end: node.getEnd(),
-              replacement: `new Uint8Array([${Array.from(bytes).join(", ")}])`,
+              replacement: `${u8Var}.slice()`,
             });
             sites++;
             options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:staticTextEncoder" });
@@ -2488,7 +2502,7 @@ async function runTsPass(
             suffix: ")",
           });
           if (pipeIr) {
-            edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
+            edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++, targetProfile) });
             sites++;
             options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:fusedFromEntries" });
             return;
@@ -2616,7 +2630,7 @@ async function runTsPass(
         !typedArrayBindings.has(pipeIr.receiverExpr) &&
         (options.optimize !== "size" || pipeIr.receiverIsKnownArray)
       ) {
-        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++) });
+        edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: emitFusedPipeline(pipeIr, uid++, targetProfile) });
         sites++;
         options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:arrayPipeline" });
         return;
@@ -2801,19 +2815,26 @@ async function runTsPass(
     }
   }
 
-  // Static Region-Based ArrayBuffer / TypedArray Reclamation (`ts:autoFreeBuffer`):
-  // Runs after AST/expression edits so non-overlapping buffer regions get deterministic `try/finally { transfer(0) }`!
+  // Static Region-Based ArrayBuffer / TypedArray Reclamation (ts:autoFreeBuffer):
+  // Runs after AST/expression edits so non-overlapping buffer regions get deterministic try/finally { transfer(0) }!
   if (options.autoFreeBuffers !== false) {
     const existingSpans = [
       ...coveredSpans,
       ...edits.map((e) => ({ start: e.start, end: e.end })),
     ];
-    const bufPlan = collectBufferReclaimPlan(sf, source, existingSpans, uid, fileMutatedIds, options.autoFreeMinBytes ?? 4096);
+    const bufPlan = collectBufferReclaimPlan(
+      sf,
+      source,
+      existingSpans,
+      uid,
+      fileMutatedIds,
+      options.autoFreeMinBytes ?? targetProfile.autoFreeMinBytes,
+      targetProfile.omitTransferFeatureCheck,
+    );
     uid += bufPlan.edits.length;
     for (const e of bufPlan.edits) edits.push(e);
     sites += bufPlan.edits.length;
     for (const d of bufPlan.diagnostics) {
-      // Emit `ts:bufferMayLeak` warnings only on pass 0 to avoid duplicate warnings across fixpoint passes
       if (d.kind === "compiled" || passIndex === 0) {
         options.onDiagnostic?.(
           d.reason !== undefined
@@ -2821,6 +2842,20 @@ async function runTsPass(
             : { filePath, kind: d.kind, site: d.site },
         );
       }
+    }
+  }
+
+  // #8: Pre-await NLL x = undefined drop for dead heap payloads in async functions (pass 0 only)
+  if (passIndex === 0 && (options.preAwaitDrop ?? targetProfile.preferNullBeforeAwait)) {
+    const existingSpans = [
+      ...coveredSpans,
+      ...edits.map((e) => ({ start: e.start, end: e.end })),
+    ];
+    const dropPlan = collectPreAwaitDropPlan(sf, source, existingSpans);
+    for (const e of dropPlan.edits) edits.push(e);
+    sites += dropPlan.diagnostics.length;
+    for (const d of dropPlan.diagnostics) {
+      options.onDiagnostic?.({ filePath, kind: d.kind, site: d.site });
     }
   }
 

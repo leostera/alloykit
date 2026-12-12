@@ -2094,4 +2094,100 @@ export function process(nums: number[]) {
       await pair.cleanup();
     }
   });
+
+  test("AIR Target Triples (workerd/V8, bun/JSC, firefox/SpiderMonkey) + pre-await NLL drop + hoisted static TextEncoder", async () => {
+    const { resolveTargetProfile } = await import("../packages/alloykit-core/src/index.js");
+    const { transformHonoSource } = await import("../packages/alloykit-hono/src/index.js");
+
+    expect(resolveTargetProfile("workerd").triple).toBe("cloudflare-workerd-v8");
+    expect(resolveTargetProfile("cloudflare-workerd-v8").omitTransferFeatureCheck).toBe(true);
+    expect(resolveTargetProfile("bun").autoFreeMinBytes).toBe(16384);
+    expect(resolveTargetProfile("spidermonkey").objectEntriesLoop).toBe("keys-indexed");
+    expect(resolveTargetProfile("spidermonkey").arrayHoleCheck).toBe("hasOwn");
+
+    const src = `
+      export function hashScratch(): number {
+        const buf = new Uint8Array(8192);
+        buf[0] = 7;
+        return buf[0]!;
+      }
+
+      export function entriesSum(obj: Record<string, number>): number {
+        let s = 0;
+        for (const [k, v] of Object.entries(obj)) s += k.length + v;
+        return s;
+      }
+
+      export function filterMap(xs: number[]): number[] {
+        return xs.filter((x) => x > 0).map((x) => x * 2);
+      }
+
+      export function encodeStatic(): Uint8Array {
+        return new TextEncoder().encode("hello");
+      }
+
+      export async function fetchWithDeadPayload(raw: string, io: (n: number) => Promise<number>): Promise<number> {
+        const parsed = JSON.parse(raw);
+        const count = Object.keys(parsed).length;
+        const kept = { tag: "keep" };
+        const res = await io(count);
+        return res + kept.tag.length;
+      }
+
+      export async function closureCapturesLocal(io: () => Promise<number>): Promise<number> {
+        const payload = { n: 42 };
+        const getN = () => payload.n;
+        const r = await io();
+        return r + getN();
+      }
+    `;
+
+    // 1. cloudflare-workerd-v8: omits typeof ab.transfer check, keeps 4096 B gate, emits preAwaitDrop (`parsed = undefined;`), hoists static Uint8Array
+    const workerd = await transformTsSource(src, "target-test.ts", { target: "cloudflare-workerd-v8" });
+    expect(workerd).not.toBeNull();
+    expect(workerd!.code).toContain(".transfer(0)");
+    expect(workerd!.code).not.toContain('typeof buf.buffer.transfer === "function"');
+    expect(workerd!.code).toContain("parsed = undefined;");
+    expect(workerd!.code).not.toContain("kept = undefined;");
+    expect(workerd!.code).not.toContain("payload = undefined;");
+    expect(workerd!.code).toContain("/*#__PURE__*/ new Uint8Array([104, 101, 108, 108, 111])");
+    expect(workerd!.code).toContain(".slice()");
+
+    // 2. oven-bun-jsc: 16384 B gate skips 8192 B buffer, disables preAwaitDrop by default
+    const bunRes = await transformTsSource(src, "target-test.ts", { target: "oven-bun-jsc" });
+    expect(bunRes).not.toBeNull();
+    expect(bunRes!.code).not.toContain(".transfer(0)");
+    expect(bunRes!.code).not.toContain("parsed = undefined;");
+
+    // 3. mozilla-firefox-spidermonkey: indexed Object.keys loop + Object.hasOwn hole check
+    const smRes = await transformTsSource(src, "target-test.ts", { target: "mozilla-firefox-spidermonkey" });
+    expect(smRes).not.toBeNull();
+    expect(smRes!.code).toContain("Object.keys(");
+    expect(smRes!.code).toContain("Object.hasOwn(");
+
+    // 4. Hono target-driven O(1) Map.get + dense switch(int) for >= 8 routes on workerd!
+    const honoRoutes = Array.from({ length: 10 }, (_, i) => `app.get("/r${i}", (c) => c.text("v${i}"));`).join("\n");
+    const honoSrc = `import { Hono } from "hono";\nconst app = new Hono();\n${honoRoutes}\nexport default app;\n`;
+    const honoWorkerd = transformHonoSource(honoSrc, "routes.ts", { target: "cloudflare-workerd-v8" });
+    expect(honoWorkerd).not.toBeNull();
+    expect(honoWorkerd!.code).toContain("new Map(");
+    expect(honoWorkerd!.code).toContain(".get(__ak_path)");
+
+    // 5. Runtime parity on compiled code (including fresh mutable Uint8Array from hoisted staticTextEncoder!)
+    const pair = await buildTsPair(src);
+    try {
+      expect(pair.compiledMod.hashScratch()).toBe(7);
+      expect(pair.compiledMod.entriesSum({ ab: 3, c: 5 })).toBe(11);
+      expect(pair.compiledMod.filterMap([-1, 2, 3])).toEqual([4, 6]);
+      const u1 = pair.compiledMod.encodeStatic();
+      const u2 = pair.compiledMod.encodeStatic();
+      expect(Array.from(u1)).toEqual([104, 101, 108, 108, 111]);
+      u1[0] = 0; // mutating returned Uint8Array MUST NOT corrupt subsequent calls!
+      expect(u2[0]).toBe(104);
+      expect(await pair.compiledMod.fetchWithDeadPayload('{"a":1,"b":2}', async (n: number) => n * 10)).toBe(24);
+      expect(await pair.compiledMod.closureCapturesLocal(async () => 8)).toBe(50);
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

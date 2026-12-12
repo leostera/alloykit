@@ -28,7 +28,17 @@ function resolveAlloyKitRuntime(id: string): string | null {
   }
 }
 import type { Plugin } from "vite";
-import { SourceMapPipeline, runAlloyKitAdapters, type AlloyKitAdapter } from "@alloykit/core";
+import { SourceMapPipeline, runAlloyKitAdapters, type AlloyKitAdapter, type AlloyKitTargetInput } from "@alloykit/core";
+
+function isSkippedLargeOrMinified(code: string): boolean {
+  if (code.length > 500_000) return true;
+  if (code.length > 20_000) {
+    let lines = 1;
+    for (let i = 0; i < code.length; i++) if (code.charCodeAt(i) === 10) lines++;
+    if (code.length / lines > 500) return true;
+  }
+  return false;
+}
 import { transformEffectSource, type EffectTransformOptions } from "@alloykit/effect";
 import { transformSchemaSource } from "@alloykit/schema";
 import { transformDrizzleSource } from "@alloykit/drizzle";
@@ -63,6 +73,10 @@ export interface AlloyKitViteOptions extends EffectTransformOptions {
   readonly ts?: boolean;
   /** Emit Source Map V3 mapping compiled code back to original source (default: true). */
   readonly sourcemap?: boolean;
+  /** Target triple or short alias (e.g. "cloudflare-workerd-v8", "google-chromium-v8"). */
+  readonly target?: AlloyKitTargetInput;
+  /** Restrict Vite Environment API execution to specific environments (e.g. ["ssr", "worker"]). */
+  readonly environments?: ReadonlyArray<string>;
   /** Additional custom AlloyKit adapters to run in the pipeline. */
   readonly adapters?: ReadonlyArray<AlloyKitAdapter>;
 }
@@ -83,6 +97,13 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
     name: "alloykit",
     enforce: "pre",
     ...(options.dev ? {} : { apply: "build" as const }),
+    ...(options.environments
+      ? {
+          applyToEnvironment(env: { name: string }) {
+            return options.environments!.includes(env.name);
+          },
+        }
+      : {}),
 
     resolveId(id) {
       return resolveAlloyKitRuntime(id);
@@ -92,7 +113,9 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
       const qIdx = id.indexOf("?");
       const cleanId = qIdx === -1 ? id : id.slice(0, qIdx);
       if (!include.test(cleanId) || cleanId.includes("node_modules")) return null;
+      if (isSkippedLargeOrMinified(code)) return null;
 
+      try {
       let current = code;
       let changed = false;
       const emitMap = options.sourcemap !== false;
@@ -116,6 +139,7 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
       if (options.schema !== false) {
         const schemaRes = await transformSchemaSource(current, cleanId, {
           ...baseOpts,
+          ...(options.target ? { target: options.target } : {}),
           ...(options.schemaRuntimeModule ? { runtimeModule: options.schemaRuntimeModule } : {}),
         });
         if (schemaRes) { sm?.recordStage(current, schemaRes.code); current = schemaRes.code; changed = true; }
@@ -140,6 +164,7 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
       if (options.trpc !== false) {
         const trpcRes = transformTrpcSource(current, cleanId, {
           ...baseOpts,
+          ...(options.target ? { target: options.target } : {}),
           ...(options.trpcRuntimeModule ? { runtimeModule: options.trpcRuntimeModule } : {}),
         });
         if (trpcRes) { sm?.recordStage(current, trpcRes.code); current = trpcRes.code; changed = true; }
@@ -148,6 +173,7 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
       if (options.hono !== false) {
         const honoRes = transformHonoSource(current, cleanId, {
           ...baseOpts,
+          ...(options.target ? { target: options.target } : {}),
           ...(options.honoRuntimeModule ? { runtimeModule: options.honoRuntimeModule } : {}),
         });
         if (honoRes) { sm?.recordStage(current, honoRes.code); current = honoRes.code; changed = true; }
@@ -164,6 +190,7 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
         const tsRes = await transformTsSource(current, cleanId, {
           ...baseOpts,
           ...(options.optimize ? { optimize: options.optimize } : {}),
+          ...(options.target ? { target: options.target } : {}),
           ...(emitMap ? { sourcemap: true } : {}),
         });
         if (tsRes) { sm?.recordStage(current, tsRes.code, tsRes.map); current = tsRes.code; changed = true; }
@@ -172,6 +199,16 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
       if (!changed) return null;
       const finalMap = sm?.getMap();
       return { code: current, map: finalMap ? { ...finalMap, sources: [...finalMap.sources], sourcesContent: [...finalMap.sourcesContent], names: [...finalMap.names] } : null };
+      } catch (err) {
+        if (options.onUnsupported === "error") throw err;
+        options.onDiagnostic?.({
+          filePath: cleanId,
+          kind: "fallback",
+          site: "alloykit:vite",
+          reason: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
     },
   };
 }

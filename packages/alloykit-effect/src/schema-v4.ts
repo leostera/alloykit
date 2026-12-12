@@ -267,8 +267,11 @@ function emitNode(ctx: EmitCtx, ast: RawAst, v: string, pathExpr: string, hints?
             throw new AlloyEffectUnsupportedError("Symbol property keys not supported");
           }
           const keyLit = JSON.stringify(prop.name);
+          // V8/JSC/SM JIT rule: NEVER emit computed `["a"]: v` unless key === "__proto__" —
+          // computed keys bypass V8's ObjectBoilerplateDescription and are 4.5x slower!
+          const objKey = prop.name === "__proto__" ? '["__proto__"]' : /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(prop.name) ? prop.name : keyLit;
           if (hints?.knownDisc && hints.knownDisc.key === prop.name && (prop.type.checks?.length ?? 0) === 0) {
-            fields.push(`[${keyLit}]: ${JSON.stringify(hints.knownDisc.literal)}`);
+            fields.push(`${objKey}: ${JSON.stringify(hints.knownDisc.literal)}`);
             continue;
           }
           const propVar = nextVar(ctx, "_p");
@@ -278,7 +281,7 @@ function emitNode(ctx: EmitCtx, ast: RawAst, v: string, pathExpr: string, hints?
           }
           code += `let ${propVar} = ${v}[${keyLit}];\n`;
           code += emitNode(ctx, prop.type, propVar, propPath);
-          fields.push(`[${keyLit}]: ${propVar}`);
+          fields.push(`${objKey}: ${propVar}`);
         }
         code += `${v} = { ${fields.join(", ")} };\n`;
         code += emitChecks(ctx, v, pathExpr, ast.checks);

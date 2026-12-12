@@ -325,7 +325,7 @@ function collectReferencedIdentifiers(stmts: ReadonlyArray<ts.Statement>): Set<s
 
 export interface BufferReclaimDiagnostic {
   readonly kind: "compiled" | "fallback";
-  readonly site: "ts:autoFreeBuffer" | "ts:bufferMayLeak";
+  readonly site: "ts:autoFreeBuffer" | "ts:bufferMayLeak" | "ts:preAwaitDrop";
   readonly reason?: string;
 }
 
@@ -374,6 +374,7 @@ export function collectBufferReclaimPlan(
   uidStart: number,
   mutatedIds: ReadonlySet<string> = new Set(),
   minByteLength = 4096,
+  omitFeatureCheck = false,
 ): BufferReclaimPlan {
   const edits: TextEdit[] = [];
   const coveredSpans: Array<{ readonly start: number; readonly end: number }> = [];
@@ -642,17 +643,18 @@ export function collectBufferReclaimPlan(
       const minGuard = staticBytes !== null ? "" : `${varName}.byteLength >= ${minByteLength} && `;
       const singleDeclSrc = `${declListKw} ${source.slice(decl.getStart(sf), decl.getEnd())};`;
 
+      const transferCheck = omitFeatureCheck ? "" : ` && typeof ${abExpr}.transfer === "function"`;
       if (guaranteedNum) {
         declSrc = `${beforePrefix}${singleDeclSrc}${afterDeclLine}`;
-        freeStmt = `if (${minGuard}!${abExpr}.detached && typeof ${abExpr}.transfer === "function") ${abExpr}.transfer(0);`;
+        freeStmt = `if (${minGuard}!${abExpr}.detached${transferCheck}) ${abExpr}.transfer(0);`;
       } else {
         // Single-eval size arg & runtime ownership + minByteLength check so small TypedArrays never pay lazy .buffer
-        // materialization AND `new Uint8Array(callerArrayBuffer)` NEVER detaches caller's buffer!
+        // materialization AND new Uint8Array(callerArrayBuffer) NEVER detaches caller's buffer!
         const szVar = `__ak_bsz${id}`;
         const sizeSrc = source.slice(sizeArg.getStart(sf), sizeArg.getEnd());
         const declTypeAnn = decl.type ? `: ${source.slice(decl.type.getStart(sf), decl.type.getEnd())}` : "";
         declSrc = `${beforePrefix}const ${szVar} = ${sizeSrc}; ${declListKw} ${varName}${declTypeAnn} = new ${ctor}(${szVar});${afterDeclLine}`;
-        freeStmt = `if (typeof ${szVar} === "number" && ${minGuard}!${abExpr}.detached && typeof ${abExpr}.transfer === "function") ${abExpr}.transfer(0);`;
+        freeStmt = `if (typeof ${szVar} === "number" && ${minGuard}!${abExpr}.detached${transferCheck}) ${abExpr}.transfer(0);`;
       }
 
       const hoistPrefix = hoistLets.length > 0 ? hoistLets.map((h) => `let ${h};`).join("\n") + "\n" : "";
@@ -697,5 +699,209 @@ export function collectBufferReclaimPlan(
   };
 
   walk(sf, new Set(), false, false);
+  return { edits, coveredSpans, diagnostics };
+}
+
+/**
+ * #8: Pre-await Non-Lexical Lifetime (NLL) drop for async functions (ts:preAwaitDrop).
+ *
+ * In V8 / workerd / SpiderMonkey, SuspendGenerator preserves every lexical register in an
+ * async function's frame across await even when a local variable is provably dead after
+ * the await. Dropping dead heap payloads (x = undefined) right before the first await
+ * after their last use frees pinned payloads before I/O completes.
+ */
+function containsAwaitOutsideNestedFn(node: ts.Node): boolean {
+  let found = false;
+  const visit = (n: ts.Node): void => {
+    if (found) return;
+    if (ts.isAwaitExpression(n) || (ts.isForOfStatement(n) && Boolean(n.awaitModifier))) {
+      found = true;
+      return;
+    }
+    if (
+      ts.isFunctionDeclaration(n) ||
+      ts.isFunctionExpression(n) ||
+      ts.isArrowFunction(n) ||
+      ts.isMethodDeclaration(n) ||
+      ts.isGetAccessorDeclaration(n) ||
+      ts.isSetAccessorDeclaration(n) ||
+      ts.isConstructorDeclaration(n)
+    ) {
+      return;
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(node);
+  return found;
+}
+
+function isLikelyHeapPayloadInit(expr: ts.Expression): boolean {
+  let u = expr;
+  while (ts.isParenthesizedExpression(u)) u = u.expression;
+  if (
+    ts.isStringLiteral(u) ||
+    ts.isNoSubstitutionTemplateLiteral(u) ||
+    ts.isNumericLiteral(u) ||
+    ts.isBigIntLiteral(u) ||
+    u.kind === ts.SyntaxKind.TrueKeyword ||
+    u.kind === ts.SyntaxKind.FalseKeyword ||
+    u.kind === ts.SyntaxKind.NullKeyword ||
+    (ts.isIdentifier(u) && u.text === "undefined")
+  ) {
+    return false;
+  }
+  return (
+    ts.isAwaitExpression(u) ||
+    ts.isCallExpression(u) ||
+    ts.isNewExpression(u) ||
+    ts.isArrayLiteralExpression(u) ||
+    ts.isObjectLiteralExpression(u)
+  );
+}
+
+export function collectPreAwaitDropPlan(
+  sf: ts.SourceFile,
+  source: string,
+  existingCoveredSpans: ReadonlyArray<{ readonly start: number; readonly end: number }>,
+): BufferReclaimPlan {
+  const edits: TextEdit[] = [];
+  const coveredSpans: Array<{ readonly start: number; readonly end: number }> = [];
+  const diagnostics: BufferReclaimDiagnostic[] = [];
+
+  const overlapsAny = (start: number, end: number): boolean => {
+    for (const s of existingCoveredSpans) {
+      if (start < s.end && end > s.start) return true;
+    }
+    for (const s of coveredSpans) {
+      if (start < s.end && end > s.start) return true;
+    }
+    return false;
+  };
+
+  const hasEvalOrWith = (node: ts.Node): boolean => {
+    let bad = false;
+    const scan = (n: ts.Node): void => {
+      if (bad) return;
+      if (ts.isWithStatement(n)) { bad = true; return; }
+      if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "eval") { bad = true; return; }
+      ts.forEachChild(n, scan);
+    };
+    scan(node);
+    return bad;
+  };
+
+  const analyzeAsyncBlock = (block: ts.Block): void => {
+    if (hasEvalOrWith(block)) return;
+    const stmts = block.statements;
+    if (stmts.length < 2) return;
+
+    const stmtHasAwait: boolean[] = stmts.map((s) => containsAwaitOutsideNestedFn(s));
+    if (!stmtHasAwait.some(Boolean)) return;
+
+    const stmtRefs: Array<Set<string>> = stmts.map((s) => collectReferencedIdentifiers([s]));
+    const capturedInNestedFn = new Set<string>();
+    const scanNested = (n: ts.Node, inNested: boolean): void => {
+      if (
+        ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n) ||
+        ts.isGetAccessorDeclaration(n) ||
+        ts.isSetAccessorDeclaration(n) ||
+        ts.isConstructorDeclaration(n) ||
+        ts.isClassDeclaration(n) ||
+        ts.isClassExpression(n)
+      ) {
+        ts.forEachChild(n, (c) => scanNested(c, true));
+        return;
+      }
+      if (inNested && ts.isIdentifier(n) && isValueIdentifierReference(n)) {
+        capturedInNestedFn.add(n.text);
+      }
+      ts.forEachChild(n, (c) => scanNested(c, inNested));
+    };
+    for (const s of stmts) scanNested(s, false);
+
+    const dropsBeforeStmt = new Map<number, string[]>();
+    const constToLetEdits: TextEdit[] = [];
+
+    for (let i = 0; i < stmts.length - 1; i++) {
+      const stmt = stmts[i]!;
+      if (!ts.isVariableStatement(stmt)) continue;
+      const flags = stmt.declarationList.flags;
+      const isConst = (flags & ts.NodeFlags.Const) !== 0;
+      const isLet = (flags & ts.NodeFlags.Let) !== 0;
+      if (!isConst && !isLet) continue;
+      if (stmt.declarationList.declarations.length !== 1) continue;
+
+      const decl = stmt.declarationList.declarations[0]!;
+      if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+      const varName = decl.name.text;
+      if (varName.startsWith("__ak_") || capturedInNestedFn.has(varName)) continue;
+      if (!isLikelyHeapPayloadInit(decl.initializer)) continue;
+      if (ts.isNewExpression(decl.initializer) && ts.isIdentifier(decl.initializer.expression)) {
+        const cn = decl.initializer.expression.text;
+        if (cn === "ArrayBuffer" || TYPED_ARRAY_CTORS.has(cn)) continue;
+      }
+
+      let lastUseIdx = i;
+      for (let j = i + 1; j < stmts.length; j++) {
+        if (stmtRefs[j]!.has(varName)) lastUseIdx = j;
+      }
+
+      let nextAwaitIdx = -1;
+      for (let j = lastUseIdx + 1; j < stmts.length; j++) {
+        if (stmtHasAwait[j]) {
+          nextAwaitIdx = j;
+          break;
+        }
+      }
+      if (nextAwaitIdx === -1) continue;
+      const declStart = stmt.getStart(sf);
+      const awaitStmt = stmts[nextAwaitIdx]!;
+      const awaitStart = awaitStmt.getStart(sf);
+      if (overlapsAny(declStart, stmt.getEnd()) || overlapsAny(awaitStart, awaitStart + 1)) continue;
+
+      if (isConst) {
+        const kwStart = stmt.declarationList.getStart(sf);
+        if (source.slice(kwStart, kwStart + 5) !== "const") continue;
+        constToLetEdits.push({ start: kwStart, end: kwStart + 5, replacement: "let" });
+        coveredSpans.push({ start: kwStart, end: kwStart + 5 });
+      }
+      const list = dropsBeforeStmt.get(nextAwaitIdx) ?? [];
+      list.push(varName);
+      dropsBeforeStmt.set(nextAwaitIdx, list);
+    }
+
+    if (dropsBeforeStmt.size === 0) return;
+
+    for (const e of constToLetEdits) edits.push(e);
+    for (const [awaitIdx, names] of dropsBeforeStmt) {
+      const awaitStmt = stmts[awaitIdx]!;
+      const pos = awaitStmt.getStart(sf);
+      const dropCode = names.map((n) => `${n} = undefined;`).join(" ") + " ";
+      edits.push({ start: pos, end: pos, replacement: dropCode });
+      coveredSpans.push({ start: pos, end: pos + 1 });
+      diagnostics.push({ kind: "compiled", site: "ts:preAwaitDrop" });
+    }
+  };
+
+  const walk = (n: ts.Node): void => {
+    if (ts.isTypeNode(n)) return;
+    if (
+      (ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n)) &&
+      n.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) &&
+      n.body &&
+      ts.isBlock(n.body)
+    ) {
+      analyzeAsyncBlock(n.body);
+    }
+    ts.forEachChild(n, walk);
+  };
+
+  walk(sf);
   return { edits, coveredSpans, diagnostics };
 }

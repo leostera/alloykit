@@ -14,6 +14,7 @@
  *  4. Lazy-stack errors via `_ERR` sentinel + `_fail`/`_prop`/`_fp` unwinding
  */
 
+import { GENERIC_ES_ANY, type TargetProfile } from "@alloykit/core";
 import {
   canRejectKeys,
   mayAcceptUndefined,
@@ -433,6 +434,7 @@ class SchemaCodeEmitter {
   private readonly prefix: string;
   private readonly rtPrefix: string;
   private readonly registry: SharedEmitRegistry | null;
+  private readonly target: TargetProfile;
   readonly usedRuntime = new Set<string>();
   private readonly regexes = new Map<string, string>();
   private readonly valueSets = new Map<string, string>();
@@ -447,11 +449,16 @@ class SchemaCodeEmitter {
   private readonly sharedWorklist: Array<{ readonly id: NodeId; readonly nonStrict: boolean; readonly fnName: string }> = [];
   private usesNumKeyRegex = false;
 
-  constructor(ir: CompiledIR, prefix: string, rtPrefix: string, registry?: SharedEmitRegistry) {
+  constructor(ir: CompiledIR, prefix: string, rtPrefix: string, registry?: SharedEmitRegistry, target: TargetProfile = GENERIC_ES_ANY) {
     this.ir = ir;
     this.prefix = prefix;
     this.rtPrefix = rtPrefix;
     this.registry = registry ?? null;
+    this.target = target;
+  }
+
+  private arrHasIdx(arrVar: string, idxVar: string): string {
+    return this.target.arrayHoleCheck === "in" ? `(${idxVar} in ${arrVar})` : `Object.hasOwn(${arrVar}, ${idxVar})`;
   }
 
   private rt(name: string): string {
@@ -1569,13 +1576,32 @@ class SchemaCodeEmitter {
         lines.push(`  for (const _k of Object.keys(v)) { if (${isUndeclaredExpr()}) return ${fail}("unrecognized keys"); }`);
       }
     } else if (effectiveMode.kind === "strip") {
+      // #5 Cross-Engine JIT Fix: NEVER call delete _o[_k] (triggers 189x SM / 12.1x JSC / V8 dictionary-mode cliff!).
+      // Instead detect undeclared keys and build a fresh monomorphic object copying ONLY declared keys!
+      lines.push(`  let _hasEx = false;`);
       lines.push(`  for (const _k of Object.keys(v)) {`);
-      if (node.properties.length > 0) lines.push(`    if (${isUndeclaredExpr()}) {`);
-      lines.push(emitEnsureClone("      "));
-      lines.push(`      delete _o[_k];`);
-      if (node.properties.length > 0) lines.push(`    }`);
+      if (node.properties.length > 0) {
+        lines.push(`    if (${isUndeclaredExpr()}) { _hasEx = true; break; }`);
+      } else {
+        lines.push(`    _hasEx = true; break;`);
+      }
       lines.push(`  }`);
-      lines.push(`  if (_o === v && Object.getPrototypeOf(v) === Object.prototype) _o = ${arkClone()}(v);`);
+      lines.push(`  if (_hasEx) {`);
+      lines.push(`    const _src = _o;`);
+      lines.push(`    const _proto = Object.getPrototypeOf(v);`);
+      lines.push(`    _o = _proto === Object.prototype ? {} : Object.create(_proto);`);
+      for (const prop of node.properties) {
+        const keyLit = jsString(prop.key);
+        const readSrc = jsPropAccess("_src", prop.key);
+        lines.push(`    if (Object.hasOwn(_src, ${keyLit})) {`);
+        lines.push(emitWriteProp("      ", prop.key, readSrc));
+        lines.push(`    }`);
+      }
+      lines.push(`    const _syms = Object.getOwnPropertySymbols(_src);`);
+      lines.push(`    for (let _si = 0; _si < _syms.length; _si++) { const _s = _syms[_si]; if (Object.prototype.propertyIsEnumerable.call(_src, _s)) _o[_s] = _src[_s]; }`);
+      lines.push(`  } else if (_o === v && Object.getPrototypeOf(v) === Object.prototype) {`);
+      lines.push(`    _o = ${arkClone()}(v);`);
+      lines.push(`  }`);
     } else if (effectiveMode.kind === "catchall") {
       lines.push(`  for (const _k of Object.keys(v)) {`);
       lines.push(`    const _cv = v[_k];`);
@@ -1987,16 +2013,16 @@ class SchemaCodeEmitter {
           lines.push(`  let _out = null;`);
           lines.push(`  for (let _i = 0, _len = v.length; _i < _len; _i++) {`);
           if (node.preserveSparseHoles === "skip") {
-            lines.push(`    if (!Object.hasOwn(v, _i)) continue;`);
+            lines.push(`    if (!${this.arrHasIdx("v", "_i")}) continue;`);
           } else {
-            lines.push(`    if (!Object.hasOwn(v, _i)) return ${this.rt("_fp")}("missing array item", "[" + _i + "]");`);
+            lines.push(`    if (!${this.arrHasIdx("v", "_i")}) return ${this.rt("_fp")}("missing array item", "[" + _i + "]");`);
           }
           lines.push(`    const _el = v[_i];`);
           lines.push(`    const _r = ${this.callFn(node.element)}(_el);`);
           lines.push(`    if (_r === ${errSym()}) return ${propFn()}("[" + _i + "]");`);
           lines.push(`    if (_out !== null) { _out[_i] = _r; } else if (_r !== _el) {`);
           lines.push(`      _out = new Array(_len);`);
-          lines.push(`      for (let _j = 0; _j < _i; _j++) { if (Object.hasOwn(v, _j)) _out[_j] = v[_j]; }`);
+          lines.push(`      for (let _j = 0; _j < _i; _j++) { if (${this.arrHasIdx("v", "_j")}) _out[_j] = v[_j]; }`);
           lines.push(`      _out[_i] = _r;`);
           lines.push(`    }`);
           lines.push(`  }`);
@@ -2016,7 +2042,7 @@ class SchemaCodeEmitter {
           if (inlineEl) {
             if (checkHoles) lines.push(`  let _hole = false;`);
             lines.push(`  for (let _i = 0, _len = v.length; _i < _len; _i++) {`);
-            if (checkHoles) lines.push(`    if (!Object.hasOwn(v, _i)) _hole = true;`);
+            if (checkHoles) lines.push(`    if (!${this.arrHasIdx("v", "_i")}) _hole = true;`);
             lines.push(`    const _el = v[_i];`);
             lines.push(...inlineEl);
             lines.push(`  }`);
@@ -2030,7 +2056,7 @@ class SchemaCodeEmitter {
             lines.push(`    const _el = v[_i];`);
             lines.push(`    const _r = ${this.callFn(node.element)}(_el);`);
             lines.push(`    if (_r === ${errSym()}) return ${propFn()}("[" + _i + "]");`);
-            const cowCond = checkHoles ? `_r !== _el || !Object.hasOwn(v, _i)` : `_r !== _el`;
+            const cowCond = checkHoles ? `_r !== _el || !${this.arrHasIdx("v", "_i")}` : `_r !== _el`;
             lines.push(`    if (_out !== null) { _out[_i] = _r; } else if (${cowCond}) {`);
             lines.push(`      _out = new Array(_len);`);
             lines.push(`      for (let _j = 0; _j < _i; _j++) _out[_j] = v[_j];`);
@@ -2543,10 +2569,11 @@ export function emitInlineParser(
     readonly kind?: "parser" | "json";
     readonly resultStyle?: ParserResultStyle;
     readonly sharedRegistry?: SharedEmitRegistry;
+    readonly target?: TargetProfile;
   },
 ): InlineEmitResult {
   const rtPrefix = options.rtPrefix ?? "__ak_sc_";
-  const emitter = new SchemaCodeEmitter(ir, options.prefix, rtPrefix, options.sharedRegistry);
+  const emitter = new SchemaCodeEmitter(ir, options.prefix, rtPrefix, options.sharedRegistry, options.target);
   const { decls, rootFnName } = emitter.emitDeclsAndRoot();
 
   const kind = options.kind ?? "parser";

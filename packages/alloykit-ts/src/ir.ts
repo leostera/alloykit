@@ -3,6 +3,8 @@
  * Zero dependency on TypeScript, esbuild, or any runtime library.
  */
 
+import { GENERIC_ES_ANY, type TargetProfile } from "@alloykit/core";
+
 export class AlloyTsUnsupportedError extends Error {
   constructor(message: string) {
     super(message);
@@ -67,7 +69,9 @@ export interface ArrayPipelineIR {
  *   4. `new Map(xs.map(x => [k, v]))` and `Object.fromEntries(xs.map(x => [k, v]))`
  *      scalarize the `[k, v]` pair completely (zero intermediate array AND zero N tuple allocations!).
  */
-export function emitFusedPipeline(ir: ArrayPipelineIR, id: number): string {
+export function emitFusedPipeline(ir: ArrayPipelineIR, id: number, target: TargetProfile = GENERIC_ES_ANY): string {
+  const hasIdx = (arr: string, idx: string): string =>
+    target.arrayHoleCheck === "hasOwn" ? `Object.hasOwn(${arr}, ${idx})` : `(${idx} in ${arr})`;
   const arrVar = `__ak_a${id}`;
   const idxVar = `__ak_i${id}`;
   const lenVar = `__ak_n${id}`;
@@ -115,7 +119,7 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number): string {
       `const ${subLen} = ${subVar}.length;`,
       `for (let ${subIdx} = 0; ${subIdx} < ${subLen}; ${subIdx}++) {`,
       `const ${subEl} = ${subVar}[${subIdx}];`,
-      `if (${subEl} === undefined && !(${subIdx} in ${subVar})) continue;`,
+      `if (${subEl} === undefined && !${hasIdx(subVar, subIdx)}) continue;`,
       ...buildStageBody(stageIdx + 1, subEl, emitLeaf),
       `}`,
       `} else {`,
@@ -303,12 +307,12 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number): string {
     `for (let ${idxVar} = 0; ${idxVar} < ${lenVar}; ${idxVar}++) {`,
     `const ${valVar} = ${arrVar}[${idxVar}];`,
     ...(ir.terminal.kind === "join" && !hasFilterOrFlatMap
-      ? [`if (${valVar} === undefined && !(${idxVar} in ${arrVar})) { if (${firstVar}) { ${firstVar} = false; } else { ${outVar} += __ak_sep${id}; } continue; }`]
+      ? [`if (${valVar} === undefined && !${hasIdx(arrVar, idxVar)}) { if (${firstVar}) { ${firstVar} = false; } else { ${outVar} += __ak_sep${id}; } continue; }`]
       : ir.terminal.kind === "mathExtreme" && !hasFilterOrFlatMap
-        ? [`if (${valVar} === undefined && !(${idxVar} in ${arrVar})) return NaN;`]
+        ? [`if (${valVar} === undefined && !${hasIdx(arrVar, idxVar)}) return NaN;`]
         : (ir.terminal.kind === "find" || ir.terminal.kind === "findIndex") && !hasFilterOrFlatMap
-          ? [`if (${valVar} === undefined && !(${idxVar} in ${arrVar})) { ${leafEmitter("undefined").join(" ")} continue; }`]
-          : [`if (${valVar} === undefined && !(${idxVar} in ${arrVar})) continue;`]),
+          ? [`if (${valVar} === undefined && !${hasIdx(arrVar, idxVar)}) { ${leafEmitter("undefined").join(" ")} continue; }`]
+          : [`if (${valVar} === undefined && !${hasIdx(arrVar, idxVar)}) continue;`]),
     ...innerLoop,
     `}`,
     ...epilogue,
