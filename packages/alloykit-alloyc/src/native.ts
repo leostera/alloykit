@@ -473,10 +473,9 @@ export async function compileBundleNative(
  * so `"auto"` mode stays 100% lossless during migration to Rust.
  */
 function needsTsFallbackInAutoMode(code: string, _options: CompileBundleAutoOptions): boolean {
-  // Only adapters not yet ported to Rust fall back to TS (Hono, Zod, Valibot, zValidator,
+  // Only adapters not yet ported to Rust fall back to TS (Hono, Zod, Valibot, zValidator, tRPC,
   // all 9 AIR targets, and SourceMap V3 chaining now run natively in Rust!).
   if (
-    code.includes("initTRPC") ||
     code.includes("createMachine") ||
     code.includes("xstate.init")
   ) {

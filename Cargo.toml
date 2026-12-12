@@ -11,6 +11,7 @@ members = [
     "crates/alloyc-adapter",
     "crates/alloyc-adapter-hono",
     "crates/alloyc-adapter-schema",
+    "crates/alloyc-adapter-trpc",
     "crates/alloyc-opt",
     "crates/alloyc-cli",
     "crates/alloyc-napi",

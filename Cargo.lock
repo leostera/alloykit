@@ -73,6 +73,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloyc-adapter-trpc"
+version = "0.1.0"
+dependencies = [
+ "alloyc-adapter",
+ "alloyc-air",
+ "alloyc-codegen-js",
+ "alloyc-mir",
+ "alloyc-opt",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_span",
+ "oxc_syntax",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "alloyc-air"
 version = "0.1.0"
 dependencies = [
@@ -86,6 +106,7 @@ dependencies = [
  "alloyc-adapter",
  "alloyc-adapter-hono",
  "alloyc-adapter-schema",
+ "alloyc-adapter-trpc",
  "alloyc-air",
  "alloyc-opt",
  "clap",
@@ -119,6 +140,7 @@ dependencies = [
  "alloyc-adapter",
  "alloyc-adapter-hono",
  "alloyc-adapter-schema",
+ "alloyc-adapter-trpc",
  "alloyc-air",
  "alloyc-opt",
  "napi",
