@@ -1,5 +1,5 @@
 use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter};
-use alloyc_air::schema::{emit_valibot_parser, emit_zod_compile_fn, emit_zod_parser, SchemaIr};
+use alloyc_air::schema::{emit_valibot_parser, emit_zod_parser, SchemaIr};
 use alloyc_mir::TextEdit;
 use oxc_ast::ast::{BindingPattern, CallExpression, Expression, Program, Statement};
 use oxc_ast_visit::{walk, Visit};
@@ -441,12 +441,64 @@ impl BundleAdapter for ZodAdapter {
             return AdapterResult::default();
         }
 
-        // 4. Emit monomorphic parsers for every compiled schema var, inline zValidator schema, and z.compile() site
+        // 4. Fixed-point escape pruning: never replace a top-level schema binding `S` if an
+        //    uncompiled combinator (e.g. `z.object({ id: S })` on an uncompiled schema with
+        //    custom `.transform(v, ctx)`) still requires `S._zod` metadata!
+        let mut safe_root_vars: FxHashSet<String> = root_vars
+            .iter()
+            .filter(|v| inspected_map.contains_key(*v) && decl_inits.contains_key(*v))
+            .cloned()
+            .collect();
+        let mut compile_decl_vars: FxHashSet<String> = FxHashSet::default();
+        for (tmp, start, end, is_compile) in &inline_targets {
+            if *is_compile && inspected_map.contains_key(tmp) {
+                for (vn, &(_, ds, de)) in &decl_inits {
+                    if ds == *start && de == *end {
+                        safe_root_vars.insert(vn.clone());
+                        compile_decl_vars.insert(vn.clone());
+                    }
+                }
+            }
+        }
+        let compiled_inline_spans: Vec<(usize, usize)> = inline_targets
+            .iter()
+            .filter(|(tmp, _, _, _)| inspected_map.contains_key(tmp))
+            .map(|(_, s, e, _)| (*s, *e))
+            .collect();
+
+        loop {
+            let mut skip_spans: Vec<(usize, usize)> = compiled_inline_spans.clone();
+            for v in &safe_root_vars {
+                if let Some(&(_, s, e)) = decl_inits.get(v) {
+                    skip_spans.push((s, e));
+                }
+            }
+            let mut esc = SchemaEscapeVisitor {
+                safe_vars: &safe_root_vars,
+                hono_wrapper_fns: &hono_wrapper_fns,
+                valibot_call_fns: &valibot_call_fns,
+                skip_spans: &skip_spans,
+                shadowed: FxHashSet::default(),
+                escaped: FxHashSet::default(),
+            };
+            esc.visit_program(ctx.program);
+            if esc.escaped.is_empty() {
+                break;
+            }
+            for v in esc.escaped {
+                safe_root_vars.remove(&v);
+            }
+        }
+
+        // 5. Emit monomorphic parsers for every safe compiled schema var, inline zValidator schema, and z.compile() site
         let mut edits = Vec::new();
         let mut compiled_sites = 0usize;
         let mut erased_pkgs = FxHashSet::default();
 
         for (idx, var_name) in root_vars.iter().enumerate() {
+            if !safe_root_vars.contains(var_name) || compile_decl_vars.contains(var_name) {
+                continue;
+            }
             let Some(insp) = inspected_map.get(var_name) else {
                 continue;
             };
@@ -469,10 +521,20 @@ impl BundleAdapter for ZodAdapter {
             let Some(insp) = inspected_map.get(tmp) else {
                 continue;
             };
+            // If this z.compile(...) is the initializer of an escaped top-level var, skip replacing it!
+            if *is_compile {
+                let is_escaped_decl = decl_inits.iter().any(|(vn, &(_, ds, de))| {
+                    ds == *start && de == *end && !safe_root_vars.contains(vn)
+                });
+                if is_escaped_decl {
+                    continue;
+                }
+            }
             let prefix = format!("__ak_zi{idx}");
             let replacement = if *is_compile {
                 erased_pkgs.insert("zod".to_string());
-                emit_zod_compile_fn(&insp.ir, &prefix)
+                // Zod v4 z.compile(S) returns a schema object ({ parse, safeParse, ... })!
+                emit_zod_parser(&insp.ir, &prefix)
             } else if insp.vendor == "valibot" {
                 erased_pkgs.insert("valibot".to_string());
                 emit_valibot_parser(&insp.ir, &prefix)
@@ -663,6 +725,128 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
         }
 
         walk::walk_call_expression(self, call);
+    }
+}
+
+struct SchemaEscapeVisitor<'a> {
+    safe_vars: &'a FxHashSet<String>,
+    hono_wrapper_fns: &'a FxHashSet<String>,
+    valibot_call_fns: &'a FxHashSet<String>,
+    skip_spans: &'a [(usize, usize)],
+    shadowed: FxHashSet<String>,
+    escaped: FxHashSet<String>,
+}
+
+impl SchemaEscapeVisitor<'_> {
+    fn is_skipped(&self, start: usize, end: usize) -> bool {
+        self.skip_spans
+            .iter()
+            .any(|&(s, e)| start >= s && end <= e)
+    }
+}
+
+impl<'a> Visit<'a> for SchemaEscapeVisitor<'_> {
+    fn visit_function(
+        &mut self,
+        func: &oxc_ast::ast::Function<'a>,
+        flags: oxc_syntax::scope::ScopeFlags,
+    ) {
+        let prev = self.shadowed.clone();
+        if let Some(id) = &func.id {
+            self.shadowed.insert(id.name.as_str().to_string());
+        }
+        for p in &func.params.items {
+            let mut ns = Vec::new();
+            collect_binding_names(&p.pattern, &mut ns);
+            self.shadowed.extend(ns);
+        }
+        walk::walk_function(self, func, flags);
+        self.shadowed = prev;
+    }
+
+    fn visit_arrow_function_expression(
+        &mut self,
+        arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+    ) {
+        let prev = self.shadowed.clone();
+        for p in &arrow.params.items {
+            let mut ns = Vec::new();
+            collect_binding_names(&p.pattern, &mut ns);
+            self.shadowed.extend(ns);
+        }
+        walk::walk_arrow_function_expression(self, arrow);
+        self.shadowed = prev;
+    }
+
+    fn visit_expression(&mut self, expr: &Expression<'a>) {
+        let sp = expr.span();
+        if self.is_skipped(sp.start as usize, sp.end as usize) {
+            return;
+        }
+        walk::walk_expression(self, expr);
+    }
+
+    fn visit_static_member_expression(&mut self, me: &oxc_ast::ast::StaticMemberExpression<'a>) {
+        if let Expression::Identifier(id) = unwrap_parens(&me.object) {
+            let name = id.name.as_str();
+            if self.safe_vars.contains(name)
+                && !self.shadowed.contains(name)
+                && matches!(
+                    me.property.name.as_str(),
+                    "parse" | "safeParse" | "parseAsync" | "safeParseAsync" | "is"
+                )
+            {
+                return;
+            }
+        }
+        walk::walk_static_member_expression(self, me);
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if let Expression::Identifier(fn_id) = unwrap_parens(&call.callee) {
+            let fn_name = fn_id.name.as_str();
+            if (self.hono_wrapper_fns.contains(fn_name)
+                || matches!(fn_name, "zValidator" | "sValidator" | "vValidator"))
+                && call.arguments.len() >= 2
+            {
+                for (ai, arg) in call.arguments.iter().enumerate() {
+                    if ai == 1 {
+                        if let Some(Expression::Identifier(sid)) =
+                            arg.as_expression().map(unwrap_parens)
+                        {
+                            if self.safe_vars.contains(sid.name.as_str()) {
+                                continue;
+                            }
+                        }
+                    }
+                    self.visit_argument(arg);
+                }
+                return;
+            }
+            if self.valibot_call_fns.contains(fn_name) && call.arguments.len() >= 2 {
+                for (ai, arg) in call.arguments.iter().enumerate() {
+                    if ai == 0 {
+                        if let Some(Expression::Identifier(sid)) =
+                            arg.as_expression().map(unwrap_parens)
+                        {
+                            if self.safe_vars.contains(sid.name.as_str()) {
+                                continue;
+                            }
+                        }
+                    }
+                    self.visit_argument(arg);
+                }
+                return;
+            }
+        }
+        walk::walk_call_expression(self, call);
+    }
+
+    fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+        let name = it.name.as_str();
+        if self.safe_vars.contains(name) && !self.shadowed.contains(name) {
+            self.escaped.insert(name.to_string());
+        }
     }
 }
 

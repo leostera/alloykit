@@ -1037,6 +1037,88 @@ function collectCallSites(
   const sites: CandidateCallSite[] = [];
   const skipSubtree = new Set<ts.Node>(suppressedInnerCalls);
 
+  /**
+   * Soundness guard for declaration-site `z.compile(schema, opts?)` replacement in per-file mode:
+   * In Zod v4, `z.compile(S)` returns a full Zod schema object (with `._zod` metadata), so callers
+   * can compose it inside another `z.object({ id: idSchema })` or `idSchema.optional()`.
+   *
+   * In per-file mode we only replace `z.compile(...)` at its declaration site when:
+   * 1. It initializes a non-exported top-level `const`/`let`/`var` binding `id`, AND
+   * 2. Every value reference to `id` in the file is strictly `.parse()` / `.safeParse()` /
+   *    `.parseAsync()` / `.safeParseAsync()` / `zValidator(..., id)` / `sValidator(..., id)`.
+   * Exported bindings are left intact so cross-file uncompiled combinators (`z.object({ id })`)
+   * never crash with `Cannot read properties of undefined (reading 'optin')`; post-bundle `alloyc`
+   * handles whole-bundle compilation with full escape visibility.
+   */
+  const canSafelyReplaceZodCompileDecl = (callNode: ts.CallExpression): boolean => {
+    let cur: ts.Node = callNode;
+    while (cur.parent && ts.isParenthesizedExpression(cur.parent)) {
+      cur = cur.parent;
+    }
+    const decl = cur.parent;
+    if (!decl || !ts.isVariableDeclaration(decl) || decl.initializer !== cur || !ts.isIdentifier(decl.name)) {
+      return false;
+    }
+    const declList = decl.parent;
+    if (!declList || !ts.isVariableDeclarationList(declList)) return false;
+    const stmt = declList.parent;
+    if (!stmt || !ts.isVariableStatement(stmt) || stmt.parent !== sf) return false;
+
+    if (stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+      return false;
+    }
+
+    const varName = decl.name.text;
+    let safe = true;
+
+    const scan = (n: ts.Node, sh: ReadonlySet<string>): void => {
+      if (!safe) return;
+      if (n === decl) return;
+
+      if (ts.isExportSpecifier(n)) {
+        const localName = (n.propertyName ?? n.name).text;
+        if (localName === varName) {
+          safe = false;
+          return;
+        }
+      }
+
+      const nextSh = extendShadowedScope(n, sh);
+      if (ts.isIdentifier(n) && n.text === varName && !sh.has(varName) && isValueIdentifierReference(n)) {
+        const p = n.parent;
+        if (
+          ts.isPropertyAccessExpression(p) &&
+          !p.questionDotToken &&
+          p.expression === n &&
+          ts.isCallExpression(p.parent) &&
+          !p.parent.questionDotToken &&
+          p.parent.expression === p &&
+          (p.name.text === "parse" ||
+            p.name.text === "safeParse" ||
+            p.name.text === "parseAsync" ||
+            p.name.text === "safeParseAsync")
+        ) {
+          return;
+        }
+        if (
+          ts.isCallExpression(p) &&
+          p.arguments[1] === n &&
+          ts.isIdentifier(p.expression) &&
+          (zValidatorFns.has(p.expression.text) || sValidatorFns.has(p.expression.text))
+        ) {
+          return;
+        }
+        safe = false;
+        return;
+      }
+
+      ts.forEachChild(n, (c) => scan(c, nextSh));
+    };
+
+    scan(sf, new Set());
+    return safe;
+  };
+
   const visit = (node: ts.Node, shadowed: ReadonlySet<string>): void => {
     if (skipSubtree.has(node)) return;
 
@@ -1114,7 +1196,8 @@ function collectCallSites(
             !node.questionDotToken &&
             (node.arguments.length === 1 || node.arguments.length === 2) &&
             zodCompileNamed.has(node.expression.text) &&
-            !referencesAnyShadowedIdentifier(node.arguments[0]!, shadowed)
+            !referencesAnyShadowedIdentifier(node.arguments[0]!, shadowed) &&
+            canSafelyReplaceZodCompileDecl(node)
           ) {
             const schemaExpr = node.arguments[0]!;
             sites.push({
@@ -1224,7 +1307,8 @@ function collectCallSites(
             (node.arguments.length === 1 || node.arguments.length === 2) &&
             zodNamespaces.has(recv.text) &&
             method === "compile" &&
-            !referencesAnyShadowedIdentifier(node.arguments[0]!, shadowed)
+            !referencesAnyShadowedIdentifier(node.arguments[0]!, shadowed) &&
+            canSafelyReplaceZodCompileDecl(node)
           ) {
             const schemaExpr = node.arguments[0]!;
             sites.push({

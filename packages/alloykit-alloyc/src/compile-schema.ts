@@ -183,11 +183,183 @@ export async function compileBundledSchemas(
   let compiledCount = 0;
   let schemaIdx = 0;
 
-  // 1. Method-style schemas (Zod / Yup / ArkType) + top-level schemas passed to zValidator/sValidator/vValidator
+/**
+ * Bundle-wide fixed-point escape guard for top-level schema initializer replacement.
+ *
+ * Replacing `const idSchema = z.string().min(1)` (or `z.compile(...)`) with `_wrapZod(...)`
+ * strips Zod's internal `._zod` metadata. That is ONLY sound if every bundle-wide reference
+ * to `idSchema` is either:
+ *   - a parser invocation (`.parse`, `.safeParse`, `.parseAsync`, `.safeParseAsync`, `.is`, `["~standard"]`),
+ *   - a Hono validator argument (`zValidator(t, idSchema)` / `sValidator` / `vValidator`), OR
+ *   - inside the initializer of another top-level schema variable that is ALSO being replaced
+ *     (or an inline Hono validator schema expression that is ALSO being replaced).
+ *
+ * If an uncompiled schema (e.g. one with a custom `.transform((v, ctx) => ...)`) composes
+ * `idSchema` via `z.object({ id: idSchema })`, fixed-point pruning removes `idSchema` from
+ * `safeVars` so it retains its real `._zod` metadata at runtime!
+ */
+function pruneEscapedSchemaVars(
+  sf: ts.SourceFile,
+  fp: BundleFingerprint,
+  compiledVars: ReadonlySet<string>,
+  compiledInlineRanges: ReadonlyArray<{ readonly start: number; readonly end: number }>,
+): Set<string> {
+  const safeVars = new Set<string>(compiledVars);
+  if (safeVars.size === 0) return safeVars;
+
+  const isInsideRange = (pos: number, r: { readonly start: number; readonly end: number }): boolean =>
+    pos >= r.start && pos < r.end;
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    // Collect active replaced spans: initializers of surviving `safeVars` + compiled inline validator exprs
+    const activeInitNodes = new Set<ts.Node>();
+    for (const v of safeVars) {
+      const info = fp.declInits.get(v);
+      if (info) activeInitNodes.add(info.init);
+    }
+
+    const escaped = new Set<string>();
+
+    const visit = (n: ts.Node, shadowed: ReadonlySet<string>): void => {
+      // Skip subtrees whose entire expression is being replaced by a compiled parser!
+      if (activeInitNodes.has(n)) return;
+      const nStart = n.getStart(sf);
+      if (compiledInlineRanges.some((r) => isInsideRange(nStart, r))) return;
+
+      // Skip binding name of a variable declaration itself
+      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
+        if (n.initializer) visit(n.initializer, shadowed);
+        return;
+      }
+
+      // Compute lexical shadowing for functions/blocks/catch
+      let nextSh = shadowed;
+      if (ts.isFunctionLike(n)) {
+        const s = new Set(shadowed);
+        if ("name" in n && n.name && ts.isIdentifier(n.name)) s.add(n.name.text);
+        for (const p of n.parameters) {
+          if (ts.isIdentifier(p.name)) s.add(p.name.text);
+        }
+        nextSh = s;
+      } else if (ts.isCatchClause(n) && n.variableDeclaration && ts.isIdentifier(n.variableDeclaration.name)) {
+        const s = new Set(shadowed);
+        s.add(n.variableDeclaration.name.text);
+        nextSh = s;
+      }
+
+      if (ts.isIdentifier(n) && safeVars.has(n.text) && !shadowed.has(n.text)) {
+        const p = n.parent;
+        // Skip non-value positions (property name, label, export specifier, etc.)
+        if (
+          (ts.isPropertyAccessExpression(p) && p.name === n) ||
+          (ts.isPropertyAssignment(p) && p.name === n) ||
+          (ts.isMethodDeclaration(p) && p.name === n) ||
+          (ts.isParameter(p) && p.name === n) ||
+          ts.isExportSpecifier(p)
+        ) {
+          return;
+        }
+        // Safe: `S.parse(...)`, `S.safeParse(...)`, `S.parseAsync(...)`, `S.safeParseAsync(...)`, `S.is(...)`
+        if (
+          ts.isPropertyAccessExpression(p) &&
+          !p.questionDotToken &&
+          p.expression === n &&
+          (p.name.text === "parse" ||
+            p.name.text === "safeParse" ||
+            p.name.text === "parseAsync" ||
+            p.name.text === "safeParseAsync" ||
+            p.name.text === "is")
+        ) {
+          return;
+        }
+        // Safe: `S["~standard"]`
+        if (
+          ts.isElementAccessExpression(p) &&
+          p.expression === n &&
+          ts.isStringLiteral(p.argumentExpression) &&
+          p.argumentExpression.text === "~standard"
+        ) {
+          return;
+        }
+        // Safe: `zValidator("json", S, ...)` / `sValidator` / `vValidator`
+        if (
+          ts.isCallExpression(p) &&
+          p.arguments[1] === n &&
+          ts.isIdentifier(p.expression) &&
+          fp.honoValidators.has(p.expression.text)
+        ) {
+          return;
+        }
+        // Safe: Valibot bare call `safeParse(S, x)` / `parse(S, x)` / `is(S, x)`
+        if (
+          ts.isCallExpression(p) &&
+          p.arguments[0] === n &&
+          ts.isIdentifier(p.expression) &&
+          (fp.valibot.safeParseFns.has(p.expression.text) ||
+            fp.valibot.parseFns.has(p.expression.text) ||
+            fp.valibot.isFns.has(p.expression.text))
+        ) {
+          return;
+        }
+        // Anything else (e.g. uncompiled `z.object({ id: S })`, `S.optional()`, `export { S }`) escapes!
+        escaped.add(n.text);
+        return;
+      }
+
+      ts.forEachChild(n, (c) => visit(c, nextSh));
+    };
+
+    visit(sf, new Set());
+
+    for (const v of escaped) {
+      if (safeVars.delete(v)) {
+        changed = true;
+      }
+    }
+  }
+
+  return safeVars;
+}
+
+  // Pre-filter top-level vars & inline sites that extracted IR cleanly, then run fixed-point escape pruning!
+  const extractedVars = new Map<
+    string,
+    { readonly ir: CompiledIR; readonly style: ParserResultStyle; readonly pkg: string }
+  >();
   for (const varName of allMethodVars) {
     const outcome = outcomes[`var:${varName}`];
     if (!outcome || !outcome.ok) continue;
     const extracted = extractIRFromLiveValue(outcome.value);
+    if (!extracted) continue;
+    if (fp.declInits.has(varName)) {
+      extractedVars.set(varName, extracted);
+    }
+  }
+
+  const compiledInlineRanges: Array<{ readonly start: number; readonly end: number }> = [];
+  const extractedInline = new Map<
+    number,
+    { readonly ir: CompiledIR; readonly style: ParserResultStyle; readonly pkg: string }
+  >();
+  honoValSites.inlineSites.forEach((hv, idx) => {
+    const outcome = outcomes[`hval:${idx}`];
+    if (!outcome || !outcome.ok) return;
+    const extracted = extractIRFromLiveValue(outcome.value);
+    if (!extracted) return;
+    extractedInline.set(idx, extracted);
+    compiledInlineRanges.push({
+      start: hv.schemaExpr.getStart(sf),
+      end: hv.schemaExpr.getEnd(),
+    });
+  });
+
+  const safeVarNames = pruneEscapedSchemaVars(sf, fp, new Set(extractedVars.keys()), compiledInlineRanges);
+
+  // 1. Method-style schemas (Zod / Yup / ArkType) + top-level schemas passed to zValidator/sValidator/vValidator
+  for (const varName of safeVarNames) {
+    const extracted = extractedVars.get(varName);
     if (!extracted) continue;
     const info = fp.declInits.get(varName);
     if (!info) continue;
@@ -214,9 +386,7 @@ export async function compileBundledSchemas(
 
   // 1b. Inline Hono validator schema arguments (`zValidator("json", z.object(...))`, `sValidator`, `vValidator`)
   honoValSites.inlineSites.forEach((hv, idx) => {
-    const outcome = outcomes[`hval:${idx}`];
-    if (!outcome || !outcome.ok) return;
-    const extracted = extractIRFromLiveValue(outcome.value);
+    const extracted = extractedInline.get(idx);
     if (!extracted) return;
 
     const emitted = emitInlineParser(extracted.ir, {

@@ -1573,25 +1573,18 @@ describe("@alloykit/schema differential oracle", () => {
     const dir = await mkdtemp(join(tmpdir(), "alloykit-zcompile-"));
     try {
       await writeFile(
-        join(dir, "schemas.ts"),
+        join(dir, "entry.ts"),
         `
         import { z } from "zod";
         type BrandId = string & { readonly __brand: "BrandId" };
         const ID_RE = /^[a-z0-9_-]+$/;
-        export const idSchema = z.compile(
+        const idSchema = z.compile(
           z.object({ id: z.string().min(1).regex(ID_RE).transform((v): BrandId => v as BrandId) }),
           { strict: true },
         );
-        `,
-      );
-      await writeFile(
-        join(dir, "entry.ts"),
-        `
-        import { idSchema } from "./schemas";
         export function parseId(x: unknown) {
           return idSchema.safeParse(x);
         }
-        export { idSchema };
         `,
       );
       const cOut = join(dir, "compiled.mjs");
@@ -1611,11 +1604,57 @@ describe("@alloykit/schema differential oracle", () => {
       expect(compiledCode).not.toContain("new Function");
       const mod = (await import(pathToFileURL(cOut).href + "?t=" + Date.now())) as {
         parseId: (x: unknown) => { success: boolean; data?: unknown };
-        idSchema: { safeParse: (x: unknown) => { success: boolean; data?: unknown } };
       };
       expect(mod.parseId({ id: "user_1" })).toEqual({ success: true, data: { id: "user_1" } });
       expect(mod.parseId({ id: "NO!" }).success).toBe(false);
-      expect(mod.idSchema.safeParse({ id: "abc-2" })).toEqual({ success: true, data: { id: "abc-2" } });
+
+      // Soundness guard: exported `z.compile(...)` composed inside an uncompiled cross-file
+      // `z.object({ id: idSchema, raw: customTransform })` must retain `._zod` (zero `optin` crash!)
+      await writeFile(
+        join(dir, "a.ts"),
+        `
+        import * as z from "zod";
+        export const idSchema = z.compile(z.string().min(1), { strict: true });
+        `,
+      );
+      await writeFile(
+        join(dir, "b.ts"),
+        `
+        import * as z from "zod";
+        import { idSchema } from "./a";
+        export const rowSchema = z.compile(
+          z.object({
+            id: idSchema,
+            raw: z.string().transform((v, ctx) => {
+              if (!v) { ctx.addIssue({ code: "custom", message: "bad" }); return z.NEVER; }
+              return v.toUpperCase();
+            }),
+          }).strict(),
+          { strict: true },
+        );
+        export function parseRow(x: unknown) { return rowSchema.safeParse(x); }
+        `,
+      );
+      const bOut = join(dir, "composed.mjs");
+      await esbuild.build({
+        entryPoints: [join(dir, "b.ts")],
+        bundle: true,
+        format: "esm",
+        platform: "neutral",
+        mainFields: ["module", "main"],
+        target: "es2022",
+        outfile: bOut,
+        plugins: [makeSchemaEsbuildPlugin("fallback")],
+        nodePaths: NODE_PATHS,
+      });
+      const modB = (await import(pathToFileURL(bOut).href + "?t=" + Date.now())) as {
+        parseRow: (x: unknown) => { success: boolean; data?: unknown };
+      };
+      expect(modB.parseRow({ id: "abc", raw: "hi" })).toEqual({
+        success: true,
+        data: { id: "abc", raw: "HI" },
+      });
+      expect(modB.parseRow({ id: "abc", raw: "" }).success).toBe(false);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
