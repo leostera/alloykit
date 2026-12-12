@@ -81,7 +81,10 @@ export function lowPos(xs) {
     let (out, sites) = run_df(src);
     assert_eq!(sites, 2, "expected 2 fused Math.max/min sites:\n{out}");
     assert!(out.contains("-Infinity") && out.contains("Infinity"), "must preserve empty-array identities:\n{out}");
-    assert!(out.contains("return NaN"), "must propagate NaN & sparse holes:\n{out}");
+    assert!(
+        out.contains("=NaN") && !out.contains("return NaN"),
+        "must propagate sticky NaN & sparse holes without early-breaking before remaining ToNumber coercions (R12-13):\n{out}"
+    );
     assert!(out.contains("1/"), "must preserve -0 vs +0 semantics:\n{out}");
 }
 

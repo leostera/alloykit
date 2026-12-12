@@ -1,11 +1,13 @@
 use alloyc_air::{TargetProfile, GENERIC_ES_ANY};
 use alloyc_mir::{pick_safe_prefix, ScopeStack, TextEdit};
+use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    ArrowFunctionExpression, BindingPattern, CallExpression, Expression, ForStatementInit,
-    ForStatementLeft, Function, NewExpression, ObjectExpression, ObjectPropertyKind, Program,
-    PropertyKey, Statement, TryStatement,
+    ArrowFunctionExpression, BindingPattern, CallExpression, Declaration, Expression,
+    ForStatementInit, ForStatementLeft, Function, NewExpression, ObjectExpression,
+    ObjectPropertyKind, Program, PropertyKey, Statement, TryStatement,
 };
 use oxc_ast_visit::{walk, Visit};
+use oxc_regular_expression::{ConstructorParser, Options as RegexOptions};
 use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -74,6 +76,7 @@ pub fn run_licm_pass_for_target(
         enable_web_jsg,
         scope: ScopeStack::new(),
         depth: 0,
+        in_try: 0,
         hoisted_by_expr: FxHashMap::default(),
         hoisted_decls: Vec::new(),
         edits: Vec::new(),
@@ -166,6 +169,37 @@ fn collect_top_level_decls<'a>(program: &Program<'a>) -> FxHashSet<&'a str> {
                     out.insert(id.name.as_str());
                 }
             }
+            Statement::ExportDeclaration(ed) => match &ed.declaration {
+                Declaration::VariableDeclaration(vd) => {
+                    for d in &vd.declarations {
+                        collect_binding_str(&d.id, &mut out);
+                    }
+                }
+                Declaration::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        out.insert(id.name.as_str());
+                    }
+                }
+                Declaration::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        out.insert(id.name.as_str());
+                    }
+                }
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(ed) => match &ed.declaration {
+                oxc_ast::ast::ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        out.insert(id.name.as_str());
+                    }
+                }
+                oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        out.insert(id.name.as_str());
+                    }
+                }
+                _ => {}
+            },
             Statement::ImportDeclaration(imp) => {
                 if let Some(specs) = &imp.specifiers {
                     for s in specs {
@@ -193,7 +227,14 @@ fn collect_top_level_decls<'a>(program: &Program<'a>) -> FxHashSet<&'a str> {
 fn is_licm_tracked_global(name: &str) -> bool {
     matches!(
         name,
-        "TextEncoder" | "TextDecoder" | "RegExp" | "Intl" | "Response" | "Headers" | "URL"
+        "TextEncoder"
+            | "TextDecoder"
+            | "RegExp"
+            | "Intl"
+            | "Response"
+            | "Headers"
+            | "URL"
+            | "undefined"
     )
 }
 
@@ -242,29 +283,421 @@ fn push_stmt_decls<'a>(stmts: &[Statement<'a>], scope: &mut ScopeStack<'a>) {
                     scope.push_if(id.name.as_str(), is_licm_tracked_global);
                 }
             }
+            Statement::ExportDeclaration(ed) => match &ed.declaration {
+                Declaration::VariableDeclaration(vd) => {
+                    for d in &vd.declarations {
+                        push_binding_names(&d.id, scope);
+                    }
+                }
+                Declaration::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        scope.push_if(id.name.as_str(), is_licm_tracked_global);
+                    }
+                }
+                Declaration::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        scope.push_if(id.name.as_str(), is_licm_tracked_global);
+                    }
+                }
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(ed) => match &ed.declaration {
+                oxc_ast::ast::ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        scope.push_if(id.name.as_str(), is_licm_tracked_global);
+                    }
+                }
+                oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        scope.push_if(id.name.as_str(), is_licm_tracked_global);
+                    }
+                }
+                _ => {}
+            },
+            Statement::ImportDeclaration(imp) => {
+                if let Some(specs) = &imp.specifiers {
+                    for s in specs {
+                        match s {
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(sp) => {
+                                scope.push_if(sp.local.name.as_str(), is_licm_tracked_global);
+                            }
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                                scope.push_if(d.local.name.as_str(), is_licm_tracked_global);
+                            }
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(
+                                n,
+                            ) => {
+                                scope.push_if(n.local.name.as_str(), is_licm_tracked_global);
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
 }
 
-fn is_const_literal_arg(expr: &Expression<'_>) -> bool {
-    match unwrap_parens(expr) {
-        Expression::StringLiteral(_)
-        | Expression::NumericLiteral(_)
-        | Expression::BooleanLiteral(_)
-        | Expression::NullLiteral(_) => true,
-        Expression::ObjectExpression(obj) => obj.properties.iter().all(|p| match p {
-            oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
-                !op.key.is_expression() && is_const_literal_arg(&op.value)
-            }
-            _ => false,
-        }),
-        Expression::ArrayExpression(arr) => arr
-            .elements
-            .iter()
-            .all(|el| el.as_expression().is_some_and(is_const_literal_arg)),
-        _ => false,
+/// R12-6: Validate that `flags` contains only valid, unique, stateless JS RegExp flags
+/// (no `g`/`y`, no duplicates, no invalid letters, no `u`+`v` conflict).
+fn is_valid_stateless_regexp_flags(flags: &str) -> bool {
+    let mut seen: u8 = 0;
+    for b in flags.bytes() {
+        let bit = match b {
+            b'd' => 1 << 0,
+            b'i' => 1 << 1,
+            b'm' => 1 << 2,
+            b's' => 1 << 3,
+            b'u' => 1 << 4,
+            b'v' => 1 << 5,
+            _ => return false, // Rejects `g`, `y`, and any invalid flag like `z`
+        };
+        if (seen & bit) != 0 {
+            return false; // Duplicate flag -> SyntaxError in JS
+        }
+        seen |= bit;
     }
+    // `u` and `v` flags are mutually exclusive -> SyntaxError in JS
+    !((seen & (1 << 4)) != 0 && (seen & (1 << 5)) != 0)
+}
+
+/// R12-6: Validate `new RegExp(patternLit, flagsLit?)` syntax using `oxc_regular_expression`
+/// so hoisting to module top-level can NEVER throw `SyntaxError` on module import.
+fn is_valid_stateless_regexp_ctor(ne: &NewExpression<'_>, source: &str) -> bool {
+    if ne.arguments.is_empty() || ne.arguments.len() > 2 {
+        return false;
+    }
+    let Some(Expression::StringLiteral(pat_lit)) =
+        ne.arguments[0].as_expression().map(unwrap_parens)
+    else {
+        return false;
+    };
+    if pat_lit.value.as_str().is_none() {
+        return false;
+    }
+    let pat_src = &source[pat_lit.span.start as usize..pat_lit.span.end as usize];
+
+    let flags_src = if let Some(flag_arg) = ne.arguments.get(1) {
+        let Some(Expression::StringLiteral(fl_lit)) =
+            flag_arg.as_expression().map(unwrap_parens)
+        else {
+            return false;
+        };
+        let Some(flags) = fl_lit.value.as_str() else {
+            return false;
+        };
+        if !is_valid_stateless_regexp_flags(flags) {
+            return false;
+        }
+        Some(&source[fl_lit.span.start as usize..fl_lit.span.end as usize])
+    } else {
+        None
+    };
+
+    let alloc = Allocator::default();
+    ConstructorParser::new(&alloc, pat_src, flags_src, RegexOptions::default())
+        .parse()
+        .is_ok()
+}
+
+/// R12-7: Strict BCP-47 base locale tag validation (`lang[-Script][-Region]`, ASCII-only).
+/// Rejects malformed tags, Unicode extensions, private tags, or anything that could throw
+/// `RangeError` in `new Intl.NumberFormat(locale)` / `new Intl.DateTimeFormat(locale)`.
+fn is_valid_bcp47_locale(tag: &str) -> bool {
+    let mut parts = tag.split('-');
+    let Some(lang) = parts.next() else {
+        return false;
+    };
+    if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    let Some(second) = parts.next() else {
+        return true;
+    };
+    let is_script = second.len() == 4 && second.bytes().all(|b| b.is_ascii_alphabetic());
+    let is_region = |s: &str| {
+        (s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if is_script {
+        match parts.next() {
+            None => true,
+            Some(third) => is_region(third) && parts.next().is_none(),
+        }
+    } else {
+        is_region(second) && parts.next().is_none()
+    }
+}
+
+fn is_unshadowed_undefined(expr: &Expression<'_>, scope: &ScopeStack<'_>) -> bool {
+    matches!(
+        unwrap_parens(expr),
+        Expression::Identifier(id) if id.name.as_str() == "undefined" && !scope.is_shadowed("undefined")
+    )
+}
+
+fn extract_const_uint_in_range(expr: &Expression<'_>, min: u64, max: u64) -> Option<u64> {
+    let Expression::NumericLiteral(n) = unwrap_parens(expr) else {
+        return None;
+    };
+    let v = n.value;
+    if v.is_finite() && v.fract() == 0.0 && v >= min as f64 && v <= max as f64 {
+        Some(v as u64)
+    } else {
+        None
+    }
+}
+
+fn extract_const_str<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
+    match unwrap_parens(expr) {
+        Expression::StringLiteral(s) => s.value.as_str(),
+        _ => None,
+    }
+}
+
+fn is_valid_intl_number_format_options(obj: &ObjectExpression<'_>) -> bool {
+    let mut seen = FxHashSet::default();
+    let mut style: Option<&str> = None;
+    let mut has_currency = false;
+    let mut min_frac: Option<u64> = None;
+    let mut max_frac: Option<u64> = None;
+
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(op) = prop else {
+            return false;
+        };
+        let Some(key) = static_prop_key_name(&op.key) else {
+            return false;
+        };
+        if !seen.insert(key) {
+            return false;
+        }
+        let val = unwrap_parens(&op.value);
+        match key {
+            "localeMatcher" => {
+                if !matches!(extract_const_str(val), Some("lookup" | "best fit")) {
+                    return false;
+                }
+            }
+            "style" => {
+                let Some(s) = extract_const_str(val) else {
+                    return false;
+                };
+                if !matches!(s, "decimal" | "percent" | "currency") {
+                    return false;
+                }
+                style = Some(s);
+            }
+            "currency" => {
+                let Some(c) = extract_const_str(val) else {
+                    return false;
+                };
+                if !matches!(
+                    c,
+                    "USD"
+                        | "EUR"
+                        | "GBP"
+                        | "JPY"
+                        | "CAD"
+                        | "AUD"
+                        | "CHF"
+                        | "CNY"
+                        | "INR"
+                        | "BRL"
+                        | "MXN"
+                        | "KRW"
+                        | "SEK"
+                        | "NOK"
+                        | "DKK"
+                        | "NZD"
+                        | "SGD"
+                        | "HKD"
+                ) {
+                    return false;
+                }
+                has_currency = true;
+            }
+            "currencyDisplay" => {
+                if !matches!(
+                    extract_const_str(val),
+                    Some("symbol" | "narrowSymbol" | "code" | "name")
+                ) {
+                    return false;
+                }
+            }
+            "useGrouping" => {
+                if !matches!(val, Expression::BooleanLiteral(_)) {
+                    return false;
+                }
+            }
+            "minimumIntegerDigits" => {
+                if extract_const_uint_in_range(val, 1, 21).is_none() {
+                    return false;
+                }
+            }
+            "minimumFractionDigits" => {
+                let Some(v) = extract_const_uint_in_range(val, 0, 20) else {
+                    return false;
+                };
+                min_frac = Some(v);
+            }
+            "maximumFractionDigits" => {
+                let Some(v) = extract_const_uint_in_range(val, 0, 20) else {
+                    return false;
+                };
+                max_frac = Some(v);
+            }
+            "signDisplay" => {
+                if !matches!(
+                    extract_const_str(val),
+                    Some("auto" | "never" | "always" | "exceptZero")
+                ) {
+                    return false;
+                }
+            }
+            "notation" => {
+                if !matches!(
+                    extract_const_str(val),
+                    Some("standard" | "scientific" | "engineering" | "compact")
+                ) {
+                    return false;
+                }
+            }
+            "compactDisplay" => {
+                if !matches!(extract_const_str(val), Some("short" | "long")) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+
+    if style == Some("currency") && !has_currency {
+        return false;
+    }
+    if let (Some(mn), Some(mx)) = (min_frac, max_frac)
+        && mn > mx {
+            return false;
+        }
+    true
+}
+
+fn is_valid_intl_datetime_format_options(obj: &ObjectExpression<'_>) -> bool {
+    let mut seen = FxHashSet::default();
+    let mut has_style = false;
+    let mut has_component = false;
+
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(op) = prop else {
+            return false;
+        };
+        let Some(key) = static_prop_key_name(&op.key) else {
+            return false;
+        };
+        if !seen.insert(key) {
+            return false;
+        }
+        let val = unwrap_parens(&op.value);
+        match key {
+            "localeMatcher" => {
+                if !matches!(extract_const_str(val), Some("lookup" | "best fit")) {
+                    return false;
+                }
+            }
+            "timeZone" => {
+                if extract_const_str(val) != Some("UTC") {
+                    return false;
+                }
+            }
+            "hour12" => {
+                if !matches!(val, Expression::BooleanLiteral(_)) {
+                    return false;
+                }
+            }
+            "dateStyle" | "timeStyle" => {
+                if !matches!(
+                    extract_const_str(val),
+                    Some("full" | "long" | "medium" | "short")
+                ) {
+                    return false;
+                }
+                has_style = true;
+            }
+            "weekday" | "era" => {
+                if !matches!(extract_const_str(val), Some("long" | "short" | "narrow")) {
+                    return false;
+                }
+                has_component = true;
+            }
+            "year" | "day" | "hour" | "minute" | "second" => {
+                if !matches!(extract_const_str(val), Some("numeric" | "2-digit")) {
+                    return false;
+                }
+                has_component = true;
+            }
+            "month" => {
+                if !matches!(
+                    extract_const_str(val),
+                    Some("numeric" | "2-digit" | "long" | "short" | "narrow")
+                ) {
+                    return false;
+                }
+                has_component = true;
+            }
+            "timeZoneName" => {
+                if !matches!(extract_const_str(val), Some("short" | "long")) {
+                    return false;
+                }
+                has_component = true;
+            }
+            _ => return false,
+        }
+    }
+
+    // ECMA-402 forbids combining dateStyle/timeStyle with component options (throws TypeError).
+    !(has_style && has_component)
+}
+
+fn is_valid_intl_ctor(
+    ne: &NewExpression<'_>,
+    ctor_name: &str,
+    scope: &ScopeStack<'_>,
+) -> bool {
+    if ne.arguments.len() > 2 {
+        return false;
+    }
+    if let Some(arg0) = ne.arguments.first() {
+        let Some(expr0) = arg0.as_expression() else {
+            return false;
+        };
+        if !is_unshadowed_undefined(expr0, scope) {
+            let Some(locale) = extract_const_str(expr0) else {
+                return false;
+            };
+            if !is_valid_bcp47_locale(locale) {
+                return false;
+            }
+        }
+    }
+    if let Some(arg1) = ne.arguments.get(1) {
+        let Some(expr1) = arg1.as_expression() else {
+            return false;
+        };
+        if !is_unshadowed_undefined(expr1, scope) {
+            let Expression::ObjectExpression(obj) = unwrap_parens(expr1) else {
+                return false;
+            };
+            let ok = match ctor_name {
+                "NumberFormat" => is_valid_intl_number_format_options(obj),
+                "DateTimeFormat" => is_valid_intl_datetime_format_options(obj),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn is_safe_text_decoder_label(label: &str) -> bool {
@@ -448,100 +881,6 @@ fn is_valid_http_status(expr: &Expression<'_>) -> bool {
     v.is_finite() && v.fract() == 0.0 && (200.0..=599.0).contains(&v)
 }
 
-fn is_hoistable_stateless_receiver(
-    call: &CallExpression<'_>,
-    ne: &NewExpression<'_>,
-    method: &str,
-    enable_web_jsg: bool,
-    scope: &ScopeStack<'_>,
-    top_decls: &FxHashSet<&str>,
-) -> bool {
-    match unwrap_parens(&ne.callee) {
-        Expression::Identifier(id) => {
-            let name = id.name.as_str();
-            if scope.is_shadowed(name) || top_decls.contains(name) {
-                return false;
-            }
-            match name {
-                "TextEncoder" => {
-                    ne.arguments.is_empty() && matches!(method, "encode" | "encodeInto")
-                }
-                "TextDecoder" if enable_web_jsg => {
-                    if method != "decode"
-                        || ne.arguments.len() > 2
-                        || !is_stateless_decode_call(call)
-                    {
-                        return false;
-                    }
-                    if let Some(arg0) = ne.arguments.first() {
-                        let Some(Expression::StringLiteral(lbl)) =
-                            arg0.as_expression().map(unwrap_parens)
-                        else {
-                            return false;
-                        };
-                        if !lbl.value.as_str().is_some_and(is_safe_text_decoder_label) {
-                            return false;
-                        }
-                    }
-                    if let Some(arg1) = ne.arguments.get(1) {
-                        if !arg1
-                            .as_expression()
-                            .is_some_and(is_safe_text_decoder_ctor_options)
-                        {
-                            return false;
-                        }
-                    }
-                    true
-                }
-                "RegExp" => {
-                    if method != "test" || ne.arguments.is_empty() || ne.arguments.len() > 2 {
-                        return false;
-                    }
-                    let Some(Expression::StringLiteral(_)) =
-                        ne.arguments[0].as_expression().map(unwrap_parens)
-                    else {
-                        return false;
-                    };
-                    if let Some(flag_arg) = ne.arguments.get(1) {
-                        let Some(Expression::StringLiteral(fl)) =
-                            flag_arg.as_expression().map(unwrap_parens)
-                        else {
-                            return false;
-                        };
-                        let Some(flags) = fl.value.as_str() else {
-                            return false;
-                        };
-                        // Reject stateful `g` / `y` flags (`lastIndex` mutates on `.test()`!)
-                        if flags.contains('g') || flags.contains('y') {
-                            return false;
-                        }
-                    }
-                    true
-                }
-                _ => false,
-            }
-        }
-        Expression::StaticMemberExpression(me) => {
-            if let Expression::Identifier(ns) = unwrap_parens(&me.object) {
-                if ns.name.as_str() == "Intl"
-                    && !scope.is_shadowed("Intl")
-                    && !top_decls.contains("Intl")
-                    && matches!(me.property.name.as_str(), "NumberFormat" | "DateTimeFormat")
-                    && method == "format"
-                    && ne
-                        .arguments
-                        .iter()
-                        .all(|a| a.as_expression().is_some_and(is_const_literal_arg))
-                {
-                    return true;
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
 struct LicmVisitor<'a, 't> {
     source: &'a str,
     prefix: String,
@@ -549,6 +888,7 @@ struct LicmVisitor<'a, 't> {
     enable_web_jsg: bool,
     scope: ScopeStack<'a>,
     depth: usize,
+    in_try: usize,
     hoisted_by_expr: FxHashMap<String, String>,
     hoisted_decls: Vec<(String, String)>,
     edits: Vec<TextEdit>,
@@ -556,6 +896,75 @@ struct LicmVisitor<'a, 't> {
 }
 
 impl<'a> LicmVisitor<'a, '_> {
+    fn is_hoistable_stateless_receiver(
+        &self,
+        call: &CallExpression<'_>,
+        ne: &NewExpression<'_>,
+        method: &str,
+    ) -> bool {
+        match unwrap_parens(&ne.callee) {
+            Expression::Identifier(id) => {
+                let name = id.name.as_str();
+                if self.scope.is_shadowed(name) || self.top_decls.contains(name) {
+                    return false;
+                }
+                match name {
+                    "TextEncoder" => {
+                        ne.arguments.is_empty() && matches!(method, "encode" | "encodeInto")
+                    }
+                    "TextDecoder" if self.enable_web_jsg => {
+                        if method != "decode"
+                            || ne.arguments.len() > 2
+                            || !is_stateless_decode_call(call)
+                        {
+                            return false;
+                        }
+                        if let Some(arg0) = ne.arguments.first() {
+                            let Some(Expression::StringLiteral(lbl)) =
+                                arg0.as_expression().map(unwrap_parens)
+                            else {
+                                return false;
+                            };
+                            if !lbl.value.as_str().is_some_and(is_safe_text_decoder_label) {
+                                return false;
+                            }
+                        }
+                        if let Some(arg1) = ne.arguments.get(1)
+                            && !arg1
+                                .as_expression()
+                                .is_some_and(is_safe_text_decoder_ctor_options)
+                        {
+                            return false;
+                        }
+                        true
+                    }
+                    "RegExp" => method == "test" && is_valid_stateless_regexp_ctor(ne, self.source),
+                    _ => false,
+                }
+            }
+            Expression::StaticMemberExpression(me) => {
+                // R12-7: Never hoist `Intl.*` out of a `try` block or with unvalidated locale/options!
+                if self.in_try > 0 {
+                    return false;
+                }
+                if let Expression::Identifier(ns) = unwrap_parens(&me.object) {
+                    let ctor = me.property.name.as_str();
+                    if ns.name.as_str() == "Intl"
+                        && !self.scope.is_shadowed("Intl")
+                        && !self.top_decls.contains("Intl")
+                        && matches!(ctor, "NumberFormat" | "DateTimeFormat")
+                        && method == "format"
+                        && is_valid_intl_ctor(ne, ctor, &self.scope)
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn intern_hoisted(&mut self, expr_src: String) -> String {
         if let Some(existing) = self.hoisted_by_expr.get(&expr_src) {
             existing.clone()
@@ -640,18 +1049,22 @@ impl<'a> LicmVisitor<'a, '_> {
 }
 
 impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
+    fn visit_program(&mut self, program: &Program<'a>) {
+        let mark = self.scope.mark();
+        push_stmt_decls(&program.body, &mut self.scope);
+        walk::walk_program(self, program);
+        self.scope.pop_to(mark);
+    }
+
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if self.depth > 0 && !call.optional {
-            if let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) {
-                if !me.optional {
-                    if let Expression::NewExpression(ne) = unwrap_parens(&me.object) {
-                        if is_hoistable_stateless_receiver(
+        if self.depth > 0 && !call.optional
+            && let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
+                && !me.optional
+                    && let Expression::NewExpression(ne) = unwrap_parens(&me.object)
+                        && self.is_hoistable_stateless_receiver(
                             call,
                             ne,
                             me.property.name.as_str(),
-                            self.enable_web_jsg,
-                            &self.scope,
-                            self.top_decls,
                         ) {
                             let sp = ne.span;
                             let expr_src = self.source[sp.start as usize..sp.end as usize]
@@ -670,10 +1083,6 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
                             }
                             return;
                         }
-                    }
-                }
-            }
-        }
         walk::walk_call_expression(self, call);
     }
 
@@ -685,10 +1094,9 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
             && !self.top_decls.contains("Response")
             && !self.scope.is_shadowed("Headers")
             && !self.top_decls.contains("Headers")
-        {
-            if let Expression::Identifier(id) = unwrap_parens(&ne.callee) {
-                if id.name.as_str() == "Response" {
-                    if let Some(Expression::ObjectExpression(init_obj)) =
+            && let Expression::Identifier(id) = unwrap_parens(&ne.callee)
+                && id.name.as_str() == "Response"
+                    && let Some(Expression::ObjectExpression(init_obj)) =
                         ne.arguments[1].as_expression().map(unwrap_parens)
                     {
                         // Sub-case 1: entire constant `ResponseInit` with `headers` -> hoist as
@@ -717,8 +1125,8 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
                             let mut headers_idx = None;
                             let mut headers_count = 0usize;
                             for (idx, prop) in init_obj.properties.iter().enumerate() {
-                                if let ObjectPropertyKind::ObjectProperty(op) = prop {
-                                    if static_prop_key_name(&op.key) == Some("headers") {
+                                if let ObjectPropertyKind::ObjectProperty(op) = prop
+                                    && static_prop_key_name(&op.key) == Some("headers") {
                                         headers_count += 1;
                                         if is_valid_const_new_headers(
                                             &op.value,
@@ -728,11 +1136,10 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
                                             headers_idx = Some(idx);
                                         }
                                     }
-                                }
                             }
-                            if headers_count == 1 {
-                                if let Some(h_idx) = headers_idx {
-                                    if let ObjectPropertyKind::ObjectProperty(op) =
+                            if headers_count == 1
+                                && let Some(h_idx) = headers_idx
+                                    && let ObjectPropertyKind::ObjectProperty(op) =
                                         &init_obj.properties[h_idx]
                                     {
                                         let h_sp = op.value.span();
@@ -755,13 +1162,8 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
                                         }
                                         return;
                                     }
-                                }
-                            }
                         }
                     }
-                }
-            }
-        }
         walk::walk_new_expression(self, ne);
     }
 
@@ -771,8 +1173,7 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
             && !self.scope.is_shadowed("URL")
             && !self.top_decls.contains("URL")
             && ts.block.body.len() == 2
-        {
-            if let (
+            && let (
                 Statement::ExpressionStatement(es),
                 Statement::ReturnStatement(ret_true),
                 Some(catch),
@@ -788,10 +1189,10 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
                         Statement::ReturnStatement(ret_false)
                             if ret_false.argument.as_ref().is_some_and(|e| matches!(unwrap_parens(e), Expression::BooleanLiteral(b) if !b.value))
                     );
-                if is_ret_true && is_ret_false {
-                    if let Expression::NewExpression(ne) = unwrap_parens(&es.expression) {
-                        if let Expression::Identifier(callee) = unwrap_parens(&ne.callee) {
-                            if callee.name.as_str() == "URL"
+                if is_ret_true && is_ret_false
+                    && let Expression::NewExpression(ne) = unwrap_parens(&es.expression)
+                        && let Expression::Identifier(callee) = unwrap_parens(&ne.callee)
+                            && callee.name.as_str() == "URL"
                                 && (1..=2).contains(&ne.arguments.len())
                             {
                                 let arg0 = ne.arguments[0]
@@ -814,14 +1215,15 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
                                         }),
                                 };
                                 if let (Some(u_ident), Some(b_opt)) = (arg0, arg1) {
-                                    let orig_try =
-                                        &self.source[ts.span.start as usize..ts.span.end as usize];
+                                    // R12-8: Keep the `URL.canParse` fast-path INSIDE `try` so
+                                    // TDZ `u` or undeclared `b` still throws inside `try` and
+                                    // returns `false` instead of throwing uncaught ReferenceError!
                                     let replacement = match b_opt {
                                         None => format!(
-                                            "{{if(typeof {u_ident}===\"string\")return URL.canParse({u_ident});{orig_try}}}"
+                                            "try{{if(typeof {u_ident}===\"string\")return URL.canParse({u_ident});new URL({u_ident});return true;}}catch{{return false;}}"
                                         ),
                                         Some(b_ident) => format!(
-                                            "{{if(typeof {u_ident}===\"string\"&&(typeof {b_ident}===\"string\"||{b_ident}===undefined))return URL.canParse({u_ident},{b_ident});{orig_try}}}"
+                                            "try{{if(typeof {u_ident}===\"string\"&&(typeof {b_ident}===\"string\"||{b_ident}===undefined))return URL.canParse({u_ident},{b_ident});new URL({u_ident},{b_ident});return true;}}catch{{return false;}}"
                                         ),
                                     };
                                     self.edits.push(TextEdit::new(
@@ -833,12 +1235,45 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
                                     return;
                                 }
                             }
-                        }
-                    }
-                }
             }
+        // R12-7: Track `in_try` inside `ts.block` so `Intl.*` is never hoisted out of a `try`.
+        self.in_try += 1;
+        self.visit_block_statement(&ts.block);
+        self.in_try -= 1;
+        if let Some(handler) = &ts.handler {
+            self.visit_catch_clause(handler);
         }
-        walk::walk_try_statement(self, ts);
+        if let Some(finalizer) = &ts.finalizer {
+            self.visit_block_statement(finalizer);
+        }
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        // R12-9: Track catch-parameter bindings (e.g., `catch (URL)`, `catch (TextEncoder)`).
+        let mark = self.scope.mark();
+        if let Some(param) = &clause.param {
+            push_binding_names(&param.pattern, &mut self.scope);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_class(&mut self, cls: &oxc_ast::ast::Class<'a>) {
+        let mark = self.scope.mark();
+        if let Some(id) = &cls.id {
+            self.scope.push_if(id.name.as_str(), is_licm_tracked_global);
+        }
+        walk::walk_class(self, cls);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_switch_statement(&mut self, stmt: &oxc_ast::ast::SwitchStatement<'a>) {
+        let mark = self.scope.mark();
+        for case in &stmt.cases {
+            push_stmt_decls(&case.consequent, &mut self.scope);
+        }
+        walk::walk_switch_statement(self, stmt);
+        self.scope.pop_to(mark);
     }
 
     fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {

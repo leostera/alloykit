@@ -235,6 +235,7 @@ dependencies = [
  "oxc_diagnostics",
  "oxc_minifier",
  "oxc_parser",
+ "oxc_regular_expression",
  "oxc_sourcemap",
  "oxc_span",
  "oxc_syntax",

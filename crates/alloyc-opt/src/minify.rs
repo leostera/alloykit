@@ -651,14 +651,13 @@ impl<'a> TdzHazardScan<'a> {
 
     fn pop_to(&mut self, mark: usize) {
         while self.undo.len() > mark {
-            if let Some(name) = self.undo.pop() {
-                if let Some(stack) = self.bindings.get_mut(name) {
+            if let Some(name) = self.undo.pop()
+                && let Some(stack) = self.bindings.get_mut(name) {
                     stack.pop();
                     if stack.is_empty() {
                         self.bindings.remove(name);
                     }
                 }
-            }
         }
     }
 
@@ -954,9 +953,9 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
     }
 
     fn visit_object_property(&mut self, prop: &ObjectProperty<'a>) {
-        if prop.shorthand {
-            if let Expression::Identifier(id) = &prop.value {
-                if self.is_tdz_hazard(id.name.as_str(), id.span.start) {
+        if prop.shorthand
+            && let Expression::Identifier(id) = &prop.value
+                && self.is_tdz_hazard(id.name.as_str(), id.span.start) {
                     self.hazards.push(TdzHazard {
                         start: prop.span.start as usize,
                         end: prop.span.end as usize,
@@ -965,8 +964,6 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
                     });
                     return;
                 }
-            }
-        }
         walk::walk_object_property(self, prop);
     }
 

@@ -260,14 +260,14 @@ export function shadowedUrl(u) {
         "invalid HTTP header name MUST NOT be hoisted:\n{code}"
     );
     assert!(
-        code.contains("{if(typeof u===\"string\")return URL.canParse(u);"),
-        "1-arg try/new URL should lower to guarded URL.canParse:\n{code}"
+        code.contains("try{if(typeof u===\"string\")return URL.canParse(u);"),
+        "1-arg try/new URL should lower to guarded URL.canParse INSIDE try (R12-8):\n{code}"
     );
     assert!(
         code.contains(
-            "{if(typeof u===\"string\"&&(typeof base===\"string\"||base===undefined))return URL.canParse(u,base);"
+            "try{if(typeof u===\"string\"&&(typeof base===\"string\"||base===undefined))return URL.canParse(u,base);"
         ),
-        "2-arg try/new URL should lower to guarded URL.canParse:\n{code}"
+        "2-arg try/new URL should lower to guarded URL.canParse INSIDE try (R12-8):\n{code}"
     );
     // Shadowed URL must remain untouched (only 2 URL.canParse occurrences total)
     assert_eq!(code.matches("URL.canParse(").count(), 2, "{code}");

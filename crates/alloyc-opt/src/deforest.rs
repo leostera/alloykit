@@ -1,7 +1,8 @@
 use alloyc_mir::{pick_safe_prefix, ScopeStack, TextEdit};
 use oxc_ast::ast::{
-    Argument, ArrowFunctionExpression, BindingPattern, CallExpression, Expression,
-    ForStatementInit, ForStatementLeft, Function, Program, Statement,
+    Argument, ArrowFunctionExpression, BinaryOperator, BindingPattern, CallExpression, Declaration,
+    Expression, ForStatementInit, ForStatementLeft, Function, ObjectPropertyKind, Program,
+    Statement, UnaryOperator,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
@@ -57,7 +58,7 @@ fn unwrap_parens<'p, 'a>(mut expr: &'p Expression<'a>) -> &'p Expression<'a> {
     expr
 }
 
-fn span_text<'s>(source: &'s str, span: oxc_span::Span) -> &'s str {
+fn span_text(source: &str, span: oxc_span::Span) -> &str {
     &source[span.start as usize..span.end as usize]
 }
 
@@ -103,16 +104,122 @@ fn push_stmt_decls<'a>(stmts: &[Statement<'a>], scope: &mut ScopeStack<'a>) {
             }
             Statement::FunctionDeclaration(f) => {
                 if let Some(id) = &f.id {
-                    scope.push(id.name.as_str());
+                    scope.push_if(id.name.as_str(), is_deforest_tracked_global);
                 }
             }
             Statement::ClassDeclaration(c) => {
                 if let Some(id) = &c.id {
-                    scope.push(id.name.as_str());
+                    scope.push_if(id.name.as_str(), is_deforest_tracked_global);
+                }
+            }
+            Statement::ExportDeclaration(ed) => match &ed.declaration {
+                Declaration::VariableDeclaration(vd) => {
+                    for d in &vd.declarations {
+                        push_binding_names(&d.id, scope);
+                    }
+                }
+                Declaration::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        scope.push_if(id.name.as_str(), is_deforest_tracked_global);
+                    }
+                }
+                Declaration::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        scope.push_if(id.name.as_str(), is_deforest_tracked_global);
+                    }
+                }
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(ed) => match &ed.declaration {
+                oxc_ast::ast::ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        scope.push_if(id.name.as_str(), is_deforest_tracked_global);
+                    }
+                }
+                oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        scope.push_if(id.name.as_str(), is_deforest_tracked_global);
+                    }
+                }
+                _ => {}
+            },
+            Statement::ImportDeclaration(imp) => {
+                if let Some(specs) = &imp.specifiers {
+                    for s in specs {
+                        match s {
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(sp) => {
+                                scope.push_if(sp.local.name.as_str(), is_deforest_tracked_global);
+                            }
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                                scope.push_if(d.local.name.as_str(), is_deforest_tracked_global);
+                            }
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(
+                                n,
+                            ) => {
+                                scope.push_if(n.local.name.as_str(), is_deforest_tracked_global);
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// R12-12: Statically prove an expression has no observable side effects (no calls,
+/// assignments, updates, member accesses/getters, `new`, `delete`, `in`, `instanceof`,
+/// `await`, `yield`, or nested functions/classes).
+fn is_statically_pure_cb_expr(expr: &Expression<'_>) -> bool {
+    match unwrap_parens(expr) {
+        Expression::NumericLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::RegExpLiteral(_) => true,
+        Expression::Identifier(id) => !matches!(id.name.as_str(), "arguments" | "eval"),
+        Expression::UnaryExpression(u) => {
+            !matches!(u.operator, UnaryOperator::Delete)
+                && is_statically_pure_cb_expr(&u.argument)
+        }
+        Expression::BinaryExpression(b) => {
+            !matches!(
+                b.operator,
+                BinaryOperator::In | BinaryOperator::Instanceof
+            ) && is_statically_pure_cb_expr(&b.left)
+                && is_statically_pure_cb_expr(&b.right)
+        }
+        Expression::LogicalExpression(l) => {
+            is_statically_pure_cb_expr(&l.left) && is_statically_pure_cb_expr(&l.right)
+        }
+        Expression::ConditionalExpression(c) => {
+            is_statically_pure_cb_expr(&c.test)
+                && is_statically_pure_cb_expr(&c.consequent)
+                && is_statically_pure_cb_expr(&c.alternate)
+        }
+        Expression::TemplateLiteral(t) => {
+            t.expressions.iter().all(is_statically_pure_cb_expr)
+        }
+        Expression::SequenceExpression(s) => {
+            s.expressions.iter().all(is_statically_pure_cb_expr)
+        }
+        Expression::ArrayExpression(arr) => arr
+            .elements
+            .iter()
+            .all(|el| el.as_expression().is_some_and(is_statically_pure_cb_expr)),
+        Expression::ObjectExpression(obj) => obj.properties.iter().all(|prop| match prop {
+            ObjectPropertyKind::ObjectProperty(op) => {
+                (!op.key.is_expression()
+                    || op
+                        .key
+                        .as_expression()
+                        .is_some_and(is_statically_pure_cb_expr))
+                    && is_statically_pure_cb_expr(&op.value)
+            }
+            ObjectPropertyKind::SpreadProperty(_) | ObjectPropertyKind::MethodProperty(_) => false,
+        }),
+        _ => false,
     }
 }
 
@@ -155,6 +262,7 @@ fn is_safe_inline_expr(expr: &Expression<'_>) -> bool {
 struct UnaryCb {
     param: String,
     body_src: String,
+    is_pure: bool,
 }
 
 #[derive(Clone)]
@@ -163,6 +271,7 @@ struct ReduceCb {
     val_param: String,
     body_src: String,
     init_src: String,
+    is_pure: bool,
 }
 
 #[derive(Clone)]
@@ -170,6 +279,7 @@ struct EntryCb {
     key_param: Option<String>,
     val_param: Option<String>,
     body_src: String,
+    is_pure: bool,
 }
 
 fn extract_unary_cb(
@@ -178,13 +288,15 @@ fn extract_unary_cb(
     scope: &ScopeStack<'_>,
 ) -> Option<UnaryCb> {
     let expr = unwrap_parens(arg.as_expression()?);
-    // Point-free pure builtins: `.filter(Boolean)`, `.map(Number)`, `.map(String)`
+    // Point-free builtins: `.filter(Boolean)`, `.map(Number)`, `.map(String)`.
+    // Only `Boolean` (ECMA-262 ToBoolean) is guaranteed pure; `Number`/`String` can coerce/throw.
     if let Expression::Identifier(id) = expr {
         let name = id.name.as_str();
         if matches!(name, "Boolean" | "Number" | "String") && !scope.is_shadowed(name) {
             return Some(UnaryCb {
                 param: "__v".to_string(),
                 body_src: format!("{name}(__v)"),
+                is_pure: name == "Boolean",
             });
         }
         return None;
@@ -209,6 +321,7 @@ fn extract_unary_cb(
     Some(UnaryCb {
         param: id.name.as_str().to_string(),
         body_src: span_text(source, body_expr.span()).to_string(),
+        is_pure: is_statically_pure_cb_expr(body_expr),
     })
 }
 
@@ -246,6 +359,7 @@ fn extract_reduce_cb(call: &CallExpression<'_>, source: &str) -> Option<ReduceCb
         val_param: val_id.name.as_str().to_string(),
         body_src: span_text(source, body_expr.span()).to_string(),
         init_src: span_text(source, init_expr.span()).to_string(),
+        is_pure: is_statically_pure_cb_expr(body_expr),
     })
 }
 
@@ -294,12 +408,21 @@ fn extract_entry_cb(arg: &Argument<'_>, source: &str) -> Option<EntryCb> {
         key_param,
         val_param,
         body_src: span_text(source, body_expr.span()).to_string(),
+        is_pure: is_statically_pure_cb_expr(body_expr),
     })
 }
 
 enum ArrayStage {
     Map(UnaryCb),
     Filter(UnaryCb),
+}
+
+impl ArrayStage {
+    fn is_pure(&self) -> bool {
+        match self {
+            ArrayStage::Map(cb) | ArrayStage::Filter(cb) => cb.is_pure,
+        }
+    }
 }
 
 enum ArrayTerminal {
@@ -312,6 +435,20 @@ enum ArrayTerminal {
     ForEach(UnaryCb),
     Length,
     SliceTake(String),
+}
+
+impl ArrayTerminal {
+    fn is_pure(&self) -> bool {
+        match self {
+            ArrayTerminal::ToArray | ArrayTerminal::Length | ArrayTerminal::SliceTake(_) => true,
+            ArrayTerminal::Reduce(rcb) => rcb.is_pure,
+            ArrayTerminal::Some(cb)
+            | ArrayTerminal::Every(cb)
+            | ArrayTerminal::Find(cb)
+            | ArrayTerminal::FindIndex(cb)
+            | ArrayTerminal::ForEach(cb) => cb.is_pure,
+        }
+    }
 }
 
 struct ArrayPipeline<'a> {
@@ -409,11 +546,17 @@ fn match_array_pipeline_from_call<'a>(
         "slice" if call.arguments.len() == 2 => {
             let a0 = call.arguments[0].as_expression()?;
             let a1 = call.arguments[1].as_expression()?;
+            // R12-10: ECMA-262 Array.prototype.slice applies ToIntegerOrInfinity (truncating
+            // non-integers toward zero, e.g. 2.9 -> 2).
             if matches!(unwrap_parens(a0), Expression::NumericLiteral(n) if n.value == 0.0)
-                && matches!(unwrap_parens(a1), Expression::NumericLiteral(k) if k.value >= 0.0 && k.value.is_finite())
+                && let Expression::NumericLiteral(k) = unwrap_parens(a1)
+                && k.value >= 0.0
+                && k.value.is_finite()
+                && k.value <= 9_007_199_254_740_991.0
             {
+                let truncated = k.value.trunc() as u64;
                 (
-                    ArrayTerminal::SliceTake(span_text(source, a1.span()).to_string()),
+                    ArrayTerminal::SliceTake(truncated.to_string()),
                     &outer_me.object,
                 )
             } else {
@@ -466,6 +609,17 @@ fn match_array_pipeline_from_call<'a>(
     }
     // Don't double-match `Object.entries(obj)...` here if we can zero-tuple fuse it instead.
     if is_object_entries_call(cur, scope).is_some() {
+        return None;
+    }
+
+    // R12-12: Only fuse multi-stage pipelines (interleaving or short-circuiting terminals after
+    // prior stages) when ALL callbacks are statically proven pure!
+    let is_multi_stage_or_short_circuit = rev_stages.len() >= 2
+        || (!rev_stages.is_empty()
+            && !matches!(terminal, ArrayTerminal::ToArray | ArrayTerminal::Length));
+    if is_multi_stage_or_short_circuit
+        && (!rev_stages.iter().all(ArrayStage::is_pure) || !terminal.is_pure())
+    {
         return None;
     }
 
@@ -600,6 +754,34 @@ fn match_entries_pipeline_from_call<'a>(
         return None;
     }
 
+    // R12-12: Multi-stage or short-circuiting Object.entries pipelines must have pure callbacks!
+    let terminal_has_cb = !matches!(
+        terminal,
+        ArrayTerminal::ToArray | ArrayTerminal::Length | ArrayTerminal::SliceTake(_)
+    );
+    let total_cbs = entry_filters.len()
+        + usize::from(mapped_entry.is_some())
+        + post_stages.len()
+        + usize::from(terminal_has_cb);
+    let needs_pure = total_cbs >= 2
+        || matches!(
+            terminal,
+            ArrayTerminal::Some(_)
+                | ArrayTerminal::Every(_)
+                | ArrayTerminal::Find(_)
+                | ArrayTerminal::FindIndex(_)
+                | ArrayTerminal::SliceTake(_)
+        );
+    if needs_pure {
+        let all_pure = entry_filters.iter().all(|f| f.is_pure)
+            && mapped_entry.as_ref().is_none_or(|m| m.is_pure)
+            && post_stages.iter().all(ArrayStage::is_pure)
+            && terminal.is_pure();
+        if !all_pure {
+            return None;
+        }
+    }
+
     let entries_end = cur.span().end as usize;
     let call_end = call.span.end as usize;
     let tail_src = source[entries_end..call_end].to_string();
@@ -652,14 +834,25 @@ fn emit_array_pipeline(
     // Loop header
     body.push_str(&format!("for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{"));
 
-    // Sparse-hole handling (Audit #7 D7-1 & D7-2!)
-    let sparse_preserving_map_only =
-        !has_filter && matches!(pipe.terminal, ArrayTerminal::ToArray);
+    // Sparse-hole handling (Audit #7 D7-1 & D7-2 + Audit #12 R12-11!)
+    let sparse_preserving_map_only = !has_filter
+        && matches!(
+            pipe.terminal,
+            ArrayTerminal::ToArray | ArrayTerminal::SliceTake(_)
+        );
     let sparse_find_on_map_only =
         !has_filter && matches!(pipe.terminal, ArrayTerminal::Find(_) | ArrayTerminal::FindIndex(_));
 
     if sparse_preserving_map_only {
-        body.push_str(&format!("if(!({i} in {a})){{{out}.length++;continue;}}"));
+        if matches!(pipe.terminal, ArrayTerminal::SliceTake(_)) {
+            body.push_str(&format!(
+                "if(!({i} in {a})){{{out}.length++;if({out}.length>={prefix}k{id})break;continue;}}let {cur}={a}[{i}];"
+            ));
+        } else {
+            body.push_str(&format!(
+                "if(!({i} in {a})){{{out}.length++;continue;}}let {cur}={a}[{i}];"
+            ));
+        }
     } else if sparse_find_on_map_only {
         // `.map(f).find(p)` visits holes left by `.map` as `undefined` without calling `f`!
         body.push_str(&format!("let {cur};if({i} in {a}){{{cur}={a}[{i}];"));
@@ -986,6 +1179,11 @@ fn try_emit_math_minmax_spread(
     if is_generated_fallback_ident(cur) {
         return None;
     }
+    // R12-12: If fusing .map()/.filter() stages into Math.max/min, callbacks must be pure
+    // (otherwise ToNumber TypeError on BigInt/Symbol interleaves with stage side effects!).
+    if !rev_stages.is_empty() && !rev_stages.iter().all(ArrayStage::is_pure) {
+        return None;
+    }
     rev_stages.reverse();
 
     let id = *uid;
@@ -1006,11 +1204,12 @@ fn try_emit_math_minmax_spread(
     let mut loop_body = String::new();
     if has_filter {
         loop_body.push_str(&format!("if(!({i} in {a}))continue;let {v}={a}[{i}];"));
-    } else if !rev_stages.is_empty() {
-        // `.map` skips holes -> hole in mapped array -> spread passes `undefined` -> `+undefined` is `NaN`!
-        loop_body.push_str(&format!("if(!({i} in {a}))return NaN;let {v}={a}[{i}];"));
     } else {
-        loop_body.push_str(&format!("if(!({i} in {a}))return NaN;let {v}={a}[{i}];"));
+        // R12-13: ECMA-262 Math.max/min MUST coerce ALL elements with ToNumber before returning
+        // NaN (e.g. Math.max(...[, 1n]) must throw TypeError, never early-return NaN!).
+        loop_body.push_str(&format!(
+            "if(!({i} in {a})){{{acc}=NaN;continue;}}let {v}={a}[{i}];"
+        ));
     }
 
     for stage in &rev_stages {
@@ -1032,9 +1231,10 @@ fn try_emit_math_minmax_spread(
         }
     }
 
-    // Exact IEEE-754 Math.max/min semantics: ToNumber, NaN short-circuit, and -0/+0 tie-break!
+    // R12-13: Exact IEEE-754 Math.max/min semantics: ToNumber EVERY element without early-break
+    // on NaN, sticky NaN in `acc` (all comparisons with NaN are false), and -0/+0 tie-break!
     loop_body.push_str(&format!(
-        "const {x}=+{v};if({x}!=={x})return NaN;if({x}{cmp}{acc}||({x}===0&&{acc}===0&&1/{x}{cmp}1/{acc})){acc}={x};"
+        "const {x}=+{v};if({x}!=={x}){acc}=NaN;else if({x}{cmp}{acc}||({x}===0&&{acc}===0&&1/{x}{cmp}1/{acc})){acc}={x};"
     ));
 
     Some(format!(
@@ -1052,9 +1252,17 @@ struct DeforestVisitor<'a> {
 }
 
 impl<'a> Visit<'a> for DeforestVisitor<'a> {
+    fn visit_program(&mut self, program: &Program<'a>) {
+        // R12-14: Track top-level global shadowing (`const Math = ...`, `const Array = ...`, etc.).
+        let mark = self.scope.mark();
+        push_stmt_decls(&program.body, &mut self.scope);
+        walk::walk_program(self, program);
+        self.scope.pop_to(mark);
+    }
+
     fn visit_static_member_expression(&mut self, me: &oxc_ast::ast::StaticMemberExpression<'a>) {
-        if !self.scope.is_shadowed("Array") {
-            if let Some(pipe) = match_filter_length(me, self.source, &self.scope) {
+        if !self.scope.is_shadowed("Array")
+            && let Some(pipe) = match_filter_length(me, self.source, &self.scope) {
                 let code = emit_array_pipeline(&pipe, self.source, &self.prefix, &mut self.uid);
                 self.edits.push(TextEdit::new(
                     me.span.start as usize,
@@ -1064,7 +1272,6 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
                 self.compiled_sites += 1;
                 return;
             }
-        }
         walk::walk_static_member_expression(self, me);
     }
 
@@ -1083,8 +1290,8 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
         }
 
         // 2. Zero-tuple `Object.entries(obj).filter/map(...)` fusion
-        if !self.scope.is_shadowed("Object") {
-            if let Some(epipe) = match_entries_pipeline_from_call(call, self.source, &self.scope) {
+        if !self.scope.is_shadowed("Object")
+            && let Some(epipe) = match_entries_pipeline_from_call(call, self.source, &self.scope) {
                 let code = emit_entries_pipeline(&epipe, self.source, &self.prefix, &mut self.uid);
                 self.edits.push(TextEdit::new(
                     call.span.start as usize,
@@ -1094,11 +1301,10 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
                 self.compiled_sites += 1;
                 return;
             }
-        }
 
         // 3. Array pipeline fusion (`.map().filter().reduce()`, `.some()`, `.find()`, etc.)
-        if !self.scope.is_shadowed("Array") {
-            if let Some(apipe) = match_array_pipeline_from_call(call, self.source, &self.scope, false) {
+        if !self.scope.is_shadowed("Array")
+            && let Some(apipe) = match_array_pipeline_from_call(call, self.source, &self.scope, false) {
                 let code = emit_array_pipeline(&apipe, self.source, &self.prefix, &mut self.uid);
                 self.edits.push(TextEdit::new(
                     call.span.start as usize,
@@ -1108,7 +1314,6 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
                 self.compiled_sites += 1;
                 return;
             }
-        }
 
         walk::walk_call_expression(self, call);
     }
@@ -1193,6 +1398,25 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
             }
         }
         walk::walk_for_of_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_class(&mut self, cls: &oxc_ast::ast::Class<'a>) {
+        let mark = self.scope.mark();
+        if let Some(id) = &cls.id {
+            self.scope
+                .push_if(id.name.as_str(), is_deforest_tracked_global);
+        }
+        walk::walk_class(self, cls);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_switch_statement(&mut self, stmt: &oxc_ast::ast::SwitchStatement<'a>) {
+        let mark = self.scope.mark();
+        for case in &stmt.cases {
+            push_stmt_decls(&case.consequent, &mut self.scope);
+        }
+        walk::walk_switch_statement(self, stmt);
         self.scope.pop_to(mark);
     }
 }

@@ -54,7 +54,7 @@ pub fn run_trmc_pass(program: &Program<'_>, source: &str) -> TrmcOutput {
 
 #[inline]
 fn is_trmc_tracked_global(name: &str) -> bool {
-    matches!(name, "Object" | "Reflect")
+    matches!(name, "Object" | "Reflect" | "Number" | "Math")
 }
 
 fn push_binding_names<'a>(pat: &BindingPattern<'a>, scope: &mut ScopeStack<'a>) {
@@ -159,6 +159,8 @@ impl<'s, 'a> Visit<'a> for TrmcProgramWalk<'s, 'a> {
             if body_src.contains(id.name.as_str()) {
                 let obj_or_reflect_shadowed =
                     self.scope.is_shadowed("Object") || self.scope.is_shadowed("Reflect");
+                let num_shadowed = self.scope.is_shadowed("Number");
+                let math_shadowed = self.scope.is_shadowed("Math");
                 let pfx = self
                     .prefix
                     .get_or_insert_with(|| pick_safe_prefix(self.source, "__ak_tc"));
@@ -168,6 +170,8 @@ impl<'s, 'a> Visit<'a> for TrmcProgramWalk<'s, 'a> {
                     pfx,
                     self.uid,
                     obj_or_reflect_shadowed,
+                    num_shadowed,
+                    math_shadowed,
                 ) {
                     self.edits.push(TextEdit::new(
                         body.span.start as usize,
@@ -215,6 +219,15 @@ impl<'s, 'a> Visit<'a> for TrmcProgramWalk<'s, 'a> {
         walk::walk_arrow_function_expression(self, arrow);
         self.scope.pop_to(mark);
     }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        if let Some(param) = &clause.param {
+            push_binding_names(&param.pattern, &mut self.scope);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.scope.pop_to(mark);
+    }
 }
 
 fn unwrap_parens<'p, 'a>(mut expr: &'p Expression<'a>) -> &'p Expression<'a> {
@@ -243,45 +256,107 @@ fn extract_small_int_literal(expr: &Expression<'_>) -> Option<i64> {
     }
 }
 
-struct BigIntCheck {
-    found: bool,
-}
-impl<'a> Visit<'a> for BigIntCheck {
-    fn visit_big_int_literal(&mut self, _it: &oxc_ast::ast::BigIntLiteral<'a>) {
-        self.found = true;
-    }
+fn is_numeric_math_method(name: &str) -> bool {
+    matches!(
+        name,
+        "abs"
+            | "acos"
+            | "acosh"
+            | "asin"
+            | "asinh"
+            | "atan"
+            | "atan2"
+            | "atanh"
+            | "cbrt"
+            | "ceil"
+            | "clz32"
+            | "cos"
+            | "cosh"
+            | "exp"
+            | "expm1"
+            | "floor"
+            | "fround"
+            | "hypot"
+            | "imul"
+            | "log"
+            | "log1p"
+            | "log2"
+            | "log10"
+            | "max"
+            | "min"
+            | "pow"
+            | "random"
+            | "round"
+            | "sign"
+            | "sin"
+            | "sinh"
+            | "sqrt"
+            | "tan"
+            | "tanh"
+            | "trunc"
+    )
 }
 
-fn contains_bigint(expr: &Expression<'_>) -> bool {
-    let mut c = BigIntCheck { found: false };
-    c.visit_expression(expr);
-    c.found
-}
-
-/// Audit #6 T7: True ONLY when `expr` is syntactically guaranteed to produce a primitive JS number
-/// (no custom `valueOf()` whose coercion order could flip from LIFO to FIFO!).
-fn is_guaranteed_prim_number(expr: &Expression<'_>) -> bool {
+/// Audit #6 T7 + Audit #12 R12-17: True ONLY when `expr` is syntactically guaranteed to
+/// produce a primitive JS `number` (NEVER an object with custom `valueOf()` AND NEVER a
+/// runtime `BigInt`!).
+///
+/// In JS, unary `-x` / `~x` and binary `-`/`*`/`/`/`%`/`**`/`&`/`|`/`^`/`<<`/`>>` all produce
+/// `BigInt` if their operands are `BigInt`! Only numeric literals, `+x`, `x >>> y`, unshadowed
+/// `Number(...)` / `Math.<numFn>(...)`, and operations whose operands exclude `BigInt` (both
+/// operands for `+`, unary arg for `-`/`~`, or at least one operand for binary numeric ops
+/// because mixing `number` and `BigInt` throws `TypeError` immediately) are guaranteed `number`.
+fn is_guaranteed_prim_number(
+    expr: &Expression<'_>,
+    number_shadowed: bool,
+    math_shadowed: bool,
+) -> bool {
     match unwrap_parens(expr) {
         Expression::NumericLiteral(_) => true,
-        Expression::UnaryExpression(u) => matches!(
-            u.operator,
-            UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus | UnaryOperator::BitwiseNot
-        ),
-        Expression::BinaryExpression(b) => {
-            matches!(
-                b.operator,
-                BinaryOperator::ShiftLeft
-                    | BinaryOperator::ShiftRight
-                    | BinaryOperator::ShiftRightZeroFill
-                    | BinaryOperator::BitwiseOR
-                    | BinaryOperator::BitwiseAnd
-                    | BinaryOperator::BitwiseXOR
-                    | BinaryOperator::Subtraction
-                    | BinaryOperator::Multiplication
-                    | BinaryOperator::Division
-                    | BinaryOperator::Remainder
-            ) && !contains_bigint(expr)
-        }
+        Expression::UnaryExpression(u) => match u.operator {
+            // `+x` calls ToNumber: throws TypeError on BigInt, always returns primitive number.
+            UnaryOperator::UnaryPlus => true,
+            // `-x` and `~x` return BigInt when `x` is BigInt!
+            UnaryOperator::UnaryNegation | UnaryOperator::BitwiseNot => {
+                is_guaranteed_prim_number(&u.argument, number_shadowed, math_shadowed)
+            }
+            _ => false,
+        },
+        Expression::BinaryExpression(b) => match b.operator {
+            // `x >>> y` throws TypeError on BigInt and always returns a Uint32 primitive number.
+            BinaryOperator::ShiftRightZeroFill => true,
+            // `a + b` returns number only if BOTH sides are guaranteed primitive numbers.
+            BinaryOperator::Addition => {
+                is_guaranteed_prim_number(&b.left, number_shadowed, math_shadowed)
+                    && is_guaranteed_prim_number(&b.right, number_shadowed, math_shadowed)
+            }
+            // Binary numeric/bitwise ops throw TypeError if one side is number and the other
+            // is BigInt; so if at least one operand is guaranteed primitive number, the result
+            // can NEVER be a BigInt (it either throws TypeError or returns primitive number).
+            BinaryOperator::ShiftLeft
+            | BinaryOperator::ShiftRight
+            | BinaryOperator::BitwiseOR
+            | BinaryOperator::BitwiseAnd
+            | BinaryOperator::BitwiseXOR
+            | BinaryOperator::Subtraction
+            | BinaryOperator::Multiplication
+            | BinaryOperator::Division
+            | BinaryOperator::Remainder
+            | BinaryOperator::Exponential => {
+                is_guaranteed_prim_number(&b.left, number_shadowed, math_shadowed)
+                    || is_guaranteed_prim_number(&b.right, number_shadowed, math_shadowed)
+            }
+            _ => false,
+        },
+        Expression::CallExpression(call) if !call.optional => match unwrap_parens(&call.callee) {
+            Expression::Identifier(id) => !number_shadowed && id.name.as_str() == "Number",
+            Expression::StaticMemberExpression(me) if !me.optional => {
+                !math_shadowed
+                    && matches!(unwrap_parens(&me.object), Expression::Identifier(id) if id.name.as_str() == "Math")
+                    && is_numeric_math_method(me.property.name.as_str())
+            }
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -340,6 +415,8 @@ struct TrmcAnalyzer<'a> {
     param_count: usize,
     params_set: FxHashSet<&'a str>,
     obj_or_reflect_shadowed: bool,
+    number_shadowed: bool,
+    math_shadowed: bool,
     in_try: usize,
     in_nested_fn: usize,
     plans: FxHashMap<(usize, usize), ReturnPlan>,
@@ -400,8 +477,8 @@ impl<'a> TrmcAnalyzer<'a> {
         }
 
         // 2. Short-circuit logical tail call: `lhs && f(args)` / `||` / `??`
-        if let Expression::LogicalExpression(l) = u {
-            if let Some(call) = self.match_self_call(&l.right) {
+        if let Expression::LogicalExpression(l) = u
+            && let Some(call) = self.match_self_call(&l.right) {
                 self.has_tail_call = true;
                 self.tail_call_spans
                     .insert((call.span.start as usize, call.span.end as usize));
@@ -417,7 +494,6 @@ impl<'a> TrmcAnalyzer<'a> {
                     arg_spans: Self::arg_spans(call),
                 };
             }
-        }
 
         // 3. Binary TRMC: constant-int `+` or guaranteed-primitive-number `|`/`&`/`^`
         if let Expression::BinaryExpression(b) = u {
@@ -451,7 +527,11 @@ impl<'a> TrmcAnalyzer<'a> {
                     BinaryOperator::BitwiseOR
                     | BinaryOperator::BitwiseAnd
                     | BinaryOperator::BitwiseXOR
-                        if is_guaranteed_prim_number(operand) =>
+                        if is_guaranteed_prim_number(
+                            operand,
+                            self.number_shadowed,
+                            self.math_shadowed,
+                        ) =>
                     {
                         let (mode, op) = match b.operator {
                             BinaryOperator::BitwiseOR => (TrmcMode::BitOr, "|"),
@@ -476,9 +556,9 @@ impl<'a> TrmcAnalyzer<'a> {
         }
 
         // 4. Array cons TRMC: `[h0, h1, ...f(args)]`
-        if let Expression::ArrayExpression(arr) = u {
-            if let Some(ArrayExpressionElement::SpreadElement(last_sp)) = arr.elements.last() {
-                if let Some(call) = self.match_self_call(&last_sp.argument) {
+        if let Expression::ArrayExpression(arr) = u
+            && let Some(ArrayExpressionElement::SpreadElement(last_sp)) = arr.elements.last()
+                && let Some(call) = self.match_self_call(&last_sp.argument) {
                     let prefix_elems: Option<Vec<(usize, usize)>> = arr.elements
                         [..arr.elements.len() - 1]
                         .iter()
@@ -489,8 +569,8 @@ impl<'a> TrmcAnalyzer<'a> {
                             })
                         })
                         .collect();
-                    if let Some(prefix_spans) = prefix_elems {
-                        if !prefix_spans.is_empty() && self.set_mode(TrmcMode::ArrayCons) {
+                    if let Some(prefix_spans) = prefix_elems
+                        && !prefix_spans.is_empty() && self.set_mode(TrmcMode::ArrayCons) {
                             self.has_tail_call = true;
                             self.tail_call_spans
                                 .insert((call.span.start as usize, call.span.end as usize));
@@ -499,19 +579,15 @@ impl<'a> TrmcAnalyzer<'a> {
                                 arg_spans: Self::arg_spans(call),
                             };
                         }
-                    }
                 }
-            }
-        }
 
         // 4b. Object-spread TRMC (`[@tail_mod_cons]` for objects): `{ [k]: v, a: b, ...f(args) }`
         // Turns O(n^2) recursive object spreading into O(n) time & O(1) stack!
-        if !self.obj_or_reflect_shadowed {
-            if let Expression::ObjectExpression(obj) = u {
-                if obj.properties.len() >= 2 {
-                    if let Some(ObjectPropertyKind::SpreadProperty(last_sp)) = obj.properties.last()
-                    {
-                        if let Some(call) = self.match_self_call(&last_sp.argument) {
+        if !self.obj_or_reflect_shadowed
+            && let Expression::ObjectExpression(obj) = u
+                && obj.properties.len() >= 2
+                    && let Some(ObjectPropertyKind::SpreadProperty(last_sp)) = obj.properties.last()
+                        && let Some(call) = self.match_self_call(&last_sp.argument) {
                             let mut entries = Vec::with_capacity(obj.properties.len() - 1);
                             let mut valid = true;
                             for prop in &obj.properties[..obj.properties.len() - 1] {
@@ -588,14 +664,10 @@ impl<'a> TrmcAnalyzer<'a> {
                                 }
                             }
                         }
-                    }
-                }
-            }
-        }
 
         // 5. Ternary with tail calls in branch(es)
-        if allow_ternary {
-            if let Expression::ConditionalExpression(c) = u {
+        if allow_ternary
+            && let Expression::ConditionalExpression(c) = u {
                 let wt = self.classify_return(&c.consequent, true);
                 let wf = self.classify_return(&c.alternate, true);
                 if !matches!(wt, ReturnPlan::Base { .. }) || !matches!(wf, ReturnPlan::Base { .. }) {
@@ -607,7 +679,6 @@ impl<'a> TrmcAnalyzer<'a> {
                     };
                 }
             }
-        }
 
         let is_empty_object_lit =
             matches!(u, Expression::ObjectExpression(obj) if obj.properties.is_empty());
@@ -668,8 +739,31 @@ impl<'a> Visit<'a> for TrmcAnalyzer<'a> {
             if pat_binds_name(&d.id, "Object") || pat_binds_name(&d.id, "Reflect") {
                 self.obj_or_reflect_shadowed = true;
             }
+            if pat_binds_name(&d.id, "Number") {
+                self.number_shadowed = true;
+            }
+            if pat_binds_name(&d.id, "Math") {
+                self.math_shadowed = true;
+            }
         }
         walk::walk_variable_declaration(self, vd);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        if let Some(param) = &clause.param {
+            if pat_binds_name(&param.pattern, "Object")
+                || pat_binds_name(&param.pattern, "Reflect")
+            {
+                self.obj_or_reflect_shadowed = true;
+            }
+            if pat_binds_name(&param.pattern, "Number") {
+                self.number_shadowed = true;
+            }
+            if pat_binds_name(&param.pattern, "Math") {
+                self.math_shadowed = true;
+            }
+        }
+        walk::walk_catch_clause(self, clause);
     }
 
     fn visit_return_statement(&mut self, ret: &ReturnStatement<'a>) {
@@ -710,14 +804,13 @@ impl<'a> Visit<'a> for TrmcAnalyzer<'a> {
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         // Any non-tail self call aborts TCO/TRMC (e.g. `fib(n-1) + fib(n-2)`)!
-        if let Expression::Identifier(id) = unwrap_parens(&call.callee) {
-            if id.name.as_str() == self.fn_name {
+        if let Expression::Identifier(id) = unwrap_parens(&call.callee)
+            && id.name.as_str() == self.fn_name {
                 let key = (call.span.start as usize, call.span.end as usize);
                 if !self.tail_call_spans.contains(&key) {
                     self.unsafe_fn = true;
                 }
             }
-        }
         walk::walk_call_expression(self, call);
     }
 }
@@ -765,19 +858,29 @@ fn pat_binds_name(pat: &BindingPattern<'_>, target: &str) -> bool {
     }
 }
 
+struct EmitPlanCtx<'a> {
+    params: &'a [&'a str],
+    trmc_mode: Option<TrmcMode>,
+    const_add: Option<(i64, bool)>,
+    source: &'a str,
+    prefix: &'a str,
+    uid: usize,
+    label: &'a str,
+    acc: &'a str,
+    has: &'a str,
+}
+
 fn emit_base_return(
     expr_span: Option<(usize, usize)>,
     is_empty_object_lit: bool,
-    trmc_mode: Option<TrmcMode>,
-    const_add: Option<(i64, bool)>,
-    source: &str,
-    prefix: &str,
-    uid: usize,
-    acc: &str,
-    has: &str,
+    ctx: &EmitPlanCtx<'_>,
 ) -> String {
-    let base_src = expr_span.map_or("void 0", |(s, e)| &source[s..e]);
-    match trmc_mode {
+    let base_src = expr_span.map_or("void 0", |(s, e)| &ctx.source[s..e]);
+    let acc = ctx.acc;
+    let has = ctx.has;
+    let prefix = ctx.prefix;
+    let uid = ctx.uid;
+    match ctx.trmc_mode {
         None => format!("return ({base_src});"),
         Some(TrmcMode::ArrayCons) => format!("return {acc}.concat({base_src});"),
         Some(TrmcMode::ObjectSpread) => {
@@ -799,7 +902,7 @@ fn emit_base_return(
         Some(TrmcMode::BitAnd) => format!("return {has}?({acc}&({base_src})):({base_src});"),
         Some(TrmcMode::BitXor) => format!("return {has}?({acc}^({base_src})):({base_src});"),
         Some(TrmcMode::ConstIntAdd) => {
-            let (k, side_left) = const_add.unwrap_or((1, true));
+            let (k, side_left) = ctx.const_add.unwrap_or((1, true));
             let step = if side_left {
                 format!("__r=({k})+__r")
             } else {
@@ -812,18 +915,14 @@ fn emit_base_return(
     }
 }
 
-fn emit_return_plan(
-    plan: &ReturnPlan,
-    params: &[&str],
-    trmc_mode: Option<TrmcMode>,
-    const_add: Option<(i64, bool)>,
-    source: &str,
-    prefix: &str,
-    uid: usize,
-    label: &str,
-    acc: &str,
-    has: &str,
-) -> String {
+fn emit_return_plan(plan: &ReturnPlan, ctx: &EmitPlanCtx<'_>) -> String {
+    let params = ctx.params;
+    let source = ctx.source;
+    let prefix = ctx.prefix;
+    let uid = ctx.uid;
+    let label = ctx.label;
+    let acc = ctx.acc;
+    let has = ctx.has;
     match plan {
         ReturnPlan::Direct { arg_spans } => {
             let swap = emit_parallel_swap(params, arg_spans, source, prefix, uid);
@@ -837,18 +936,7 @@ fn emit_return_plan(
             let lhs = &source[lhs_span.0..lhs_span.1];
             let swap = emit_parallel_swap(params, arg_spans, source, prefix, uid);
             let lv = format!("{prefix}l{uid}");
-            let base_ret = emit_base_return(
-                None,
-                false,
-                trmc_mode,
-                const_add,
-                source,
-                prefix,
-                uid,
-                acc,
-                has,
-            )
-            .replace("(void 0)", &lv);
+            let base_ret = emit_base_return(None, false, ctx).replace("(void 0)", &lv);
             let cond = match *op {
                 "&&" => format!("if(!{lv}){base_ret}"),
                 "||" => format!("if({lv}){base_ret}"),
@@ -923,29 +1011,58 @@ fn emit_return_plan(
             when_false,
         } => {
             let cond = &source[cond_span.0..cond_span.1];
-            let t_code = emit_return_plan(
-                when_true, params, trmc_mode, const_add, source, prefix, uid, label, acc, has,
-            );
-            let f_code = emit_return_plan(
-                when_false, params, trmc_mode, const_add, source, prefix, uid, label, acc, has,
-            );
+            let t_code = emit_return_plan(when_true, ctx);
+            let f_code = emit_return_plan(when_false, ctx);
             format!("if({cond}){t_code}else {f_code}")
         }
         ReturnPlan::Base {
             expr_span,
             is_empty_object_lit,
-        } => emit_base_return(
-            *expr_span,
-            *is_empty_object_lit,
-            trmc_mode,
-            const_add,
-            source,
-            prefix,
-            uid,
-            acc,
-            has,
-        ),
+        } => emit_base_return(*expr_span, *is_empty_object_lit, ctx),
     }
+}
+
+fn body_shadows_global(body: &oxc_ast::ast::FunctionBody<'_>, target: &str) -> bool {
+    struct GlobalShadowScan<'t> {
+        target: &'t str,
+        found: bool,
+    }
+    impl<'a> Visit<'a> for GlobalShadowScan<'_> {
+        fn visit_variable_declarator(&mut self, d: &oxc_ast::ast::VariableDeclarator<'a>) {
+            if pat_binds_name(&d.id, self.target) {
+                self.found = true;
+            }
+            walk::walk_variable_declarator(self, d);
+        }
+        fn visit_function(&mut self, f: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+            if f.id.as_ref().is_some_and(|id| id.name.as_str() == self.target) {
+                self.found = true;
+            }
+            walk::walk_function(self, f, flags);
+        }
+        fn visit_class(&mut self, c: &oxc_ast::ast::Class<'a>) {
+            if c.id.as_ref().is_some_and(|id| id.name.as_str() == self.target) {
+                self.found = true;
+            }
+            walk::walk_class(self, c);
+        }
+        fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+            if clause
+                .param
+                .as_ref()
+                .is_some_and(|p| pat_binds_name(&p.pattern, self.target))
+            {
+                self.found = true;
+            }
+            walk::walk_catch_clause(self, clause);
+        }
+    }
+    let mut scan = GlobalShadowScan {
+        target,
+        found: false,
+    };
+    scan.visit_function_body(body);
+    scan.found
 }
 
 fn try_lower_self_tail_call(
@@ -954,6 +1071,8 @@ fn try_lower_self_tail_call(
     prefix: &str,
     uid: usize,
     outer_obj_or_reflect_shadowed: bool,
+    outer_number_shadowed: bool,
+    outer_math_shadowed: bool,
 ) -> Option<String> {
     if func.r#async || func.generator {
         return None;
@@ -967,6 +1086,10 @@ fn try_lower_self_tail_call(
     let mut params_set = FxHashSet::default();
     let mut obj_or_reflect_shadowed =
         outer_obj_or_reflect_shadowed || fn_name == "Object" || fn_name == "Reflect";
+    let mut number_shadowed =
+        outer_number_shadowed || fn_name == "Number" || body_shadows_global(body, "Number");
+    let mut math_shadowed =
+        outer_math_shadowed || fn_name == "Math" || body_shadows_global(body, "Math");
     for p in &func.params.items {
         if p.initializer.is_some() {
             return None;
@@ -981,6 +1104,12 @@ fn try_lower_self_tail_call(
         if pname == "Object" || pname == "Reflect" {
             obj_or_reflect_shadowed = true;
         }
+        if pname == "Number" {
+            number_shadowed = true;
+        }
+        if pname == "Math" {
+            math_shadowed = true;
+        }
         params.push(pname);
     }
 
@@ -989,6 +1118,8 @@ fn try_lower_self_tail_call(
         param_count: params.len(),
         params_set,
         obj_or_reflect_shadowed,
+        number_shadowed,
+        math_shadowed,
         in_try: 0,
         in_nested_fn: 0,
         plans: FxHashMap::default(),
@@ -1025,20 +1156,21 @@ fn try_lower_self_tail_call(
         .const_add_k
         .zip(analyzer.const_add_side_left);
 
+    let emit_ctx = EmitPlanCtx {
+        params: &params,
+        trmc_mode: analyzer.trmc_mode,
+        const_add,
+        source,
+        prefix,
+        uid,
+        label: &label,
+        acc: &acc,
+        has: &has,
+    };
+
     let mut inner_edits = Vec::with_capacity(analyzer.plans.len());
     for ((rs, re), plan) in &analyzer.plans {
-        let repl = emit_return_plan(
-            plan,
-            &params,
-            analyzer.trmc_mode,
-            const_add,
-            source,
-            prefix,
-            uid,
-            &label,
-            &acc,
-            &has,
-        );
+        let repl = emit_return_plan(plan, &emit_ctx);
         inner_edits.push(TextEdit::new(rs - inner_start, re - inner_start, repl));
     }
     let rewritten_inner = apply_text_edits(inner_src, &inner_edits);
@@ -1054,17 +1186,7 @@ fn try_lower_self_tail_call(
     };
     let implicit_fallthrough = match analyzer.trmc_mode {
         None => "return;".to_string(),
-        _ => emit_base_return(
-            None,
-            false,
-            analyzer.trmc_mode,
-            const_add,
-            source,
-            prefix,
-            uid,
-            &acc,
-            &has,
-        ),
+        _ => emit_base_return(None, false, &emit_ctx),
     };
     let _ = body_src;
 

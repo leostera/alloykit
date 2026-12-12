@@ -1,9 +1,10 @@
 use alloyc_air::TargetProfile;
 use alloyc_mir::{pick_safe_prefix, ScopeStack, TextEdit};
 use oxc_ast::ast::{
-    ArrowFunctionExpression, AssignmentTarget, BinaryOperator, BindingPattern, CallExpression,
-    Expression, ForStatementInit, Function, FunctionBody, Program, SimpleAssignmentTarget,
-    Statement, UnaryOperator, VariableDeclarationKind,
+    ArrowFunctionExpression, AssignmentTarget, AssignmentTargetMaybeDefault,
+    AssignmentTargetProperty, BinaryOperator, BindingPattern, CallExpression, Declaration,
+    Expression, ForStatementInit, ForStatementLeft, Function, FunctionBody, Program,
+    SimpleAssignmentTarget, Statement, UnaryOperator, VariableDeclarationKind,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
@@ -127,6 +128,143 @@ fn unwrap_parens<'p, 'a>(mut expr: &'p Expression<'a>) -> &'p Expression<'a> {
         expr = &p.expression;
     }
     expr
+}
+
+#[inline]
+fn is_buffer_reclaim_tracked_global(name: &str) -> bool {
+    name == "ArrayBuffer" || typed_array_elem_bytes(name).is_some()
+}
+
+fn push_tracked_binding_names<'a>(pat: &BindingPattern<'a>, scope: &mut ScopeStack<'a>) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => {
+            scope.push_if(id.name.as_str(), is_buffer_reclaim_tracked_global);
+        }
+        BindingPattern::ObjectPattern(obj) => {
+            for p in &obj.properties {
+                push_tracked_binding_names(&p.value, scope);
+            }
+            if let Some(r) = &obj.rest {
+                push_tracked_binding_names(&r.argument, scope);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for el in &arr.elements {
+                if let Some(bp) = el.as_binding_pattern() {
+                    push_tracked_binding_names(bp, scope);
+                }
+            }
+            if let Some(r) = &arr.rest {
+                push_tracked_binding_names(&r.argument, scope);
+            }
+        }
+        BindingPattern::AssignmentPattern(a) => push_tracked_binding_names(&a.left, scope),
+    }
+}
+
+fn push_tracked_stmt_decls<'a>(stmts: &[Statement<'a>], scope: &mut ScopeStack<'a>) {
+    for stmt in stmts {
+        match stmt {
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    push_tracked_binding_names(&d.id, scope);
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    scope.push_if(id.name.as_str(), is_buffer_reclaim_tracked_global);
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    scope.push_if(id.name.as_str(), is_buffer_reclaim_tracked_global);
+                }
+            }
+            Statement::ExportDeclaration(ed) => match &ed.declaration {
+                Declaration::VariableDeclaration(vd) => {
+                    for d in &vd.declarations {
+                        push_tracked_binding_names(&d.id, scope);
+                    }
+                }
+                Declaration::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        scope.push_if(id.name.as_str(), is_buffer_reclaim_tracked_global);
+                    }
+                }
+                Declaration::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        scope.push_if(id.name.as_str(), is_buffer_reclaim_tracked_global);
+                    }
+                }
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(ed) => match &ed.declaration {
+                oxc_ast::ast::ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        scope.push_if(id.name.as_str(), is_buffer_reclaim_tracked_global);
+                    }
+                }
+                oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        scope.push_if(id.name.as_str(), is_buffer_reclaim_tracked_global);
+                    }
+                }
+                _ => {}
+            },
+            Statement::ImportDeclaration(imp) => {
+                if let Some(specs) = &imp.specifiers {
+                    for s in specs {
+                        match s {
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(sp) => {
+                                scope.push_if(
+                                    sp.local.name.as_str(),
+                                    is_buffer_reclaim_tracked_global,
+                                );
+                            }
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                                scope.push_if(
+                                    d.local.name.as_str(),
+                                    is_buffer_reclaim_tracked_global,
+                                );
+                            }
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(
+                                n,
+                            ) => {
+                                scope.push_if(
+                                    n.local.name.as_str(),
+                                    is_buffer_reclaim_tracked_global,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_stmt_decl_names_vec(stmts: &[Statement<'_>], out: &mut Vec<String>) {
+    for stmt in stmts {
+        match stmt {
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    collect_binding_names_vec(&d.id, out);
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    out.push(id.name.as_str().to_string());
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    out.push(id.name.as_str().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn push_binding_names<'a>(pat: &BindingPattern<'a>, scope: &mut ScopeStack<'a>) {
@@ -312,10 +450,9 @@ fn detect_fresh_buffer_decl(
 
     let (is_array_buffer, byte_len) = if ctor == "ArrayBuffer" {
         (true, count)
-    } else if let Some(elem_sz) = typed_array_elem_bytes(ctor) {
-        (false, count.checked_mul(elem_sz)?)
     } else {
-        return None;
+        let elem_sz = typed_array_elem_bytes(ctor)?;
+        (false, count.checked_mul(elem_sz)?)
     };
 
     if byte_len < min_bytes {
@@ -354,22 +491,46 @@ impl<'a> BufferUseScan<'a> {
         }
         false
     }
+
+    /// Temporarily remove any `numeric_vars` shadowed by inner-scope declarations, returning
+    /// the removed names so they can be restored on scope exit.
+    fn shadow_numeric_vars(&mut self, names: &[String]) -> Vec<String> {
+        let mut removed = Vec::new();
+        for n in names {
+            if self.numeric_vars.remove(n) {
+                removed.push(n.clone());
+            }
+        }
+        removed
+    }
+
+    fn restore_numeric_vars(&mut self, removed: Vec<String>) {
+        for n in removed {
+            self.numeric_vars.insert(n);
+        }
+    }
 }
 
 impl<'a> Visit<'a> for BufferUseScan<'a> {
     fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
         self.in_closure += 1;
         let mark = self.scope.mark();
+        let mut names = Vec::new();
         if let Some(id) = &func.id {
             self.scope.push(id.name.as_str());
+            names.push(id.name.as_str().to_string());
         }
         for p in &func.params.items {
             push_binding_names(&p.pattern, &mut self.scope);
+            collect_binding_names_vec(&p.pattern, &mut names);
         }
         if let Some(r) = &func.params.rest {
             push_binding_names(&r.rest.argument, &mut self.scope);
+            collect_binding_names_vec(&r.rest.argument, &mut names);
         }
+        let saved_num = self.shadow_numeric_vars(&names);
         walk::walk_function(self, func, flags);
+        self.restore_numeric_vars(saved_num);
         self.scope.pop_to(mark);
         self.in_closure -= 1;
     }
@@ -377,24 +538,111 @@ impl<'a> Visit<'a> for BufferUseScan<'a> {
     fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
         self.in_closure += 1;
         let mark = self.scope.mark();
+        let mut names = Vec::new();
         for p in &arrow.params.items {
             push_binding_names(&p.pattern, &mut self.scope);
+            collect_binding_names_vec(&p.pattern, &mut names);
         }
         if let Some(r) = &arrow.params.rest {
             push_binding_names(&r.rest.argument, &mut self.scope);
+            collect_binding_names_vec(&r.rest.argument, &mut names);
         }
+        let saved_num = self.shadow_numeric_vars(&names);
         walk::walk_arrow_function_expression(self, arrow);
+        self.restore_numeric_vars(saved_num);
         self.scope.pop_to(mark);
         self.in_closure -= 1;
     }
 
+    fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
+        let mark = self.scope.mark();
+        let mut names = Vec::new();
+        collect_stmt_decl_names_vec(&block.body, &mut names);
+        for s in &block.body {
+            match s {
+                Statement::VariableDeclaration(vd) => {
+                    for d in &vd.declarations {
+                        push_binding_names(&d.id, &mut self.scope);
+                    }
+                }
+                Statement::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        self.scope.push(id.name.as_str());
+                    }
+                }
+                Statement::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        self.scope.push(id.name.as_str());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let saved_num = self.shadow_numeric_vars(&names);
+        walk::walk_block_statement(self, block);
+        self.restore_numeric_vars(saved_num);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        let mut names = Vec::new();
+        if let Some(param) = &clause.param {
+            push_binding_names(&param.pattern, &mut self.scope);
+            collect_binding_names_vec(&param.pattern, &mut names);
+        }
+        let saved_num = self.shadow_numeric_vars(&names);
+        walk::walk_catch_clause(self, clause);
+        self.restore_numeric_vars(saved_num);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
+        let mark = self.scope.mark();
+        let mut names = Vec::new();
+        if let ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.scope);
+                collect_binding_names_vec(&d.id, &mut names);
+            }
+        }
+        let saved_num = self.shadow_numeric_vars(&names);
+        walk::walk_for_in_statement(self, stmt);
+        self.restore_numeric_vars(saved_num);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
+        let mark = self.scope.mark();
+        let mut names = Vec::new();
+        if let ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.scope);
+                collect_binding_names_vec(&d.id, &mut names);
+            }
+        }
+        let saved_num = self.shadow_numeric_vars(&names);
+        walk::walk_for_of_statement(self, stmt);
+        self.restore_numeric_vars(saved_num);
+        self.scope.pop_to(mark);
+    }
+
     fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
-        let mut added_num_var: Option<String> = None;
+        let mark = self.scope.mark();
+        let mut init_names = Vec::new();
         if let Some(ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
-            if vd.declarations.len() == 1 {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.scope);
+                collect_binding_names_vec(&d.id, &mut init_names);
+            }
+        }
+        let saved_num = self.shadow_numeric_vars(&init_names);
+        let mut added_num_var: Option<String> = None;
+        if let Some(ForStatementInit::VariableDeclaration(vd)) = &stmt.init
+            && vd.declarations.len() == 1 {
                 let d = &vd.declarations[0];
-                if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
-                    if is_guaranteed_numeric_expr(init, &self.numeric_vars)
+                if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init)
+                    && is_guaranteed_numeric_expr(init, &self.numeric_vars)
                         && !is_non_numeric_assigned(stmt, id.name.as_str(), &self.numeric_vars)
                     {
                         let n = id.name.as_str().to_string();
@@ -402,20 +650,20 @@ impl<'a> Visit<'a> for BufferUseScan<'a> {
                             added_num_var = Some(n);
                         }
                     }
-                }
             }
-        }
         walk::walk_for_statement(self, stmt);
         if let Some(n) = added_num_var {
             self.numeric_vars.remove(&n);
         }
+        self.restore_numeric_vars(saved_num);
+        self.scope.pop_to(mark);
     }
 
     fn visit_assignment_expression(&mut self, it: &oxc_ast::ast::AssignmentExpression<'a>) {
         // Safe element write `u[numIdx] = expr`
-        if !self.is_array_buffer && self.in_closure == 0 {
-            if let AssignmentTarget::ComputedMemberExpression(me) = &it.left {
-                if self.is_target(&me.object)
+        if !self.is_array_buffer && self.in_closure == 0
+            && let AssignmentTarget::ComputedMemberExpression(me) = &it.left
+                && self.is_target(&me.object)
                     && is_guaranteed_numeric_expr(&me.expression, &self.numeric_vars)
                 {
                     self.mark_use();
@@ -423,21 +671,17 @@ impl<'a> Visit<'a> for BufferUseScan<'a> {
                     self.visit_expression(&it.right);
                     return;
                 }
-            }
-        }
         // Any write to `u.prop = ...` or `u = ...` escapes!
-        if let AssignmentTarget::StaticMemberExpression(me) = &it.left {
-            if self.is_target(&me.object) {
+        if let AssignmentTarget::StaticMemberExpression(me) = &it.left
+            && self.is_target(&me.object) {
                 self.escaped = true;
                 return;
             }
-        }
-        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left {
-            if id.name.as_str() == self.target_name && !self.scope.is_shadowed(self.target_name) {
+        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left
+            && id.name.as_str() == self.target_name && !self.scope.is_shadowed(self.target_name) {
                 self.escaped = true;
                 return;
             }
-        }
         walk::walk_assignment_expression(self, it);
     }
 
@@ -484,9 +728,9 @@ impl<'a> Visit<'a> for BufferUseScan<'a> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if self.in_closure == 0 {
-            if let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) {
-                if self.is_target(&me.object) {
+        if self.in_closure == 0
+            && let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
+                && self.is_target(&me.object) {
                     let method = me.property.name.as_str();
                     let return_discarded =
                         self.stmt_expr_call_span == Some((call.span.start, call.span.end));
@@ -519,8 +763,6 @@ impl<'a> Visit<'a> for BufferUseScan<'a> {
                     self.escaped = true;
                     return;
                 }
-            }
-        }
         walk::walk_call_expression(self, call);
     }
 
@@ -540,25 +782,60 @@ struct NumVarAssignCheck<'a> {
 
 impl<'a> Visit<'a> for NumVarAssignCheck<'a> {
     fn visit_assignment_expression(&mut self, it: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left {
-            if id.name.as_str() == self.var_name {
-                use oxc_ast::ast::AssignmentOperator;
-                match it.operator {
-                    AssignmentOperator::Assign | AssignmentOperator::Addition => {
-                        if !is_guaranteed_numeric_expr(&it.right, self.numeric_vars) {
+        match &it.left {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                if id.name.as_str() == self.var_name {
+                    use oxc_ast::ast::AssignmentOperator;
+                    match it.operator {
+                        AssignmentOperator::Assign | AssignmentOperator::Addition => {
+                            if !is_guaranteed_numeric_expr(&it.right, self.numeric_vars) {
+                                self.unsafe_assign = true;
+                            }
+                        }
+                        AssignmentOperator::LogicalAnd
+                        | AssignmentOperator::LogicalOr
+                        | AssignmentOperator::LogicalNullish => {
                             self.unsafe_assign = true;
                         }
+                        _ => {}
                     }
-                    AssignmentOperator::LogicalAnd
-                    | AssignmentOperator::LogicalOr
-                    | AssignmentOperator::LogicalNullish => {
-                        self.unsafe_assign = true;
-                    }
-                    _ => {}
+                }
+            }
+            // R12-16: Destructuring assignment (`[i] = ["buffer"]`, `({ i } = ...)` etc.) can
+            // assign any non-numeric value (like `"buffer"`) to the loop variable!
+            _ => {
+                let mut lhs = FxHashSet::default();
+                collect_lhs_idents(&it.left, &mut lhs);
+                if lhs.contains(self.var_name) {
+                    self.unsafe_assign = true;
                 }
             }
         }
         walk::walk_assignment_expression(self, it);
+    }
+
+    fn visit_for_in_statement(&mut self, it: &oxc_ast::ast::ForInStatement<'a>) {
+        // R12-16: `for (i in obj)` / `for ([i] in obj)` assigns string property keys to `i`!
+        if let Some(at) = it.left.as_assignment_target() {
+            let mut lhs = FxHashSet::default();
+            collect_lhs_idents(at, &mut lhs);
+            if lhs.contains(self.var_name) {
+                self.unsafe_assign = true;
+            }
+        }
+        walk::walk_for_in_statement(self, it);
+    }
+
+    fn visit_for_of_statement(&mut self, it: &oxc_ast::ast::ForOfStatement<'a>) {
+        // R12-16: `for (i of xs)` / `for ([i] of xs)` can assign strings/objects to `i`!
+        if let Some(at) = it.left.as_assignment_target() {
+            let mut lhs = FxHashSet::default();
+            collect_lhs_idents(at, &mut lhs);
+            if lhs.contains(self.var_name) {
+                self.unsafe_assign = true;
+            }
+        }
+        walk::walk_for_of_statement(self, it);
     }
 }
 
@@ -640,6 +917,22 @@ impl<'a> Visit<'a> for IdentScan<'a> {
     }
 }
 
+fn collect_lhs_maybe_default_idents<'a>(
+    target: &AssignmentTargetMaybeDefault<'a>,
+    out: &mut FxHashSet<&'a str>,
+) {
+    match target {
+        AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(def) => {
+            collect_lhs_idents(&def.binding, out);
+        }
+        _ => {
+            if let Some(at) = target.as_assignment_target() {
+                collect_lhs_idents(at, out);
+            }
+        }
+    }
+}
+
 fn collect_lhs_idents<'a>(target: &AssignmentTarget<'a>, out: &mut FxHashSet<&'a str>) {
     match target {
         AssignmentTarget::AssignmentTargetIdentifier(id) => {
@@ -648,9 +941,7 @@ fn collect_lhs_idents<'a>(target: &AssignmentTarget<'a>, out: &mut FxHashSet<&'a
         AssignmentTarget::ArrayAssignmentTarget(arr) => {
             for el in &arr.elements {
                 if let Some(t) = el.as_assignment_target_maybe_default() {
-                    if let Some(at) = t.as_assignment_target() {
-                        collect_lhs_idents(at, out);
-                    }
+                    collect_lhs_maybe_default_idents(t, out);
                 }
             }
             if let Some(r) = &arr.rest {
@@ -660,15 +951,11 @@ fn collect_lhs_idents<'a>(target: &AssignmentTarget<'a>, out: &mut FxHashSet<&'a
         AssignmentTarget::ObjectAssignmentTarget(obj) => {
             for prop in &obj.properties {
                 match prop {
-                    oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(
-                        id,
-                    ) => {
+                    AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(id) => {
                         out.insert(id.binding.name.as_str());
                     }
-                    oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
-                        if let Some(at) = p.binding.as_assignment_target() {
-                            collect_lhs_idents(at, out);
-                        }
+                    AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                        collect_lhs_maybe_default_idents(&p.binding, out);
                     }
                 }
             }
@@ -979,19 +1266,33 @@ impl<'a> BufferReclaimVisitor<'a> {
 }
 
 impl<'a> Visit<'a> for BufferReclaimVisitor<'a> {
+    fn visit_program(&mut self, program: &Program<'a>) {
+        // R12-15: Track top-level declarations shadowing `ArrayBuffer` / TypedArrays!
+        let mark = self.scope.mark();
+        push_tracked_stmt_decls(&program.body, &mut self.scope);
+        walk::walk_program(self, program);
+        self.scope.pop_to(mark);
+    }
+
     fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
         let mark = self.scope.mark();
         if let Some(id) = &func.id {
-            self.scope.push(id.name.as_str());
+            self.scope
+                .push_if(id.name.as_str(), is_buffer_reclaim_tracked_global);
         }
         for p in &func.params.items {
-            push_binding_names(&p.pattern, &mut self.scope);
+            push_tracked_binding_names(&p.pattern, &mut self.scope);
         }
         if let Some(r) = &func.params.rest {
-            push_binding_names(&r.rest.argument, &mut self.scope);
+            push_tracked_binding_names(&r.rest.argument, &mut self.scope);
         }
         if let Some(body) = &func.body {
+            // R12-15: Push function-body decls BEFORE running `process_function_body` so a
+            // body-local `class Uint8Array` / `const ArrayBuffer` immediately shadows!
+            let body_mark = self.scope.mark();
+            push_tracked_stmt_decls(&body.statements, &mut self.scope);
             self.process_function_body(body, func.r#async);
+            self.scope.pop_to(body_mark);
         }
         walk::walk_function(self, func, flags);
         self.scope.pop_to(mark);
@@ -1000,15 +1301,93 @@ impl<'a> Visit<'a> for BufferReclaimVisitor<'a> {
     fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
         let mark = self.scope.mark();
         for p in &arrow.params.items {
-            push_binding_names(&p.pattern, &mut self.scope);
+            push_tracked_binding_names(&p.pattern, &mut self.scope);
         }
         if let Some(r) = &arrow.params.rest {
-            push_binding_names(&r.rest.argument, &mut self.scope);
+            push_tracked_binding_names(&r.rest.argument, &mut self.scope);
         }
         if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &arrow.body {
+            let body_mark = self.scope.mark();
+            push_tracked_stmt_decls(&body.statements, &mut self.scope);
             self.process_function_body(body, arrow.r#async);
+            self.scope.pop_to(body_mark);
         }
         walk::walk_arrow_function_expression(self, arrow);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_function_body(&mut self, body: &FunctionBody<'a>) {
+        let mark = self.scope.mark();
+        push_tracked_stmt_decls(&body.statements, &mut self.scope);
+        walk::walk_function_body(self, body);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
+        let mark = self.scope.mark();
+        push_tracked_stmt_decls(&block.body, &mut self.scope);
+        walk::walk_block_statement(self, block);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        if let Some(param) = &clause.param {
+            push_tracked_binding_names(&param.pattern, &mut self.scope);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
+        let mark = self.scope.mark();
+        if let Some(ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
+            for d in &vd.declarations {
+                push_tracked_binding_names(&d.id, &mut self.scope);
+            }
+        }
+        walk::walk_for_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
+        let mark = self.scope.mark();
+        if let ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_tracked_binding_names(&d.id, &mut self.scope);
+            }
+        }
+        walk::walk_for_in_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
+        let mark = self.scope.mark();
+        if let ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_tracked_binding_names(&d.id, &mut self.scope);
+            }
+        }
+        walk::walk_for_of_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_class(&mut self, cls: &oxc_ast::ast::Class<'a>) {
+        let mark = self.scope.mark();
+        if let Some(id) = &cls.id {
+            self.scope
+                .push_if(id.name.as_str(), is_buffer_reclaim_tracked_global);
+        }
+        walk::walk_class(self, cls);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_switch_statement(&mut self, stmt: &oxc_ast::ast::SwitchStatement<'a>) {
+        let mark = self.scope.mark();
+        for case in &stmt.cases {
+            push_tracked_stmt_decls(&case.consequent, &mut self.scope);
+        }
+        walk::walk_switch_statement(self, stmt);
         self.scope.pop_to(mark);
     }
 }

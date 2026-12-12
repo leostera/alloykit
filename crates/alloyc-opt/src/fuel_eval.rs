@@ -2,10 +2,10 @@ use crate::const_fold::collect_immutable_const_env;
 use alloyc_mir::{ConstPrim, ConstValue, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     ArrayExpressionElement, ArrowFunctionBody, AssignmentOperator, AssignmentTarget,
-    BinaryOperator, BindingPattern, CallExpression, Expression, ForStatementInit,
-    ForStatementLeft, FormalParameters, Function, LogicalOperator, ObjectPropertyKind, Program,
-    PropertyKey, SimpleAssignmentTarget, Statement, UnaryOperator, UpdateOperator,
-    VariableDeclarationKind,
+    AssignmentTargetMaybeDefault, AssignmentTargetProperty, BinaryOperator, BindingPattern,
+    CallExpression, Expression, ForStatementInit, ForStatementLeft, FormalParameters, Function,
+    LogicalOperator, ObjectPropertyKind, Program, PropertyKey, SimpleAssignmentTarget, Statement,
+    UnaryOperator, UpdateOperator, VariableDeclarationKind,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
@@ -232,11 +232,10 @@ fn is_comptime_wrapper_arrow(arrow: &oxc_ast::ast::ArrowFunctionExpression<'_>) 
 }
 
 fn is_zero_arg_call_to(expr: &Expression<'_>, callee_name: &str) -> bool {
-    if let Expression::CallExpression(call) = unwrap_parens(expr) {
-        if let Expression::Identifier(id) = unwrap_parens(&call.callee) {
+    if let Expression::CallExpression(call) = unwrap_parens(expr)
+        && let Expression::Identifier(id) = unwrap_parens(&call.callee) {
             return id.name.as_str() == callee_name && call.arguments.is_empty();
         }
-    }
     false
 }
 
@@ -260,14 +259,12 @@ impl<'a> Visit<'a> for PureBodyCheck {
         self.safe = false;
     }
     fn visit_new_expression(&mut self, it: &oxc_ast::ast::NewExpression<'a>) {
-        if self.allow_pure_constructors {
-            if let Expression::Identifier(id) = unwrap_parens(&it.callee) {
-                if matches!(id.name.as_str(), "Uint8Array" | "RegExp" | "Set" | "Map") {
+        if self.allow_pure_constructors
+            && let Expression::Identifier(id) = unwrap_parens(&it.callee)
+                && matches!(id.name.as_str(), "Uint8Array" | "RegExp" | "Set" | "Map") {
                     walk::walk_new_expression(self, it);
                     return;
                 }
-            }
-        }
         self.safe = false;
     }
     fn visit_unary_expression(&mut self, it: &oxc_ast::ast::UnaryExpression<'a>) {
@@ -491,15 +488,63 @@ fn collect_pure_fn_table<'p, 'a>(program: &'p Program<'a>) -> PureFnTable<'p, 'a
     }
 }
 
+fn collect_reassign_maybe_default<'a>(
+    target: &AssignmentTargetMaybeDefault<'a>,
+    out: &mut FxHashSet<&'a str>,
+) {
+    match target {
+        AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(def) => {
+            collect_reassign_target(&def.binding, out);
+        }
+        _ => {
+            if let Some(at) = target.as_assignment_target() {
+                collect_reassign_target(at, out);
+            }
+        }
+    }
+}
+
+fn collect_reassign_target<'a>(target: &AssignmentTarget<'a>, out: &mut FxHashSet<&'a str>) {
+    match target {
+        AssignmentTarget::AssignmentTargetIdentifier(id) => {
+            out.insert(id.name.as_str());
+        }
+        AssignmentTarget::ArrayAssignmentTarget(arr) => {
+            for el in &arr.elements {
+                if let Some(t) = el.as_assignment_target_maybe_default() {
+                    collect_reassign_maybe_default(t, out);
+                }
+            }
+            if let Some(r) = &arr.rest {
+                collect_reassign_target(&r.target, out);
+            }
+        }
+        AssignmentTarget::ObjectAssignmentTarget(obj) => {
+            for prop in &obj.properties {
+                match prop {
+                    AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(id) => {
+                        out.insert(id.binding.name.as_str());
+                    }
+                    AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                        collect_reassign_maybe_default(&p.binding, out);
+                    }
+                }
+            }
+            if let Some(r) = &obj.rest {
+                collect_reassign_target(&r.target, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 struct ReassignCollector<'a> {
     reassigned: FxHashSet<&'a str>,
 }
 
 impl<'a> Visit<'a> for ReassignCollector<'a> {
     fn visit_assignment_expression(&mut self, it: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left {
-            self.reassigned.insert(id.name.as_str());
-        }
+        collect_reassign_target(&it.left, &mut self.reassigned);
         walk::walk_assignment_expression(self, it);
     }
     fn visit_update_expression(&mut self, it: &oxc_ast::ast::UpdateExpression<'a>) {
@@ -507,6 +552,18 @@ impl<'a> Visit<'a> for ReassignCollector<'a> {
             self.reassigned.insert(id.name.as_str());
         }
         walk::walk_update_expression(self, it);
+    }
+    fn visit_for_in_statement(&mut self, it: &oxc_ast::ast::ForInStatement<'a>) {
+        if let Some(at) = it.left.as_assignment_target() {
+            collect_reassign_target(at, &mut self.reassigned);
+        }
+        walk::walk_for_in_statement(self, it);
+    }
+    fn visit_for_of_statement(&mut self, it: &oxc_ast::ast::ForOfStatement<'a>) {
+        if let Some(at) = it.left.as_assignment_target() {
+            collect_reassign_target(at, &mut self.reassigned);
+        }
+        walk::walk_for_of_statement(self, it);
     }
 }
 
@@ -1086,15 +1143,13 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
         let result = if node.is_generator() {
             let mut yielded = Some(Vec::new());
             let mut ret_val = JsVal::Undefined;
-            if let PureFnNode::Func(f) = node {
-                if let Some(body) = &f.body {
-                    if let StmtSignal::Return(v) =
+            if let PureFnNode::Func(f) = node
+                && let Some(body) = &f.body
+                    && let StmtSignal::Return(v) =
                         self.eval_stmts(&body.statements, call_env, &mut yielded)?
                     {
                         ret_val = v;
                     }
-                }
-            }
             let items = yielded.unwrap_or_default();
             let iid = self.alloc_heap(HeapObj::Iter {
                 items,
@@ -1143,8 +1198,8 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
     ) -> EvalResult<StmtSignal<'p, 'a>> {
         // Hoist nested function declarations
         for stmt in stmts {
-            if let Statement::FunctionDeclaration(f) = stmt {
-                if let Some(id) = &f.id {
+            if let Statement::FunctionDeclaration(f) = stmt
+                && let Some(id) = &f.id {
                     self.define_var(
                         env_id,
                         id.name.as_str().to_string(),
@@ -1155,7 +1210,6 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                         false,
                     );
                 }
-            }
         }
         for stmt in stmts {
             let sig = self.eval_stmt(stmt, env_id, yielded)?;
@@ -1277,11 +1331,10 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                 }
                 loop {
                     self.tick(1)?;
-                    if let Some(test) = &f.test {
-                        if !self.eval_expr(test, loop_env, yielded)?.is_truthy() {
+                    if let Some(test) = &f.test
+                        && !self.eval_expr(test, loop_env, yielded)?.is_truthy() {
                             break;
                         }
-                    }
                     // ES6 per-iteration `let` binding environment so closures created in the
                     // loop body capture each iteration's own value (Audit #3 B7)!
                     if is_lexical_let {
@@ -1373,8 +1426,8 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                         }
                     }
                 }
-                if !matched {
-                    if let Some(di) = default_idx {
+                if !matched
+                    && let Some(di) = default_idx {
                         for case in &sw.cases[di..] {
                             match self.eval_stmts(&case.consequent, sw_env, yielded)? {
                                 StmtSignal::Normal => {}
@@ -1383,7 +1436,6 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                             }
                         }
                     }
-                }
                 Ok(StmtSignal::Normal)
             }
             _ => Err(FuelAbort),
@@ -1779,17 +1831,17 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
             },
             BinaryOperator::ShiftLeft => {
                 let a = js_to_int32(lv.to_number().ok_or(FuelAbort)?);
-                let s = (js_to_uint32(rv.to_number().ok_or(FuelAbort)?) & 0x1f) as u32;
+                let s = js_to_uint32(rv.to_number().ok_or(FuelAbort)?) & 0x1f;
                 Ok(JsVal::Num(f64::from(a.wrapping_shl(s))))
             }
             BinaryOperator::ShiftRight => {
                 let a = js_to_int32(lv.to_number().ok_or(FuelAbort)?);
-                let s = (js_to_uint32(rv.to_number().ok_or(FuelAbort)?) & 0x1f) as u32;
+                let s = js_to_uint32(rv.to_number().ok_or(FuelAbort)?) & 0x1f;
                 Ok(JsVal::Num(f64::from(a.wrapping_shr(s))))
             }
             BinaryOperator::ShiftRightZeroFill => {
                 let a = js_to_uint32(lv.to_number().ok_or(FuelAbort)?);
-                let s = (js_to_uint32(rv.to_number().ok_or(FuelAbort)?) & 0x1f) as u32;
+                let s = js_to_uint32(rv.to_number().ok_or(FuelAbort)?) & 0x1f;
                 Ok(JsVal::Num(f64::from(a.wrapping_shr(s))))
             }
             BinaryOperator::BitwiseAnd => {
@@ -1903,19 +1955,19 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                     ^ js_to_int32(rhs.to_number().ok_or(FuelAbort)?),
             )),
             AssignmentOperator::ShiftLeft => {
-                let s = (js_to_uint32(rhs.to_number().ok_or(FuelAbort)?) & 0x1f) as u32;
+                let s = js_to_uint32(rhs.to_number().ok_or(FuelAbort)?) & 0x1f;
                 JsVal::Num(f64::from(
                     js_to_int32(cur.to_number().ok_or(FuelAbort)?).wrapping_shl(s),
                 ))
             }
             AssignmentOperator::ShiftRight => {
-                let s = (js_to_uint32(rhs.to_number().ok_or(FuelAbort)?) & 0x1f) as u32;
+                let s = js_to_uint32(rhs.to_number().ok_or(FuelAbort)?) & 0x1f;
                 JsVal::Num(f64::from(
                     js_to_int32(cur.to_number().ok_or(FuelAbort)?).wrapping_shr(s),
                 ))
             }
             AssignmentOperator::ShiftRightZeroFill => {
-                let s = (js_to_uint32(rhs.to_number().ok_or(FuelAbort)?) & 0x1f) as u32;
+                let s = js_to_uint32(rhs.to_number().ok_or(FuelAbort)?) & 0x1f;
                 JsVal::Num(f64::from(
                     js_to_uint32(cur.to_number().ok_or(FuelAbort)?).wrapping_shr(s),
                 ))
@@ -2076,8 +2128,8 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
             }
             "Set" => {
                 let mut items = Vec::new();
-                if let Some(arg) = args.first() {
-                    if !matches!(arg, JsVal::Undefined | JsVal::Null) {
+                if let Some(arg) = args.first()
+                    && !matches!(arg, JsVal::Undefined | JsVal::Null) {
                         for it in self.drain_iterable(arg)? {
                             if !items.iter().any(|x: &JsVal<'p, 'a>| same_value_zero(x, &it)) {
                                 if items.len() >= MAX_COLLECTION_LEN {
@@ -2087,14 +2139,13 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                             }
                         }
                     }
-                }
                 let hid = self.alloc_heap(HeapObj::Set(items))?;
                 Ok(JsVal::Heap(hid))
             }
             "Map" => {
                 let mut entries: Vec<(JsVal<'p, 'a>, JsVal<'p, 'a>)> = Vec::new();
-                if let Some(arg) = args.first() {
-                    if !matches!(arg, JsVal::Undefined | JsVal::Null) {
+                if let Some(arg) = args.first()
+                    && !matches!(arg, JsVal::Undefined | JsVal::Null) {
                         for pair in self.drain_iterable(arg)? {
                             let kv = self.drain_iterable(&pair)?;
                             if kv.len() < 2 {
@@ -2113,7 +2164,6 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                             }
                         }
                     }
-                }
                 let hid = self.alloc_heap(HeapObj::Map(entries))?;
                 Ok(JsVal::Heap(hid))
             }
@@ -2130,8 +2180,8 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
         let callee = unwrap_parens(&call.callee);
 
         // 1. Static global namespace calls: Math.*, Number.*, Array.from/isArray, Object.*, String.fromCharCode, JSON.stringify
-        if let Expression::StaticMemberExpression(me) = callee {
-            if let Expression::Identifier(ns_id) = unwrap_parens(&me.object) {
+        if let Expression::StaticMemberExpression(me) = callee
+            && let Expression::Identifier(ns_id) = unwrap_parens(&me.object) {
                 let ns = ns_id.name.as_str();
                 if self.lookup(env_id, ns).is_none() {
                     if self.shadowed.is_shadowed(ns)
@@ -2143,7 +2193,6 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                     return self.eval_global_method(ns, me.property.name.as_str(), args);
                 }
             }
-        }
 
         // 2. Method call on evaluated receiver (Array / Iterator / String / Set / Map)
         if let Expression::StaticMemberExpression(me) = callee {
@@ -2558,12 +2607,12 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                 let (mut acc, start) = if let Some(init) = args.get(1) {
                     (init.clone(), 0usize)
                 } else {
-                    let first = snapshot
+                    
+                    snapshot
                         .iter()
                         .enumerate()
                         .find_map(|(i, s)| s.clone().map(|v| (v, i + 1)))
-                        .ok_or(FuelAbort)?;
-                    first
+                        .ok_or(FuelAbort)?
                 };
                 for (i, slot) in snapshot.into_iter().enumerate().skip(start) {
                     if let Some(el) = slot {
@@ -2912,12 +2961,11 @@ fn ordinary_own_props<'p, 'a>(props: &[(String, JsVal<'p, 'a>)]) -> Vec<(String,
     let mut indices: Vec<(u32, String, JsVal<'p, 'a>)> = Vec::new();
     let mut strings: Vec<(String, JsVal<'p, 'a>)> = Vec::new();
     for (k, v) in props {
-        if let Ok(idx) = k.parse::<u32>() {
-            if idx < u32::MAX && idx.to_string() == *k {
+        if let Ok(idx) = k.parse::<u32>()
+            && idx < u32::MAX && idx.to_string() == *k {
                 indices.push((idx, k.clone(), v.clone()));
                 continue;
             }
-        }
         strings.push((k.clone(), v.clone()));
     }
     indices.sort_by_key(|(i, _, _)| *i);
@@ -3250,17 +3298,15 @@ impl<'p, 'a> FuelPassVisitor<'p, 'a> {
                 _ => None,
             },
             Expression::ArrayExpression(arr) if arr.elements.len() == 1 => {
-                if let ArrayExpressionElement::SpreadElement(sp) = &arr.elements[0] {
-                    if let Expression::CallExpression(call) = unwrap_parens(&sp.argument) {
-                        if let Expression::Identifier(id) = unwrap_parens(&call.callee) {
+                if let ArrayExpressionElement::SpreadElement(sp) = &arr.elements[0]
+                    && let Expression::CallExpression(call) = unwrap_parens(&sp.argument)
+                        && let Expression::Identifier(id) = unwrap_parens(&call.callee) {
                             let name = id.name.as_str();
                             if self.fn_table.fns.contains_key(name) && !self.scope.is_shadowed(name)
                             {
                                 return Some(name);
                             }
                         }
-                    }
-                }
                 None
             }
             _ => None,
@@ -3271,11 +3317,10 @@ impl<'p, 'a> FuelPassVisitor<'p, 'a> {
 impl<'p, 'a> Visit<'a> for FuelPassVisitor<'p, 'a> {
     fn visit_expression(&mut self, expr: &Expression<'a>) {
         // 1. Explicit comptime(() => ...)
-        if let Expression::CallExpression(call) = unwrap_parens(expr) {
-            if self.try_eval_comptime(call) {
+        if let Expression::CallExpression(call) = unwrap_parens(expr)
+            && self.try_eval_comptime(call) {
                 return;
             }
-        }
         // 2. Fuel-bounded pure function / generator call or `[...gen(...)]` / `gen(...).take(n).toArray()`
         if self.extract_root_pure_fn_callee(expr).is_some() {
             let sp = expr.span();
@@ -3300,7 +3345,7 @@ impl<'p, 'a> Visit<'a> for FuelPassVisitor<'p, 'a> {
                 )
         };
         if let Some(id) = &func.id {
-            self.scope.push_if(id.name.as_str(), &pred);
+            self.scope.push_if(id.name.as_str(), pred);
         }
         for p in &func.params.items {
             push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);

@@ -474,7 +474,7 @@ impl<'a> Visit<'a> for MutationAndEscapeScan<'a, '_> {
         self.in_function = true;
         let pred = |n: &str| self.candidates.contains(n);
         if let Some(id) = &func.id {
-            self.scope.push_if(id.name.as_str(), &pred);
+            self.scope.push_if(id.name.as_str(), pred);
         }
         for p in &func.params.items {
             push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
@@ -1169,7 +1169,7 @@ impl<'a> Visit<'a> for Folder<'a, '_> {
         let mark = self.scope.mark();
         let pred = |n: &str| self.env.contains_key(n);
         if let Some(id) = &func.id {
-            self.scope.push_if(id.name.as_str(), &pred);
+            self.scope.push_if(id.name.as_str(), pred);
         }
         for p in &func.params.items {
             push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
