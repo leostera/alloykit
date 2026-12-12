@@ -4,6 +4,8 @@ target/
 packages/alloykit-alloyc/vendor/
 *.tsbuildinfo
 .DS_Store
+__pycache__/
+*.pyc
 .cache/
 formal/.lake/
 *.aux
