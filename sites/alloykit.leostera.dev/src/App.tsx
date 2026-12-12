@@ -225,9 +225,10 @@ export default function App() {
                   </h1>
 
                   <p className="hero-lede">
-                    Drop AlloyKit into Vite, esbuild, or Bun to compile TypeScript, Effect, Zod,
-                    Hono, Drizzle, XState, and tRPC into straight-line JavaScript — up to 154×
-                    smaller bundles and 373× faster execution, with zero code changes.
+                    A native Rust post-bundle compiler (<code>alloyc</code>, 44× faster builds) for
+                    Vite, esbuild, Bun, Rolldown, and Wrangler. Compiles TypeScript, Effect, Zod,
+                    Hono, Drizzle, XState, and tRPC into straight-line JS — up to 154× smaller
+                    bundles and 373× faster execution, with zero code changes.
                   </p>
 
                   <div className="install-block">

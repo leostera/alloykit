@@ -48,7 +48,7 @@ export interface AdapterToggles {
 
 export interface PlayDiagnostic {
   readonly adapter: string;
-  readonly kind: "compiled" | "fallback";
+  readonly kind: "compiled" | "fallback" | "warning";
   readonly site: string;
   readonly reason?: string;
 }
@@ -85,7 +85,7 @@ async function compileInPlayground(req: CompileRequest): Promise<CompileResponse
 
   const pushDiag =
     (adapter: string) =>
-    (d: { kind: "compiled" | "fallback"; site: string; reason?: string }) => {
+    (d: { kind: "compiled" | "fallback" | "warning"; site: string; reason?: string }) => {
       diagnostics.push({
         adapter,
         kind: d.kind,

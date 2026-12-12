@@ -15,6 +15,7 @@ import {
 export type BenchRuntimeChoice = "workerd" | "node" | "bun";
 export type BenchLibraryChoice =
   | "ts"
+  | "honoZod"
   | "effect"
   | "hono"
   | "schema"
@@ -40,7 +41,7 @@ export const BENCH_RUNTIME_OPTIONS: readonly RuntimeOption[] = [
     id: "workerd",
     label: "workerd",
     icon: "workers",
-    libraries: ["ts", "effect", "hono", "schema", "drizzle", "xstate", "trpc"],
+    libraries: ["ts", "honoZod", "effect", "hono", "schema", "drizzle", "xstate", "trpc"],
   },
   {
     id: "node",
@@ -58,6 +59,7 @@ export const BENCH_RUNTIME_OPTIONS: readonly RuntimeOption[] = [
 
 export const BENCH_LIBRARY_OPTIONS: Record<BenchLibraryChoice, LibraryOption> = {
   ts: { id: "ts", label: "Your Code", icon: "typescript" },
+  honoZod: { id: "honoZod", label: "Hono + Zod · alloyc", icon: "hono" },
   effect: { id: "effect", label: "EffectTS", icon: "effect" },
   hono: { id: "hono", label: "Hono + Effect", icon: "hono" },
   schema: { id: "schema", label: "Zod / Schema", icon: "zod" },

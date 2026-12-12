@@ -2,14 +2,16 @@ import rawDrizzle from "../../../bench/results/drizzle-workerd.json";
 import rawHono from "../../../bench/results/hono-effect-workerd.json";
 import rawData from "../../../bench/results/multi-runtime.json";
 import rawSchema from "../../../bench/results/schema-workerd.json";
+import rawTargetWorkerd from "../../../bench/results/target-workerd.json";
 import rawTrpc from "../../../bench/results/trpc-workerd.json";
 import rawTs from "../../../bench/results/ts-workerd.json";
 import rawXstate from "../../../bench/results/xstate-workerd.json";
 
-export type BundlerId = "vite" | "esbuild" | "bun";
+export type BundlerId = "vite" | "esbuild" | "bun" | "rolldown" | "wrangler";
 export type RuntimeId =
   | "workerd"
   | "hono"
+  | "honoZod"
   | "schema"
   | "drizzle"
   | "xstate"
@@ -28,7 +30,13 @@ export interface BundlerMeta {
   readonly snippet: string;
 }
 
-export const BUNDLER_ORDER: readonly BundlerId[] = ["vite", "esbuild", "bun"];
+export const BUNDLER_ORDER: readonly BundlerId[] = [
+  "vite",
+  "esbuild",
+  "bun",
+  "rolldown",
+  "wrangler",
+];
 
 export const BUNDLER_META: Record<BundlerId, BundlerMeta> = {
   vite: {
@@ -54,6 +62,22 @@ export const BUNDLER_META: Record<BundlerId, BundlerMeta> = {
     fnName: "alloykitBun",
     configFile: "build.ts",
     snippet: "plugins: [alloykitBun()]",
+  },
+  rolldown: {
+    id: "rolldown",
+    label: "Rolldown",
+    pkg: "@alloykit/rolldown",
+    fnName: "alloykitRolldown",
+    configFile: "rolldown.config.ts",
+    snippet: "plugins: [alloykitRolldown()]",
+  },
+  wrangler: {
+    id: "wrangler",
+    label: "Wrangler",
+    pkg: "@alloykit/wrangler",
+    fnName: "alloykit-wrangler",
+    configFile: "wrangler.jsonc",
+    snippet: '"build": { "command": "alloykit-wrangler" }',
   },
 };
 
@@ -297,7 +321,177 @@ export const RUNTIME_ORDER: readonly RuntimeId[] = [
   "bun",
 ];
 
+const twE2e = rawTargetWorkerd.suiteC_e2e_hono_zod;
+const twJsg = rawTargetWorkerd.suiteA_jsg_primitives.benchmarks;
+const twDispatch128 = rawTargetWorkerd.suiteA2_dynamic_pathname_dispatch.routes_128;
+
+export const TARGET_WORKERD_SUMMARY = {
+  e2eNativeKb: Math.round((twE2e.native.bytes / 1024) * 100) / 100,
+  e2eCompiledKb: Math.round((twE2e.compiled.bytes / 1024) * 100) / 100,
+  e2eSizeReductionPct: twE2e.speedups.sizeReductionPct,
+  e2eGzipReductionPct: twE2e.speedups.gzipReductionPct,
+  e2eNativeHeapKb: twE2e.native.heapKb,
+  e2eCompiledHeapKb: twE2e.compiled.heapKb,
+  e2eHeapReductionPct: twE2e.speedups.heapReductionPct,
+  e2eStaticGetRatio: twE2e.speedups.staticGet,
+  e2eParamGetRatio: twE2e.speedups.paramGet,
+  e2eNotFoundRatio: twE2e.speedups.notFound,
+  e2ePostValidRatio: twE2e.speedups.postValid,
+  cloneSpeedup: twJsg.objectClone.speedup,
+  urlCanParseSpeedup: twJsg.urlCanParse.speedup,
+  subarraySpeedup: twJsg.byteView32KiB.speedup,
+  pathnameSpeedup: twJsg.urlPathname.speedup,
+  dispatch128Speedup: twDispatch128.nullVsIfSpeedup,
+  parityChecks: rawTargetWorkerd.suiteA_jsg_primitives.parityChecks,
+} as const;
+
 export const RUNTIME_BENCHMARKS: Record<RuntimeId, RuntimeBenchmarks> = {
+  honoZod: {
+    id: "honoZod",
+    label: "Hono + Zod · alloyc",
+    engine: "Cloudflare workerd (V8) · Rust alloyc",
+    nativeSeriesLabel: "hono+zod",
+    bundleSubtitle: "Real hono@5.0.0 + zod@4.6.7 E2E · both runtimes 100% stripped",
+    latencySubtitle: "Live workerd E2E routes + JSG boundary primitives · lower is better",
+    sourceFile: "bench/results/target-workerd.json",
+    bundle: [
+      {
+        id: "hz-min",
+        label: "Minified bundle",
+        native: Math.round((twE2e.native.bytes / 1024) * 100) / 100,
+        compiled: Math.round((twE2e.compiled.bytes / 1024) * 100) / 100,
+        ratio: Math.round((twE2e.native.bytes / twE2e.compiled.bytes) * 10) / 10,
+        unit: "kb",
+        verb: "smaller",
+      },
+      {
+        id: "hz-gz",
+        label: "Gzipped bundle",
+        native: Math.round((twE2e.native.gzipBytes / 1024) * 100) / 100,
+        compiled: Math.round((twE2e.compiled.gzipBytes / 1024) * 100) / 100,
+        ratio: Math.round((twE2e.native.gzipBytes / twE2e.compiled.gzipBytes) * 10) / 10,
+        unit: "kb",
+        verb: "smaller",
+      },
+    ],
+    memory: [
+      {
+        id: "hz-heap",
+        label: "Isolate V8 heap",
+        native: twE2e.native.heapKb,
+        compiled: twE2e.compiled.heapKb,
+        ratio: Math.round((twE2e.native.heapKb / twE2e.compiled.heapKb) * 10) / 10,
+        unit: "kb",
+        verb: "smaller",
+      },
+      {
+        id: "hz-boot-16",
+        label: "16-isolate cold boot",
+        native: rawTargetWorkerd.suiteB_cold_start_16iso.empty.boot16Ms,
+        compiled: rawTargetWorkerd.suiteB_cold_start_16iso.hoistedJsgPrealloc.boot16Ms,
+        ratio:
+          Math.round(
+            (rawTargetWorkerd.suiteB_cold_start_16iso.empty.boot16Ms /
+              rawTargetWorkerd.suiteB_cold_start_16iso.hoistedJsgPrealloc.boot16Ms) *
+              10,
+          ) / 10,
+        unit: "ms",
+        verb: "faster",
+      },
+    ],
+    latency: [
+      {
+        id: "hz-static-get",
+        label: "E2E static GET",
+        native: twE2e.native.latency.staticGet.p50Ns,
+        compiled: twE2e.compiled.latency.staticGet.p50Ns,
+        ratio: twE2e.speedups.staticGet,
+        unit: "ns",
+        verb: "faster",
+      },
+      {
+        id: "hz-param-get",
+        label: "E2E param GET",
+        native: twE2e.native.latency.paramGet.p50Ns,
+        compiled: twE2e.compiled.latency.paramGet.p50Ns,
+        ratio: twE2e.speedups.paramGet,
+        unit: "ns",
+        verb: "faster",
+      },
+      {
+        id: "hz-not-found",
+        label: "E2E 404 Not Found",
+        native: twE2e.native.latency.notFound.p50Ns,
+        compiled: twE2e.compiled.latency.notFound.p50Ns,
+        ratio: twE2e.speedups.notFound,
+        unit: "ns",
+        verb: "faster",
+      },
+      {
+        id: "hz-post-valid",
+        label: "E2E POST + Zod validate",
+        native: twE2e.native.latency.postValid.p50Ns,
+        compiled: twE2e.compiled.latency.postValid.p50Ns,
+        ratio: twE2e.speedups.postValid,
+        unit: "ns",
+        verb: "faster",
+      },
+      {
+        id: "jsg-clone",
+        label: "JSG monomorphic clone",
+        native: twJsg.objectClone.structuredClone.p50Ns,
+        compiled: twJsg.objectClone.monomorphicLiteral.p50Ns,
+        ratio: twJsg.objectClone.speedup,
+        unit: "ns",
+        verb: "faster",
+      },
+      {
+        id: "jsg-url-can-parse",
+        label: "JSG URL.canParse",
+        native: twJsg.urlCanParse.tryNewUrl.p50Ns,
+        compiled: twJsg.urlCanParse.nativeUrlCanParse.p50Ns,
+        ratio: twJsg.urlCanParse.speedup,
+        unit: "ns",
+        verb: "faster",
+      },
+      {
+        id: "jsg-subarray",
+        label: "JSG zero-copy subarray (32 KiB)",
+        native: twJsg.byteView32KiB.uint8SliceCopy.p50Ns,
+        compiled: twJsg.byteView32KiB.uint8SubarrayZeroCopy.p50Ns,
+        ratio: twJsg.byteView32KiB.speedup,
+        unit: "ns",
+        verb: "faster",
+      },
+      {
+        id: "jsg-dispatch-128",
+        label: "128-route NullProtoIntSwitch",
+        native: twDispatch128.ifChainNetNs,
+        compiled: twDispatch128.nullProtoNetNs,
+        ratio: twDispatch128.nullVsIfSpeedup,
+        unit: "ns",
+        verb: "faster",
+      },
+      {
+        id: "jsg-pathname",
+        label: "Zero-alloc URL pathname",
+        native: twJsg.urlPathname.newUrlPathname.p50Ns,
+        compiled: twJsg.urlPathname.zeroAllocSlice.p50Ns,
+        ratio: twJsg.urlPathname.speedup,
+        unit: "ns",
+        verb: "faster",
+      },
+      {
+        id: "jsg-streams",
+        label: "IdentityTransformStream (64 KiB)",
+        native: twJsg.streams64KiB.standardTransformStream.p50Ns,
+        compiled: twJsg.streams64KiB.identityTransformStream.p50Ns,
+        ratio: twJsg.streams64KiB.identityVsStandardSpeedup,
+        unit: "ns",
+        verb: "faster",
+      },
+    ],
+  },
   workerd: {
     id: "workerd",
     label: "workerd",

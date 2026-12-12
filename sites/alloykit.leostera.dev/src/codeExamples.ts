@@ -242,46 +242,34 @@ export function sumEvenSquares(nums) {
   },
   {
     id: "bundler",
-    label: "1-line setup & adapters",
+    label: "1-line setup & alloyc",
     leftTitle: "vite.config.ts",
-    leftTag: "Vite + Cloudflare Workers",
+    leftTag: "5 drop-in bundler plugins",
     leftCode: `import { defineConfig } from "vite";
 import { cloudflare } from "@cloudflare/vite-plugin";
 import { alloykit } from "@alloykit/vite";
-import { myDslAdapter } from "./my-dsl-adapter";
 
+// Powered by native Rust alloyc (N-API addon, single post-bundle pass)
+// Also ships for: @alloykit/esbuild, @alloykit/bun,
+//                 @alloykit/rolldown, @alloykit/wrangler
 export default defineConfig({
-  plugins: [
-    // Runs @alloykit/ts, standalone @alloykit/hono, and
-    // @alloykit/effect on production builds automatically
-    alloykit({
-      adapters: [myDslAdapter], // optional custom AlloyKitAdapter[]
-    }),
-    cloudflare(),
-  ],
+  plugins: [alloykit(), cloudflare()],
 });`,
-    rightTitle: "build.ts",
-    rightTag: "esbuild & Bun.build",
-    rightCode: `// esbuild
-import esbuild from "esbuild";
+    rightTitle: "cli / build.ts",
+    rightTag: "CLI, Rolldown, Wrangler, esbuild, Bun",
+    rightCode: `# Standalone native Rust CLI (@alloykit/alloyc · 44.1× faster builds)
+npx alloyc dist/worker.js \
+  --target cloudflare-workerd-v8 \
+  --explain --diagnostics pretty
+
+// Rolldown / esbuild / Bun.build — single whole-program pass
+import { alloykitRolldown } from "@alloykit/rolldown";
 import { alloykitEsbuild } from "@alloykit/esbuild";
-
-await esbuild.build({
-  entryPoints: ["src/worker.ts"],
-  bundle: true,
-  format: "esm",
-  plugins: [alloykitEsbuild()],
-});
-
-// Bun.build (opt out of plain TS pass with { ts: false })
 import { alloykitBun } from "@alloykit/bun";
 
-await Bun.build({
-  entrypoints: ["src/worker.ts"],
-  plugins: [alloykitBun()],
-});`,
+export default { plugins: [alloykitRolldown()] };`,
     footnote:
-      "Unified AlloyKitAdapter interface across Vite, esbuild, and Bun. Plain TS, standalone Hono, Effect, and custom DSL adapters compose cleanly.",
+      "Native Rust alloyc runs once over the emitted bundle across Vite, esbuild, Bun, Rolldown, and Wrangler — zero per-file overhead, chained ECMA-426 Source Maps V3.",
   },
 ];
 
@@ -366,23 +354,23 @@ export const ARCHITECTURE_TABS: readonly ArchitectureTab[] = [
   },
   {
     id: "ts-adapters",
-    title: "Plain TS & 7 adapters",
+    title: "Native Rust alloyc",
     summary:
-      "All 7 built-in adapters compose in one pass with LLVM-style AIR Target Triples (cloudflare-workerd-v8, oven-bun-jsc, nodejs-node-v8, mozilla-firefox-spidermonkey, oracle-graalvm-graaljs, generic-es-any) — up to 102.1× faster on plain TS — plus custom AlloyKitAdapter[] plugins.",
+      "A 17-crate native Rust post-bundle compiler (@alloykit/alloyc CLI + N-API) running in a single whole-program pass — 44.1× faster than the legacy TS pipeline (up to 153× on 2.4 MB bundles) with 6 isolated framework adapters, 7 MIR passes, and 4 engine target backends (workerd, v8, jsc, bun).",
     points: [
-      "OCaml Flambda + TRMC + ReScript + AIR cross-engine codegen: target-driven O(1) dispatch, no-delete Schema strip, ts:preAwaitDrop NLL, hoisted TextEncoder, Perceus buffer reclamation, self-TCO & TRMC [@tail_mod_cons], and chained ECMA-426 Source Maps V3.",
-      "Standalone @alloykit/comptime, Standard Schema v1 (~standard + Effect Schema.toStandardSchemaV1), Hono sValidator/zValidator/vValidator + c.req.valid() fusion, tRPC .input()/.output() fusion, and 0 ms build-time JSON Schema folding.",
-      "Lean 4 & Spock run strictly offline in AlloyKit's own repo to verify our compiler's rewrite rules — user builds run only pure TypeScript inside Vite, esbuild, or Bun with zero Lean dependency.",
+      "Compile speed: 9-bundle corpus drops 7,919.5 ms -> 179.49 ms (44.1× faster); hono-big-2.4mb 7,351 ms -> 48.04 ms (153×); real Hono+Valibot Worker 944 ms -> 100.3 ms (9.4×).",
+      "Workerd JSG boundary primitives (28/28 parity): monomorphic clone 177× vs structuredClone, URL.canParse 76×, zero-copy subarray 23×, 128-route NullProtoIntSwitch 10.6×, ~0 ms cold-start delta across 16 isolates.",
+      "Lean 4 (184 theorems + 16 witnesses, 0 sorry) & Spock (69/69 specs, 271/271 models in 0.19s) run strictly offline in AlloyKit's repo — user builds ship only the prebuilt @alloykit/alloyc binary/N-API addon.",
     ],
-    traceTitle: "offline compiler verification · main (7,564 checks)",
+    traceTitle: "rust alloyc · 17 crates · formal & oracle suite",
     traceLines: [
-      { kind: "dim", text: "offline formal & upstream oracle suite · 12 packages (zero Lean in user builds)" },
-      { kind: "pass", text: "  pass  Effect-TS/effect@4.2.1 + 3 repos     4,133 / 4,133" },
-      { kind: "pass", text: "  pass  honojs/hono@5.0.0 (19 suites, AOT)     619 / 619" },
-      { kind: "pass", text: "  pass  Local oracle + fuzz (95/95 suites)   2,812 / 2,812" },
-      { kind: "pass", text: "  pass  CF Workflows (22 Vite 8 Workers)     2,850+ / 0 regr." },
-      { kind: "pass", text: "  pass  Lean 4.36.0 (offline) & Spock        12/12 · 251/251" },
-      { kind: "accent", text: "total   7,564 core checks · 2,850+ CF Workflows · 0 semguard errors" },
+      { kind: "dim", text: "alloyc post-bundle pipeline (zero Lean in user builds · 0 eval)" },
+      { kind: "pass", text: "  perf  9-bundle compile corpus      7,919 ms -> 179.5 ms (44.1x)" },
+      { kind: "pass", text: "  pass  Rust workspace (17 crates)     176 / 176 · 13/13 oracles" },
+      { kind: "pass", text: "  pass  honojs/hono@5.0.0 (197 AOT)    619 / 619 · 0 regressions" },
+      { kind: "pass", text: "  pass  Lean 4.36.0 (offline)          184 thms + 16 witnesses" },
+      { kind: "pass", text: "  pass  Spock dual-semantics           69/69 specs · 271/271" },
+      { kind: "accent", text: "total   0 sorry · 0 semguard errors (154 rules) · 5 bundlers" },
     ],
   },
 ];

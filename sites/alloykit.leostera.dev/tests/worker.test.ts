@@ -46,6 +46,11 @@ describe("alloykit.leostera.dev worker", () => {
     const body = await res.text();
     expect(body).toBe(onboarding);
     expect(body).toContain("bun add -D @alloykit/vite");
+    expect(body).toContain("@alloykit/esbuild");
+    expect(body).toContain("@alloykit/bun");
+    expect(body).toContain("@alloykit/rolldown");
+    expect(body).toContain("@alloykit/wrangler");
+    expect(body).toContain("@alloykit/alloyc");
     expect(body).toContain("https://alloykit.leostera.dev/research");
     expect(body).toContain("https://alloykit.leostera.dev/paper.pdf");
     expect(body).toContain(formatValue(BUNDLE_METRICS[1]!.compiled, "kb"));
@@ -137,8 +142,18 @@ describe("alloykit.leostera.dev worker", () => {
       }
     }
 
+    expect(BUNDLER_ORDER).toEqual(["vite", "esbuild", "bun", "rolldown", "wrangler"]);
     for (const bundler of BUNDLER_ORDER) {
       expect(formatInstallCommand(bundler)).toBe(`bun add -D ${BUNDLER_META[bundler].pkg}`);
+    }
+
+    // Live target-workerd.json Hono+Zod E2E + JSG primitives stay synced
+    const hz = RUNTIME_BENCHMARKS.honoZod;
+    expect(hz.bundle).toHaveLength(2);
+    expect(hz.latency.length).toBeGreaterThanOrEqual(8);
+    for (const row of [...hz.bundle, ...hz.memory, ...hz.latency]) {
+      expect(row.compiled).toBeLessThan(row.native);
+      expect(row.ratio).toBeGreaterThan(1);
     }
   });
 
@@ -251,8 +266,10 @@ describe("alloykit.leostera.dev worker", () => {
     expect(postHtml).toContain("[@tail_mod_cons]");
     expect(postHtml).toContain("Source Map V3");
     expect(postHtml).toContain("Zero Lean or Spock dependency in your builds");
-    expect(postHtml).toContain("5,413 LOC");
-    expect(postHtml).toContain("251 / 251 passing");
+    expect(postHtml).toContain("184 proved theorems");
+    expect(postHtml).toContain("271 / 271 passing");
+    expect(postHtml).toContain("@alloykit/alloyc");
+    expect(postHtml).toContain("17 Cargo crates");
     expect(postHtml).not.toContain("**");
 
     // Canonical 301 redirects

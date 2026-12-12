@@ -29,6 +29,10 @@ const xsFast = RUNTIME_BENCHMARKS.xstate.latency[0]!;
 const trpcMin = RUNTIME_BENCHMARKS.trpc.bundle[0]!;
 const trpcFast = RUNTIME_BENCHMARKS.trpc.latency[0]!;
 
+const hz = RUNTIME_BENCHMARKS.honoZod;
+const hzMin = hz.bundle[0]!;
+const hzHeap = hz.memory[0]!;
+
 export const V0_1: ReleasePost = {
   slug: "v0.1",
   version: "0.1.0",
@@ -37,73 +41,65 @@ export const V0_1: ReleasePost = {
   dateLabel: "Dec. 12, 2026",
   title: "Keep the library. Delete the runtime.",
   summary:
-    "Inaugural release of AlloyKit 0.1.0: 12 zero-eval packages spanning plain-TypeScript optimization (@alloykit/ts + @alloykit/comptime), OCaml Flambda/TRMC and ReScript compiler passes, 7 composable library staging adapters with 4 ecosystem interop bridges, chained recoverable ECMA-426 Source Maps V3, and offline Lean 4 + Spock verification.",
+    "Inaugural release of AlloyKit 0.1.0 powered by native Rust alloyc (17 Cargo crates, 44.1× faster builds): single whole-program post-bundle compiler shipping as @alloykit/alloyc (CLI + N-API) across 5 drop-in bundler plugins (Vite, esbuild, Bun, Rolldown, Wrangler), 6 isolated framework adapters, 7 whole-program MIR passes, 4 specialized JS engine targets, chained Source Maps V3, and 184 zero-sorry Lean 4 theorems + 271 Spock models.",
   intro: [
-    "Today we are releasing **AlloyKit 0.1.0**, a bundle-time optimizing compiler for TypeScript and its libraries. Write idiomatic TypeScript with Effect, Hono, Zod, Valibot, ArkType, Yup, Drizzle, XState, or tRPC — keep full native diagnostics in dev and test — and delete the runtime interpreter, router, and framework overhead automatically at build time.",
-    "Every transform emits **zero `eval` and zero `new Function`**, runs inside **Vite, esbuild, and Bun**, and optimizes plain TypeScript (`@alloykit/ts`) by default even in apps with zero external frameworks.",
+    "Today we are releasing **AlloyKit 0.1.0**, powered by the **native Rust post-bundle compiler `alloyc`** (17 Cargo crates shipping as `@alloykit/alloyc` CLI + in-process N-API addon). Write idiomatic TypeScript with Effect, Hono, Zod, Valibot, ArkType, Yup, Drizzle, XState, or tRPC — keep full native diagnostics in dev and test — and delete the runtime interpreter, router, and framework overhead in a single whole-program post-bundle pass.",
+    "Every transform emits **zero `eval` and zero `new Function`**, compiles **44.1× faster** than our original TypeScript pipeline (9-bundle corpus cut from **7,919.5 ms → 179.49 ms**; `hono-big-2.4mb` **7,351 ms → 48.04 ms, 153× faster**), and plugs into **Vite, esbuild, Bun, Rolldown, and Wrangler** in one line.",
   ],
   installCmd: "bun add -D @alloykit/vite",
   sections: [
     {
       id: "packages",
-      heading: "12 zero-eval packages across Vite, esbuild, and Bun",
+      heading: "Native Rust alloyc (17 Cargo crates) & 5 drop-in bundler plugins",
       blocks: [
         {
           kind: "p",
-          text: "AlloyKit 0.1.0 ships as **12 focused packages** built on one shared staging kernel (`@alloykit/core`). Install the bundler plugin for Vite, esbuild, or Bun, toggle any built-in adapter individually, or plug in custom `AlloyKitAdapter[]` passes.",
+          text: "AlloyKit 0.1.0 is powered by **`alloyc`**, a ground-up native Rust post-bundle compiler organized into **17 strictly-layered Cargo crates** shipping as one multi-arch npm package (`@alloykit/alloyc` CLI binary + in-process N-API addon `alloyc.node`). Because it runs once over the emitted bundle, per-file plugin overhead disappears: **7,919.5 ms → 179.49 ms (44.1× faster)** across our 9-bundle corpus, and **11.2%–26.7% smaller gzip** than the legacy TS compiler.",
         },
         {
           kind: "table",
-          caption: "All 12 @alloykit/* packages shipped in v0.1.0",
-          headers: ["Package", "Role"],
+          caption: "Native Rust alloyc 17-crate architecture & 5 bundler integrations",
+          headers: ["Layer / Package", "Role"],
           rows: [
             [
-              "`@alloykit/core`",
-              "Shared compiler kernel: LLVM-style AIR Target Triples (`cloudflare-workerd-v8`, `oven-bun-jsc`, `nodejs-node-v8`, `mozilla-firefox-spidermonkey`, `oracle-graalvm-graaljs`, `generic-es-any`), `.akx` cross-module summaries, scope & purity analysis, batched slice evaluation, dead-code pruning, and `SourceMapPipeline` (ECMA-426 V3).",
+              "**`@alloykit/alloyc`** (CLI + N-API)",
+              "Prebuilt multi-arch native Rust binary + in-process `alloyc.node` addon with structured `--explain`, `--diagnostics pretty|json`, and chained SourceMap V3 via `EditOffsetChain`.",
             ],
             [
-              "`@alloykit/ts`",
-              "Default-on plain-TypeScript optimizer: deforestation, const/enum lattice, Oxc/Rolldown/SWC/Bun AOT passes, 4,096-step fuel evaluator, and Flambda/TRMC/ReScript passes.",
+              "**6 isolated adapter crates**",
+              "`alloyc-adapter-{hono,schema,trpc,drizzle,xstate,effect}` — 100% framework-isolated AOT frontends covering Hono v5 (`hono/factory`, `hono-openapi`), Zod v3/v4, Valibot v1, ArkType v2, Yup v1, Effect v3/v4, tRPC v11, Drizzle ORM (all 9 drivers), and XState v5.",
             ],
             [
-              "`@alloykit/comptime`",
-              "Standalone zero-runtime `comptime(() => ...)` marker folded to static JS literals at bundle time and pruned completely.",
+              "**AIR + 7 whole-program MIR passes**",
+              "`alloyc-air`, `alloyc-codegen-js`, and `alloyc-opt`: `fuel_eval` (`@alloykit/comptime`), `const_fold`, `deforest`, `inline`, `trmc`, `licm`, and `buffer_reclaim`.",
             ],
             [
-              "`@alloykit/effect`",
-              `Capability-guided Effect v4 lowering (\`effect@${BENCH_META.effectVersion}\`): diamond \`Layer\` memoization, \`ManagedRuntime\`, \`Schema.decodeUnknownEffect\`, and fiber-free Tier 1 erasure.`,
+              "**4 specialized engine targets**",
+              "`alloyc-target-{workerd,v8,jsc,bun}` — JSG-aware `workerd` codegen (hoisted `Headers`/`TextEncoder`, zero-alloc URL slicing, `NullProtoIntSwitch`, `URL.canParse`, `IdentityTransformStream`) plus V8, JSC, and Bun tuning.",
             ],
             [
-              "`@alloykit/schema`",
-              "Zero-eval AOT schema compiler for Zod v4/v3, Valibot v1, ArkType v2, Yup v1, Standard Schema v1 (`~standard`), file-wide `SharedEmitRegistry` dedup, and static `toJSONSchema` folding.",
+              "**`@alloykit/vite`**",
+              "One-line Vite plugin (Cloudflare Workers `@cloudflare/vite-plugin` compatible) invoking `alloyc` post-bundle with chained `.js.map` emission.",
             ],
             [
-              "`@alloykit/hono`",
-              `Standalone Hono v5 (\`hono@${BENCH_META.honoVersion}\`) route/context lowering plus 3-way Hono ⋈ Effect ⋈ Schema and \`sValidator\`/\`zValidator\`/\`vValidator\` fusion.`,
+              "**`@alloykit/esbuild`**",
+              "esbuild plugin running native `alloyc` over emitted bundles with chained Source Map V3 output.",
             ],
             [
-              "`@alloykit/drizzle`",
-              `Static Drizzle ORM (\`drizzle-orm@${BENCH_META.drizzleVersion}\`) SQLite/D1/Postgres compilation into constant parameterized SQL + monomorphic row hydrators.`,
+              "**`@alloykit/bun`**",
+              "`Bun.build` plugin calling in-process N-API `alloyc` with `OptimizePreset` and `.js.map` support.",
             ],
             [
-              "`@alloykit/xstate`",
-              `XState v5 (\`xstate@${BENCH_META.xstateVersion}\`) hierarchical statechart lowering into flat integer-tagged \`switch\` FSMs.`,
+              "**`@alloykit/rolldown`**",
+              "Drop-in Rolldown plugin for single-pass whole-program post-bundle optimization.",
             ],
             [
-              "`@alloykit/trpc`",
-              `tRPC v11 (\`@trpc/server@${BENCH_META.trpcVersion}\`) nested router, middleware, and \`.input()\`/\`.output()\` schema fusion into O(1) \`switch\` Worker handlers.`,
+              "**`@alloykit/wrangler`**",
+              "Cloudflare Wrangler custom-build wrapper (`alloykit-wrangler`) targeting `cloudflare-workerd-v8` out of the box.",
             ],
             [
-              "`@alloykit/vite`",
-              "One-line Vite / Rolldown plugin (Cloudflare Workers `@cloudflare/vite-plugin` compatible) with pre-staging fold & chained `.js.map` emission.",
-            ],
-            [
-              "`@alloykit/esbuild`",
-              "esbuild plugin running the full multi-adapter pipeline with chained Source Map V3 output.",
-            ],
-            [
-              "`@alloykit/bun`",
-              "`Bun.build` plugin with full adapter composition, `OptimizePreset`, and chained `.js.map` support.",
+              "**`@alloykit/comptime`**",
+              "Standalone zero-runtime `comptime(() => ...)` marker folded to static JS literals by `fuel_eval` and pruned 100%.",
             ],
           ],
         },
@@ -247,6 +243,11 @@ export function filterPos(arr, i) {
               `**${formatRatio(effHit.ratio, "faster")}** ManagedRuntime hit · **${formatRatio(effRss.ratio, "smaller")}** OS RSS`,
             ],
             [
+              "`alloyc` Hono v5 + Zod v4 E2E",
+              `${formatValue(hzMin.native, hzMin.unit)} → **${formatValue(hzMin.compiled, hzMin.unit)}** (-94.9% min / -93.7% gz)`,
+              `Beats native on **4/4 routes** (**1.19×–1.38×**) · V8 heap **${formatValue(hzHeap.native, hzHeap.unit)} → ${formatValue(hzHeap.compiled, hzHeap.unit)}** (-62.2%)`,
+            ],
+            [
               "`@alloykit/hono` + Effect + Schema",
               `${formatValue(heBundle.native, heBundle.unit)} → **${formatValue(heBundle.compiled, heBundle.unit)}** (${formatRatio(heBundle.ratio, "smaller")})`,
               `**${formatRatio(heRss.ratio, "smaller")}** isolate OS RSS (${formatValue(heRss.native, heRss.unit)} → ${formatValue(heRss.compiled, heRss.unit)})`,
@@ -311,11 +312,11 @@ const pos = lookupOriginalPosition(res.map, /* compiledLine */ 4, /* compiledCol
         {
           kind: "callout",
           title: "Zero Lean or Spock dependency in your builds",
-          text: "**Lean 4 and Spock run strictly offline inside AlloyKit's own repository** to prove our compiler's rewrite rules and catch subtle JS semantic bugs before release. Your builds run **only pure TypeScript inside Vite, esbuild, or Bun** with zero Lean, SMT, or native binary dependencies.",
+          text: "**Lean 4 and Spock run strictly offline inside AlloyKit's own repository** to prove our compiler's rewrite rules and catch subtle JS semantic bugs before release. Your builds invoke **only the prebuilt native Rust `@alloykit/alloyc` binary/N-API addon** inside Vite, esbuild, Bun, Rolldown, or Wrangler with zero Lean or SMT dependencies.",
         },
         {
           kind: "p",
-          text: "Across **9 adversarial formal audits**, we caught and fixed **119 compiler edge-case bugs** pre-release (68 formal-audit root causes + 51 cross-adapter bug-hunt fixes covering TDZ ordering, sparse arrays, getter side effects, closure capture in loops, `Object.prototype` shadowing, non-empty `finally` blocks, pre-await drop liveness, and more) and validated the compiler end-to-end on real production Cloudflare Workers:",
+          text: "Across **12 adversarial formal soundness audits**, we caught and fixed subtle JS semantic edge cases (TDZ ordering, sparse arrays, getter side effects, closure capture in loops, `Object.prototype` shadowing, non-empty `finally` blocks, pre-await drop liveness, `__esm` initializer revival) and validated `alloyc` end-to-end on real production Cloudflare Workers:",
         },
         {
           kind: "table",
@@ -324,23 +325,23 @@ const pos = lookupOriginalPosition(res.map, /* compiledLine */ 4, /* compiledCol
           rows: [
             [
               "**Lean 4.36.0** (offline proofs)",
-              "12 modules · 5,413 LOC · 158 theorems + 14 non-vacuity witnesses",
+              "184 proved theorems + 16 counterexample witnesses (12 formal audits)",
               "`0 sorry` · `0 axiom` · `0 native_decide`",
             ],
             [
               "**Spock v0.15.0** (dual-semantics)",
-              "67 executable `obs_equiv` specs · 251 models",
-              "**251 / 251 passing**",
+              "69 executable `obs_equiv` specs · 271 models verified in 0.19s",
+              "**271 / 271 passing**",
             ],
             [
-              "**Local differential & fuzz oracles**",
-              "95 test suites across all 12 packages",
-              "**2,812 / 2,812 assertions**",
+              "**Rust `alloyc` workspace & oracles**",
+              "17 Cargo crates · 176 unit/integration tests + 13 Rust oracle suites",
+              "**176 / 176 · 13 / 13 passing**",
             ],
             [
-              "**Upstream Effect & Hono suites**",
-              "`effect@4.2.1` (1,379) + 3 Effect libs (2,754) + `hono@5.0.0` (619)",
-              "**4,752 / 4,752 passing** (7,564 core checks)",
+              "**Upstream Hono & Effect suites**",
+              "`hono@5.0.0` (619 tests, 197 AOT sites) + `effect@4.2.1` + 3 Effect libs (4,133)",
+              "**4,752 / 4,752 passing** · 0 `semguard` errors (154 rules)",
             ],
             [
               "**Cloudflare Workflows** (production)",

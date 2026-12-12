@@ -263,6 +263,8 @@ pre {
 
 .bundler-switch {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   align-self: flex-start;
   padding: 3px;
   border-radius: 10px;
