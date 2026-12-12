@@ -59,6 +59,7 @@ dependencies = [
  "oxc_ast",
  "oxc_ast_visit",
  "oxc_span",
+ "oxc_syntax",
  "rquickjs",
  "rustc-hash",
  "serde_json",
