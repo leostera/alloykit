@@ -29,7 +29,8 @@
     "bench:multi": "bun bench/multi-runtime.ts",
     "publish:all": "bun scripts/publish-all.ts",
     "release:dry-run": "bun scripts/publish-all.ts --dry-run",
-    "release": "bun scripts/publish-all.ts"
+    "release": "bun scripts/release.ts",
+    "test:release": "bun test ./scripts/release/ ./.github/scripts/"
   },
   "devDependencies": {
     "@alloykit/alloyc": "workspace:*",

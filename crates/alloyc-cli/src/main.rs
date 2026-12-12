@@ -26,6 +26,7 @@ use std::process::ExitCode;
 #[derive(Parser, Debug)]
 #[command(
     name = "alloyc",
+    version,
     about = "Native Rust post-bundle optimizing compiler for AlloyKit"
 )]
 struct Cli {

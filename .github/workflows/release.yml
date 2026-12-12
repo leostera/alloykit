@@ -1,154 +1,269 @@
-name: release
+name: Release
 
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
 
+# Main pushes only run CI. The local coordinator is the explicit release entrypoint.
 permissions:
   contents: read
+concurrency:
+  group: alloykit-release
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  BUN_VERSION: "1.4.5"
 
 jobs:
-  verify:
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+  source:
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Require exact clean integrated version source, annotated tag and guarded environment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun .github/scripts/release-ci.ts preflight --tag "$GITHUB_REF_NAME" --source "$GITHUB_SHA"
+
+  build:
+    needs: source
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            napi_target: aarch64-apple-darwin
+            bin: alloyc
+            napi_lib: liballoyc_napi.dylib
+            arch: ARM64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            napi_target: x86_64-apple-darwin
+            bin: alloyc
+            napi_lib: liballoyc_napi.dylib
+            arch: X64
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            napi_target: x86_64-unknown-linux-gnu
+            bin: alloyc
+            napi_lib: liballoyc_napi.so
+            arch: X64
+            musl: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            napi_target: aarch64-unknown-linux-gnu
+            bin: alloyc
+            napi_lib: liballoyc_napi.so
+            arch: ARM64
+            musl: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            napi_target: x86_64-pc-windows-msvc
+            bin: alloyc.exe
+            napi_lib: alloyc_napi.dll
+            arch: X64
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build native Rust alloyc CLI & N-API addon
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+          targets: ${{ matrix.target }},${{ matrix.napi_target }}
+      - name: Require matching native runner
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          ACTUAL_ARCH: ${{ runner.arch }}
+        run: test "$ACTUAL_ARCH" = "$EXPECTED_ARCH"
+      - name: Bootstrap checksum-pinned cargo-gc v0.2
+        run: bun .github/scripts/release-ci.ts bootstrap-gc
+      - name: Install musl tools
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build and run exact-version native binary and N-API addon
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          NAPI_TARGET: ${{ matrix.napi_target }}
+          BIN: ${{ matrix.bin }}
+          NAPI_LIB: ${{ matrix.napi_lib }}
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_STRIP: symbols
         run: |
-          cargo build --release --locked -p alloyc-cli -p alloyc-napi
-          cp target/release/liballoyc_napi.so target/release/alloyc.node
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-      - name: Build and verify release version matches package manifests
-        run: bun scripts/publish-all.ts --verify-version "${GITHUB_REF_NAME#v}" --dry-run
-      - name: Typecheck and run core tests
+          cargo gc build --release --locked -p alloyc-cli --target "$TARGET"
+          cargo gc build --release --locked -p alloyc-napi --target "$NAPI_TARGET"
+          bun .github/scripts/release-ci.ts binary-version --version "${GITHUB_REF_NAME#v}" --binary "./target/$TARGET/release/$BIN"
+          printf 'const CFG = { a: 40, b: 2 }; export const n = CFG.a + CFG.b;\n' > "$RUNNER_TEMP/smoke.mjs"
+          out=$("./target/$TARGET/release/$BIN" "$RUNNER_TEMP/smoke.mjs")
+          printf '%s\n' "$out" | grep -q '42'
+      - name: Stage vendor slice and archive without version overrides
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          NAPI_TARGET: ${{ matrix.napi_target }}
+          BIN: ${{ matrix.bin }}
+          NAPI_LIB: ${{ matrix.napi_lib }}
         run: |
-          bun run check
-          bun test --timeout 30000 test/oracle.test.ts test/equivalence.test.ts test/fuzz.test.ts test/hono-oracle.test.ts test/ts-oracle.test.ts test/plugins-postbundle.test.ts
+          node scripts/stage-alloyc-npm.mjs \
+            --target "$TARGET" \
+            --binary "target/$TARGET/release/$BIN" \
+            --napi "target/$NAPI_TARGET/release/$NAPI_LIB" \
+            --out target/release-ci/npm
+          mkdir -p target/release-ci/archives
+          archive="$PWD/target/release-ci/archives/alloyc-$TARGET"
+          if [[ "$TARGET" == *windows* ]]; then
+            (cd "target/$TARGET/release" && 7z a "$archive.zip" "$BIN")
+          else
+            tar -czf "$archive.tar.gz" -C "target/$TARGET/release" "$BIN"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-${{ matrix.target }}
+          path: target/release-ci/npm
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: target/release-ci/archives
+          if-no-files-found: error
 
-  github-release:
-    needs: verify
-    runs-on: ubuntu-latest
+  stage:
+    needs: build
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm install --global npm@11.21.0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: npm-*
+          path: target/release-ci/npm
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: target/release-ci/archives
+          merge-multiple: true
+      - name: Stage and test npm packages from prepared source
+        shell: bash
+        run: |
+          bun .github/scripts/release-ci.ts check-versions --version "${GITHUB_REF_NAME#v}"
+          bun install --frozen-lockfile
+          bun run build
+          node scripts/stage-alloyc-npm.mjs --main --out target/release-ci/npm
+          PKG_DIR="$PWD/target/release-ci/npm/alloykit-alloyc"
+          node "$PKG_DIR/bin/alloyc" --version
+          node -e '
+            const addon = require(process.argv[1]);
+            const res = addon.compileBundleSync("const C={v:2};export const x=C.v+3;");
+            if (!res.code.includes("5")) throw new Error("unexpected output: " + res.code);
+            console.log("NAPI smoke-test OK:", res.code, "ms=", res.stats.totalMs);
+          ' "$PKG_DIR/vendor/linux-x64/alloyc.node"
+          mkdir -p target/release-ci/npm-tarballs
+          # Pack staged multi-arch @alloykit/alloyc tarball with npm pack
+          tgz=$(npm pack "./target/release-ci/npm/alloykit-alloyc" --ignore-scripts --silent --pack-destination target/release-ci/npm-tarballs)
+          mv "target/release-ci/npm-tarballs/$tgz" "target/release-ci/npm-tarballs/alloykit-alloyc.tgz"
+          # Pack remaining workspace packages via bun pm pack (rewriting workspace:* to exact version)
+          for pkg in alloykit-comptime alloykit-vite alloykit-esbuild alloykit-bun alloykit-rolldown alloykit-wrangler; do
+            tgz=$(cd "packages/$pkg" && bun pm pack --destination "$PWD/../../target/release-ci/npm-tarballs" --quiet | tail -n 1)
+            mv "$tgz" "target/release-ci/npm-tarballs/$pkg.tgz"
+          done
+      - name: Freeze complete tested file inventory
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun .github/scripts/release-ci.ts manifest --tag "$GITHUB_REF_NAME" --source "$GITHUB_SHA" --out target/release-ci/manifest.json
+      # Preserve this EXACT artifact name/content for the independent verifier.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-tested-tarballs
+          path: target/release-ci/npm-tarballs
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-tested
+          path: target/release-ci
+          if-no-files-found: error
+
+  apply:
+    needs: stage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     environment: release
     permissions:
       contents: write
+      id-token: write
+      actions: read
+      deployments: read
     steps:
+      # The publishing checkout is main, still required to equal the immutable tag source.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref_name }}
-      - name: Create GitHub Release
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Isolate Cargo/npm credentials before preparation
+        run: bun .github/scripts/release-ci.ts isolate-credentials
+      - run: npm install --global npm@11.21.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-tested
+          path: target/release-ci
+      - name: Reconcile every provider before the first mutation
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "GitHub Release $GITHUB_REF_NAME already exists"
-          else
-            gh release create "$GITHUB_REF_NAME" \
-              --verify-tag \
-              --title "$GITHUB_REF_NAME" \
-              --generate-notes
-          fi
-
-  npm:
-    needs: github-release
-    runs-on: ubuntu-latest
-    environment: release
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref_name }}
-      - uses: oven-sh/setup-bun@v2
-      # Do not set registry-url here: actions/setup-node writes
-      # //registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN} into .npmrc, and
-      # with no secret set npm keeps that literal string as a token, masking
-      # OIDC exchange failures as E404 instead of ENEEDAUTH.
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - name: Ensure npm >= 11.5.1 for OIDC trusted publishing
-        run: |
-          npm --version
-          node -e 'const [a, b, c] = process.argv[1].split(".").map(Number); process.exit(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))) ? 0 : 1)' "$(npm --version)" \
-            || npm install -g npm@latest
-          npm --version
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-      - name: Publish all @alloykit/* packages to npm via OIDC
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          bun scripts/publish-all.ts --verify-version "$version" --provenance --loglevel=verbose
-
-  verify-npm-oidc:
-    # Manual dry check of npm trusted publishing from release.yml in the
-    # release environment, without tagging or publishing anything.
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    environment: release
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - name: Verify npm OIDC token exchange for all 11 @alloykit/* packages
-        run: |
-          node - <<'EOF'
-          const reqUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
-          const reqToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
-          if (!reqUrl || !reqToken) {
-            console.error("missing GitHub OIDC request environment");
-            process.exit(1);
-          }
-          const oidcUrl = new URL(reqUrl);
-          oidcUrl.searchParams.set("audience", "npm:registry.npmjs.org");
-          const oidcRes = await fetch(oidcUrl, {
-            headers: { Accept: "application/json", Authorization: `Bearer ${reqToken}` },
-          });
-          if (!oidcRes.ok) {
-            console.error(`GitHub OIDC token request failed: HTTP ${oidcRes.status}`);
-            process.exit(1);
-          }
-          const { value: idToken } = await oidcRes.json();
-          const claims = JSON.parse(Buffer.from(idToken.split(".")[1], "base64url").toString("utf8"));
-          console.log("OIDC claims:", JSON.stringify({
-            repository: claims.repository,
-            job_workflow_ref: claims.job_workflow_ref,
-            environment: claims.environment,
-          }));
-
-          const packages = [
-            "@alloykit/comptime",
-            "@alloykit/alloyc",
-            "@alloykit/vite",
-            "@alloykit/esbuild",
-            "@alloykit/bun",
-            "@alloykit/rolldown",
-            "@alloykit/wrangler",
-          ];
-          let failed = false;
-          for (const pkg of packages) {
-            const encoded = encodeURIComponent(pkg);
-            const exchange = await fetch(`https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/${encoded}`, {
-              method: "POST",
-              headers: { Accept: "application/json", Authorization: `Bearer ${idToken}` },
-            });
-            const body = await exchange.json().catch(() => ({}));
-            if (!exchange.ok || !body.token) {
-              console.error(`npm OIDC exchange failed for ${pkg}: HTTP ${exchange.status}`, body.message || body.error || "");
-              failed = true;
-            } else {
-              console.log(`npm OIDC token exchange succeeded for ${pkg} (token redacted).`);
-            }
-          }
-          if (failed) process.exit(1);
-          EOF
+        run: bun .github/scripts/release-ci.ts reconcile --manifest target/release-ci/manifest.json
+      - name: Publish tested npm packages with direct OIDC (no legacy-token fallback)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun .github/scripts/release-ci.ts apply --channel npm --manifest target/release-ci/manifest.json
+      - name: Publish GitHub release from a complete draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun .github/scripts/release-ci.ts apply --channel github --manifest target/release-ci/manifest.json
+      # Separate verify-release.yml runs only after this producer is completed.

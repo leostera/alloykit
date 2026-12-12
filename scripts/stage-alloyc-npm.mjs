@@ -121,10 +121,18 @@ function stageMain({ out, version, allowPartial }) {
     if (spec.os !== "win32") {
       chmodSync(destBin, 0o755);
     }
+    const destNapi = join(pkgDir, "vendor", spec.vendorDir, spec.napi);
+    if (!existsSync(destNapi) && !allowPartial) {
+      throw new Error(`Missing staged N-API addon for ${target} at ${destNapi}`);
+    }
   }
 
   const pkgJson = JSON.parse(readFileSync(join(srcDir, "package.json"), "utf8"));
-  pkgJson.version = version;
+  if (pkgJson.version !== version) {
+    throw new Error(
+      `Source packages/alloykit-alloyc/package.json version (${pkgJson.version}) does not match expected version (${version})`,
+    );
+  }
   delete pkgJson.optionalDependencies;
 
   writeFileSync(join(pkgDir, "package.json"), JSON.stringify(pkgJson, null, 2) + "\n");
