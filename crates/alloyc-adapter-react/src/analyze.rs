@@ -1604,7 +1604,7 @@ impl<'a> Visit<'a> for SsrProgramWalker<'a, '_> {
                 helper_cache: &mut self.helper_cache,
             };
             match lowerer.lower_expr(root_expr) {
-                Ok(root) => {
+                Ok(root) if !is_opaque_ssr_root(&root) => {
                     self.ssr_sites.push(SsrCallSite {
                         span: call_span,
                         mode,
@@ -1619,6 +1619,15 @@ impl<'a> Visit<'a> for SsrProgramWalker<'a, '_> {
                         "react",
                         "react.ssr.compiled",
                         format!("Compiled React SSR `{mode_label}` call to zero-VDOM HTML emitter"),
+                        Some(call_span.as_tuple()),
+                    ));
+                }
+                Ok(_) => {
+                    *self.has_uncompiled_ssr = true;
+                    self.diagnostics.push(Diagnostic::fallback(
+                        "react",
+                        "react.ssr.opaque_root",
+                        "opaque expression passed to renderToString/renderToStaticMarkup may evaluate to a React element; falling back to runtime",
                         Some(call_span.as_tuple()),
                     ));
                 }
@@ -1651,6 +1660,20 @@ impl<'a> Visit<'a> for SsrProgramWalker<'a, '_> {
             // Any escaping non-call reference prevents erasing `react-dom/server`.
             *self.has_uncompiled_ssr = true;
         }
+    }
+}
+
+fn is_opaque_ssr_root(node: &SsrNodeIr) -> bool {
+    match node {
+        SsrNodeIr::DynamicText { definitely_text, .. } => !definitely_text,
+        SsrNodeIr::Fragment(children) => children.iter().any(is_opaque_ssr_root),
+        SsrNodeIr::Conditional {
+            consequent,
+            alternate,
+            ..
+        } => is_opaque_ssr_root(consequent) || is_opaque_ssr_root(alternate),
+        SsrNodeIr::LogicalAnd { right, .. } => is_opaque_ssr_root(right),
+        _ => false,
     }
 }
 

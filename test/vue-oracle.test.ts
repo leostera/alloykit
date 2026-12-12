@@ -12,6 +12,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -20,7 +21,10 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(import.meta.dir, "..");
-const ALLOYC_BIN = resolve(REPO_ROOT, "target/debug/alloyc");
+const RELEASE_BIN = resolve(REPO_ROOT, "target/release/alloyc");
+const ALLOYC_BIN = existsSync(RELEASE_BIN)
+  ? RELEASE_BIN
+  : resolve(REPO_ROOT, "target/debug/alloyc");
 
 interface CliDiagnostic {
   readonly source: string;
