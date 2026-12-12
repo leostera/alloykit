@@ -1,5 +1,7 @@
 pub mod config;
 pub mod constraints;
+pub mod jsg;
+pub mod platform;
 
 use alloyc_air::{
     BufferReclaimSpec, JsonResponseSpec, PreAwaitDropSpec, StreamTransformSpec,
@@ -17,20 +19,39 @@ pub use config::{
     WorkerdIsolateLimits, WorkerdStreamMode,
 };
 pub use constraints::{
-    validate_workerd_bundle, WorkerdConstraintKind, WorkerdConstraintViolation,
-    WorkerdValidationReport,
+    validate_workerd_bundle, WorkerdAdvisory, WorkerdAdvisoryKind, WorkerdConstraintKind,
+    WorkerdConstraintViolation, WorkerdValidationReport,
+};
+pub use jsg::{
+    emit_abort_signal_timeout, emit_encode_into, emit_fast_query_get, emit_hoisted_headers,
+    emit_hoisted_json_response, emit_hoisted_text_decoder, emit_hoisted_text_encoder,
+    emit_monomorphic_clone, emit_redirect_response, emit_zero_copy_subarray, AbortTimeoutSpec,
+    CloneFieldSpec, EncodeIntoSpec, HoistedHeadersSpec, HoistedJsExpr, HoistedJsonPayload,
+    HoistedJsonResponseSpec, MonomorphicCloneSpec, QueryParamGetSpec, RedirectResponseSpec,
+    RedirectUrlKind, StaticHeaderEntry, ZeroCopySliceSpec,
+};
+pub use platform::{
+    emit_d1_batch, emit_durable_object_stub, emit_edge_cache_read_through, emit_html_rewriter,
+    emit_kv_get, emit_pass_through_on_exception, emit_r2_stream_response, emit_streaming_digest,
+    emit_wait_until, D1BatchSpec, DurableObjectIdSource, DurableObjectStubSpec, EdgeCacheSpec,
+    HtmlRewriterRule, HtmlRewriterSpec, KvGetSpec, KvReadType, R2StreamResponseSpec,
+    StreamingDigestSpec, WaitUntilSpec,
 };
 
 /// Cloudflare Workers (`cloudflare-workerd-v8`) target lowering backend.
 ///
-/// Tunes framework-agnostic AIR primitives for `workerd`'s V8 + C++ JSG runtime:
-/// - Native `Response.json(...)` C++ fast-paths (with optional strict Fetch `undefined` guard)
+/// Tunes framework-agnostic AIR primitives for `workerd`'s V8 + C++ JSG/KJ runtime:
+/// - Native `Response.json(...)` and hoisted `new Headers(...)` + `ResponseInit` fast-paths
 /// - Hoisted V8 null-prototype Smi jump tables (`Object.create(null)` + dense `switch`)
 /// - Deterministic `ArrayBuffer.prototype.transfer(0)` reclamation without `typeof` guards
 /// - Pre-`await` dead-binding drops (`x=undefined;`) protecting the 128 MiB isolate heap
-/// - Native JSG `URL.canParse`, zero-alloc pathname slicing, BoringSSL Web Crypto,
-///   and zero-copy `FixedLengthStream` / `IdentityTransformStream` byte streams
-/// - Static constraint verification ensuring zero `eval` / `new Function` / dynamic Wasm compile
+/// - JSG boundary-eliminating helpers: zero-alloc pathname & single-key query scan, hoisted
+///   `TextEncoder`/`TextDecoder`/`encodeInto`, `Response.redirect`, monomorphic shape clones,
+///   zero-copy `Uint8Array.subarray`, and `AbortSignal.timeout`
+/// - Native Workers platform intrinsics: `FixedLengthStream`, `IdentityTransformStream`,
+///   `crypto.DigestStream`, `HTMLRewriter`, `caches.default` + `ctx.waitUntil`, KV/D1/R2/DO
+/// - Static runtime constraint & JSG advisory validator (`eval`, `new Function`, dynamic Wasm,
+///   global-scope I/O, unhoisted text codecs, hot-path `new URL`, `structuredClone`)
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerdTarget {
     pub config: WorkerdConfig,
@@ -57,7 +78,8 @@ impl WorkerdTarget {
         self
     }
 
-    /// Validate an emitted JS bundle against Cloudflare Workers runtime constraints.
+    /// Validate an emitted JS bundle against Cloudflare Workers runtime constraints
+    /// and collect non-fatal JSG boundary performance advisories.
     pub fn validate_bundle(&self, source: &str) -> WorkerdValidationReport {
         validate_workerd_bundle(source, &self.config.limits)
     }
@@ -249,6 +271,200 @@ mod tests {
     }
 
     #[test]
+    fn hoisted_jsg_headers_and_json_response_emit_headers_clone_fast_path() {
+        let dyn_resp = emit_hoisted_json_response(&HoistedJsonResponseSpec {
+            headers_var: "__H0".into(),
+            init_var: "__I0".into(),
+            status: 200,
+            extra_headers: vec![StaticHeaderEntry {
+                name: "cache-control".into(),
+                value: "no-store".into(),
+            }],
+            payload: HoistedJsonPayload::DynamicExpr("data".into()),
+        })
+        .expect("valid hoisted json spec");
+        assert_eq!(
+            dyn_resp.hoisted_decl,
+            r#"const __H0=new Headers({"content-type":"application/json","cache-control":"no-store"});const __I0={status:200,headers:__H0};"#
+        );
+        assert_eq!(dyn_resp.expr_js, "new Response(JSON.stringify(data),__I0)");
+
+        let static_resp = emit_hoisted_json_response(&HoistedJsonResponseSpec {
+            headers_var: "__H1".into(),
+            init_var: "__I1".into(),
+            status: 201,
+            extra_headers: vec![],
+            payload: HoistedJsonPayload::PreSerializedJson(r#"{"ok":true}"#.into()),
+        })
+        .expect("valid static hoisted json spec");
+        assert_eq!(static_resp.expr_js, r#"new Response("{\"ok\":true}",__I1)"#);
+    }
+
+    #[test]
+    fn jsg_boundary_helpers_emit_expected_workerd_fast_paths() {
+        assert_eq!(
+            emit_redirect_response(&RedirectResponseSpec {
+                location_js: r#""https://example.com/next""#.into(),
+                status: 302,
+                url_kind: RedirectUrlKind::Absolute,
+            })
+            .expect("valid 302"),
+            r#"Response.redirect("https://example.com/next")"#
+        );
+        assert_eq!(
+            emit_redirect_response(&RedirectResponseSpec {
+                location_js: r#""https://example.com/moved""#.into(),
+                status: 301,
+                url_kind: RedirectUrlKind::Absolute,
+            })
+            .expect("valid 301"),
+            r#"Response.redirect("https://example.com/moved",301)"#
+        );
+        assert!(emit_redirect_response(&RedirectResponseSpec {
+            location_js: r#""https://example.com/bad""#.into(),
+            status: 200,
+            url_kind: RedirectUrlKind::Absolute,
+        })
+        .is_err());
+        assert_eq!(
+            emit_redirect_response(&RedirectResponseSpec {
+                location_js: r#""/login""#.into(),
+                status: 302,
+                url_kind: RedirectUrlKind::RelativeOrDynamic,
+            })
+            .expect("relative redirect"),
+            r#"new Response(null,{status:302,headers:{location:"/login"}})"#
+        );
+
+        let te = emit_encode_into(&EncodeIntoSpec {
+            encoder_var: "__TE".into(),
+            scratch_var: "__SB".into(),
+            scratch_bytes: 2048,
+            input_js: "msg".into(),
+        })
+        .expect("valid encodeInto");
+        assert_eq!(
+            te.hoisted_decl,
+            "const __TE=new TextEncoder(),__SB=new Uint8Array(2048);"
+        );
+        assert_eq!(te.expr_js, "__TE.encodeInto(msg,__SB)");
+        assert_eq!(
+            emit_hoisted_text_encoder("__T").expect("te"),
+            "const __T=new TextEncoder();"
+        );
+        assert_eq!(
+            emit_hoisted_text_decoder("__D").expect("td"),
+            "const __D=new TextDecoder();"
+        );
+        assert_eq!(
+            emit_zero_copy_subarray(&ZeroCopySliceSpec {
+                view_js: "buf".into(),
+                start_js: "16".into(),
+                end_js: Some("64".into()),
+            }),
+            "buf.subarray(16,64)"
+        );
+        assert_eq!(
+            emit_monomorphic_clone(&MonomorphicCloneSpec {
+                source_js: "src".into(),
+                fields: vec![
+                    CloneFieldSpec {
+                        key: "id".into(),
+                        value_expr_js: None,
+                    },
+                    CloneFieldSpec {
+                        key: "roles".into(),
+                        value_expr_js: Some("[src.roles[0]]".into()),
+                    },
+                ],
+            }),
+            r#"({"id":src["id"],"roles":[src.roles[0]]})"#
+        );
+        assert_eq!(
+            emit_abort_signal_timeout(&AbortTimeoutSpec {
+                timeout_ms_js: "5000".into(),
+            }),
+            "AbortSignal.timeout(5000)"
+        );
+        let q = emit_fast_query_get(&QueryParamGetSpec {
+            url_expr_js: "req.url".into(),
+            key: "role".into(),
+        });
+        assert!(q.contains(r#"u.startsWith("role",p)"#));
+    }
+
+    #[test]
+    fn platform_intrinsics_emit_native_cloudflare_workers_apis() {
+        let digest = emit_streaming_digest(&StreamingDigestSpec {
+            algorithm: CryptoHashAlgorithm::Sha256,
+            readable_stream_js: "req.body".into(),
+        });
+        assert!(digest.contains(r#"new crypto.DigestStream("SHA-256")"#));
+
+        let html = emit_html_rewriter(&HtmlRewriterSpec {
+            rules: vec![HtmlRewriterRule {
+                selector: "title".into(),
+                handler_js: "{element(e){e.setInnerContent(\"ok\")}}".into(),
+            }],
+            document_handler_js: None,
+            response_js: "resp".into(),
+        });
+        assert_eq!(
+            html,
+            r#"new HTMLRewriter().on("title",{element(e){e.setInnerContent("ok")}}).transform(resp)"#
+        );
+
+        let cache = emit_edge_cache_read_through(&EdgeCacheSpec {
+            cache_key_js: "req".into(),
+            ctx_js: "ctx".into(),
+            compute_response_js: "compute()".into(),
+        });
+        assert!(cache.contains("caches.default"));
+        assert!(cache.contains("ctx.waitUntil(__c.put(__ck,__res.clone()))"));
+
+        assert_eq!(
+            emit_wait_until(&WaitUntilSpec {
+                ctx_js: "ctx".into(),
+                promise_js: "logAsync()".into(),
+            }),
+            "ctx.waitUntil(logAsync())"
+        );
+        assert_eq!(
+            emit_pass_through_on_exception("ctx"),
+            "ctx.passThroughOnException();"
+        );
+        assert_eq!(
+            emit_kv_get(&KvGetSpec {
+                binding_js: "env.KV".into(),
+                key_js: "k".into(),
+                read_type: KvReadType::Json,
+                cache_ttl_secs: Some(60),
+            }),
+            r#"env.KV.get(k,{type:"json",cacheTtl:60})"#
+        );
+        assert_eq!(
+            emit_d1_batch(&D1BatchSpec {
+                binding_js: "env.DB".into(),
+                statements_js: vec!["s1".into(), "s2".into()],
+            }),
+            "env.DB.batch([s1,s2])"
+        );
+        let r2 = emit_r2_stream_response(&R2StreamResponseSpec {
+            object_js: "obj".into(),
+            not_found_js: r#"new Response("404",{status:404})"#.into(),
+        });
+        assert!(r2.contains("__o.writeHttpMetadata(__h)"));
+        assert!(r2.contains("new Response(__o.body,{headers:__h})"));
+        assert_eq!(
+            emit_durable_object_stub(&DurableObjectStubSpec {
+                namespace_js: "env.ROOM".into(),
+                id_source: DurableObjectIdSource::Name("roomId".into()),
+            }),
+            "env.ROOM.get(env.ROOM.idFromName(roomId))"
+        );
+    }
+
+    #[test]
     fn string_dispatch_below_threshold_is_inline_if_chain() {
         let target = WorkerdTarget::default();
         let arms = (0..7)
@@ -305,7 +521,6 @@ mod tests {
     #[test]
     fn buffer_reclaim_respects_threshold_and_omits_transfer_feature_check() {
         let target = WorkerdTarget::default();
-        // Below 4096 static threshold -> skipped
         assert_eq!(
             target.emit_buffer_reclaim(&BufferReclaimSpec {
                 binding_js: "small".into(),
@@ -315,7 +530,6 @@ mod tests {
             }),
             None
         );
-        // Static >= 4096 -> no runtime byteLength check and no typeof transfer check
         assert_eq!(
             target.emit_buffer_reclaim(&BufferReclaimSpec {
                 binding_js: "buf".into(),
@@ -325,7 +539,6 @@ mod tests {
             }),
             Some("if(!buf.buffer.detached)buf.buffer.transfer(0);".into())
         );
-        // Dynamic TypedArray with size_var guard against borrowed caller ArrayBuffer
         assert_eq!(
             target.emit_buffer_reclaim(&BufferReclaimSpec {
                 binding_js: "view".into(),
@@ -426,21 +639,28 @@ mod tests {
     }
 
     #[test]
-    fn constraint_validator_catches_dynamic_codegen_and_ignores_strings_comments() {
+    fn constraint_validator_catches_dynamic_codegen_global_io_and_jsg_advisories() {
         let target = WorkerdTarget::default();
         let clean = r#"
-// eval("commented out") and new Function("x")
+// eval("commented out") and new Function("x") and fetch("comment")
+const TE = new TextEncoder();
+const TD = new TextDecoder();
 const msg = "eval('inside string') new Function('x') WebAssembly.compile(b)";
 const tpl = `hello ${"Function('inner')"} world`;
 const obj = { eval(x) { return x; } };
 obj.eval(42);
-export default { fetch() { return Response.json({ ok: true }); } };
+export default { async fetch(req) { return Response.json({ ok: true, len: TE.encode(req.url).byteLength }); } };
 "#;
         let ok_report = target.validate_bundle(clean);
         assert!(
             ok_report.is_valid(),
             "unexpected violations: {:?}",
             ok_report.violations
+        );
+        assert!(
+            ok_report.advisories.is_empty(),
+            "hoisted codecs must not trigger advisories: {:?}",
+            ok_report.advisories
         );
 
         let bad = r#"
@@ -449,18 +669,36 @@ const b = new Function("return 2");
 const c = (async()=>{}).constructor.constructor("return 3");
 const d = WebAssembly.compile(buf);
 const e = `tpl ${eval("4")}`;
+const f = fetch("https://example.com");
+setTimeout(() => {}, 10);
+function handler(req, x) {
+  const te = new TextEncoder();
+  const u = new URL(req.url);
+  return structuredClone({ x, p: u.pathname, b: te.encode("a") });
+}
 "#;
         let report = target.validate_bundle(bad);
         assert!(!report.is_valid());
-        let kinds: Vec<WorkerdConstraintKind> = report.violations.iter().map(|v| v.kind).collect();
+        let v_kinds: Vec<WorkerdConstraintKind> = report.violations.iter().map(|v| v.kind).collect();
         assert_eq!(
-            kinds,
+            v_kinds,
             vec![
                 WorkerdConstraintKind::EvalCall,
                 WorkerdConstraintKind::FunctionConstructor,
                 WorkerdConstraintKind::AsyncFunctionConstructor,
                 WorkerdConstraintKind::DynamicWebAssemblyCompile,
                 WorkerdConstraintKind::EvalCall,
+                WorkerdConstraintKind::GlobalScopeIo,
+                WorkerdConstraintKind::GlobalScopeIo,
+            ]
+        );
+        let a_kinds: Vec<WorkerdAdvisoryKind> = report.advisories.iter().map(|a| a.kind).collect();
+        assert_eq!(
+            a_kinds,
+            vec![
+                WorkerdAdvisoryKind::UnhoistedTextCodec,
+                WorkerdAdvisoryKind::JsgUrlHotPath,
+                WorkerdAdvisoryKind::StructuredCloneBoundary,
             ]
         );
     }

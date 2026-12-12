@@ -1,83 +1,335 @@
 {
-  "generatedAt": "2026-12-12T14:55:15.198Z",
+  "generatedAt": "2026-12-12T16:16:47.869Z",
   "target": "cloudflare-workerd-v8",
   "platform": "darwin-arm64",
   "workerdBin": "/opt/homebrew/Cellar/wrangler/4.148.0/libexec/lib/node_modules/wrangler/node_modules/@cloudflare/workerd-darwin-arm64/bin/workerd",
-  "suiteA_primitives": {
+  "suiteA_jsg_primitives": {
     "parityPassed": true,
-    "emittedBytes": 13728,
+    "parityChecks": 28,
+    "emittedBytes": 20205,
     "benchmarks": {
       "jsonResponse": {
-        "workerdResponseJsonNs": 14903.51,
-        "workerdPreSerializedNs": 11776.07,
-        "baselineJsonStringifyNs": 12373.24,
-        "fastVsBaselineSpeedup": 0.83,
-        "staticVsBaselineSpeedup": 1.05
+        "freshObjectHeaders": {
+          "p50Ns": 2632.56,
+          "p95Ns": 2716.56,
+          "p99Ns": 2716.56,
+          "opsPerSec": 379858
+        },
+        "responseJson1Arg": {
+          "p50Ns": 2319.71,
+          "p95Ns": 2446.85,
+          "p99Ns": 2446.85,
+          "opsPerSec": 431088
+        },
+        "hoistedHeadersDynamic": {
+          "p50Ns": 2487.19,
+          "p95Ns": 2526.36,
+          "p99Ns": 2526.36,
+          "opsPerSec": 402060
+        },
+        "hoistedHeadersStatic": {
+          "p50Ns": 1877.38,
+          "p95Ns": 3854.06,
+          "p99Ns": 3854.06,
+          "opsPerSec": 532657
+        },
+        "responseJsonVsFreshSpeedup": 1.13,
+        "hoistedDynVsFreshSpeedup": 1.06,
+        "hoistedStaticVsFreshSpeedup": 1.4
+      },
+      "redirect": {
+        "nativeResponseRedirect": {
+          "p50Ns": 886.93,
+          "p95Ns": 2038.88,
+          "p99Ns": 2038.88,
+          "opsPerSec": 1127485
+        },
+        "newResponseHeaders": {
+          "p50Ns": 1441.59,
+          "p95Ns": 1501.89,
+          "p99Ns": 1501.89,
+          "opsPerSec": 693679
+        },
+        "speedup": 1.63
       },
       "stringDispatch16": {
-        "nullProtoIntSwitchNs": 18.31,
-        "mapIntSwitchNs": 18.87,
-        "linearScanNs": 65.28,
-        "vsMapSpeedup": 1.03,
-        "vsLinearSpeedup": 3.57
+        "nullProtoIntSwitch": {
+          "p50Ns": 12.81,
+          "p95Ns": 13.27,
+          "p99Ns": 13.27,
+          "opsPerSec": 78064012
+        },
+        "mapIntSwitch": {
+          "p50Ns": 7.55,
+          "p95Ns": 8.62,
+          "p99Ns": 8.62,
+          "opsPerSec": 132450331
+        },
+        "linearScan": {
+          "p50Ns": 9.27,
+          "p95Ns": 18.57,
+          "p99Ns": 18.57,
+          "opsPerSec": 107874865
+        },
+        "vsMapSpeedup": 0.59,
+        "vsLinearSpeedup": 0.72
       },
       "stringDispatch32": {
-        "nullProtoIntSwitchNs": 12.08,
-        "mapIntSwitchNs": 15.4,
-        "vsMapSpeedup": 1.27
+        "nullProtoIntSwitch": {
+          "p50Ns": 11.15,
+          "p95Ns": 12,
+          "p99Ns": 12,
+          "opsPerSec": 89686099
+        },
+        "mapIntSwitch": {
+          "p50Ns": 9.3,
+          "p95Ns": 9.9,
+          "p99Ns": 9.9,
+          "opsPerSec": 107526882
+        },
+        "vsMapSpeedup": 0.83
       },
       "urlCanParse": {
-        "nativeUrlCanParseNs": 220.37,
-        "tryNewUrlNs": 36204.89,
-        "speedup": 164.29
+        "nativeUrlCanParse": {
+          "p50Ns": 107.74,
+          "p95Ns": 120.1,
+          "p99Ns": 120.1,
+          "opsPerSec": 9281604
+        },
+        "tryNewUrl": {
+          "p50Ns": 7356.4,
+          "p95Ns": 8007.01,
+          "p99Ns": 8007.01,
+          "opsPerSec": 135936
+        },
+        "speedup": 68.28
       },
       "urlPathname": {
-        "zeroAllocSliceNs": 114.44,
-        "newUrlPathnameNs": 814.47,
-        "speedup": 7.12
+        "zeroAllocSlice": {
+          "p50Ns": 46.66,
+          "p95Ns": 58.7,
+          "p99Ns": 58.7,
+          "opsPerSec": 21431633
+        },
+        "newUrlPathname": {
+          "p50Ns": 400.78,
+          "p95Ns": 411.04,
+          "p99Ns": 411.04,
+          "opsPerSec": 2495134
+        },
+        "speedup": 8.59
+      },
+      "queryParamGet": {
+        "zeroAllocScan": {
+          "p50Ns": 105.83,
+          "p95Ns": 108.8,
+          "p99Ns": 108.8,
+          "opsPerSec": 9449117
+        },
+        "urlSearchParams": {
+          "p50Ns": 500.64,
+          "p95Ns": 510.53,
+          "p99Ns": 510.53,
+          "opsPerSec": 1997443
+        },
+        "newUrlSearchParams": {
+          "p50Ns": 836.57,
+          "p95Ns": 1016.83,
+          "p99Ns": 1016.83,
+          "opsPerSec": 1195357
+        },
+        "vsUrlSearchParamsSpeedup": 4.73,
+        "vsNewUrlSpeedup": 7.9
+      },
+      "textCodecs": {
+        "textEncoderFresh": {
+          "p50Ns": 514.89,
+          "p95Ns": 539.92,
+          "p99Ns": 539.92,
+          "opsPerSec": 1942162
+        },
+        "textEncoderHoisted": {
+          "p50Ns": 313.06,
+          "p95Ns": 338.85,
+          "p99Ns": 338.85,
+          "opsPerSec": 3194276
+        },
+        "textEncoderEncodeInto": {
+          "p50Ns": 87.86,
+          "p95Ns": 100.95,
+          "p99Ns": 100.95,
+          "opsPerSec": 11381744
+        },
+        "textDecoderFresh": {
+          "p50Ns": 384.69,
+          "p95Ns": 396.86,
+          "p99Ns": 396.86,
+          "opsPerSec": 2599496
+        },
+        "textDecoderHoisted": {
+          "p50Ns": 117.97,
+          "p95Ns": 129.84,
+          "p99Ns": 129.84,
+          "opsPerSec": 8476731
+        },
+        "encodeIntoVsFreshSpeedup": 5.86,
+        "decoderHoistedVsFreshSpeedup": 3.26
+      },
+      "objectClone": {
+        "structuredClone": {
+          "p50Ns": 767.16,
+          "p95Ns": 786.14,
+          "p99Ns": 786.14,
+          "opsPerSec": 1303509
+        },
+        "monomorphicLiteral": {
+          "p50Ns": 4.1,
+          "p95Ns": 8.43,
+          "p99Ns": 8.43,
+          "opsPerSec": 243902439
+        },
+        "speedup": 187.11
+      },
+      "byteView32KiB": {
+        "uint8SliceCopy": {
+          "p50Ns": 1423.08,
+          "p95Ns": 1460.03,
+          "p99Ns": 1460.03,
+          "opsPerSec": 702701
+        },
+        "uint8SubarrayZeroCopy": {
+          "p50Ns": 34.7,
+          "p95Ns": 38.09,
+          "p99Ns": 38.09,
+          "opsPerSec": 28818444
+        },
+        "speedup": 41.01
+      },
+      "abortTimeout": {
+        "abortSignalTimeout": {
+          "p50Ns": 848.48,
+          "p95Ns": 942.13,
+          "p99Ns": 942.13,
+          "opsPerSec": 1178578
+        },
+        "abortControllerTimer": {
+          "p50Ns": 1590.71,
+          "p95Ns": 1789.46,
+          "p99Ns": 1789.46,
+          "opsPerSec": 628650
+        },
+        "speedup": 1.87
       },
       "streams64KiB": {
-        "identityTransformStreamNs": 199490.28,
-        "fixedLengthStreamNs": 121326.95,
-        "standardTransformStreamNs": 1860905,
-        "identityVsStandardSpeedup": 9.33,
-        "fixedVsStandardSpeedup": 15.34
+        "identityTransformStream": {
+          "p50Ns": 44469.44,
+          "p95Ns": 48272.5,
+          "p99Ns": 48272.5,
+          "opsPerSec": 22487
+        },
+        "fixedLengthStream": {
+          "p50Ns": 35084.45,
+          "p95Ns": 35340,
+          "p99Ns": 35340,
+          "opsPerSec": 28503
+        },
+        "standardTransformStream": {
+          "p50Ns": 256805.83,
+          "p95Ns": 261978.33,
+          "p99Ns": 261978.33,
+          "opsPerSec": 3894
+        },
+        "identityVsStandardSpeedup": 5.77,
+        "fixedVsStandardSpeedup": 7.32
       }
     }
   },
-  "suiteB_e2e": {
+  "suiteB_cold_start_16iso": {
+    "isolateReplicas": 16,
+    "empty": {
+      "boot16Ms": 34.91,
+      "rss16Kb": 51120
+    },
+    "hoistedJsgPrealloc": {
+      "boot16Ms": 34.43,
+      "rss16Kb": 51696
+    },
+    "deltaBootPerIsolateMs": -0.03,
+    "deltaRssPerIsolateKb": 36
+  },
+  "suiteC_e2e_hono_zod": {
     "parityPassed": true,
     "sourceKind": "real-hono-5+zod-4",
     "native": {
       "bytes": 101840,
       "gzipBytes": 31452,
-      "heapKb": 1163.93,
-      "latencyNs": {
-        "staticGetNs": 16929.78,
-        "paramGetNs": 14029.73,
-        "notFoundNs": 19120.35,
-        "postValidNs": 163876.72
+      "heapKb": 1164.92,
+      "latency": {
+        "staticGet": {
+          "p50Ns": 5498.62,
+          "p95Ns": 6427.04,
+          "p99Ns": 6427.04,
+          "opsPerSec": 181864
+        },
+        "paramGet": {
+          "p50Ns": 4955.93,
+          "p95Ns": 5465.22,
+          "p99Ns": 5465.22,
+          "opsPerSec": 201778
+        },
+        "notFound": {
+          "p50Ns": 5348.8,
+          "p95Ns": 5631.44,
+          "p99Ns": 5631.44,
+          "opsPerSec": 186958
+        },
+        "postValid": {
+          "p50Ns": 28613.71,
+          "p95Ns": 31034.58,
+          "p99Ns": 31034.58,
+          "opsPerSec": 34948
+        }
       }
     },
     "compiled": {
-      "bytes": 3554,
-      "gzipBytes": 1608,
-      "heapKb": 441.07,
-      "latencyNs": {
-        "staticGetNs": 24384.63,
-        "paramGetNs": 29178.15,
-        "notFoundNs": 22908.92,
-        "postValidNs": 143131.25
+      "bytes": 4349,
+      "gzipBytes": 1759,
+      "heapKb": 439.3,
+      "latency": {
+        "staticGet": {
+          "p50Ns": 6004.34,
+          "p95Ns": 6555.15,
+          "p99Ns": 6555.15,
+          "opsPerSec": 166546
+        },
+        "paramGet": {
+          "p50Ns": 7056.8,
+          "p95Ns": 7402.81,
+          "p99Ns": 7402.81,
+          "opsPerSec": 141707
+        },
+        "notFound": {
+          "p50Ns": 4599.66,
+          "p95Ns": 5189.32,
+          "p99Ns": 5189.32,
+          "opsPerSec": 217407
+        },
+        "postValid": {
+          "p50Ns": 30471.94,
+          "p95Ns": 32349.25,
+          "p99Ns": 32349.25,
+          "opsPerSec": 32817
+        }
       }
     },
     "speedups": {
-      "sizeReductionPct": 96.51,
-      "gzipReductionPct": 94.89,
-      "heapReductionPct": 62.11,
-      "staticGet": 0.69,
-      "paramGet": 0.48,
-      "notFound": 0.83,
-      "postValid": 1.14
+      "sizeReductionPct": 95.73,
+      "gzipReductionPct": 94.41,
+      "heapReductionPct": 62.29,
+      "staticGet": 0.92,
+      "paramGet": 0.7,
+      "notFound": 1.16,
+      "postValid": 0.94
     }
   }
 }

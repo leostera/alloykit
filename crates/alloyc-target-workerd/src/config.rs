@@ -6,6 +6,10 @@ use thiserror::Error;
 pub enum WorkerdConfigError {
     #[error("invalid workerd compatibility_date (expected YYYY-MM-DD): {0}")]
     InvalidCompatibilityDate(String),
+    #[error("invalid HTTP redirect status code for Response.redirect (expected 301, 302, 303, 307, or 308): {0}")]
+    InvalidRedirectStatus(u16),
+    #[error("empty JS identifier in workerd lowering spec")]
+    EmptyIdentifier,
 }
 
 /// Validated Cloudflare Workers `compatibility_date` (`YYYY-MM-DD`).

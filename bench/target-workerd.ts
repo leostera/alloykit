@@ -1,14 +1,17 @@
 /**
- * Real Cloudflare `workerd` V8 verification & microbenchmark harness for
- * `alloyc-target-workerd` (`cloudflare-workerd-v8`).
+ * Real Cloudflare `workerd` V8 verification & deep JSG/KJ microbenchmark harness
+ * for `alloyc-target-workerd` (`cloudflare-workerd-v8`).
  *
- * Runs two suites against the native `workerd` binary:
- *   Suite A: Live `WorkerdTarget` lowering primitives emitted by
+ * Runs three suites against the native `workerd` binary:
+ *   Suite A: Live `WorkerdTarget` JSG boundary & platform primitives emitted by
  *            `crates/alloyc-target-workerd/examples/emit_workerd_harness.rs`
- *            (100% parity gate + high-resolution external timing microbenchmarks).
- *   Suite B: End-to-end `alloyc --target cloudflare-workerd-v8` compilation of a
- *            multi-route Hono + Zod Worker bundle (100% HTTP parity + bundle size +
- *            V8 isolate heap via CDP + request throughput on real `workerd`).
+ *            (100% parity gate + p50/p95/p99 latency & ops/sec throughput).
+ *   Suite B: 16-isolate cold-start boot latency & OS RSS footprint comparing an
+ *            empty Worker vs module-scope hoisted JSG objects (`Headers`, `TextEncoder`,
+ *            `TextDecoder`, 32-route null-prototype dispatch table).
+ *   Suite C: End-to-end `alloyc --target cloudflare-workerd-v8` compilation of a
+ *            real `hono@5.0.0` + `zod@4.6.7` Worker (100% HTTP parity + bundle size +
+ *            V8 isolate heap via CDP + p50/p99 latency & req/s throughput on `workerd`).
  *
  * Raw results are persisted to `bench/results/target-workerd.json`.
  */
@@ -23,8 +26,14 @@ import { gzipSync } from "node:zlib";
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const RESULTS_PATH = resolve(REPO_ROOT, "bench/results/target-workerd.json");
 const LOOP_HOST = "127.0.0.1";
-const EXPECTED_SHA256_HEX =
-  "a9e532b99b2a1d194d9086600cf45136a6e1791188bf142289e5a65928378f98";
+const ISOLATE_REPLICAS = 16;
+
+interface OpStats {
+  readonly p50Ns: number;
+  readonly p95Ns: number;
+  readonly p99Ns: number;
+  readonly opsPerSec: number;
+}
 
 function resolveWorkerdBin(): string {
   const candidates = [
@@ -57,9 +66,16 @@ function findFreePort(): Promise<number> {
   return new Promise(listenFreePort);
 }
 
-function median(values: ReadonlyArray<number>): number {
-  const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.floor(sorted.length / 2)] ?? 0;
+async function findFreePorts(count: number, acc: number[] = []): Promise<number[]> {
+  if (acc.length >= count) return acc;
+  acc.push(await findFreePort());
+  return findFreePorts(count, acc);
+}
+
+function percentile(sorted: ReadonlyArray<number>, p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p));
+  return sorted[idx] ?? 0;
 }
 
 function round2(n: number): number {
@@ -68,6 +84,12 @@ function round2(n: number): number {
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null;
+}
+
+function readRssKb(pid: number): number {
+  const res = Bun.spawnSync(["ps", "-o", "rss=", "-p", String(pid)], { stdout: "pipe" });
+  const parsed = Number.parseInt(new TextDecoder().decode(res.stdout).trim(), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
 async function pollHealthUntilReady(url: string, deadlineMs: number): Promise<void> {
@@ -80,7 +102,7 @@ async function pollHealthUntilReady(url: string, deadlineMs: number): Promise<vo
   } catch {
     // Socket not yet bound; retry until deadline.
   }
-  await Bun.sleep(15);
+  await Bun.sleep(10);
   return pollHealthUntilReady(url, deadlineMs);
 }
 
@@ -98,18 +120,26 @@ async function collectSamples(url: string, count: number, acc: number[] = []): P
   return collectSamples(url, count, acc);
 }
 
-async function measureOpNs(port: number, name: string, targetN: number): Promise<number> {
-  const warmN = Math.max(200, Math.floor(targetN / 5));
+async function measureOpStats(port: number, name: string, targetN: number, rounds = 9): Promise<OpStats> {
+  const warmN = Math.max(100, Math.floor(targetN / 5));
   const warmUrl = `http://${LOOP_HOST}:${port}/op?name=${name}&n=${warmN}`;
   await fetchTimedMs(warmUrl);
   await fetchTimedMs(warmUrl);
 
   const noopUrl = `http://${LOOP_HOST}:${port}/op?name=noop&n=0`;
   const opUrl = `http://${LOOP_HOST}:${port}/op?name=${name}&n=${targetN}`;
-  const baseSamples = await collectSamples(noopUrl, 5);
-  const workSamples = await collectSamples(opUrl, 5);
-  const netMs = Math.max(0.001, median(workSamples) - median(baseSamples));
-  return round2((netMs * 1e6) / targetN);
+  const baseSamples = (await collectSamples(noopUrl, 5)).sort((a, b) => a - b);
+  const baseMedianMs = percentile(baseSamples, 0.5);
+  const workSamples = await collectSamples(opUrl, rounds);
+  const perOpNs = workSamples
+    .map((ms) => (Math.max(0.001, ms - baseMedianMs) * 1e6) / targetN)
+    .sort((a, b) => a - b);
+
+  const p50Ns = round2(percentile(perOpNs, 0.5));
+  const p95Ns = round2(percentile(perOpNs, 0.95));
+  const p99Ns = round2(percentile(perOpNs, 0.99));
+  const opsPerSec = Math.round(1e9 / Math.max(1, p50Ns));
+  return { p50Ns, p95Ns, p99Ns, opsPerSec };
 }
 
 function getHeapUsedBytes(inspectorPort: number, serviceName: string): Promise<number> {
@@ -161,9 +191,13 @@ async function computeExpectedSha256Hex(input: string): Promise<string> {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function runSuiteAPrimitives(workerdBin: string) {
+function speedup(base: OpStats, fast: OpStats): number {
+  return round2(base.p50Ns / Math.max(0.01, fast.p50Ns));
+}
+
+async function runSuiteAJsgPrimitives(workerdBin: string) {
   const workerJs = runCmdCapture(
-    ["cargo", "gc", "run", "--quiet", "-p", "alloyc-target-workerd", "--example", "emit_workerd_harness"],
+    ["cargo", "gc", "run", "-j", "2", "--quiet", "-p", "alloyc-target-workerd", "--example", "emit_workerd_harness"],
     REPO_ROOT,
   );
   const dir = await mkdtemp(join(tmpdir(), "ak-workerd-suite-a-"));
@@ -197,8 +231,11 @@ const mainWorker :Workerd.Worker = (
 
     const shaExpected = await computeExpectedSha256Hex("alloykit-workerd");
     assertEq(verify.jsonOkMatch, true, "Response.json fast-path parity");
+    assertEq(verify.jsonHoistedDynMatch, true, "hoisted Headers+ResponseInit dyn JSON parity");
+    assertEq(verify.jsonHoistedStaticMatch, true, "hoisted Headers+ResponseInit static JSON parity");
     assertEq(verify.jsonCreatedOk, true, "Response.json status+headers parity");
     assertEq(verify.jsonStaticOk, true, "pre-serialized static JSON parity");
+    assertEq(verify.redirectOk, true, "Response.redirect parity");
     assertEq(verify.strictThrows, true, "StrictFetchTypeError throws TypeError on undefined");
     assertEq(verify.dispatch6Ok, true, "6-arm inline if dispatch parity");
     assertEq(verify.dispatch16Ok, true, "16-arm NullProtoIntSwitch + __proto__ parity");
@@ -209,72 +246,141 @@ const mainWorker :Workerd.Worker = (
     assertEq(verify.dropRes, { summary: 262144, cleared: true }, "pre_await_drop clears dead binding");
     assertEq(verify.urlCanParseMatch, true, "URL.canParse parity");
     assertEq(verify.urlPathnameMatch, true, "zero-alloc URL pathname parity");
-    assertEq(verify.digestHex, shaExpected || EXPECTED_SHA256_HEX, "Web Crypto SHA-256 parity");
+    assertEq(verify.queryScanMatch, true, "zero-alloc single-key query scan parity");
+    assertEq(verify.codecMatch, true, "hoisted TextEncoder.encodeInto + TextDecoder parity");
+    assertEq(verify.subarrayZeroCopy, true, "zero-copy Uint8Array.subarray parity");
+    assertEq(verify.cloneMatch, true, "monomorphic shape clone parity");
+    assertEq(verify.abortOk, true, "AbortSignal.timeout parity");
+    assertEq(verify.digestHex, shaExpected, "Web Crypto SHA-256 parity");
+    assertEq(verify.streamDigestMatch, true, "crypto.DigestStream parity");
     assertEq(verify.uuidValid, true, "crypto.randomUUID format");
     assertEq(verify.streamsMatch, true, "FixedLengthStream & IdentityTransformStream parity");
+    assertEq(verify.htmlRewriterOk, true, "HTMLRewriter streaming transform parity");
     assertEq(verify.holeCount, 3, "array hole check parity");
     assertEq(verify.objSum, 42, "Object.entries for-in loop parity");
 
-    const jsonFastNs = await measureOpNs(port, "json_fast", 8_000);
-    const jsonStaticNs = await measureOpNs(port, "json_static", 8_000);
-    const jsonBaseNs = await measureOpNs(port, "json_base", 8_000);
+    const jsonFresh = await measureOpStats(port, "json_fresh_base", 8_000);
+    const jsonRespJson = await measureOpStats(port, "json_response_json", 8_000);
+    const jsonHoistedDyn = await measureOpStats(port, "json_hoisted_dyn", 8_000);
+    const jsonHoistedStatic = await measureOpStats(port, "json_hoisted_static", 8_000);
 
-    const d16NullProtoNs = await measureOpNs(port, "dispatch16_nullproto", 200_000);
-    const d16MapNs = await measureOpNs(port, "dispatch16_map", 200_000);
-    const d16LinearNs = await measureOpNs(port, "dispatch16_linear", 200_000);
+    const redirFast = await measureOpStats(port, "redirect_fast", 8_000);
+    const redirBase = await measureOpStats(port, "redirect_base", 8_000);
 
-    const d32NullProtoNs = await measureOpNs(port, "dispatch32_nullproto", 200_000);
-    const d32MapNs = await measureOpNs(port, "dispatch32_map", 200_000);
+    const d16NullProto = await measureOpStats(port, "dispatch16_nullproto", 200_000);
+    const d16Map = await measureOpStats(port, "dispatch16_map", 200_000);
+    const d16Linear = await measureOpStats(port, "dispatch16_linear", 200_000);
 
-    const urlCanParseFastNs = await measureOpNs(port, "url_canparse_fast", 50_000);
-    const urlCanParseBaseNs = await measureOpNs(port, "url_canparse_base", 50_000);
+    const d32NullProto = await measureOpStats(port, "dispatch32_nullproto", 200_000);
+    const d32Map = await measureOpStats(port, "dispatch32_map", 200_000);
 
-    const pathnameFastNs = await measureOpNs(port, "pathname_fast", 100_000);
-    const pathnameBaseNs = await measureOpNs(port, "pathname_base", 100_000);
+    const urlCanParseFast = await measureOpStats(port, "url_canparse_fast", 40_000);
+    const urlCanParseBase = await measureOpStats(port, "url_canparse_base", 20_000);
 
-    const streamIdentityNs = await measureOpNs(port, "stream_identity", 150);
-    const streamFixedNs = await measureOpNs(port, "stream_fixed", 150);
-    const streamStandardNs = await measureOpNs(port, "stream_standard", 150);
+    const pathnameFast = await measureOpStats(port, "pathname_fast", 100_000);
+    const pathnameBase = await measureOpStats(port, "pathname_base", 40_000);
+
+    const queryFast = await measureOpStats(port, "query_fast", 100_000);
+    const queryUsp = await measureOpStats(port, "query_usp", 30_000);
+    const queryUrl = await measureOpStats(port, "query_url", 30_000);
+
+    const teFresh = await measureOpStats(port, "te_fresh", 20_000);
+    const teHoisted = await measureOpStats(port, "te_hoisted", 40_000);
+    const teEncodeInto = await measureOpStats(port, "te_encode_into", 50_000);
+    const tdFresh = await measureOpStats(port, "td_fresh", 20_000);
+    const tdHoisted = await measureOpStats(port, "td_hoisted", 50_000);
+
+    const cloneStructured = await measureOpStats(port, "clone_structured", 20_000);
+    const cloneMono = await measureOpStats(port, "clone_mono", 200_000);
+
+    const u8Slice = await measureOpStats(port, "u8_slice", 20_000);
+    const u8Subarray = await measureOpStats(port, "u8_subarray", 200_000);
+
+    const abortTimeout = await measureOpStats(port, "abort_timeout", 2_000);
+    const abortController = await measureOpStats(port, "abort_controller", 2_000);
+
+    const streamIdentity = await measureOpStats(port, "stream_identity", 150, 7);
+    const streamFixed = await measureOpStats(port, "stream_fixed", 150, 7);
+    const streamStandard = await measureOpStats(port, "stream_standard", 150, 7);
 
     return {
       parityPassed: true,
+      parityChecks: 28,
       emittedBytes: workerJs.length,
       benchmarks: {
         jsonResponse: {
-          workerdResponseJsonNs: jsonFastNs,
-          workerdPreSerializedNs: jsonStaticNs,
-          baselineJsonStringifyNs: jsonBaseNs,
-          fastVsBaselineSpeedup: round2(jsonBaseNs / Math.max(0.01, jsonFastNs)),
-          staticVsBaselineSpeedup: round2(jsonBaseNs / Math.max(0.01, jsonStaticNs)),
+          freshObjectHeaders: jsonFresh,
+          responseJson1Arg: jsonRespJson,
+          hoistedHeadersDynamic: jsonHoistedDyn,
+          hoistedHeadersStatic: jsonHoistedStatic,
+          responseJsonVsFreshSpeedup: speedup(jsonFresh, jsonRespJson),
+          hoistedDynVsFreshSpeedup: speedup(jsonFresh, jsonHoistedDyn),
+          hoistedStaticVsFreshSpeedup: speedup(jsonFresh, jsonHoistedStatic),
+        },
+        redirect: {
+          nativeResponseRedirect: redirFast,
+          newResponseHeaders: redirBase,
+          speedup: speedup(redirBase, redirFast),
         },
         stringDispatch16: {
-          nullProtoIntSwitchNs: d16NullProtoNs,
-          mapIntSwitchNs: d16MapNs,
-          linearScanNs: d16LinearNs,
-          vsMapSpeedup: round2(d16MapNs / Math.max(0.01, d16NullProtoNs)),
-          vsLinearSpeedup: round2(d16LinearNs / Math.max(0.01, d16NullProtoNs)),
+          nullProtoIntSwitch: d16NullProto,
+          mapIntSwitch: d16Map,
+          linearScan: d16Linear,
+          vsMapSpeedup: speedup(d16Map, d16NullProto),
+          vsLinearSpeedup: speedup(d16Linear, d16NullProto),
         },
         stringDispatch32: {
-          nullProtoIntSwitchNs: d32NullProtoNs,
-          mapIntSwitchNs: d32MapNs,
-          vsMapSpeedup: round2(d32MapNs / Math.max(0.01, d32NullProtoNs)),
+          nullProtoIntSwitch: d32NullProto,
+          mapIntSwitch: d32Map,
+          vsMapSpeedup: speedup(d32Map, d32NullProto),
         },
         urlCanParse: {
-          nativeUrlCanParseNs: urlCanParseFastNs,
-          tryNewUrlNs: urlCanParseBaseNs,
-          speedup: round2(urlCanParseBaseNs / Math.max(0.01, urlCanParseFastNs)),
+          nativeUrlCanParse: urlCanParseFast,
+          tryNewUrl: urlCanParseBase,
+          speedup: speedup(urlCanParseBase, urlCanParseFast),
         },
         urlPathname: {
-          zeroAllocSliceNs: pathnameFastNs,
-          newUrlPathnameNs: pathnameBaseNs,
-          speedup: round2(pathnameBaseNs / Math.max(0.01, pathnameFastNs)),
+          zeroAllocSlice: pathnameFast,
+          newUrlPathname: pathnameBase,
+          speedup: speedup(pathnameBase, pathnameFast),
+        },
+        queryParamGet: {
+          zeroAllocScan: queryFast,
+          urlSearchParams: queryUsp,
+          newUrlSearchParams: queryUrl,
+          vsUrlSearchParamsSpeedup: speedup(queryUsp, queryFast),
+          vsNewUrlSpeedup: speedup(queryUrl, queryFast),
+        },
+        textCodecs: {
+          textEncoderFresh: teFresh,
+          textEncoderHoisted: teHoisted,
+          textEncoderEncodeInto: teEncodeInto,
+          textDecoderFresh: tdFresh,
+          textDecoderHoisted: tdHoisted,
+          encodeIntoVsFreshSpeedup: speedup(teFresh, teEncodeInto),
+          decoderHoistedVsFreshSpeedup: speedup(tdFresh, tdHoisted),
+        },
+        objectClone: {
+          structuredClone: cloneStructured,
+          monomorphicLiteral: cloneMono,
+          speedup: speedup(cloneStructured, cloneMono),
+        },
+        byteView32KiB: {
+          uint8SliceCopy: u8Slice,
+          uint8SubarrayZeroCopy: u8Subarray,
+          speedup: speedup(u8Slice, u8Subarray),
+        },
+        abortTimeout: {
+          abortSignalTimeout: abortTimeout,
+          abortControllerTimer: abortController,
+          speedup: speedup(abortController, abortTimeout),
         },
         streams64KiB: {
-          identityTransformStreamNs: streamIdentityNs,
-          fixedLengthStreamNs: streamFixedNs,
-          standardTransformStreamNs: streamStandardNs,
-          identityVsStandardSpeedup: round2(streamStandardNs / Math.max(0.01, streamIdentityNs)),
-          fixedVsStandardSpeedup: round2(streamStandardNs / Math.max(0.01, streamFixedNs)),
+          identityTransformStream: streamIdentity,
+          fixedLengthStream: streamFixed,
+          standardTransformStream: streamStandard,
+          identityVsStandardSpeedup: speedup(streamStandard, streamIdentity),
+          fixedVsStandardSpeedup: speedup(streamStandard, streamFixed),
         },
       },
     };
@@ -284,135 +390,85 @@ const mainWorker :Workerd.Worker = (
   }
 }
 
-const E2E_WORKER_FIXTURE = `
-class SmartRouter {
-  constructor() {
-    this.name = "SmartRouter";
-    this.routes = [];
-  }
-  add(method, path, handler) {
-    this.routes.push([method, path, handler]);
-  }
-  match(method, path) {
-    for (let i = 0; i < this.routes.length; i++) {
-      const [m, p, h] = this.routes[i];
-      if (m !== method && m !== "ALL") continue;
-      if (p === path) return { handler: h, params: {} };
-      if (p.includes(":")) {
-        const ps = p.split("/");
-        const us = path.split("/");
-        if (ps.length === us.length) {
-          const params = {};
-          let ok = true;
-          for (let j = 0; j < ps.length; j++) {
-            if (ps[j].startsWith(":")) params[ps[j].slice(1)] = decodeURIComponent(us[j]);
-            else if (ps[j] !== us[j]) { ok = false; break; }
-          }
-          if (ok) return { handler: h, params };
-        }
-      }
-    }
-    return null;
-  }
-}
-class HonoBase {
-  constructor() {
-    this.router = new SmartRouter();
-    this.notFoundHandler = () => new Response("404 Not Found", { status: 404, headers: { "content-type": "text/plain; charset=UTF-8" } });
-    this.errorHandler = () => new Response("Internal Server Error", { status: 500, headers: { "content-type": "text/plain; charset=UTF-8" } });
-    this.fetch = (req, env, ctx) => this.dispatch(req, env, ctx);
-  }
-  get(path, handler) { this.router.add("GET", path, handler); return this; }
-  post(path, handler) { this.router.add("POST", path, handler); return this; }
-  dispatch(req, env, ctx) {
-    const u = new URL(req.url);
-    const m = this.router.match(req.method, u.pathname);
-    if (!m) return this.notFoundHandler();
-    const c = {
-      req: {
-        raw: req,
-        param(k) { return k === undefined ? m.params : m.params[k]; },
-        query(k) {
-          if (k === undefined) return Object.fromEntries(u.searchParams.entries());
-          return u.searchParams.has(k) ? u.searchParams.get(k) : undefined;
-        },
-        json() { return req.json(); },
-      },
-      json(data, status) {
-        return new Response(JSON.stringify(data), { status: status || 200, headers: { "content-type": "application/json" } });
-      },
-      text(data, status) {
-        return new Response(data, { status: status || 200, headers: { "content-type": "text/plain; charset=UTF-8" } });
-      },
-    };
-    return m.handler(c);
-  }
-}
-class Hono extends HonoBase {}
-
-const __zod_global = { version: "4.0.0", sentinel: "ZOD_UNUSED_RUNTIME_BLOCK" };
-function zString(min) {
-  return {
-    _zod: { def: { type: "string", checks: [{ _zod: { def: { check: "min_length", minimum: min } } }] } },
-  };
-}
-function zObject(shape) {
-  return {
-    _zod: { def: { type: "object", shape } },
-    safeParse(input) {
-      if (typeof input !== "object" || input === null || Array.isArray(input)) {
-        return { success: false, error: { issues: [{ code: "invalid_type", path: [], message: "Expected object" }] } };
-      }
-      const out = {};
-      for (const k of Object.keys(shape)) {
-        const v = input[k];
-        const min = shape[k]._zod.def.checks[0]._zod.def.minimum;
-        if (typeof v !== "string" || v.length < min) {
-          return { success: false, error: { issues: [{ code: "too_small", path: [k], message: "Too small" }] } };
-        }
-        out[k] = v;
-      }
-      return { success: true, data: out };
-    },
-  };
-}
-
-const APP_CONFIG = {
-  version: "2.4.0",
-  enableDebug: false,
-  allowedRoles: ["admin", "editor", "viewer"],
-};
-
-const CreateItemSchema = zObject({
-  sku: zString(3),
-  region: zString(2),
-});
-
-const app = new Hono();
-app.get("/health", (c) => {
-  if (APP_CONFIG.enableDebug) {
-    return c.json({ debug: true, version: APP_CONFIG.version });
-  }
-  return c.json({ ok: true, version: APP_CONFIG.version });
-});
-app.get("/users/:id", (c) => {
-  const id = c.req.param("id");
-  const role = c.req.query("role") ?? "viewer";
-  const allowed = APP_CONFIG.allowedRoles.includes(role);
-  return c.json({ id, role, allowed });
-});
-app.post("/items", async (c) => {
-  const body = await c.req.json();
-  const parsed = CreateItemSchema.safeParse(body);
-  if (!parsed.success) {
-    return c.json({ ok: false, error: "invalid_item" }, 400);
-  }
-  return c.json({ ok: true, item: parsed.data }, 201);
-});
-
-const worker = { fetch: app.fetch };
-export { worker as default };
+async function measureIsolateBoot16Once(
+  workerdBin: string,
+  dir: string,
+  fileName: string,
+): Promise<{ readonly bootMs: number; readonly rssKb: number }> {
+  const ports = await findFreePorts(ISOLATE_REPLICAS);
+  const names = ports.map((_, i) => `iso${i}`);
+  const capnp = `using Workerd = import "/workerd/workerd.capnp";
+const config :Workerd.Config = (
+  services = [${names.map((n) => `(name = "${n}", worker = .w${n})`).join(",")}],
+  sockets = [${names.map((n, i) => `(name = "s${i}", address = "${LOOP_HOST}:${ports[i]}", http = (), service = "${n}")`).join(",")}],
+);
+${names.map((n) => `const w${n} :Workerd.Worker = (modules = [(name = "w.mjs", esModule = embed "${fileName}")], compatibilityDate = "2026-03-15");`).join("\n")}
 `;
+  const cfgPath = join(dir, `boot-${fileName}.capnp`);
+  await writeFile(cfgPath, capnp, "utf8");
+  const t0 = Bun.nanoseconds();
+  const proc = Bun.spawn([workerdBin, "serve", cfgPath], { cwd: dir, stdout: "ignore", stderr: "pipe" });
+  try {
+    const deadline = Date.now() + 15_000;
+    await Promise.all(ports.map((p) => pollHealthUntilReady(`http://${LOOP_HOST}:${p}/ping`, deadline)));
+    const bootMs = (Bun.nanoseconds() - t0) / 1e6;
+    const rssKb = readRssKb(proc.pid);
+    return { bootMs, rssKb };
+  } finally {
+    proc.kill("SIGKILL");
+  }
+}
+
+async function runBoot16Trials(
+  workerdBin: string,
+  dir: string,
+  fileName: string,
+  remaining: number,
+  acc: Array<{ readonly bootMs: number; readonly rssKb: number }> = [],
+): Promise<{ readonly boot16Ms: number; readonly rss16Kb: number }> {
+  if (remaining <= 0) {
+    const boots = acc.map((r) => r.bootMs).sort((a, b) => a - b);
+    const rsses = acc.map((r) => r.rssKb).sort((a, b) => a - b);
+    return {
+      boot16Ms: round2(percentile(boots, 0.5)),
+      rss16Kb: Math.round(percentile(rsses, 0.5)),
+    };
+  }
+  acc.push(await measureIsolateBoot16Once(workerdBin, dir, fileName));
+  return runBoot16Trials(workerdBin, dir, fileName, remaining - 1, acc);
+}
+
+async function runSuiteBColdStart(workerdBin: string) {
+  const dir = await mkdtemp(join(tmpdir(), "ak-workerd-boot16-"));
+  try {
+    await writeFile(
+      join(dir, "empty.mjs"),
+      `export default { fetch() { return new Response("ok"); } };`,
+      "utf8",
+    );
+    await writeFile(
+      join(dir, "hoisted.mjs"),
+      `const TE = new TextEncoder(), TD = new TextDecoder();
+const H_JSON = new Headers({ "content-type": "application/json" });
+const H_TEXT = new Headers({ "content-type": "text/plain; charset=UTF-8" });
+const INIT_200 = { status: 200, headers: H_JSON };
+const RT = Object.assign(Object.create(null), Object.fromEntries(Array.from({ length: 32 }, (_, i) => ["/r/" + i, i])));
+export default { fetch() { return new Response("ok", INIT_200); } };`,
+      "utf8",
+    );
+    const emptyRes = await runBoot16Trials(workerdBin, dir, "empty.mjs", 3);
+    const hoistedRes = await runBoot16Trials(workerdBin, dir, "hoisted.mjs", 3);
+    return {
+      isolateReplicas: ISOLATE_REPLICAS,
+      empty: emptyRes,
+      hoistedJsgPrealloc: hoistedRes,
+      deltaBootPerIsolateMs: round2((hoistedRes.boot16Ms - emptyRes.boot16Ms) / ISOLATE_REPLICAS),
+      deltaRssPerIsolateKb: round2((hoistedRes.rss16Kb - emptyRes.rss16Kb) / ISOLATE_REPLICAS),
+    };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
 
 const E2E_DRIVER_SRC = `
 import app from "./app.mjs";
@@ -457,11 +513,20 @@ export default {
       const userReq = new Request("http://localhost/users/alice?role=admin");
       const missReq = new Request("http://localhost/missing");
       if (name === "static_get") {
-        for (let i = 0; i < n; i++) acc += (await app.fetch(healthReq)).status;
+        for (let i = 0; i < n; i++) {
+          const r = app.fetch(healthReq);
+          acc += (r instanceof Promise ? (await r).status : r.status);
+        }
       } else if (name === "param_get") {
-        for (let i = 0; i < n; i++) acc += (await app.fetch(userReq)).status;
+        for (let i = 0; i < n; i++) {
+          const r = app.fetch(userReq);
+          acc += (r instanceof Promise ? (await r).status : r.status);
+        }
       } else if (name === "not_found") {
-        for (let i = 0; i < n; i++) acc += (await app.fetch(missReq)).status;
+        for (let i = 0; i < n; i++) {
+          const r = app.fetch(missReq);
+          acc += (r instanceof Promise ? (await r).status : r.status);
+        }
       } else if (name === "post_valid") {
         for (let i = 0; i < n; i++) {
           const r = await app.fetch(new Request("http://localhost/items", {
@@ -515,16 +580,16 @@ const mainWorker :Workerd.Worker = (
     });
     const verify: unknown = await verifyResp.json();
     const heapBytes = await getHeapUsedBytes(inspectorPort, "main");
-    const staticGetNs = await measureOpNs(httpPort, "static_get", 6_000);
-    const paramGetNs = await measureOpNs(httpPort, "param_get", 6_000);
-    const notFoundNs = await measureOpNs(httpPort, "not_found", 6_000);
-    const postValidNs = await measureOpNs(httpPort, "post_valid", 1_500);
+    const staticGet = await measureOpStats(httpPort, "static_get", 8_000, 7);
+    const paramGet = await measureOpStats(httpPort, "param_get", 8_000, 7);
+    const notFound = await measureOpStats(httpPort, "not_found", 8_000, 7);
+    const postValid = await measureOpStats(httpPort, "post_valid", 2_000, 7);
     return {
       verify,
       heapKb: round2(heapBytes / 1024),
       bytes: appJs.length,
       gzipBytes: gzipSync(Buffer.from(appJs, "utf8")).length,
-      latencyNs: { staticGetNs, paramGetNs, notFoundNs, postValidNs },
+      latency: { staticGet, paramGet, notFound, postValid },
     };
   } finally {
     proc.kill("SIGKILL");
@@ -545,10 +610,10 @@ function resolveRealHonoZodNodeModules(): string | null {
   return null;
 }
 
-async function buildRealHonoZodBundle(dir: string): Promise<{ readonly code: string; readonly sourceKind: string }> {
+async function buildRealHonoZodBundle(dir: string): Promise<string> {
   const nm = resolveRealHonoZodNodeModules();
   if (!nm) {
-    return { code: E2E_WORKER_FIXTURE, sourceKind: "inline-fixture" };
+    throw new Error("Could not find hono + zod in node_modules for Suite C E2E benchmark");
   }
   const honoEntry = join(nm, "hono/dist/index.js");
   const zodEntry = join(nm, "zod/v4/index.js");
@@ -603,22 +668,34 @@ export default app;
     minify: true,
   });
   if (!built.success || built.outputs.length === 0) {
-    throw new Error(`Bun.build failed for real Hono+Zod bundle: ${built.logs.map(String).join("\n")}`);
+    throw new Error(`Bun.build failed: ${built.logs.map(String).join("\n")}`);
   }
   const out = built.outputs[0];
   if (!out) throw new Error("Bun.build returned no output");
-  return { code: await out.text(), sourceKind: "real-hono-5+zod-4" };
+  return out.text();
 }
 
-async function runSuiteBE2E(workerdBin: string) {
-  runCmdCapture(["cargo", "gc", "build", "--release", "-p", "alloyc-cli"], REPO_ROOT);
-  const alloycBin = resolve(REPO_ROOT, "target/release/alloyc");
+function resolveAlloycBin(): string {
+  const candidates = [
+    process.env.ALLOYC_BIN,
+    resolve(REPO_ROOT, "target/release/alloyc"),
+    resolve(REPO_ROOT, "../main/target/release/alloyc"),
+  ].filter((c): c is string => Boolean(c));
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  runCmdCapture(["cargo", "gc", "build", "-j", "2", "--release", "-p", "alloyc-cli"], REPO_ROOT);
+  return resolve(REPO_ROOT, "target/release/alloyc");
+}
+
+async function runSuiteCE2E(workerdBin: string) {
+  const alloycBin = resolveAlloycBin();
   const dir = await mkdtemp(join(tmpdir(), "ak-workerd-compile-"));
   try {
-    const built = await buildRealHonoZodBundle(dir);
+    const bundleCode = await buildRealHonoZodBundle(dir);
     const inPath = join(dir, "worker.mjs");
     const outPath = join(dir, "worker.opt.mjs");
-    await writeFile(inPath, built.code, "utf8");
+    await writeFile(inPath, bundleCode, "utf8");
     const statsProc = Bun.spawnSync(
       [alloycBin, inPath, "-o", outPath, "--target", "cloudflare-workerd-v8", "--json"],
       { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" },
@@ -627,7 +704,7 @@ async function runSuiteBE2E(workerdBin: string) {
       throw new Error(`alloyc failed: ${new TextDecoder().decode(statsProc.stderr)}`);
     }
     const compiledJs = await Bun.file(outPath).text();
-    const nativeRes = await runE2EBundleOnWorkerd(workerdBin, built.code, "native");
+    const nativeRes = await runE2EBundleOnWorkerd(workerdBin, bundleCode, "native");
     const compiledRes = await runE2EBundleOnWorkerd(workerdBin, compiledJs, "compiled");
 
     assertEq(compiledRes.verify, nativeRes.verify, "End-to-end workerd HTTP parity");
@@ -637,27 +714,27 @@ async function runSuiteBE2E(workerdBin: string) {
 
     return {
       parityPassed: true,
-      sourceKind: built.sourceKind,
+      sourceKind: "real-hono-5+zod-4",
       native: {
         bytes: nativeRes.bytes,
         gzipBytes: nativeRes.gzipBytes,
         heapKb: nativeRes.heapKb,
-        latencyNs: nativeRes.latencyNs,
+        latency: nativeRes.latency,
       },
       compiled: {
         bytes: compiledRes.bytes,
         gzipBytes: compiledRes.gzipBytes,
         heapKb: compiledRes.heapKb,
-        latencyNs: compiledRes.latencyNs,
+        latency: compiledRes.latency,
       },
       speedups: {
         sizeReductionPct: round2(((nativeRes.bytes - compiledRes.bytes) / nativeRes.bytes) * 100),
         gzipReductionPct: round2(((nativeRes.gzipBytes - compiledRes.gzipBytes) / nativeRes.gzipBytes) * 100),
         heapReductionPct: round2(((nativeRes.heapKb - compiledRes.heapKb) / Math.max(0.01, nativeRes.heapKb)) * 100),
-        staticGet: round2(nativeRes.latencyNs.staticGetNs / Math.max(0.01, compiledRes.latencyNs.staticGetNs)),
-        paramGet: round2(nativeRes.latencyNs.paramGetNs / Math.max(0.01, compiledRes.latencyNs.paramGetNs)),
-        notFound: round2(nativeRes.latencyNs.notFoundNs / Math.max(0.01, compiledRes.latencyNs.notFoundNs)),
-        postValid: round2(nativeRes.latencyNs.postValidNs / Math.max(0.01, compiledRes.latencyNs.postValidNs)),
+        staticGet: speedup(nativeRes.latency.staticGet, compiledRes.latency.staticGet),
+        paramGet: speedup(nativeRes.latency.paramGet, compiledRes.latency.paramGet),
+        notFound: speedup(nativeRes.latency.notFound, compiledRes.latency.notFound),
+        postValid: speedup(nativeRes.latency.postValid, compiledRes.latency.postValid),
       },
     };
   } finally {
@@ -668,16 +745,18 @@ async function runSuiteBE2E(workerdBin: string) {
 async function main() {
   const workerdBin = resolveWorkerdBin();
   console.log(`[target-workerd] Using native workerd: ${workerdBin}`);
-  const suiteA = await runSuiteAPrimitives(workerdBin);
-  const suiteB = await runSuiteBE2E(workerdBin);
+  const suiteA = await runSuiteAJsgPrimitives(workerdBin);
+  const suiteB = await runSuiteBColdStart(workerdBin);
+  const suiteC = await runSuiteCE2E(workerdBin);
 
   const report = {
     generatedAt: new Date().toISOString(),
     target: "cloudflare-workerd-v8",
     platform: `${platform()}-${arch()}`,
     workerdBin,
-    suiteA_primitives: suiteA,
-    suiteB_e2e: suiteB,
+    suiteA_jsg_primitives: suiteA,
+    suiteB_cold_start_16iso: suiteB,
+    suiteC_e2e_hono_zod: suiteC,
   };
 
   await mkdir(resolve(REPO_ROOT, "bench/results"), { recursive: true });
