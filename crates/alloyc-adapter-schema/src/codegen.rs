@@ -494,26 +494,37 @@ fn emit_object_body(spec: ObjectEmitSpec<'_>, ectx: &EmitCtx<'_>, st: &mut EmitS
                 ));
             }
         }
-        b.push_str(
-            "const _o=Object.create(Object.getPrototypeOf(v));for(const _k of Reflect.ownKeys(v)){",
-        );
-        if effective_mode == ObjectMode::ArkDelete {
-            let allowed: Vec<String> = fields
-                .iter()
-                .map(|f| format!("_k!=={}", js_str(&f.key)))
-                .collect();
-            if allowed.is_empty() {
-                b.push_str("if(typeof _k===\"string\")continue;");
-            } else {
+        if effective_mode == ObjectMode::ArkDeleteV3 {
+            b.push_str("const _o=Object.create(Object.getPrototypeOf(v));");
+            for f in fields {
+                let key_js = js_str(&f.key);
+                let read = prop_access("v", &f.key);
                 b.push_str(&format!(
-                    "if(typeof _k===\"string\"&&{})continue;",
-                    allowed.join("&&")
+                    "if(Object.prototype.hasOwnProperty.call(v,{key_js}))Object.defineProperty(_o,{key_js},{{value:{read},enumerable:true,writable:true,configurable:true}});"
                 ));
             }
+        } else {
+            b.push_str(
+                "const _o=Object.create(Object.getPrototypeOf(v));for(const _k of Reflect.ownKeys(v)){",
+            );
+            if effective_mode == ObjectMode::ArkDelete {
+                let allowed: Vec<String> = fields
+                    .iter()
+                    .map(|f| format!("_k!=={}", js_str(&f.key)))
+                    .collect();
+                if allowed.is_empty() {
+                    b.push_str("if(typeof _k===\"string\")continue;");
+                } else {
+                    b.push_str(&format!(
+                        "if(typeof _k===\"string\"&&{})continue;",
+                        allowed.join("&&")
+                    ));
+                }
+            }
+            b.push_str(
+                "const _d=Object.getOwnPropertyDescriptor(v,_k);if(_d)Object.defineProperty(_o,_k,_d)}",
+            );
         }
-        b.push_str(
-            "const _d=Object.getOwnPropertyDescriptor(v,_k);if(_d)Object.defineProperty(_o,_k,_d)}",
-        );
         for (fi, f) in fields.iter().enumerate() {
             let f_fn = emit_node_fn(&f.schema, ectx, st);
             let fv = format!("_f{fi}");

@@ -17,11 +17,9 @@ import { spawn, type ChildProcess } from "node:child_process";
 import * as net from "node:net";
 import * as esbuild from "esbuild";
 import { alloykitEsbuild } from "@alloykit/esbuild";
-import { drizzleAdapter } from "../packages/alloykit-drizzle/src/index.js";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const DRIZZLE_NODE_MODULES = resolve(REPO_ROOT, ".cache/upstream/drizzle/node_modules");
-const DRIZZLE_RUNTIME = resolve(REPO_ROOT, "packages/alloykit-drizzle/src/runtime.ts");
 const WORKERD_BIN =
   "/opt/homebrew/Cellar/wrangler/4.148.0/libexec/lib/node_modules/wrangler/node_modules/@cloudflare/workerd-darwin-arm64/bin/workerd";
 
@@ -353,16 +351,8 @@ async function main() {
       platform: "neutral",
       mainFields: ["module", "main"],
       nodePaths,
-      alias: {
-        "@alloykit/drizzle/runtime": DRIZZLE_RUNTIME,
-      },
       write: false,
-      plugins: [
-        alloykitEsbuild({
-          onUnsupported: "error",
-          adapters: [drizzleAdapter({ runtimeModule: "@alloykit/drizzle/runtime" })],
-        }),
-      ],
+      plugins: [alloykitEsbuild({ target: "cloudflare-workerd-v8" })],
     }),
   ]);
   rmSync(dir, { recursive: true, force: true });

@@ -77,34 +77,20 @@ async function runDiff(
   const natMod = await import(pathToFileURL(natPath).href + "?t=" + Math.random());
   const expected = await runFn(natMod);
 
-  const engines = opts.engines ?? enginesToRun();
-  for (const engine of engines) {
-    const optPath = join(dir, `opt.${engine}.mjs`);
-    const compiled =
-      engine === "rust"
-        ? (
-            await compileBundleAuto(src, {
-              filePath: natPath,
-              ...(sourceMap ? { sourceMap } : {}),
-              target: "cloudflare-workerd-v8",
-              minify: true,
-              engine: "rust",
-            })
-          ).code
-        : (
-            await compileBundle(src, {
-              filePath: natPath,
-              ...(sourceMap ? { sourceMap } : {}),
-              target: "cloudflare-workerd-v8",
-              minify: true,
-            })
-          ).code;
+  const optPath = join(dir, "opt.rust.mjs");
+  const compiled = (
+    await compileBundle(src, {
+      filePath: natPath,
+      ...(sourceMap ? { sourceMap } : {}),
+      target: "cloudflare-workerd-v8",
+      minify: true,
+    })
+  ).code;
 
-    await writeFile(optPath, compiled, "utf8");
-    const optMod = await import(pathToFileURL(optPath).href + "?t=" + Math.random());
-    const actual = await runFn(optMod);
-    expect(actual).toEqual(expected);
-  }
+  await writeFile(optPath, compiled, "utf8");
+  const optMod = await import(pathToFileURL(optPath).href + "?t=" + Math.random());
+  const actual = await runFn(optMod);
+  expect(actual).toEqual(expected);
 }
 
 describe("Formal Audit #10 soundness regression suite (R10-1..R10-18)", () => {

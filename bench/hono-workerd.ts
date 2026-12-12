@@ -22,8 +22,6 @@ import * as esbuild from "esbuild";
 import { alloykitEsbuild } from "@alloykit/esbuild";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
-const EFF_RUNTIME = resolve(REPO_ROOT, "packages/alloykit-effect/src/runtime.ts");
-const HONO_RUNTIME = resolve(REPO_ROOT, "packages/alloykit-hono/src/runtime.ts");
 const WORKERD_BIN =
   "/opt/homebrew/Cellar/wrangler/4.148.0/libexec/lib/node_modules/wrangler/node_modules/@cloudflare/workerd-darwin-arm64/bin/workerd";
 
@@ -317,12 +315,8 @@ async function main() {
       platform: "neutral",
       mainFields: ["module", "main"],
       nodePaths: [join(REPO_ROOT, "node_modules")],
-      alias: {
-        "@alloykit/effect/runtime": EFF_RUNTIME,
-        "@alloykit/hono/runtime": HONO_RUNTIME,
-      },
       write: false,
-      plugins: [alloykitEsbuild({ onUnsupported: "error" })],
+      plugins: [alloykitEsbuild({ target: "cloudflare-workerd-v8" })],
     }),
   ]);
   rmSync(dir, { recursive: true, force: true });

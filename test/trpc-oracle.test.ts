@@ -20,17 +20,14 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
-import { runAlloyKitAdapters, type AlloyKitDiagnostic } from "../packages/alloykit-core/src/index.ts";
-import { AlloyTrpcUnsupportedError, trpcAdapter } from "../packages/alloykit-trpc/src/index.ts";
+import type { AlloyKitDiagnostic } from "@alloykit/alloyc";
 import {
   compileNativeBundleWithOracle,
   isPerFileOracle,
-  isPostBundleOracle,
   shouldAssertOptimized,
 } from "./_alloyc-harness.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
-const TRPC_RUNTIME = resolve(REPO_ROOT, "packages/alloykit-trpc/src/runtime.ts");
 const UPSTREAM_NODE_MODULES = resolve(REPO_ROOT, ".cache/upstream/trpc/node_modules");
 const ROOT_NODE_MODULES = resolve(REPO_ROOT, "node_modules");
 
@@ -46,32 +43,9 @@ async function snap(res: Response) {
   };
 }
 
-function makeTrpcEsbuildPlugin(
-  onUnsupported: "fallback" | "warn" | "error",
-  diagnostics: AlloyKitDiagnostic[],
-): esbuild.Plugin {
-  const adapters = [trpcAdapter({ runtimeModule: "@alloykit/trpc/runtime" })];
-  return {
-    name: "alloykit-trpc-test",
-    setup(build) {
-      build.onLoad({ filter: /\.(ts|tsx|mts|js|mjs)$/ }, async (args) => {
-        if (args.path.includes("node_modules") || args.path === TRPC_RUNTIME) return null;
-        const source = await readFile(args.path, "utf8");
-        const transformed = await runAlloyKitAdapters(source, args.path, adapters, {
-          onUnsupported,
-          onDiagnostic: (d) => diagnostics.push(d),
-        });
-        if (transformed === null) return null;
-        const loader = args.path.endsWith(".ts") || args.path.endsWith(".mts") ? "ts" : "js";
-        return { contents: transformed, loader };
-      });
-    },
-  };
-}
-
 async function buildTrpcPair(
   src: string,
-  onUnsupported: "fallback" | "warn" | "error" = "error",
+  _onUnsupported: "fallback" | "warn" | "error" = "error",
   silent = false,
 ) {
   const dir = await mkdtemp(join(tmpdir(), "alloykit-trpc-"));
@@ -91,53 +65,20 @@ async function buildTrpcPair(
   };
 
   try {
-    if (isPostBundleOracle()) {
-      const nOut = join(dir, "native.mjs");
-      const cOut = join(dir, "compiled.mjs");
-      await esbuild.build({ ...common, write: true, sourcemap: true, outfile: nOut });
-      const nativeCode = await readFile(nOut, "utf8");
-      const nativeMap = await readFile(`${nOut}.map`, "utf8");
-      const opt = await compileNativeBundleWithOracle(nativeCode, {
-        filePath: nOut,
-        sourceMap: nativeMap,
-        minify: true,
-      });
-      const compiledCode = opt.code;
-      await writeFile(cOut, compiledCode);
-      const nativeMod = await import(pathToFileURL(nOut).href);
-      const compiledMod = await import(pathToFileURL(cOut).href);
-      return {
-        nativeCode,
-        compiledCode,
-        nativeMod,
-        compiledMod,
-        diagnostics,
-        cleanup: () => rm(dir, { recursive: true, force: true }),
-      };
-    }
-
-    const [nativeRes, compiledRes] = await Promise.all([
-      esbuild.build(common),
-      esbuild.build({
-        ...common,
-        alias: {
-          "@alloykit/trpc/runtime": TRPC_RUNTIME,
-        },
-        plugins: [makeTrpcEsbuildPlugin(onUnsupported, diagnostics)],
-      }),
-    ]);
-
-    const nativeCode = nativeRes.outputFiles![0]!.text;
-    const compiledCode = compiledRes.outputFiles![0]!.text;
-
     const nOut = join(dir, "native.mjs");
     const cOut = join(dir, "compiled.mjs");
-    await writeFile(nOut, nativeCode);
+    await esbuild.build({ ...common, write: true, sourcemap: true, outfile: nOut });
+    const nativeCode = await readFile(nOut, "utf8");
+    const nativeMap = await readFile(`${nOut}.map`, "utf8");
+    const opt = await compileNativeBundleWithOracle(nativeCode, {
+      filePath: nOut,
+      sourceMap: nativeMap,
+      minify: true,
+    });
+    const compiledCode = opt.code;
     await writeFile(cOut, compiledCode);
-
     const nativeMod = await import(pathToFileURL(nOut).href);
     const compiledMod = await import(pathToFileURL(cOut).href);
-
     return {
       nativeCode,
       compiledCode,
@@ -656,20 +597,6 @@ describe("@alloykit/trpc differential oracle", () => {
       } finally {
         await pair.cleanup();
       }
-
-      if (!isPerFileOracle()) continue;
-
-      // 2. onUnsupported: "error" rejects with AlloyTrpcUnsupportedError
-      let threw = false;
-      try {
-        await buildTrpcPair(tc.src, "error", true);
-      } catch (err) {
-        threw =
-          err instanceof AlloyTrpcUnsupportedError ||
-          String(err).includes("AlloyTrpcUnsupportedError") ||
-          String(err).includes("Cannot statically compile tRPC module");
-      }
-      expect(threw).toBe(true);
     }
   });
 

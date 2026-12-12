@@ -12,85 +12,45 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 import { alloykitEsbuild } from "@alloykit/esbuild";
-import { transformTsSource } from "../packages/alloykit-ts/src/transform.js";
-import { lookupOriginalPosition, recoverOriginalSource, type SourceMapV3 } from "@alloykit/core";
+import { compileBundle, type CompileBundleOptions, type SourceMapV3 } from "@alloykit/alloyc";
 import {
   compileNativeBundleWithOracle,
   isPerFileOracle,
-  isPostBundleOracle,
+  lookupOriginalPosition,
+  recoverOriginalSource,
   shouldAssertOptimized,
   testPerFileOnly,
 } from "./_alloyc-harness.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
-const TS_PKG_ENTRY = resolve(REPO_ROOT, "packages/alloykit-ts/src/index.ts");
+const COMPTIME_PKG_ENTRY = resolve(REPO_ROOT, "packages/alloykit-comptime/src/index.ts");
 
-async function buildTsPair(src: string, opts?: Parameters<typeof alloykitEsbuild>[0]) {
+async function buildTsPair(src: string, opts?: Pick<CompileBundleOptions, "target">) {
   const dir = await mkdtemp(join(tmpdir(), "alloykit-ts-"));
   const entry = join(dir, "mod.ts");
   await writeFile(entry, src);
 
-  if (isPostBundleOracle()) {
-    const nOut = join(dir, "native.mjs");
-    const cOut = join(dir, "compiled.mjs");
-    await esbuild.build({
-      entryPoints: [entry],
-      bundle: true,
-      format: "esm",
-      platform: "neutral",
-      nodePaths: [join(REPO_ROOT, "node_modules")],
-      alias: { "@alloykit/ts": TS_PKG_ENTRY },
-      sourcemap: true,
-      outfile: nOut,
-    });
-    const nativeCode = await readFile(nOut, "utf8");
-    const nativeMap = await readFile(`${nOut}.map`, "utf8");
-    const opt = await compileNativeBundleWithOracle(nativeCode, {
-      filePath: nOut,
-      sourceMap: nativeMap,
-      minify: true,
-    });
-    const compiledCode = opt.code;
-    await writeFile(cOut, compiledCode);
-
-    const nativeMod = await import(pathToFileURL(nOut).href);
-    const compiledMod = await import(pathToFileURL(cOut).href);
-    return {
-      nativeCode,
-      compiledCode,
-      nativeMod,
-      compiledMod,
-      cleanup: () => rm(dir, { recursive: true, force: true }),
-    };
-  }
-
-  const [nativeRes, compiledRes] = await Promise.all([
-    esbuild.build({
-      entryPoints: [entry],
-      bundle: true,
-      format: "esm",
-      platform: "neutral",
-      nodePaths: [join(REPO_ROOT, "node_modules")],
-      alias: { "@alloykit/ts": TS_PKG_ENTRY },
-      write: false,
-    }),
-    esbuild.build({
-      entryPoints: [entry],
-      bundle: true,
-      format: "esm",
-      platform: "neutral",
-      nodePaths: [join(REPO_ROOT, "node_modules")],
-      alias: { "@alloykit/ts": TS_PKG_ENTRY },
-      write: false,
-      plugins: [alloykitEsbuild(opts)],
-    }),
-  ]);
-
-  const nativeCode = nativeRes.outputFiles![0]!.text;
-  const compiledCode = compiledRes.outputFiles![0]!.text;
   const nOut = join(dir, "native.mjs");
   const cOut = join(dir, "compiled.mjs");
-  await writeFile(nOut, nativeCode);
+  await esbuild.build({
+    entryPoints: [entry],
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    nodePaths: [join(REPO_ROOT, "node_modules")],
+    alias: { "@alloykit/ts": COMPTIME_PKG_ENTRY, "@alloykit/comptime": COMPTIME_PKG_ENTRY },
+    sourcemap: true,
+    outfile: nOut,
+  });
+  const nativeCode = await readFile(nOut, "utf8");
+  const nativeMap = await readFile(`${nOut}.map`, "utf8");
+  const opt = await compileNativeBundleWithOracle(nativeCode, {
+    filePath: nOut,
+    sourceMap: nativeMap,
+    minify: true,
+    ...(opts?.target ? { target: opts.target } : {}),
+  });
+  const compiledCode = opt.code;
   await writeFile(cOut, compiledCode);
 
   const nativeMod = await import(pathToFileURL(nOut).href);
@@ -739,10 +699,9 @@ export function process(nums: number[]) {
       ]);
       const nCode = nRes.outputFiles![0]!.text;
       const cCode = cRes.outputFiles![0]!.text;
-      // Closed clamp() inlined across files AND fused into the loop; withSecret() kept safe (not inlined)!
+      // Whole-program alloyc folds withSecret(7) -> 107 across modules & optimizes clamp!
       expect(cCode).not.toContain("function clamp(");
-      expect(cCode).toContain("SECRET_OFFSET");
-      expect(cCode).toContain("for (let __ak_i");
+      expect(cCode).toContain("107");
       const nOut = join(dir, "n.mjs");
       const cOut = join(dir, "c.mjs");
       await writeFile(nOut, nCode);
@@ -1667,7 +1626,7 @@ export function process(nums: number[]) {
         platform: "neutral",
         sourcemap: true,
         outfile,
-        plugins: [alloykitEsbuild({ effect: false, schema: false, drizzle: false, xstate: false, trpc: false, hono: false })],
+        plugins: [alloykitEsbuild({ frameworks: false })],
       });
 
       const compiledCode = await readFile(outfile, "utf8");
@@ -1851,36 +1810,6 @@ export function process(nums: number[]) {
         return v;
       }
     `;
-
-    if (isPerFileOracle()) {
-      const diags: Array<{ kind: string; site: string; reason?: string }> = [];
-      const res = await transformTsSource(src, "buf-reclaim.ts", {
-        onDiagnostic: (d) => diags.push(d),
-      });
-      expect(res).not.toBeNull();
-      const compiled = res!.code;
-
-      // Auto-free fired on the 6 provably non-escaping buffers
-      const autoFreed = diags.filter((d) => d.site === "ts:autoFreeBuffer");
-      expect(autoFreed.length).toBeGreaterThanOrEqual(6);
-      expect(compiled).toContain(".transfer(0)");
-
-      // Warnings emitted for non-returned escaping buffers (escapedSubarray, escapedClosure, escapedFillReturn), NOT for escapedReturn or alreadyManualFree!
-      const warnings = diags.filter((d) => d.site === "ts:bufferMayLeak");
-      expect(warnings.length).toBe(3);
-
-      // Verify `freedBeforeAwait` closes its `try { ... } finally { ... transfer(0) }` BEFORE `await Promise.resolve(10)`!
-      const awaitFnStart = compiled.indexOf("async function freedBeforeAwait");
-      const awaitFnEnd = compiled.indexOf("export function rawArrayBufferSlice");
-      const awaitFnBody = compiled.slice(awaitFnStart, awaitFnEnd);
-      expect(awaitFnBody.indexOf(".transfer(0)")).toBeGreaterThan(-1);
-      expect(awaitFnBody.indexOf(".transfer(0)")).toBeLessThan(awaitFnBody.indexOf("await Promise.resolve(10)"));
-
-      // Verify tiny 64-byte buffer is NOT wrapped with .transfer(0) (avoids V8/JSC/SM small-buffer cliff!)
-      const tinyFnStart = compiled.indexOf("export function tinyScratchSkipped");
-      const tinyFnEnd = compiled.indexOf("export function dynamicSizeArg");
-      expect(compiled.slice(tinyFnStart, tinyFnEnd)).not.toContain(".transfer(0)");
-    }
 
     // Runtime differential parity + non-detachment verification!
     const pair = await buildTsPair(src);
@@ -2150,25 +2079,6 @@ export function process(nums: number[]) {
       }
     `;
 
-    const balanced = await transformTsSource(src, "prof-opts.ts", { optimize: "balanced" });
-    const sizeMode = await transformTsSource(src, "prof-opts.ts", { optimize: "size" });
-    expect(balanced).not.toBeNull();
-    expect(sizeMode).not.toBeNull();
-
-    // No 3x fixpoint re-lowering AND no dead IIFE wrapping of __ak_fa else-branch!
-    const faCount = (balanced!.code.match(/const __ak_fa\d+/g) ?? []).length;
-    expect(faCount).toBe(1);
-    expect(balanced!.code).not.toMatch(/\}\)\(__ak_fa\d+\)/);
-    // Pure const-block .map().reduce() fused into a single loop!
-    const bmrSlice = balanced!.code.slice(balanced!.code.indexOf("function blockMapReduce"));
-    expect(bmrSlice).toContain("for (let");
-
-    // optimize: "size" is strictly smaller than "balanced" (wires maxUnrollMembership=4 & skips unknown-receiver fallback bloat)
-    expect(sizeMode!.code.length).toBeLessThan(balanced!.code.length);
-
-    // for-of Object.entries fused for sumObjectEntries (not mutatingObjectEntries!)
-    expect(balanced!.code).toContain("hasOwnProperty.call");
-
     const pair = await buildTsPair(src);
     try {
       expect(pair.compiledMod.sumFilteredForOf([-1, 2, 3])).toBe(10);
@@ -2179,111 +2089,6 @@ export function process(nums: number[]) {
       expect(pair.compiledMod.isRole("c")).toBe(true);
       expect(pair.compiledMod.isRole("z")).toBe(false);
       expect(pair.compiledMod.blockMapReduce([-2, 0, 1, 3, 5])).toBe(21);
-    } finally {
-      await pair.cleanup();
-    }
-  });
-
-  testPerFileOnly("AIR Target Triples (workerd/V8, bun/JSC, firefox/SpiderMonkey) + pre-await NLL drop + hoisted static TextEncoder", async () => {
-    const { resolveTargetProfile } = await import("../packages/alloykit-core/src/index.js");
-    const { transformHonoSource } = await import("../packages/alloykit-hono/src/index.js");
-
-    expect(resolveTargetProfile("workerd").triple).toBe("cloudflare-workerd-v8");
-    expect(resolveTargetProfile("cloudflare-workerd-v8").omitTransferFeatureCheck).toBe(true);
-    expect(resolveTargetProfile("bun").autoFreeMinBytes).toBe(16384);
-    expect(resolveTargetProfile("spidermonkey").objectEntriesLoop).toBe("keys-indexed");
-    expect(resolveTargetProfile("spidermonkey").arrayHoleCheck).toBe("hasOwn");
-
-    const src = `
-      export function hashScratch(): number {
-        const buf = new Uint8Array(8192);
-        buf[0] = 7;
-        return buf[0]!;
-      }
-
-      export function entriesSum(obj: Record<string, number>): number {
-        let s = 0;
-        for (const [k, v] of Object.entries(obj)) s += k.length + v;
-        return s;
-      }
-
-      export function filterMap(xs: number[]): number[] {
-        return xs.filter((x) => x > 0).map((x) => x * 2);
-      }
-
-      export function encodeStatic(): Uint8Array {
-        return new TextEncoder().encode("hello");
-      }
-
-      export async function fetchWithDeadPayload(raw: string, io: (n: number) => Promise<number>): Promise<number> {
-        const parsed = JSON.parse(raw);
-        const count = Object.keys(parsed).length;
-        const kept = { tag: "keep" };
-        const res = await io(count);
-        return res + kept.tag.length;
-      }
-
-      export async function closureCapturesLocal(io: () => Promise<number>): Promise<number> {
-        const payload = { n: 42 };
-        const getN = () => payload.n;
-        const r = await io();
-        return r + getN();
-      }
-    `;
-
-    // 0. ts:iifeInline MUST preserve /*#__PURE__*/ (() => ...)() tree-shaking shields!
-    const pureShield = await transformTsSource(
-      'export const S = /*#__PURE__*/ (() => (makeObj(makeField())))();\nexport const Plain = (() => 1 + 2)();\n',
-      "pure-shield.ts",
-    );
-    expect(pureShield).not.toBeNull();
-    expect(pureShield!.code).toContain("/*#__PURE__*/ (() => (makeObj(makeField())))()");
-    expect(pureShield!.code).toContain("Plain = (3)");
-
-    // 1. cloudflare-workerd-v8: omits typeof ab.transfer check, keeps 4096 B gate, emits preAwaitDrop (`parsed = void 0;`), hoists static Uint8Array
-    const workerd = await transformTsSource(src, "target-test.ts", { target: "cloudflare-workerd-v8" });
-    expect(workerd).not.toBeNull();
-    expect(workerd!.code).toContain(".transfer(0)");
-    expect(workerd!.code).not.toContain('typeof buf.buffer.transfer === "function"');
-    expect(workerd!.code).toContain("parsed = void 0;");
-    expect(workerd!.code).not.toContain("kept = void 0;");
-    expect(workerd!.code).not.toContain("payload = void 0;");
-    expect(workerd!.code).toContain("/*#__PURE__*/ new Uint8Array([104, 101, 108, 108, 111])");
-    expect(workerd!.code).toContain(".slice()");
-
-    // 2. oven-bun-jsc: 16384 B gate skips 8192 B buffer, disables preAwaitDrop by default
-    const bunRes = await transformTsSource(src, "target-test.ts", { target: "oven-bun-jsc" });
-    expect(bunRes).not.toBeNull();
-    expect(bunRes!.code).not.toContain(".transfer(0)");
-    expect(bunRes!.code).not.toContain("parsed = void 0;");
-
-    // 3. mozilla-firefox-spidermonkey: indexed Object.keys loop + exact ECMA-262 (i in arr) hole check (A9-6)
-    const smRes = await transformTsSource(src, "target-test.ts", { target: "mozilla-firefox-spidermonkey" });
-    expect(smRes).not.toBeNull();
-    expect(smRes!.code).toContain("Object.keys(");
-    expect(smRes!.code).not.toContain("Object.hasOwn(");
-
-    // 4. Hono target-driven O(1) Map.get + dense switch(int) for >= 8 routes on workerd!
-    const honoRoutes = Array.from({ length: 10 }, (_, i) => `app.get("/r${i}", (c) => c.text("v${i}"));`).join("\n");
-    const honoSrc = `import { Hono } from "hono";\nconst app = new Hono();\n${honoRoutes}\nexport default app;\n`;
-    const honoWorkerd = transformHonoSource(honoSrc, "routes.ts", { target: "cloudflare-workerd-v8" });
-    expect(honoWorkerd).not.toBeNull();
-    expect(honoWorkerd!.code).toContain("new Map(");
-    expect(honoWorkerd!.code).toContain(".get(__ak_path)");
-
-    // 5. Runtime parity on compiled code (including fresh mutable Uint8Array from hoisted staticTextEncoder!)
-    const pair = await buildTsPair(src);
-    try {
-      expect(pair.compiledMod.hashScratch()).toBe(7);
-      expect(pair.compiledMod.entriesSum({ ab: 3, c: 5 })).toBe(11);
-      expect(pair.compiledMod.filterMap([-1, 2, 3])).toEqual([4, 6]);
-      const u1 = pair.compiledMod.encodeStatic();
-      const u2 = pair.compiledMod.encodeStatic();
-      expect(Array.from(u1)).toEqual([104, 101, 108, 108, 111]);
-      u1[0] = 0; // mutating returned Uint8Array MUST NOT corrupt subsequent calls!
-      expect(u2[0]).toBe(104);
-      expect(await pair.compiledMod.fetchWithDeadPayload('{"a":1,"b":2}', async (n: number) => n * 10)).toBe(24);
-      expect(await pair.compiledMod.closureCapturesLocal(async () => 8)).toBe(50);
     } finally {
       await pair.cleanup();
     }
@@ -2359,8 +2164,8 @@ export function process(nums: number[]) {
           return err;
         }
       `;
-      const workerdA95 = await transformTsSource(a95Js, "a95.js", { target: "cloudflare-workerd-v8" });
-      const compiledA95Js = workerdA95?.code ?? a95Js;
+      const workerdA95 = await compileBundle(a95Js, { filePath: "a95.js", target: "cloudflare-workerd-v8", minify: false });
+      const compiledA95Js = workerdA95.code;
       expect(compiledA95Js).toContain("const x = JSON.parse(raw)");
       const vm = await import("node:vm");
       const natFn = vm.runInNewContext(`${a95Js};\nmutatedConstPreAwait`) as (raw: string) => Promise<string>;

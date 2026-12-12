@@ -2,12 +2,9 @@ import { appendFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { defineConfig } from "vitest/config";
-import { alloykit } from "@alloykit/vite";
 
 const fuse = process.env.ALLOYKIT_FUSE === "1";
-const engine = (process.env.ALLOYKIT_ORACLE_ENGINE ?? "ts").trim().toLowerCase();
 const diagLog = process.env.ALLOYKIT_DIAG_LOG;
-const runtimeEntry = resolve(import.meta.dirname, "packages/alloykit-effect/src/runtime.ts");
 const napiAddonPath = resolve(import.meta.dirname, "target/release/alloyc.node");
 
 function makeRustPostPlugin() {
@@ -46,23 +43,7 @@ function makeRustPostPlugin() {
 }
 
 export default defineConfig({
-  plugins: !fuse
-    ? []
-    : engine === "rust"
-      ? [makeRustPostPlugin()]
-      : [
-          alloykit({
-            dev: true,
-            onUnsupported: "fallback",
-            bridgeTestEffects: true,
-            runtimeSpecifier: runtimeEntry,
-            onDiagnostic: diagLog
-              ? (d) => {
-                  appendFileSync(diagLog, JSON.stringify(d) + "\n");
-                }
-              : undefined,
-          }),
-        ],
+  plugins: fuse ? [makeRustPostPlugin()] : [],
   test: {
     include: [".cache/upstream/effect/packages/effect/test/**/*.test.ts"],
     testTimeout: 15_000,

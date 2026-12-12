@@ -1,17 +1,10 @@
 /**
- * AlloyKit Oracle — Unified Correctness Pipeline Runner.
- *
- * Runs ALL AlloyKit differential oracle suites across compiler engines
- * (`rust`, `ts`, `ts-postbundle`, or `all`) without triggering Cargo/tsc builds.
+ * AlloyKit Oracle — Unified Correctness Pipeline Runner (native Rust `alloyc`).
  *
  * Usage:
- *   bun scripts/correctness-pipeline.ts                          # default: rust + ts
- *   bun scripts/correctness-pipeline.ts --engine=rust            # native Rust alloyc only
- *   bun scripts/correctness-pipeline.ts --engine=ts              # per-file TS only
- *   bun scripts/correctness-pipeline.ts --engine=ts-postbundle   # post-bundle TS alloyc only
- *   bun scripts/correctness-pipeline.ts --engine=all             # all 3 engines
+ *   bun scripts/correctness-pipeline.ts                          # all 15 local oracle suites
  *   bun scripts/correctness-pipeline.ts --suite=hono,schema,audit10
- *   bun scripts/correctness-pipeline.ts --with-upstream          # also run 619-test Hono@5.0.0 upstream suite
+ *   bun scripts/correctness-pipeline.ts --with-upstream          # also run Hono 619 + Effect 485 + External repos
  *   bun scripts/correctness-pipeline.ts --json                   # emit JSON scorecard
  */
 
@@ -20,14 +13,10 @@ import { resolve } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 
-type EngineMode = "rust" | "ts" | "ts-postbundle";
-
 interface SuiteDef {
   readonly id: string;
   readonly file: string;
   readonly timeoutMs: number;
-  /** Whether this suite runs for all engines or only specific ones. */
-  readonly engines?: ReadonlyArray<EngineMode>;
 }
 
 const ALL_SUITES: ReadonlyArray<SuiteDef> = [
@@ -50,7 +39,7 @@ const ALL_SUITES: ReadonlyArray<SuiteDef> = [
 
 interface SuiteRunResult {
   readonly suite: string;
-  readonly engine: EngineMode;
+  readonly engine: "rust";
   readonly ok: boolean;
   readonly pass: number;
   readonly fail: number;
@@ -70,16 +59,13 @@ function parseBunTestSummary(output: string): { pass: number; fail: number; skip
   };
 }
 
-function runBunSuite(suite: SuiteDef, engine: EngineMode): SuiteRunResult {
+function runBunSuite(suite: SuiteDef): SuiteRunResult {
   const t0 = performance.now();
   const proc = Bun.spawnSync(
     ["bun", "test", "--timeout", String(suite.timeoutMs), suite.file],
     {
       cwd: REPO_ROOT,
-      env: {
-        ...process.env,
-        ALLOYKIT_ORACLE_ENGINE: engine,
-      },
+      env: { ...process.env, ALLOYKIT_ORACLE_ENGINE: "rust" },
       stdout: "pipe",
       stderr: "pipe",
     },
@@ -101,7 +87,7 @@ function runBunSuite(suite: SuiteDef, engine: EngineMode): SuiteRunResult {
 
   return {
     suite: suite.id,
-    engine,
+    engine: "rust",
     ok,
     pass: counts.pass,
     fail: counts.fail,
@@ -111,16 +97,13 @@ function runBunSuite(suite: SuiteDef, engine: EngineMode): SuiteRunResult {
   };
 }
 
-function runHonoUpstream(engine: EngineMode): SuiteRunResult {
+function runHonoUpstream(): SuiteRunResult {
   const t0 = performance.now();
-  const proc = Bun.spawnSync(
-    ["bun", "scripts/hono-upstream-oracle.ts", `--engine=${engine}`],
-    {
-      cwd: REPO_ROOT,
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
+  const proc = Bun.spawnSync(["bun", "scripts/hono-upstream-oracle.ts"], {
+    cwd: REPO_ROOT,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const ms = Math.round(performance.now() - t0);
   const out =
     new TextDecoder().decode(proc.stdout) + "\n" + new TextDecoder().decode(proc.stderr);
@@ -133,7 +116,7 @@ function runHonoUpstream(engine: EngineMode): SuiteRunResult {
 
   return {
     suite: "hono-upstream-619",
-    engine,
+    engine: "rust",
     ok,
     pass,
     fail,
@@ -143,16 +126,13 @@ function runHonoUpstream(engine: EngineMode): SuiteRunResult {
   };
 }
 
-function runEffectUpstream(engine: EngineMode): SuiteRunResult {
+function runEffectUpstream(): SuiteRunResult {
   const t0 = performance.now();
-  const proc = Bun.spawnSync(
-    ["bun", "scripts/upstream-oracle.ts", `--engine=${engine}`],
-    {
-      cwd: REPO_ROOT,
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
+  const proc = Bun.spawnSync(["bun", "scripts/upstream-oracle.ts"], {
+    cwd: REPO_ROOT,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const ms = Math.round(performance.now() - t0);
   const out =
     new TextDecoder().decode(proc.stdout) + "\n" + new TextDecoder().decode(proc.stderr);
@@ -165,7 +145,7 @@ function runEffectUpstream(engine: EngineMode): SuiteRunResult {
 
   return {
     suite: "effect-upstream",
-    engine,
+    engine: "rust",
     ok,
     pass,
     fail,
@@ -175,16 +155,13 @@ function runEffectUpstream(engine: EngineMode): SuiteRunResult {
   };
 }
 
-function runExternalRepos(engine: EngineMode): SuiteRunResult {
+function runExternalRepos(): SuiteRunResult {
   const t0 = performance.now();
-  const proc = Bun.spawnSync(
-    ["bun", "scripts/external-oracle.ts", `--engine=${engine}`],
-    {
-      cwd: REPO_ROOT,
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
+  const proc = Bun.spawnSync(["bun", "scripts/external-oracle.ts"], {
+    cwd: REPO_ROOT,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const ms = Math.round(performance.now() - t0);
   const out =
     new TextDecoder().decode(proc.stdout) + "\n" + new TextDecoder().decode(proc.stderr);
@@ -195,7 +172,7 @@ function runExternalRepos(engine: EngineMode): SuiteRunResult {
 
   return {
     suite: "external-repos",
-    engine,
+    engine: "rust",
     ok,
     pass,
     fail,
@@ -205,8 +182,6 @@ function runExternalRepos(engine: EngineMode): SuiteRunResult {
   };
 }
 
-// Parse CLI flags
-let engines: EngineMode[] = ["rust", "ts"];
 let suiteFilter: Set<string> | null = null;
 let withUpstream = false;
 let jsonMode = false;
@@ -214,10 +189,8 @@ let jsonMode = false;
 for (const arg of process.argv.slice(2)) {
   if (arg.startsWith("--engine=")) {
     const val = arg.slice("--engine=".length).trim().toLowerCase();
-    if (val === "all") engines = ["rust", "ts", "ts-postbundle"];
-    else if (val === "rust" || val === "ts" || val === "ts-postbundle") engines = [val];
-    else {
-      console.error(`Unknown --engine=${val}. Expected rust | ts | ts-postbundle | all.`);
+    if (val !== "rust" && val !== "alloyc" && val !== "native") {
+      console.error(`Unknown --engine=${val}. Native Rust alloyc is the only supported engine.`);
       process.exit(2);
     }
   } else if (arg.startsWith("--suite=")) {
@@ -238,16 +211,13 @@ for (const arg of process.argv.slice(2)) {
   }
 }
 
-// Verify Rust binary / NAPI addon exists before running rust mode
-if (engines.includes("rust")) {
-  const hasNapi = existsSync(resolve(REPO_ROOT, "target/release/alloyc.node"));
-  const hasCli = existsSync(resolve(REPO_ROOT, "target/release/alloyc"));
-  if (!hasNapi && !hasCli) {
-    console.error(
-      "Missing native Rust alloyc binary/addon in target/release/. Build alloyc-cli/alloyc-napi first.",
-    );
-    process.exit(2);
-  }
+const hasNapi = existsSync(resolve(REPO_ROOT, "target/release/alloyc.node"));
+const hasCli = existsSync(resolve(REPO_ROOT, "target/release/alloyc"));
+if (!hasNapi && !hasCli) {
+  console.error(
+    "Missing native Rust alloyc binary/addon in target/release/. Build alloyc-cli/alloyc-napi first.",
+  );
+  process.exit(2);
 }
 
 const selectedSuites = ALL_SUITES.filter((s) => !suiteFilter || suiteFilter.has(s.id));
@@ -255,47 +225,45 @@ const results: SuiteRunResult[] = [];
 
 if (!jsonMode) {
   console.log(
-    `AlloyKit Oracle Correctness Pipeline — engines=[${engines.join(", ")}] suites=${selectedSuites.length}${withUpstream ? " + hono-upstream-619" : ""}\n`,
+    `AlloyKit Oracle Correctness Pipeline — engine=alloyc (native Rust) suites=${selectedSuites.length}${withUpstream ? " + upstream" : ""}\n`,
   );
 }
 
-for (const engine of engines) {
-  for (const suite of selectedSuites) {
-    if (suite.engines && !suite.engines.includes(engine)) continue;
-    const res = runBunSuite(suite, engine);
-    results.push(res);
-    if (!jsonMode) {
-      const status = res.ok ? "PASS" : "FAIL";
+for (const suite of selectedSuites) {
+  const res = runBunSuite(suite);
+  results.push(res);
+  if (!jsonMode) {
+    const status = res.ok ? "PASS" : "FAIL";
+    console.log(
+      `[${status}] rust          ${suite.id.padEnd(16)} pass=${String(res.pass).padStart(3)} fail=${String(res.fail).padStart(2)} skip=${String(res.skip).padStart(2)} (${res.ms}ms)`,
+    );
+    if (!res.ok && res.errorSnippet) {
       console.log(
-        `[${status}] ${engine.padEnd(13)} ${suite.id.padEnd(16)} pass=${String(res.pass).padStart(3)} fail=${String(res.fail).padStart(2)} skip=${String(res.skip).padStart(2)} (${res.ms}ms)`,
+        res.errorSnippet
+          .split("\n")
+          .map((l) => `       ${l}`)
+          .join("\n"),
       );
-      if (!res.ok && res.errorSnippet) {
+    }
+  }
+}
+
+if (withUpstream) {
+  for (const runFn of [runHonoUpstream, runEffectUpstream, runExternalRepos]) {
+    const up = runFn();
+    results.push(up);
+    if (!jsonMode) {
+      const status = up.ok ? "PASS" : "FAIL";
+      console.log(
+        `[${status}] rust          ${up.suite.padEnd(16)} pass=${String(up.pass).padStart(4)} fail=${String(up.fail).padStart(2)} skip= 0 (${up.ms}ms)`,
+      );
+      if (!up.ok && up.errorSnippet) {
         console.log(
-          res.errorSnippet
+          up.errorSnippet
             .split("\n")
             .map((l) => `       ${l}`)
             .join("\n"),
         );
-      }
-    }
-  }
-  if (withUpstream) {
-    for (const runFn of [runHonoUpstream, runEffectUpstream, runExternalRepos]) {
-      const up = runFn(engine);
-      results.push(up);
-      if (!jsonMode) {
-        const status = up.ok ? "PASS" : "FAIL";
-        console.log(
-          `[${status}] ${engine.padEnd(13)} ${up.suite.padEnd(16)} pass=${String(up.pass).padStart(4)} fail=${String(up.fail).padStart(2)} skip= 0 (${up.ms}ms)`,
-        );
-        if (!up.ok && up.errorSnippet) {
-          console.log(
-            up.errorSnippet
-              .split("\n")
-              .map((l) => `       ${l}`)
-              .join("\n"),
-          );
-        }
       }
     }
   }
@@ -311,8 +279,14 @@ if (jsonMode) {
     JSON.stringify(
       {
         ok: failedSuites.length === 0,
-        engines,
-        totals: { pass: totalPass, fail: totalFail, skip: totalSkip, suites: results.length, failedSuites: failedSuites.length },
+        engine: "rust",
+        totals: {
+          pass: totalPass,
+          fail: totalFail,
+          skip: totalSkip,
+          suites: results.length,
+          failedSuites: failedSuites.length,
+        },
         results,
       },
       null,

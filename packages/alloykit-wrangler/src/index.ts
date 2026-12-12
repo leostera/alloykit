@@ -12,16 +12,17 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import type { AlloyKitDiagnostic, AlloyKitTargetInput } from "@alloykit/core";
 import {
-  compileBundleAuto,
+  compileBundle,
   forwardNativeDiagnostics,
-  type CompileBundleAutoOptions,
+  type AlloyKitDiagnostic,
+  type AlloyKitTargetInput,
+  type CompileBundleOptions,
   type NativeDiagnostic,
 } from "@alloykit/alloyc";
 
 export interface OptimizeWranglerOptions
-  extends Omit<CompileBundleAutoOptions, "filePath" | "sourceMap" | "target"> {
+  extends Omit<CompileBundleOptions, "filePath" | "sourceMap" | "target"> {
   /** AIR target triple (defaults to `"cloudflare-workerd-v8"`). */
   readonly target?: AlloyKitTargetInput;
   /** Optimize all `.js`/`.mjs` files in the directory instead of only the primary entry file (default: false). */
@@ -32,8 +33,8 @@ export interface OptimizeWranglerOptions
 
 export interface OptimizedWranglerFile {
   readonly filePath: string;
-  readonly engine: "rust" | "ts";
-  readonly transport?: "napi" | "cli";
+  readonly engine: "rust";
+  readonly transport: "napi" | "cli";
   readonly inputBytes: number;
   readonly outputBytes: number;
   readonly totalMs: number;
@@ -96,19 +97,17 @@ export async function optimizeWranglerOutdir(
     const hasMap = existsSync(mapPath);
     const inputMap = hasMap ? await readFile(mapPath, "utf8") : undefined;
 
-    const compiled = await compileBundleAuto(inputCode, {
+    const compiled = await compileBundle(inputCode, {
       filePath: jsPath,
       ...(inputMap !== undefined ? { sourceMap: inputMap } : {}),
       target: options.target ?? "cloudflare-workerd-v8",
-      ...(options.engine !== undefined ? { engine: options.engine } : {}),
+      ...(options.binaryPath !== undefined ? { binaryPath: options.binaryPath } : {}),
       ...(options.nativeBinary !== undefined ? { nativeBinary: options.nativeBinary } : {}),
+      ...(options.addonPath !== undefined ? { addonPath: options.addonPath } : {}),
       ...(options.nativeAddon !== undefined ? { nativeAddon: options.nativeAddon } : {}),
       minify: options.minify ?? true,
       frameworks: options.frameworks ?? true,
       tsOptimize: options.tsOptimize ?? true,
-      ...(options.autoFreeBuffers !== undefined ? { autoFreeBuffers: options.autoFreeBuffers } : {}),
-      ...(options.autoFreeMinBytes !== undefined ? { autoFreeMinBytes: options.autoFreeMinBytes } : {}),
-      ...(options.esTarget !== undefined ? { esTarget: options.esTarget } : {}),
       ...(options.emitSourceMap !== undefined ? { emitSourceMap: options.emitSourceMap } : {}),
     });
 
@@ -121,11 +120,11 @@ export async function optimizeWranglerOutdir(
     results.push({
       filePath: jsPath,
       engine: compiled.engine,
-      ...(compiled.transport !== undefined ? { transport: compiled.transport } : {}),
+      transport: compiled.transport,
       inputBytes: Buffer.byteLength(inputCode, "utf8"),
       outputBytes: Buffer.byteLength(compiled.code, "utf8"),
       totalMs: Number((performance.now() - t0).toFixed(2)),
-      ...(compiled.nativeDiagnostics ? { diagnostics: compiled.nativeDiagnostics } : {}),
+      ...(compiled.diagnostics ? { diagnostics: compiled.diagnostics } : {}),
     });
   }
 
@@ -188,7 +187,7 @@ export async function wranglerDeployWithAlloyc(
     for (const f of optRes.files) {
       const pct = f.inputBytes > 0 ? (((f.outputBytes - f.inputBytes) / f.inputBytes) * 100).toFixed(1) : "0.0";
       process.stderr.write(
-        `alloykit-wrangler [${f.engine}${f.transport ? `/${f.transport}` : ""}] ${basename(f.filePath)}: ${(f.inputBytes / 1024).toFixed(2)} KB -> ${(f.outputBytes / 1024).toFixed(2)} KB (${pct}%) in ${f.totalMs} ms\n`,
+        `alloykit-wrangler [${f.engine}/${f.transport}] ${basename(f.filePath)}: ${(f.inputBytes / 1024).toFixed(2)} KB -> ${(f.outputBytes / 1024).toFixed(2)} KB (${pct}%) in ${f.totalMs} ms\n`,
       );
     }
 

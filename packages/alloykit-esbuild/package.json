@@ -1,7 +1,7 @@
 {
   "name": "@alloykit/esbuild",
   "version": "0.1.0",
-  "description": "Drop-in esbuild plugin for AlloyKit — keep the library, delete the runtime.",
+  "description": "Drop-in post-bundle esbuild plugin for AlloyKit powered by native Rust alloyc.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -17,15 +17,7 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@alloykit/alloyc": "workspace:*",
-    "@alloykit/core": "workspace:*",
-    "@alloykit/drizzle": "workspace:*",
-    "@alloykit/effect": "workspace:*",
-    "@alloykit/hono": "workspace:*",
-    "@alloykit/schema": "workspace:*",
-    "@alloykit/trpc": "workspace:*",
-    "@alloykit/ts": "workspace:*",
-    "@alloykit/xstate": "workspace:*"
+    "@alloykit/alloyc": "workspace:*"
   },
   "license": "MIT",
   "author": "Leandro Ostera <leandro@ostera.io>",
@@ -42,7 +34,7 @@
     "alloykit",
     "esbuild",
     "esbuild-plugin",
-    "typescript",
+    "alloyc",
     "compiler",
     "aot"
   ],

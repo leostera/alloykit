@@ -841,6 +841,9 @@ function __ak_inspect_arktype(s, seen, ctx) {
   const setReason = (r) => { if (ctx && !ctx.reason) ctx.reason = r; };
   const node = __ak_unwrap_ark_node(s);
   if (!node) { setReason("arktype_node"); return null; }
+  if (ctx && ctx.isArkV3 === undefined) {
+    ctx.isArkV3 = typeof node.tApply === "function" && typeof node.traverseApply !== "function";
+  }
   if (seen.has(node)) { setReason("arktype_recursive"); return null; }
   seen.add(node);
   try {
@@ -1044,7 +1047,7 @@ function __ak_inspect_arktype(s, seen, ctx) {
           let mode = "passthrough";
           let strict = false;
           if (undeclared === "reject") { mode = "strict"; strict = true; }
-          else if (undeclared === "delete") { mode = "ark_delete"; }
+          else if (undeclared === "delete") { mode = ctx && ctx.isArkV3 ? "ark_delete_v3" : "ark_delete"; }
           else if (undeclared && undeclared !== "ignore") { setReason("ark_undeclared"); return null; }
           const fields = [];
           for (const req of (st.required || [])) {
@@ -2157,6 +2160,7 @@ impl BundleAdapter for SchemaAdapter {
             }
             let mut esc = SchemaEscapeVisitor {
                 safe_vars: &safe_root_vars,
+                compile_decl_vars: &compile_decl_vars,
                 arktype_vars: &arktype_vars,
                 hono_wrapper_fns: &hono_wrapper_fns,
                 has_hono_validator: !hono_validator_fns.is_empty() && !has_openapi_spec_gen,
@@ -3139,6 +3143,7 @@ fn push_stmt_decl_names_filtered<'a, F: Fn(&str) -> bool>(
 
 struct SchemaEscapeVisitor<'a> {
     safe_vars: &'a FxHashSet<String>,
+    compile_decl_vars: &'a FxHashSet<String>,
     arktype_vars: &'a FxHashSet<String>,
     hono_wrapper_fns: &'a FxHashSet<String>,
     has_hono_validator: bool,
@@ -3357,6 +3362,24 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'a> {
                     }
                 }
         walk::walk_call_expression(self, call);
+    }
+
+    fn visit_export_named_declaration(
+        &mut self,
+        decl: &oxc_ast::ast::ExportNamedDeclaration<'a>,
+    ) {
+        // `export { idSchema }` does not escape when `idSchema` was explicitly declared via `z.compile(...)`
+        for spec in &decl.specifiers {
+            let local_name = spec.local.name();
+            if self.compile_decl_vars.contains(local_name.as_str()) {
+                continue;
+            }
+            if self.safe_vars.contains(local_name.as_str())
+                && !self.scope.is_shadowed(local_name.as_str())
+            {
+                self.escaped.insert(local_name.to_string());
+            }
+        }
     }
 
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {

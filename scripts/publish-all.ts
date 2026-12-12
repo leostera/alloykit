@@ -43,14 +43,6 @@ for (let i = 0; i < argv.length; i += 1) {
 
 const PACKAGES_IN_ORDER = [
   "alloykit-comptime",
-  "alloykit-core",
-  "alloykit-ts",
-  "alloykit-effect",
-  "alloykit-schema",
-  "alloykit-drizzle",
-  "alloykit-xstate",
-  "alloykit-trpc",
-  "alloykit-hono",
   "alloykit-alloyc",
   "alloykit-vite",
   "alloykit-esbuild",

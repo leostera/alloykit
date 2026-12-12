@@ -80,31 +80,19 @@ async function runDiff(
   const expected = await runFn(natMod);
 
   const minify = opts.minify ?? true;
-  for (const engine of enginesToRun()) {
-    const optPath = join(dir, `opt.${engine}.mjs`);
-    const compiled =
-      engine === "rust"
-        ? (
-            await compileBundleAuto(src, {
-              filePath: natPath,
-              target: "cloudflare-workerd-v8",
-              minify,
-              engine: "rust",
-            })
-          ).code
-        : (
-            await compileBundle(src, {
-              filePath: natPath,
-              target: "cloudflare-workerd-v8",
-              minify,
-            })
-          ).code;
+  const optPath = join(dir, "opt.rust.mjs");
+  const compiled = (
+    await compileBundle(src, {
+      filePath: natPath,
+      target: "cloudflare-workerd-v8",
+      minify,
+    })
+  ).code;
 
-    await writeFile(optPath, compiled, "utf8");
-    const optMod = await import(pathToFileURL(optPath).href + "?t=" + Math.random());
-    const actual = await runFn(optMod);
-    expect(actual).toEqual(expected);
-  }
+  await writeFile(optPath, compiled, "utf8");
+  const optMod = await import(pathToFileURL(optPath).href + "?t=" + Math.random());
+  const actual = await runFn(optMod);
+  expect(actual).toEqual(expected);
 }
 
 describe("Formal Audit #13 soundness regression suite (R13-1..R13-17 + 9 TS bugs)", () => {
@@ -338,7 +326,7 @@ describe("Formal Audit #13 soundness regression suite (R13-1..R13-17 + 9 TS bugs
       target: "es2022",
       outfile: cmpOut,
       nodePaths,
-      plugins: [alloykitEsbuild({ nodePaths })],
+      plugins: [alloykitEsbuild()],
     });
 
     const natMod = await import(pathToFileURL(natOut).href + "?t=" + Math.random());

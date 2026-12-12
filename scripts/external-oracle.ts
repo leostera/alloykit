@@ -33,7 +33,7 @@ const DEFAULT_TARGETS: ReadonlyArray<TargetSpec> = [
   { label: "effect-machine", dir: path.join(repoRoot, "tests/external/effect-machine"), extraArgs: [] },
 ];
 
-let oracleEngine = (process.env.ALLOYKIT_ORACLE_ENGINE ?? "ts").trim().toLowerCase();
+let oracleEngine = (process.env.ALLOYKIT_ORACLE_ENGINE ?? "rust").trim().toLowerCase();
 const rawArgs: string[] = [];
 for (const a of process.argv.slice(2)) {
   if (a.startsWith("--engine=")) {
@@ -123,7 +123,6 @@ function runTarget(spec: TargetSpec): SummaryRow {
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
-import { alloykit } from ${JSON.stringify(alloykitViteDist)};
 
 ${
   origConfig
@@ -133,60 +132,32 @@ const baseCfg = typeof origMod === "function" ? await origMod({ mode: "test", co
 }
 
 const enabled = process.env.ALLOYKIT_FUSE === "1";
-const engine = (process.env.ALLOYKIT_ORACLE_ENGINE ?? "ts").trim().toLowerCase();
 const statsFile = process.env.ALLOYKIT_STATS_FILE;
 
-const existingAliases = baseCfg.resolve?.alias;
-const runtimeAlias = {
-  find: /^@alloykit\\/effect\\/runtime$/,
-  replacement: ${JSON.stringify(alloykitRuntimeDist)},
-};
-let mergedAlias;
-if (Array.isArray(existingAliases)) {
-  mergedAlias = [...existingAliases, runtimeAlias];
-} else if (existingAliases && typeof existingAliases === "object") {
-  mergedAlias = { ...existingAliases, "@alloykit/effect/runtime": ${JSON.stringify(alloykitRuntimeDist)} };
-} else {
-  mergedAlias = [runtimeAlias];
-}
+const mergedAlias = baseCfg.resolve?.alias;
 
 const plugins = [...(baseCfg.plugins ?? [])];
 if (enabled) {
-  if (engine === "rust") {
-    const req = createRequire(import.meta.url);
-    const napi = req(${JSON.stringify(napiAddonPath)});
-    plugins.push({
-      name: "alloykit-oracle-rust-post",
-      enforce: "post",
-      transform(code, id) {
-        const cleanId = id.split("?")[0];
-        if (cleanId.includes("node_modules") || !/\\.(?:[cm]?ts|[cm]?js)$/.test(cleanId)) return null;
-        const res = napi.compileBundleSync(code, {
-          filePath: cleanId,
-          target: "cloudflare-workerd-v8",
-          minify: false,
-        });
-        if (statsFile && (res.stats.adapterSites > 0 || res.stats.constFoldSites > 0)) {
-          fs.appendFileSync(statsFile, JSON.stringify({ filePath: cleanId, kind: "compiled", site: "rust:alloyc" }) + "\\n");
-        }
-        if (res.code === code) return null;
-        return { code: res.code, map: null };
-      },
-    });
-  } else {
-    plugins.push(
-      alloykit({
-        dev: true,
-        onUnsupported: "fallback",
-        bridgeTestEffects: true,
-        onDiagnostic(d) {
-          if (statsFile) {
-            fs.appendFileSync(statsFile, JSON.stringify(d) + "\\n");
-          }
-        },
-      }),
-    );
-  }
+  const req = createRequire(import.meta.url);
+  const napi = req(${JSON.stringify(napiAddonPath)});
+  plugins.push({
+    name: "alloykit-oracle-rust-post",
+    enforce: "post",
+    transform(code, id) {
+      const cleanId = id.split("?")[0];
+      if (cleanId.includes("node_modules") || !/\\.(?:[cm]?ts|[cm]?js)$/.test(cleanId)) return null;
+      const res = napi.compileBundleSync(code, {
+        filePath: cleanId,
+        target: "cloudflare-workerd-v8",
+        minify: false,
+      });
+      if (statsFile && (res.stats.adapterSites > 0 || res.stats.constFoldSites > 0)) {
+        fs.appendFileSync(statsFile, JSON.stringify({ filePath: cleanId, kind: "compiled", site: "rust:alloyc" }) + "\\n");
+      }
+      if (res.code === code) return null;
+      return { code: res.code, map: null };
+    },
+  });
 }
 
 export default {

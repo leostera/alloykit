@@ -39,13 +39,13 @@ impl<'a> ScopeStack<'a> {
     #[inline]
     pub fn pop_to(&mut self, mark: usize) {
         while self.undo.len() > mark {
-            if let Some(name) = self.undo.pop() {
-                if let Some(c) = self.counts.get_mut(name) {
-                    if *c <= 1 {
-                        self.counts.remove(name);
-                    } else {
-                        *c -= 1;
-                    }
+            if let Some(name) = self.undo.pop()
+                && let Some(c) = self.counts.get_mut(name)
+            {
+                if *c <= 1 {
+                    self.counts.remove(name);
+                } else {
+                    *c -= 1;
                 }
             }
         }

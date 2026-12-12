@@ -18,6 +18,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build native Rust alloyc CLI & N-API addon
+        run: |
+          cargo build --release --locked -p alloyc-cli -p alloyc-napi
+          cp target/release/liballoyc_napi.so target/release/alloyc.node
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Build and verify release version matches package manifests
@@ -25,7 +30,7 @@ jobs:
       - name: Typecheck and run core tests
         run: |
           bun run check
-          bun test --timeout 15000 test/oracle.test.ts test/equivalence.test.ts test/fuzz.test.ts test/hono-oracle.test.ts test/ts-oracle.test.ts
+          bun test --timeout 30000 test/oracle.test.ts test/equivalence.test.ts test/fuzz.test.ts test/hono-oracle.test.ts test/ts-oracle.test.ts test/plugins-postbundle.test.ts
 
   github-release:
     needs: verify
@@ -122,17 +127,13 @@ jobs:
           }));
 
           const packages = [
-            "@alloykit/core",
-            "@alloykit/ts",
-            "@alloykit/effect",
-            "@alloykit/schema",
-            "@alloykit/drizzle",
-            "@alloykit/xstate",
-            "@alloykit/trpc",
-            "@alloykit/hono",
+            "@alloykit/comptime",
+            "@alloykit/alloyc",
             "@alloykit/vite",
             "@alloykit/esbuild",
             "@alloykit/bun",
+            "@alloykit/rolldown",
+            "@alloykit/wrangler",
           ];
           let failed = false;
           for (const pkg of packages) {

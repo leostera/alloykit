@@ -17,11 +17,9 @@ import { spawn, type ChildProcess } from "node:child_process";
 import * as net from "node:net";
 import * as esbuild from "esbuild";
 import { alloykitEsbuild } from "@alloykit/esbuild";
-import { xstateAdapter } from "../packages/alloykit-xstate/src/index.js";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const XSTATE_NODE_MODULES = resolve(REPO_ROOT, ".cache/upstream/xstate/node_modules");
-const XSTATE_RUNTIME = resolve(REPO_ROOT, "packages/alloykit-xstate/src/runtime.ts");
 const WORKERD_BIN =
   "/opt/homebrew/Cellar/wrangler/4.148.0/libexec/lib/node_modules/wrangler/node_modules/@cloudflare/workerd-darwin-arm64/bin/workerd";
 
@@ -378,16 +376,8 @@ async function main() {
       platform: "neutral",
       mainFields: ["module", "main"],
       nodePaths,
-      alias: {
-        "@alloykit/xstate/runtime": XSTATE_RUNTIME,
-      },
       write: false,
-      plugins: [
-        alloykitEsbuild({
-          onUnsupported: "error",
-          adapters: [xstateAdapter()],
-        }),
-      ],
+      plugins: [alloykitEsbuild({ target: "cloudflare-workerd-v8" })],
     }),
   ]);
   rmSync(dir, { recursive: true, force: true });

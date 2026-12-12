@@ -86,31 +86,19 @@ async function runDiff(
   const expected = await runFn(natMod);
 
   const minify = opts.minify ?? true;
-  for (const engine of enginesToRun()) {
-    const optPath = join(dir, `opt.${engine}.mjs`);
-    const compiled =
-      engine === "rust"
-        ? (
-            await compileBundleAuto(src, {
-              filePath: natPath,
-              target: "cloudflare-workerd-v8",
-              minify,
-              engine: "rust",
-            })
-          ).code
-        : (
-            await compileBundle(src, {
-              filePath: natPath,
-              target: "cloudflare-workerd-v8",
-              minify,
-            })
-          ).code;
+  const optPath = join(dir, "opt.rust.mjs");
+  const compiled = (
+    await compileBundle(src, {
+      filePath: natPath,
+      target: "cloudflare-workerd-v8",
+      minify,
+    })
+  ).code;
 
-    await writeFile(optPath, compiled, "utf8");
-    const optMod = await import(pathToFileURL(optPath).href + "?t=" + Math.random());
-    const actual = await runFn(optMod);
-    expect(actual).toEqual(expected);
-  }
+  await writeFile(optPath, compiled, "utf8");
+  const optMod = await import(pathToFileURL(optPath).href + "?t=" + Math.random());
+  const actual = await runFn(optMod);
+  expect(actual).toEqual(expected);
 }
 
 describe("Formal Audit #12 soundness regression suite (R12-1..R12-21)", () => {
@@ -518,27 +506,15 @@ export function run(x) {
     // Bug #1 (5095115b): dynamic import("cloudflare:sockets") MUST keep a quoted StringLiteral
     // (NOT TemplateLiteral `cloudflare:sockets`, which breaks Miniflare ERR_MODULE_DYNAMIC_SPEC!).
     const importSrc = `export async function load() { return await import("cloudflare:sockets"); }\n`;
-    for (const engine of enginesToRun()) {
-      const compiled =
-        engine === "rust"
-          ? (
-              await compileBundleAuto(importSrc, {
-                filePath: "dyn-import.mjs",
-                target: "cloudflare-workerd-v8",
-                minify: true,
-                engine: "rust",
-              })
-            ).code
-          : (
-              await compileBundle(importSrc, {
-                filePath: "dyn-import.mjs",
-                target: "cloudflare-workerd-v8",
-                minify: true,
-              })
-            ).code;
-      expect(compiled).not.toContain("import(`cloudflare:sockets`)");
-      expect(compiled).toMatch(/import\(\s*["']cloudflare:sockets["']\s*\)/);
-    }
+    const compiled = (
+      await compileBundle(importSrc, {
+        filePath: "dyn-import.mjs",
+        target: "cloudflare-workerd-v8",
+        minify: true,
+      })
+    ).code;
+    expect(compiled).not.toContain("import(`cloudflare:sockets`)");
+    expect(compiled).toMatch(/import\(\s*["']cloudflare:sockets["']\s*\)/);
 
     // Bug #2 (5095115b): Hono middleware factory calls `app.post("/items", makeMw("a"), makeMw("b"), handler)`
     // MUST evaluate ONCE at app registration, NEVER re-invoked on every request!

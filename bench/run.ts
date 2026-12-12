@@ -17,7 +17,6 @@ import * as esbuild from "esbuild";
 import { alloykitEsbuild } from "@alloykit/esbuild";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
-const RUNTIME_ENTRY = resolve(REPO_ROOT, "packages/alloykit-effect/src/runtime.ts");
 
 const WORKER_APP_SRC = `
 import { Effect, Layer, Context, Data, Match, Schema } from "effect";
@@ -130,7 +129,7 @@ try {
   await esbuild.build({
     ...common,
     outfile: compiledOut,
-    plugins: [alloykitEsbuild({ onUnsupported: "error", runtimeSpecifier: RUNTIME_ENTRY })],
+    plugins: [alloykitEsbuild()],
   });
 
   const [nativeBuf, compiledBuf] = await Promise.all([

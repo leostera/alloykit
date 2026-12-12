@@ -17,8 +17,7 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@alloykit/alloyc": "workspace:*",
-    "@alloykit/core": "workspace:*"
+    "@alloykit/alloyc": "workspace:*"
   },
   "license": "MIT",
   "author": "Leandro Ostera <leandro@ostera.io>",

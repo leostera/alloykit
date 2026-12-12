@@ -1,23 +1,20 @@
 /**
- * Upstream Hono@5.0.0 differential oracle (619 tests across 19 upstream suites).
+ * Upstream Hono@5.0.0 differential oracle (619 tests across 19 upstream suites)
+ * powered by native Rust post-bundle `alloyc`.
  *
  * Usage:
- *   bun scripts/hono-upstream-oracle.ts                        # default: per-file TS (@alloykit/hono)
- *   bun scripts/hono-upstream-oracle.ts --engine=rust          # post-bundle native Rust `alloyc`
- *   bun scripts/hono-upstream-oracle.ts --engine=ts-postbundle # post-bundle TS `@alloykit/alloyc`
- *   bun scripts/hono-upstream-oracle.ts --engine=rust src/hono.test.ts
+ *   bun scripts/hono-upstream-oracle.ts
+ *   bun scripts/hono-upstream-oracle.ts src/hono.test.ts
  */
 
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import * as esbuild from "esbuild";
-import { compileBundle, compileBundleAuto } from "@alloykit/alloyc";
+import { compileBundle } from "@alloykit/alloyc";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const HONO_ROOT = resolve(REPO_ROOT, ".cache/upstream/hono");
-const HONO_RUNTIME = resolve(REPO_ROOT, "packages/alloykit-hono/src/runtime.ts");
-const HONO_COMPILER = resolve(REPO_ROOT, "packages/alloykit-hono/dist/index.js");
 
 const DEFAULT_SUITES = [
   "src/hono.test.ts",
@@ -40,8 +37,6 @@ const DEFAULT_SUITES = [
   "src/middleware/timeout/index.test.ts",
   "src/middleware/trailing-slash/index.test.ts",
 ];
-
-type HonoOracleEngine = "ts" | "rust" | "ts-postbundle";
 
 interface VitestReport {
   testResults: Array<{
@@ -75,37 +70,16 @@ function parseReport(report: VitestReport, stripPrefix: string) {
   return { passed, total, results };
 }
 
-function runPerFileSuite(suites: string[], fused: boolean) {
-  const dir = mkdtempSync(join(tmpdir(), `ak-hono-up-${fused ? "fused" : "base"}-`));
+function runBaselineSuite(suites: string[]) {
+  const dir = mkdtempSync(join(tmpdir(), "ak-hono-up-base-"));
   const outPath = join(dir, "report.json");
-  const diagPath = join(dir, "diag.jsonl");
-  const cfgPath = join(REPO_ROOT, `.cache/vitest-hono-${fused ? "fused" : "base"}.mjs`);
+  const cfgPath = join(REPO_ROOT, ".cache/vitest-hono-base.mjs");
 
   const cfgLines = [
-    `import { appendFileSync } from "node:fs";`,
     `import { defineConfig } from "vitest/config";`,
-    `import { transformHonoSource } from ${JSON.stringify(HONO_COMPILER)};`,
-    `const diagPath = ${JSON.stringify(diagPath)};`,
     `export default defineConfig({`,
     `  cacheDir: ${JSON.stringify(join(dir, "vite-cache"))},`,
-    `  resolve: { alias: { "@alloykit/hono/runtime": ${JSON.stringify(HONO_RUNTIME)} } },`,
-    fused
-      ? `  plugins: [{
-    name: "alloykit-hono-oracle",
-    enforce: "pre",
-    transform(code, id) {
-      const cleanId = id.split("?")[0];
-      if (!cleanId.endsWith(".test.ts")) return null;
-      const res = transformHonoSource(code, cleanId, {
-        isHonoModule: (spec) => spec === "./hono" || spec.endsWith("/hono"),
-        onUnsupported: "fallback",
-        onDiagnostic: (d) => appendFileSync(diagPath, JSON.stringify(d) + String.fromCharCode(10)),
-      });
-      if (!res) return null;
-      return { code: res.code, map: null };
-    },
-  }],`
-      : `  plugins: [],`,
+    `  plugins: [],`,
     `  test: {`,
     `    globals: true,`,
     `    root: ${JSON.stringify(HONO_ROOT)},`,
@@ -129,22 +103,14 @@ function runPerFileSuite(suites: string[], fused: boolean) {
     console.error("Vitest failed:", new TextDecoder().decode(proc.stderr).slice(0, 1200));
   }
 
-  let compiledApps = 0;
-  try {
-    const lines = readFileSync(diagPath, "utf8").trim().split("\n").filter(Boolean);
-    compiledApps = lines.length;
-  } catch {
-    // no diag file on baseline
-  }
-
   rmSync(dir, { recursive: true, force: true });
-  return { ...parseReport(report, HONO_ROOT), compiledApps };
+  return { ...parseReport(report, HONO_ROOT), compiledApps: 0 };
 }
 
-async function runPostBundleSuite(suites: string[], engine: "rust" | "ts-postbundle") {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), `ak-hono-up-${engine}-`)));
+async function runPostBundleSuite(suites: string[]) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "ak-hono-up-rust-")));
   const outPath = join(dir, "report.json");
-  const cfgPath = join(REPO_ROOT, `.cache/vitest-hono-${engine}.mjs`);
+  const cfgPath = join(REPO_ROOT, ".cache/vitest-hono-rust.mjs");
   const compiledFiles: string[] = [];
   let compiledApps = 0;
 
@@ -172,27 +138,14 @@ async function runPostBundleSuite(suites: string[], engine: "rust" | "ts-postbun
       const bundledCode = readFileSync(bundledPath, "utf8");
       const bundledMap = readFileSync(`${bundledPath}.map`, "utf8");
 
-      if (engine === "rust") {
-        const res = await compileBundleAuto(bundledCode, {
-          filePath: bundledPath,
-          sourceMap: bundledMap,
-          target: "cloudflare-workerd-v8",
-          minify: false,
-          engine: "rust",
-        });
-        compiledApps += res.nativeStats?.adapter_sites ?? 0;
-        writeFileSync(compiledPath, res.code, "utf8");
-      } else {
-        const res = await compileBundle(bundledCode, {
-          filePath: bundledPath,
-          sourceMap: bundledMap,
-          target: "cloudflare-workerd-v8",
-          minify: false,
-        });
-        compiledApps += res.stats.honoAppsCompiled;
-        writeFileSync(compiledPath, res.code, "utf8");
-      }
-
+      const res = await compileBundle(bundledCode, {
+        filePath: bundledPath,
+        sourceMap: bundledMap,
+        target: "cloudflare-workerd-v8",
+        minify: false,
+      });
+      compiledApps += res.stats.adapter_sites;
+      writeFileSync(compiledPath, res.code, "utf8");
       compiledFiles.push(relCompiled);
     }
 
@@ -230,33 +183,14 @@ async function runPostBundleSuite(suites: string[], engine: "rust" | "ts-postbun
   }
 }
 
-// Parse CLI flags
-let engine: HonoOracleEngine = "ts";
-const positional: string[] = [];
-for (const arg of process.argv.slice(2)) {
-  if (arg.startsWith("--engine=")) {
-    const val = arg.slice("--engine=".length).trim().toLowerCase();
-    if (val === "rust" || val === "ts" || val === "ts-postbundle") {
-      engine = val;
-    } else {
-      console.error(`Unknown --engine=${val}. Expected ts | rust | ts-postbundle.`);
-      process.exit(2);
-    }
-  } else {
-    positional.push(arg);
-  }
-}
-
+const positional = process.argv.slice(2).filter((a) => !a.startsWith("--engine="));
 const suites = positional.length > 0 ? positional : DEFAULT_SUITES;
 console.log(
-  `Running ${suites.length} upstream Hono@5.0.0 test file(s): baseline vs engine=${engine}...`,
+  `Running ${suites.length} upstream Hono@5.0.0 test file(s): baseline vs native Rust alloyc...`,
 );
 
-const base = runPerFileSuite(suites, false);
-const fused =
-  engine === "ts"
-    ? runPerFileSuite(suites, true)
-    : await runPostBundleSuite(suites, engine);
+const base = runBaselineSuite(suites);
+const fused = await runPostBundleSuite(suites);
 
 const regressions: Array<{ key: string; msg: string }> = [];
 for (const [k, bv] of base.results) {
@@ -268,7 +202,7 @@ for (const [k, bv] of base.results) {
   }
 }
 
-console.log(`\nEngine   : ${engine}`);
+console.log(`\nEngine   : rust`);
 console.log(`Baseline : ${base.passed}/${base.total} passed`);
 console.log(`Compiled : ${fused.passed}/${fused.total} passed`);
 console.log(`Regress  : ${regressions.length}`);

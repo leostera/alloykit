@@ -16,7 +16,7 @@ import * as esbuild from "esbuild";
 import { alloykitEsbuild } from "@alloykit/esbuild";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
-const TS_PKG_ENTRY = resolve(REPO_ROOT, "packages/alloykit-ts/src/index.ts");
+const TS_PKG_ENTRY = resolve(REPO_ROOT, "packages/alloykit-comptime/src/index.ts");
 const WORKERD_BIN =
   process.env.WORKERD_BIN ??
   "/opt/homebrew/Cellar/wrangler/4.148.0/libexec/lib/node_modules/wrangler/node_modules/@cloudflare/workerd-darwin-arm64/bin/workerd";

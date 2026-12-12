@@ -9,26 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  build-and-test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-      - name: Build packages (tsc -b)
-        run: bun run build
-      - name: Typecheck
-        run: bun run check
-      - name: Run local oracle tests (effect, hono, ts, equivalence)
-        run: bun test --timeout 15000 test/oracle.test.ts test/equivalence.test.ts test/fuzz.test.ts test/hono-oracle.test.ts test/ts-oracle.test.ts
-      - name: Dry-run package publish tarballs
-        run: bun run publish:all --dry-run
-
-  rust-alloyc:
+  rust-and-oracle:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -47,8 +28,11 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun run build
-      - name: Verify all 5 post-bundle plugins (Vite, esbuild, Bun, Rolldown, Wrangler) with native Rust NAPI
-        run: bun test --timeout 30000 test/plugins-postbundle.test.ts
+          bun run check
+      - name: Run AlloyKit oracle suite & all 5 post-bundle plugins
+        run: bun test --timeout 30000 test/oracle.test.ts test/equivalence.test.ts test/fuzz.test.ts test/hono-oracle.test.ts test/ts-oracle.test.ts test/plugins-postbundle.test.ts test/alloyc-oracle.test.ts test/audit10-soundness.test.ts test/audit11-soundness.test.ts test/audit12-soundness.test.ts test/audit13-soundness.test.ts
+      - name: Dry-run package publish tarballs
+        run: bun run publish:all --dry-run
 
   lean-proofs:
     runs-on: ubuntu-latest

@@ -16,11 +16,9 @@ import { gzipSync } from "node:zlib";
 import { spawn, type ChildProcess } from "node:child_process";
 import * as net from "node:net";
 import * as esbuild from "esbuild";
-import { runAlloyKitAdapters } from "../packages/alloykit-core/src/index.ts";
-import { trpcAdapter } from "../packages/alloykit-trpc/src/index.ts";
+import { alloykitEsbuild } from "@alloykit/esbuild";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
-const TRPC_RUNTIME = resolve(REPO_ROOT, "packages/alloykit-trpc/src/runtime.ts");
 const UPSTREAM_NODE_MODULES = resolve(REPO_ROOT, ".cache/upstream/trpc/node_modules");
 const ROOT_NODE_MODULES = resolve(REPO_ROOT, "node_modules");
 const WORKERD_BIN =
@@ -321,22 +319,6 @@ async function main() {
   const entry = join(dir, "worker.ts");
   writeFileSync(entry, TRPC_WORKER_SRC);
 
-  const adapters = [trpcAdapter({ runtimeModule: "@alloykit/trpc/runtime" })];
-  const trpcPlugin: esbuild.Plugin = {
-    name: "alloykit-trpc-bench",
-    setup(build) {
-      build.onLoad({ filter: /\.(ts|tsx|mts|js|mjs)$/ }, async (args) => {
-        if (args.path.includes("node_modules") || args.path === TRPC_RUNTIME) return null;
-        const src = readFileSync(args.path, "utf8");
-        const transformed = await runAlloyKitAdapters(src, args.path, adapters, {
-          onUnsupported: "error",
-        });
-        if (transformed === null) return null;
-        return { contents: transformed, loader: args.path.endsWith(".ts") ? "ts" : "js" };
-      });
-    },
-  };
-
   const common: esbuild.BuildOptions = {
     entryPoints: [entry],
     bundle: true,
@@ -352,8 +334,7 @@ async function main() {
     esbuild.build(common),
     esbuild.build({
       ...common,
-      alias: { "@alloykit/trpc/runtime": TRPC_RUNTIME },
-      plugins: [trpcPlugin],
+      plugins: [alloykitEsbuild({ target: "cloudflare-workerd-v8" })],
     }),
   ]);
   rmSync(dir, { recursive: true, force: true });

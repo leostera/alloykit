@@ -30,7 +30,7 @@ const defaultSuites = [
   "Match.test.ts",
 ];
 
-let engine = (process.env.ALLOYKIT_ORACLE_ENGINE ?? "ts").trim().toLowerCase();
+let engine = (process.env.ALLOYKIT_ORACLE_ENGINE ?? "rust").trim().toLowerCase();
 const positional: string[] = [];
 for (const arg of process.argv.slice(2)) {
   if (arg.startsWith("--engine=")) {

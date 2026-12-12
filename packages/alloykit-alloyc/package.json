@@ -1,7 +1,7 @@
 {
   "name": "@alloykit/alloyc",
   "version": "0.1.0",
-  "description": "Standalone post-bundle optimizing compiler CLI & library for AlloyKit — optimize already-bundled JS with zero node_modules.",
+  "description": "Native Rust post-bundle optimizing compiler CLI & N-API library for AlloyKit — keep the library, delete the runtime.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -25,16 +25,7 @@
     "README.md",
     "LICENSE"
   ],
-  "dependencies": {
-    "@alloykit/core": "workspace:*",
-    "@alloykit/hono": "workspace:*",
-    "@alloykit/schema": "workspace:*",
-    "@alloykit/trpc": "workspace:*",
-    "@alloykit/ts": "workspace:*",
-    "@alloykit/xstate": "workspace:*",
-    "esbuild": ">=0.20.0 <1.0.0",
-    "typescript": "^5.5.0"
-  },
+  "dependencies": {},
   "license": "MIT",
   "author": "Leandro Ostera <leandro@ostera.io>",
   "homepage": "https://alloykit.leostera.dev",
@@ -53,7 +44,8 @@
     "optimizer",
     "post-bundle",
     "cloudflare-workers",
-    "aot"
+    "aot",
+    "rust"
   ],
   "sideEffects": false,
   "engines": {

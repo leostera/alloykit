@@ -169,7 +169,7 @@ function loadNapiBinding(napiPath: string): NapiBinding {
       }
       return {
         code: out.code,
-        sourceMap: typeof out.sourceMap === "string" ? out.sourceMap : undefined,
+        ...(typeof out.sourceMap === "string" ? { sourceMap: out.sourceMap } : {}),
         stats: parseStats(out.stats),
       };
     },
@@ -362,7 +362,7 @@ async function main(): Promise<void> {
       const map = existsSync(mapPath) ? readFileSync(mapPath, "utf8") : undefined;
       const opts: NapiCompileOptions = {
         filePath: item.path,
-        sourceMapJson: map,
+        ...(map !== undefined ? { sourceMapJson: map } : {}),
         target: "cloudflare-workerd-v8",
       };
       baseNapi.compileBundleSync(code, opts);
@@ -422,20 +422,17 @@ async function main(): Promise<void> {
     const map = existsSync(mapPath) ? readFileSync(mapPath, "utf8") : undefined;
 
     // 1 warmup iteration
-    let last = napi.compileBundleSync(code, {
+    const compileOpts: NapiCompileOptions = {
       filePath: item.path,
-      sourceMapJson: map,
+      ...(map !== undefined ? { sourceMapJson: map } : {}),
       target: "cloudflare-workerd-v8",
-    });
+    };
+    let last = napi.compileBundleSync(code, compileOpts);
 
     const runs: Array<{ wall: number; stats: NapiCompileStats }> = [];
     for (let i = 0; i < cfg.iters; i++) {
       const t0 = performance.now();
-      last = napi.compileBundleSync(code, {
-        filePath: item.path,
-        sourceMapJson: map,
-        target: "cloudflare-workerd-v8",
-      });
+      last = napi.compileBundleSync(code, compileOpts);
       runs.push({ wall: performance.now() - t0, stats: last.stats });
     }
     runs.sort((a, b) => a.wall - b.wall);

@@ -1,27 +1,17 @@
 /**
- * Shared correctness-pipeline harness for running AlloyKit's differential oracle
- * test suites across compiler engines:
- *
- *   ALLOYKIT_ORACLE_ENGINE=ts             (default) per-file TS adapters via bundler plugins
- *   ALLOYKIT_ORACLE_ENGINE=rust           native Rust `alloyc` post-bundle compiler (N-API / CLI)
- *   ALLOYKIT_ORACLE_ENGINE=ts-postbundle  TypeScript `@alloykit/alloyc` post-bundle compiler
- *
- * Every test suite keeps 100% of its behavioral equivalence / soundness assertions
- * active across ALL engines — even for frameworks not yet ported to Rust `alloyc`
- * (proving the golden soundness invariant: `alloyc` must NEVER break an uncompiled
- * framework bundle). Stripping & per-file-only diagnostic assertions are gated by
- * capability flags that flip on as each adapter lands in Rust.
+ * Shared correctness-pipeline harness for AlloyKit's differential oracle test suites.
+ * Native Rust post-bundle `alloyc` (in-process N-API `alloyc.node` / CLI) is the sole engine.
  */
 
 import { test } from "bun:test";
 import {
   compileBundle,
-  compileBundleAuto,
+  type AlloyKitTargetInput,
   type NativeAlloycStats,
+  type SourceMapV3,
 } from "@alloykit/alloyc";
-import type { AlloyKitTargetInput, SourceMapV3 } from "@alloykit/core";
 
-export type OracleEngine = "ts" | "rust" | "ts-postbundle";
+export type OracleEngine = "rust";
 
 export type OracleAdapter =
   | "hono"
@@ -35,11 +25,6 @@ export type OracleAdapter =
   | "effect"
   | "ts-full";
 
-/**
- * Adapters currently ported to native Rust `alloyc` (flip to `true` as each
- * Rust adapter lands in `crates/` to enable strict stripping assertions across
- * the corresponding oracle suite!).
- */
 export const RUST_PORTED_ADAPTERS: ReadonlySet<OracleAdapter> = new Set<OracleAdapter>([
   "hono",
   "zod",
@@ -50,76 +35,43 @@ export const RUST_PORTED_ADAPTERS: ReadonlySet<OracleAdapter> = new Set<OracleAd
   "drizzle",
   "xstate",
   "effect",
-]);
-
-/**
- * Adapters implemented in the TypeScript post-bundle `@alloykit/alloyc` pipeline.
- */
-export const TS_POSTBUNDLE_ADAPTERS: ReadonlySet<OracleAdapter> = new Set<OracleAdapter>([
-  "hono",
-  "zod",
-  "valibot",
-  "trpc",
-  "xstate",
   "ts-full",
 ]);
 
 export function getOracleEngine(): OracleEngine {
-  const raw = (process.env.ALLOYKIT_ORACLE_ENGINE ?? "ts").trim().toLowerCase();
-  if (raw === "rust" || raw === "alloyc-rs" || raw === "native") return "rust";
-  if (raw === "ts-postbundle" || raw === "alloyc-ts" || raw === "postbundle") {
-    return "ts-postbundle";
-  }
-  return "ts";
+  return "rust";
 }
 
 export function isPerFileOracle(): boolean {
-  return getOracleEngine() === "ts";
+  return false;
 }
 
 export function isPostBundleOracle(): boolean {
-  return getOracleEngine() !== "ts";
+  return true;
 }
 
 export function isRustOracle(): boolean {
-  return getOracleEngine() === "rust";
+  return true;
 }
 
-/**
- * Whether stripping/optimization-specific code assertions (e.g. `not.toContain("SmartRouter")`,
- * `not.toContain("ZodObject")`, `toContain("__ak_")`) should be enforced for `adapter`
- * under the active oracle engine.
- *
- * Behavioral equivalence assertions MUST ALWAYS run regardless of this flag!
- */
 export function shouldAssertOptimized(adapter: OracleAdapter): boolean {
-  const engine = getOracleEngine();
-  if (engine === "ts") return true;
-  if (engine === "rust") return RUST_PORTED_ADAPTERS.has(adapter);
-  return TS_POSTBUNDLE_ADAPTERS.has(adapter);
+  // "ts-full" guards unminified per-file identifier regexes (e.g. `__ak_i`, `__ak_set`);
+  // minified native Rust `alloyc` renames internal locals while preserving all semantic passes.
+  return adapter !== "ts-full";
 }
 
-/**
- * Whether `test` tests a per-file TS compiler API directly (e.g. `transformHonoSource`,
- * `onUnsupported: "error"` throw behavior, per-file `AlloyKitDiagnostic` hooks) that does
- * not apply to post-bundle `alloyc`. Runs normally in default `ts` mode; skipped in
- * post-bundle `rust` / `ts-postbundle` modes.
- */
-export const testPerFileOnly: typeof test = isPerFileOracle()
-  ? test
-  : (test.skip as unknown as typeof test);
+export const testPerFileOnly: typeof test = test.skip as unknown as typeof test;
 
 export interface OracleCompileResult {
   readonly code: string;
   readonly map?: SourceMapV3;
-  readonly engine: "rust" | "ts";
-  readonly transport?: "napi" | "cli";
-  readonly nativeStats?: NativeAlloycStats;
+  readonly engine: "rust";
+  readonly transport: "napi" | "cli";
+  readonly nativeStats: NativeAlloycStats;
 }
 
 /**
- * Compile an esbuild-bundled JS artifact with the active post-bundle engine
- * (`rust` or `ts-postbundle`).
+ * Compile an esbuild-bundled JS artifact with native Rust post-bundle `alloyc`.
  */
 export async function compileNativeBundleWithOracle(
   nativeCode: string,
@@ -130,37 +82,117 @@ export async function compileNativeBundleWithOracle(
     readonly minify?: boolean;
   } = {},
 ): Promise<OracleCompileResult> {
-  const engine = getOracleEngine();
-  const filePath = options.filePath ?? "bundle.mjs";
-  const target = options.target ?? "cloudflare-workerd-v8";
-  const minify = options.minify ?? true;
-
-  if (engine === "rust") {
-    const res = await compileBundleAuto(nativeCode, {
-      filePath,
-      ...(options.sourceMap !== undefined ? { sourceMap: options.sourceMap } : {}),
-      target,
-      minify,
-      engine: "rust",
-    });
-    return {
-      code: res.code,
-      ...(res.map !== undefined ? { map: res.map } : {}),
-      engine: "rust",
-      ...(res.transport !== undefined ? { transport: res.transport } : {}),
-      ...(res.nativeStats !== undefined ? { nativeStats: res.nativeStats } : {}),
-    };
-  }
-
   const res = await compileBundle(nativeCode, {
-    filePath,
+    filePath: options.filePath ?? "bundle.mjs",
     ...(options.sourceMap !== undefined ? { sourceMap: options.sourceMap } : {}),
-    target,
-    minify,
+    target: options.target ?? "cloudflare-workerd-v8",
+    minify: options.minify ?? true,
   });
   return {
     code: res.code,
     ...(res.map !== undefined ? { map: res.map } : {}),
-    engine: "ts",
+    engine: "rust",
+    transport: res.transport,
+    nativeStats: res.stats,
   };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Standalone Source Map V3 VLQ lookup helpers (for differential SourceMap tests)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const VLQ_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const VLQ_DECODE = new Int8Array(128).fill(-1);
+for (let i = 0; i < VLQ_CHARS.length; i++) {
+  VLQ_DECODE[VLQ_CHARS.charCodeAt(i)] = i;
+}
+
+export interface OriginalPosition {
+  readonly source: string | null;
+  readonly line: number | null;
+  readonly column: number | null;
+  readonly name: string | null;
+}
+
+/**
+ * Look up the 1-based original `(source, line, column, name)` for a 1-based generated
+ * `(line, column)` position in a Source Map V3 object.
+ */
+export function lookupOriginalPosition(
+  map: SourceMapV3,
+  genLine1: number,
+  genCol0: number,
+): OriginalPosition {
+  const lines = map.mappings.split(";");
+  let srcIdx = 0;
+  let origLine = 0;
+  let origCol = 0;
+  let nameIdx = 0;
+
+  let best: OriginalPosition = { source: null, line: null, column: null, name: null };
+
+  for (let lineIdx = 0; lineIdx < lines.length && lineIdx < genLine1; lineIdx++) {
+    const segs = lines[lineIdx]!;
+    let genCol = 0;
+    let pos = 0;
+
+    while (pos < segs.length) {
+      if (segs.charCodeAt(pos) === 44) {
+        pos++;
+        continue;
+      }
+      const vals: number[] = [];
+      while (pos < segs.length && segs.charCodeAt(pos) !== 44) {
+        let result = 0;
+        let shift = 0;
+        let cont = true;
+        while (cont && pos < segs.length) {
+          const code = segs.charCodeAt(pos++);
+          const digit = code < 128 ? VLQ_DECODE[code]! : -1;
+          if (digit < 0) break;
+          cont = (digit & 32) !== 0;
+          result += (digit & 31) << shift;
+          shift += 5;
+        }
+        vals.push((result & 1) === 1 ? -(result >> 1) : result >> 1);
+      }
+
+      if (vals.length >= 1) {
+        genCol += vals[0]!;
+        if (vals.length >= 4) {
+          srcIdx += vals[1]!;
+          origLine += vals[2]!;
+          origCol += vals[3]!;
+          if (vals.length >= 5) nameIdx += vals[4]!;
+          if (lineIdx === genLine1 - 1 && genCol <= genCol0) {
+            best = {
+              source: map.sources[srcIdx] ?? null,
+              line: origLine + 1,
+              column: origCol,
+              name: vals.length >= 5 ? (map.names[nameIdx] ?? null) : null,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Recover the original source text for `sourceName` from `map.sourcesContent`, if embedded.
+ */
+export function recoverOriginalSource(
+  map: SourceMapV3 | string,
+  sourceNameOrIndex?: string | number,
+): string | null {
+  const parsed: SourceMapV3 = typeof map === "string" ? (JSON.parse(map) as SourceMapV3) : map;
+  if (!parsed.sourcesContent || parsed.sourcesContent.length === 0) return null;
+  if (typeof sourceNameOrIndex === "number") return parsed.sourcesContent[sourceNameOrIndex] ?? null;
+  if (!sourceNameOrIndex) return parsed.sourcesContent[0] ?? null;
+  const idx = parsed.sources.findIndex(
+    (s) => s === sourceNameOrIndex || s.endsWith(sourceNameOrIndex),
+  );
+  return idx >= 0 ? (parsed.sourcesContent[idx] ?? null) : null;
 }

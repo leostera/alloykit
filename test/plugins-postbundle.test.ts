@@ -12,12 +12,13 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 import { build as viteBuild } from "vite";
-import type { AlloyKitDiagnostic } from "@alloykit/core";
 import {
+  compileBundle,
   compileBundleAuto,
   compileBundleNative,
   resolveNativeAlloycBinary,
   resolveNativeNapiAddon,
+  type AlloyKitDiagnostic,
 } from "@alloykit/alloyc";
 import { alloykit, alloykitVitePostBundle } from "@alloykit/vite";
 import { alloykitEsbuild, alloykitEsbuildPostBundle } from "@alloykit/esbuild";
@@ -126,9 +127,7 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
     expect(addon!).toEndWith("alloyc.node");
 
     // Verify in-process NAPI transport is preferred in compileBundleAuto
-    const res = await compileBundleAuto("const C = { v: 7 }; export const out = C.v + 3;", {
-      engine: "rust",
-    });
+    const res = await compileBundleAuto("const C = { v: 7 }; export const out = C.v + 3;");
     expect(res.engine).toBe("rust");
     expect(res.transport).toBe("napi");
     expect(res.code).toContain("10");
@@ -197,7 +196,6 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
       outfile: diskOutPath,
       plugins: [
         alloykitEsbuildPostBundle({
-          engine: "rust",
           target: "cloudflare-workerd-v8",
         }),
       ],
@@ -220,7 +218,6 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
       outfile: memOutPath,
       plugins: [
         alloykitEsbuild({
-          postBundle: { engine: "rust" },
           target: "cloudflare-workerd-v8",
         }),
       ],
@@ -254,7 +251,6 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
       sourcemap: "external",
       plugins: [
         alloykitBunPostBundle({
-          engine: "rust",
           target: "cloudflare-workerd-v8",
         }),
       ],
@@ -274,7 +270,7 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
       entrypoints: [entry],
       outdir: optDir2,
       target: "browser",
-      plugins: [alloykitBun({ postBundle: { engine: "auto" }, target: "cloudflare-workerd-v8" })],
+      plugins: [alloykitBun({ target: "cloudflare-workerd-v8" })],
     });
     expect(optBuild2.success).toBe(true);
     const optPath2 = optBuild2.outputs.find((o) => o.kind === "entry-point")!.path;
@@ -288,7 +284,6 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
 
     // Verify plugin shape: postBundle skips per-file transform hook by default
     const plugin = alloykitVitePostBundle({
-      engine: "rust",
       target: "cloudflare-workerd-v8",
     }) as unknown as {
       transform?: unknown;
@@ -297,8 +292,7 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
     expect(plugin.transform).toBeUndefined();
     expect(typeof plugin.generateBundle).toBe("function");
 
-    // Verify `alloykit({ postBundle: true })` also defaults perFile to false
-    const plugin2 = alloykit({ postBundle: true }) as unknown as { transform?: unknown };
+    const plugin2 = alloykit() as unknown as { transform?: unknown };
     expect(plugin2.transform).toBeUndefined();
 
     // Build a real bundle + sourcemap, feed into Vite's generateBundle hook, verify Rust optimization
@@ -368,7 +362,6 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
       logLevel: "silent",
       plugins: [
         alloykitVitePostBundle({
-          engine: "rust",
           target: "cloudflare-workerd-v8",
         }),
       ],
@@ -421,7 +414,6 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
       platform: "neutral",
       plugins: [
         alloykitRolldown({
-          engine: "rust",
           target: "cloudflare-workerd-v8",
         }),
       ],
@@ -459,7 +451,6 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
     const expected = await exerciseWorker(indexPath);
 
     const res = await optimizeWranglerOutdir(outDir, {
-      engine: "rust",
       target: "cloudflare-workerd-v8",
     });
     expect(res.files.length).toBe(1);
@@ -512,7 +503,6 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
       outfile: join(dir, "esb-mem.mjs"),
       plugins: [
         alloykitEsbuild({
-          postBundle: { engine: "rust" },
           target: "cloudflare-workerd-v8",
           onDiagnostic: (d) => esbuildDiags.push(d),
         }),
@@ -546,7 +536,6 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
     // 2. @alloykit/vite (generateBundle)
     const viteDiags: AlloyKitDiagnostic[] = [];
     const vitePlugin = alloykitVitePostBundle({
-      engine: "rust",
       target: "cloudflare-workerd-v8",
       onDiagnostic: (d) => viteDiags.push(d),
     }) as unknown as {
@@ -559,7 +548,6 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
     // 3. @alloykit/rolldown (generateBundle)
     const rollDiags: AlloyKitDiagnostic[] = [];
     const rollPlugin = alloykitRolldown({
-      engine: "rust",
       target: "cloudflare-workerd-v8",
       onDiagnostic: (d) => rollDiags.push(d),
     });
@@ -577,7 +565,6 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
       format: "esm",
       plugins: [
         alloykitBunPostBundle({
-          engine: "rust",
           target: "oven-bun-jsc",
           onDiagnostic: (d) => bunDiags.push(d),
         }),
@@ -590,7 +577,6 @@ describe("Post-bundle bundler plugins backed by native Rust alloyc", () => {
     // 5. @alloykit/wrangler (optimizeWranglerOutdir)
     const wranglerDiags: AlloyKitDiagnostic[] = [];
     const wranglerRes = await optimizeWranglerOutdir(join(dir, "base-dist"), {
-      engine: "rust",
       target: "cloudflare-workerd-v8",
       onDiagnostic: (d) => wranglerDiags.push(d),
     });

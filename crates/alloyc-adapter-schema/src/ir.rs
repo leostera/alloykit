@@ -37,9 +37,12 @@ pub enum ObjectMode {
     Strip,
     Strict,
     Passthrough,
-    /// ArkType `"+": "delete"`: deletes undeclared own string keys while preserving prototype,
+    /// ArkType v2 `"+": "delete"`: deletes undeclared own string keys while preserving prototype,
     /// symbols, and non-enumerable own descriptors.
     ArkDelete,
+    /// ArkType v3 `"+": "delete"`: when any undeclared own key (string or symbol) is present,
+    /// clones the object with only declared own keys (promoted to enumerable) and strips undeclared symbols.
+    ArkDeleteV3,
 }
 
 /// Floating-point remainder semantics for `Number.multiple_of`.

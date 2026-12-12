@@ -10,9 +10,6 @@
   "references": [
     {
       "path": "../alloykit-alloyc"
-    },
-    {
-      "path": "../alloykit-core"
     }
   ]
 }

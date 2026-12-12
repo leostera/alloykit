@@ -17,11 +17,9 @@ import { gzipSync } from "node:zlib";
 import { spawn, type ChildProcess } from "node:child_process";
 import * as net from "node:net";
 import * as esbuild from "esbuild";
-import { runAlloyKitAdapters } from "@alloykit/core";
-import { createSchemaAdapter } from "../packages/alloykit-schema/src/index.js";
+import { alloykitEsbuild } from "@alloykit/esbuild";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
-const SCHEMA_RUNTIME = resolve(REPO_ROOT, "packages/alloykit-schema/src/runtime.ts");
 const UPSTREAM_NM = resolve(REPO_ROOT, ".cache/upstream/schema/node_modules");
 const NODE_PATHS = [UPSTREAM_NM, join(REPO_ROOT, "node_modules")];
 const WORKERD_BIN =
@@ -156,7 +154,6 @@ async function buildBundle(source: string, compile: boolean): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), "ak-schema-build-"));
   const entry = join(dir, "app.ts");
   writeFileSync(entry, source);
-  const adapter = createSchemaAdapter({ nodePaths: NODE_PATHS, onUnsupported: "error" });
 
   try {
     const res = await esbuild.build({
@@ -167,26 +164,10 @@ async function buildBundle(source: string, compile: boolean): Promise<string> {
       platform: "neutral",
       mainFields: ["module", "main"],
       nodePaths: NODE_PATHS,
-      alias: { "@alloykit/schema/runtime": SCHEMA_RUNTIME },
       write: false,
       ...(compile
         ? {
-            plugins: [
-              {
-                name: "alloykit-schema-bench",
-                setup(build) {
-                  build.onLoad({ filter: /\.(?:[cm]?ts|[cm]?js)$/ }, async (args) => {
-                    if (args.path.includes("node_modules")) return null;
-                    const s = await Bun.file(args.path).text();
-                    const out = await runAlloyKitAdapters(s, args.path, [adapter], {
-                      onUnsupported: "error",
-                    });
-                    if (out === null) return null;
-                    return { contents: out, loader: "ts" };
-                  });
-                },
-              },
-            ],
+            plugins: [alloykitEsbuild({ target: "cloudflare-workerd-v8" })],
           }
         : {}),
     });

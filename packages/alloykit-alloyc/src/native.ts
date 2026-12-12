@@ -1,10 +1,7 @@
 /**
- * Native Rust `alloyc` binary resolution and invocation bridge.
- *
- * Allows `@alloykit/alloyc`, `@alloykit/vite`, `@alloykit/esbuild`, and `@alloykit/bun`
- * to execute the native Rust `alloyc` compiler (`crates/alloyc-cli`) directly at the end
- * of a bundle pipeline, with automatic fallback to the TypeScript pipeline when a native
- * binary is not available or an adapter not yet ported to Rust is detected.
+ * Native Rust `alloyc` bridge (in-process N-API addon `alloyc.node` preferred,
+ * with native CLI binary fallback when `binaryPath` is explicitly requested or
+ * the N-API addon is unavailable).
  */
 
 import { spawn } from "node:child_process";
@@ -15,14 +12,11 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  resolveTargetProfile,
+  resolveTargetTriple,
   type AlloyKitDiagnostic,
   type AlloyKitTargetInput,
   type SourceMapV3,
-} from "@alloykit/core";
-import { compileBundle, type CompileBundleOptions, type CompileBundleResult } from "./pipeline.js";
-
-export type AlloycEngine = "auto" | "rust" | "ts";
+} from "./types.js";
 
 export interface NativeAlloycStats {
   readonly file: string;
@@ -42,23 +36,18 @@ export interface NativeAlloycStats {
   readonly erase_ms: number;
   readonly const_fold_ms: number;
   readonly minify_ms: number;
-}
-
-export interface NativeCompileOptions {
-  /** Logical filename for parser & stats (default: "bundle.mjs"). */
-  readonly filePath?: string;
-  /** Optional Source Map V3 JSON string or object for the input bundle. */
-  readonly sourceMap?: string | SourceMapV3;
-  /** Target triple or short alias (default: "cloudflare-workerd-v8"). */
-  readonly target?: AlloyKitTargetInput;
-  /** Enable framework adapters (default: true). */
-  readonly frameworks?: boolean;
-  /** Enable const-fold / dead-branch passes (default: true). */
-  readonly tsOptimize?: boolean;
-  /** Run Oxc minifier + codegen (default: true). */
-  readonly minify?: boolean;
-  /** Explicit path to the native Rust `alloyc` executable. */
-  readonly binaryPath?: string;
+  /** Ergonomic camelCase views derived from native Rust stats & diagnostics. */
+  readonly inputBytes: number;
+  readonly outputBytes: number;
+  readonly erasedPackages: ReadonlyArray<string>;
+  readonly honoAppsCompiled: number;
+  readonly schemasCompiled: number;
+  readonly trpcRoutersCompiled: number;
+  readonly xstateMachinesCompiled: number;
+  readonly xstateActorsCompiled: number;
+  readonly drizzleQueriesCompiled: number;
+  readonly effectSitesCompiled: number;
+  readonly tsSitesCompiled: number;
 }
 
 export interface NativeDiagnostic {
@@ -72,40 +61,55 @@ export interface NativeDiagnostic {
   readonly col?: number;
 }
 
-export interface NativeCompileResult {
+export interface CompileBundleOptions {
+  /** Logical filename for parser & stats (default: "bundle.mjs"). */
+  readonly filePath?: string;
+  /** Optional Source Map V3 JSON string or object for the input bundle. */
+  readonly sourceMap?: string | SourceMapV3 | null;
+  /** Target triple or short alias (default: "cloudflare-workerd-v8"). */
+  readonly target?: AlloyKitTargetInput;
+  /** Enable framework AOT adapters (default: true). */
+  readonly frameworks?: boolean;
+  /** Enable whole-program JS/TS optimization passes (default: true). */
+  readonly tsOptimize?: boolean;
+  /** Run Oxc minifier + codegen (default: true). */
+  readonly minify?: boolean;
+  /** Emit chained Source Map V3 when `sourceMap` is supplied (default: true when `sourceMap` is given). */
+  readonly emitSourceMap?: boolean;
+  /** Compute input/output gzip byte stats (default: false). */
+  readonly computeGzipStats?: boolean;
+  /** Explicit path to the native Rust `alloyc` CLI binary (forces CLI transport when set). */
+  readonly binaryPath?: string;
+  /** Alias for `binaryPath`. */
+  readonly nativeBinary?: string;
+  /** Explicit path to the native Rust `alloyc.node` N-API addon. */
+  readonly addonPath?: string;
+  /** Alias for `addonPath`. */
+  readonly nativeAddon?: string;
+}
+
+export type NativeCompileOptions = CompileBundleOptions;
+export type CompileBundleAutoOptions = CompileBundleOptions;
+
+export interface CompileBundleResult {
   readonly code: string;
   readonly map?: SourceMapV3;
   readonly engine: "rust";
   readonly transport: "napi" | "cli";
   readonly binaryPath: string;
+  readonly targetProfile: {
+    readonly triple: string;
+    readonly shortName: string;
+    readonly engine: "v8" | "jsc" | "spidermonkey" | "any";
+  };
   readonly stats: NativeAlloycStats;
+  readonly nativeStats: NativeAlloycStats;
   readonly diagnostics?: ReadonlyArray<NativeDiagnostic>;
-}
-
-export interface CompileBundleAutoOptions extends CompileBundleOptions {
-  /**
-   * Execution engine:
-   * - `"auto"` (default): use native Rust `alloyc` (NAPI in-process preferred, else CLI binary) when available and compatible, else TS fallback.
-   * - `"rust"`: require native Rust `alloyc` (throws if neither NAPI addon nor CLI binary can be found).
-   * - `"ts"`: force the TypeScript post-bundle pipeline.
-   */
-  readonly engine?: AlloycEngine;
-  /** Explicit path to the native Rust `alloyc` executable (forces CLI transport when set). */
-  readonly nativeBinary?: string;
-  /** Explicit path to the native Rust `alloyc.node` NAPI addon. */
-  readonly nativeAddon?: string;
-}
-
-export interface CompileBundleAutoResult {
-  readonly code: string;
-  readonly map?: SourceMapV3;
-  readonly engine: "rust" | "ts";
-  readonly transport?: "napi" | "cli";
-  readonly binaryPath?: string;
-  readonly nativeStats?: NativeAlloycStats;
   readonly nativeDiagnostics?: ReadonlyArray<NativeDiagnostic>;
-  readonly tsResult?: CompileBundleResult;
 }
+
+export type NativeCompileResult = CompileBundleResult;
+export type CompileBundleAutoResult = CompileBundleResult;
 
 interface LoadedNapiDiagnostic {
   source: string;
@@ -158,6 +162,7 @@ interface LoadedNapiAddon {
 
 const BIN_NAME = process.platform === "win32" ? "alloyc.exe" : "alloyc";
 const NAPI_FILE_NAME = "alloyc.node";
+
 const VENDOR_PLATFORMS: Record<string, { readonly bin: string; readonly napi: string }> = {
   "darwin:arm64": { bin: "darwin-arm64/alloyc", napi: "darwin-arm64/alloyc.node" },
   "darwin:x64": { bin: "darwin-x64/alloyc", napi: "darwin-x64/alloyc.node" },
@@ -185,7 +190,7 @@ function walkUpForArtifact(startDir: string, fileName: string): string | null {
 /**
  * Locate the in-process native Rust N-API addon (`alloyc.node`):
  * 1. Explicit `overridePath` or `process.env.ALLOYC_NAPI`
- * 2. Bundled multi-arch `vendor/<platform-arch>/alloyc.node` (spock layout)
+ * 2. Bundled multi-arch `vendor/<platform-arch>/alloyc.node`
  * 3. Workspace-local `target/release/alloyc.node` or `target/debug/alloyc.node`
  */
 export function resolveNativeNapiAddon(overridePath?: string): string | null {
@@ -238,7 +243,7 @@ function loadNapiAddon(addonPath: string): LoadedNapiAddon | null {
  * Locate the native Rust `alloyc` CLI binary:
  * 1. Explicit `overridePath`
  * 2. `process.env.ALLOYC_BIN`
- * 3. Bundled multi-arch `vendor/<platform-arch>/alloyc` (spock-cli layout)
+ * 3. Bundled multi-arch `vendor/<platform-arch>/alloyc`
  * 4. Workspace-local `target/release/alloyc` or `target/debug/alloyc`
  */
 export function resolveNativeAlloycBinary(overridePath?: string): string | null {
@@ -297,7 +302,7 @@ function runNativeProcess(
 function buildNativeArgs(
   inputPath: string,
   outputPath: string,
-  options: NativeCompileOptions,
+  options: CompileBundleOptions,
   mapPath?: string,
 ): string[] {
   const args = [inputPath, "-o", outputPath, "--json"];
@@ -305,7 +310,7 @@ function buildNativeArgs(
     args.push("--sourcemap", mapPath);
   }
   if (options.target !== undefined) {
-    args.push("--target", resolveTargetProfile(options.target).triple);
+    args.push("--target", resolveTargetTriple(options.target));
   }
   if (options.frameworks === false) {
     args.push("--no-adapters");
@@ -361,6 +366,77 @@ function parseCliDiagnostics(raw: unknown): NativeDiagnostic[] | undefined {
   return out;
 }
 
+type RawNativeStats = Omit<
+  NativeAlloycStats,
+  | "inputBytes"
+  | "outputBytes"
+  | "erasedPackages"
+  | "honoAppsCompiled"
+  | "schemasCompiled"
+  | "trpcRoutersCompiled"
+  | "xstateMachinesCompiled"
+  | "xstateActorsCompiled"
+  | "drizzleQueriesCompiled"
+  | "effectSitesCompiled"
+  | "tsSitesCompiled"
+>;
+
+function enrichStats(
+  raw: RawNativeStats,
+  diagnostics?: ReadonlyArray<NativeDiagnostic>,
+): NativeAlloycStats {
+  let honoAppsCompiled = 0;
+  let schemasCompiled = 0;
+  let trpcRoutersCompiled = 0;
+  let xstateMachinesCompiled = 0;
+  let xstateActorsCompiled = 0;
+  let drizzleQueriesCompiled = 0;
+  let effectSitesCompiled = 0;
+  for (const d of diagnostics ?? []) {
+    if (d.kind !== "compiled") continue;
+    if (d.source === "hono") honoAppsCompiled++;
+    else if (d.source === "schema") schemasCompiled++;
+    else if (d.source === "trpc") trpcRoutersCompiled++;
+    else if (d.source === "xstate") {
+      if (d.code.includes("actor")) xstateActorsCompiled++;
+      else xstateMachinesCompiled++;
+    } else if (d.source === "drizzle") drizzleQueriesCompiled++;
+    else if (d.source === "effect") effectSitesCompiled++;
+  }
+  return {
+    ...raw,
+    inputBytes: raw.input_bytes,
+    outputBytes: raw.output_bytes,
+    erasedPackages: raw.erased_packages,
+    honoAppsCompiled,
+    schemasCompiled,
+    trpcRoutersCompiled,
+    xstateMachinesCompiled,
+    xstateActorsCompiled,
+    drizzleQueriesCompiled,
+    effectSitesCompiled,
+    tsSitesCompiled: raw.const_fold_sites,
+  };
+}
+
+function makeTargetProfile(triple: string): {
+  readonly triple: string;
+  readonly shortName: string;
+  readonly engine: "v8" | "jsc" | "spidermonkey" | "any";
+} {
+  const map: Record<string, { shortName: string; engine: "v8" | "jsc" | "spidermonkey" | "any" }> = {
+    "cloudflare-workerd-v8": { shortName: "workerd", engine: "v8" },
+    "oven-bun-jsc": { shortName: "bun", engine: "jsc" },
+    "nodejs-v8": { shortName: "node", engine: "v8" },
+    "apple-safari-jsc": { shortName: "safari", engine: "jsc" },
+    "google-chrome-v8": { shortName: "chrome", engine: "v8" },
+    "mozilla-firefox-spidermonkey": { shortName: "firefox", engine: "spidermonkey" },
+    "generic-es-any": { shortName: "generic", engine: "any" },
+  };
+  const hit = map[triple];
+  return { triple, shortName: hit?.shortName ?? triple, engine: hit?.engine ?? "any" };
+}
+
 function parseCliJsonPayload(
   rawJson: string,
   fallbackFile: string,
@@ -373,50 +449,53 @@ function parseCliJsonPayload(
   if (isRecord(parsed.stats) && isRecord(parsed.timings)) {
     const s = parsed.stats;
     const t = parsed.timings;
-    const stats: NativeAlloycStats = {
-      file: typeof parsed.file === "string" ? parsed.file : fallbackFile,
-      target: typeof parsed.target === "string" ? parsed.target : "cloudflare-workerd-v8",
-      input_bytes: typeof s.input_bytes === "number" ? s.input_bytes : 0,
-      output_bytes: typeof s.output_bytes === "number" ? s.output_bytes : 0,
-      ...(typeof s.input_gzip_bytes === "number" ? { input_gzip_bytes: s.input_gzip_bytes } : {}),
-      ...(typeof s.output_gzip_bytes === "number" ? { output_gzip_bytes: s.output_gzip_bytes } : {}),
-      adapter_sites: typeof s.adapter_sites === "number" ? s.adapter_sites : 0,
-      erased_packages: Array.isArray(s.erased_packages)
-        ? s.erased_packages.filter((p): p is string => typeof p === "string")
-        : [],
-      deleted_library_statements:
-        typeof s.deleted_library_statements === "number" ? s.deleted_library_statements : 0,
-      const_fold_sites: typeof s.const_fold_sites === "number" ? s.const_fold_sites : 0,
-      total_ms: typeof t.total_ms === "number" ? t.total_ms : 0,
-      parse_ms: typeof t.parse_ms === "number" ? t.parse_ms : 0,
-      provenance_ms: typeof t.provenance_ms === "number" ? t.provenance_ms : 0,
-      adapters_ms: typeof t.adapters_ms === "number" ? t.adapters_ms : 0,
-      erase_ms: typeof t.erase_ms === "number" ? t.erase_ms : 0,
-      const_fold_ms: typeof t.const_fold_ms === "number" ? t.const_fold_ms : 0,
-      minify_ms: typeof t.minify_ms === "number" ? t.minify_ms : 0,
-    };
+    const stats = enrichStats(
+      {
+        file: typeof parsed.file === "string" ? parsed.file : fallbackFile,
+        target: typeof parsed.target === "string" ? parsed.target : "cloudflare-workerd-v8",
+        input_bytes: typeof s.input_bytes === "number" ? s.input_bytes : 0,
+        output_bytes: typeof s.output_bytes === "number" ? s.output_bytes : 0,
+        ...(typeof s.input_gzip_bytes === "number" ? { input_gzip_bytes: s.input_gzip_bytes } : {}),
+        ...(typeof s.output_gzip_bytes === "number" ? { output_gzip_bytes: s.output_gzip_bytes } : {}),
+        adapter_sites: typeof s.adapter_sites === "number" ? s.adapter_sites : 0,
+        erased_packages: Array.isArray(s.erased_packages)
+          ? s.erased_packages.filter((p): p is string => typeof p === "string")
+          : [],
+        deleted_library_statements:
+          typeof s.deleted_library_statements === "number" ? s.deleted_library_statements : 0,
+        const_fold_sites: typeof s.const_fold_sites === "number" ? s.const_fold_sites : 0,
+        total_ms: typeof t.total_ms === "number" ? t.total_ms : 0,
+        parse_ms: typeof t.parse_ms === "number" ? t.parse_ms : 0,
+        provenance_ms: typeof t.provenance_ms === "number" ? t.provenance_ms : 0,
+        adapters_ms: typeof t.adapters_ms === "number" ? t.adapters_ms : 0,
+        erase_ms: typeof t.erase_ms === "number" ? t.erase_ms : 0,
+        const_fold_ms: typeof t.const_fold_ms === "number" ? t.const_fold_ms : 0,
+        minify_ms: typeof t.minify_ms === "number" ? t.minify_ms : 0,
+      },
+      diagnostics,
+    );
     return { stats, ...(diagnostics ? { diagnostics } : {}) };
   }
-  const stats = parsed as unknown as NativeAlloycStats;
+  const stats = enrichStats(parsed as unknown as RawNativeStats, diagnostics);
   return { stats, ...(diagnostics ? { diagnostics } : {}) };
 }
 
 /**
- * Compile an on-disk JS bundle directly with the native Rust `alloyc` binary.
+ * Compile an on-disk JS bundle directly with the native Rust `alloyc` CLI binary.
  */
 export async function compileFileNative(
   inputPath: string,
   outputPath: string,
-  options: NativeCompileOptions & { readonly sourceMapPath?: string } = {},
+  options: CompileBundleOptions & { readonly sourceMapPath?: string } = {},
 ): Promise<{
   readonly binaryPath: string;
   readonly stats: NativeAlloycStats;
   readonly diagnostics?: ReadonlyArray<NativeDiagnostic>;
 }> {
-  const binPath = resolveNativeAlloycBinary(options.binaryPath);
+  const binPath = resolveNativeAlloycBinary(options.binaryPath ?? options.nativeBinary);
   if (!binPath) {
     throw new Error(
-      "Native Rust `alloyc` binary not found. Build it with `cargo gc build --release` or set `ALLOYC_BIN`.",
+      "Native Rust `alloyc` binary not found. Build it with `cargo gc build --release -p alloyc-cli` or set `ALLOYC_BIN`.",
     );
   }
 
@@ -432,35 +511,40 @@ export async function compileFileNative(
 }
 
 /**
- * Compile an in-memory JS bundle string directly in-process via the native Rust N-API addon
+ * Compile an in-memory JS bundle synchronously in-process via the native Rust N-API addon
  * (`alloyc.node`) with zero subprocess spawn and zero temporary files.
  */
 export function compileBundleNapi(
   code: string,
-  options: NativeCompileOptions & { readonly addonPath?: string } = {},
-): NativeCompileResult | null {
-  const addonPath = resolveNativeNapiAddon(options.addonPath);
+  options: CompileBundleOptions = {},
+): CompileBundleResult | null {
+  const addonPath = resolveNativeNapiAddon(options.addonPath ?? options.nativeAddon);
   if (!addonPath) return null;
   const addon = loadNapiAddon(addonPath);
   if (!addon) return null;
 
-  const mapJson = options.sourceMap === undefined
-    ? undefined
-    : typeof options.sourceMap === "string"
-      ? options.sourceMap
-      : JSON.stringify(options.sourceMap);
+  const mapJson =
+    options.sourceMap == null
+      ? undefined
+      : typeof options.sourceMap === "string"
+        ? options.sourceMap
+        : JSON.stringify(options.sourceMap);
 
   const raw = addon.compileBundleSync(code, {
     ...(options.filePath !== undefined ? { filePath: options.filePath } : {}),
     ...(mapJson !== undefined ? { sourceMapJson: mapJson } : {}),
-    ...(options.target !== undefined ? { target: resolveTargetProfile(options.target).triple } : {}),
+    ...(options.target !== undefined ? { target: resolveTargetTriple(options.target) } : {}),
     ...(options.frameworks !== undefined ? { enableAdapters: options.frameworks } : {}),
     ...(options.tsOptimize !== undefined ? { enableConstFold: options.tsOptimize } : {}),
     ...(options.minify !== undefined ? { minify: options.minify } : {}),
+    ...(options.computeGzipStats !== undefined ? { computeGzipStats: options.computeGzipStats } : {}),
   });
 
   const s = raw.stats;
-  const map = raw.sourceMap ? (JSON.parse(raw.sourceMap) as SourceMapV3) : undefined;
+  const map =
+    raw.sourceMap && options.emitSourceMap !== false
+      ? (JSON.parse(raw.sourceMap) as SourceMapV3)
+      : undefined;
   const diagnostics: NativeDiagnostic[] | undefined = raw.diagnostics?.map((d) => ({
     source: d.source,
     kind: d.kind,
@@ -471,13 +555,8 @@ export function compileBundleNapi(
     ...(d.line !== undefined ? { line: d.line } : {}),
     ...(d.col !== undefined ? { col: d.col } : {}),
   }));
-  return {
-    code: raw.code,
-    ...(map ? { map } : {}),
-    engine: "rust",
-    transport: "napi",
-    binaryPath: addonPath,
-    stats: {
+  const stats = enrichStats(
+    {
       file: s.file,
       target: s.target,
       input_bytes: s.inputBytes,
@@ -496,43 +575,80 @@ export function compileBundleNapi(
       const_fold_ms: s.constFoldMs,
       minify_ms: s.minifyMs,
     },
-    ...(diagnostics ? { diagnostics } : {}),
+    diagnostics,
+  );
+  return {
+    code: raw.code,
+    ...(map ? { map } : {}),
+    engine: "rust",
+    transport: "napi",
+    binaryPath: addonPath,
+    targetProfile: makeTargetProfile(stats.target),
+    stats,
+    nativeStats: stats,
+    ...(diagnostics ? { diagnostics, nativeDiagnostics: diagnostics } : {}),
   };
 }
 
 /**
- * Compile an in-memory JS bundle string using native Rust `alloyc`
- * (prefers in-process N-API `alloyc.node` when available unless `binaryPath` is explicitly set).
+ * Compile an in-memory JS bundle synchronously via the native Rust N-API addon (`alloyc.node`).
+ * Throws if `alloyc.node` cannot be located or loaded.
  */
-export async function compileBundleNative(
+export function compileBundleSync(
   code: string,
-  options: NativeCompileOptions & { readonly addonPath?: string } = {},
-): Promise<NativeCompileResult> {
-  if (!options.binaryPath) {
+  options: CompileBundleOptions = {},
+): CompileBundleResult {
+  const res = compileBundleNapi(code, options);
+  if (!res) {
+    throw new Error(
+      "Native Rust `alloyc.node` N-API addon not found. Build it with `cargo gc build --release -p alloyc-napi` or set `ALLOYC_NAPI`.",
+    );
+  }
+  return res;
+}
+
+/**
+ * Compile an in-memory JS bundle using native Rust `alloyc`.
+ * Prefers the in-process N-API addon (`alloyc.node`) with zero subprocess overhead,
+ * falling back to the native `alloyc` CLI binary if `binaryPath` is explicitly set
+ * or the N-API addon is unavailable.
+ */
+export async function compileBundle(
+  code: string,
+  options: CompileBundleOptions = {},
+): Promise<CompileBundleResult> {
+  const explicitBin = options.binaryPath ?? options.nativeBinary;
+  if (!explicitBin) {
     const napiRes = compileBundleNapi(code, options);
     if (napiRes) return napiRes;
   }
 
-  const binPath = resolveNativeAlloycBinary(options.binaryPath);
+  const binPath = resolveNativeAlloycBinary(explicitBin);
   if (!binPath) {
     throw new Error(
-      "Native Rust `alloyc` binary not found. Build it with `cargo gc build --release` or set `ALLOYC_BIN`.",
+      "Native Rust `alloyc` binary not found. Build it with `cargo gc build --release -p alloyc-cli -p alloyc-napi` or set `ALLOYC_BIN`.",
     );
   }
 
   const dir = await mkdtemp(join(tmpdir(), "alloyc-native-"));
   try {
     const safeName = basename(options.filePath || "bundle.mjs").replace(/[^a-zA-Z0-9._-]/g, "_");
-    const inFile = join(dir, safeName.endsWith(".js") || safeName.endsWith(".mjs") || safeName.endsWith(".cjs") ? safeName : `${safeName}.mjs`);
+    const inFile = join(
+      dir,
+      safeName.endsWith(".js") || safeName.endsWith(".mjs") || safeName.endsWith(".cjs")
+        ? safeName
+        : `${safeName}.mjs`,
+    );
     const outFile = join(dir, `out.${basename(inFile)}`);
     await writeFile(inFile, code, "utf8");
 
     let mapPath: string | undefined;
-    if (options.sourceMap !== undefined) {
+    if (options.sourceMap != null) {
       mapPath = `${inFile}.map`;
-      const mapJson = typeof options.sourceMap === "string"
-        ? options.sourceMap
-        : JSON.stringify(options.sourceMap);
+      const mapJson =
+        typeof options.sourceMap === "string"
+          ? options.sourceMap
+          : JSON.stringify(options.sourceMap);
       await writeFile(mapPath, mapJson, "utf8");
     }
 
@@ -543,105 +659,28 @@ export async function compileBundleNative(
     });
     const outCode = await readFile(outFile, "utf8");
     const outMapPath = `${outFile}.map`;
-    const outMap = existsSync(outMapPath)
-      ? (JSON.parse(await readFile(outMapPath, "utf8")) as SourceMapV3)
-      : undefined;
+    const outMap =
+      options.emitSourceMap !== false && existsSync(outMapPath)
+        ? (JSON.parse(await readFile(outMapPath, "utf8")) as SourceMapV3)
+        : undefined;
     return {
       code: outCode,
       ...(outMap ? { map: outMap } : {}),
       engine: "rust",
       transport: "cli",
       binaryPath: binPath,
+      targetProfile: makeTargetProfile(stats.target),
       stats,
-      ...(diagnostics ? { diagnostics } : {}),
+      nativeStats: stats,
+      ...(diagnostics ? { diagnostics, nativeDiagnostics: diagnostics } : {}),
     };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 }
 
-/**
- * Detect framework features not yet ported to the Rust `alloyc` vertical slice
- * so `"auto"` mode stays 100% lossless during migration to Rust.
- */
-function needsTsFallbackInAutoMode(_code: string, _options: CompileBundleAutoOptions): boolean {
-  // All core post-bundle adapters (Hono, Zod, Valibot, zValidator, tRPC, Drizzle, XState,
-  // all AIR targets, and SourceMap V3 chaining) now run natively in Rust!
-  return false;
-}
-
-/**
- * Unified post-bundle compilation entry point used by `@alloykit/{vite,esbuild,bun}`:
- * prefers the native Rust `alloyc` binary (`engine: "auto" | "rust"`), with seamless
- * fallback to TS `compileBundle` when needed.
- */
-export async function compileBundleAuto(
-  code: string,
-  options: CompileBundleAutoOptions = {},
-): Promise<CompileBundleAutoResult> {
-  const engine = options.engine ?? "auto";
-
-  if (engine === "rust") {
-    const res = await compileBundleNative(code, {
-      ...(options.filePath !== undefined ? { filePath: options.filePath } : {}),
-      ...(options.sourceMap != null ? { sourceMap: options.sourceMap } : {}),
-      ...(options.target !== undefined ? { target: options.target } : {}),
-      ...(options.frameworks !== undefined ? { frameworks: options.frameworks } : {}),
-      ...(options.tsOptimize !== undefined ? { tsOptimize: options.tsOptimize } : {}),
-      ...(options.minify !== undefined ? { minify: options.minify } : {}),
-      ...(options.nativeBinary !== undefined ? { binaryPath: options.nativeBinary } : {}),
-      ...(options.nativeAddon !== undefined ? { addonPath: options.nativeAddon } : {}),
-    });
-    return {
-      code: res.code,
-      ...(res.map && options.emitSourceMap !== false ? { map: res.map } : {}),
-      engine: "rust",
-      transport: res.transport,
-      binaryPath: res.binaryPath,
-      nativeStats: res.stats,
-      ...(res.diagnostics ? { nativeDiagnostics: res.diagnostics } : {}),
-    };
-  }
-
-  if (engine === "auto" && !needsTsFallbackInAutoMode(code, options)) {
-    const hasNative = Boolean(
-      resolveNativeNapiAddon(options.nativeAddon) || resolveNativeAlloycBinary(options.nativeBinary),
-    );
-    if (hasNative) {
-      try {
-        const res = await compileBundleNative(code, {
-          ...(options.filePath !== undefined ? { filePath: options.filePath } : {}),
-          ...(options.sourceMap != null ? { sourceMap: options.sourceMap } : {}),
-          ...(options.target !== undefined ? { target: options.target } : {}),
-          ...(options.frameworks !== undefined ? { frameworks: options.frameworks } : {}),
-          ...(options.tsOptimize !== undefined ? { tsOptimize: options.tsOptimize } : {}),
-          ...(options.minify !== undefined ? { minify: options.minify } : {}),
-          ...(options.nativeBinary !== undefined ? { binaryPath: options.nativeBinary } : {}),
-          ...(options.nativeAddon !== undefined ? { addonPath: options.nativeAddon } : {}),
-        });
-        return {
-          code: res.code,
-          ...(res.map && options.emitSourceMap !== false ? { map: res.map } : {}),
-          engine: "rust",
-          transport: res.transport,
-          binaryPath: res.binaryPath,
-          nativeStats: res.stats,
-          ...(res.diagnostics ? { nativeDiagnostics: res.diagnostics } : {}),
-        };
-      } catch {
-        // Fall through to TS pipeline if native Rust bails out on an edge case
-      }
-    }
-  }
-
-  const tsRes = await compileBundle(code, options);
-  return {
-    code: tsRes.code,
-    ...(tsRes.map ? { map: tsRes.map } : {}),
-    engine: "ts",
-    tsResult: tsRes,
-  };
-}
+export const compileBundleNative = compileBundle;
+export const compileBundleAuto = compileBundle;
 
 function normalizeDiagnosticKind(kind: string): AlloyKitDiagnostic["kind"] {
   if (kind === "fallback" || kind === "warning") return kind;
@@ -652,12 +691,13 @@ function normalizeDiagnosticKind(kind: string): AlloyKitDiagnostic["kind"] {
  * Forward structured native Rust `alloyc` diagnostics onto a bundler plugin's `onDiagnostic` hook.
  */
 export function forwardNativeDiagnostics(
-  res: CompileBundleAutoResult,
+  res: CompileBundleResult,
   filePath: string,
   onDiagnostic?: (diag: AlloyKitDiagnostic) => void,
 ): void {
-  if (!onDiagnostic || !res.nativeDiagnostics) return;
-  for (const d of res.nativeDiagnostics) {
+  const diags = res.diagnostics ?? res.nativeDiagnostics;
+  if (!onDiagnostic || !diags) return;
+  for (const d of diags) {
     onDiagnostic({
       adapter: d.source,
       filePath,

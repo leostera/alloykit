@@ -1,29 +1,27 @@
 /**
- * Drop-in post-bundle Rolldown (and Rollup-compatible) plugin for AlloyKit.
- *
- * Performs zero per-file transforms; hooks `generateBundle` at the end of the build
- * and compiles emitted entry chunks via native Rust `alloyc` (in-process N-API addon
- * when available, else bundled native binary, with automatic TS fallback).
+ * Drop-in post-bundle Rolldown (and Rollup-compatible) plugin for AlloyKit
+ * powered by native Rust `alloyc`.
  */
 
-import type { AlloyKitDiagnostic, AlloyKitTargetInput, OptimizePreset } from "@alloykit/core";
-import { compileBundleAuto, forwardNativeDiagnostics, type CompileBundleAutoOptions } from "@alloykit/alloyc";
+import {
+  compileBundle,
+  forwardNativeDiagnostics,
+  type AlloyKitDiagnostic,
+  type AlloyKitTargetInput,
+  type CompileBundleOptions,
+} from "@alloykit/alloyc";
 
-export type AlloyKitRolldownOptions = Omit<
-  CompileBundleAutoOptions,
-  "filePath" | "sourceMap" | "target" | "optimize"
-> & {
+export interface AlloyKitRolldownOptions
+  extends Omit<CompileBundleOptions, "filePath" | "sourceMap" | "target"> {
   /** Target triple or short alias (e.g. "cloudflare-workerd-v8", "nodejs-node-v8"). */
   readonly target?: AlloyKitTargetInput;
-  /** Optimization preset (default: "balanced"). */
-  readonly optimize?: OptimizePreset;
   /** Only optimize entry chunks (default: true). Set false to optimize all JS chunks. */
   readonly entryOnly?: boolean;
   /** Throw on compilation errors instead of falling back (default: "fallback"). */
   readonly onUnsupported?: "fallback" | "error";
-  /** Diagnostic hook invoked when a chunk falls back. */
+  /** Diagnostic hook invoked per compiled/fallback/warning site emitted by `alloyc`. */
   readonly onDiagnostic?: (diag: AlloyKitDiagnostic) => void;
-};
+}
 
 export interface RolldownOutputChunkLike {
   type: "chunk";
@@ -67,20 +65,17 @@ export function alloykitRolldown(options: AlloyKitRolldownOptions = {}): AlloyKi
         }
 
         try {
-          const res = await compileBundleAuto(item.code, {
+          const res = await compileBundle(item.code, {
             filePath: fileName,
             ...(inputMap !== undefined ? { sourceMap: inputMap } : {}),
             ...(options.target !== undefined ? { target: options.target } : {}),
-            ...(options.optimize !== undefined ? { optimize: options.optimize } : {}),
-            ...(options.engine !== undefined ? { engine: options.engine } : {}),
+            ...(options.binaryPath !== undefined ? { binaryPath: options.binaryPath } : {}),
             ...(options.nativeBinary !== undefined ? { nativeBinary: options.nativeBinary } : {}),
+            ...(options.addonPath !== undefined ? { addonPath: options.addonPath } : {}),
             ...(options.nativeAddon !== undefined ? { nativeAddon: options.nativeAddon } : {}),
             minify: options.minify ?? true,
             frameworks: options.frameworks ?? true,
             tsOptimize: options.tsOptimize ?? true,
-            ...(options.autoFreeBuffers !== undefined ? { autoFreeBuffers: options.autoFreeBuffers } : {}),
-            ...(options.autoFreeMinBytes !== undefined ? { autoFreeMinBytes: options.autoFreeMinBytes } : {}),
-            ...(options.esTarget !== undefined ? { esTarget: options.esTarget } : {}),
             ...(options.emitSourceMap !== undefined ? { emitSourceMap: options.emitSourceMap } : {}),
           });
           item.code = res.code;

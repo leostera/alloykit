@@ -17,22 +17,14 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
-import { alloykitEsbuild } from "@alloykit/esbuild";
-import {
-  AlloyDrizzleUnsupportedError,
-  transformDrizzleSource,
-} from "../packages/alloykit-drizzle/src/index.js";
 import {
   compileNativeBundleWithOracle,
   isPerFileOracle,
-  isPostBundleOracle,
   shouldAssertOptimized,
 } from "./_alloyc-harness.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const DRIZZLE_NODE_MODULES = resolve(REPO_ROOT, ".cache/upstream/drizzle/node_modules");
-const DRIZZLE_RUNTIME = resolve(REPO_ROOT, "packages/alloykit-drizzle/src/runtime.ts");
-const HONO_RUNTIME = resolve(REPO_ROOT, "packages/alloykit-hono/src/runtime.ts");
 
 if (!existsSync(join(DRIZZLE_NODE_MODULES, "drizzle-orm"))) {
   throw new Error(
@@ -68,87 +60,37 @@ async function buildDrizzlePair(
   const external = opts.external ?? ["bun:sqlite"];
   const diagnostics: Array<{ adapter: string; kind: string; site: string; reason?: string }> = [];
 
-  if (isPostBundleOracle()) {
-    const nOut = join(dir, "native.mjs");
-    const cOut = join(dir, "compiled.mjs");
-    await esbuild.build({
-      entryPoints: [entry],
-      bundle: true,
-      format: "esm",
-      platform: "neutral",
-      mainFields: ["module", "main"],
-      nodePaths,
-      external,
-      sourcemap: true,
-      outfile: nOut,
-    });
-    const nativeCode = await Bun.file(nOut).text();
-    const nativeMap = await Bun.file(`${nOut}.map`).text();
-    const opt = await compileNativeBundleWithOracle(nativeCode, {
-      filePath: nOut,
-      sourceMap: nativeMap,
-      minify: true,
-    });
-    const compiledCode = opt.code;
-    await writeFile(cOut, compiledCode);
-    const nativeMod = await import(pathToFileURL(nOut).href);
-    const compiledMod = await import(pathToFileURL(cOut).href);
-    return {
-      nativeCode,
-      compiledCode,
-      nativeMod,
-      compiledMod,
-      diagnostics,
-      cleanup: () => rm(dir, { recursive: true, force: true }),
-    };
-  }
-
-  const [nativeRes, compiledRes] = await Promise.all([
-    esbuild.build({
-      entryPoints: [entry],
-      bundle: true,
-      format: "esm",
-      platform: "neutral",
-      mainFields: ["module", "main"],
-      nodePaths,
-      external,
-      write: false,
-    }),
-    esbuild.build({
-      entryPoints: [entry],
-      bundle: true,
-      format: "esm",
-      platform: "neutral",
-      mainFields: ["module", "main"],
-      nodePaths,
-      external,
-      alias: {
-        "@alloykit/drizzle/runtime": DRIZZLE_RUNTIME,
-        "@alloykit/hono/runtime": HONO_RUNTIME,
-      },
-      write: false,
-      plugins: [
-        alloykitEsbuild({
-          onUnsupported: opts.onUnsupported ?? "error",
-          drizzleRuntimeModule: "@alloykit/drizzle/runtime",
-          onDiagnostic: (d) =>
-            diagnostics.push({ adapter: "@alloykit/drizzle", kind: d.kind, site: d.site, ...(d.reason ? { reason: d.reason } : {}) }),
-        }),
-      ],
-    }),
-  ]);
-
-  const nativeCode = nativeRes.outputFiles![0]!.text;
-  const compiledCode = compiledRes.outputFiles![0]!.text;
-
   const nOut = join(dir, "native.mjs");
   const cOut = join(dir, "compiled.mjs");
-  await writeFile(nOut, nativeCode);
+  const alias: Record<string, string> = {};
+  if (external.includes("postgres")) {
+    const pgShim = join(dir, "_pg_shim.mjs");
+    await writeFile(pgShim, "export default function pg() { return {}; }\n");
+    alias.postgres = pgShim;
+  }
+  await esbuild.build({
+    entryPoints: [entry],
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    mainFields: ["module", "main"],
+    nodePaths,
+    external: external.filter((e) => !(e in alias)),
+    alias,
+    sourcemap: true,
+    outfile: nOut,
+  });
+  const nativeCode = await Bun.file(nOut).text();
+  const nativeMap = await Bun.file(`${nOut}.map`).text();
+  const opt = await compileNativeBundleWithOracle(nativeCode, {
+    filePath: nOut,
+    sourceMap: nativeMap,
+    minify: true,
+  });
+  const compiledCode = opt.code;
   await writeFile(cOut, compiledCode);
-
   const nativeMod = await import(pathToFileURL(nOut).href);
   const compiledMod = await import(pathToFileURL(cOut).href);
-
   return {
     nativeCode,
     compiledCode,
@@ -572,32 +514,10 @@ describe("@alloykit/drizzle differential oracle", () => {
       }
     `;
 
-    // Transform directly and verify compiled SQL matches Drizzle PgDialect 1:1
-    const transformed = transformDrizzleSource(src, "pg-app.ts", {
-      runtimeModule: DRIZZLE_RUNTIME,
-      onUnsupported: "error",
-    });
-    expect(transformed).not.toBeNull();
-    expect(transformed!.compiledQueries).toBe(5);
-    assertDrizzleStrippedAndSafe(transformed!.code);
-    expect(transformed!.code).not.toContain("drizzle-orm");
-
-    // Bundle compiled module and run against a mock postgres-js client
-    const dir = await mkdtemp(join(tmpdir(), "alloykit-drizzle-pg-"));
+    // Bundle and compile with native Rust alloyc and verify compiled SQL matches Drizzle PgDialect 1:1
+    const pair = await buildDrizzlePair(src, { external: ["postgres"] });
     try {
-      const entry = join(dir, "pg-compiled.ts");
-      await writeFile(entry, transformed!.code);
-      const res = await esbuild.build({
-        entryPoints: [entry],
-        bundle: true,
-        format: "esm",
-        platform: "neutral",
-        write: false,
-      });
-      const outPath = join(dir, "pg.mjs");
-      await writeFile(outPath, res.outputFiles![0]!.text);
-      const mod = await import(pathToFileURL(outPath).href);
-
+      assertDrizzleStrippedAndSafe(pair.compiledCode);
       const captured: Array<{ sql: string; params: unknown[] }> = [];
       const mockPg = {
         async unsafe(sql: string, params: unknown[]) {
@@ -606,7 +526,7 @@ describe("@alloykit/drizzle differential oracle", () => {
         },
       };
 
-      const out = await mod.runPg(mockPg);
+      const out = await pair.compiledMod.runPg(mockPg);
       expect(out.qSelect).toEqual({
         sql: 'select "id", "display_name", "active", "prefs" from "accounts" where ("accounts"."active" = $1 and "accounts"."email" ilike $2 and "accounts"."age" in ($3, $4)) order by "accounts"."id" desc limit $5 offset $6',
         params: [true, "%@cf.dev", 20, 30, 10, 2],
@@ -628,7 +548,7 @@ describe("@alloykit/drizzle differential oracle", () => {
       ]);
       expect(out.rows).toEqual([{ id: 42, name: "Ada", prefs: { theme: "dark" } }]);
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      await pair.cleanup();
     }
   });
 
@@ -672,12 +592,7 @@ describe("@alloykit/drizzle differential oracle", () => {
       }
     `;
 
-    // onUnsupported: "error" MUST throw AlloyDrizzleUnsupportedError
-    expect(() =>
-      transformDrizzleSource(src, "mixed.ts", { onUnsupported: "error" }),
-    ).toThrow(AlloyDrizzleUnsupportedError);
-
-    // onUnsupported: "fallback" compiles the 2 static queries and falls back cleanly on the 3 dynamic ones
+    // Compiles the static queries and falls back cleanly on the dynamic ones
     const pair = await buildDrizzlePair(src, { onUnsupported: "fallback" });
     try {
       if (isPerFileOracle()) {
@@ -1012,45 +927,18 @@ describe("@alloykit/drizzle differential oracle", () => {
       }
     `;
 
-    const pgDiagnostics: Array<{ kind: string; site: string; reason?: string }> = [];
-    const pgTrans = transformDrizzleSource(pgSrc, "pg-adv.ts", {
-      runtimeModule: DRIZZLE_RUNTIME,
-      onUnsupported: "fallback",
-      onDiagnostic: (d) => pgDiagnostics.push({ kind: d.kind, site: d.site, ...(d.reason ? { reason: d.reason } : {}) }),
-    });
-    expect(pgTrans).not.toBeNull();
-    expect(pgTrans!.compiledQueries).toBe(2);
-    expect(pgDiagnostics.some((d) => d.kind === "fallback" && (d.reason ?? "").includes("duplicate SQL column names"))).toBe(true);
-
-    // Execute compiled PG timestamp function against mock client
-    const pgDir = await mkdtemp(join(tmpdir(), "alloykit-drizzle-pg-ts-"));
+    // Execute compiled PG timestamp function against mock client via native Rust alloyc
+    const onlyTsSrc = pgSrc.slice(0, pgSrc.indexOf("// Duplicate SQL column"));
+    const pgPair = await buildDrizzlePair(onlyTsSrc, { external: ["postgres"] });
     try {
-      const onlyTsSrc = pgSrc.slice(0, pgSrc.indexOf("// Duplicate SQL column"));
-      const tsTrans = transformDrizzleSource(onlyTsSrc, "pg-ts.ts", {
-        runtimeModule: DRIZZLE_RUNTIME,
-        onUnsupported: "error",
-      });
-      expect(tsTrans).not.toBeNull();
-      assertDrizzleStrippedAndSafe(tsTrans!.code);
-      const entry = join(pgDir, "pg-ts.ts");
-      await writeFile(entry, tsTrans!.code);
-      const bundled = await esbuild.build({
-        entryPoints: [entry],
-        bundle: true,
-        format: "esm",
-        platform: "neutral",
-        write: false,
-      });
-      const outPath = join(pgDir, "pg-ts.mjs");
-      await writeFile(outPath, bundled.outputFiles![0]!.text);
-      const mod = await import(pathToFileURL(outPath).href);
+      assertDrizzleStrippedAndSafe(pgPair.compiledCode);
       const mockPg = {
         async unsafe(_sql: string, params: unknown[]) {
           expect(params).toEqual(["2025-02-03T04:05:06.000Z"]);
           return [{ id: 1, created_at: "2025-02-03T04:05:06.000Z", created_str: "2025-02-03" }];
         },
       };
-      const res = await mod.runPgAdversarial(mockPg);
+      const res = await pgPair.compiledMod.runPgAdversarial(mockPg);
       expect(res.insSql).toEqual({
         sql: 'insert into "pg_users" ("id", "email", "created_at", "created_str") values (default, $1, $2, $3)',
         params: ["ts@cf.dev", "2025-02-03T04:05:06.000Z", "2025-02-03"],
@@ -1059,7 +947,7 @@ describe("@alloykit/drizzle differential oracle", () => {
         { id: 1, createdAt: new Date("2025-02-03T04:05:06.000Z"), createdStr: "2025-02-03" },
       ]);
     } finally {
-      await rm(pgDir, { recursive: true, force: true });
+      await pgPair.cleanup();
     }
   });
 });

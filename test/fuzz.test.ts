@@ -15,11 +15,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
-import { alloykitEsbuild } from "@alloykit/esbuild";
-import { compileNativeBundleWithOracle, isPostBundleOracle } from "./_alloyc-harness.ts";
+import { compileNativeBundleWithOracle } from "./_alloyc-harness.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
-const RUNTIME_ENTRY = resolve(REPO_ROOT, "packages/alloykit-effect/src/runtime.ts");
 
 type ExprAST =
   | { kind: "succeed"; n: number }
@@ -161,23 +159,15 @@ describe("@alloykit/effect differential AST fuzzer", () => {
     const compiledOut = join(dir, "compiled.mjs");
 
     try {
-      await esbuild.build({ ...common, sourcemap: isPostBundleOracle(), outfile: nativeOut });
-      if (isPostBundleOracle()) {
-        const nativeCode = await Bun.file(nativeOut).text();
-        const nativeMap = await Bun.file(`${nativeOut}.map`).text();
-        const opt = await compileNativeBundleWithOracle(nativeCode, {
-          filePath: nativeOut,
-          sourceMap: nativeMap,
-          minify: true,
-        });
-        await writeFile(compiledOut, opt.code, "utf8");
-      } else {
-        await esbuild.build({
-          ...common,
-          outfile: compiledOut,
-          plugins: [alloykitEsbuild({ onUnsupported: "error", runtimeSpecifier: RUNTIME_ENTRY })],
-        });
-      }
+      await esbuild.build({ ...common, sourcemap: true, outfile: nativeOut });
+      const nativeCode = await Bun.file(nativeOut).text();
+      const nativeMap = await Bun.file(`${nativeOut}.map`).text();
+      const opt = await compileNativeBundleWithOracle(nativeCode, {
+        filePath: nativeOut,
+        sourceMap: nativeMap,
+        minify: true,
+      });
+      await writeFile(compiledOut, opt.code, "utf8");
 
       const [nativeMod, compiledMod] = await Promise.all([
         import(pathToFileURL(nativeOut).href),

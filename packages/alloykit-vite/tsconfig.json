@@ -10,30 +10,6 @@
   "references": [
     {
       "path": "../alloykit-alloyc"
-    },
-    {
-      "path": "../alloykit-core"
-    },
-    {
-      "path": "../alloykit-drizzle"
-    },
-    {
-      "path": "../alloykit-effect"
-    },
-    {
-      "path": "../alloykit-hono"
-    },
-    {
-      "path": "../alloykit-schema"
-    },
-    {
-      "path": "../alloykit-trpc"
-    },
-    {
-      "path": "../alloykit-ts"
-    },
-    {
-      "path": "../alloykit-xstate"
     }
   ]
 }

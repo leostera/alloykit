@@ -21,7 +21,6 @@ import { alloykitEsbuild } from "@alloykit/esbuild";
 import { EFFECT_WORKER_APP_SRC } from "./effect-worker-app.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
-const RUNTIME_ENTRY = resolve(REPO_ROOT, "packages/alloykit-effect/src/runtime.ts");
 const RESULTS_PATH = resolve(REPO_ROOT, "bench/results/multi-runtime.json");
 const LOOP_HOST = "127.0.0.1";
 const ISOLATE_REPLICAS = 16;
@@ -318,7 +317,7 @@ try {
   await esbuild.build({
     ...common,
     outfile: compiledPath,
-    plugins: [alloykitEsbuild({ onUnsupported: "error", runtimeSpecifier: RUNTIME_ENTRY })],
+    plugins: [alloykitEsbuild()],
   });
 
   const [nativeBuf, compiledBuf] = await Promise.all([

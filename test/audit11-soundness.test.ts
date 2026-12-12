@@ -23,9 +23,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
-import { compileBundle, compileBundleAuto } from "@alloykit/alloyc";
-import { lookupOriginalPosition, type SourceMapV3 } from "@alloykit/core";
-import { getOracleEngine } from "./_alloyc-harness.ts";
+import { compileBundle, type SourceMapV3 } from "@alloykit/alloyc";
+import { lookupOriginalPosition } from "./_alloyc-harness.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const DRIZZLE_NODE_MODULES = resolve(REPO_ROOT, ".cache/upstream/drizzle/node_modules");
@@ -41,13 +40,10 @@ afterAll(async () => {
   }
 });
 
-type EngineUnderTest = "rust" | "ts";
+type EngineUnderTest = "rust";
 
 function enginesToRun(): EngineUnderTest[] {
-  if (!process.env.ALLOYKIT_ORACLE_ENGINE) return ["rust", "ts"];
-  const env = getOracleEngine();
-  if (env === "rust") return ["rust"];
-  return ["ts"];
+  return ["rust"];
 }
 
 async function runDiff(
@@ -95,34 +91,20 @@ async function runDiff(
   const natMod = await import(pathToFileURL(natPath).href + "?t=" + Math.random());
   const expected = await runFn(natMod);
 
-  const engines = opts.engines ?? enginesToRun();
-  for (const engine of engines) {
-    const optPath = join(dir, `opt.${engine}.mjs`);
-    const compiled =
-      engine === "rust"
-        ? (
-            await compileBundleAuto(src, {
-              filePath: natPath,
-              ...(sourceMap ? { sourceMap } : {}),
-              target: "cloudflare-workerd-v8",
-              minify: true,
-              engine: "rust",
-            })
-          ).code
-        : (
-            await compileBundle(src, {
-              filePath: natPath,
-              ...(sourceMap ? { sourceMap } : {}),
-              target: "cloudflare-workerd-v8",
-              minify: true,
-            })
-          ).code;
+  const optPath = join(dir, "opt.rust.mjs");
+  const compiled = (
+    await compileBundle(src, {
+      filePath: natPath,
+      ...(sourceMap ? { sourceMap } : {}),
+      target: "cloudflare-workerd-v8",
+      minify: true,
+    })
+  ).code;
 
-    await writeFile(optPath, compiled, "utf8");
-    const optMod = await import(pathToFileURL(optPath).href + "?t=" + Math.random());
-    const actual = await runFn(optMod);
-    expect(actual).toEqual(expected);
-  }
+  await writeFile(optPath, compiled, "utf8");
+  const optMod = await import(pathToFileURL(optPath).href + "?t=" + Math.random());
+  const actual = await runFn(optMod);
+  expect(actual).toEqual(expected);
 }
 
 describe("Formal Audit #11 soundness regression suite (R11-1..R11-10 + R10-13e)", () => {
@@ -306,35 +288,24 @@ describe("Formal Audit #11 soundness regression suite (R11-1..R11-10 + R10-13e)"
     const bundleCode = await Bun.file(bundlePath).text();
     const bundleMap = await Bun.file(`${bundlePath}.map`).text();
 
-    for (const engine of enginesToRun()) {
-      const res =
-        engine === "rust"
-          ? await compileBundleAuto(bundleCode, {
-              filePath: bundlePath,
-              sourceMap: bundleMap,
-              target: "cloudflare-workerd-v8",
-              minify: true,
-              engine: "rust",
-            })
-          : await compileBundle(bundleCode, {
-              filePath: bundlePath,
-              sourceMap: bundleMap,
-              target: "cloudflare-workerd-v8",
-              minify: true,
-            });
+    const res = await compileBundle(bundleCode, {
+      filePath: bundlePath,
+      sourceMap: bundleMap,
+      target: "cloudflare-workerd-v8",
+      minify: true,
+    });
 
-      expect(res.map).toBeDefined();
-      const idx = res.code.indexOf("R11_7_MARKER");
-      expect(idx).toBeGreaterThan(-1);
-      const before = res.code.slice(0, idx);
-      const lines = before.split("\n");
-      const genLine = lines.length;
-      const genCol = lines[lines.length - 1]!.length;
-      const orig = lookupOriginalPosition(res.map as SourceMapV3, genLine, genCol);
-      expect(orig).not.toBeNull();
-      // Original marker is on line 10 of entry.ts (must not shift by TDZ header newlines!)
-      expect(orig!.line).toBe(10);
-    }
+    expect(res.map).toBeDefined();
+    const idx = res.code.indexOf("R11_7_MARKER");
+    expect(idx).toBeGreaterThan(-1);
+    const before = res.code.slice(0, idx);
+    const lines = before.split("\n");
+    const genLine = lines.length;
+    const genCol = lines[lines.length - 1]!.length;
+    const orig = lookupOriginalPosition(res.map as SourceMapV3, genLine, genCol);
+    expect(orig).not.toBeNull();
+    // Original marker is on line 10 of entry.ts (must not shift by TDZ header newlines!)
+    expect(orig!.line).toBe(10);
   });
 
   test("Drizzle (R11-8..R11-10): $defaultFn on runtime undefined, better-sqlite3 sync driver (no .values()), & update().set({ col: undefined })", async () => {

@@ -22,7 +22,6 @@ import {
 } from "./_alloyc-harness.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
-const RUNTIME_ENTRY = resolve(REPO_ROOT, "packages/alloykit-effect/src/runtime.ts");
 
 interface BundlePair {
   readonly nativeCode: string;
@@ -53,33 +52,16 @@ async function buildAndLoadPair(
   const nativeOut = join(dir, "native.mjs");
   const compiledOut = join(dir, "compiled.mjs");
 
-  await esbuild.build({ ...common, sourcemap: isPostBundleOracle(), outfile: nativeOut });
-  if (isPostBundleOracle()) {
-    const nativeCode = await Bun.file(nativeOut).text();
-    const nativeMap = await Bun.file(`${nativeOut}.map`).text();
-    const opt = await compileNativeBundleWithOracle(nativeCode, {
-      filePath: nativeOut,
-      sourceMap: nativeMap,
-      minify: true,
-    });
-    await writeFile(compiledOut, opt.code, "utf8");
-  } else {
-    await esbuild.build({
-      ...common,
-      outfile: compiledOut,
-      plugins: [
-        alloykitEsbuild({
-          onUnsupported: options.onUnsupported ?? "error",
-          runtimeSpecifier: RUNTIME_ENTRY,
-        }),
-      ],
-    });
-  }
-
-  const [nativeCode, compiledCode] = await Promise.all([
-    Bun.file(nativeOut).text(),
-    Bun.file(compiledOut).text(),
-  ]);
+  await esbuild.build({ ...common, sourcemap: true, outfile: nativeOut });
+  const nativeCode = await Bun.file(nativeOut).text();
+  const nativeMap = await Bun.file(`${nativeOut}.map`).text();
+  const opt = await compileNativeBundleWithOracle(nativeCode, {
+    filePath: nativeOut,
+    sourceMap: nativeMap,
+    minify: true,
+  });
+  const compiledCode = opt.code;
+  await writeFile(compiledOut, compiledCode, "utf8");
 
   const [nativeMod, compiledMod] = await Promise.all([
     import(pathToFileURL(nativeOut).href),
@@ -645,7 +627,6 @@ describe("@alloykit/effect differential oracle", () => {
           platform: "neutral",
           mainFields: ["module", "main"],
           nodePaths: [join(REPO_ROOT, "node_modules")],
-          alias: { "@alloykit/effect/runtime": RUNTIME_ENTRY },
           write: false,
           plugins: [alloykitEsbuild({ onUnsupported: "error" })],
         }),

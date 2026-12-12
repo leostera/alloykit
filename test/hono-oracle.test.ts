@@ -446,8 +446,7 @@ describe("@alloykit/hono differential oracle", () => {
           nodePaths: [join(process.cwd(), "node_modules")],
           plugins: [
             alloykitEsbuild({
-              honoRuntimeModule: resolve(process.cwd(), "packages/alloykit-hono/dist/runtime.js"),
-              ts: false,
+              tsOptimize: false,
             }),
           ],
         });
@@ -563,11 +562,7 @@ describe("@alloykit/hono differential oracle", () => {
           outfile: honoOut,
           nodePaths: [schemaNodeModules, join(process.cwd(), "node_modules")],
           plugins: [
-            alloykitEsbuild({
-              honoRuntimeModule: resolve(process.cwd(), "packages/alloykit-hono/dist/runtime.js"),
-              schemaRuntimeModule: resolve(process.cwd(), "packages/alloykit-schema/dist/runtime.js"),
-              nodePaths: [schemaNodeModules, join(process.cwd(), "node_modules")],
-            }),
+            alloykitEsbuild(),
           ],
         });
       }
@@ -651,11 +646,7 @@ describe("@alloykit/hono differential oracle", () => {
           outfile: trpcOut,
           nodePaths: [schemaNodeModules, trpcNodeModules, join(process.cwd(), "node_modules")],
           plugins: [
-            alloykitEsbuild({
-              trpcRuntimeModule: resolve(process.cwd(), "packages/alloykit-trpc/dist/runtime.js"),
-              schemaRuntimeModule: resolve(process.cwd(), "packages/alloykit-schema/dist/runtime.js"),
-              nodePaths: [schemaNodeModules, trpcNodeModules, join(process.cwd(), "node_modules")],
-            }),
+            alloykitEsbuild(),
           ],
         });
       }
@@ -724,10 +715,7 @@ describe("@alloykit/hono differential oracle", () => {
           outfile: effOut,
           nodePaths: [join(process.cwd(), "node_modules")],
           plugins: [
-            alloykitEsbuild({
-              runtimeSpecifier: resolve(process.cwd(), "packages/alloykit-effect/dist/runtime.js"),
-              honoRuntimeModule: resolve(process.cwd(), "packages/alloykit-hono/dist/runtime.js"),
-            }),
+            alloykitEsbuild(),
           ],
         });
       }

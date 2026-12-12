@@ -391,6 +391,7 @@ return p.then(fin);\
         parts.push(format!(
             "function {v}(t,s,hook){{\
 function fin(c,res,next){{\
+res.target=t;\
 if(hook){{const hr=hook(res,c);if(hr instanceof Response)return hr;if(hr&&typeof hr.then===\"function\")return hr.then(x=>x instanceof Response?x:(res.success?(c.req.addValidatedData(t,res.data),next()):c.json(res,400)))}}\
 if(!res.success)return c.json(res,400);\
 c.req.addValidatedData(t,res.data);\

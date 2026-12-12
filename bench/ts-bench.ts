@@ -13,7 +13,7 @@ import * as esbuild from "esbuild";
 import { alloykitEsbuild } from "@alloykit/esbuild";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
-const TS_PKG_ENTRY = resolve(REPO_ROOT, "packages/alloykit-ts/src/index.ts");
+const TS_PKG_ENTRY = resolve(REPO_ROOT, "packages/alloykit-comptime/src/index.ts");
 
 const WORKLOAD_SRC = `
 import { comptime } from "@alloykit/ts";

@@ -13,24 +13,17 @@ import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 import { alloykitEsbuild } from "@alloykit/esbuild";
 import {
-  AlloyXStateUnsupportedError,
-  transformXStateSource,
-  xstateAdapter,
-} from "../packages/alloykit-xstate/src/index.js";
-import {
   compileNativeBundleWithOracle,
   isPerFileOracle,
-  isPostBundleOracle,
   shouldAssertOptimized,
 } from "./_alloyc-harness.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const XSTATE_NODE_MODULES = resolve(REPO_ROOT, ".cache/upstream/xstate/node_modules");
-const XSTATE_RUNTIME = resolve(REPO_ROOT, "packages/alloykit-xstate/src/runtime.ts");
 
 async function buildXStatePair(
   src: string,
-  onUnsupported: "fallback" | "warn" | "error" = "error",
+  _onUnsupported: "fallback" | "warn" | "error" = "error",
 ) {
   const dir = await mkdtemp(join(tmpdir(), "alloykit-xstate-"));
   const entry = join(dir, "machine.ts");
@@ -38,75 +31,26 @@ async function buildXStatePair(
 
   const nodePaths = [XSTATE_NODE_MODULES, join(REPO_ROOT, "node_modules")];
 
-  if (isPostBundleOracle()) {
-    const nOut = join(dir, "native.mjs");
-    const cOut = join(dir, "compiled.mjs");
-    await esbuild.build({
-      entryPoints: [entry],
-      bundle: true,
-      format: "esm",
-      platform: "neutral",
-      mainFields: ["module", "main"],
-      nodePaths,
-      sourcemap: true,
-      outfile: nOut,
-    });
-    const nativeCode = await Bun.file(nOut).text();
-    const nativeMap = await Bun.file(`${nOut}.map`).text();
-    const opt = await compileNativeBundleWithOracle(nativeCode, {
-      filePath: nOut,
-      sourceMap: nativeMap,
-      minify: true,
-    });
-    const compiledCode = opt.code;
-    await writeFile(cOut, compiledCode);
-    const nativeMod = await import(pathToFileURL(nOut).href);
-    const compiledMod = await import(pathToFileURL(cOut).href);
-    return {
-      nativeCode,
-      compiledCode,
-      nativeMod,
-      compiledMod,
-      cleanup: () => rm(dir, { recursive: true, force: true }),
-    };
-  }
-
-  const [nativeRes, compiledRes] = await Promise.all([
-    esbuild.build({
-      entryPoints: [entry],
-      bundle: true,
-      format: "esm",
-      platform: "neutral",
-      mainFields: ["module", "main"],
-      nodePaths,
-      write: false,
-    }),
-    esbuild.build({
-      entryPoints: [entry],
-      bundle: true,
-      format: "esm",
-      platform: "neutral",
-      mainFields: ["module", "main"],
-      nodePaths,
-      alias: {
-        "@alloykit/xstate/runtime": XSTATE_RUNTIME,
-      },
-      write: false,
-      plugins: [
-        alloykitEsbuild({
-          onUnsupported,
-          adapters: [xstateAdapter()],
-        }),
-      ],
-    }),
-  ]);
-
-  const nativeCode = nativeRes.outputFiles?.[0]?.text ?? "";
-  const compiledCode = compiledRes.outputFiles?.[0]?.text ?? "";
-
   const nOut = join(dir, "native.mjs");
   const cOut = join(dir, "compiled.mjs");
-  await writeFile(nOut, nativeCode);
+  await esbuild.build({
+    entryPoints: [entry],
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    mainFields: ["module", "main"],
+    nodePaths,
+    sourcemap: true,
+    outfile: nOut,
+  });
+  const nativeCode = await Bun.file(nOut).text();
+  const nativeMap = await Bun.file(`${nOut}.map`).text();
+  const opt = await compileNativeBundleWithOracle(nativeCode, {
+    filePath: nOut,
+    sourceMap: nativeMap,
+    minify: true,
+  });
+  const compiledCode = opt.code;
   await writeFile(cOut, compiledCode);
 
   const nativeMod = await import(pathToFileURL(nOut).href);
@@ -806,11 +750,6 @@ describe("@alloykit/xstate differential oracle", () => {
     } finally {
       await pair.cleanup();
     }
-
-    // Verify onUnsupported: "error" throws AlloyXStateUnsupportedError
-    expect(() =>
-      transformXStateSource(src, "mixed.ts", { onUnsupported: "error" }),
-    ).toThrow(AlloyXStateUnsupportedError);
   });
 
   test("Graceful fallback on dynamic machine.provide()", async () => {

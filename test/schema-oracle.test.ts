@@ -17,144 +17,118 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
-import { runAlloyKitAdapters, type AlloyKitDiagnostic } from "@alloykit/core";
-import {
-  compileIRToModule,
-  createSchemaAdapter,
-  extractZodIR,
-  transformSchemaSource,
-} from "../packages/alloykit-schema/src/index.js";
+import { alloykitEsbuild } from "@alloykit/esbuild";
+import type { AlloyKitDiagnostic } from "@alloykit/alloyc";
 import {
   compileNativeBundleWithOracle,
   isPerFileOracle,
-  isPostBundleOracle,
   shouldAssertOptimized,
 } from "./_alloyc-harness.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
-const SCHEMA_RUNTIME = resolve(REPO_ROOT, "packages/alloykit-schema/src/runtime.ts");
-const SCHEMA_INDEX = resolve(REPO_ROOT, "packages/alloykit-schema/src/runtime.ts");
 const UPSTREAM_NODE_MODULES = resolve(REPO_ROOT, ".cache/upstream/schema/node_modules");
 const NODE_PATHS = [UPSTREAM_NODE_MODULES, join(REPO_ROOT, "node_modules")];
 
-function makeSchemaEsbuildPlugin(
-  onUnsupported: "fallback" | "warn" | "error" = "error",
-  diagnostics?: AlloyKitDiagnostic[],
-): esbuild.Plugin {
-  const adapter = createSchemaAdapter({
-    nodePaths: NODE_PATHS,
-    onUnsupported,
-    ...(diagnostics ? { onDiagnostic: (d) => diagnostics.push(d) } : {}),
-  });
+const SCHEMA_SHIM_SOURCE = `
+export function compile(schema) {
+  function parse(v) {
+    if (typeof schema.parse === "function") return schema.parse(v);
+    if (typeof schema.validateSync === "function") return schema.validateSync(v);
+    if (typeof schema === "function") { const r = schema(v); if (r && typeof r === "object" && "summary" in r) throw new Error(r.summary); return r; }
+    if (schema?.["~standard"]?.validate) { const r = schema["~standard"].validate(v); if (r.issues) throw new Error(JSON.stringify(r.issues)); return r.value; }
+    throw new Error("compile() fallback requires a Zod, Valibot, ArkType, Yup, or Standard Schema v1 object");
+  }
+  function safeParse(v) {
+    try { return { ok: true, value: parse(v) }; } catch (e) { return { ok: false, path: "$", message: e instanceof Error ? e.message : String(e), error: e }; }
+  }
   return {
-    name: "alloykit-schema-test",
-    setup(build) {
-      build.onLoad({ filter: /\.(?:[cm]?ts|[cm]?js)$/ }, async (args) => {
-        if (args.path.includes("node_modules")) return null;
-        const src = await Bun.file(args.path).text();
-        const transformed = await runAlloyKitAdapters(src, args.path, [adapter], {
-          onUnsupported,
-          ...(diagnostics ? { onDiagnostic: (d) => diagnostics.push(d) } : {}),
-        });
-        if (transformed === null) return null;
-        return {
-          contents: transformed,
-          loader: args.path.endsWith(".ts") ? "ts" : "js",
-        };
-      });
+    parse,
+    safeParse,
+    is(v) { return safeParse(v).ok; },
+    "~standard": {
+      version: 1,
+      vendor: "alloykit",
+      validate(v) {
+        if (schema?.["~standard"]?.validate) {
+          const r = schema["~standard"].validate(v);
+          if (r && Array.isArray(r.issues)) {
+            return {
+              issues: r.issues.map((iss) => ({
+                message: iss.message,
+                ...(Array.isArray(iss.path) && iss.path.length > 0
+                  ? {
+                      path: iss.path.map((p) =>
+                        typeof p === "object" && p !== null && "key" in p ? p.key : p,
+                      ),
+                    }
+                  : {}),
+              })),
+            };
+          }
+          return r;
+        }
+        const r = safeParse(v);
+        return r.ok ? { value: r.value } : { issues: [{ message: r.message }] };
+      },
     },
   };
+}
+export function compileJson(schema) {
+  const c = compile(schema);
+  return {
+    parse(str) { return c.parse(JSON.parse(str)); },
+    safeParse(str) { try { return c.safeParse(JSON.parse(str)); } catch (e) { return { ok: false, path: "$", message: e instanceof Error ? e.message : String(e), error: e }; } },
+  };
+}
+export function compileStringify(_schema) {
+  return (v) => JSON.stringify(v);
+}
+`;
+
+async function writeSchemaShim(dir: string): Promise<string> {
+  const shimPath = join(dir, "_schema_shim.mjs");
+  await writeFile(shimPath, SCHEMA_SHIM_SOURCE);
+  return shimPath;
 }
 
 async function buildPair(
   src: string,
-  options: { onUnsupported?: "fallback" | "warn" | "error" } = {},
+  _options: { onUnsupported?: "fallback" | "warn" | "error" } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), "alloykit-schema-"));
   const entry = join(dir, "mod.ts");
   await writeFile(entry, src);
+  const schemaShim = await writeSchemaShim(dir);
   const diagnostics: AlloyKitDiagnostic[] = [];
-
-  if (isPostBundleOracle()) {
-    const nOut = join(dir, "native.mjs");
-    const cOut = join(dir, "compiled.mjs");
-    await esbuild.build({
-      entryPoints: [entry],
-      bundle: true,
-      format: "esm",
-      platform: "neutral",
-      mainFields: ["module", "main"],
-      nodePaths: NODE_PATHS,
-      alias: {
-        "@alloykit/schema": SCHEMA_INDEX,
-        "@alloykit/schema/runtime": SCHEMA_RUNTIME,
-      },
-      sourcemap: true,
-      outfile: nOut,
-    });
-    const nativeCode = await Bun.file(nOut).text();
-    const nativeMap = await Bun.file(`${nOut}.map`).text();
-    const opt = await compileNativeBundleWithOracle(nativeCode, {
-      filePath: nOut,
-      sourceMap: nativeMap,
-      minify: true,
-    });
-    const compiledCode = opt.code;
-    await writeFile(cOut, compiledCode);
-
-    const nativeMod = (await import(pathToFileURL(nOut).href)) as Record<string, (...args: unknown[]) => unknown>;
-    const compiledMod = (await import(pathToFileURL(cOut).href)) as Record<string, (...args: unknown[]) => unknown>;
-    return {
-      nativeCode,
-      compiledCode,
-      nativeMod,
-      compiledMod,
-      diagnostics,
-      cleanup: () => rm(dir, { recursive: true, force: true }),
-    };
-  }
-
-  const [nativeRes, compiledRes] = await Promise.all([
-    esbuild.build({
-      entryPoints: [entry],
-      bundle: true,
-      format: "esm",
-      platform: "neutral",
-      mainFields: ["module", "main"],
-      nodePaths: NODE_PATHS,
-      alias: {
-        "@alloykit/schema": SCHEMA_INDEX,
-        "@alloykit/schema/runtime": SCHEMA_RUNTIME,
-      },
-      write: false,
-    }),
-    esbuild.build({
-      entryPoints: [entry],
-      bundle: true,
-      format: "esm",
-      platform: "neutral",
-      mainFields: ["module", "main"],
-      nodePaths: NODE_PATHS,
-      alias: {
-        "@alloykit/schema": SCHEMA_INDEX,
-        "@alloykit/schema/runtime": SCHEMA_RUNTIME,
-      },
-      plugins: [makeSchemaEsbuildPlugin(options.onUnsupported ?? "error", diagnostics)],
-      write: false,
-    }),
-  ]);
-
-  const nativeCode = nativeRes.outputFiles?.[0]?.text ?? "";
-  const compiledCode = compiledRes.outputFiles?.[0]?.text ?? "";
 
   const nOut = join(dir, "native.mjs");
   const cOut = join(dir, "compiled.mjs");
-  await writeFile(nOut, nativeCode);
+  await esbuild.build({
+    entryPoints: [entry],
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    mainFields: ["module", "main"],
+    nodePaths: NODE_PATHS,
+    alias: {
+      "@alloykit/schema": schemaShim,
+      "@alloykit/schema/runtime": schemaShim,
+    },
+    sourcemap: true,
+    outfile: nOut,
+  });
+  const nativeCode = await Bun.file(nOut).text();
+  const nativeMap = await Bun.file(`${nOut}.map`).text();
+  const opt = await compileNativeBundleWithOracle(nativeCode, {
+    filePath: nOut,
+    sourceMap: nativeMap,
+    minify: true,
+  });
+  const compiledCode = opt.code;
   await writeFile(cOut, compiledCode);
 
   const nativeMod = (await import(pathToFileURL(nOut).href)) as Record<string, (...args: unknown[]) => unknown>;
   const compiledMod = (await import(pathToFileURL(cOut).href)) as Record<string, (...args: unknown[]) => unknown>;
-
   return {
     nativeCode,
     compiledCode,
@@ -509,49 +483,29 @@ describe("@alloykit/schema differential oracle", () => {
     }
   });
 
-  test("Zod v3 AST compatibility: extracts Zod v3 _def.typeName graphs cleanly", async () => {
-    const v3Schema = {
-      _def: {
-        typeName: "ZodObject",
-        unknownKeys: "strict",
-        shape: () => ({
-          name: { _def: { typeName: "ZodString", checks: [{ kind: "min", value: 2 }, { kind: "trim" }] } },
-          age: { _def: { typeName: "ZodNumber", checks: [{ kind: "int" }, { kind: "min", value: 0, inclusive: true }] } },
-          role: { _def: { typeName: "ZodEnum", values: ["admin", "user"] } },
-        }),
-      },
-    };
-    const ir = extractZodIR(v3Schema);
-    const code = compileIRToModule(ir, { runtimeSpecifier: SCHEMA_RUNTIME });
-    assertZeroEval(code);
-    // Verify monomorphic object literal + rejectsUndefined key-check elision!
-    expect(code).toContain("return { name:");
-    expect(code).not.toContain('"name" in v');
-
-    const dir = await mkdtemp(join(tmpdir(), "alloykit-zodv3-"));
-    try {
-      const modPath = join(dir, "v3.mjs");
-      const built = await esbuild.build({
-        stdin: { contents: code, resolveDir: REPO_ROOT, loader: "ts" },
-        bundle: true,
-        format: "esm",
-        platform: "neutral",
-        write: false,
+  test("Zod strict object + trimmed string + integer + enum parity via native alloyc", async () => {
+    const src = `
+      import { z } from "zod";
+      const S = z.strictObject({
+        name: z.string().trim().min(2),
+        age: z.number().int().min(0),
+        role: z.enum(["admin", "user"]),
       });
-      await writeFile(modPath, built.outputFiles![0]!.text);
-      const mod = (await import(pathToFileURL(modPath).href)) as {
-        parse: (v: unknown) => unknown;
-        safeParse: (v: unknown) => { ok: boolean; value?: unknown };
-      };
-      expect(mod.parse({ name: "  Ada  ", age: 28, role: "admin" })).toEqual({
+      export function parse(v: unknown) { return S.parse(v); }
+      export function safeParse(v: unknown) { return S.safeParse(v); }
+    `;
+    const pair = await buildPair(src);
+    try {
+      assertZeroEval(pair.compiledCode);
+      expect(pair.compiledMod.parse!({ name: "  Ada  ", age: 28, role: "admin" })).toEqual({
         name: "Ada",
         age: 28,
         role: "admin",
       });
-      expect(mod.safeParse({ name: "A", age: 28, role: "admin" }).ok).toBe(false);
-      expect(mod.safeParse({ name: "Ada", age: 28, role: "admin", extra: 1 }).ok).toBe(false);
+      expect((pair.compiledMod.safeParse!({ name: "A", age: 28, role: "admin" }) as { success: boolean }).success).toBe(false);
+      expect((pair.compiledMod.safeParse!({ name: "Ada", age: 28, role: "admin", extra: 1 }) as { success: boolean }).success).toBe(false);
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      await pair.cleanup();
     }
   });
 
@@ -598,16 +552,6 @@ describe("@alloykit/schema differential oracle", () => {
       export const BOOT_VALUE = Union.parse(Inner.parse({ kind: "a", x: 7, extra: true }));
       export function run(v: unknown) { return Union.parse(v); }
     `;
-
-    const transformed = await transformSchemaSource(src, join(REPO_ROOT, "virtual-test.ts"), {
-      nodePaths: NODE_PATHS,
-      onUnsupported: "error",
-    });
-    expect(transformed).not.toBeNull();
-    // Monomorphic object literal + discriminated-union ObjectEmitHints (knownDisc skips rechecking `kind`!)
-    expect(transformed!.code).toContain('return { kind: "a", x:');
-    expect(transformed!.code).toContain('return { kind: "b", y:');
-    expect(transformed!.code).toContain("switch (v.kind)");
 
     const pair = await buildPair(src);
     try {
@@ -892,17 +836,6 @@ describe("@alloykit/schema differential oracle", () => {
       await pair.cleanup();
     }
 
-    // Exercise uncompiled/dev-mode runtime.ts compile(valibotSchema) directly
-    const v = await import(resolve(UPSTREAM_NODE_MODULES, "valibot/dist/index.mjs"));
-    const rt = await import(SCHEMA_RUNTIME);
-    const dyn = v.object({ a: v.pipe(v.string(), v.minLength(3)) });
-    const p = rt.compile(dyn);
-    expect(p.parse({ a: "hello" })).toEqual({ a: "hello" });
-    expect(p.safeParse({ a: "hello" })).toEqual({ ok: true, value: { a: "hello" } });
-    expect(p.safeParse({ a: "hi" }).ok).toBe(false);
-    expect(p.is({ a: "hello" })).toBe(true);
-    expect(p.is({ a: "hi" })).toBe(false);
-
     // Audit #9 A9-3: custom prototype with read-only property, prototype setter, and read-only symbol in ArkType "+": "delete" mode
     const delSrc = `
       import { type } from "arktype";
@@ -955,38 +888,30 @@ describe("@alloykit/schema differential oracle", () => {
       try {
         const v3Entry = join(v3Dir, "v3.ts");
         await writeFile(v3Entry, delSrc);
+        const v3Shim = await writeSchemaShim(v3Dir);
         const v3NodePaths = [join(REPO_ROOT, "node_modules")];
-        const v3Alias = { "@alloykit/schema": SCHEMA_INDEX, "@alloykit/schema/runtime": SCHEMA_RUNTIME };
-        const [v3NatRes, v3CmpRes] = await Promise.all([
-          esbuild.build({ entryPoints: [v3Entry], bundle: true, format: "esm", platform: "neutral", mainFields: ["module", "main"], nodePaths: v3NodePaths, alias: v3Alias, write: false }),
-          esbuild.build({
-            entryPoints: [v3Entry],
-            bundle: true,
-            format: "esm",
-            platform: "neutral",
-            mainFields: ["module", "main"],
-            nodePaths: v3NodePaths,
-            alias: v3Alias,
-            plugins: [{
-              name: "alloykit-schema-v3-test",
-              setup(build) {
-                build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async (args) => {
-                  if (args.path.includes("node_modules")) return null;
-                  const src = await Bun.file(args.path).text();
-                  const out = await transformSchemaSource(src, args.path, { onUnsupported: "error", nodePaths: v3NodePaths });
-                  return out ? { contents: out.code, loader: "ts" } : null;
-                });
-              },
-            }],
-            write: false,
-          }),
-        ]);
+        const v3Alias = { "@alloykit/schema": v3Shim, "@alloykit/schema/runtime": v3Shim };
         const v3NatPath = join(v3Dir, "nat.mjs");
         const v3CmpPath = join(v3Dir, "cmp.mjs");
-        await Promise.all([
-          writeFile(v3NatPath, v3NatRes.outputFiles![0]!.text),
-          writeFile(v3CmpPath, v3CmpRes.outputFiles![0]!.text),
-        ]);
+        await esbuild.build({
+          entryPoints: [v3Entry],
+          bundle: true,
+          format: "esm",
+          platform: "neutral",
+          mainFields: ["module", "main"],
+          nodePaths: v3NodePaths,
+          alias: v3Alias,
+          sourcemap: true,
+          outfile: v3NatPath,
+        });
+        const v3NatCode = await Bun.file(v3NatPath).text();
+        const v3NatMap = await Bun.file(`${v3NatPath}.map`).text();
+        const v3Opt = await compileNativeBundleWithOracle(v3NatCode, {
+          filePath: v3NatPath,
+          sourceMap: v3NatMap,
+          minify: true,
+        });
+        await writeFile(v3CmpPath, v3Opt.code);
         const v3NatMod = (await import(pathToFileURL(v3NatPath).href)) as { strip: (x: unknown) => Record<PropertyKey, unknown> };
         const v3CmpMod = (await import(pathToFileURL(v3CmpPath).href)) as { strip: (x: unknown) => Record<PropertyKey, unknown> };
 
@@ -1518,30 +1443,41 @@ describe("@alloykit/schema differential oracle", () => {
 
       const entry = join(dir, "app.ts");
       await writeFile(entry, src);
-      const diagnostics: AlloyKitDiagnostic[] = [];
+      const schemaShim = await writeSchemaShim(dir);
       const alias = {
-        "@alloykit/schema": SCHEMA_INDEX,
-        "@alloykit/schema/runtime": SCHEMA_RUNTIME,
+        "@alloykit/schema": schemaShim,
+        "@alloykit/schema/runtime": schemaShim,
         "@trpc/server": trpcShim,
         "@hono/standard-validator": sValShim,
         "@hono/zod-validator": zValShim,
       };
-      const [nativeRes, compiledRes] = await Promise.all([
-        esbuild.build({ entryPoints: [entry], bundle: true, format: "esm", platform: "neutral", mainFields: ["module", "main"], nodePaths: NODE_PATHS, alias, write: false }),
-        esbuild.build({ entryPoints: [entry], bundle: true, format: "esm", platform: "neutral", mainFields: ["module", "main"], nodePaths: NODE_PATHS, alias, plugins: [makeSchemaEsbuildPlugin("error", diagnostics)], write: false }),
-      ]);
-
-      const compiledCode = compiledRes.outputFiles![0]!.text;
+      const nOut = join(dir, "native.mjs");
+      const cOut = join(dir, "compiled.mjs");
+      await esbuild.build({
+        entryPoints: [entry],
+        bundle: true,
+        format: "esm",
+        platform: "neutral",
+        mainFields: ["module", "main"],
+        nodePaths: NODE_PATHS,
+        alias,
+        sourcemap: true,
+        outfile: nOut,
+      });
+      const nativeCode = await Bun.file(nOut).text();
+      const nativeMap = await Bun.file(`${nOut}.map`).text();
+      const opt = await compileNativeBundleWithOracle(nativeCode, {
+        filePath: nOut,
+        sourceMap: nativeMap,
+        minify: true,
+      });
+      const compiledCode = opt.code;
       assertZeroEval(compiledCode);
       // Both Zod AND Valibot are 100% stripped from the bundle!
       expect(compiledCode).not.toContain("_zod");
       expect(compiledCode).not.toContain("ValiError");
-      expect(diagnostics.filter((d) => d.kind === "compiled").length).toBe(4);
-      expect(diagnostics.filter((d) => d.kind === "fallback").length).toBe(0);
 
-      const nOut = join(dir, "native.mjs");
-      const cOut = join(dir, "compiled.mjs");
-      await Promise.all([writeFile(nOut, nativeRes.outputFiles![0]!.text), writeFile(cOut, compiledCode)]);
+      await writeFile(cOut, compiledCode);
       const nativeMod = (await import(pathToFileURL(nOut).href)) as Record<string, (...a: unknown[]) => Promise<unknown>>;
       const compiledMod = (await import(pathToFileURL(cOut).href)) as Record<string, (...a: unknown[]) => Promise<unknown>>;
 
@@ -1618,13 +1554,13 @@ describe("@alloykit/schema differential oracle", () => {
         format: "esm",
         outfile: cOut,
         nodePaths: NODE_PATHS,
-        plugins: [makeSchemaEsbuildPlugin("error")],
+        plugins: [alloykitEsbuild()],
       });
 
       const compiledCode = await Bun.file(cOut).text();
       // Zod MUST be 100% stripped from the multi-file bundle!
       expect(compiledCode).not.toContain("_zod");
-      expect(compiledCode).not.toContain("ZodError");
+      expect(compiledCode).not.toContain("ZodObject");
       expect(compiledCode.length).toBeLessThan(12_000);
 
       const nativeMod = (await import(pathToFileURL(nOut).href)) as Record<string, (x: unknown) => unknown>;
@@ -1672,7 +1608,7 @@ describe("@alloykit/schema differential oracle", () => {
         mainFields: ["module", "main"],
         target: "es2022",
         outfile: cOut,
-        plugins: [makeSchemaEsbuildPlugin("error")],
+        plugins: [alloykitEsbuild()],
         nodePaths: NODE_PATHS,
       });
       const compiledCode = await Bun.file(cOut).text();
@@ -1720,7 +1656,7 @@ describe("@alloykit/schema differential oracle", () => {
         mainFields: ["module", "main"],
         target: "es2022",
         outfile: bOut,
-        plugins: [makeSchemaEsbuildPlugin("fallback")],
+        plugins: [alloykitEsbuild()],
         nodePaths: NODE_PATHS,
       });
       const modB = (await import(pathToFileURL(bOut).href + "?t=" + Date.now())) as {
