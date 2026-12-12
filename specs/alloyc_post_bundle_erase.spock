@@ -1,0 +1,124 @@
+// Dual-semantics Spock model for Rust `alloyc` MIR reachability-based
+// whole-library erasure (`crates/alloyc-opt/src/erase.rs`).
+//
+// Models executing top-level bundle statements (native vs post-bundle erased):
+//   1. `sound_post_bundle_erase`: deletes unreachable pure library declarations
+//      and provenance-verified erased-package initializers while preserving
+//      exact observable user side-effect traces (`obs_equiv`).
+//   2. Three negative counterexamples (`expect = invariant`, Formal Audit #10):
+//      - `buggy_r10_1_impure_multi_decl`: dropping an unreachable declarator
+//        with a side-effecting initializer inside `var a = bump(), b = 1;`.
+//      - `buggy_r10_2_unprovenanced_user_init`: deleting an unreachable top-level
+//        call `bootApp()` without verifying erased-package source-map provenance.
+//      - `buggy_r10_3_class_static_init`: treating `class C { static x = ... }`
+//        as pure and deleting its static initializer side effect.
+
+const GUARD_MULTI_DECL_PURITY: Bool;
+const GUARD_PROV_INIT: Bool;
+const GUARD_CLASS_STATIC_INIT: Bool;
+
+type Scenario =
+    | ErasedLibInit
+    | ImpureMultiDecl
+    | UserBootAppCall
+    | ClassWithStaticEff
+
+type Pc = | Init | Eval | Done
+
+struct State {
+    scenario: Scenario,
+    pc: Pc,
+    nat_effects: 0..10,
+    opt_effects: 0..10,
+    opt_erased_stmt: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any sc: Scenario {
+            State {
+                scenario: sc,
+                pc: Init,
+                nat_effects: 0,
+                opt_effects: 0,
+                opt_erased_stmt: false,
+            }
+        }
+    }
+
+    action step(self) -> State {
+        require self.pc != Done;
+        if self.pc == Init {
+            let can_drop =
+                self.scenario == ErasedLibInit
+                || (!GUARD_MULTI_DECL_PURITY && self.scenario == ImpureMultiDecl)
+                || (!GUARD_PROV_INIT && self.scenario == UserBootAppCall)
+                || (!GUARD_CLASS_STATIC_INIT && self.scenario == ClassWithStaticEff);
+            State { ..self, pc: Eval, opt_erased_stmt: can_drop }
+        } else {
+            let nat_eff = if self.scenario == ErasedLibInit { 0 } else { 1 };
+            let opt_eff = if self.opt_erased_stmt { 0 } else { nat_eff };
+            State {
+                ..self,
+                pc: Done,
+                nat_effects: nat_eff,
+                opt_effects: opt_eff,
+            }
+        }
+    }
+
+    fn is_done(self) -> Bool {
+        self.pc == Done
+    }
+
+    fn obs_equiv(self) -> Bool {
+        !self.is_done() || self.nat_effects == self.opt_effects
+    }
+
+    fn erases_dead_lib_init(self) -> Bool {
+        !self.is_done() || self.scenario != ErasedLibInit || self.opt_erased_stmt
+    }
+}
+
+model sound_post_bundle_erase {
+    const GUARD_MULTI_DECL_PURITY = true;
+    const GUARD_PROV_INIT = true;
+    const GUARD_CLASS_STATIC_INIT = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv, State::erases_dead_lib_init];
+}
+
+model buggy_r10_1_impure_multi_decl {
+    const GUARD_MULTI_DECL_PURITY = false;
+    const GUARD_PROV_INIT = true;
+    const GUARD_CLASS_STATIC_INIT = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_r10_2_unprovenanced_user_init {
+    const GUARD_MULTI_DECL_PURITY = true;
+    const GUARD_PROV_INIT = false;
+    const GUARD_CLASS_STATIC_INIT = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_r10_3_class_static_init {
+    const GUARD_MULTI_DECL_PURITY = true;
+    const GUARD_PROV_INIT = true;
+    const GUARD_CLASS_STATIC_INIT = false;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}

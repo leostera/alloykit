@@ -1,0 +1,159 @@
+// Dual-semantics Spock model for Rust `alloyc` post-bundle Hono AOT dispatch
+// (`crates/alloyc-adapter-hono/src/lib.rs`, `crates/alloyc-air/src/hono.rs`).
+//
+// Models request matching, body consumption, URI decoding, and async onError:
+//   - `sound_hono_aot`: per-route param scoping, `_bc` body memoization,
+//     `tryDecodeURI`, and awaited `onError` response merging preserve exact
+//     Hono v5 semantics (`obs_equiv`).
+//   - Four negative counterexamples (Formal Audit #10: R10-11, R10-12a, R10-12b, R10-13a).
+
+const GUARD_BODY_CACHE: Bool;
+const GUARD_PER_ROUTE_PARAMS: Bool;
+const GUARD_TRY_DECODE: Bool;
+const GUARD_ASYNC_ON_ERROR: Bool;
+
+type Scenario =
+    | StaticFastRoute
+    | ValidatorAndHandlerJson
+    | OverlappingRouteParams
+    | MalformedPercentParam
+    | AsyncOnErrorWithHeader
+
+type Pc = | Match | Dispatch | Done
+
+// Status/result codes: 200=ok, 201=paramRoute1, 202=paramRoute2Clobber,
+//                      203=rawMalformedKept, 500=crash500, 502=asyncOnError502
+struct State {
+    scenario: Scenario,
+    pc: Pc,
+    nat_status: 0..600,
+    opt_status: 0..600,
+    nat_body_consumed: Bool,
+    opt_body_consumed: Bool,
+    opt_fast_path: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any sc: Scenario {
+            State {
+                scenario: sc,
+                pc: Match,
+                nat_status: 0,
+                opt_status: 0,
+                nat_body_consumed: false,
+                opt_body_consumed: false,
+                opt_fast_path: false,
+            }
+        }
+    }
+
+    action step(self) -> State {
+        require self.pc != Done;
+        if self.pc == Match {
+            if self.scenario == ValidatorAndHandlerJson {
+                // Validator consumes body once; native caches in _bc, buggy does not
+                State {
+                    ..self,
+                    pc: Dispatch,
+                    nat_body_consumed: true,
+                    opt_body_consumed: !GUARD_BODY_CACHE,
+                }
+            } else {
+                State {
+                    ..self,
+                    pc: Dispatch,
+                    opt_fast_path: self.scenario == StaticFastRoute,
+                }
+            }
+        } else {
+            if self.scenario == StaticFastRoute {
+                State { ..self, pc: Done, nat_status: 200, opt_status: 200 }
+            } else if self.scenario == ValidatorAndHandlerJson {
+                let o = if self.opt_body_consumed { 500 } else { 200 };
+                State { ..self, pc: Done, nat_status: 200, opt_status: o }
+            } else if self.scenario == OverlappingRouteParams {
+                let o = if GUARD_PER_ROUTE_PARAMS { 201 } else { 202 };
+                State { ..self, pc: Done, nat_status: 201, opt_status: o }
+            } else if self.scenario == MalformedPercentParam {
+                let o = if GUARD_TRY_DECODE { 203 } else { 500 };
+                State { ..self, pc: Done, nat_status: 203, opt_status: o }
+            } else {
+                // AsyncOnErrorWithHeader: wrapping Promise with _h turns 502 into 200!
+                let o = if GUARD_ASYNC_ON_ERROR { 502 } else { 200 };
+                State { ..self, pc: Done, nat_status: 502, opt_status: o }
+            }
+        }
+    }
+
+    fn is_done(self) -> Bool {
+        self.pc == Done
+    }
+
+    fn obs_equiv(self) -> Bool {
+        !self.is_done() || self.nat_status == self.opt_status
+    }
+
+    fn static_route_uses_fast_path(self) -> Bool {
+        !self.is_done() || self.scenario != StaticFastRoute || self.opt_fast_path
+    }
+}
+
+model sound_hono_aot {
+    const GUARD_BODY_CACHE = true;
+    const GUARD_PER_ROUTE_PARAMS = true;
+    const GUARD_TRY_DECODE = true;
+    const GUARD_ASYNC_ON_ERROR = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv, State::static_route_uses_fast_path];
+}
+
+model buggy_r10_11_uncached_body {
+    const GUARD_BODY_CACHE = false;
+    const GUARD_PER_ROUTE_PARAMS = true;
+    const GUARD_TRY_DECODE = true;
+    const GUARD_ASYNC_ON_ERROR = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_r10_12a_shared_params_clobber {
+    const GUARD_BODY_CACHE = true;
+    const GUARD_PER_ROUTE_PARAMS = false;
+    const GUARD_TRY_DECODE = true;
+    const GUARD_ASYNC_ON_ERROR = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_r10_12b_raw_decode_uri_error {
+    const GUARD_BODY_CACHE = true;
+    const GUARD_PER_ROUTE_PARAMS = true;
+    const GUARD_TRY_DECODE = false;
+    const GUARD_ASYNC_ON_ERROR = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_r10_13a_async_onerror_200 {
+    const GUARD_BODY_CACHE = true;
+    const GUARD_PER_ROUTE_PARAMS = true;
+    const GUARD_TRY_DECODE = true;
+    const GUARD_ASYNC_ON_ERROR = false;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}

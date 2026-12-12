@@ -9,4 +9,4 @@ import AlloyKit.TsSoundness
 import AlloyKit.DrizzleSql
 import AlloyKit.TrpcRouting
 import AlloyKit.XStateFsm
-import AlloyKit.SchemaMultiFrontend
+import AlloyKit.PostBundleAlloyc

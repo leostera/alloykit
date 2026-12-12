@@ -124,7 +124,7 @@
 {\small\textbf{\color{accentBlue}Abstract.}\enspace
 Modern TypeScript applications rely heavily on expressive declarative libraries---algebraic effect systems (\code{Effect}), schema validators (\code{Zod}, \code{Valibot}, \code{ArkType}, \code{Yup}, \code{Effect Schema}), HTTP and RPC routers (\code{Hono}, \code{tRPC}), typed SQL builders (\code{Drizzle ORM}), and hierarchical statecharts (\code{XState}). Although these libraries offer strong static types and ergonomic composition, they execute by constructing heap-allocated ASTs, fiber schedules, trie routers, and interpreter closures at runtime---paying a steep abstraction tax on every isolate boot and every request. On CSP-restricted edge runtimes such as Cloudflare \workerd{}, dynamic JIT compilation via \code{eval} or \code{new Function} is forbidden, leaving developers trapped between idiomatic abstractions and hand-written boilerplate.
 
-This technical report presents \ak{}, a modular bundle-time staging compiler for TypeScript that eliminates library and language abstraction overhead statically at build time without emitting \code{eval} or runtime code generation. \ak{} unites a shared compiler kernel (\pkg{core}, including LLVM-style AIR target triples) and a default plain-TypeScript optimizer (\pkg{ts}) with six composable library staging adapters (\pkg{effect}, \pkg{schema}, \pkg{hono}, \pkg{drizzle}, \pkg{xstate}, and \pkg{trpc}) across Vite, esbuild, and Bun. Soundness is anchored by a three-tier assurance discipline: \textbf{11 zero-\code{sorry} Lean~4.36.0 proof modules} (4,927 lines, 135 theorems with non-vacuity witnesses and necessity counterexamples), \textbf{64 dual-semantics Spock specifications} (236/236 positive and negative counterexample models), and \textbf{7,516 differential and upstream oracle checks} plus \textbf{2,850+} production Cloudflare Workflows Worker tests. Across all seven adapters benchmarked on Cloudflare \workerd{}, \ak{} shrinks minified library bundles by \textbf{2.2$\times$--154.1$\times$}, cuts per-isolate RSS by \textbf{8.9$\times$--804.3$\times$}, accelerates cold boot by up to \textbf{31.1$\times$}, and speeds up hot-path execution by up to \textbf{373.4$\times$} (and up to \textbf{102.1$\times$} on plain TypeScript, 15/16 ops faster) while guaranteeing deterministic fallback whenever dynamic runtime features are required.\par}
+This technical report presents \ak{}, a modular bundle-time and post-bundle staging compiler for TypeScript that eliminates library and language abstraction overhead statically at build time without emitting \code{eval} or runtime code generation. \ak{} unites a shared compiler kernel (\pkg{core}, including LLVM-style AIR target triples), a default plain-TypeScript optimizer (\pkg{ts}), six composable library staging adapters (\pkg{effect}, \pkg{schema}, \pkg{hono}, \pkg{drizzle}, \pkg{xstate}, and \pkg{trpc}), and a native Rust post-bundle compiler (\code{alloyc}, 9 crates built on Oxc and sandboxed QuickJS via \code{rquickjs} with in-process N-API bindings) across Vite, esbuild, Bun, Rolldown, and Wrangler. Soundness is anchored by a three-tier assurance discipline: \textbf{12 zero-\code{sorry} Lean~4.36.0 proof modules} (5,413 lines, 158 theorems with 14 non-vacuity witnesses and necessity counterexamples), \textbf{67 dual-semantics Spock specifications} (251/251 positive and negative counterexample models), and \textbf{7,564+ differential and upstream oracle checks} plus \textbf{2,850+} production Cloudflare Workflows Worker tests. Across all seven adapters benchmarked on Cloudflare \workerd{}, \ak{} shrinks minified library bundles by \textbf{2.2$\times$--154.1$\times$} (and up to \textbf{99.5\%}, 462\,KB $\to$ 2.22\,KB, via whole-bundle \code{alloyc} erasure), cuts per-isolate RSS by \textbf{8.9$\times$--804.3$\times$}, accelerates cold boot by up to \textbf{31.1$\times$}, and speeds up hot-path execution by up to \textbf{373.4$\times$} (and up to \textbf{102.1$\times$} on plain TypeScript, 15/16 ops faster) while guaranteeing deterministic fallback whenever dynamic runtime features are required.\par}
 \vspace{0.35em}\noindent\rule{\linewidth}{0.6pt}
 \end{quote}
 
@@ -166,77 +166,89 @@ Every non-trivial lowering rule is paired with (i) a mechanized zero-\code{sorry
 
 This technical report serves as the top-level architectural, formal, and empirical synthesis of the entire \ak{} system:
 \begin{enumerate}
-  \item \textbf{Unified Staging Architecture (\S\ref{sec:arch}):} The \pkg{core} compiler kernel, \code{AlloyKitAdapter} protocol, lexical scope tracker, heritage-aware AST pruner, and zero-\code{eval} bundler plugins for Vite, esbuild, and Bun.
-  \item \textbf{Default Plain-TypeScript Staging \& Audit Forensics (\S\ref{sec:ts}):} \pkg{ts} and \code{@alloykit/comptime}, covering pipeline deforestation, \code{const} propagation, CBV inlining, Wave~6--7 passes, fuel-bounded pure AST evaluation, Flambda/ReScript passes (TCO, OCaml array/object-spread/int TRMC, uncurrying, IIFE flattening, flow narrowing, option-bag unboxing), and recoverable Source Map~V3 composition in \pkg{core}---backed by seven formal audits (\textbf{55} root-cause bugs fixed) and a cross-adapter bug hunt (\textbf{51} fixes).
-  \item \textbf{Six Production Library Staging Adapters (\S\ref{sec:adapters}):} Complete technical overview of \pkg{effect}, \pkg{schema} (Zod, Valibot, ArkType, Yup, plus Effect Schema~v4), \pkg{hono}, \pkg{drizzle}, \pkg{xstate}, and \pkg{trpc}.
-  \item \textbf{Mechanized Verification Suite (\S\ref{sec:formal}):} \textbf{11 Lean~4.36.0 modules} (4,927 lines, 135 theorems + 11 non-vacuity witnesses, 0 \code{sorry}, 0 \code{axiom}, 0 \code{native\_decide}), \textbf{64 dual-semantics Spock specs} (236/236 models passing via \code{spock check}), \textbf{7,516 differential and upstream oracle checks} plus \textbf{2,850+} production Cloudflare Workflows tests (22 Vite~8 Workers), \textbf{163/163} \code{mcpfs-server} tests, \textbf{12/12} KeystoneDB \workerd{} tests, and 0 Semguard errors across 105 Datalog rules.
+  \item \textbf{Unified Source-Level \& Post-Bundle Rust Architecture (\S\ref{sec:arch}):} The \pkg{core} compiler kernel, \code{AlloyKitAdapter} protocol, lexical scope tracker, heritage-aware AST pruner, five bundler/deploy integrations (\pkg{vite}, \pkg{esbuild}, \pkg{bun}, \code{@alloykit/rolldown}, \code{@alloykit/wrangler}), and the native 9-crate Rust \code{alloyc} post-bundle compiler (Oxc + sandboxed QuickJS + AIR + MIR reachability library erasure + 1.97\,ms in-process N-API addon).
+  \item \textbf{Default Plain-TypeScript Staging \& Audit Forensics (\S\ref{sec:ts}):} \pkg{ts} and \code{@alloykit/comptime}, covering pipeline deforestation, \code{const} propagation, CBV inlining, Wave~6--7 passes, fuel-bounded pure AST evaluation, Flambda/ReScript passes (TCO, OCaml array/object-spread/int TRMC, uncurrying, IIFE flattening, flow narrowing, option-bag unboxing), and recoverable Source Map~V3 composition in \pkg{core}---backed by ten formal audits (\textbf{86} root-cause bugs caught across TS and Rust \code{alloyc}) and a cross-adapter bug hunt (\textbf{51} fixes).
+  \item \textbf{Six Production Library Staging Adapters (\S\ref{sec:adapters}):} Complete technical overview of \pkg{effect}, \pkg{schema} (Zod, Valibot, ArkType, Yup, plus Effect Schema~v4), \pkg{hono} (including \code{hono/route}), \pkg{drizzle}, \pkg{xstate}, and \pkg{trpc}.
+  \item \textbf{Mechanized Verification Suite (\S\ref{sec:formal}):} \textbf{12 Lean~4.36.0 modules} (5,413 lines, 158 theorems + 14 non-vacuity witnesses, 0 \code{sorry}, 0 \code{axiom}, 0 \code{native\_decide}), \textbf{67 dual-semantics Spock specs} (251/251 models passing via \code{spock check}), \textbf{7,564+ differential and upstream oracle checks} plus \textbf{2,850+} production Cloudflare Workflows tests (22 Vite~8 Workers), \textbf{163/163} \code{mcpfs-server} tests, \textbf{12/12} KeystoneDB \workerd{} tests, and 0 Semguard errors across 105 Datalog rules.
   \item \textbf{End-to-End \workerd{} Empirical Evaluation (\S\ref{sec:eval}):} Five-metric evaluation (minified/gzip bundle size, hot latency, isolate RSS, cold boot, and parity) across all seven adapters---including all four \pkg{schema} frontends (Zod~v4, Valibot~v1, ArkType~v2, Yup~v1) and plain TypeScript (\pkg{ts})---on Cloudflare \workerd{} (V8), supplemented by multi-runtime validation on Node.js~v26 and Bun~1.4.5.
 \end{enumerate}
 
 Four focused companion papers accompany this technical report and provide full operational semantics, proofs, and micro-analyses for individual subsystems: \emph{Paper~1}~\cite{ostera2026effect} covers capability-guided algebraic effect lowering; \emph{Paper~2}~\cite{ostera2026schema} covers zero-\code{eval} schema partial evaluation; \emph{Paper~3}~\cite{ostera2026staging} covers cross-library staging and Hono $\bowtie$ Effect $\bowtie$ Schema fusion; and \emph{Paper~4}~\cite{ostera2026mlts} covers ML compiler optimizations in \pkg{ts} (deforestation, Flambda unboxing, OCaml TRMC, and region reclamation). \Cref{tab:companion-papers} in \S\ref{sec:related} maps each report in detail.
 
 % ==================== SECTION 2 ====================
-\section{Architecture of \pkg{core} and the \code{AlloyKitAdapter} Pipeline}
+\section{Architecture of \pkg{core}, \code{AlloyKitAdapter}, and Post-Bundle Rust \code{alloyc}}
 \label{sec:arch}
 
-\ak{} is structured as a layered monorepo of twelve focused TypeScript packages: one shared compiler kernel (\pkg{core}), a zero-dependency compile-time marker package (\code{@alloykit/comptime}), three bundler integrations (\pkg{vite}, \pkg{esbuild}, \pkg{bun}), one default-on general TypeScript optimizer (\pkg{ts}), and six library-specific staging adapters (\pkg{effect}, \pkg{schema}, \pkg{hono}, \pkg{drizzle}, \pkg{xstate}, \pkg{trpc}).
+\ak{} is structured as a layered monorepo combining fifteen TypeScript packages with a nine-crate native Rust~2024 post-bundle compiler workspace (\fpath{crates/alloyc-*}): one shared TypeScript kernel (\pkg{core}), a compile-time marker package (\code{@alloykit/comptime}), a post-bundle orchestrator (\code{@alloykit/alloyc}), five bundler and deploy integrations (\pkg{vite}, \pkg{esbuild}, \pkg{bun}, \code{@alloykit/rolldown}, and \code{@alloykit/wrangler}), one default-on plain-TypeScript optimizer (\pkg{ts}), and six library adapters (\pkg{effect}, \pkg{schema}, \pkg{hono}, \pkg{drizzle}, \allowbreak\pkg{xstate}, and \pkg{trpc}).
 
 \begin{figure}[t]
 \centering
 \resizebox{\textwidth}{!}{%
 \begin{tikzpicture}[
   font=\sffamily\small,
-  box/.style={draw=accentSlate, rounded corners=3pt, fill=softBg, minimum height=0.95cm, align=center, inner sep=6pt, line width=0.6pt},
-  corebox/.style={draw=accentBlue, rounded corners=4pt, fill=accentBlue!7, minimum height=1.1cm, align=center, inner sep=7pt, line width=0.9pt},
-  adapter/.style={draw=accentTeal, rounded corners=3pt, fill=accentTeal!8, minimum width=2.45cm, minimum height=0.88cm, align=center, inner sep=4pt, line width=0.7pt},
-  outbox/.style={draw=accentAmber, rounded corners=3pt, fill=accentAmber!8, minimum height=0.95cm, align=center, inner sep=6pt, line width=0.8pt},
+  box/.style={draw=accentSlate, rounded corners=3pt, fill=softBg, minimum height=0.88cm, align=center, inner sep=5pt, line width=0.6pt},
+  corebox/.style={draw=accentBlue, rounded corners=4pt, fill=accentBlue!7, minimum height=1.0cm, align=center, inner sep=6pt, line width=0.9pt},
+  adapter/.style={draw=accentTeal, rounded corners=3pt, fill=accentTeal!8, minimum width=2.45cm, minimum height=0.82cm, align=center, inner sep=4pt, line width=0.7pt},
+  rustbox/.style={draw=accentCoral, rounded corners=4pt, fill=accentCoral!7, minimum height=1.0cm, align=center, inner sep=6pt, line width=0.9pt},
+  outbox/.style={draw=accentAmber, rounded corners=3pt, fill=accentAmber!8, minimum height=0.88cm, align=center, inner sep=6pt, line width=0.8pt},
   arr/.style={-{Latex[length=2.4mm,width=1.7mm]}, thick, color=accentSlate}
 ]
   % Top row: Bundlers
-  \node[box, minimum width=3.2cm] (vite) {\textbf{\pkg{vite}}\\Vite / Rollup Plugin};
-  \node[box, minimum width=3.2cm, right=0.55cm of vite] (esbuild) {\textbf{\pkg{esbuild}}\\esbuild \code{onLoad} Plugin};
-  \node[box, minimum width=3.2cm, right=0.55cm of esbuild] (bun) {\textbf{\pkg{bun}}\\Bun.build Plugin};
+  \node[box, minimum width=2.05cm] (vite) {\textbf{\pkg{vite}}\\\scriptsize Vite / Rollup};
+  \node[box, minimum width=2.05cm, right=0.22cm of vite] (esbuild) {\textbf{\pkg{esbuild}}\\\scriptsize esbuild};
+  \node[box, minimum width=2.05cm, right=0.22cm of esbuild] (bun) {\textbf{\pkg{bun}}\\\scriptsize Bun.build};
+  \node[box, minimum width=2.05cm, right=0.22cm of bun] (rolldown) {\textbf{\code{rolldown}}\\\scriptsize Rolldown};
+  \node[box, minimum width=2.05cm, right=0.22cm of rolldown] (wrangler) {\textbf{\code{wrangler}}\\\scriptsize CF Workers};
 
   % Second row: Core kernel
-  \node[corebox, below=0.85cm of esbuild, minimum width=11.0cm] (core) {%
-    \textbf{\color{accentBlue}\pkg{core}: Shared Bundle-Time Staging Kernel}\\[2pt]
-    \footnotesize \code{AlloyKitAdapter} Registry $\;\cdot\;$ Non-Overlapping \code{TextEdit} Engine $\;\cdot\;$ Lexical Scope \& Shadowing Tracker\\
-    \footnotesize Heritage-Aware Dead-Code Pruner (\code{pruning.ts}) $\;\cdot\;$ Zero-\code{eval} Static Slice Extractor (\code{eval-slice.ts})
+  \node[corebox, below=0.68cm of bun, minimum width=11.15cm] (core) {%
+    \textbf{\color{accentBlue}Stage 1 --- Source-Level Staging Kernel (\pkg{core})}\\[2pt]
+    \footnotesize \code{AlloyKitAdapter} Registry $\;\cdot\;$ Non-Overlapping \code{TextEdit} $\;\cdot\;$ Scope Tracker $\;\cdot\;$ Heritage Pruner $\;\cdot\;$ AIR Target Triples
   };
 
   % Third row: Adapters centered cleanly under core.south
-  \node[adapter, below=1.05cm of core.south, xshift=-4.2cm] (ts) {\textbf{\pkg{ts}}\\\scriptsize Default Plain TS};
-  \node[adapter, below=1.05cm of core.south, xshift=-1.4cm] (eff) {\textbf{\pkg{effect}}\\\scriptsize Effect v4 + CPS};
-  \node[adapter, below=1.05cm of core.south, xshift=1.4cm] (sch) {\textbf{\pkg{schema}}\\\scriptsize Zod/Valibot/Ark/Yup};
-  \node[adapter, below=1.05cm of core.south, xshift=4.2cm] (hono) {\textbf{\pkg{hono}}\\\scriptsize Router + Fusion};
+  \node[adapter, below=0.92cm of core.south, xshift=-4.2cm] (ts) {\textbf{\pkg{ts}}\\\scriptsize Default Plain TS};
+  \node[adapter, below=0.92cm of core.south, xshift=-1.4cm] (eff) {\textbf{\pkg{effect}}\\\scriptsize Effect v4 + CPS};
+  \node[adapter, below=0.92cm of core.south, xshift=1.4cm] (sch) {\textbf{\pkg{schema}}\\\scriptsize Zod/Valibot/Ark/Yup};
+  \node[adapter, below=0.92cm of core.south, xshift=4.2cm] (hono) {\textbf{\pkg{hono}}\\\scriptsize Router + Fusion};
 
-  \node[adapter, below=0.45cm of eff, xshift=-1.4cm] (drz) {\textbf{\pkg{drizzle}}\\\scriptsize SQLite / D1 / PG};
-  \node[adapter, below=0.45cm of eff, xshift=1.4cm] (xst) {\textbf{\pkg{xstate}}\\\scriptsize Flat Switch FSM};
-  \node[adapter, below=0.45cm of sch, xshift=1.4cm] (trpc) {\textbf{\pkg{trpc}}\\\scriptsize Flat RPC Dispatch};
+  \node[adapter, below=0.38cm of eff, xshift=-1.4cm] (drz) {\textbf{\pkg{drizzle}}\\\scriptsize SQLite / D1 / PG};
+  \node[adapter, below=0.38cm of eff, xshift=1.4cm] (xst) {\textbf{\pkg{xstate}}\\\scriptsize Flat Switch FSM};
+  \node[adapter, below=0.38cm of sch, xshift=1.4cm] (trpc) {\textbf{\pkg{trpc}}\\\scriptsize Flat RPC Dispatch};
 
   % Bounding box around adapters
   \begin{scope}[on background layer]
-    \node[draw=accentTeal!50, dashed, rounded corners=5pt, fill=accentTeal!2, fit=(ts)(eff)(sch)(hono)(drz)(xst)(trpc), inner sep=8pt, label={[font=\sffamily\footnotesize\bfseries,color=accentTeal]above left:Composable \code{AlloyKitAdapter[]} Pipeline}] (adgroup) {};
+    \node[draw=accentTeal!50, dashed, rounded corners=5pt, fill=accentTeal!2, fit=(ts)(eff)(sch)(hono)(drz)(xst)(trpc), inner sep=7pt, label={[font=\sffamily\footnotesize\bfseries,color=accentTeal]above left:Composable \code{AlloyKitAdapter[]} Pipeline}] (adgroup) {};
   \end{scope}
 
+  % Fourth row: Post-bundle Rust alloyc
+  \node[rustbox, below=0.68cm of adgroup, minimum width=11.15cm] (rust) {%
+    \textbf{\color{accentCoral}Stage 2 --- Post-Bundle Whole-Program Rust Compiler (\code{alloyc}, 9 Crates)}\\[2pt]
+    \footnotesize Oxc Parser/Minifier/SourceMap~V3 $\;\cdot\;$ Provenance Index $\;\cdot\;$ Sandboxed QuickJS (\code{rquickjs}) $\;\cdot\;$ AIR/MIR Library Erasure $\;\cdot\;$ In-Process N-API
+  };
+
   % Bottom row: Output
-  \node[outbox, below=0.85cm of adgroup, minimum width=11.0cm] (out) {%
-    \textbf{\color{accentAmber}Emitted Zero-\code{eval} Standalone JavaScript + Tree-Shaken Bundle}\\[2pt]
-    \footnotesize 0 \code{eval}/\code{new Function} $\;\cdot\;$ Zero-Dep Inline Runtime Helpers $\;\cdot\;$ 100\% Upstream Library Stripping on Static Paths
+  \node[outbox, below=0.68cm of rust, minimum width=11.15cm] (out) {%
+    \textbf{\color{accentAmber}Emitted Zero-\code{eval} Standalone Bundle + Chained Source Map~V3}\\[2pt]
+    \footnotesize 0 \code{eval}/\code{new Function} $\;\cdot\;$ Zero-Dep Inline Runtime $\;\cdot\;$ Up to 99.5\% Whole-Bundle Library Erasure (No \code{node\_modules} Needed)
   };
 
   % Arrows
   \draw[arr] (vite.south) -- (vite.south |- core.north);
-  \draw[arr] (esbuild.south) -- (core.north);
-  \draw[arr] (bun.south) -- (bun.south |- core.north);
+  \draw[arr] (esbuild.south) -- (esbuild.south |- core.north);
+  \draw[arr] (bun.south) -- (core.north);
+  \draw[arr] (rolldown.south) -- (rolldown.south |- core.north);
+  \draw[arr] (wrangler.south) -- (wrangler.south |- core.north);
   \draw[arr] (core.south) -- (adgroup.north);
-  \draw[arr] (adgroup.south) -- (out.north);
+  \draw[arr] (adgroup.south) -- (rust.north);
+  \draw[arr] (rust.south) -- (out.north);
 \end{tikzpicture}%
 }
-\caption{System architecture of \ak{}. Bundler plugins feed TypeScript modules through \pkg{core}'s edit, scope, and pruning engine into an extensible sequence of \code{AlloyKitAdapter} passes, emitting zero-\code{eval} JavaScript that tree-shakes away unused library runtimes.}
+\caption{Two-stage system architecture of \ak{}. Bundler plugins run per-module \code{AlloyKitAdapter} staging (\pkg{core}) before handing bundled JavaScript artifacts (plus optional \code{.js.map}) to the native Rust \code{alloyc} post-bundle compiler for whole-program router/schema specialization, MIR reachability erasure, constant folding, and Oxc minification.}
 \label{fig:alloykit-architecture}
 \end{figure}
 
+\clearpage
 \subsection{The \code{AlloyKitAdapter} Contract and Multi-Pass Composition}
 
 Every staging adapter implements the minimal \code{AlloyKitAdapter} interface defined in \fpath{packages/alloykit-core/src/adapter.ts}:
@@ -261,6 +273,19 @@ Four reusable primitives in \pkg{core} prevent duplicated bugs across all seven 
 \end{itemize}
 
 Architectural purity is further enforced in CI via 105 Datalog rules in Semguard (\fpath{.semguard/rules/compiler-pure.dl}, \fpath{runtime-zero-deps.dl}, and per-adapter soundness checks, passing with 0 errors): compiler modules cannot import \code{vm}/\code{eval}, and emitted runtime helpers must remain strictly zero-dependency.
+
+\subsection{Post-Bundle Whole-Program Compilation with Native Rust \code{alloyc}}
+\label{sec:alloyc-rust}
+
+Per-file bundler plugins face two structural limits in real JavaScript builds: (1) cross-module abstractions (such as Hono sub-routers mounted across separate files or shared Zod schemas imported into \code{zValidator} middleware) lose visibility across module boundaries, and (2) once a bundler merges \code{node\_modules} into an output chunk, package-level \code{"sideEffects": false} metadata disappears, leaving tens to hundreds of kilobytes of dead library class definitions and initializer calls uncollectable by ordinary tree-shakers.
+
+To close both gaps, \ak{} introduces \textbf{\code{alloyc}} (\fpath{crates/}, 9 Rust~2024 crates totaling $\approx$7.2\,kLOC): a standalone post-bundle optimizing compiler that operates directly on already-bundled JavaScript artifacts (unminified or minified, with optional \code{.js.map}) and requires \textbf{zero \code{node\_modules}} at post-bundle time:
+\begin{itemize}
+  \item \textbf{Frontend \& Target Layer (\code{alloyc-air}, \code{alloyc-mir}, \code{alloyc-target-workerd}):} Parses bundles via \textbf{Oxc} (\code{oxc\_parser}), shares the exact 8 canonical AIR Target Triples (\fpath{crates/alloyc-air/src/target.rs}), and lowers domain IRs (\code{SchemaIr}, \code{HonoAppIr}) to zero-dependency straight-line JavaScript.
+  \item \textbf{Provenance \& Post-Bundle Adapters (\code{alloyc-adapter}, \code{alloyc-adapter-hono}, \code{alloyc-adapter-zod}):} Builds a Source Map~V3 package provenance index (falling back to structural AST fingerprinting when no \code{.js.map} is supplied), unfolds cross-file Hono factory sub-routers and \code{hono/route} helpers (\code{routePath}, \code{matchedRoutes}, \code{baseRoutePath}), and slices Zod~v4, Valibot, and \code{z.compile} definitions directly out of the bundle into a \textbf{sandboxed QuickJS runtime} (\code{rquickjs 0.15}, zero host I/O, strict fuel/time budget) for exact schema inspection.
+  \item \textbf{MIR Reachability Erasure, Constant Folding, \& Oxc Minification (\code{alloyc-opt}):} Runs a fixed-point backward reachability graph (\code{erase.rs}) from module exports and live top-level side effects to delete unreachable library runtimes and dead erased-package initializers, followed by whole-bundle constant folding (\code{const\_fold.rs}), \code{oxc\_minifier}, and column-exact \code{oxc\_sourcemap} V3 chaining.
+  \item \textbf{In-Process N-API Addon \& CLI (\code{alloyc-napi}, \code{alloyc-cli}):} Ships both a multi-architecture CLI binary and an in-process N-API addon (\code{compileBundleSync}, \textbf{1.97\,ms} median overhead on standard bundles with zero subprocess spawn) integrated across \pkg{vite}, \pkg{esbuild}, \pkg{bun}, \code{@alloykit/rolldown}, and \code{@alloykit/wrangler}. On real bundled Hono + Zod + \code{zValidator} Workers, \code{alloyc} shrinks output by up to \textbf{99.5\%} (\textbf{462\,KB $\to$ 2.22\,KB} minified; and on an unminified 218.9\,KB / 46.5\,KB\,gz bundle, \textbf{11.0\,KB / 3.26\,KB\,gz}, erasing 545 statements across 5 packages in \textbf{23.1\,ms}).
+\end{itemize}
 
 % ==================== SECTION 3 ====================
 \section{Default Plain-TypeScript Staging (\pkg{ts}) and Formal Audit Forensics}
@@ -312,7 +337,7 @@ For every function $f : \alpha \to \mathrm{String}$, separator $\mathit{sep} : \
 \]
 \end{theorem}
 
-Eight subsequent adversarial audits (\emph{Audits~\#2--\#9}) against Waves~3--7, Bridge~\#4 (\code{Schema.toStandardSchemaV1}), Flambda/ReScript, OCaml TRMC (array, exact int-add, bitwise, object-spread \code{OS-1..3}), Perceus \code{ArrayBuffer} regions (\code{A8-1..3}), pre-\code{await} NLL drops, AIR target triples (\code{cloudflare-\allowbreak workerd-v8}, \code{oven-\allowbreak bun-jsc}, \code{mozilla-\allowbreak firefox-\allowbreak spidermonkey}, etc.), and the cross-engine JIT wave (\code{A9-1..7}) uncovered \textbf{59 additional live-reproduced root-cause bugs}---all fixed, formalized in Lean~4.36.0 and Spock, and independently re-verified. Together with a cross-adapter bug hunt (\textbf{51} fixes), \textbf{119} bugs are permanently regression-tested under \fpath{test/}.
+Nine subsequent adversarial audits (\emph{Audits~\#2--\#10}) against Waves~3--7, Bridge~\#4 (\code{Schema.toStandardSchemaV1}), Flambda/ReScript, OCaml TRMC (array, exact int-add, bitwise, object-spread \code{OS-1..3}), Perceus \code{ArrayBuffer} regions (\code{A8-1..3}), pre-\code{await} NLL drops, AIR target triples, the cross-engine JIT wave (\code{A9-1..7}), and the native Rust \code{alloyc} post-bundle compiler (\emph{Audit~\#10}, \code{R10-1..18}: unprovenanced init-call deletion, impure multi-declarator/class-static pruning, local/destructured \code{const\_fold} shadowing, alias mutation, hoisted \code{var} dead-branch crashes, \code{Record} \code{\_\_proto\_\_} pollution, \code{z.int32()}/non-finite number bounds, uncached \code{\_HonoReq.json()} double-reads, shared param collisions, malformed URI decoding, and async \code{onError} header wrapping) uncovered \textbf{77 additional live-reproduced root-cause bugs}---all formalized in Lean~4.36.0 and Spock. Together with a cross-adapter bug hunt (\textbf{51} fixes), \textbf{137} distinct soundness bugs have been caught and formally characterized.
 
 % ==================== SECTION 4 ====================
 \section{The Six Library Staging Adapters}
@@ -421,15 +446,15 @@ Bundle-time staging compilers fail silently when an optimization violates a subt
 ]
   \node[tier, fill=accentBlue!12, minimum width=7.2cm] (t1) {%
     \textbf{\color{accentBlue}Tier 1: Mechanized Proofs (Lean 4.36.0)}\\[2pt]
-    \footnotesize 11 modules $\cdot$ 4,927 LOC $\cdot$ 135 theorems + 11 witnesses $\cdot$ \textbf{0 \code{sorry}} $\cdot$ \code{lake build} (26 jobs)
+    \footnotesize 12 modules $\cdot$ 5,413 LOC $\cdot$ 158 theorems + 14 witnesses $\cdot$ \textbf{0 \code{sorry}} $\cdot$ \code{lake build} (28 jobs)
   };
   \node[tier, fill=accentTeal!10, draw=accentTeal, minimum width=9.6cm, below=0.45cm of t1] (t2) {%
     \textbf{\color{accentTeal}Tier 2: Dual-Semantics Bounded Model Checking (Spock)}\\[2pt]
-    \footnotesize 64 specifications $\cdot$ \textbf{236/236 models passing} (0.52\,s) $\cdot$ \code{obs\_equiv} + Negative \code{expect = invariant;}
+    \footnotesize 67 specifications $\cdot$ \textbf{251/251 models passing} (0.26\,s) $\cdot$ \code{obs\_equiv} + Negative \code{expect = invariant;}
   };
   \node[tier, fill=accentAmber!10, draw=accentAmber, minimum width=12.0cm, below=0.45cm of t2] (t3) {%
     \textbf{\color{accentAmber}Tier 3: Differential \& Upstream Oracle Corpus}\\[2pt]
-    \footnotesize Local suites (93 tests / 2,764 assertions) + \code{Effect@4.2.1} (1,379) + 3rd-party Effect (2,754) + \code{Hono@5.0.0} (619) = \textbf{7,516 checks} + \textbf{2,850+} Workflows
+    \footnotesize Local suites (95+ suites / 2,812 assertions) + \code{Effect@4.2.1} (1,379) + 3rd-party Effect (2,754) + \code{Hono@5.0.0} (619) = \textbf{7,564+ checks} + \textbf{2,850+} Workflows
   };
 \end{tikzpicture}%
 }
@@ -437,13 +462,13 @@ Bundle-time staging compilers fail silently when an optimization violates a subt
 \label{fig:verification-pyramid}
 \end{figure}
 
-\subsection{Tier 1: Mechanized Lean~4.36.0 Proofs (11 Modules, 4,927 LOC, 135 Theorems, 0 \code{sorry})}
+\subsection{Tier 1: Mechanized Lean~4.36.0 Proofs (12 Modules, 5,413 LOC, 158 Theorems, 0 \code{sorry})}
 
-All eleven Lean~4.36.0 modules reside under \fpath{formal/AlloyKit/}, are unified under \fpath{formal/AlloyKit.lean}, and compile cleanly under \code{lake build} (26 jobs) with \textbf{zero \code{sorry}}, \textbf{zero custom \code{axiom}}, and \textbf{zero \code{native\_decide}}. To eliminate vacuous proofs, every module pairs its positive preservation theorems with both concrete \emph{non-vacuity witness \code{example}s} (demonstrating satisfiable hypotheses on inputs that genuinely transform) and \emph{necessity counterexample theorems} ($\exists x,\, \neg\mathrm{Guard}(x) \land \mathrm{evalBuggy}(x) \neq \mathrm{evalNative}(x)$). \Cref{tab:lean-suite} catalogs every module and its headline theorems.
+All twelve Lean~4.36.0 modules reside under \fpath{formal/AlloyKit/}, are unified under \fpath{formal/AlloyKit.lean}, and compile cleanly under \code{lake build} (28 jobs) with \textbf{zero \code{sorry}}, \textbf{zero custom \code{axiom}}, and \textbf{zero \code{native\_decide}}. To eliminate vacuous proofs, every module pairs its positive preservation theorems with both concrete \emph{non-vacuity witness \code{example}s} (demonstrating satisfiable hypotheses on inputs that genuinely transform) and \emph{necessity counterexample theorems} ($\exists x,\, \neg\mathrm{Guard}(x) \land \mathrm{evalBuggy}(x) \neq \mathrm{evalNative}(x)$). \Cref{tab:lean-suite} catalogs every module and its headline theorems.
 
 \begin{table}[t]
 \centering
-\caption{Complete inventory of \ak{}'s Lean~4.36.0 mechanized proof suite (\fpath{formal/AlloyKit/*.lean}, 4,927 total lines, 135 theorems + 11 non-vacuity witnesses, 0 \code{sorry}, 0 \code{axiom}).}
+\caption{Complete inventory of \ak{}'s Lean~4.36.0 mechanized proof suite (\fpath{formal/AlloyKit/*.lean}, 5,413 total lines, 158 theorems + 14 non-vacuity witnesses, 0 \code{sorry}, 0 \code{axiom}).}
 \label{tab:lean-suite}
 \footnotesize
 \begin{tabularx}{\textwidth}{@{}l r L@{}}
@@ -461,19 +486,20 @@ All eleven Lean~4.36.0 modules reside under \fpath{formal/AlloyKit/}, are unifie
 \code{DrizzleSql.lean} & 505 & \code{select\_staging\_preserves\_sql\_and\_params}, \code{pg\_placeholder\_bijection}, \code{sql\_injection\_noninterference}, \code{left\_join\_all\_null\_collapses}, \code{naive\_sql\_interpolation\_violates\_noninterference} \\
 \code{TrpcRouting.lean} & 329 & \code{flatten\_router\_equiv\_tree} (last-writer-wins \code{mergeRouters}), \code{execChain\_append}, \code{middleware\_error\_short\_circuits}, \code{per\_request\_factory\_reinit\_loses\_state} \\
 \code{XStateFsm.lean} & 408 & \code{flat\_switch\_trace\_bisimulation}, \code{prune\_unconditional\_sound}, \code{exit\_transition\_entry\_order}, \code{reentrant\_fifo\_queue\_order}, \code{lifo\_reentrant\_queue\_diverges\_from\_fifo} \\
+\code{PostBundleAlloyc.lean} & 486 & \code{sound\_bundle\_erasure\_preserves\_trace}, \code{const\_fold\_sound\_under\_guards}, \code{schema\_record\_define\_prop\_preserves\_proto}, \code{hono\_per\_route\_params\_equiv}, \code{hono\_body\_cache\_equiv}, + 16 Audit~\#10 necessity counterexamples \\
 \midrule
-\textbf{Total (11 modules)} & \textbf{4,927} & \textbf{135 theorems + 11 witnesses verified by Lean~4.36.0 kernel (\code{lake build}, 26 jobs, 0 \code{sorry})} \\
+\textbf{Total (12 modules)} & \textbf{5,413} & \textbf{158 theorems + 14 witnesses verified by Lean~4.36.0 kernel (\code{lake build}, 28 jobs, 0 \code{sorry})} \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-\subsection{Tier 2: Dual-Semantics Spock Specifications (64 Specs, 236/236 Models)}
+\subsection{Tier 2: Dual-Semantics Spock Specifications (67 Specs, 251/251 Models)}
 
-Every Spock specification under \fpath{specs/*.spock} models concrete native and compiled execution semantics over finite data (route tables, mutable heaps, sparse arrays, lexical scopes, schema registries, SQL rows, and FSM graphs) and enforces an \textbf{adversarial dual-model discipline}: each file defines a passing \code{fixed} model asserting observational equivalence (\code{obs\_equiv}) plus optimization-firing reachability, alongside negative bug models (\code{expect = invariant;}) where disabling a soundness guard causes simulated compiled execution to genuinely diverge from simulated native execution. Running \code{spock check specs/} exhaustively checks all \textbf{236 models across 64 specifications in 0.52 seconds} (\Cref{tab:spock-suite}).
+Every Spock specification under \fpath{specs/*.spock} models concrete native and compiled execution semantics over finite data (route tables, mutable heaps, sparse arrays, lexical scopes, schema registries, SQL rows, FSM graphs, and post-bundle statement traces) and enforces an \textbf{adversarial dual-model discipline}: each file defines a passing \code{fixed}/\code{sound\_*} model asserting observational equivalence (\code{obs\_equiv}) plus optimization-firing reachability, alongside negative bug models (\code{expect = invariant;}) where disabling a soundness guard causes simulated compiled execution to genuinely diverge from simulated native execution. Running \code{spock check specs/} exhaustively checks all \textbf{251 models across 67 specifications in 0.26 seconds} (\Cref{tab:spock-suite}).
 
 \begin{table}[t]
 \centering
-\caption{Summary of \ak{}'s 64 dual-semantics Spock specifications (236/236 passing models in 0.52\,s). Every spec includes both a passing \code{fixed} model and negative \code{expect = invariant;} counterexample models.}
+\caption{Summary of \ak{}'s 67 dual-semantics Spock specifications (251/251 passing models in 0.26\,s). Every spec includes both a passing sound model and negative \code{expect = invariant;} counterexample models.}
 \label{tab:spock-suite}
 \footnotesize
 \begin{tabularx}{\textwidth}{@{}l c L@{}}
@@ -486,10 +512,11 @@ Every Spock specification under \fpath{specs/*.spock} models concrete native and
 \pkg{drizzle} & 6 / 23 & Parameter binding \& SQL-injection noninterference, insert defaults \& dialect placeholders, join projection \& outer-join runtime-\code{undefined} hydration, scope/ctor soundness, prepared statement cache \& codecs \\
 \pkg{trpc} & 6 / 17 & Middleware \code{ctx} augmentation, batch raw-input memoization \& 207 Multi-Status, escape/type-only export stripping, last-writer-wins \code{mergeRouters}, factory hoist-once, scope shadowing \& mutation \\
 \pkg{effect} & 5 / 14 & Channel unwinding (\code{Fail}/\code{Die}), diamond \code{Layer} memoization, LIFO \code{Scope} finalizers, cross-file private capture, CPS \code{Effect.gen} join points \\
+\code{alloyc} (Rust) & 3 / 15 & Post-bundle MIR reachability library erasure (provenance-gated init deletion, multi-decl \& class-static purity), \code{const\_fold} shadowing/alias/hoisted-\code{var}, prototype-safe \code{Record} \& \code{int32}, Hono per-route params, \code{\_bc} body cache, \code{tryDecodeURI}, async \code{onError} \\
 \pkg{hono} & 4 / 13 & Middleware onion error unwinding, middleware-free method-grouped fast-path dispatch, \code{s/z/vValidator} fusion + custom hook overrides, cross-file sub-router escape soundness \\
 \pkg{core} & 1 / 2 & Heritage-aware AST pruning (\code{heritage\_skip\_bug} never prunes live base class) \\
 \midrule
-\textbf{Total} & \textbf{64 / 236} & \textbf{236 passed, 0 failed across all 8 subsystems (0.52\,s total wall time)} \\
+\textbf{Total} & \textbf{67 / 251} & \textbf{251 passed, 0 failed across all 9 subsystems (0.26\,s total wall time)} \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -498,7 +525,7 @@ Every Spock specification under \fpath{specs/*.spock} models concrete native and
 
 Formal models prove the design; differential oracles test the TypeScript compiler implementation against unmodified upstream libraries on real V8 and JavaScriptCore runtimes:
 \begin{itemize}
-  \item \textbf{Local Equivalence \& Fuzz Suites (9 test files, 93 tests, 2,764 assertions):} Differential oracles for \pkg{effect} (including 250 adversarial Worker payloads, 800 randomized parameterized sync/async executions, and \code{Schema.toStandardSchemaV1} 3-way fusion with Hono), \pkg{schema} (including Standard Schema~v1, static JSON Schema folding, ArkType v2/v3 strip parity, and Hono/tRPC bridges), \pkg{hono} (including \code{s/z/vValidator} fusion), \pkg{drizzle} (live \code{bun:sqlite}, D1 bindings, Postgres dialect, and Hono $\bowtie$ Drizzle fusion), \pkg{xstate} (including 300-event randomized hierarchical fuzzing), \pkg{trpc} (HTTP, batching, middleware, errors, schema fusion), and \pkg{ts} (Waves~1--7, \code{@alloykit/comptime}, \code{fuel-eval}, Flambda/ReScript Phases~1--2, OCaml array/object-spread/int TRMC, Perceus \code{ArrayBuffer} regions, pre-\code{await} NLL drops, AIR target triples, and Source Map~V3)---augmented by \textbf{51} cross-adapter adversarial bug-hunt checks and \textbf{68} formal-audit regressions.
+  \item \textbf{Local Equivalence \& Fuzz Suites (95+ suites, 2,812+ assertions):} Differential oracles covering \pkg{effect} (including 250 adversarial Worker payloads, 800 randomized parameterized sync/async executions, and \code{Schema.toStandardSchemaV1} 3-way fusion with Hono), \pkg{schema} (including Standard Schema~v1, static JSON Schema folding, ArkType v2/v3 strip parity, and Hono/tRPC bridges), \pkg{hono} (including \code{s/z/vValidator} fusion and \code{hono/route}), \pkg{drizzle} (live \code{bun:sqlite}, D1 bindings, Postgres dialect, and Hono $\bowtie$ Drizzle fusion), \pkg{xstate} (including 300-event randomized hierarchical fuzzing), \pkg{trpc} (HTTP, batching, middleware, errors, schema fusion), \pkg{ts} (Waves~1--7, \code{@alloykit/comptime}, \code{fuel-eval}, Flambda/ReScript Phases~1--2, OCaml array/object-spread/int TRMC, Perceus \code{ArrayBuffer} regions, pre-\code{await} NLL drops, AIR target triples, and Source Map~V3), and native Rust \code{alloyc}---augmented by \textbf{51} cross-adapter bug-hunt checks and \textbf{86} formal-audit regressions across Audits~\#1--\#10.
   \item \textbf{Production Worker Integration (Cloudflare Workflows, KeystoneDB \& \code{mcpfs-server}):} Zero-config \code{alloykit()} passes \textbf{2,850+} real Cloudflare Workflows Norns/\workerd{} tests across \textbf{22} Vite~8 Workers (0 regressions), \textbf{12/12} KeystoneDB \workerd{} tests (every route faster: \textbf{2.26$\times$} \code{POST /keystone/acme/put}, \textbf{1.62$\times$} 404, \textbf{1.26$\times$} 400, \textbf{1.15$\times$} \code{/health}; \textbf{$-15.5\%$} gzip bundle; \textbf{427\,ms} Vite build, \textbf{9.3$\times$} faster via \code{SharedEmitRegistry} and batched slice evaluation), and \textbf{163/163} \code{mcpfs-server} tests (\textbf{6.9$\times$} faster Vite build; Zod parsers \textbf{2.85$\times$--9.31$\times$} faster).
   \item \textbf{Upstream \code{Effect-TS/effect@4.2.1} Oracle:} 30 upstream Vitest suites (\textbf{1,379/1,379} tests passing, 0 regressions).
   \item \textbf{Third-Party Effect v4 Ecosystem Oracle:} Real-world libraries compiled end-to-end---\code{effect-machine} (1,955), \code{effetch} (744), and \code{effect-local} (55)---\textbf{2,754/2,754} passing, 0 regressions.
@@ -684,7 +711,7 @@ In the JavaScript ecosystem, general-purpose whole-program optimizers such as \t
 \toprule
 \textbf{Document} & \textbf{File} & \textbf{Primary Focus} \\
 \midrule
-\textbf{Technical Report} & \code{alloykit-technical-report.pdf} & Unified architecture (\pkg{core}, AIR target triples, Source Map~V3, \code{@alloykit/comptime}), \pkg{ts} Wave~6--7 + Flambda/TRMC/regions, all 6 library adapters, 11 Lean~4 modules, 64 Spock specs, and \workerd{} benchmarks (this report). \\
+\textbf{Technical Report} & \code{alloykit-technical-report.pdf} & Unified architecture (\pkg{core}, native Rust \code{alloyc} post-bundle compiler, AIR target triples, Source Map~V3), \pkg{ts} Wave~6--7 + Flambda/TRMC/regions, all 6 library adapters, 12 Lean~4 modules, 67 Spock specs, and \workerd{} benchmarks (this report). \\
 \textbf{Paper 1}~\cite{ostera2026effect} & \code{capability-guided-effect-lowering.pdf} & Formal capability lattice $\mathcal{L}$, Effect v4 sync/async lowering, CPS \code{Effect.gen} erasure, lexical \code{Scope}, diamond \code{Layer} memoization, and multi-runtime benchmarks. \\
 \textbf{Paper 2}~\cite{ostera2026schema} & \code{zero-eval-schema-partial-evaluation.pdf} & Zero-\code{eval} AST partial evaluation for Schema~v4, heritage-aware pruning, \code{TaggedError} yieldability, and CSP-safe validation performance. \\
 \textbf{Paper 3}~\cite{ostera2026staging} & \code{cross-library-bundle-time-staging.pdf} & Multi-adapter staging protocol, \pkg{hono} router compilation, Hono $\bowtie$ Effect $\bowtie$ Schema fusion, 619/619 upstream Hono oracle forensics, and Amdahl's Law analysis. \\
@@ -695,11 +722,11 @@ In the JavaScript ecosystem, general-purpose whole-program optimizers such as \t
 
 \subsection{Limitations and Future Work}
 
-By design, \ak{} stages statically resolvable library graphs and falls back conservatively when routers, schemas, SQL fragments, or statecharts are built dynamically from runtime input. Two active directions extend the framework: (i) \textbf{cross-pass \code{Exit} and intermediate-envelope elision} across adapter boundaries (Hono $\bowtie$ Effect $\bowtie$ Drizzle), and (ii) \textbf{whole-module dataflow specialization} across source files without hurting incremental bundler rebuilds.
+By design, \ak{} stages statically resolvable library graphs and falls back conservatively when routers, schemas, SQL fragments, or statecharts are built dynamically from runtime input. Two active directions extend the framework: (i) \textbf{porting the remaining library adapters} (\pkg{effect}, \pkg{drizzle}, \pkg{xstate}, \pkg{trpc}, and \pkg{ts} ML passes) into the native Rust \code{alloyc} post-bundle workspace alongside Hono and Zod/Valibot, and (ii) \textbf{cross-pass \code{Exit} and intermediate-envelope elision} across adapter boundaries (Hono $\bowtie$ Effect $\bowtie$ Drizzle).
 
 \subsection{Conclusion}
 
-Expressive TypeScript libraries need not trade ergonomics for edge-isolate efficiency. By shifting EDSL interpretation from runtime to bundle time via a shared compiler kernel (\pkg{core}), a default plain-TypeScript optimizer (\pkg{ts}), and six composable staging adapters---backed by zero-\code{sorry} Lean~4.36.0 proofs, counterexample-validated Spock models, and upstream differential oracles---\ak{} delivers 2.2$\times$--154$\times$ smaller bundles, 9$\times$--804$\times$ lower isolate RSS, and up to 373$\times$ faster execution with zero-\code{eval} compatibility and monotone fallback.
+Expressive TypeScript libraries need not trade ergonomics for edge-isolate efficiency. By combining source-level bundle-time staging (\pkg{core}, \pkg{ts}, and six composable adapters) with whole-program post-bundle compilation in native Rust (\code{alloyc}: Oxc + sandboxed QuickJS + AIR + MIR reachability library erasure + in-process N-API)---backed by 12 zero-\code{sorry} Lean~4.36.0 proof modules, 67 counterexample-validated Spock specs, and upstream differential oracles---\ak{} delivers 2.2$\times$--154$\times$ smaller bundles (up to 99.5\% whole-bundle erasure), 9$\times$--804$\times$ lower isolate RSS, and up to 373$\times$ faster execution with zero-\code{eval} compatibility and monotone fallback.
 
 \FloatBarrier
 % ==================== REFERENCES ====================

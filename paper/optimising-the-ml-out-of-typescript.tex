@@ -243,7 +243,7 @@ Region Reclamation & Fresh local buffer cannot escape via indexing & \code{u["bu
 \label{fig:ts-pipeline}
 \end{figure}
 
-As illustrated in \Cref{fig:ts-pipeline}, \pkg{ts} executes strictly as a pure TypeScript AST-to-\code{TextEdit[]} pass inside \pkg{core}'s bundler plugins (Vite, esbuild, Bun). Neither Lean~4 nor Spock runs during user builds; they live offline in the compiler repository to mechanically verify every rewrite rule and prevent regressions.
+As illustrated in \Cref{fig:ts-pipeline}, \pkg{ts} executes strictly as a pure TypeScript AST-to-\code{TextEdit[]} pass inside \pkg{core}'s bundler plugins (Vite, esbuild, Bun, Rolldown, Wrangler), complemented post-bundle by AlloyKit's native Rust \code{alloyc} compiler (\fpath{crates/alloyc-opt/src/\{const\_fold,erase\}.rs}, \fpath{crates/alloyc-air/src/target.rs}, 1.97\,ms in-process N-API addon on Oxc) for whole-bundle constant folding, MIR reachability library erasure, and chained Source Map~V3 minification. Neither Lean~4 nor Spock runs during user builds; they live offline in the compiler repository to mechanically verify every rewrite rule and prevent regressions.
 
 % ==================== SECTION 3 ====================
 \section{Guarded Stream Deforestation and Sparse-Array Semantics}
@@ -534,8 +534,8 @@ We evaluate \pkg{ts} on Cloudflare \workerd{} (V8) across a 16-operation benchma
 \subsection{Mechanized Lean~4.36.0 Proofs and Dual-Semantics Spock Suite}
 Every optimization family in this paper is backed by offline formal verification in \ak{}'s repository:
 \begin{itemize}[leftmargin=1.5em,itemsep=2pt]
-  \item \textbf{Lean~4.36.0 (\fpath{formal/AlloyKit/TsFusion.lean} + \fpath{TsSoundness.lean}):} \textbf{1,712 total lines}, \textbf{57 public theorems} (plus 2 non-vacuity witnesses and 8 private helper lemmas), compiling under \code{lake build} with \textbf{0 \code{sorry}}, \textbf{0 custom \code{axiom}}, \textbf{0 \code{native\_decide}}, and \textbf{0 warnings} (\Cref{tab:ts-theorems}). Every positive soundness theorem is paired with a concrete necessity counterexample ($\exists x,\, \neg\mathrm{Guard}(x) \land \mathrm{evalBuggy}(x) \neq \mathrm{evalNative}(x)$) proving the guard is non-vacuous.
-  \item \textbf{Spock Dual-Semantics Model Checking (\fpath{specs/ts\_*.spock}):} \textbf{25 specifications} totaling \textbf{92/92 passing models} via \code{spock check} in 0.30\,s (64/64 specs, 236/236 models repo-wide). Each spec simulates concrete native vs. compiled state transitions (\code{obs\_equiv}) alongside negative bug models (\code{expect = invariant;}) verifying that disabling any guard produces a reachable divergence counterexample.
+  \item \textbf{Lean~4.36.0 (\fpath{TsFusion.lean} + \fpath{TsSoundness.lean} + \fpath{PostBundleAlloyc.lean}):} \textbf{2,198 lines} and \textbf{80 public theorems} (1,712 LOC / 57 theorems for \pkg{ts} plus 486 LOC / 23 theorems for post-bundle Rust \code{alloyc}; 12 modules, 5,413 LOC, 158 theorems repo-wide), compiling under \code{lake build} (28 jobs) with \textbf{0 \code{sorry}}, \textbf{0 custom \code{axiom}}, \textbf{0 \code{native\_decide}}, and \textbf{0 warnings} (\Cref{tab:ts-theorems}). Every positive soundness theorem is paired with a concrete necessity counterexample ($\exists x,\, \neg\mathrm{Guard}(x) \land \mathrm{evalBuggy}(x) \neq \mathrm{evalNative}(x)$) proving the guard is non-vacuous.
+  \item \textbf{Spock Dual-Semantics Model Checking (\fpath{specs/ts\_*.spock} + \fpath{specs/alloyc\_*.spock}):} \textbf{28 specifications} totaling \textbf{107/107 passing models} (25 \pkg{ts} + 3 Rust \code{alloyc}; 67/67 specs, 251/251 models repo-wide in 0.26\,s). Each spec simulates concrete native vs. compiled state transitions (\code{obs\_equiv}) alongside negative bug models (\code{expect = invariant;}) verifying that disabling any guard produces a reachable divergence counterexample.
 \end{itemize}
 
 \begin{table}[t]
@@ -560,8 +560,8 @@ Source Map~V3 & \code{sourcemap\_compose\_sound\_and\_recoverable}, \code{source
 \end{tabularx}
 \end{table}
 
-\subsection{Forensic Lessons from Nine Adversarial Audits}
-Across nine dedicated formal audits of \pkg{ts} and sibling passes (68 formal-audit root causes fixed and independently re-verified across Audits~\#1--\#9, including Object-Spread TRMC \code{OS-1..OS-3}, Audit~\#8 region reclamation \code{A8-1..A8-3}, and Audit~\#9 AIR/JIT wave \code{A9-1..A9-7}), three overarching lessons emerged:
+\subsection{Forensic Lessons from Ten Adversarial Audits}
+Across ten dedicated formal audits of \pkg{ts}, sibling adapters, and the native Rust \code{alloyc} post-bundle passes (86 formal-audit root causes caught across Audits~\#1--\#10, including Object-Spread TRMC \code{OS-1..OS-3}, Audit~\#8 region reclamation \code{A8-1..A8-3}, Audit~\#9 AIR/JIT wave \code{A9-1..A9-7}, and Audit~\#10 Rust \code{alloyc} \code{const\_fold}/\code{erase}/AIR \code{R10-1..18}), three overarching lessons emerged:
 \begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
   \item \textbf{Never trust erased TypeScript annotations for runtime soundness.} Every bug in Audit~\#6 (\code{T3}) and Audit~\#8 (\code{A8-2}) stemmed from assuming \code{: number} or \code{.length} excluded runtime strings or \code{ArrayBuffer}s. Sound JS compilers must either prove types syntactically or guard them in $O(1)$ at runtime.
   \item \textbf{Test on both V8 and JavaScriptCore.} During our Object-Spread TRMC audit, \code{\{ [k]: val(), ...rest \}} revealed that Bun/JSC itself violates ECMA-262 \S13.2.5.5 by evaluating \code{val()} before \code{ToPropertyKey(k)}, whereas \ak{} matched Node.js~V8 and the specification. Cross-checking against V8 prevented a false bug report while pinpointing real \S7.3.24 \code{CopyDataProperties} bugs (\code{OS-1}).

@@ -1,0 +1,163 @@
+// Dual-semantics Spock model for Rust `alloyc` post-bundle constant folding
+// (`crates/alloyc-opt/src/const_fold.rs`) and Zod/Valibot AIR lowering
+// (`crates/alloyc-air/src/schema.rs`, `crates/alloyc-adapter-zod/src/lib.rs`).
+//
+// Proves every guard from Formal Audit #10 (R10-4b, R10-6, R10-7, R10-8, R10-15a)
+// is both sufficient (sound model passes) and necessary (5 negative counterexamples).
+
+const GUARD_LOCAL_SHADOW: Bool;
+const GUARD_ALIAS_MUT: Bool;
+const GUARD_HOISTED_VAR: Bool;
+const GUARD_PROTO_SAFE: Bool;
+const GUARD_FINITE_INT32: Bool;
+
+type Scenario =
+    | SafeConstFold
+    | LocalConstShadow
+    | AliasMutation
+    | DeadIfHoistedVar
+    | RecordProtoKey
+    | Int32Overflow
+
+type Pc = | Init | Run | Done
+
+// Outcome codes: 1=outerConst, 2=shadowOrMutated, 3=undefinedHoisted,
+//                4=refError, 5=protoClean, 6=protoPolluted, 7=reject, 8=accept
+struct State {
+    scenario: Scenario,
+    pc: Pc,
+    nat_out: 0..10,
+    opt_out: 0..10,
+    opt_applied: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any sc: Scenario {
+            State { scenario: sc, pc: Init, nat_out: 0, opt_out: 0, opt_applied: false }
+        }
+    }
+
+    action step(self) -> State {
+        require self.pc != Done;
+        if self.pc == Init {
+            let apply_fast =
+                self.scenario == SafeConstFold
+                || (!GUARD_LOCAL_SHADOW && self.scenario == LocalConstShadow)
+                || (!GUARD_ALIAS_MUT && self.scenario == AliasMutation)
+                || (!GUARD_HOISTED_VAR && self.scenario == DeadIfHoistedVar)
+                || (!GUARD_PROTO_SAFE && self.scenario == RecordProtoKey)
+                || (!GUARD_FINITE_INT32 && self.scenario == Int32Overflow);
+            State { ..self, pc: Run, opt_applied: apply_fast }
+        } else {
+            if self.scenario == SafeConstFold {
+                State { ..self, pc: Done, nat_out: 1, opt_out: 1 }
+            } else if self.scenario == LocalConstShadow {
+                let o = if self.opt_applied { 1 } else { 2 };
+                State { ..self, pc: Done, nat_out: 2, opt_out: o }
+            } else if self.scenario == AliasMutation {
+                let o = if self.opt_applied { 1 } else { 2 };
+                State { ..self, pc: Done, nat_out: 2, opt_out: o }
+            } else if self.scenario == DeadIfHoistedVar {
+                let o = if self.opt_applied { 4 } else { 3 };
+                State { ..self, pc: Done, nat_out: 3, opt_out: o }
+            } else if self.scenario == RecordProtoKey {
+                let o = if self.opt_applied { 6 } else { 5 };
+                State { ..self, pc: Done, nat_out: 5, opt_out: o }
+            } else {
+                // Int32Overflow (2147483648 rejected natively, accepted without bounds)
+                let o = if self.opt_applied { 8 } else { 7 };
+                State { ..self, pc: Done, nat_out: 7, opt_out: o }
+            }
+        }
+    }
+
+    fn is_done(self) -> Bool {
+        self.pc == Done
+    }
+
+    fn obs_equiv(self) -> Bool {
+        !self.is_done() || self.nat_out == self.opt_out
+    }
+
+    fn folds_safe_const(self) -> Bool {
+        !self.is_done() || self.scenario != SafeConstFold || self.opt_applied
+    }
+}
+
+model sound_const_fold_and_schema {
+    const GUARD_LOCAL_SHADOW = true;
+    const GUARD_ALIAS_MUT = true;
+    const GUARD_HOISTED_VAR = true;
+    const GUARD_PROTO_SAFE = true;
+    const GUARD_FINITE_INT32 = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv, State::folds_safe_const];
+}
+
+model buggy_r10_6_local_shadow {
+    const GUARD_LOCAL_SHADOW = false;
+    const GUARD_ALIAS_MUT = true;
+    const GUARD_HOISTED_VAR = true;
+    const GUARD_PROTO_SAFE = true;
+    const GUARD_FINITE_INT32 = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_r10_7_alias_mutation {
+    const GUARD_LOCAL_SHADOW = true;
+    const GUARD_ALIAS_MUT = false;
+    const GUARD_HOISTED_VAR = true;
+    const GUARD_PROTO_SAFE = true;
+    const GUARD_FINITE_INT32 = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_r10_8_dead_if_hoisted_var {
+    const GUARD_LOCAL_SHADOW = true;
+    const GUARD_ALIAS_MUT = true;
+    const GUARD_HOISTED_VAR = false;
+    const GUARD_PROTO_SAFE = true;
+    const GUARD_FINITE_INT32 = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_r10_4b_record_proto_pollution {
+    const GUARD_LOCAL_SHADOW = true;
+    const GUARD_ALIAS_MUT = true;
+    const GUARD_HOISTED_VAR = true;
+    const GUARD_PROTO_SAFE = false;
+    const GUARD_FINITE_INT32 = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_r10_15a_int32_overflow {
+    const GUARD_LOCAL_SHADOW = true;
+    const GUARD_ALIAS_MUT = true;
+    const GUARD_HOISTED_VAR = true;
+    const GUARD_PROTO_SAFE = true;
+    const GUARD_FINITE_INT32 = false;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
