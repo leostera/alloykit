@@ -162,6 +162,41 @@ export function transformHonoSource(
     scanRefs(sf);
   }
 
+  const trackRouteMeta =
+    source.includes("hono/route") ||
+    source.includes("routePath") ||
+    source.includes("matchedRoutes") ||
+    source.includes("baseRoutePath");
+
+  // Rewrite `import { routePath, matchedRoutes, baseRoutePath } from "hono/route"` to `@alloykit/hono/runtime`
+  const runtimeMod = options.runtimeModule ?? "@alloykit/hono/runtime";
+  const HONO_ROUTE_MAP: Record<string, string> = {
+    routePath: "_routePath",
+    matchedRoutes: "_matchedRoutes",
+    baseRoutePath: "_baseRoutePath",
+  };
+  for (const stmt of sf.statements) {
+    if (
+      ts.isImportDeclaration(stmt) &&
+      ts.isStringLiteral(stmt.moduleSpecifier) &&
+      stmt.moduleSpecifier.text === "hono/route" &&
+      stmt.importClause?.namedBindings &&
+      ts.isNamedImports(stmt.importClause.namedBindings)
+    ) {
+      const elements = stmt.importClause.namedBindings.elements;
+      if (elements.every((el) => !el.isTypeOnly && (el.propertyName ?? el.name).text in HONO_ROUTE_MAP)) {
+        const mapped = elements
+          .map((el) => `${HONO_ROUTE_MAP[(el.propertyName ?? el.name).text]!} as ${el.name.text}`)
+          .join(", ");
+        edits.push({
+          start: stmt.getStart(sf),
+          end: stmt.getEnd(),
+          replacement: `import { ${mapped} } from ${JSON.stringify(runtimeMod)};`,
+        });
+      }
+    }
+  }
+
   for (const app of accepted) {
     if (app.isSubAppOnly && !externalRefSubApps.has(app.id)) {
       edits.push({
@@ -176,7 +211,7 @@ export function transformHonoSource(
       continue;
     }
     const fnName = `__ak_hono_fetch_${app.id}`;
-    const emitted = emitHonoFetch(app.ir, fnName, RUNTIME_REF_MAP, resolveTargetProfile(options.target));
+    const emitted = emitHonoFetch(app.ir, fnName, RUNTIME_REF_MAP, resolveTargetProfile(options.target), trackRouteMeta);
 
     for (const r of app.usedRuntime) allUsedRuntime.add(r);
     for (const r of emitted.usedRuntime) allUsedRuntime.add(r);
@@ -243,7 +278,6 @@ export function transformHonoSource(
   let transformed = applyTextEdits(source, edits);
 
   // Prepend minimal runtime imports & append compiled fetch functions
-  const runtimeMod = options.runtimeModule ?? "@alloykit/hono/runtime";
   const specifiers = [...allUsedRuntime]
     .sort()
     .map((k) => `${RUNTIME_EXPORT_NAME[k]} as ${RUNTIME_REF_MAP[k]}`)

@@ -195,15 +195,15 @@ export function emitHonoFetch(
   fnName: string,
   rt: HonoRuntimeRefs,
   target: TargetProfile = GENERIC_ES_ANY,
+  trackRouteMeta = false,
 ): EmitHonoResult {
   const used = new Set<keyof HonoRuntimeRefs>(["path", "makeApp", "head"]);
   const middlewares = app.entries.filter((e) => e.kind === "middleware");
   const routes = app.entries.filter((e) => e.kind === "route");
   // Middleware-free fast path: safe whenever there is ZERO middleware, every route has 1 handler,
-  // and no handler takes a `next` parameter (first matched route short-circuits immediately, even with
-  // custom app.onError / app.notFound / full _HonoCtx handlers!).
+  // no handler takes a `next` parameter, and route metadata (`hono/route`) is not needed.
   const hasChainedRoutes = routes.some((r) => r.handlers.length > 1 || r.handlers.some((h) => h.usesNext));
-  const hasAnyMiddleware = middlewares.length > 0 || hasChainedRoutes;
+  const hasAnyMiddleware = trackRouteMeta || middlewares.length > 0 || hasChainedRoutes;
   const hasCustomOnError = app.onErrorHandler !== undefined;
   const hasCustomNotFound = app.notFoundHandler !== undefined;
 
@@ -216,6 +216,27 @@ export function emitHonoFetch(
     const v = `${fnName}_h${fnIdx++}`;
     factoryVars.push({ varName: v, exprSrc: src, stmtIdx });
     return v;
+  };
+  let rdIdx = 0;
+  const routeDescCache = new Map<string, string>();
+  const hoistRouteDesc = (method: string, path: string): string => {
+    const normPath = path === "*" ? "/*" : path;
+    const key = `${method}\0${normPath}`;
+    const existing = routeDescCache.get(key);
+    if (existing) return existing;
+    const v = `${fnName}_rd${rdIdx++}`;
+    factoryVars.push({
+      varName: v,
+      exprSrc: `{ method: ${JSON.stringify(method)}, path: ${JSON.stringify(normPath)}, basePath: "/" }`,
+      stmtIdx: -1,
+    });
+    routeDescCache.set(key, v);
+    return v;
+  };
+  const mrPushStmt = (method: string, path: string, count: number): string => {
+    if (!trackRouteMeta || count <= 0) return "";
+    const d = hoistRouteDesc(method, path);
+    return ` __ak_mr.push(${Array(count).fill(d).join(", ")});`;
   };
   let tblIdx = 0;
   // #4: Target-driven O(1) string dispatch: Map.get + dense switch(id) on V8/workerd/generic,
@@ -455,6 +476,7 @@ ${nf.scalarBodyJs}
   lines.push(`  const __ak_method = __ak_req.method;`);
   lines.push(`  const __ak_isHead = __ak_method === "HEAD";`);
   lines.push(`  const __ak_chain = [];`);
+  if (trackRouteMeta) lines.push(`  const __ak_mr = [];`);
   lines.push(`  try {`);
 
   // Split app.entries into:
@@ -514,9 +536,9 @@ ${nf.scalarBodyJs}
           ...emitStaticDispatch(
             entriesArr.map(([p]) => p),
             (idx, ci) => {
-              const hs = entriesArr[idx]![1];
+              const [pathStr, hs] = entriesArr[idx]!;
               const pushArgs = hs.map((x) => `${hoistFn(x.src, x.stmtIdx)}, ${rt.EMPTY_PARAMS}`).join(", ");
-              return [`${ci}__ak_chain.push(${pushArgs}); break;`];
+              return [`${ci}__ak_chain.push(${pushArgs});${mrPushStmt(method, pathStr, hs.length)} break;`];
             },
             "      ",
           ),
@@ -548,7 +570,7 @@ ${nf.scalarBodyJs}
       .map((h) => `${hoistFn(h.rawFnSource, entry.stmtIdx ?? -1)}, ${entryParams}`)
       .join(", ");
     if (pushArgs.length > 0) {
-      lines.push(`      __ak_chain.push(${pushArgs});`);
+      lines.push(`      __ak_chain.push(${pushArgs});${mrPushStmt(entry.methods[0] ?? "ALL", entry.path.raw, entry.handlers.length)}`);
     }
     lines.push(`    }`);
     ei++;
@@ -603,7 +625,7 @@ ${nf.scalarBodyJs}
                   const pushArgs = br.handlers
                     .map((h) => `${hoistFn(h.rawFnSource, br.stmtIdx ?? -1)}, ${rt.EMPTY_PARAMS}`)
                     .join(", ");
-                  return [`${ci}__ak_chain.push(${pushArgs});${setHit} break;`];
+                  return [`${ci}__ak_chain.push(${pushArgs});${mrPushStmt(method, br.path.raw, br.handlers.length)}${setHit} break;`];
                 },
                 "      ",
                 guardPrefix,
@@ -632,7 +654,7 @@ ${nf.scalarBodyJs}
         const pushArgs = r.handlers
           .map((h) => `${hoistFn(h.rawFnSource, r.stmtIdx ?? -1)}, ${entryParams}`)
           .join(", ");
-        if (pushArgs.length > 0) lines.push(`        __ak_chain.push(${pushArgs});`);
+        if (pushArgs.length > 0) lines.push(`        __ak_chain.push(${pushArgs});${mrPushStmt(method, r.path.raw, r.handlers.length)}`);
         if (needHitFlag && ri < list.length - 1) lines.push(`        __ak_hit = true;`);
         lines.push(`      }`);
         ri++;
@@ -650,11 +672,13 @@ ${nf.scalarBodyJs}
   used.add("runChain");
   const nfArg = hasCustomNotFound ? `, ${hoistedNotFound!}` : "";
   lines.push(`    const __ak_c = new ${rt.HonoCtx}(__ak_req, __ak_path, ${rt.EMPTY_PARAMS}, __ak_env, __ak_ctx${nfArg});`);
-  const chainArgs = hasCustomOnError
-    ? `__ak_chain, __ak_c, __ak_isHead, ${hasCustomNotFound ? hoistedNotFound! : "undefined"}, ${hoistedOnError!}`
-    : hasCustomNotFound
-      ? `__ak_chain, __ak_c, __ak_isHead, ${hoistedNotFound!}`
-      : `__ak_chain, __ak_c, __ak_isHead`;
+  const chainArgs = trackRouteMeta
+    ? `__ak_chain, __ak_c, __ak_isHead, ${hasCustomNotFound ? hoistedNotFound! : "undefined"}, ${hasCustomOnError ? hoistedOnError! : "undefined"}, __ak_mr`
+    : hasCustomOnError
+      ? `__ak_chain, __ak_c, __ak_isHead, ${hasCustomNotFound ? hoistedNotFound! : "undefined"}, ${hoistedOnError!}`
+      : hasCustomNotFound
+        ? `__ak_chain, __ak_c, __ak_isHead, ${hoistedNotFound!}`
+        : `__ak_chain, __ak_c, __ak_isHead`;
   lines.push(`    return ${rt.runChain}(${chainArgs});`);
   lines.push(`  } catch (__ak_err) {`);
   lines.push(`    return ${errorCall("__ak_err")};`);

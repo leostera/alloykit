@@ -270,7 +270,53 @@ export function compileBundledHono(
     scanRefs(sf);
   }
 
+/**
+ * Detect bundled `hono/route`'s `matchedRoutes` helper:
+ *   `const matchedRoutes = (c) => c.req[GET_MATCH_RESULT][0].map(([[, route]]) => route);`
+ * Rewriting its body to `(c) => c?.req?._mr ?? []` makes `matchedRoutes`, `routePath`,
+ * `baseRoutePath`, and `basePath` all work with zero Hono router while dropping `GET_MATCH_RESULT`!
+ */
+function findBundledMatchedRoutesEdits(sf: ts.SourceFile, source: string): TextEdit[] {
   const edits: TextEdit[] = [];
+  const isMatchedRoutesText = (txt: string): boolean =>
+    /\.req\[[A-Za-z_$][\w$]*\]\[0\]\.map\(\s*\(\s*\[\s*\[\s*,\s*[A-Za-z_$][\w$]*\s*\]\s*\]\s*\)\s*=>/.test(txt);
+
+  for (const stmt of sf.statements) {
+    if (ts.isVariableStatement(stmt)) {
+      for (const d of stmt.declarationList.declarations) {
+        if (d.initializer) {
+          const txt = source.slice(d.initializer.getStart(sf), d.initializer.getEnd());
+          if (isMatchedRoutesText(txt)) {
+            edits.push({
+              start: d.initializer.getStart(sf),
+              end: d.initializer.getEnd(),
+              replacement: "(c) => c?.req?._mr ?? []",
+            });
+          }
+        }
+      }
+    } else if (ts.isFunctionDeclaration(stmt) && stmt.body) {
+      const txt = source.slice(stmt.body.getStart(sf), stmt.body.getEnd());
+      if (isMatchedRoutesText(txt)) {
+        const paramName = stmt.parameters[0] && ts.isIdentifier(stmt.parameters[0].name) ? stmt.parameters[0].name.text : "c";
+        edits.push({
+          start: stmt.body.getStart(sf),
+          end: stmt.body.getEnd(),
+          replacement: `{ return ${paramName}?.req?._mr ?? []; }`,
+        });
+      }
+    }
+  }
+  return edits;
+}
+
+  const matchedRoutesEdits = findBundledMatchedRoutesEdits(sf, source);
+  const trackRouteMeta =
+    matchedRoutesEdits.length > 0 ||
+    source.includes(".routePath") ||
+    source.includes(".matchedRoutes");
+
+  const edits: TextEdit[] = [...matchedRoutesEdits];
   const allUsedRuntime = new Set<keyof HonoRuntimeRefs>();
   const helperDecls: string[] = [];
   let compiledApps = 0;
@@ -295,7 +341,7 @@ export function compileBundledHono(
     }
 
     const fnName = `${prefix}_fetch_${app.id}`;
-    const emitted = emitHonoFetch(app.ir, fnName, rtMap, target);
+    const emitted = emitHonoFetch(app.ir, fnName, rtMap, target, trackRouteMeta);
     for (const r of app.usedRuntime) allUsedRuntime.add(r);
     for (const r of emitted.usedRuntime) allUsedRuntime.add(r);
 

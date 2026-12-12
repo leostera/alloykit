@@ -259,6 +259,8 @@ class _HonoReq {
   readonly url: string;
   readonly method: string;
   readonly path: string;
+  routeIndex = 0;
+  _mr: ReadonlyArray<{ readonly method: string; readonly path: string; readonly basePath: string }> = [];
   private readonly _ctx: _HonoCtx;
   // Direct class fields instead of Object.create(null) -> 4.27x faster on V8 (zero NameDictionary allocs!)
   private _bcJson: Promise<unknown> | undefined = undefined;
@@ -279,6 +281,14 @@ class _HonoReq {
     this.method = raw.method;
     this.path = path;
     this._ctx = ctx;
+  }
+
+  get matchedRoutes(): ReadonlyArray<{ readonly method: string; readonly path: string; readonly basePath: string }> {
+    return this._mr;
+  }
+
+  get routePath(): string {
+    return this._mr[this.routeIndex]?.path ?? "";
   }
 
   param(key?: string): unknown {
@@ -742,7 +752,9 @@ export function _runChain(
   isHead: boolean,
   customNotFound?: (c: _HonoCtx) => unknown,
   customOnError?: (err: Error, c: _HonoCtx) => unknown,
+  routeMeta?: ReadonlyArray<{ readonly method: string; readonly path: string; readonly basePath: string }>,
 ): Response | Promise<Response> {
+  if (routeMeta) c.req._mr = routeMeta;
   let reachedEnd = false;
 
   const finishRes = (): Response => (isHead ? _head(c.res) : c.res);
@@ -786,7 +798,9 @@ export function _runChain(
     const fn = chain[i] as (ctx: _HonoCtx, next: () => Promise<void>) => unknown;
     const ep = chain[i + 1] as Record<string, string>;
     const prevP = c._params;
+    const prevIdx = c.req.routeIndex;
     c._params = ep;
+    c.req.routeIndex = i >> 1;
     let called = false;
     const next = (): Promise<void> => {
       if (called) return Promise.reject(new Error("next() called multiple times"));
@@ -799,21 +813,25 @@ export function _runChain(
       out = fn(c, next);
     } catch (e) {
       c._params = prevP;
+      c.req.routeIndex = prevIdx;
       return handleErr(e);
     }
     if (_isThenable(out)) {
       return out.then(
         (r) => {
           c._params = prevP;
+          c.req.routeIndex = prevIdx;
           if (r instanceof Response && !c.finalized) c.res = r;
         },
         (e) => {
           c._params = prevP;
+          c.req.routeIndex = prevIdx;
           return handleErr(e);
         },
       ) as Promise<void>;
     }
     c._params = prevP;
+    c.req.routeIndex = prevIdx;
     if (out instanceof Response && !c.finalized) c.res = out;
   };
 
@@ -860,6 +878,22 @@ export function _wrapSubErr(
     }
     return _isThenable(out) ? (out as Promise<unknown>).then(undefined, onErr) : out;
   };
+}
+
+export function _matchedRoutes(c: any): ReadonlyArray<{ readonly method: string; readonly path: string; readonly basePath: string }> {
+  return c?.req?._mr ?? [];
+}
+
+export function _routePath(c: any, index?: number): string {
+  const mr = c?.req?._mr;
+  if (!mr || !mr.length) return "";
+  return mr.at(index ?? c.req.routeIndex ?? 0)?.path ?? "";
+}
+
+export function _baseRoutePath(c: any, index?: number): string {
+  const mr = c?.req?._mr;
+  if (!mr || !mr.length) return "";
+  return mr.at(index ?? c.req.routeIndex ?? 0)?.basePath ?? "";
 }
 
 export function _makeApp(

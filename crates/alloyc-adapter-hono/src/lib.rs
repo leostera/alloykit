@@ -44,7 +44,12 @@ impl BundleAdapter for HonoAdapter {
         let prefix = pick_safe_prefix(ctx.source, "__ak_rh");
         let rt = HonoRuntimeRefs::with_prefix(&prefix);
 
-        let mut edits = Vec::new();
+        let matched_routes_edits = find_bundled_matched_routes_edits(ctx);
+        let track_route_meta = !matched_routes_edits.is_empty()
+            || ctx.source.contains(".routePath")
+            || ctx.source.contains(".matchedRoutes");
+
+        let mut edits = matched_routes_edits;
         let mut all_used_runtime: BTreeSet<&'static str> = BTreeSet::new();
         let mut fetch_decls = Vec::new();
         let mut compiled_sites = 0usize;
@@ -60,7 +65,9 @@ impl BundleAdapter for HonoAdapter {
             {
                 used_validator = true;
             }
-            let emitted = emit_hono_fetch(&app.ir, &fn_name, &rt, &app.used_runtime, ctx.target);
+            let mut app_ir = app.ir.clone();
+            app_ir.track_route_meta = track_route_meta;
+            let emitted = emit_hono_fetch(&app_ir, &fn_name, &rt, &app.used_runtime, ctx.target);
             all_used_runtime.extend(emitted.used_runtime);
             fetch_decls.push(emitted.fetch_fn_decl);
 
@@ -94,6 +101,7 @@ impl BundleAdapter for HonoAdapter {
                 on_error_handler: None,
                 not_found_handler: None,
                 strict_trailing_slash: true,
+                track_route_meta: false,
             };
             let runtime_only =
                 emit_hono_fetch(&dummy, "__unused", &rt, &all_used_runtime, ctx.target);
@@ -122,6 +130,60 @@ impl BundleAdapter for HonoAdapter {
             erased_packages,
         }
     }
+}
+
+/// Detect bundled `hono/route`'s `matchedRoutes` helper:
+/// `const matchedRoutes = (c) => c.req[GET_MATCH_RESULT][0].map(([[, route]]) => route);`
+/// Rewriting its initializer to `(c) => c?.req?._mr ?? []` makes `matchedRoutes`, `routePath`,
+/// `baseRoutePath`, and `basePath` all work while dropping `GET_MATCH_RESULT`!
+fn find_bundled_matched_routes_edits(ctx: &AdapterContext<'_>) -> Vec<TextEdit> {
+    let mut edits = Vec::new();
+    let looks_like_matched_routes = |txt: &str| -> bool {
+        txt.contains(".req[") && txt.contains("][0].map(") && txt.contains("[[,")
+    };
+    for stmt in &ctx.program.body {
+        match stmt {
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    if let Some(init) = &d.init {
+                        let sp = init.span();
+                        let txt = &ctx.source[sp.start as usize..sp.end as usize];
+                        if looks_like_matched_routes(txt) {
+                            edits.push(TextEdit::new(
+                                sp.start as usize,
+                                sp.end as usize,
+                                "(c)=>c?.req?._mr??[]".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(body) = &f.body {
+                    let sp = body.span;
+                    let txt = &ctx.source[sp.start as usize..sp.end as usize];
+                    if looks_like_matched_routes(txt) {
+                        let pname = f
+                            .params
+                            .items
+                            .first()
+                            .and_then(|p| match &p.pattern {
+                                BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+                                _ => None,
+                            })
+                            .unwrap_or("c");
+                        edits.push(TextEdit::new(
+                            sp.start as usize,
+                            sp.end as usize,
+                            format!("{{return {pname}?.req?._mr??[]}}"),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    edits
 }
 
 fn pick_safe_prefix(source: &str, base: &str) -> String {
@@ -1570,6 +1632,7 @@ fn analyze_hono_apps(
                         on_error_handler: app.on_error_handler,
                         not_found_handler: app.not_found_handler,
                         strict_trailing_slash: app.strict_trailing_slash,
+                        track_route_meta: false,
                     },
                     init_start: app.init_start,
                     init_end: app.init_end,

@@ -195,6 +195,7 @@ pub struct HonoAppIr {
     pub on_error_handler: Option<String>,
     pub not_found_handler: Option<String>,
     pub strict_trailing_slash: bool,
+    pub track_route_meta: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -322,9 +323,11 @@ fn emit_inline_runtime(
         // Monomorphic V8-friendly _HonoReq + _HonoCtx (lazy Headers, lazy Map, valid() store)
         parts.push(format!(
             "class {c}_Req{{\
-constructor(r,p,path){{this.raw=r;this._p=p||{{}};this.path=path;this._v=null;this._bc=null}}\
+constructor(r,p,path){{this.raw=r;this._p=p||{{}};this.path=path;this._v=null;this._bc=null;this.routeIndex=0;this._mr=[]}}\
 get url(){{return this.raw.url}}\
 get method(){{return this.raw.method}}\
+get matchedRoutes(){{return this._mr}}\
+get routePath(){{return this._mr[this.routeIndex]?.path??\"\"}}\
 param(k){{return k===undefined?this._p:this._p[k]}}\
 query(k){{const u=this.raw.url,q=u.indexOf(\"?\");if(q===-1)return k===undefined?{{}}:undefined;const sp=new URLSearchParams(u.slice(q+1));return k===undefined?Object.fromEntries(sp.entries()):(sp.has(k)?sp.get(k):undefined)}}\
 queries(k){{const u=this.raw.url,q=u.indexOf(\"?\");if(q===-1)return k===undefined?{{}}:undefined;const sp=new URLSearchParams(u.slice(q+1));if(k!==undefined){{const a=sp.getAll(k);return a.length?a:undefined}}const o={{}};for(const[x,y]of sp.entries())(o[x]||(o[x]=[])).push(y);return o}}\
@@ -344,7 +347,7 @@ get executionCtx(){{return this._ec}}\
 get res(){{if(!this._res)this._res=new Response(null,{{status:404}});return this._res}}\
 set res(v){{if(v){{if(this._h){{const h=new Headers(v.headers);this._h.forEach((val,k)=>h.set(k,val));v=new Response(v.body,{{status:v.status,statusText:v.statusText,headers:h}})}}this._res=v;this.finalized=true}}}}\
 status(s){{this._st=s}}\
-header(k,v,o){{if(!this._h)this._h=new Headers();if(v===undefined)this._h.delete(k);else if(o&&o.append)this._h.append(k,v);else this._h.set(k,v)}}\
+header(k,v,o){{if(this._res){{if(v===undefined)this._res.headers.delete(k);else if(o&&o.append)this._res.headers.append(k,v);else this._res.headers.set(k,v)}}if(!this._h)this._h=new Headers();if(v===undefined)this._h.delete(k);else if(o&&o.append)this._h.append(k,v);else this._h.set(k,v)}}\
 get(k){{return this._var?this._var.get(k):undefined}}\
 set(k,v){{if(!this._var)this._var=new Map();this._var.set(k,v)}}\
 get var(){{return this._var?Object.fromEntries(this._var.entries()):{{}}}}\
@@ -362,19 +365,22 @@ const {c}_RV=Promise.resolve();",
     if used.contains("run_chain") {
         // Monomorphic sync-first middleware onion runner (zero per-step closure allocation on sync path!)
         parts.push(format!(
-            "function {rc}(c,hs,nf,oe){{\
+            "function {rc}(c,hs,nf,oe,mr){{\
+if(mr)c.req._mr=mr;\
 let i=-1;\
 function step(k){{\
 if(k<=i)return Promise.reject(new Error(\"next() called multiple times\"));\
 i=k;\
 const h=k<hs.length?hs[k]:nf;\
 if(!h)return {c}_RV;\
+const prevIdx=c.req.routeIndex;c.req.routeIndex=k;\
 try{{\
 const r=h(c,()=>step(k+1));\
-if(r&&typeof r.then===\"function\")return r.then(v=>{{if(v instanceof Response)c.res=v}},e=>{{c.error=e;c.res=oe(e,c)}});\
+if(r&&typeof r.then===\"function\")return r.then(v=>{{c.req.routeIndex=prevIdx;if(v instanceof Response)c.res=v}},e=>{{c.req.routeIndex=prevIdx;c.error=e;c.res=oe(e,c)}});\
+c.req.routeIndex=prevIdx;\
 if(r instanceof Response)c.res=r;\
 return {c}_RV;\
-}}catch(e){{c.error=e;c.res=oe(e,c);return {c}_RV}}\
+}}catch(e){{c.req.routeIndex=prevIdx;c.error=e;c.res=oe(e,c);return {c}_RV}}\
 }}\
 const p=step(0);\
 if(p==={c}_RV)return c.res;\
@@ -446,7 +452,8 @@ pub fn emit_hono_fetch(
         used.insert("head");
     }
 
-    let needs_full_pipeline = app.on_error_handler.is_some()
+    let needs_full_pipeline = app.track_route_meta
+        || app.on_error_handler.is_some()
         || app.not_found_handler.is_some()
         || app.routes.iter().any(|r| {
             r.is_middleware
@@ -483,8 +490,9 @@ pub fn emit_hono_fetch(
 
     let mut body = String::new();
     body.push_str(&format!(
-        "const __ak_m = __ak_req.method;\nconst __ak_isHead = __ak_m === \"HEAD\";\nconst __ak_em = __ak_isHead ? \"GET\" : __ak_m;\nconst __ak_p = {}(__ak_req.url);\nconst __ak_hs = [];\nlet __ak_ps = {{}};\n",
-        rt.path
+        "const __ak_m = __ak_req.method;\nconst __ak_isHead = __ak_m === \"HEAD\";\nconst __ak_em = __ak_isHead ? \"GET\" : __ak_m;\nconst __ak_p = {}(__ak_req.url);\nconst __ak_hs = [];\n{}let __ak_ps = {{}};\n",
+        rt.path,
+        if app.track_route_meta { "const __ak_mr = [];\n" } else { "" }
     ));
 
     // Hoist handler & validator expressions cleanly inside the dispatcher
@@ -496,6 +504,15 @@ pub fn emit_hono_fetch(
         };
 
         let mut push_stmts = String::new();
+        let meta_desc = if app.track_route_meta {
+            format!(
+                "{{method:{},path:{},basePath:\"/\"}}",
+                serde_json::to_string(route.method.as_str()).unwrap(),
+                serde_json::to_string(&route.path.raw).unwrap()
+            )
+        } else {
+            String::new()
+        };
         for h in &route.handlers {
             let mut h_expr = if let Some(val) = &h.validator {
                 let target_lit = serde_json::to_string(&val.target).unwrap();
@@ -511,6 +528,9 @@ pub fn emit_hono_fetch(
                 h_expr = format!("{}({sub_err}, {h_expr})", rt.wrap_sub_err);
             }
             push_stmts.push_str(&format!("__ak_hs.push({h_expr});"));
+            if app.track_route_meta {
+                push_stmts.push_str(&format!("__ak_mr.push({meta_desc});"));
+            }
         }
 
         if route.path.raw == "*" || route.path.raw == "/*" {
@@ -593,8 +613,9 @@ pub fn emit_hono_fetch(
         rt.ctx_class
     ));
     body.push_str(&format!(
-        "const __ak_out = {}(__ak_c, __ak_hs, {nf_expr}, {oe_expr});\n",
-        rt.run_chain
+        "const __ak_out = {}(__ak_c, __ak_hs, {nf_expr}, {oe_expr}{});\n",
+        rt.run_chain,
+        if app.track_route_meta { ", __ak_mr" } else { "" }
     ));
     if has_get {
         body.push_str(&format!(

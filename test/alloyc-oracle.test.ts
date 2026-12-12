@@ -1197,4 +1197,87 @@ export default {
       expect(await ro.text()).toBe(await rn.text());
     }
   });
+
+  test("hono/route (routePath(c, -1), routePath(c), matchedRoutes(c)) works identically in TS & Rust alloyc while erasing Hono 100%", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "alloyc-hono-route-"));
+    tempDirs.push(dir);
+
+    const src = `
+      import { Hono } from "hono";
+      import { routePath, matchedRoutes } from "hono/route";
+
+      const sub = new Hono();
+      sub.get("/items/:id", (c) =>
+        c.json({ id: c.req.param("id"), self: routePath(c), last: routePath(c, -1), count: matchedRoutes(c).length })
+      );
+
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        await next();
+        c.header("x-route", routePath(c, -1) || "unknown");
+      });
+      app.get("/health", (c) => c.text("ok"));
+      app.route("/api", sub);
+
+      export default app;
+    `;
+    const entry = join(dir, "entry.ts");
+    const bundlePath = join(dir, "bundle.mjs");
+    await writeFile(entry, src);
+    await esbuild.build({
+      entryPoints: [entry],
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      mainFields: ["module", "main"],
+      target: "es2022",
+      minify: true,
+      sourcemap: true,
+      outfile: bundlePath,
+      nodePaths: [resolve(REPO_ROOT, "node_modules")],
+    });
+    const origCode = await readFile(bundlePath, "utf8");
+    const origMap = await readFile(`${bundlePath}.map`, "utf8");
+
+    // 1. TS post-bundle pipeline
+    const tsRes = await compileBundle(origCode, {
+      filePath: bundlePath,
+      sourceMap: origMap,
+      target: "cloudflare-workerd-v8",
+      minify: true,
+    });
+    expect(tsRes.stats.honoAppsCompiled).toBe(1);
+    expect(tsRes.code).not.toContain("SmartRouter");
+    expect(tsRes.code).not.toContain("HonoBase");
+
+    const tsOut = join(dir, "ts.opt.mjs");
+    await writeFile(tsOut, tsRes.code);
+
+    // 2. Native Rust alloyc CLI
+    const rsOut = join(dir, "rs.opt.mjs");
+    const exit = await runCli([bundlePath, "-o", rsOut, "--target", "cloudflare-workerd-v8"]);
+    expect(exit).toBe(0);
+    const rsCode = await readFile(rsOut, "utf8");
+    expect(rsCode).not.toContain("SmartRouter");
+    expect(rsCode).not.toContain("HonoBase");
+
+    const [natMod, tsMod, rsMod] = (await Promise.all([
+      import(pathToFileURL(bundlePath).href + "?t=" + Date.now()),
+      import(pathToFileURL(tsOut).href + "?t=" + Date.now()),
+      import(pathToFileURL(rsOut).href + "?t=" + Date.now()),
+    ])) as Array<{ default: { fetch: (r: Request) => Promise<Response> | Response } }>;
+
+    for (const url of ["http://localhost/health", "http://localhost/api/items/42", "http://localhost/missing"]) {
+      const rn = await natMod!.default.fetch(new Request(url));
+      const rt = await tsMod!.default.fetch(new Request(url));
+      const rr = await rsMod!.default.fetch(new Request(url));
+      expect(rt.status).toBe(rn.status);
+      expect(rr.status).toBe(rn.status);
+      expect(rt.headers.get("x-route")).toBe(rn.headers.get("x-route"));
+      expect(rr.headers.get("x-route")).toBe(rn.headers.get("x-route"));
+      const bn = await rn.text();
+      expect(await rt.text()).toBe(bn);
+      expect(await rr.text()).toBe(bn);
+    }
+  });
 });
