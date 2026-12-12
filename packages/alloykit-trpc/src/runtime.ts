@@ -812,7 +812,15 @@ export function _makeCallerFactory(
       }
       const leaf = segs[segs.length - 1]!;
       const fullPath = segs.join(".");
-      cur[leaf] = (rawInput?: unknown) => dispatch(fullPath, ctx, makeRawCallerThunk(rawInput), null);
+      cur[leaf] = (rawInput?: unknown) => {
+        try {
+          return Promise.resolve(dispatch(fullPath, ctx, makeRawCallerThunk(rawInput), null)).catch((err) => {
+            throw _toTRPCError(err);
+          });
+        } catch (err) {
+          return Promise.reject(_toTRPCError(err));
+        }
+      };
     }
     return root;
   };

@@ -35,11 +35,10 @@ afterAll(async () => {
 type EngineUnderTest = "rust" | "ts";
 
 function enginesToRun(): EngineUnderTest[] {
+  if (!process.env.ALLOYKIT_ORACLE_ENGINE) return ["rust", "ts"];
   const env = getOracleEngine();
   if (env === "rust") return ["rust"];
-  if (env === "ts-postbundle") return ["ts"];
-  // Default `bun test test/` runs BOTH Rust and TS post-bundle engines!
-  return ["rust", "ts"];
+  return ["ts"];
 }
 
 async function runDiff(

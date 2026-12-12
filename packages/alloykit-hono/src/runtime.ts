@@ -457,14 +457,6 @@ export class _HonoCtx {
       this._finalized = true;
       return;
     }
-    if (this._preparedHeaders && r) {
-      const merged = new Headers(r.headers);
-      this._applyPrepared(merged);
-      this._preparedHeaders = null;
-      this._res = new Response(r.body, { status: r.status, statusText: r.statusText, headers: merged });
-      this._finalized = true;
-      return;
-    }
     this._res = r;
     this._finalized = true;
   }
