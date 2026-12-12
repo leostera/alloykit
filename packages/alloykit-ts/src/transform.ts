@@ -1448,6 +1448,9 @@ async function runTsPass(
   const { env: constEnv, importedModules: constImportedModules } = collectImmutableConsts(sf, filePath);
   const { factories, inlinables, importedHelperModules } = collectPureHelpers(sf, source, filePath, budgets);
   const fuelFns = collectFuelPureFunctions(sf);
+  // Audit #7 D7-3: Track ALL identifiers mutated anywhere in the module so indirect closure/helper
+  // mutations (`const clear = () => { x = null; }; if (x != null) { clear(); x?.a; }`) NEVER break flow narrowing!
+  const fileMutatedIds = collectMutatedIdentifiers(sf);
 
   const edits: TextEdit[] = [];
   const hoistedDecls: string[] = [];
@@ -1777,9 +1780,8 @@ async function runTsPass(
         }
       }
       // Phase 2 Flow-sensitive narrowing: propagate proven facts into `then` and `else` branches!
-      const mutThen = collectMutatedIdentifiers(node.thenStatement);
-      const mutElse = node.elseStatement ? collectMutatedIdentifiers(node.elseStatement) : new Set<string>();
-      const { thenFacts, elseFacts } = extractConditionFacts(node.expression, shadowed, mutThen, mutElse);
+      // Use whole-file mutated set (Audit #7 D7-3) so bindings mutated via closures/helpers are never narrowed!
+      const { thenFacts, elseFacts } = extractConditionFacts(node.expression, shadowed, fileMutatedIds, fileMutatedIds);
       if (thenFacts.size > 0 || elseFacts.size > 0) {
         visit(node.expression, shadowed, localConsts, inFunction, flowEnv);
         const thenFlow = new Map<string, FlowFact>(flowEnv);
@@ -1814,23 +1816,40 @@ async function runTsPass(
           const declKw = (init.flags & ts.NodeFlags.Const) !== 0 ? "const" : "let";
           const bodySrc = source.slice(node.statement.getStart(sf), node.statement.getEnd());
 
-          // Build stage prelude inside loop body
+          // Build stage prelude inside loop body (Audit #7 D7-1: preserve sparse holes on .map-only chains!)
+          const hasFilterStage = pipeIr.stages.some((st) => st.kind === "filter");
           let curVar = `__ak_fv${id}`;
-          const stageLines: string[] = [
-            `const ${curVar} = ${arrVar}[${idxVar}];`,
-            `if (${curVar} === undefined && !(${idxVar} in ${arrVar})) continue;`,
-          ];
-          for (let s = 0; s < pipeIr.stages.length; s++) {
-            const st = pipeIr.stages[s]!;
-            if (st.kind === "filter") {
-              stageLines.push(`if (!(${st.bodyExpr.replaceAll(st.param, curVar)})) continue;`);
-            } else if (st.kind === "map") {
-              const nv = `__ak_fs${id}_${s}`;
-              stageLines.push(`const ${nv} = ${st.bodyExpr.replaceAll(st.param, curVar)};`);
-              curVar = nv;
+          const stageLines: string[] = [`const ${curVar} = ${arrVar}[${idxVar}];`];
+          if (hasFilterStage) {
+            stageLines.push(`if (${curVar} === undefined && !(${idxVar} in ${arrVar})) continue;`);
+            for (let s = 0; s < pipeIr.stages.length; s++) {
+              const st = pipeIr.stages[s]!;
+              if (st.kind === "filter") {
+                stageLines.push(`if (!(${st.bodyExpr.replaceAll(st.param, curVar)})) continue;`);
+              } else if (st.kind === "map") {
+                const nv = `__ak_fs${id}_${s}`;
+                stageLines.push(`const ${nv} = ${st.bodyExpr.replaceAll(st.param, curVar)};`);
+                curVar = nv;
+              }
             }
+            stageLines.push(`${declKw} ${loopVar} = ${curVar};`);
+          } else {
+            // .map-only: on sparse hole, skip .map callbacks and yield `undefined` to loop body!
+            const initVar = curVar;
+            const outSlot = `__ak_fo${id}`;
+            const mapSteps: string[] = [];
+            for (let s = 0; s < pipeIr.stages.length; s++) {
+              const st = pipeIr.stages[s]!;
+              if (st.kind === "map") {
+                const nv = `__ak_fs${id}_${s}`;
+                mapSteps.push(`const ${nv} = ${st.bodyExpr.replaceAll(st.param, curVar)};`);
+                curVar = nv;
+              }
+            }
+            stageLines.push(
+              `let ${outSlot}; if (${initVar} === undefined && !(${idxVar} in ${arrVar})) { ${outSlot} = undefined; } else { ${mapSteps.join(" ")} ${outSlot} = ${curVar}; } ${declKw} ${loopVar} = ${outSlot};`,
+            );
           }
-          stageLines.push(`${declKw} ${loopVar} = ${curVar};`);
           const fastLoop = `for (let ${idxVar} = 0, ${lenVar} = ${arrVar}.length; ${idxVar} < ${lenVar}; ${idxVar}++) { ${stageLines.join(" ")} ${bodySrc} }`;
           const fallbackExpr = pipeIr.originalExpr.replace("__AK_RECV__", arrVar);
           const fallbackLoop = `for (${declKw} ${loopVar} of ${fallbackExpr}) ${bodySrc}`;

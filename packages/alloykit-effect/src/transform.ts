@@ -506,12 +506,15 @@ export async function transformEffectSource(
       }
       if (isNsMember(node.expression, "Exit", "isSuccess", ctx, shadowed) && node.arguments.length === 1) {
         pendingCalls.push({ kind: "exitIsSuccess", node, shadowed });
-        coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
+        coveredSpans.push({ start: node.expression.getStart(sf), end: node.expression.getEnd() });
+        // Audit #7 D7-10: Still walk the argument so nested `Effect.runSyncExit(prog)` compiles cleanly!
+        walk(node.arguments[0]!, shadowed);
         return;
       }
       if (isNsMember(node.expression, "Exit", "isFailure", ctx, shadowed) && node.arguments.length === 1) {
         pendingCalls.push({ kind: "exitIsFailure", node, shadowed });
-        coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
+        coveredSpans.push({ start: node.expression.getStart(sf), end: node.expression.getEnd() });
+        walk(node.arguments[0]!, shadowed);
         return;
       }
 
@@ -691,11 +694,10 @@ export async function transformEffectSource(
 
       if (call.kind === "exitIsSuccess") {
         usedExitIsSuccess = true;
-        const argText = source.slice(call.node.arguments[0]!.getStart(sf), call.node.arguments[0]!.getEnd());
         edits.push({
-          start: call.node.getStart(sf),
-          end: call.node.getEnd(),
-          replacement: `${exitIsSuccessName}(${argText})`,
+          start: call.node.expression.getStart(sf),
+          end: call.node.expression.getEnd(),
+          replacement: exitIsSuccessName,
         });
         compiledCount++;
         options.onDiagnostic?.({ filePath, kind: "compiled", site: call.kind });
@@ -704,11 +706,10 @@ export async function transformEffectSource(
 
       if (call.kind === "exitIsFailure") {
         usedExitIsFailure = true;
-        const argText = source.slice(call.node.arguments[0]!.getStart(sf), call.node.arguments[0]!.getEnd());
         edits.push({
-          start: call.node.getStart(sf),
-          end: call.node.getEnd(),
-          replacement: `${exitIsFailureName}(${argText})`,
+          start: call.node.expression.getStart(sf),
+          end: call.node.expression.getEnd(),
+          replacement: exitIsFailureName,
         });
         compiledCount++;
         continue;
@@ -1048,15 +1049,19 @@ export async function transformEffectSource(
     return null;
   }
 
-  // Replace local Layer / Effect helper declarations inside functions when no fallback occurred
-  if (fallbackCount === 0) {
-    for (const local of localPrunableStmts) {
-      const s = local.stmt.getStart(sf);
-      const e = local.stmt.getEnd();
-      const overlaps = edits.some((ed) => !(e <= ed.start || s >= ed.end));
-      if (!overlaps) {
-        edits.push({ start: s, end: e, replacement: local.compiledDecl ?? "" });
-      }
+  // Replace local Layer / Effect helper declarations inside functions when no fallback occurred;
+  // when a sibling function in the same file fell back (fallbackCount > 0), keep the original
+  // declaration AND emit `local.compiledDecl` right alongside it so compiled sites calling
+  // `__ak_leff_*` NEVER hit ReferenceError!
+  for (const local of localPrunableStmts) {
+    const s = local.stmt.getStart(sf);
+    const e = local.stmt.getEnd();
+    const overlaps = edits.some((ed) => !(e <= ed.start || s >= ed.end));
+    if (overlaps) continue;
+    if (fallbackCount === 0) {
+      edits.push({ start: s, end: e, replacement: local.compiledDecl ?? "" });
+    } else if (local.compiledDecl) {
+      edits.push({ start: e, end: e, replacement: `\n${local.compiledDecl}` });
     }
   }
 

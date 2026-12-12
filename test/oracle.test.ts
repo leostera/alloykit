@@ -645,4 +645,61 @@ describe("@alloykit/effect differential oracle", () => {
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("Formal Audit #7 regressions (D7-9 try/finally on fallible yield* suspension parity + D7-10 Exit.isSuccess/isFailure wrapping Effect.runSyncExit)", async () => {
+    const src = `
+      import { Effect, Exit } from "effect";
+
+      // D7-9: Effect.gen try/finally MUST NOT run finally when yield* Effect.fail(...) suspends generator!
+      export function d7_9_sync() {
+        const log: string[] = [];
+        const exit = Effect.runSyncExit(Effect.gen(function* () {
+          try {
+            log.push("try");
+            yield* Effect.fail("boom");
+          } finally {
+            log.push("finally");
+          }
+        }));
+        return { ok: Exit.isSuccess(exit), log };
+      }
+
+      export async function d7_9_async() {
+        const log: string[] = [];
+        const exit = await Effect.runPromiseExit(Effect.gen(function* () {
+          try {
+            log.push("try");
+            yield* Effect.fail("boom");
+          } finally {
+            log.push("finally");
+          }
+        }));
+        return { ok: Exit.isSuccess(exit), log };
+      }
+
+      // D7-10: Exit.isSuccess(Effect.runSyncExit(prog)) & Exit.isFailure(...) MUST compile inner runner cleanly!
+      export function d7_10(n: number) {
+        const prog = Effect.gen(function* () {
+          if (n < 0) return yield* Effect.fail("neg");
+          return n * 2;
+        });
+        return {
+          ok: Exit.isSuccess(Effect.runSyncExit(prog)),
+          fail: Exit.isFailure(Effect.runSyncExit(prog)),
+        };
+      }
+    `;
+
+    const pair = await buildAndLoadPair(src, { onUnsupported: "fallback" });
+    try {
+      expect(pair.compiledMod.d7_9_sync()).toEqual(pair.nativeMod.d7_9_sync());
+      expect(pair.compiledMod.d7_9_sync().log).toEqual(["try"]);
+      expect(await pair.compiledMod.d7_9_async()).toEqual(await pair.nativeMod.d7_9_async());
+      expect((await pair.compiledMod.d7_9_async()).log).toEqual(["try"]);
+      expect(pair.compiledMod.d7_10(5)).toEqual({ ok: true, fail: false });
+      expect(pair.compiledMod.d7_10(-1)).toEqual({ ok: false, fail: true });
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

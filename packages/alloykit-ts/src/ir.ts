@@ -298,7 +298,9 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number): string {
       ? [`if (${valVar} === undefined && !(${idxVar} in ${arrVar})) { if (${firstVar}) { ${firstVar} = false; } else { ${outVar} += __ak_sep${id}; } continue; }`]
       : ir.terminal.kind === "mathExtreme" && !hasFilterOrFlatMap
         ? [`if (${valVar} === undefined && !(${idxVar} in ${arrVar})) return NaN;`]
-        : [`if (${valVar} === undefined && !(${idxVar} in ${arrVar})) continue;`]),
+        : (ir.terminal.kind === "find" || ir.terminal.kind === "findIndex") && !hasFilterOrFlatMap
+          ? [`if (${valVar} === undefined && !(${idxVar} in ${arrVar})) { ${leafEmitter("undefined").join(" ")} continue; }`]
+          : [`if (${valVar} === undefined && !(${idxVar} in ${arrVar})) continue;`]),
     ...innerLoop,
     `}`,
     ...epilogue,
@@ -495,38 +497,56 @@ export function serializeComptimeValue(value: unknown, seen: Set<object> = new S
   }
 
   const obj = value as object;
+  // Audit #7 D7-6: Track full graph `seen` (never delete!) so shared DAG aliases are NOT silently cloned!
   if (seen.has(obj)) {
-    throw new AlloyTsUnsupportedError("comptime() value contains circular reference");
+    throw new AlloyTsUnsupportedError("comptime() value contains circular or shared aliased object reference");
   }
   seen.add(obj);
-  try {
-    if (obj instanceof RegExp) return obj.toString();
-    if (obj instanceof Date) return `new Date(${obj.getTime()})`;
-    if (obj instanceof Uint8Array) return `new Uint8Array([${Array.from(obj).join(", ")}])`;
-    if (obj instanceof Set) {
-      const items = [...obj].map((x) => serializeComptimeValue(x, seen));
-      return `new Set([${items.join(", ")}])`;
+
+  // Audit #7 D7-7: Reject RegExp with non-zero mutable `lastIndex`
+  if (obj instanceof RegExp) {
+    if (obj.lastIndex !== 0) {
+      throw new AlloyTsUnsupportedError("comptime() cannot serialize stateful RegExp with non-zero lastIndex");
     }
-    if (obj instanceof Map) {
-      const entries = [...obj.entries()].map(
-        ([k, v]) => `[${serializeComptimeValue(k, seen)}, ${serializeComptimeValue(v, seen)}]`,
-      );
-      return `new Map([${entries.join(", ")}])`;
-    }
-    if (Array.isArray(obj)) {
-      return `[${obj.map((x) => serializeComptimeValue(x, seen)).join(", ")}]`;
-    }
-    const proto = Object.getPrototypeOf(obj);
-    if (proto !== Object.prototype && proto !== null) {
-      throw new AlloyTsUnsupportedError(
-        "comptime() only serializes plain objects, arrays, Uint8Array, Map, Set, Date, RegExp",
-      );
-    }
-    const entries = Object.entries(obj).map(
-      ([k, v]) => `${JSON.stringify(k)}: ${serializeComptimeValue(v, seen)}`,
-    );
-    return `({${entries.join(", ")}})`;
-  } finally {
-    seen.delete(obj);
+    return obj.toString();
   }
+  if (obj instanceof Date) return `new Date(${obj.getTime()})`;
+  if (obj instanceof Uint8Array) return `new Uint8Array([${Array.from(obj).join(", ")}])`;
+  if (obj instanceof Set) {
+    const items = [...obj].map((x) => serializeComptimeValue(x, seen));
+    return `new Set([${items.join(", ")}])`;
+  }
+  if (obj instanceof Map) {
+    const entries = [...obj.entries()].map(
+      ([k, v]) => `[${serializeComptimeValue(k, seen)}, ${serializeComptimeValue(v, seen)}]`,
+    );
+    return `new Map([${entries.join(", ")}])`;
+  }
+  // Audit #7 D7-8: Preserve sparse array holes including trailing holes (e.g. `[1, ,]` has length 2!)
+  if (Array.isArray(obj)) {
+    const parts: string[] = [];
+    for (let i = 0; i < obj.length; i++) {
+      if (!(i in obj)) parts.push("");
+      else parts.push(serializeComptimeValue(obj[i], seen));
+    }
+    const trailingHole = obj.length > 0 && !(obj.length - 1 in obj);
+    return `[${parts.join(", ")}${trailingHole ? "," : ""}]`;
+  }
+  const proto = Object.getPrototypeOf(obj);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new AlloyTsUnsupportedError(
+      "comptime() only serializes plain objects, arrays, Uint8Array, Map, Set, Date, RegExp",
+    );
+  }
+  // Audit #7 D7-4: Use computed `["__proto__"]` so own `__proto__` data properties never mutate [[Prototype]]!
+  const entries = Object.entries(obj).map(
+    ([k, v]) => `${k === "__proto__" ? '["__proto__"]' : JSON.stringify(k)}: ${serializeComptimeValue(v, seen)}`,
+  );
+  // Audit #7 D7-5: Preserve `null` prototype via `Object.create(null)`!
+  if (proto === null) {
+    return entries.length === 0
+      ? "Object.create(null)"
+      : `Object.assign(Object.create(null), {${entries.join(", ")}})`;
+  }
+  return `({${entries.join(", ")}})`;
 }

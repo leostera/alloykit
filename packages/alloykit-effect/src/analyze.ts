@@ -2008,6 +2008,11 @@ async function analyzeGenStatements(
       }
       let finallySteps: ReadonlyArray<GenStep> | null = null;
       if (stmt.finallyBlock) {
+        // Audit #7 D7-9: In native Effect.gen, `yield* Effect.fail(...)` suspends the generator without
+        // ever calling `.return()`, so a JS `finally` block does NOT run on typed Failure (only on normal exit / throw).
+        if (caps.canFail) {
+          throw new AlloyEffectUnsupportedError("try/finally containing fallible yield* requires native Effect.gen suspension");
+        }
         const fRes = await analyzeGenStatements(
           stmt.finallyBlock.statements,
           ctx,

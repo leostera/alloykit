@@ -256,6 +256,7 @@ export class _HonoCtx {
   private _finalized = false;
   private _vars: Map<string, unknown> | null = null;
   private _valid: Record<string, unknown> | null = null;
+  private _bodyCache: Record<string, Promise<unknown>> | null = null;
   private _notFoundFn: ((c: _HonoCtx) => Response | Promise<Response>) | undefined;
   private _renderer: (content: string, ...args: unknown[]) => Response | Promise<Response>;
   _params: Record<string, string>;
@@ -293,15 +294,32 @@ export class _HonoCtx {
         });
         return out;
       },
-      json: () => self.req.raw.json(),
-      text: () => self.req.raw.text(),
-      arrayBuffer: () => self.req.raw.arrayBuffer(),
-      blob: () => self.req.raw.blob(),
-      formData: () => self.req.raw.formData(),
+      // Audit #7 D7-11: Memoize body parsing promises identically to HonoRequest.bodyCache
+      // so zValidator("json", S) / middleware + handler `await c.req.json()` never throws ERR_BODY_ALREADY_USED!
+      json: () => {
+        if (!self._bodyCache) self._bodyCache = Object.create(null);
+        return (self._bodyCache!["json"] ??= self.req.raw.json()) as Promise<any>;
+      },
+      text: () => {
+        if (!self._bodyCache) self._bodyCache = Object.create(null);
+        return (self._bodyCache!["text"] ??= self.req.raw.text()) as Promise<string>;
+      },
+      arrayBuffer: () => {
+        if (!self._bodyCache) self._bodyCache = Object.create(null);
+        return (self._bodyCache!["arrayBuffer"] ??= self.req.raw.arrayBuffer()) as Promise<ArrayBuffer>;
+      },
+      blob: () => {
+        if (!self._bodyCache) self._bodyCache = Object.create(null);
+        return (self._bodyCache!["blob"] ??= self.req.raw.blob()) as Promise<Blob>;
+      },
+      formData: () => {
+        if (!self._bodyCache) self._bodyCache = Object.create(null);
+        return (self._bodyCache!["formData"] ??= self.req.raw.formData()) as Promise<FormData>;
+      },
       parseBody: async () => {
         const ct = (self.req.raw.headers.get("content-type") ?? "").toLowerCase();
         if (ct.includes("multipart/form-data") || ct.includes("application/x-www-form-urlencoded")) {
-          const fd = await self.req.raw.formData();
+          const fd = await self.req.formData();
           const out: Record<string, unknown> = {};
           fd.forEach((v, k) => {
             out[k] = v;

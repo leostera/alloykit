@@ -1618,4 +1618,66 @@ export function process(nums: number[]) {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("Formal Audit #7 regressions (D7-1 sparse for-of .map, D7-2 sparse .map.find/findIndex, D7-3 indirect closure/helper mutation in flowNarrow, D7-4..D7-8 comptime __proto__/null-proto/DAG/RegExp.lastIndex/trailing-hole)", async () => {
+    const src = `
+      import { comptime } from "@alloykit/comptime";
+
+      // D7-1: sparse .map-only for-of must visit hole as undefined without calling map cb
+      export function d7_1(): unknown[] {
+        const out: unknown[] = [];
+        for (const x of [, 1, 2].map((v) => (v as number) * 2)) out.push(x);
+        return out;
+      }
+
+      // D7-2: sparse .map-only .find / .findIndex must visit hole as undefined
+      export function d7_2_find() { return [, 1, 2].map(() => 5).find(() => true); }
+      export function d7_2_findIndex() { return [, 1, 2].map(() => 5).findIndex((v) => v === undefined); }
+
+      // D7-3: indirect mutation of let via closure or module-level helper must NOT crash flowNarrow!
+      export function d7_3_closure() {
+        let x: { a: number } | null = { a: 1 };
+        const clear = () => { x = null; };
+        if (x != null) { clear(); return x?.a; }
+        return -1;
+      }
+      let modX: string | number = "hi";
+      function resetModX() { modX = 123; }
+      export function d7_3_module() {
+        modX = "hi";
+        if (typeof modX === "string") { resetModX(); return typeof modX === "string"; }
+        return false;
+      }
+
+      // D7-4: comptime own __proto__ data property
+      export const d7_4 = comptime(() => Object.defineProperty({}, "__proto__", { value: 42, enumerable: true }));
+      // D7-5: comptime Object.create(null) preserves null prototype
+      export const d7_5 = comptime(() => { const o = Object.create(null); o.a = 1; return o; });
+      // D7-6: comptime shared DAG alias falls back cleanly (preserves reference identity!)
+      export const d7_6 = comptime(() => { const s = { x: 1 }; return [s, s]; });
+      // D7-7: comptime stateful RegExp with lastIndex !== 0 falls back cleanly
+      export const d7_7 = comptime(() => { const r = /a/g; r.test("ab"); return r; });
+      // D7-8: comptime trailing sparse array hole preserves exact length === 2
+      export const d7_8 = comptime(() => [1, ,]);
+    `;
+
+    const pair = await buildTsPair(src);
+    try {
+      expect(pair.compiledMod.d7_1()).toEqual([undefined, 2, 4]);
+      expect(pair.compiledMod.d7_2_find()).toBeUndefined();
+      expect(pair.compiledMod.d7_2_findIndex()).toBe(0);
+      expect(pair.compiledMod.d7_3_closure()).toBeUndefined();
+      expect(pair.compiledMod.d7_3_module()).toBe(false);
+      expect(Object.prototype.hasOwnProperty.call(pair.compiledMod.d7_4, "__proto__")).toBe(true);
+      expect(Object.getOwnPropertyDescriptor(pair.compiledMod.d7_4, "__proto__")?.value).toBe(42);
+      expect(Object.getPrototypeOf(pair.compiledMod.d7_5)).toBeNull();
+      expect(pair.compiledMod.d7_5.a).toBe(1);
+      expect(pair.compiledMod.d7_6[0]).toBe(pair.compiledMod.d7_6[1]);
+      expect(pair.compiledMod.d7_7.lastIndex).toBe(1);
+      expect(pair.compiledMod.d7_8.length).toBe(2);
+      expect(1 in pair.compiledMod.d7_8).toBe(false);
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

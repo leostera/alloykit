@@ -665,4 +665,40 @@ describe("@alloykit/hono differential oracle", () => {
       await pair.cleanup();
     }
   });
+
+  test("Formal Audit #7 D7-11: _HonoCtx bodyCache allows middleware + handler to both await c.req.json() without ERR_BODY_ALREADY_USED", async () => {
+    const src = `
+      import { Hono } from "hono";
+
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        if (c.req.method === "POST") {
+          const preview = await c.req.json();
+          c.set("seen", preview.ok);
+        }
+        await next();
+      });
+      app.post("/double-json", async (c) => {
+        const body = await c.req.json();
+        return c.json({ ok: body.ok, seen: c.get("seen") });
+      });
+      export default app;
+    `;
+    const pair = await buildHonoPair(src);
+    try {
+      const mkReq = () =>
+        new Request("http://localhost/double-json", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ok: 1 }),
+        });
+      const nRes = await pair.nativeApp.fetch(mkReq());
+      const cRes = await pair.compiledApp.fetch(mkReq());
+      expect(cRes.status).toBe(200);
+      expect(cRes.status).toBe(nRes.status);
+      expect(await cRes.json()).toEqual(await nRes.json());
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });
