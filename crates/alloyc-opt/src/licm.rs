@@ -47,10 +47,25 @@ pub fn run_licm_pass_for_target(
     source: &str,
     target: &TargetProfile,
 ) -> LicmOutput {
-    let top_decls = collect_top_level_decls(program);
-    let prefix = pick_safe_prefix(source, "__ak_lc");
     let enable_web_jsg =
         target.prefer_native_web_fast_paths && target.omit_transfer_feature_check;
+    // Fast-path O(1) bailout when none of the hoistable constructors / Web JSG triggers exist.
+    let has_base_trigger = source.contains("TextEncoder")
+        || source.contains("RegExp")
+        || source.contains("Intl");
+    let has_web_trigger = enable_web_jsg
+        && (source.contains("TextDecoder")
+            || source.contains("Response")
+            || source.contains("Headers")
+            || source.contains("URL"));
+    if !has_base_trigger && !has_web_trigger {
+        return LicmOutput {
+            edits: Vec::new(),
+            hoisted_sites: 0,
+        };
+    }
+    let top_decls = collect_top_level_decls(program);
+    let prefix = pick_safe_prefix(source, "__ak_lc");
 
     let mut visitor = LicmVisitor {
         source,
@@ -174,9 +189,19 @@ fn collect_top_level_decls<'a>(program: &Program<'a>) -> FxHashSet<&'a str> {
     out
 }
 
+#[inline]
+fn is_licm_tracked_global(name: &str) -> bool {
+    matches!(
+        name,
+        "TextEncoder" | "TextDecoder" | "RegExp" | "Intl" | "Response" | "Headers" | "URL"
+    )
+}
+
 fn push_binding_names<'a>(pat: &BindingPattern<'a>, scope: &mut ScopeStack<'a>) {
     match pat {
-        BindingPattern::BindingIdentifier(id) => scope.push(id.name.as_str()),
+        BindingPattern::BindingIdentifier(id) => {
+            scope.push_if(id.name.as_str(), is_licm_tracked_global);
+        }
         BindingPattern::ObjectPattern(obj) => {
             for p in &obj.properties {
                 push_binding_names(&p.value, scope);
@@ -209,12 +234,12 @@ fn push_stmt_decls<'a>(stmts: &[Statement<'a>], scope: &mut ScopeStack<'a>) {
             }
             Statement::FunctionDeclaration(f) => {
                 if let Some(id) = &f.id {
-                    scope.push(id.name.as_str());
+                    scope.push_if(id.name.as_str(), is_licm_tracked_global);
                 }
             }
             Statement::ClassDeclaration(c) => {
                 if let Some(id) = &c.id {
-                    scope.push(id.name.as_str());
+                    scope.push_if(id.name.as_str(), is_licm_tracked_global);
                 }
             }
             _ => {}
@@ -820,7 +845,7 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
         self.depth += 1;
         let mark = self.scope.mark();
         if let Some(id) = &func.id {
-            self.scope.push(id.name.as_str());
+            self.scope.push_if(id.name.as_str(), is_licm_tracked_global);
         }
         for p in &func.params.items {
             push_binding_names(&p.pattern, &mut self.scope);

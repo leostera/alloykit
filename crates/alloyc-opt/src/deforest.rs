@@ -23,6 +23,17 @@ pub struct DeforestOutput {
 ///   3. `Math.max(...xs)` / `Math.min(...xs)` and `Math.max(...xs.filter/map(...))` loop fusion
 ///      with exact `NaN`, `-0`/`+0`, and sparse-hole semantics.
 pub fn run_deforest_pass(program: &Program<'_>, source: &str) -> DeforestOutput {
+    // Fast-path bailout: every deforest pattern requires `.map`, `.filter`, `.entries`, or `Math`.
+    if !source.contains(".map")
+        && !source.contains(".filter")
+        && !source.contains(".entries")
+        && !source.contains("Math")
+    {
+        return DeforestOutput {
+            edits: Vec::new(),
+            compiled_sites: 0,
+        };
+    }
     let prefix = pick_safe_prefix(source, "__ak_df");
     let mut visitor = DeforestVisitor {
         source,
@@ -50,9 +61,16 @@ fn span_text<'s>(source: &'s str, span: oxc_span::Span) -> &'s str {
     &source[span.start as usize..span.end as usize]
 }
 
+#[inline]
+fn is_deforest_tracked_global(name: &str) -> bool {
+    matches!(name, "Array" | "Object" | "Math" | "Boolean" | "Number" | "String")
+}
+
 fn push_binding_names<'a>(pat: &BindingPattern<'a>, scope: &mut ScopeStack<'a>) {
     match pat {
-        BindingPattern::BindingIdentifier(id) => scope.push(id.name.as_str()),
+        BindingPattern::BindingIdentifier(id) => {
+            scope.push_if(id.name.as_str(), is_deforest_tracked_global);
+        }
         BindingPattern::ObjectPattern(obj) => {
             for p in &obj.properties {
                 push_binding_names(&p.value, scope);
@@ -1098,7 +1116,7 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
     fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
         let mark = self.scope.mark();
         if let Some(id) = &func.id {
-            self.scope.push(id.name.as_str());
+            self.scope.push_if(id.name.as_str(), is_deforest_tracked_global);
         }
         for p in &func.params.items {
             push_binding_names(&p.pattern, &mut self.scope);

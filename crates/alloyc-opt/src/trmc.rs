@@ -36,10 +36,9 @@ enum TrmcMode {
 ///     (bit-exact safe-int fast path + iterative unwind fallback for floats/strings/NaN/-0)
 ///   - Guaranteed primitive-number bitwise TRMC: `return expr | f(args)` / `&` / `^`
 pub fn run_trmc_pass(program: &Program<'_>, source: &str) -> TrmcOutput {
-    let prefix = pick_safe_prefix(source, "__ak_tc");
     let mut runner = TrmcProgramWalk {
         source,
-        prefix: &prefix,
+        prefix: None,
         scope: ScopeStack::new(),
         edits: Vec::new(),
         compiled_sites: 0,
@@ -53,9 +52,16 @@ pub fn run_trmc_pass(program: &Program<'_>, source: &str) -> TrmcOutput {
     }
 }
 
+#[inline]
+fn is_trmc_tracked_global(name: &str) -> bool {
+    matches!(name, "Object" | "Reflect")
+}
+
 fn push_binding_names<'a>(pat: &BindingPattern<'a>, scope: &mut ScopeStack<'a>) {
     match pat {
-        BindingPattern::BindingIdentifier(id) => scope.push(id.name.as_str()),
+        BindingPattern::BindingIdentifier(id) => {
+            scope.push_if(id.name.as_str(), is_trmc_tracked_global);
+        }
         BindingPattern::ObjectPattern(obj) => {
             for p in &obj.properties {
                 push_binding_names(&p.value, scope);
@@ -88,12 +94,12 @@ fn push_stmt_decls<'a>(stmts: &[Statement<'a>], scope: &mut ScopeStack<'a>) {
             }
             Statement::FunctionDeclaration(f) => {
                 if let Some(id) = &f.id {
-                    scope.push(id.name.as_str());
+                    scope.push_if(id.name.as_str(), is_trmc_tracked_global);
                 }
             }
             Statement::ClassDeclaration(c) => {
                 if let Some(id) = &c.id {
-                    scope.push(id.name.as_str());
+                    scope.push_if(id.name.as_str(), is_trmc_tracked_global);
                 }
             }
             Statement::ExportDeclaration(ed) => match &ed.declaration {
@@ -104,12 +110,12 @@ fn push_stmt_decls<'a>(stmts: &[Statement<'a>], scope: &mut ScopeStack<'a>) {
                 }
                 oxc_ast::ast::Declaration::FunctionDeclaration(f) => {
                     if let Some(id) = &f.id {
-                        scope.push(id.name.as_str());
+                        scope.push_if(id.name.as_str(), is_trmc_tracked_global);
                     }
                 }
                 oxc_ast::ast::Declaration::ClassDeclaration(c) => {
                     if let Some(id) = &c.id {
-                        scope.push(id.name.as_str());
+                        scope.push_if(id.name.as_str(), is_trmc_tracked_global);
                     }
                 }
                 _ => {}
@@ -121,7 +127,7 @@ fn push_stmt_decls<'a>(stmts: &[Statement<'a>], scope: &mut ScopeStack<'a>) {
 
 struct TrmcProgramWalk<'s, 'a> {
     source: &'s str,
-    prefix: &'s str,
+    prefix: Option<String>,
     scope: ScopeStack<'a>,
     edits: Vec<TextEdit>,
     compiled_sites: usize,
@@ -144,17 +150,25 @@ impl<'s, 'a> Visit<'a> for TrmcProgramWalk<'s, 'a> {
     }
 
     fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
-        if func.is_declaration() {
-            let obj_or_reflect_shadowed =
-                self.scope.is_shadowed("Object") || self.scope.is_shadowed("Reflect");
-            if let Some(rewritten_body) = try_lower_self_tail_call(
-                func,
-                self.source,
-                self.prefix,
-                self.uid,
-                obj_or_reflect_shadowed,
-            ) {
-                if let Some(body) = &func.body {
+        if func.is_declaration()
+            && let Some(id) = &func.id
+            && let Some(body) = &func.body
+        {
+            // Fast O(body) filter: self-recursion requires the function's own name inside its body.
+            let body_src = &self.source[body.span.start as usize..body.span.end as usize];
+            if body_src.contains(id.name.as_str()) {
+                let obj_or_reflect_shadowed =
+                    self.scope.is_shadowed("Object") || self.scope.is_shadowed("Reflect");
+                let pfx = self
+                    .prefix
+                    .get_or_insert_with(|| pick_safe_prefix(self.source, "__ak_tc"));
+                if let Some(rewritten_body) = try_lower_self_tail_call(
+                    func,
+                    self.source,
+                    pfx,
+                    self.uid,
+                    obj_or_reflect_shadowed,
+                ) {
                     self.edits.push(TextEdit::new(
                         body.span.start as usize,
                         body.span.end as usize,
@@ -169,7 +183,7 @@ impl<'s, 'a> Visit<'a> for TrmcProgramWalk<'s, 'a> {
         }
         let mark = self.scope.mark();
         if let Some(id) = &func.id {
-            self.scope.push(id.name.as_str());
+            self.scope.push_if(id.name.as_str(), is_trmc_tracked_global);
         }
         for p in &func.params.items {
             push_binding_names(&p.pattern, &mut self.scope);

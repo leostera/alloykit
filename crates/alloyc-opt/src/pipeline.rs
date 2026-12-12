@@ -686,11 +686,71 @@ pub fn compile_bundle(
                     }
                 }
 
-                if applied_edits.is_none() && ad_state.erased_packages.is_empty() {
-                    let finish = finish_from_parsed(
-                        &alloc_a,
-                        parsed_a.program,
+                if applied_edits.is_none() {
+                    if ad_state.erased_packages.is_empty() {
+                        let finish = finish_from_parsed(
+                            &alloc_a,
+                            parsed_a.program,
+                            &cur_code,
+                            &initial_code,
+                            &mut chain,
+                            options,
+                            parsed_input_map,
+                        )?;
+                        return Ok(build_compile_result(
+                            bundle_code,
+                            options,
+                            t_total,
+                            provenance_ms,
+                            ad_state,
+                            0,
+                            0.0,
+                            finish,
+                        ));
+                    }
+                    // All remaining adapters were no-ops, so `parsed_a` is ALREADY the exact
+                    // parsed AST for `cur_code` — run dead-library erasure directly on it
+                    // (eliminating a full-bundle Oxc re-parse!).
+                    let t_erase = Instant::now();
+                    let markers = ErasureMarkers {
+                        init_markers: &ad_state.erasure_init_markers,
+                        decl_markers: &ad_state.erasure_decl_markers,
+                    };
+                    let out = compute_dead_library_erase(
+                        &parsed_a.program,
                         &cur_code,
+                        &ad_state.erased_packages,
+                        &markers,
+                        None,
+                        0,
+                    );
+                    if out.edits.is_empty() {
+                        let erase_ms = round_ms(t_erase.elapsed());
+                        let finish = finish_from_parsed(
+                            &alloc_a,
+                            parsed_a.program,
+                            &cur_code,
+                            &initial_code,
+                            &mut chain,
+                            options,
+                            parsed_input_map,
+                        )?;
+                        return Ok(build_compile_result(
+                            bundle_code,
+                            options,
+                            t_total,
+                            provenance_ms,
+                            ad_state,
+                            0,
+                            erase_ms,
+                            finish,
+                        ));
+                    }
+                    chain.record_pass(&cur_code, &out.edits);
+                    let erased_code = apply_text_edits(&cur_code, &out.edits);
+                    let erase_ms = round_ms(t_erase.elapsed());
+                    let finish = finish_from_code(
+                        &erased_code,
                         &initial_code,
                         &mut chain,
                         options,
@@ -702,8 +762,8 @@ pub fn compile_bundle(
                         t_total,
                         provenance_ms,
                         ad_state,
-                        0,
-                        0.0,
+                        out.deleted_statements,
+                        erase_ms,
                         finish,
                     ));
                 }

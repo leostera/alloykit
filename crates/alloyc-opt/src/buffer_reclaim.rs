@@ -32,6 +32,18 @@ pub fn run_buffer_reclaim_pass(
     source: &str,
     target: &TargetProfile,
 ) -> BufferReclaimOutput {
+    // Fast-path bailout: neither auto_free_buffer (ArrayBuffer / TypedArray) nor pre_await_drop
+    // (async + await) can fire if none of their syntactic triggers appear in source.
+    let can_auto_free =
+        target.auto_free_min_bytes > 0 && (source.contains("ArrayBuffer") || source.contains("Array"));
+    let can_pre_await = target.pre_await_drop && source.contains("await");
+    if !can_auto_free && !can_pre_await {
+        return BufferReclaimOutput {
+            edits: Vec::new(),
+            auto_free_sites: 0,
+            pre_await_drop_sites: 0,
+        };
+    }
     let prefix = pick_safe_prefix(source, "__ak_br");
     let mut visitor = BufferReclaimVisitor {
         source,

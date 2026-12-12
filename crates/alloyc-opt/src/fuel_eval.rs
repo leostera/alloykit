@@ -126,47 +126,55 @@ fn collect_binding_str<'a>(pat: &BindingPattern<'a>, out: &mut FxHashSet<&'a str
     }
 }
 
-fn push_binding_names<'a>(pat: &BindingPattern<'a>, scope: &mut ScopeStack<'a>) {
+fn push_binding_names_filtered<'a, F: Fn(&str) -> bool>(
+    pat: &BindingPattern<'a>,
+    scope: &mut ScopeStack<'a>,
+    pred: &F,
+) {
     match pat {
-        BindingPattern::BindingIdentifier(id) => scope.push(id.name.as_str()),
+        BindingPattern::BindingIdentifier(id) => scope.push_if(id.name.as_str(), pred),
         BindingPattern::ObjectPattern(obj) => {
             for p in &obj.properties {
-                push_binding_names(&p.value, scope);
+                push_binding_names_filtered(&p.value, scope, pred);
             }
             if let Some(r) = &obj.rest {
-                push_binding_names(&r.argument, scope);
+                push_binding_names_filtered(&r.argument, scope, pred);
             }
         }
         BindingPattern::ArrayPattern(arr) => {
             for el in &arr.elements {
                 if let Some(bp) = el.as_binding_pattern() {
-                    push_binding_names(bp, scope);
+                    push_binding_names_filtered(bp, scope, pred);
                 }
             }
             if let Some(r) = &arr.rest {
-                push_binding_names(&r.argument, scope);
+                push_binding_names_filtered(&r.argument, scope, pred);
             }
         }
-        BindingPattern::AssignmentPattern(a) => push_binding_names(&a.left, scope),
+        BindingPattern::AssignmentPattern(a) => push_binding_names_filtered(&a.left, scope, pred),
     }
 }
 
-fn push_stmt_decls<'a>(stmts: &[Statement<'a>], scope: &mut ScopeStack<'a>) {
+fn push_stmt_decls_filtered<'a, F: Fn(&str) -> bool>(
+    stmts: &[Statement<'a>],
+    scope: &mut ScopeStack<'a>,
+    pred: &F,
+) {
     for stmt in stmts {
         match stmt {
             Statement::VariableDeclaration(vd) => {
                 for d in &vd.declarations {
-                    push_binding_names(&d.id, scope);
+                    push_binding_names_filtered(&d.id, scope, pred);
                 }
             }
             Statement::FunctionDeclaration(f) => {
                 if let Some(id) = &f.id {
-                    scope.push(id.name.as_str());
+                    scope.push_if(id.name.as_str(), pred);
                 }
             }
             Statement::ClassDeclaration(c) => {
                 if let Some(id) = &c.id {
-                    scope.push(id.name.as_str());
+                    scope.push_if(id.name.as_str(), pred);
                 }
             }
             _ => {}
@@ -647,6 +655,7 @@ struct FuelEvaluator<'p, 'a, 's> {
     depth: usize,
     allow_comptime_builtins: bool,
     fn_table: &'s PureFnTable<'p, 'a>,
+    const_env: &'s FxHashMap<String, ConstValue>,
     shadowed: &'s ScopeStack<'a>,
     envs: Vec<EnvFrame<'p, 'a>>,
     heap: Vec<HeapObj<'p, 'a>>,
@@ -655,47 +664,28 @@ struct FuelEvaluator<'p, 'a, 's> {
 impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
     fn new(
         fn_table: &'s PureFnTable<'p, 'a>,
-        const_env: &FxHashMap<String, ConstValue>,
+        const_env: &'s FxHashMap<String, ConstValue>,
         shadowed: &'s ScopeStack<'a>,
         fuel_budget: usize,
         allow_comptime_builtins: bool,
     ) -> Self {
-        let mut ev = Self {
+        // Lazy O(1) root environment: NEVER copy `const_env` or `fn_table.fns` per call site!
+        // `lookup` resolves immutable root bindings on demand from `fn_table` / `const_env`.
+        let mut envs = Vec::with_capacity(4);
+        envs.push(EnvFrame {
+            parent: None,
+            vars: FxHashMap::default(),
+        });
+        Self {
             fuel: fuel_budget,
             depth: 0,
             allow_comptime_builtins,
             fn_table,
+            const_env,
             shadowed,
-            envs: Vec::with_capacity(16),
-            heap: Vec::with_capacity(32),
-        };
-        let mut root_vars = FxHashMap::default();
-        if !shadowed.is_shadowed("undefined") && !fn_table.top_level_declared.contains("undefined")
-        {
-            root_vars.insert("undefined".to_string(), (JsVal::Undefined, true));
+            envs,
+            heap: Vec::new(),
         }
-        if !shadowed.is_shadowed("NaN") && !fn_table.top_level_declared.contains("NaN") {
-            root_vars.insert("NaN".to_string(), (JsVal::Num(f64::NAN), true));
-        }
-        if !shadowed.is_shadowed("Infinity") && !fn_table.top_level_declared.contains("Infinity") {
-            root_vars.insert("Infinity".to_string(), (JsVal::Num(f64::INFINITY), true));
-        }
-        for (k, v) in const_env {
-            if let Ok(jv) = ev.import_const_val(v) {
-                root_vars.insert(k.clone(), (jv, true));
-            }
-        }
-        for (&name, &node) in &fn_table.fns {
-            root_vars.insert(
-                name.to_string(),
-                (JsVal::Closure { node, env_id: 0 }, true),
-            );
-        }
-        ev.envs.push(EnvFrame {
-            parent: None,
-            vars: root_vars,
-        });
-        ev
     }
 
     fn tick(&mut self, cost: usize) -> EvalResult<()> {
@@ -762,12 +752,47 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
         id
     }
 
-    fn lookup(&self, mut env_id: usize, name: &str) -> Option<JsVal<'p, 'a>> {
+    fn lookup(&mut self, mut env_id: usize, name: &str) -> Option<JsVal<'p, 'a>> {
         loop {
             if let Some((val, _)) = self.envs[env_id].vars.get(name) {
                 return Some(val.clone());
             }
-            env_id = self.envs[env_id].parent?;
+            match self.envs[env_id].parent {
+                Some(p) => env_id = p,
+                None => break,
+            }
+        }
+        // Lazy root-frame resolution (env_id == 0): zero-cost lookup into fn_table / const_env / globals.
+        if let Some(&node) = self.fn_table.fns.get(name) {
+            return Some(JsVal::Closure { node, env_id: 0 });
+        }
+        if let Some(cv) = self.const_env.get(name) {
+            if let Ok(jv) = self.import_const_val(cv) {
+                self.envs[0].vars.insert(name.to_string(), (jv.clone(), true));
+                return Some(jv);
+            }
+            return None;
+        }
+        match name {
+            "undefined"
+                if !self.shadowed.is_shadowed("undefined")
+                    && !self.fn_table.top_level_declared.contains("undefined") =>
+            {
+                Some(JsVal::Undefined)
+            }
+            "NaN"
+                if !self.shadowed.is_shadowed("NaN")
+                    && !self.fn_table.top_level_declared.contains("NaN") =>
+            {
+                Some(JsVal::Num(f64::NAN))
+            }
+            "Infinity"
+                if !self.shadowed.is_shadowed("Infinity")
+                    && !self.fn_table.top_level_declared.contains("Infinity") =>
+            {
+                Some(JsVal::Num(f64::INFINITY))
+            }
+            _ => None,
         }
     }
 
@@ -3149,6 +3174,24 @@ impl<'p, 'a> FuelPassVisitor<'p, 'a> {
     where
         'p: 'e,
     {
+        // Fast O(args) rejection for direct calls with an obviously dynamic top-level argument
+        // (e.g. `foo(req, ctx)` where `req` is a runtime param not in const_env/fn_table/globals).
+        if let Expression::CallExpression(call) = unwrap_parens(expr)
+            && matches!(unwrap_parens(&call.callee), Expression::Identifier(_))
+        {
+            for arg in &call.arguments {
+                if let Some(Expression::Identifier(id)) = arg.as_expression().map(unwrap_parens) {
+                    let name = id.name.as_str();
+                    if self.scope.is_shadowed(name)
+                        || (!self.const_env.contains_key(name)
+                            && !self.fn_table.fns.contains_key(name)
+                            && !matches!(name, "undefined" | "NaN" | "Infinity"))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
         let mut ev = FuelEvaluator::<'e, 'a, '_>::new(
             self.fn_table,
             self.const_env,
@@ -3245,14 +3288,25 @@ impl<'p, 'a> Visit<'a> for FuelPassVisitor<'p, 'a> {
 
     fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
         let mark = self.scope.mark();
+        let fn_table = self.fn_table;
+        let const_env = self.const_env;
+        let pred = |n: &str| {
+            fn_table.fns.contains_key(n)
+                || fn_table.comptime_names.contains(n)
+                || const_env.contains_key(n)
+                || matches!(
+                    n,
+                    "undefined" | "NaN" | "Infinity" | "Math" | "Object" | "Array" | "Number" | "String" | "Boolean" | "JSON" | "Uint8Array" | "Int8Array" | "Uint16Array" | "Int16Array" | "Uint32Array" | "Int32Array" | "Float32Array" | "Float64Array" | "TextEncoder" | "TextDecoder" | "Set" | "Map"
+                )
+        };
         if let Some(id) = &func.id {
-            self.scope.push(id.name.as_str());
+            self.scope.push_if(id.name.as_str(), &pred);
         }
         for p in &func.params.items {
-            push_binding_names(&p.pattern, &mut self.scope);
+            push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
         }
         if let Some(r) = &func.params.rest {
-            push_binding_names(&r.rest.argument, &mut self.scope);
+            push_binding_names_filtered(&r.rest.argument, &mut self.scope, &pred);
         }
         walk::walk_function(self, func, flags);
         self.scope.pop_to(mark);
@@ -3260,11 +3314,22 @@ impl<'p, 'a> Visit<'a> for FuelPassVisitor<'p, 'a> {
 
     fn visit_arrow_function_expression(&mut self, arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
         let mark = self.scope.mark();
+        let fn_table = self.fn_table;
+        let const_env = self.const_env;
+        let pred = |n: &str| {
+            fn_table.fns.contains_key(n)
+                || fn_table.comptime_names.contains(n)
+                || const_env.contains_key(n)
+                || matches!(
+                    n,
+                    "undefined" | "NaN" | "Infinity" | "Math" | "Object" | "Array" | "Number" | "String" | "Boolean" | "JSON" | "Uint8Array" | "Int8Array" | "Uint16Array" | "Int16Array" | "Uint32Array" | "Int32Array" | "Float32Array" | "Float64Array" | "TextEncoder" | "TextDecoder" | "Set" | "Map"
+                )
+        };
         for p in &arrow.params.items {
-            push_binding_names(&p.pattern, &mut self.scope);
+            push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
         }
         if let Some(r) = &arrow.params.rest {
-            push_binding_names(&r.rest.argument, &mut self.scope);
+            push_binding_names_filtered(&r.rest.argument, &mut self.scope, &pred);
         }
         walk::walk_arrow_function_expression(self, arrow);
         self.scope.pop_to(mark);
@@ -3272,22 +3337,55 @@ impl<'p, 'a> Visit<'a> for FuelPassVisitor<'p, 'a> {
 
     fn visit_function_body(&mut self, body: &oxc_ast::ast::FunctionBody<'a>) {
         let mark = self.scope.mark();
-        push_stmt_decls(&body.statements, &mut self.scope);
+        let fn_table = self.fn_table;
+        let const_env = self.const_env;
+        let pred = |n: &str| {
+            fn_table.fns.contains_key(n)
+                || fn_table.comptime_names.contains(n)
+                || const_env.contains_key(n)
+                || matches!(
+                    n,
+                    "undefined" | "NaN" | "Infinity" | "Math" | "Object" | "Array" | "Number" | "String" | "Boolean" | "JSON" | "Uint8Array" | "Int8Array" | "Uint16Array" | "Int16Array" | "Uint32Array" | "Int32Array" | "Float32Array" | "Float64Array" | "TextEncoder" | "TextDecoder" | "Set" | "Map"
+                )
+        };
+        push_stmt_decls_filtered(&body.statements, &mut self.scope, &pred);
         walk::walk_function_body(self, body);
         self.scope.pop_to(mark);
     }
 
     fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
         let mark = self.scope.mark();
-        push_stmt_decls(&block.body, &mut self.scope);
+        let fn_table = self.fn_table;
+        let const_env = self.const_env;
+        let pred = |n: &str| {
+            fn_table.fns.contains_key(n)
+                || fn_table.comptime_names.contains(n)
+                || const_env.contains_key(n)
+                || matches!(
+                    n,
+                    "undefined" | "NaN" | "Infinity" | "Math" | "Object" | "Array" | "Number" | "String" | "Boolean" | "JSON" | "Uint8Array" | "Int8Array" | "Uint16Array" | "Int16Array" | "Uint32Array" | "Int32Array" | "Float32Array" | "Float64Array" | "TextEncoder" | "TextDecoder" | "Set" | "Map"
+                )
+        };
+        push_stmt_decls_filtered(&block.body, &mut self.scope, &pred);
         walk::walk_block_statement(self, block);
         self.scope.pop_to(mark);
     }
 
     fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
         let mark = self.scope.mark();
+        let fn_table = self.fn_table;
+        let const_env = self.const_env;
+        let pred = |n: &str| {
+            fn_table.fns.contains_key(n)
+                || fn_table.comptime_names.contains(n)
+                || const_env.contains_key(n)
+                || matches!(
+                    n,
+                    "undefined" | "NaN" | "Infinity" | "Math" | "Object" | "Array" | "Number" | "String" | "Boolean" | "JSON" | "Uint8Array" | "Int8Array" | "Uint16Array" | "Int16Array" | "Uint32Array" | "Int32Array" | "Float32Array" | "Float64Array" | "TextEncoder" | "TextDecoder" | "Set" | "Map"
+                )
+        };
         if let Some(param) = &clause.param {
-            push_binding_names(&param.pattern, &mut self.scope);
+            push_binding_names_filtered(&param.pattern, &mut self.scope, &pred);
         }
         walk::walk_catch_clause(self, clause);
         self.scope.pop_to(mark);
@@ -3295,9 +3393,20 @@ impl<'p, 'a> Visit<'a> for FuelPassVisitor<'p, 'a> {
 
     fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
         let mark = self.scope.mark();
+        let fn_table = self.fn_table;
+        let const_env = self.const_env;
+        let pred = |n: &str| {
+            fn_table.fns.contains_key(n)
+                || fn_table.comptime_names.contains(n)
+                || const_env.contains_key(n)
+                || matches!(
+                    n,
+                    "undefined" | "NaN" | "Infinity" | "Math" | "Object" | "Array" | "Number" | "String" | "Boolean" | "JSON" | "Uint8Array" | "Int8Array" | "Uint16Array" | "Int16Array" | "Uint32Array" | "Int32Array" | "Float32Array" | "Float64Array" | "TextEncoder" | "TextDecoder" | "Set" | "Map"
+                )
+        };
         if let Some(ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
             for d in &vd.declarations {
-                push_binding_names(&d.id, &mut self.scope);
+                push_binding_names_filtered(&d.id, &mut self.scope, &pred);
             }
         }
         walk::walk_for_statement(self, stmt);
@@ -3306,9 +3415,20 @@ impl<'p, 'a> Visit<'a> for FuelPassVisitor<'p, 'a> {
 
     fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
         let mark = self.scope.mark();
+        let fn_table = self.fn_table;
+        let const_env = self.const_env;
+        let pred = |n: &str| {
+            fn_table.fns.contains_key(n)
+                || fn_table.comptime_names.contains(n)
+                || const_env.contains_key(n)
+                || matches!(
+                    n,
+                    "undefined" | "NaN" | "Infinity" | "Math" | "Object" | "Array" | "Number" | "String" | "Boolean" | "JSON" | "Uint8Array" | "Int8Array" | "Uint16Array" | "Int16Array" | "Uint32Array" | "Int32Array" | "Float32Array" | "Float64Array" | "TextEncoder" | "TextDecoder" | "Set" | "Map"
+                )
+        };
         if let ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
             for d in &vd.declarations {
-                push_binding_names(&d.id, &mut self.scope);
+                push_binding_names_filtered(&d.id, &mut self.scope, &pred);
             }
         }
         walk::walk_for_in_statement(self, stmt);
@@ -3317,9 +3437,20 @@ impl<'p, 'a> Visit<'a> for FuelPassVisitor<'p, 'a> {
 
     fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
         let mark = self.scope.mark();
+        let fn_table = self.fn_table;
+        let const_env = self.const_env;
+        let pred = |n: &str| {
+            fn_table.fns.contains_key(n)
+                || fn_table.comptime_names.contains(n)
+                || const_env.contains_key(n)
+                || matches!(
+                    n,
+                    "undefined" | "NaN" | "Infinity" | "Math" | "Object" | "Array" | "Number" | "String" | "Boolean" | "JSON" | "Uint8Array" | "Int8Array" | "Uint16Array" | "Int16Array" | "Uint32Array" | "Int32Array" | "Float32Array" | "Float64Array" | "TextEncoder" | "TextDecoder" | "Set" | "Map"
+                )
+        };
         if let ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
             for d in &vd.declarations {
-                push_binding_names(&d.id, &mut self.scope);
+                push_binding_names_filtered(&d.id, &mut self.scope, &pred);
             }
         }
         walk::walk_for_of_statement(self, stmt);

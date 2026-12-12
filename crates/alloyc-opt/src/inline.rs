@@ -100,6 +100,62 @@ fn unwrap_parens<'p, 'a>(mut expr: &'p Expression<'a>) -> &'p Expression<'a> {
     expr
 }
 
+fn push_binding_names_filtered<'a, F: Fn(&str) -> bool>(
+    pat: &BindingPattern<'a>,
+    scope: &mut ScopeStack<'a>,
+    pred: &F,
+) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => scope.push_if(id.name.as_str(), pred),
+        BindingPattern::ObjectPattern(obj) => {
+            for p in &obj.properties {
+                push_binding_names_filtered(&p.value, scope, pred);
+            }
+            if let Some(r) = &obj.rest {
+                push_binding_names_filtered(&r.argument, scope, pred);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for el in &arr.elements {
+                if let Some(bp) = el.as_binding_pattern() {
+                    push_binding_names_filtered(bp, scope, pred);
+                }
+            }
+            if let Some(r) = &arr.rest {
+                push_binding_names_filtered(&r.argument, scope, pred);
+            }
+        }
+        BindingPattern::AssignmentPattern(a) => push_binding_names_filtered(&a.left, scope, pred),
+    }
+}
+
+fn push_stmt_decls_filtered<'a, F: Fn(&str) -> bool>(
+    stmts: &[Statement<'a>],
+    scope: &mut ScopeStack<'a>,
+    pred: &F,
+) {
+    for stmt in stmts {
+        match stmt {
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    push_binding_names_filtered(&d.id, scope, pred);
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    scope.push_if(id.name.as_str(), pred);
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    scope.push_if(id.name.as_str(), pred);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn push_binding_names<'a>(pat: &BindingPattern<'a>, scope: &mut ScopeStack<'a>) {
     match pat {
         BindingPattern::BindingIdentifier(id) => scope.push(id.name.as_str()),
@@ -509,38 +565,46 @@ impl<'a> Visit<'a> for CallSiteCounter<'a, '_> {
     }
     fn visit_function(&mut self, f: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
         let mark = self.scope.mark();
+        let cands = self.candidates;
+        let pred = |n: &str| cands.contains_key(n);
         if let Some(id) = &f.id {
-            self.scope.push(id.name.as_str());
+            self.scope.push_if(id.name.as_str(), &pred);
         }
         for p in &f.params.items {
-            push_binding_names(&p.pattern, &mut self.scope);
+            push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
         }
         if let Some(r) = &f.params.rest {
-            push_binding_names(&r.rest.argument, &mut self.scope);
+            push_binding_names_filtered(&r.rest.argument, &mut self.scope, &pred);
         }
         walk::walk_function(self, f, flags);
         self.scope.pop_to(mark);
     }
     fn visit_arrow_function_expression(&mut self, a: &ArrowFunctionExpression<'a>) {
         let mark = self.scope.mark();
+        let cands = self.candidates;
+        let pred = |n: &str| cands.contains_key(n);
         for p in &a.params.items {
-            push_binding_names(&p.pattern, &mut self.scope);
+            push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
         }
         if let Some(r) = &a.params.rest {
-            push_binding_names(&r.rest.argument, &mut self.scope);
+            push_binding_names_filtered(&r.rest.argument, &mut self.scope, &pred);
         }
         walk::walk_arrow_function_expression(self, a);
         self.scope.pop_to(mark);
     }
     fn visit_function_body(&mut self, body: &oxc_ast::ast::FunctionBody<'a>) {
         let mark = self.scope.mark();
-        push_stmt_decls(&body.statements, &mut self.scope);
+        let cands = self.candidates;
+        let pred = |n: &str| cands.contains_key(n);
+        push_stmt_decls_filtered(&body.statements, &mut self.scope, &pred);
         walk::walk_function_body(self, body);
         self.scope.pop_to(mark);
     }
     fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
         let mark = self.scope.mark();
-        push_stmt_decls(&block.body, &mut self.scope);
+        let cands = self.candidates;
+        let pred = |n: &str| cands.contains_key(n);
+        push_stmt_decls_filtered(&block.body, &mut self.scope, &pred);
         walk::walk_block_statement(self, block);
         self.scope.pop_to(mark);
     }
