@@ -1,11 +1,19 @@
 # `alloyc-codegen-js`
 
-Dedicated **AIR + `TargetProfile` -> JavaScript** code generator.
+Framework-agnostic **AIR + `TargetProfile` -> JavaScript** lowering contract (`TargetCodegen`) and default profile-driven JS emitters implemented by `alloyc-target-{workerd,v8,jsc,bun}`.
 
 ## Responsibilities
-- `emit_hono_fetch`: Lowers `alloyc_air::hono::HonoAppIr` and `TargetProfile` into zero-overhead, monomorphic dispatch functions and minimal on-demand inline context/middleware/validator runtimes.
-- `emit_zod_parser` / `emit_valibot_parser`: Lowers `alloyc_air::schema::SchemaIr` into monomorphic validation closures with Standard Schema v1 (`~standard`) and Zod/Valibot parity.
+- `TargetCodegen` trait & `EmittedDispatch`:
+  - `emit_json_response`
+  - `emit_string_dispatch` / `emit_hoisted_string_dispatch` (with `["__proto__"]` key safety)
+  - `emit_buffer_reclaim` (`ArrayBuffer.prototype.transfer(0)`)
+  - `emit_pre_await_drop` (NLL `x = undefined;` before `await`)
+  - `emit_url_can_parse`, `emit_url_pathname`
+  - `emit_web_crypto_digest`, `emit_web_crypto_uuid`
+  - `emit_stream_transform`
+  - `emit_array_hole_check`, `emit_object_entries_loop`
+- Default `*_for_profile` implementations so every `alloyc-target-*` crate inherits sound defaults and overrides only engine/runtime-specific fast-paths.
 
 ## Boundaries (Enforced by `semguard`)
 - Depends **only** on `alloyc-air` (and `serde_json` for literal escaping).
-- Must not depend on `oxc_*`, `rquickjs`, `alloyc-adapter*`, or `alloyc-opt`.
+- Zero framework-specific code; must not depend on `oxc_*`, `rquickjs`, `alloyc-mir`, `alloyc-adapter*`, or `alloyc-opt`.

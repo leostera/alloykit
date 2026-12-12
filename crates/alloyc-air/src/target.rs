@@ -17,6 +17,22 @@ pub enum StringDispatchMode {
     MapIntSwitch,
 }
 
+/// Preferred sparse-array hole check operator for a JS engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArrayHoleCheck {
+    In,
+    HasOwn,
+}
+
+/// Preferred `for (const [k, v] of Object.entries(o))` lowering strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ObjectEntriesLoop {
+    ForIn,
+    KeysIndexed,
+}
+
 /// Target profile mirroring `@alloykit/core`'s AIR Target Triples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct TargetProfile {
@@ -25,8 +41,15 @@ pub struct TargetProfile {
     pub string_dispatch_mode: StringDispatchMode,
     pub string_dispatch_threshold: usize,
     pub auto_free_min_bytes: usize,
+    pub omit_transfer_feature_check: bool,
     pub pre_await_drop: bool,
     pub use_fast_json_response: bool,
+    pub prefer_native_web_fast_paths: bool,
+    pub disallow_dynamic_codegen: bool,
+    pub inline_bytecode_budget: usize,
+    pub array_hole_check: ArrayHoleCheck,
+    pub object_entries_loop: ObjectEntriesLoop,
+    pub prefer_new_array_collect: bool,
 }
 
 pub const CLOUDFLARE_WORKERD_V8: TargetProfile = TargetProfile {
@@ -35,8 +58,15 @@ pub const CLOUDFLARE_WORKERD_V8: TargetProfile = TargetProfile {
     string_dispatch_mode: StringDispatchMode::NullProtoIntSwitch,
     string_dispatch_threshold: 8,
     auto_free_min_bytes: 4096,
+    omit_transfer_feature_check: true,
     pre_await_drop: true,
     use_fast_json_response: true,
+    prefer_native_web_fast_paths: true,
+    disallow_dynamic_codegen: true,
+    inline_bytecode_budget: 100,
+    array_hole_check: ArrayHoleCheck::In,
+    object_entries_loop: ObjectEntriesLoop::ForIn,
+    prefer_new_array_collect: false,
 };
 
 pub const GOOGLE_CHROMIUM_V8: TargetProfile = TargetProfile {
@@ -45,8 +75,15 @@ pub const GOOGLE_CHROMIUM_V8: TargetProfile = TargetProfile {
     string_dispatch_mode: StringDispatchMode::NullProtoIntSwitch,
     string_dispatch_threshold: 8,
     auto_free_min_bytes: 4096,
+    omit_transfer_feature_check: false,
     pre_await_drop: true,
     use_fast_json_response: false,
+    prefer_native_web_fast_paths: true,
+    disallow_dynamic_codegen: false,
+    inline_bytecode_budget: 100,
+    array_hole_check: ArrayHoleCheck::In,
+    object_entries_loop: ObjectEntriesLoop::ForIn,
+    prefer_new_array_collect: false,
 };
 
 pub const NODEJS_NODE_V8: TargetProfile = TargetProfile {
@@ -55,8 +92,15 @@ pub const NODEJS_NODE_V8: TargetProfile = TargetProfile {
     string_dispatch_mode: StringDispatchMode::NullProtoIntSwitch,
     string_dispatch_threshold: 8,
     auto_free_min_bytes: 4096,
+    omit_transfer_feature_check: false,
     pre_await_drop: true,
     use_fast_json_response: false,
+    prefer_native_web_fast_paths: true,
+    disallow_dynamic_codegen: false,
+    inline_bytecode_budget: 100,
+    array_hole_check: ArrayHoleCheck::In,
+    object_entries_loop: ObjectEntriesLoop::ForIn,
+    prefer_new_array_collect: false,
 };
 
 pub const OVEN_BUN_JSC: TargetProfile = TargetProfile {
@@ -65,8 +109,15 @@ pub const OVEN_BUN_JSC: TargetProfile = TargetProfile {
     string_dispatch_mode: StringDispatchMode::MapIntSwitch,
     string_dispatch_threshold: 16,
     auto_free_min_bytes: 8192,
+    omit_transfer_feature_check: true,
     pre_await_drop: false,
     use_fast_json_response: false,
+    prefer_native_web_fast_paths: true,
+    disallow_dynamic_codegen: false,
+    inline_bytecode_budget: 700,
+    array_hole_check: ArrayHoleCheck::In,
+    object_entries_loop: ObjectEntriesLoop::ForIn,
+    prefer_new_array_collect: true,
 };
 
 pub const APPLE_WEBKIT_JSC: TargetProfile = TargetProfile {
@@ -75,8 +126,15 @@ pub const APPLE_WEBKIT_JSC: TargetProfile = TargetProfile {
     string_dispatch_mode: StringDispatchMode::MapIntSwitch,
     string_dispatch_threshold: 16,
     auto_free_min_bytes: 8192,
+    omit_transfer_feature_check: false,
     pre_await_drop: false,
     use_fast_json_response: false,
+    prefer_native_web_fast_paths: true,
+    disallow_dynamic_codegen: false,
+    inline_bytecode_budget: 700,
+    array_hole_check: ArrayHoleCheck::In,
+    object_entries_loop: ObjectEntriesLoop::ForIn,
+    prefer_new_array_collect: true,
 };
 
 pub const MOZILLA_FIREFOX_SPIDERMONKEY: TargetProfile = TargetProfile {
@@ -85,8 +143,15 @@ pub const MOZILLA_FIREFOX_SPIDERMONKEY: TargetProfile = TargetProfile {
     string_dispatch_mode: StringDispatchMode::MapIntSwitch,
     string_dispatch_threshold: 12,
     auto_free_min_bytes: 8192,
+    omit_transfer_feature_check: false,
     pre_await_drop: false,
     use_fast_json_response: false,
+    prefer_native_web_fast_paths: true,
+    disallow_dynamic_codegen: false,
+    inline_bytecode_budget: 140,
+    array_hole_check: ArrayHoleCheck::HasOwn,
+    object_entries_loop: ObjectEntriesLoop::KeysIndexed,
+    prefer_new_array_collect: false,
 };
 
 pub const ORACLE_GRAALJS: TargetProfile = TargetProfile {
@@ -95,8 +160,15 @@ pub const ORACLE_GRAALJS: TargetProfile = TargetProfile {
     string_dispatch_mode: StringDispatchMode::NullProtoIntSwitch,
     string_dispatch_threshold: 8,
     auto_free_min_bytes: 8192,
+    omit_transfer_feature_check: false,
     pre_await_drop: false,
     use_fast_json_response: false,
+    prefer_native_web_fast_paths: false,
+    disallow_dynamic_codegen: false,
+    inline_bytecode_budget: 140,
+    array_hole_check: ArrayHoleCheck::In,
+    object_entries_loop: ObjectEntriesLoop::ForIn,
+    prefer_new_array_collect: false,
 };
 
 pub const GENERIC_ES_ANY: TargetProfile = TargetProfile {
@@ -105,8 +177,15 @@ pub const GENERIC_ES_ANY: TargetProfile = TargetProfile {
     string_dispatch_mode: StringDispatchMode::NullProtoIntSwitch,
     string_dispatch_threshold: 8,
     auto_free_min_bytes: 4096,
+    omit_transfer_feature_check: false,
     pre_await_drop: false,
     use_fast_json_response: false,
+    prefer_native_web_fast_paths: false,
+    disallow_dynamic_codegen: false,
+    inline_bytecode_budget: 100,
+    array_hole_check: ArrayHoleCheck::In,
+    object_entries_loop: ObjectEntriesLoop::ForIn,
+    prefer_new_array_collect: false,
 };
 
 /// Resolve any canonical `<vendor>-<runtime>-<engine>` AIR target triple or short alias.

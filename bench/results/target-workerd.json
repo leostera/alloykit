@@ -1,0 +1,83 @@
+{
+  "generatedAt": "2026-12-12T14:55:15.198Z",
+  "target": "cloudflare-workerd-v8",
+  "platform": "darwin-arm64",
+  "workerdBin": "/opt/homebrew/Cellar/wrangler/4.148.0/libexec/lib/node_modules/wrangler/node_modules/@cloudflare/workerd-darwin-arm64/bin/workerd",
+  "suiteA_primitives": {
+    "parityPassed": true,
+    "emittedBytes": 13728,
+    "benchmarks": {
+      "jsonResponse": {
+        "workerdResponseJsonNs": 14903.51,
+        "workerdPreSerializedNs": 11776.07,
+        "baselineJsonStringifyNs": 12373.24,
+        "fastVsBaselineSpeedup": 0.83,
+        "staticVsBaselineSpeedup": 1.05
+      },
+      "stringDispatch16": {
+        "nullProtoIntSwitchNs": 18.31,
+        "mapIntSwitchNs": 18.87,
+        "linearScanNs": 65.28,
+        "vsMapSpeedup": 1.03,
+        "vsLinearSpeedup": 3.57
+      },
+      "stringDispatch32": {
+        "nullProtoIntSwitchNs": 12.08,
+        "mapIntSwitchNs": 15.4,
+        "vsMapSpeedup": 1.27
+      },
+      "urlCanParse": {
+        "nativeUrlCanParseNs": 220.37,
+        "tryNewUrlNs": 36204.89,
+        "speedup": 164.29
+      },
+      "urlPathname": {
+        "zeroAllocSliceNs": 114.44,
+        "newUrlPathnameNs": 814.47,
+        "speedup": 7.12
+      },
+      "streams64KiB": {
+        "identityTransformStreamNs": 199490.28,
+        "fixedLengthStreamNs": 121326.95,
+        "standardTransformStreamNs": 1860905,
+        "identityVsStandardSpeedup": 9.33,
+        "fixedVsStandardSpeedup": 15.34
+      }
+    }
+  },
+  "suiteB_e2e": {
+    "parityPassed": true,
+    "sourceKind": "real-hono-5+zod-4",
+    "native": {
+      "bytes": 101840,
+      "gzipBytes": 31452,
+      "heapKb": 1163.93,
+      "latencyNs": {
+        "staticGetNs": 16929.78,
+        "paramGetNs": 14029.73,
+        "notFoundNs": 19120.35,
+        "postValidNs": 163876.72
+      }
+    },
+    "compiled": {
+      "bytes": 3554,
+      "gzipBytes": 1608,
+      "heapKb": 441.07,
+      "latencyNs": {
+        "staticGetNs": 24384.63,
+        "paramGetNs": 29178.15,
+        "notFoundNs": 22908.92,
+        "postValidNs": 143131.25
+      }
+    },
+    "speedups": {
+      "sizeReductionPct": 96.51,
+      "gzipReductionPct": 94.89,
+      "heapReductionPct": 62.11,
+      "staticGet": 0.69,
+      "paramGet": 0.48,
+      "notFound": 0.83,
+      "postValid": 1.14
+    }
+  }
+}

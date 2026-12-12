@@ -1,4 +1,30 @@
-use alloyc_air::{JsonResponseSpec, StringDispatchMode, StringDispatchTable, TargetProfile};
+use alloyc_air::{
+    ArrayHoleCheck, ArrayHoleCheckSpec, BufferKind, BufferReclaimSpec, JsonResponseSpec,
+    ObjectEntriesLoop, ObjectEntriesLoopSpec, PreAwaitDropSpec, StreamTransformSpec,
+    StringDispatchMode, StringDispatchTable, TargetProfile, UrlParseCheckSpec, UrlPathnameSpec,
+    WebCryptoDigestSpec,
+};
+
+/// Result of lowering a string-keyed dispatch table with an optional hoisted lookup table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmittedDispatch {
+    /// Optional module- or factory-scoped lookup table declaration
+    /// (e.g. `const tbl=Object.assign(Object.create(null),{...});`).
+    /// `None` when the arm count is below `TargetProfile::string_dispatch_threshold`.
+    pub hoisted_decl: Option<String>,
+    /// Runtime dispatch statement (`if`/`else if` chain or dense integer `switch`).
+    pub dispatch_stmt: String,
+}
+
+impl EmittedDispatch {
+    /// Combine hoisted table declaration (if any) and dispatch statement into a single JS block.
+    pub fn into_inline_js(self) -> String {
+        match self.hoisted_decl {
+            Some(decl) => format!("{decl}{}", self.dispatch_stmt),
+            None => self.dispatch_stmt,
+        }
+    }
+}
 
 /// Target-specific JS codegen hooks implemented by `alloyc-target-{workerd,v8,jsc,bun}`.
 /// Framework adapters call these generic lowering primitives rather than hardcoding engine idioms.
@@ -10,9 +36,71 @@ pub trait TargetCodegen: Send + Sync {
         emit_json_response_for_profile(spec, &self.profile())
     }
 
-    /// Emit a JS statement dispatching `table.scrutinee_js` across `table.arms` tuned for this engine.
+    /// Emit a single inline JS statement dispatching `table.scrutinee_js` across `table.arms`.
     fn emit_string_dispatch(&self, table: &StringDispatchTable, table_var: &str) -> String {
-        emit_string_dispatch_for_profile(table, table_var, &self.profile())
+        self.emit_hoisted_string_dispatch(table, table_var)
+            .into_inline_js()
+    }
+
+    /// Emit a string dispatch table split into an optional hoisted lookup-table declaration
+    /// and a per-call dispatch statement so hot handlers never re-allocate the lookup table.
+    fn emit_hoisted_string_dispatch(
+        &self,
+        table: &StringDispatchTable,
+        table_var: &str,
+    ) -> EmittedDispatch {
+        emit_hoisted_string_dispatch_for_profile(table, table_var, &self.profile())
+    }
+
+    /// Emit a deterministic `ArrayBuffer.prototype.transfer(0)` reclamation statement,
+    /// or `None` when `spec.static_byte_length` is statically below `auto_free_min_bytes`.
+    fn emit_buffer_reclaim(&self, spec: &BufferReclaimSpec) -> Option<String> {
+        emit_buffer_reclaim_for_profile(spec, &self.profile())
+    }
+
+    /// Emit pre-`await` dead-binding drop statements (`x=undefined;`), or `None` when
+    /// `pre_await_drop` is disabled on this target or `spec.bindings_js` is empty.
+    fn emit_pre_await_drop(&self, spec: &PreAwaitDropSpec) -> Option<String> {
+        emit_pre_await_drop_for_profile(spec, &self.profile())
+    }
+
+    /// Emit a boolean JS expression checking whether `spec.input_js` is a valid URL.
+    fn emit_url_can_parse(&self, spec: &UrlParseCheckSpec) -> String {
+        emit_url_can_parse_for_profile(spec, &self.profile())
+    }
+
+    /// Emit a zero-allocation JS expression extracting the URL pathname from `spec.url_expr_js`.
+    fn emit_url_pathname(&self, spec: &UrlPathnameSpec) -> String {
+        emit_url_pathname_for_profile(spec, &self.profile())
+    }
+
+    /// Emit a JS expression computing a Web Crypto digest (`Promise<ArrayBuffer>`).
+    fn emit_web_crypto_digest(&self, spec: &WebCryptoDigestSpec) -> String {
+        format!(
+            "crypto.subtle.digest({},{})",
+            js_string_literal(spec.algorithm.as_web_crypto_name()),
+            spec.data_js
+        )
+    }
+
+    /// Emit a JS expression generating a v4 UUID via Web Crypto.
+    fn emit_web_crypto_uuid(&self) -> String {
+        "crypto.randomUUID()".to_string()
+    }
+
+    /// Emit a JS expression constructing a pass-through Web Streams transform.
+    fn emit_stream_transform(&self, _spec: &StreamTransformSpec) -> String {
+        "new TransformStream()".to_string()
+    }
+
+    /// Emit a sparse-array hole check expression tuned for this JS engine.
+    fn emit_array_hole_check(&self, spec: &ArrayHoleCheckSpec) -> String {
+        emit_array_hole_check_for_profile(spec, &self.profile())
+    }
+
+    /// Emit a lowered `Object.entries(...)` loop tuned for this JS engine.
+    fn emit_object_entries_loop(&self, spec: &ObjectEntriesLoopSpec) -> String {
+        emit_object_entries_loop_for_profile(spec, &self.profile())
     }
 }
 
@@ -21,14 +109,30 @@ pub fn js_string_literal(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| format!("\"{}\"", s.replace('"', "\\\"")))
 }
 
+/// Safe JavaScript object literal property key, guarding `"__proto__"` via computed syntax.
+pub fn js_object_property_key(key: &str) -> String {
+    if key == "__proto__" {
+        "[\"__proto__\"]".to_string()
+    } else {
+        js_string_literal(key)
+    }
+}
+
 /// Default `TargetProfile`-driven JSON response lowering.
 pub fn emit_json_response_for_profile(spec: &JsonResponseSpec, profile: &TargetProfile) -> String {
     let status = spec.status_js.as_deref().unwrap_or("200");
-    if profile.use_fast_json_response && spec.headers_js.is_none() {
-        if status == "200" {
-            return format!("Response.json({})", spec.payload_js);
-        }
-        return format!("Response.json({},{{status:{status}}})", spec.payload_js);
+    if profile.use_fast_json_response {
+        return match (&spec.headers_js, status) {
+            (None, "200") => format!("Response.json({})", spec.payload_js),
+            (None, s) => format!("Response.json({},{{status:{s}}})", spec.payload_js),
+            (Some(h), "200") => format!("Response.json({},{{headers:{h}}})", spec.payload_js),
+            (Some(h), s) => {
+                format!(
+                    "Response.json({},{{status:{s},headers:{h}}})",
+                    spec.payload_js
+                )
+            }
+        };
     }
     match &spec.headers_js {
         Some(h) => format!(
@@ -42,47 +146,43 @@ pub fn emit_json_response_for_profile(spec: &JsonResponseSpec, profile: &TargetP
     }
 }
 
-/// Default `TargetProfile`-driven string dispatch lowering (inline `if` chain below threshold,
-/// or `Object.create(null)` / `Map` integer jump table above threshold).
+/// Default `TargetProfile`-driven inline string dispatch lowering.
 pub fn emit_string_dispatch_for_profile(
     table: &StringDispatchTable,
     table_var: &str,
     profile: &TargetProfile,
 ) -> String {
-    let mut out = String::new();
+    emit_hoisted_string_dispatch_for_profile(table, table_var, profile).into_inline_js()
+}
+
+/// Default `TargetProfile`-driven string dispatch lowering split into hoisted table + dispatch statement.
+pub fn emit_hoisted_string_dispatch_for_profile(
+    table: &StringDispatchTable,
+    table_var: &str,
+    profile: &TargetProfile,
+) -> EmittedDispatch {
     if table.arms.len() < profile.string_dispatch_threshold {
-        for (i, arm) in table.arms.iter().enumerate() {
-            let kw = if i == 0 { "if" } else { "else if" };
-            out.push_str(&format!(
-                "{kw}({}==={}){{{}}}",
-                table.scrutinee_js,
-                js_string_literal(&arm.key),
-                arm.body_js
-            ));
-        }
-        if let Some(def) = &table.default_js {
-            if table.arms.is_empty() {
-                out.push_str(def);
-            } else {
-                out.push_str(&format!("else{{{def}}}"));
-            }
-        }
-        return out;
+        return EmittedDispatch {
+            hoisted_decl: None,
+            dispatch_stmt: emit_linear_if_dispatch(table),
+        };
     }
 
-    match profile.string_dispatch_mode {
+    let (hoisted, switch_head) = match profile.string_dispatch_mode {
         StringDispatchMode::NullProtoIntSwitch => {
             let entries: Vec<String> = table
                 .arms
                 .iter()
                 .enumerate()
-                .map(|(i, a)| format!("{}:{i}", js_string_literal(&a.key)))
+                .map(|(i, a)| format!("{}:{i}", js_object_property_key(&a.key)))
                 .collect();
-            out.push_str(&format!(
-                "const {table_var}=Object.assign(Object.create(null),{{{}}});",
-                entries.join(",")
-            ));
-            out.push_str(&format!("switch({table_var}[{}]){{", table.scrutinee_js));
+            (
+                format!(
+                    "const {table_var}=Object.assign(Object.create(null),{{{}}});",
+                    entries.join(",")
+                ),
+                format!("switch({table_var}[{}]){{", table.scrutinee_js),
+            )
         }
         StringDispatchMode::MapIntSwitch => {
             let entries: Vec<String> = table
@@ -91,22 +191,264 @@ pub fn emit_string_dispatch_for_profile(
                 .enumerate()
                 .map(|(i, a)| format!("[{},{i}]", js_string_literal(&a.key)))
                 .collect();
-            out.push_str(&format!(
-                "const {table_var}=new Map([{}]);",
-                entries.join(",")
-            ));
-            out.push_str(&format!(
-                "switch({table_var}.get({})){{",
-                table.scrutinee_js
-            ));
+            (
+                format!("const {table_var}=new Map([{}]);", entries.join(",")),
+                format!("switch({table_var}.get({})){{", table.scrutinee_js),
+            )
         }
-    }
+    };
+
+    let mut stmt = switch_head;
     for (i, arm) in table.arms.iter().enumerate() {
-        out.push_str(&format!("case {i}:{{{}}}break;", arm.body_js));
+        stmt.push_str(&format!("case {i}:{{{}}}break;", arm.body_js));
     }
     if let Some(def) = &table.default_js {
-        out.push_str(&format!("default:{{{def}}}"));
+        stmt.push_str(&format!("default:{{{def}}}"));
     }
-    out.push('}');
+    stmt.push('}');
+
+    EmittedDispatch {
+        hoisted_decl: Some(hoisted),
+        dispatch_stmt: stmt,
+    }
+}
+
+fn emit_linear_if_dispatch(table: &StringDispatchTable) -> String {
+    let mut out = String::new();
+    for (i, arm) in table.arms.iter().enumerate() {
+        let kw = if i == 0 { "if" } else { "else if" };
+        out.push_str(&format!(
+            "{kw}({}==={}){{{}}}",
+            table.scrutinee_js,
+            js_string_literal(&arm.key),
+            arm.body_js
+        ));
+    }
+    if let Some(def) = &table.default_js {
+        if table.arms.is_empty() {
+            out.push_str(def);
+        } else {
+            out.push_str(&format!("else{{{def}}}"));
+        }
+    }
     out
+}
+
+/// Default `TargetProfile`-driven deterministic `ArrayBuffer.prototype.transfer(0)` lowering.
+pub fn emit_buffer_reclaim_for_profile(
+    spec: &BufferReclaimSpec,
+    profile: &TargetProfile,
+) -> Option<String> {
+    if let Some(static_bytes) = spec.static_byte_length
+        && static_bytes < profile.auto_free_min_bytes
+    {
+        return None;
+    }
+
+    let ab_expr = match spec.kind {
+        BufferKind::ArrayBuffer => spec.binding_js.clone(),
+        BufferKind::TypedArray => format!("{}.buffer", spec.binding_js),
+    };
+
+    let mut conds: Vec<String> = Vec::new();
+    if let Some(sz_var) = &spec.size_var_js {
+        conds.push(format!("typeof {sz_var}===\"number\""));
+    }
+    if spec.static_byte_length.is_none() {
+        conds.push(format!(
+            "{}.byteLength>={}",
+            spec.binding_js, profile.auto_free_min_bytes
+        ));
+    }
+    conds.push(format!("!{ab_expr}.detached"));
+    if !profile.omit_transfer_feature_check {
+        conds.push(format!("typeof {ab_expr}.transfer===\"function\""));
+    }
+
+    Some(format!("if({}){ab_expr}.transfer(0);", conds.join("&&")))
+}
+
+/// Default `TargetProfile`-driven pre-`await` dead-binding drop lowering.
+pub fn emit_pre_await_drop_for_profile(
+    spec: &PreAwaitDropSpec,
+    profile: &TargetProfile,
+) -> Option<String> {
+    if !profile.pre_await_drop || spec.bindings_js.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for binding in &spec.bindings_js {
+        out.push_str(binding);
+        out.push_str("=undefined;");
+    }
+    Some(out)
+}
+
+/// Default `TargetProfile`-driven URL validation check lowering.
+pub fn emit_url_can_parse_for_profile(spec: &UrlParseCheckSpec, profile: &TargetProfile) -> String {
+    if profile.prefer_native_web_fast_paths {
+        format!("URL.canParse({})", spec.input_js)
+    } else {
+        format!(
+            "(typeof URL.canParse===\"function\"?URL.canParse({u}):(()=>{{try{{new URL({u});return true}}catch{{return false}}}})())",
+            u = spec.input_js
+        )
+    }
+}
+
+/// Default zero-allocation URL pathname extraction expression.
+pub fn emit_url_pathname_for_profile(spec: &UrlPathnameSpec, _profile: &TargetProfile) -> String {
+    format!(
+        "((u)=>{{const s=u.indexOf(\"://\"),b=s===-1?0:s+3,q=u.indexOf(\"?\",b),h=u.indexOf(\"#\",b),e=q===-1?h:h===-1?q:q<h?q:h,a=s===-1?0:u.indexOf(\"/\",b);if(a===-1||(e!==-1&&a>e))return\"/\";return e===-1?u.slice(a):u.slice(a,e)}})({})",
+        spec.url_expr_js
+    )
+}
+
+/// Default Web Crypto digest expression.
+pub fn emit_web_crypto_digest_for_profile(spec: &WebCryptoDigestSpec) -> String {
+    format!(
+        "crypto.subtle.digest({},{})",
+        js_string_literal(spec.algorithm.as_web_crypto_name()),
+        spec.data_js
+    )
+}
+
+/// Default generic Web Streams pass-through transform expression.
+pub fn emit_stream_transform_for_profile(_spec: &StreamTransformSpec) -> String {
+    "new TransformStream()".to_string()
+}
+
+/// Default `TargetProfile`-driven sparse-array hole check expression.
+pub fn emit_array_hole_check_for_profile(
+    spec: &ArrayHoleCheckSpec,
+    profile: &TargetProfile,
+) -> String {
+    match profile.array_hole_check {
+        ArrayHoleCheck::In => format!("({} in {})", spec.index_js, spec.array_js),
+        ArrayHoleCheck::HasOwn => format!("Object.hasOwn({},{})", spec.array_js, spec.index_js),
+    }
+}
+
+/// Default `TargetProfile`-driven `Object.entries` loop lowering.
+pub fn emit_object_entries_loop_for_profile(
+    spec: &ObjectEntriesLoopSpec,
+    profile: &TargetProfile,
+) -> String {
+    let id = spec.uid;
+    let kw = spec.decl_kind.as_keyword();
+    let o_var = format!("__ak_oe{id}");
+    let k_var = format!("__ak_ok{id}");
+    match profile.object_entries_loop {
+        ObjectEntriesLoop::ForIn => format!(
+            "{{const {o_var}={obj};if({o_var}==null)Object.entries({o_var});for(const {k_var} in {o_var}){{if(!Object.prototype.hasOwnProperty.call({o_var},{k_var}))continue;{kw} {k}={k_var},{v}={o_var}[{k_var}];{body}}}}}",
+            obj = spec.object_js,
+            k = spec.key_var,
+            v = spec.value_var,
+            body = spec.body_js,
+        ),
+        ObjectEntriesLoop::KeysIndexed => format!(
+            "{{const {o_var}={obj},__ak_ks{id}=Object.keys({o_var});for(let __ak_ki{id}=0,__ak_kn{id}=__ak_ks{id}.length;__ak_ki{id}<__ak_kn{id};__ak_ki{id}++){{const {k_var}=__ak_ks{id}[__ak_ki{id}];{kw} {k}={k_var},{v}={o_var}[{k_var}];{body}}}}}",
+            obj = spec.object_js,
+            k = spec.key_var,
+            v = spec.value_var,
+            body = spec.body_js,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloyc_air::{
+        BufferKind, LoopDeclKind, StringDispatchArm, CLOUDFLARE_WORKERD_V8, GENERIC_ES_ANY,
+        MOZILLA_FIREFOX_SPIDERMONKEY, OVEN_BUN_JSC,
+    };
+
+    #[test]
+    fn proto_key_uses_computed_property_syntax() {
+        assert_eq!(js_object_property_key("__proto__"), r#"["__proto__"]"#);
+        assert_eq!(js_object_property_key("/health"), r#""/health""#);
+    }
+
+    #[test]
+    fn json_response_differs_between_workerd_and_generic() {
+        let spec = JsonResponseSpec {
+            payload_js: "{ok:true}".into(),
+            status_js: None,
+            headers_js: None,
+        };
+        assert_eq!(
+            emit_json_response_for_profile(&spec, &CLOUDFLARE_WORKERD_V8),
+            "Response.json({ok:true})"
+        );
+        assert_eq!(
+            emit_json_response_for_profile(&spec, &GENERIC_ES_ANY),
+            r#"new Response(JSON.stringify({ok:true}),{status:200,headers:{"content-type":"application/json"}})"#
+        );
+    }
+
+    #[test]
+    fn string_dispatch_respects_engine_mode_and_threshold() {
+        let arms: Vec<StringDispatchArm> = (0..16)
+            .map(|i| StringDispatchArm {
+                key: format!("/k{i}"),
+                body_js: format!("return {i};"),
+            })
+            .collect();
+        let table = StringDispatchTable {
+            scrutinee_js: "p".into(),
+            arms,
+            default_js: None,
+        };
+        let wd = emit_hoisted_string_dispatch_for_profile(&table, "t", &CLOUDFLARE_WORKERD_V8);
+        assert!(wd
+            .hoisted_decl
+            .expect("workerd hoists at >=8")
+            .contains("Object.create(null)"));
+        let bun = emit_hoisted_string_dispatch_for_profile(&table, "t", &OVEN_BUN_JSC);
+        assert!(bun
+            .hoisted_decl
+            .expect("bun hoists at >=16")
+            .contains("new Map("));
+    }
+
+    #[test]
+    fn buffer_reclaim_keeps_transfer_check_on_generic_and_omits_on_workerd() {
+        let spec = BufferReclaimSpec {
+            binding_js: "ab".into(),
+            kind: BufferKind::ArrayBuffer,
+            static_byte_length: Some(8192),
+            size_var_js: None,
+        };
+        let wd = emit_buffer_reclaim_for_profile(&spec, &CLOUDFLARE_WORKERD_V8).expect("workerd");
+        let generic = emit_buffer_reclaim_for_profile(&spec, &GENERIC_ES_ANY).expect("generic");
+        assert!(!wd.contains("typeof"));
+        assert!(generic.contains(r#"typeof ab.transfer==="function""#));
+    }
+
+    #[test]
+    fn spidermonkey_uses_has_own_and_keys_indexed_loop() {
+        assert_eq!(
+            emit_array_hole_check_for_profile(
+                &ArrayHoleCheckSpec {
+                    array_js: "a".into(),
+                    index_js: "i".into(),
+                },
+                &MOZILLA_FIREFOX_SPIDERMONKEY,
+            ),
+            "Object.hasOwn(a,i)"
+        );
+        let loop_js = emit_object_entries_loop_for_profile(
+            &ObjectEntriesLoopSpec {
+                object_js: "o".into(),
+                key_var: "k".into(),
+                value_var: "v".into(),
+                decl_kind: LoopDeclKind::Const,
+                body_js: "f(k,v);".into(),
+                uid: 1,
+            },
+            &MOZILLA_FIREFOX_SPIDERMONKEY,
+        );
+        assert!(loop_js.contains("Object.keys(__ak_oe1)"));
+    }
 }

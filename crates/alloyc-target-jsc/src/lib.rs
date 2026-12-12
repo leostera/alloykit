@@ -97,13 +97,9 @@ impl JscTarget {
 impl TargetCodegen for JscTarget {
     fn profile(&self) -> TargetProfile {
         TargetProfile {
-            triple: APPLE_WEBKIT_JSC.triple,
-            engine: APPLE_WEBKIT_JSC.engine,
-            string_dispatch_mode: APPLE_WEBKIT_JSC.string_dispatch_mode,
             string_dispatch_threshold: self.tuning.map_dispatch_threshold,
-            auto_free_min_bytes: APPLE_WEBKIT_JSC.auto_free_min_bytes,
-            pre_await_drop: APPLE_WEBKIT_JSC.pre_await_drop,
             use_fast_json_response: self.compat.supports_response_json(),
+            ..APPLE_WEBKIT_JSC
         }
     }
 
