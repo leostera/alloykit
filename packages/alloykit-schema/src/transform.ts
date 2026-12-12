@@ -18,6 +18,8 @@ import {
   isValueIdentifierReference,
   pickSafePrefix,
   pruneDeadCode,
+  readCachedSourceFile,
+  resolveRelativeModulePath,
   resolveTargetProfile,
   type AlloyKitAdapter,
   type AlloyKitTargetInput,
@@ -706,14 +708,213 @@ function collectSchemaHelperCandidates(
   return { helpers, suppressedInnerCalls };
 }
 
+/**
+ * Cross-file schema provenance: inspect relative TS/JS imports (depth <= 4, cycle-safe)
+ * to discover exported bindings derived from Zod, Valibot, ArkType, or Yup (including
+ * re-exports like `export { UserSchema } from "./user"`). Unlocks stripping schema
+ * libraries in multi-file apps where routes import shared schemas without importing `zod`!
+ */
+const _crossFileExportCache = new Map<string, { readonly mtimeKey: string; readonly exports: ReadonlyMap<string, SchemaFrontendId> }>();
+
+function collectExportedSchemaKindsFromFile(
+  absPath: string,
+  depth: number,
+  visiting: Set<string>,
+): ReadonlyMap<string, SchemaFrontendId> {
+  const empty = new Map<string, SchemaFrontendId>();
+  if (depth > 4 || visiting.has(absPath)) return empty;
+  const cached = readCachedSourceFile(absPath);
+  if (!cached) return empty;
+  const { sf, source } = cached;
+  const mtimeKey = `${source.length}:${source.slice(0, 64)}:${source.slice(-64)}`;
+  const hit = _crossFileExportCache.get(absPath);
+  if (hit && hit.mtimeKey === mtimeKey) return hit.exports;
+
+  visiting.add(absPath);
+  const res = new Map<string, SchemaFrontendId>();
+  try {
+    const imps = collectImportBindings(sf);
+    const zSeeds = new Set<string>();
+    const vSeeds = new Set<string>();
+    const aSeeds = new Set<string>();
+    const ySeeds = new Set<string>();
+
+    for (const imp of imps.values()) {
+      if (ZOD_SPECIFIERS.has(imp.moduleSpecifier) || imp.moduleSpecifier.startsWith("zod/")) {
+        zSeeds.add(imp.localName);
+      } else if (VALIBOT_SPECIFIERS.has(imp.moduleSpecifier)) {
+        vSeeds.add(imp.localName);
+      } else if (ARKTYPE_SPECIFIERS.has(imp.moduleSpecifier)) {
+        aSeeds.add(imp.localName);
+      } else if (YUP_SPECIFIERS.has(imp.moduleSpecifier)) {
+        ySeeds.add(imp.localName);
+      } else if (imp.moduleSpecifier.startsWith(".")) {
+        const target = resolveRelativeModulePath(absPath, imp.moduleSpecifier);
+        if (target) {
+          const depKinds = collectExportedSchemaKindsFromFile(target, depth + 1, visiting);
+          const k = depKinds.get(imp.importedName);
+          if (k === "zod") zSeeds.add(imp.localName);
+          else if (k === "valibot") vSeeds.add(imp.localName);
+          else if (k === "arktype") aSeeds.add(imp.localName);
+          else if (k === "yup") ySeeds.add(imp.localName);
+        }
+      }
+    }
+
+    const noStop = new Set<string>();
+    const zB = collectLibraryDerivedBindings(sf, zSeeds, noStop).schemaConstNames;
+    const vB = collectLibraryDerivedBindings(sf, vSeeds, noStop).schemaConstNames;
+    const aB = collectLibraryDerivedBindings(sf, aSeeds, noStop).schemaConstNames;
+    const yB = collectLibraryDerivedBindings(sf, ySeeds, noStop).schemaConstNames;
+    // Also include imported schema names themselves in case this file re-exports them via `export { X }`
+    const kindOfLocal = (name: string): SchemaFrontendId | undefined => {
+      if (zB.has(name) || zSeeds.has(name)) return "zod";
+      if (vB.has(name) || vSeeds.has(name)) return "valibot";
+      if (aB.has(name) || aSeeds.has(name)) return "arktype";
+      if (yB.has(name) || ySeeds.has(name)) return "yup";
+      return undefined;
+    };
+
+    for (const stmt of sf.statements) {
+      if (ts.isVariableStatement(stmt) && isExportedStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (ts.isIdentifier(decl.name)) {
+            const k = kindOfLocal(decl.name.text);
+            if (k) res.set(decl.name.text, k);
+          }
+        }
+      } else if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly) {
+        if (stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier) && stmt.moduleSpecifier.text.startsWith(".")) {
+          const target = resolveRelativeModulePath(absPath, stmt.moduleSpecifier.text);
+          if (target) {
+            const depKinds = collectExportedSchemaKindsFromFile(target, depth + 1, visiting);
+            if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+              for (const el of stmt.exportClause.elements) {
+                if (el.isTypeOnly) continue;
+                const orig = (el.propertyName ?? el.name).text;
+                const k = depKinds.get(orig);
+                if (k) res.set(el.name.text, k);
+              }
+            } else if (!stmt.exportClause) {
+              for (const [n, k] of depKinds) res.set(n, k);
+            }
+          }
+        } else if (!stmt.moduleSpecifier && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+          for (const el of stmt.exportClause.elements) {
+            if (el.isTypeOnly) continue;
+            const local = (el.propertyName ?? el.name).text;
+            const k = kindOfLocal(local);
+            if (k) res.set(el.name.text, k);
+          }
+        }
+      } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && ts.isIdentifier(stmt.expression)) {
+        const k = kindOfLocal(stmt.expression.text);
+        if (k) res.set("default", k);
+      }
+    }
+    _crossFileExportCache.set(absPath, { mtimeKey, exports: res });
+  } finally {
+    visiting.delete(absPath);
+  }
+  return res;
+}
+
+/**
+ * Conservative purity check for top-level `export const S = z.object(...)` schema definitions:
+ * allows pure schema builder call chains & literals/RegExps/objects/arrays so bundlers (esbuild/
+ * Rolldown/Vite/Bun) can tree-shake unused exported schemas via `/*#__PURE__* / (() => (...))()`
+ * once all cross-file call sites have been compiled AOT!
+ */
+function isPureSchemaDefinitionInit(expr: ts.Expression, schemaNames: ReadonlySet<string>): boolean {
+  let ok = true;
+  const check = (n: ts.Node): void => {
+    if (!ok || ts.isTypeNode(n)) return;
+    if (
+      ts.isAwaitExpression(n) ||
+      ts.isYieldExpression(n) ||
+      ts.isDeleteExpression(n) ||
+      ts.isPostfixUnaryExpression(n) ||
+      (ts.isPrefixUnaryExpression(n) &&
+        (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) ||
+      (ts.isBinaryExpression(n) &&
+        n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        n.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
+    ) {
+      ok = false;
+      return;
+    }
+    if (ts.isFunctionLike(n)) return; // lambdas inside .refine()/.transform() are NOT executed at definition time!
+    if (ts.isNewExpression(n)) {
+      if (!ts.isIdentifier(n.expression) || (n.expression.text !== "RegExp" && n.expression.text !== "Set" && n.expression.text !== "Map")) {
+        ok = false;
+        return;
+      }
+    }
+    if (ts.isCallExpression(n)) {
+      const callee = unwrapParens(n.expression);
+      if (ts.isIdentifier(callee)) {
+        if (!schemaNames.has(callee.text)) { ok = false; return; }
+      } else if (ts.isPropertyAccessExpression(callee)) {
+        let root: ts.Expression = callee.expression;
+        while (ts.isCallExpression(root) || ts.isPropertyAccessExpression(root) || ts.isParenthesizedExpression(root)) {
+          root = ts.isCallExpression(root)
+            ? root.expression
+            : ts.isPropertyAccessExpression(root)
+              ? root.expression
+              : root.expression;
+        }
+        if (!ts.isIdentifier(root) || !schemaNames.has(root.text)) { ok = false; return; }
+      } else {
+        ok = false;
+        return;
+      }
+    }
+    ts.forEachChild(n, check);
+  };
+  check(expr);
+  return ok;
+}
+
+function collectPureExportedSchemaEdits(
+  sf: ts.SourceFile,
+  source: string,
+  allSchemaNames: ReadonlySet<string>,
+  schemaConstNames: ReadonlySet<string>,
+): TextEdit[] {
+  const edits: TextEdit[] = [];
+  for (const stmt of sf.statements) {
+    if (!ts.isVariableStatement(stmt) || !isExportedStatement(stmt)) continue;
+    if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+      if (!schemaConstNames.has(decl.name.text)) continue;
+      const initStart = decl.initializer.getStart(sf);
+      const before = source.slice(Math.max(0, initStart - 20), initStart);
+      if (before.includes("#__PURE__")) continue;
+      if (!isPureSchemaDefinitionInit(decl.initializer, allSchemaNames)) continue;
+      const initEnd = decl.initializer.getEnd();
+      const initSrc = source.slice(initStart, initEnd);
+      edits.push({
+        start: initStart,
+        end: initEnd,
+        replacement: `/*#__PURE__*/ (() => (${initSrc}))()`,
+      });
+    }
+  }
+  return edits;
+}
+
 function collectCallSites(
   sf: ts.SourceFile,
   source: string,
+  filePath: string,
   auto: boolean,
 ): {
   readonly sites: CandidateCallSite[];
   readonly helpers: SchemaHelperCandidate[];
   readonly prunableBindings: Set<string>;
+  readonly prunableSchemaModules: Set<string>;
+  readonly pureExportEdits: TextEdit[];
 } {
   const imports = collectImportBindings(sf);
 
@@ -733,6 +934,7 @@ function collectCallSites(
   const zValidatorFns = new Set<string>();
   const zValidatorNamespaces = new Set<string>();
   let hasTrpcServer = false;
+  const prunableSchemaModules = new Set<string>();
 
   for (const imp of imports.values()) {
     if (MACRO_SPECIFIERS.has(imp.moduleSpecifier)) {
@@ -773,6 +975,16 @@ function collectCallSites(
       else if (imp.importedName === "zValidator") zValidatorFns.add(imp.localName);
     } else if (imp.moduleSpecifier === "@trpc/server" || imp.moduleSpecifier.startsWith("@trpc/server/")) {
       hasTrpcServer = true;
+    } else if (auto && imp.moduleSpecifier.startsWith(".")) {
+      const target = resolveRelativeModulePath(filePath, imp.moduleSpecifier);
+      if (target) {
+        const depKinds = collectExportedSchemaKindsFromFile(target, 0, new Set([filePath]));
+        const k = depKinds.get(imp.importedName);
+        if (k === "zod") { zodSeeds.add(imp.localName); prunableSchemaModules.add(imp.moduleSpecifier); }
+        else if (k === "valibot") { valibotSeeds.add(imp.localName); prunableSchemaModules.add(imp.moduleSpecifier); }
+        else if (k === "arktype") { arkSeeds.add(imp.localName); prunableSchemaModules.add(imp.moduleSpecifier); }
+        else if (k === "yup") { yupSeeds.add(imp.localName); prunableSchemaModules.add(imp.moduleSpecifier); }
+      }
     }
   }
 
@@ -1210,7 +1422,16 @@ function collectCallSites(
   };
 
   visit(sf, new Set<string>());
-  return { sites, helpers, prunableBindings };
+  const allSchemaConstNames = new Set<string>([
+    ...zodBindings.schemaConstNames,
+    ...valibotBindings.schemaConstNames,
+    ...arkBindings.schemaConstNames,
+    ...yupBindings.schemaConstNames,
+  ]);
+  const pureExportEdits = auto
+    ? collectPureExportedSchemaEdits(sf, source, allSchemaNames, allSchemaConstNames)
+    : [];
+  return { sites, helpers, prunableBindings, prunableSchemaModules, pureExportEdits };
 }
 
 /**
@@ -1222,23 +1443,36 @@ export async function transformSchemaSource(
   filePath: string,
   options: SchemaTransformOptions = {},
 ): Promise<SchemaTransformResult | null> {
-  // Fast pre-check before invoking TS parser
-  if (
-    !source.includes("zod") &&
-    !source.includes("valibot") &&
-    !source.includes("arktype") &&
-    !source.includes("yup") &&
-    !source.includes("@alloykit/schema") &&
-    !source.includes("to-json-schema")
-  ) {
+  // Fast pre-check before invoking TS parser (also admit files with relative imports + schema call patterns!)
+  const hasDirectLibHint =
+    source.includes("zod") ||
+    source.includes("valibot") ||
+    source.includes("arktype") ||
+    source.includes("yup") ||
+    source.includes("@alloykit/schema") ||
+    source.includes("to-json-schema");
+  const hasCrossFileSchemaHint =
+    (source.includes('from ".') || source.includes("from '.")) &&
+    (source.includes(".safeParse(") ||
+      source.includes(".parse(") ||
+      source.includes(".safeParseAsync(") ||
+      source.includes(".parseAsync(") ||
+      source.includes(".validateSync(") ||
+      source.includes(".assert(") ||
+      source.includes("~standard") ||
+      source.includes("Validator("));
+  if (!hasDirectLibHint && !hasCrossFileSchemaHint) {
     return null;
   }
 
   const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.ESNext, true);
   const auto = options.auto ?? true;
   const onUnsupported = options.onUnsupported ?? "fallback";
-  const { sites, helpers, prunableBindings } = collectCallSites(sf, source, auto);
-  if (sites.length === 0 && helpers.length === 0) return null;
+  const { sites, helpers, prunableBindings, prunableSchemaModules, pureExportEdits } = collectCallSites(sf, source, filePath, auto);
+  if (sites.length === 0 && helpers.length === 0) {
+    if (pureExportEdits.length === 0) return null;
+    return { code: applyTextEdits(source, pureExportEdits), compiledSites: 0, fallbackSites: 0 };
+  }
 
   const basePrefix = pickSafePrefix(source, "__ak_sc_");
   const rtPrefix = `${basePrefix}rt_`;
@@ -1657,7 +1891,15 @@ export async function transformSchemaSource(
     }
   }
 
-  if (compiledSites === 0) return null;
+  if (compiledSites === 0) {
+    if (pureExportEdits.length === 0) return null;
+    return { code: applyTextEdits(source, pureExportEdits), compiledSites: 0, fallbackSites };
+  }
+  for (const pe of pureExportEdits) {
+    if (!edits.some((e) => pe.start < e.end && pe.end > e.start)) {
+      edits.push(pe);
+    }
+  }
 
   for (const rtName of sharedRegistry.usedRuntime) {
     allUsedRuntime.add(rtName);
@@ -1717,7 +1959,7 @@ export async function transformSchemaSource(
 
   // Prune dead schema consts and dead zod/valibot/arktype/yup/@alloykit/schema imports
   transformed = pruneDeadCode(transformed, filePath, {
-    prunableModules: isSchemaLibrarySpecifier,
+    prunableModules: (spec) => isSchemaLibrarySpecifier(spec) || prunableSchemaModules.has(spec),
     prunableBindings,
   });
 

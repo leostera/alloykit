@@ -885,7 +885,7 @@ export async function transformEffectSource(
         let validator: string;
         try {
           const liveSchema = await evaluateExpressionSlice(sf, source, filePath, outer.arguments[0]!, options.nodePaths);
-          validator = compileEffectV4Schema(liveSchema, schemaHelpers);
+          validator = compileEffectV4Schema(liveSchema, { ...schemaHelpers, validateOnly: true });
         } catch (err) {
           throw new AlloyEffectUnsupportedError(`Schema.is compile fallback: ${err instanceof Error ? err.message : String(err)}`);
         }

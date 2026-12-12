@@ -41,6 +41,8 @@ interface RawAst {
 export interface CompiledSchemaHelpers {
   readonly failExpr: (pathExpr: string, msgLiteral: string) => string;
   readonly isFailExpr: (varName: string) => string;
+  /** True for Schema.is() predicates: validate in-place with zero struct/array clone allocations! */
+  readonly validateOnly?: boolean;
 }
 
 interface EmitCtx {
@@ -283,7 +285,11 @@ function emitNode(ctx: EmitCtx, ast: RawAst, v: string, pathExpr: string, hints?
           code += emitNode(ctx, prop.type, propVar, propPath);
           fields.push(`${objKey}: ${propVar}`);
         }
-        code += `${v} = { ${fields.join(", ")} };\n`;
+        // In Schema.is() mode with no object-level refinement checks, skip rebuilding the object literal
+        // (eliminates 100% of struct & enclosing Schema.Array clones -> zero-allocation type guards!).
+        if (!ctx.helpers.validateOnly || (ast.checks?.length ?? 0) > 0) {
+          code += `${v} = { ${fields.join(", ")} };\n`;
+        }
         code += emitChecks(ctx, v, pathExpr, ast.checks);
         return code;
       }

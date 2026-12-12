@@ -1373,4 +1373,82 @@ describe("@alloykit/schema differential oracle", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("Multi-file cross-module Zod schemas & shared RegExp constants strip zod 100% even in files without zod import", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "alloykit-schema-xfile-"));
+    try {
+      const constantsPath = join(dir, "constants.ts");
+      const schemasPath = join(dir, "schemas.ts");
+      const barrelPath = join(dir, "index.ts");
+      const routePath = join(dir, "route.ts");
+
+      await writeFile(
+        constantsPath,
+        'export const SAFE_NAME = /^[a-z0-9_-]{2,20}$/;\nexport const MAX_AGE = 120;\n',
+      );
+      await writeFile(
+        schemasPath,
+        [
+          'import { z } from "zod";',
+          'import { SAFE_NAME, MAX_AGE } from "./constants";',
+          'export const UserSchema = z.object({',
+          '  name: z.string().regex(SAFE_NAME),',
+          '  age: z.number().int().min(0).max(MAX_AGE),',
+          '});',
+          'export const formatTag = (s: string) => "user:" + s;',
+        ].join("\n") + "\n",
+      );
+      await writeFile(barrelPath, 'export { UserSchema, formatTag } from "./schemas";\n');
+      await writeFile(
+        routePath,
+        [
+          'import { UserSchema, formatTag } from "./index";',
+          'export function validateUser(raw: unknown) {',
+          '  const res = UserSchema.safeParse(raw);',
+          '  return res.success ? { ok: true, tag: formatTag(res.data.name), age: res.data.age } : { ok: false };',
+          '}',
+        ].join("\n") + "\n",
+      );
+
+      const nOut = join(dir, "native.mjs");
+      const cOut = join(dir, "compiled.mjs");
+      await esbuild.build({
+        entryPoints: [routePath],
+        bundle: true,
+        format: "esm",
+        outfile: nOut,
+        nodePaths: NODE_PATHS,
+      });
+      await esbuild.build({
+        entryPoints: [routePath],
+        bundle: true,
+        format: "esm",
+        outfile: cOut,
+        nodePaths: NODE_PATHS,
+        plugins: [makeSchemaEsbuildPlugin("error")],
+      });
+
+      const compiledCode = await Bun.file(cOut).text();
+      // Zod MUST be 100% stripped from the multi-file bundle!
+      expect(compiledCode).not.toContain("_zod");
+      expect(compiledCode).not.toContain("ZodError");
+      expect(compiledCode.length).toBeLessThan(12_000);
+
+      const nativeMod = (await import(pathToFileURL(nOut).href)) as Record<string, (x: unknown) => unknown>;
+      const compiledMod = (await import(pathToFileURL(cOut).href)) as Record<string, (x: unknown) => unknown>;
+
+      for (const p of [
+        { name: "leo_1", age: 30 },
+        { name: "a", age: 30 },
+        { name: "BAD NAME!", age: 30 },
+        { name: "ok_user", age: 121 },
+        { name: "ok_user", age: 12.5 },
+        null,
+      ]) {
+        expect(compiledMod.validateUser!(p)).toEqual(nativeMod.validateUser!(p));
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
