@@ -1646,6 +1646,24 @@ impl<'a> Visit<'a> for EscapeChecker<'_> {
         self.shadowed = prev;
     }
 
+    fn visit_function_body(&mut self, body: &oxc_ast::ast::FunctionBody<'a>) {
+        let prev = self.shadowed.clone();
+        for s in &body.statements {
+            collect_stmt_decl_names(s, &mut self.shadowed);
+        }
+        walk::walk_function_body(self, body);
+        self.shadowed = prev;
+    }
+
+    fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
+        let prev = self.shadowed.clone();
+        for s in &block.body {
+            collect_stmt_decl_names(s, &mut self.shadowed);
+        }
+        walk::walk_block_statement(self, block);
+        self.shadowed = prev;
+    }
+
     fn visit_export_default_declaration(
         &mut self,
         it: &oxc_ast::ast::ExportDefaultDeclaration<'a>,

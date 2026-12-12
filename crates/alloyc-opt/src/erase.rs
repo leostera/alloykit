@@ -51,6 +51,34 @@ impl<'a> Visit<'a> for RefCollector {
         self.shadowed = prev;
     }
 
+    fn visit_function_body(&mut self, body: &oxc_ast::ast::FunctionBody<'a>) {
+        let prev = self.shadowed.clone();
+        for s in &body.statements {
+            match s {
+                Statement::VariableDeclaration(vd) => {
+                    for d in &vd.declarations {
+                        let mut names = Vec::new();
+                        collect_binding_names(&d.id, &mut names);
+                        self.shadowed.extend(names);
+                    }
+                }
+                Statement::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        self.shadowed.insert(id.name.as_str().to_string());
+                    }
+                }
+                Statement::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        self.shadowed.insert(id.name.as_str().to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk::walk_function_body(self, body);
+        self.shadowed = prev;
+    }
+
     fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
         let prev = self.shadowed.clone();
         for s in &block.body {
@@ -213,6 +241,20 @@ fn is_known_lib_init(text: &str) -> bool {
                     return true;
                 }
             }
+        }
+    }
+    // Minified TypeScript/esbuild namespace guard: `Kl||(Kl={});` or `Kl??(Kl={});`
+    let stripped_semi = t.trim_end_matches(';').trim();
+    if let Some((lhs, rhs)) = stripped_semi.split_once("||").or_else(|| stripped_semi.split_once("??")) {
+        let lhs = lhs.trim();
+        let rhs = rhs.trim();
+        if !lhs.is_empty()
+            && lhs
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+            && (rhs == format!("({lhs}={{}})") || rhs == format!("({lhs} = {{}})"))
+        {
+            return true;
         }
     }
     // Minified bare init call sequence (`init_a(),init_b();` or `Sr();`)
