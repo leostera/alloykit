@@ -105,6 +105,7 @@ export function tryEliminateSelfTailCall(
   sf: ts.SourceFile,
   source: string,
   uid: number,
+  outerShadowed: ReadonlySet<string> = new Set(),
 ): string | null {
   if (!fn.name || !fn.body) return null;
   if (fn.asteriskToken) return null;
@@ -127,6 +128,16 @@ export function tryEliminateSelfTailCall(
   const accVar = `__ak_tmc${uid}`;
   const hasVar = `__ak_tmh${uid}`;
   const body = fn.body;
+
+  // Audit #6b OS-3: track any shadowed builtin in outer scope OR anywhere inside the function body
+  const fnShadowed = new Set(extendShadowedScope(fn, outerShadowed));
+  const collectBodyShadows = (n: ts.Node): void => {
+    if (ts.isBlock(n) || ts.isFunctionLike(n) || ts.isCatchClause(n) || ts.isForStatement(n) || ts.isForOfStatement(n) || ts.isForInStatement(n)) {
+      for (const nm of extendShadowedScope(n, new Set())) fnShadowed.add(nm);
+    }
+    ts.forEachChild(n, collectBodyShadows);
+  };
+  collectBodyShadows(body);
 
   type ObjectSpreadEntry =
     | { readonly computed: false; readonly staticKey: string; readonly valueExpr: ts.Expression }
@@ -308,7 +319,7 @@ export function tryEliminateSelfTailCall(
               break;
             }
           }
-          if (valid && entries.length > 0) {
+          if (valid && entries.length > 0 && !fnShadowed.has("Object") && !fnShadowed.has("Reflect")) {
             if (!setTrmcMode("objectSpread")) {
               unsafe = true;
               return { kind: "base", expr };
@@ -469,10 +480,11 @@ export function tryEliminateSelfTailCall(
       if (expr && ts.isObjectLiteralExpression(unwrapParens(expr)) && (unwrapParens(expr) as ts.ObjectLiteralExpression).properties.length === 0) {
         return `return ${accVar};`;
       }
-      // Exact ECMA-262 CopyDataProperties: null/undefined base is a no-op; preserves own __proto__ & symbols!
+      // Exact ECMA-262 §7.3.24 CopyDataProperties: single Reflect.ownKeys pass + per-key descriptor check
+      // (single Proxy ownKeys trap, exact getter delete/non-enumerable mutation parity, preserves own __proto__ & symbols!)
       const kVar = `__ak_ok${uid}_${localUid++}`;
-      const sVar = `__ak_os${uid}_${localUid++}`;
-      return `{ const ${rVar} = ${exprSrc}; if (!${hasVar}) return ${rVar}; if (${rVar} != null) { const __ak_ob = Object(${rVar}); for (const ${kVar} of Object.keys(__ak_ob)) Object.defineProperty(${accVar}, ${kVar}, { value: __ak_ob[${kVar}], writable: true, enumerable: true, configurable: true }); for (const ${sVar} of Object.getOwnPropertySymbols(__ak_ob)) if (Object.prototype.propertyIsEnumerable.call(__ak_ob, ${sVar})) Object.defineProperty(${accVar}, ${sVar}, { value: __ak_ob[${sVar}], writable: true, enumerable: true, configurable: true }); } return ${accVar}; }`;
+      const dVar = `__ak_od${uid}_${localUid++}`;
+      return `{ const ${rVar} = ${exprSrc}; if (!${hasVar}) return ${rVar}; if (${rVar} != null) { const __ak_ob = Object(${rVar}); for (const ${kVar} of Reflect.ownKeys(__ak_ob)) { const ${dVar} = Object.getOwnPropertyDescriptor(__ak_ob, ${kVar}); if (${dVar} && ${dVar}.enumerable) Object.defineProperty(${accVar}, ${kVar}, { value: __ak_ob[${kVar}], writable: true, enumerable: true, configurable: true }); } } return ${accVar}; }`;
     }
     if (trmcMode === "constIntAdd") {
       const k = constAddK!;
@@ -539,9 +551,9 @@ export function tryEliminateSelfTailCall(
             const krVar = `__ak_kr${uid}_${stepId}_${i}`;
             const kVar = `__ak_ok${uid}_${stepId}_${i}`;
             const kSrc = source.slice(ent.keyExpr.getStart(sf), ent.keyExpr.getEnd());
-            // ECMA-262 ToPropertyKey runs BEFORE evaluating valueExpr!
+            // ECMA-262 ToPropertyKey runs BEFORE evaluating valueExpr (incl. function keys with [Symbol.toPrimitive]/toString!)
             prepStmts.push(
-              `const ${krVar} = ${kSrc}; const ${kVar} = typeof ${krVar} === "object" && ${krVar} !== null ? Reflect.ownKeys({ [${krVar}]: 0 })[0] : ${krVar}; const ${vVar} = ${vSrc};`,
+              `const ${krVar} = ${kSrc}; const ${kVar} = (typeof ${krVar} === "object" && ${krVar} !== null) || typeof ${krVar} === "function" ? Reflect.ownKeys({ [${krVar}]: 0 })[0] : ${krVar}; const ${vVar} = ${vSrc};`,
             );
             defStmts.push(
               `Object.defineProperty(${accVar}, ${kVar}, { value: ${vVar}, writable: true, enumerable: true, configurable: true });`,

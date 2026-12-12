@@ -986,6 +986,312 @@ theorem comptime_trailing_hole_array_diverges :
     buggyParsedLen ≠ nativeLen := by
   decide
 
+/-! ## Section 12: OCaml Object-Spread TRMC (`{ [k]: v, ...f(args) }`) Monoid Associativity -/
+
+/-- ECMA-262 `CreateDataPropertyOrThrow` on a canonical own-property list:
+    if `k` is already present, updates its value IN PLACE (preserving insertion order);
+    otherwise appends `(k, v)` at the end. -/
+def jsObjSet : List (String × Nat) → String → Nat → List (String × Nat)
+  | [], k, v => [(k, v)]
+  | (k', v') :: rest, k, v =>
+    if k' == k then (k', v) :: rest
+    else (k', v') :: jsObjSet rest k v
+
+/-- ECMA-262 `{ ...lhs, ...rhs }` (`CopyDataProperties`): folds `rhs` entries left-to-right
+    into `lhs` via `jsObjSet`. -/
+def jsObjSpread (lhs rhs : List (String × Nat)) : List (String × Nat) :=
+  rhs.foldl (fun acc kv => jsObjSet acc kv.1 kv.2) lhs
+
+/-- Left-to-right key deduplication (`Object.keys` order of an entry stream). -/
+def dedupLeft : List String → List String
+  | [] => []
+  | k :: ks => k :: (dedupLeft ks).filter (fun x => x != k)
+
+/-- Rightmost property lookup (`obj[k]` after right-biased spread overwrites). -/
+def rightLookup : List (String × Nat) → String → Option Nat
+  | [], _ => none
+  | (k', v') :: rest, k =>
+    match rightLookup rest k with
+    | some v => some v
+    | none => if k' == k then some v' else none
+
+/-- Helper: `rightLookup o k = none` whenever `k ∉ o.map Prod.fst`. -/
+private theorem rightLookup_none_of_not_mem (o : List (String × Nat)) (k : String)
+    (hNot : k ∉ o.map Prod.fst) : rightLookup o k = none := by
+  induction o with
+  | nil => rfl
+  | cons p ps ih =>
+    rcases p with ⟨pk, pv⟩
+    simp only [List.map_cons, List.mem_cons, not_or] at hNot
+    simp only [rightLookup, ih hNot.2, beq_false_of_ne (Ne.symm hNot.1)]
+    rfl
+
+/-- Key list of a canonical object after `jsObjSet`: keeps existing key order or appends new key. -/
+private theorem jsObjSet_keys (o : List (String × Nat)) (k : String) (v : Nat) :
+    (jsObjSet o k v).map Prod.fst =
+      if k ∈ o.map Prod.fst then o.map Prod.fst else o.map Prod.fst ++ [k] := by
+  induction o with
+  | nil => simp [jsObjSet]
+  | cons kv rest ih =>
+    rcases kv with ⟨k', v'⟩
+    simp only [jsObjSet, List.map_cons]
+    by_cases h : (k' == k) = true
+    · have heq : k' = k := beq_iff_eq.mp h
+      subst heq
+      simp
+    · have hne : k' ≠ k := fun heq => h (beq_iff_eq.mpr heq)
+      simp only [h, Bool.false_eq_true, ↓reduceIte, List.map_cons, List.mem_cons,
+        ne_comm.mp hne, false_or, ih]
+      split <;> rfl
+
+/-- `rightLookup` after `jsObjSet` returns `some v` for `k` and preserves all other keys. -/
+private theorem jsObjSet_rightLookup (o : List (String × Nat)) (k q : String) (v : Nat)
+    (hNoDup : (o.map Prod.fst).Nodup) :
+    rightLookup (jsObjSet o k v) q = if k == q then some v else rightLookup o q := by
+  induction o with
+  | nil =>
+    simp [jsObjSet, rightLookup]
+  | cons kv rest ih =>
+    rcases kv with ⟨k', v'⟩
+    simp only [List.map_cons, List.nodup_cons] at hNoDup
+    rcases hNoDup with ⟨hNotIn, hRestNd⟩
+    simp only [jsObjSet]
+    by_cases hk : (k' == k) = true
+    · have heq : k' = k := beq_iff_eq.mp hk
+      subst heq
+      simp only [hk, ↓reduceIte, rightLookup]
+      by_cases hq : (k' == q) = true
+      · have hqeq : k' = q := beq_iff_eq.mp hq
+        subst hqeq
+        simp [rightLookup_none_of_not_mem rest k' hNotIn]
+      · simp [hq]
+    · simp only [hk, Bool.false_eq_true, ↓reduceIte, rightLookup]
+      rw [ih hRestNd]
+      by_cases hq : (k == q) = true
+      · simp [hq]
+      · simp [hq]
+
+/-- `jsObjSet` preserves `Nodup` of keys. -/
+private theorem jsObjSet_nodup (o : List (String × Nat)) (k : String) (v : Nat)
+    (hNoDup : (o.map Prod.fst).Nodup) :
+    ((jsObjSet o k v).map Prod.fst).Nodup := by
+  rw [jsObjSet_keys]
+  split
+  · exact hNoDup
+  · rename_i hNotMem
+    have hSing : ([k] : List String).Nodup := List.nodup_cons.mpr ⟨by simp, List.nodup_nil⟩
+    exact List.nodup_append.mpr ⟨hNoDup, hSing, fun a ha b hb => by
+      simp only [List.mem_singleton] at hb
+      subst hb
+      exact fun heq => hNotMem (heq ▸ ha)⟩
+
+/-- Helper: `jsObjSpread` preserves `Nodup` of keys. -/
+private theorem jsObjSpread_nodup (lhs rhs : List (String × Nat))
+    (hNoDup : (lhs.map Prod.fst).Nodup) :
+    ((jsObjSpread lhs rhs).map Prod.fst).Nodup := by
+  induction rhs generalizing lhs with
+  | nil => exact hNoDup
+  | cons kv rest ih => exact ih (jsObjSet lhs kv.1 kv.2) (jsObjSet_nodup lhs kv.1 kv.2 hNoDup)
+
+/-- Extensionality for canonical (`Nodup`-key) JS objects: two canonical objects with
+    identical key order (`Object.keys`) and identical property lookup (`obj[q]`) are equal. -/
+private theorem nodup_obj_ext (x y : List (String × Nat))
+    (hXnd : (x.map Prod.fst).Nodup) (hYnd : (y.map Prod.fst).Nodup)
+    (hK : x.map Prod.fst = y.map Prod.fst)
+    (hV : ∀ q, rightLookup x q = rightLookup y q) : x = y := by
+  induction x generalizing y with
+  | nil =>
+    cases y with
+    | nil => rfl
+    | cons _ _ => simp at hK
+  | cons p ps ih =>
+    cases y with
+    | nil => simp at hK
+    | cons q qs =>
+      rcases p with ⟨pk, pv⟩
+      rcases q with ⟨qk, qv⟩
+      simp only [List.map_cons, List.cons.injEq] at hK
+      rcases hK with ⟨hpk, htail⟩
+      subst hpk
+      simp only [List.map_cons, List.nodup_cons] at hXnd hYnd
+      have hNonePs := rightLookup_none_of_not_mem ps pk hXnd.1
+      have hNoneQs := rightLookup_none_of_not_mem qs pk hYnd.1
+      have hvEq : pv = qv := by
+        have hv := hV pk
+        simp [rightLookup, hNonePs, hNoneQs] at hv
+        exact hv
+      subst hvEq
+      congr 1
+      apply ih qs hXnd.2 hYnd.2 htail
+      intro z
+      by_cases hz : z = pk
+      · subst hz; rw [hNonePs, hNoneQs]
+      · have hv := hV z
+        simp only [rightLookup, beq_false_of_ne (Ne.symm hz), Bool.false_eq_true, ↓reduceIte] at hv
+        cases hp : rightLookup ps z <;> cases hq : rightLookup qs z <;> simp_all
+
+/-- Exact key-order formula for `jsObjSpread` when `rhs` has `Nodup` keys:
+    `keys(lhs) ++ keys(rhs).filter (∉ keys(lhs))`. -/
+private theorem jsObjSpread_keys_nodup (lhs rhs : List (String × Nat))
+    (hRhsNd : (rhs.map Prod.fst).Nodup) :
+    (jsObjSpread lhs rhs).map Prod.fst =
+      lhs.map Prod.fst ++ (rhs.map Prod.fst).filter (fun s => !((lhs.map Prod.fst).contains s)) := by
+  induction rhs generalizing lhs with
+  | nil => simp [jsObjSpread]
+  | cons kv ws ih =>
+    rcases kv with ⟨wk, wv⟩
+    simp only [List.map_cons, List.nodup_cons] at hRhsNd
+    rcases hRhsNd with ⟨hNotInWs, hWsNd⟩
+    simp only [jsObjSpread, List.foldl_cons] at *
+    rw [ih (jsObjSet lhs wk wv) hWsNd, jsObjSet_keys]
+    by_cases hMem : wk ∈ lhs.map Prod.fst
+    · simp [hMem]
+    · have hC : (lhs.map Prod.fst).contains wk = false := by
+        cases hc : (lhs.map Prod.fst).contains wk with
+        | false => rfl
+        | true => exact False.elim (hMem (List.contains_iff_mem.mp hc))
+      simp only [hMem, ↓reduceIte, List.map_cons, List.filter_cons, hC, Bool.not_false,
+        List.append_assoc, List.cons_append, List.nil_append]
+      congr 1
+      congr 1
+      clear ih hMem hC hWsNd
+      induction ws with
+      | nil => rfl
+      | cons p ps ihp =>
+        rcases p with ⟨pk, pv⟩
+        simp only [List.map_cons, List.mem_cons, not_or] at hNotInWs
+        simp only [List.map_cons, List.filter_cons]
+        have hCont : (lhs.map Prod.fst ++ [wk]).contains pk = (lhs.map Prod.fst).contains pk := by
+          rw [List.contains_append]
+          have hSingle : ([wk] : List String).contains pk = false := by
+            simp [Ne.symm hNotInWs.1]
+          rw [hSingle, Bool.or_false]
+        rw [hCont, ihp hNotInWs.2]
+
+/-- Exact right-biased property lookup formula for `jsObjSpread`:
+    returns `rhs[q]` if present, else `lhs[q]`. -/
+private theorem jsObjSpread_rightLookup (lhs rhs : List (String × Nat)) (q : String)
+    (hLhsNd : (lhs.map Prod.fst).Nodup) :
+    rightLookup (jsObjSpread lhs rhs) q =
+      match rightLookup rhs q with
+      | some v => some v
+      | none => rightLookup lhs q := by
+  induction rhs generalizing lhs with
+  | nil => simp [jsObjSpread, rightLookup]
+  | cons kv ws ih =>
+    rcases kv with ⟨wk, wv⟩
+    simp only [jsObjSpread, List.foldl_cons, rightLookup] at *
+    rw [ih (jsObjSet lhs wk wv) (jsObjSet_nodup lhs wk wv hLhsNd)]
+    cases rightLookup ws q with
+    | some v => rfl
+    | none =>
+      rw [jsObjSet_rightLookup lhs wk q wv hLhsNd]
+      cases wk == q <;> rfl
+
+/-- Theorem 26 (ECMA-262 Object-Spread Monoid Associativity):
+    For all canonical (`Nodup`-key) JS objects `a`, `b`, `c`,
+    `{ ...{ ...a, ...b }, ...c } = { ...a, ...{ ...b, ...c } }` on BOTH insertion key order
+    AND right-biased property values! -/
+theorem object_spread_monoid_assoc (a b c : List (String × Nat))
+    (hA : (a.map Prod.fst).Nodup) (hB : (b.map Prod.fst).Nodup) (hC : (c.map Prod.fst).Nodup) :
+    jsObjSpread (jsObjSpread a b) c = jsObjSpread a (jsObjSpread b c) := by
+  have hABnd := jsObjSpread_nodup a b hA
+  have hBCnd := jsObjSpread_nodup b c hB
+  apply nodup_obj_ext
+  · exact jsObjSpread_nodup (jsObjSpread a b) c hABnd
+  · exact jsObjSpread_nodup a (jsObjSpread b c) hA
+  · rw [jsObjSpread_keys_nodup (jsObjSpread a b) c hC,
+        jsObjSpread_keys_nodup a b hB,
+        jsObjSpread_keys_nodup a (jsObjSpread b c) hBCnd,
+        jsObjSpread_keys_nodup b c hC,
+        List.filter_append, List.append_assoc]
+    congr 1
+    congr 1
+    rw [List.filter_filter]
+    apply List.filter_congr
+    intro s _
+    rw [List.contains_append, Bool.not_or]
+    have hF : ((b.map Prod.fst).filter (fun x => !((a.map Prod.fst).contains x))).contains s =
+        ((b.map Prod.fst).contains s && !((a.map Prod.fst).contains s)) := by
+      cases hMemA : (a.map Prod.fst).contains s <;> cases hMemB : (b.map Prod.fst).contains s
+      · simp only [Bool.false_and]
+        cases hf : ((b.map Prod.fst).filter (fun x => !((a.map Prod.fst).contains x))).contains s with
+        | false => rfl
+        | true =>
+          have := (List.mem_filter.mp (List.contains_iff_mem.mp hf)).1
+          exact False.elim (Bool.false_ne_true (hMemB.symm.trans (List.contains_iff_mem.mpr this)))
+      · simp only [Bool.not_false, Bool.and_true]
+        exact List.contains_iff_mem.mpr (List.mem_filter.mpr ⟨List.contains_iff_mem.mp hMemB, by rw [hMemA]; rfl⟩)
+      · simp only [Bool.false_and]
+        cases hf : ((b.map Prod.fst).filter (fun x => !((a.map Prod.fst).contains x))).contains s with
+        | false => rfl
+        | true =>
+          have := (List.mem_filter.mp (List.contains_iff_mem.mp hf)).1
+          exact False.elim (Bool.false_ne_true (hMemB.symm.trans (List.contains_iff_mem.mpr this)))
+      · simp only [Bool.not_true, Bool.and_false]
+        cases hf : ((b.map Prod.fst).filter (fun x => !((a.map Prod.fst).contains x))).contains s with
+        | false => rfl
+        | true =>
+          have hBad := (List.mem_filter.mp (List.contains_iff_mem.mp hf)).2
+          rw [hMemA] at hBad
+          exact False.elim (Bool.false_ne_true hBad)
+    rw [hF]
+    cases (a.map Prod.fst).contains s <;> cases (b.map Prod.fst).contains s <;> rfl
+  · intro q
+    rw [jsObjSpread_rightLookup (jsObjSpread a b) c q hABnd,
+        jsObjSpread_rightLookup a b q hA,
+        jsObjSpread_rightLookup a (jsObjSpread b c) q hA,
+        jsObjSpread_rightLookup b c q hB]
+    cases rightLookup c q <;> cases rightLookup b q <;> rfl
+
+/-- Recursive ECMA-262 object-spread chain `{ [k1]: v1, ...{ [k2]: v2, ...base } }`. -/
+def recObjSpread (steps : List (String × Nat)) (base : List (String × Nat)) : List (String × Nat) :=
+  match steps with
+  | [] => base
+  | (k, v) :: rest => jsObjSpread [(k, v)] (recObjSpread rest base)
+
+/-- Iterative O(n)-time, O(1)-stack Object-Spread TRMC loop: accumulates `(k, v)` entries
+    left-to-right into `acc` via `jsObjSet` (`Object.defineProperty`), then merges `base`. -/
+def trmcObjSpreadLoop (steps : List (String × Nat)) (base acc : List (String × Nat)) :
+    List (String × Nat) :=
+  match steps with
+  | [] => jsObjSpread acc base
+  | (k, v) :: rest => trmcObjSpreadLoop rest base (jsObjSet acc k v)
+
+/-- Theorem 27 (Object-Spread TRMC Exact Equivalence):
+    For any canonical `base` object and any sequence of `(key, val)` steps (even with
+    duplicate keys!), iterative Object-Spread TRMC produces the exact same canonical object
+    (both key insertion order and right-biased values) as recursive `{ [k]: v, ...f(...) }`. -/
+theorem trmc_object_spread_equiv (steps : List (String × Nat)) (base acc : List (String × Nat))
+    (hBase : (base.map Prod.fst).Nodup) (hAcc : (acc.map Prod.fst).Nodup) :
+    trmcObjSpreadLoop steps base acc = jsObjSpread acc (recObjSpread steps base) := by
+  induction steps generalizing acc with
+  | nil => rfl
+  | cons kv rest ih =>
+    rcases kv with ⟨k, v⟩
+    simp only [trmcObjSpreadLoop, recObjSpread]
+    have hSing : ([k] : List String).Nodup := List.nodup_cons.mpr ⟨by simp, List.nodup_nil⟩
+    have hRecNd : ((recObjSpread rest base).map Prod.fst).Nodup := by
+      clear ih acc hAcc k v hSing
+      induction rest with
+      | nil => exact hBase
+      | cons p ps _ =>
+        exact jsObjSpread_nodup [(p.1, p.2)] (recObjSpread ps base)
+          (List.nodup_cons.mpr ⟨by simp, List.nodup_nil⟩)
+    rw [ih (jsObjSet acc k v) (jsObjSet_nodup acc k v hAcc)]
+    have hStep : jsObjSet acc k v = jsObjSpread acc [(k, v)] := rfl
+    rw [hStep, object_spread_monoid_assoc acc [(k, v)] (recObjSpread rest base)
+      hAcc hSing hRecNd]
+
+/-- Necessity counterexample (Object-Spread TRMC post-spread): applying the same left-to-right
+    accumulator to a post-spread `{ ...f(n - 1), [k]: v }` diverges in BOTH key order AND
+    duplicate-key value! -/
+theorem object_spread_post_reverse_diverges :
+    let nativePost : List (String × Nat) := jsObjSpread (jsObjSpread [] [("a", 1)]) [("a", 2)]
+    let buggyPre   : List (String × Nat) := trmcObjSpreadLoop [("a", 2), ("a", 1)] [] []
+    buggyPre ≠ nativePost := by
+  decide
+
 /-- Non-vacuity witness: prototype-safe object lookup delegates `"toString"` misses to
     `tbl` while hitting own key `"a"` inline, and `filterTakeK` early-exits after 2 matches. -/
 example :

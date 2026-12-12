@@ -1526,7 +1526,7 @@ async function runTsPass(
 
     // Phase 1 Pass A (ReScript js_pass_tailcall_inline): Self-tail-call elimination -> while (true)
     if (ts.isFunctionDeclaration(node) && node.name && node.body) {
-      const tcoRepl = tryEliminateSelfTailCall(node, sf, source, uid++);
+      const tcoRepl = tryEliminateSelfTailCall(node, sf, source, uid++, shadowed);
       if (tcoRepl !== null) {
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: tcoRepl });
         sites++;

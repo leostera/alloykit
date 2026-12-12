@@ -1826,4 +1826,97 @@ export function process(nums: number[]) {
       await pair.cleanup();
     }
   });
+
+  test("Object-Spread TRMC Audit #6b regressions (OS-1 CopyDataProperties Proxy/getter, OS-2 function key ToPropertyKey, OS-3 shadowed Object/Reflect)", async () => {
+    const src = `
+      export function spreadWithBase(n: number, base: any): any {
+        if (n <= 0) return base;
+        return { ["k" + n]: n, ...spreadWithBase(n - 1, base) };
+      }
+
+      export function spreadFnKey(n: number, keyObj: any, log: string[]): any {
+        if (n <= 0) return {};
+        return { [keyObj]: (log.push("val"), 42), ...spreadFnKey(n - 1, keyObj, log) };
+      }
+
+      export function shadowedObjectSpread(n: number): any {
+        const Object = null as any;
+        const Reflect = null as any;
+        function inner(k: number): any {
+          if (k <= 0) return { end: Object === null && Reflect === null };
+          return { ["x" + k]: k, ...inner(k - 1) };
+        }
+        return inner(n);
+      }
+    `;
+
+    const pair = await buildTsPair(src);
+    try {
+      // OS-1a: Proxy ownKeys trap invoked ONCE (not twice!)
+      const traps: string[] = [];
+      const mkProxy = () =>
+        new Proxy(
+          { a: 1, b: 2 },
+          {
+            ownKeys(t) {
+              traps.push("ownKeys");
+              return Reflect.ownKeys(t);
+            },
+            getOwnPropertyDescriptor(t, p) {
+              traps.push("desc:" + String(p));
+              return Reflect.getOwnPropertyDescriptor(t, p);
+            },
+          },
+        );
+      traps.length = 0;
+      const rComp = pair.compiledMod.spreadWithBase(1, mkProxy());
+      const compTraps = [...traps];
+      traps.length = 0;
+      const rNat = pair.nativeMod.spreadWithBase(1, mkProxy());
+      expect(rComp).toEqual(rNat);
+      expect(compTraps).toEqual(traps);
+
+      // OS-1b: Base getter deleting subsequent key -> key NOT copied
+      const mkDel = () => ({
+        get a() {
+          delete (this as any).b;
+          return 1;
+        },
+        b: 2,
+      });
+      const delComp = pair.compiledMod.spreadWithBase(1, mkDel());
+      const delNat = pair.nativeMod.spreadWithBase(1, mkDel());
+      expect(delComp).toEqual(delNat);
+      expect("b" in delComp).toBe(false);
+
+      // OS-1c: Base getter turning subsequent key non-enumerable -> key NOT copied
+      const mkNonEnum = () => ({
+        get a() {
+          Object.defineProperty(this, "b", { enumerable: false });
+          return 1;
+        },
+        b: 2,
+      });
+      const neComp = pair.compiledMod.spreadWithBase(1, mkNonEnum());
+      const neNat = pair.nativeMod.spreadWithBase(1, mkNonEnum());
+      expect(neComp).toEqual(neNat);
+      expect("b" in neComp).toBe(false);
+
+      // OS-2: Function key with [Symbol.toPrimitive] converts BEFORE evaluating valueExpr (ECMA-262 §13.2.5.5)
+      const fnLog: string[] = [];
+      const fnKey: any = () => {};
+      fnKey[Symbol.toPrimitive] = () => {
+        fnLog.push("key");
+        return "fnProp";
+      };
+      const fnRes = pair.compiledMod.spreadFnKey(1, fnKey, fnLog);
+      expect(fnRes).toEqual({ fnProp: 42 });
+      expect(fnLog).toEqual(["key", "val"]);
+
+      // OS-3: Shadowed Object/Reflect does NOT crash
+      expect(pair.compiledMod.shadowedObjectSpread(2)).toEqual({ x2: 2, x1: 1, end: true });
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });
