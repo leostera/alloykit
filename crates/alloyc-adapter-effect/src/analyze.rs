@@ -49,6 +49,10 @@ pub struct EffectBundleMap {
     pub equal_hash: FxHashSet<String>,
     /// All recognized `Schema` namespace identifiers
     pub schema_namespaces: FxHashSet<String>,
+    /// Every local identifier imported from `"effect"`, `"effect/testing"`, or `"effect/*"`
+    pub all_effect_imports: FxHashSet<String>,
+    /// True if a bare side-effect import (`import "effect/..."`) is present
+    pub has_side_effect_import: bool,
     /// Top-level statement indices belonging to the bundled `effect` library itself
     pub lib_stmts: FxHashSet<usize>,
     /// Top-level `ExpressionStatement` indices that are internal `effect` library inits
@@ -161,8 +165,13 @@ fn collect_esm_imports(program: &Program<'_>, map: &mut EffectBundleMap) {
             continue;
         }
         let Some(specifiers) = &imp.specifiers else {
+            map.has_side_effect_import = true;
             continue;
         };
+        if specifiers.is_empty() {
+            map.has_side_effect_import = true;
+            continue;
+        }
         for spec in specifiers {
             register_import_spec(spec_str, spec, map);
         }
@@ -177,6 +186,7 @@ fn register_import_spec(
     match spec {
         ImportDeclarationSpecifier::ImportSpecifier(s) => {
             let local = s.local.name.as_str().to_string();
+            map.all_effect_imports.insert(local.clone());
             let imported = s.imported.name().as_str();
             if module_spec == "effect" || module_spec == "effect/testing" {
                 if let Some(ns) = map_named_export(imported) {
@@ -197,10 +207,12 @@ fn register_import_spec(
         }
         ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
             let local = s.local.name.as_str().to_string();
+            map.all_effect_imports.insert(local.clone());
             register_subpath_ns(module_spec, local, map);
         }
         ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
             let local = s.local.name.as_str().to_string();
+            map.all_effect_imports.insert(local.clone());
             register_subpath_ns(module_spec, local, map);
         }
     }

@@ -1186,9 +1186,14 @@ fn emit_acquire_use_release(
         Some(ep) => {
             let is_fail = ctx.use_rt(RuntimeKey::IsFail);
             let ud = ctx.use_rt(RuntimeKey::UnwrapDie);
-            format!(
-                "const {ep} = {threw_var} ? {{ _tag: \"Failure\", cause: {{ _tag: \"Die\", defect: {ud}({err_var}), reasons: [{{ _tag: \"Die\", defect: {ud}({err_var}) }}] }} }} : {is_fail}({out_var}) ? {{ _tag: \"Failure\", cause: {{ _tag: \"Fail\", error: {out_var}.e, reasons: [{{ _tag: \"Fail\", error: {out_var}.e }}] }} }} : {{ _tag: \"Success\", value: {out_var} }};\n"
-            )
+            match &ctx.native_exit_ns {
+                Some(ns) => format!(
+                    "const {ep} = {threw_var} ? {ns}.die({ud}({err_var})) : {is_fail}({out_var}) ? {ns}.fail({out_var}.e) : {ns}.succeed({out_var});\n"
+                ),
+                None => format!(
+                    "const {ep} = {threw_var} ? {{ _tag: \"Failure\", cause: {{ _tag: \"Die\", defect: {ud}({err_var}), reasons: [{{ _tag: \"Die\", defect: {ud}({err_var}) }}] }} }} : {is_fail}({out_var}) ? {{ _tag: \"Failure\", cause: {{ _tag: \"Fail\", error: {out_var}.e, reasons: [{{ _tag: \"Fail\", error: {out_var}.e }}] }} }} : {{ _tag: \"Success\", value: {out_var} }};\n"
+                ),
+            }
         }
         None => String::new(),
     };

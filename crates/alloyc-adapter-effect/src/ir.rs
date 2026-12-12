@@ -326,6 +326,165 @@ pub struct EffectIr {
     pub caps: EffectCaps,
 }
 
+impl EffectIr {
+    /// Returns `true` if lowering this IR constructs an `Exit` value observable by user code
+    /// (`Effect.exit`, `Effect.scoped` finalizer exit arg, or `Effect.acquireUseRelease` release exit arg).
+    pub fn needs_native_exit(&self) -> bool {
+        match &self.kind {
+            EffectKind::ExitWrap { .. } | EffectKind::Scoped { .. } => true,
+            EffectKind::AcquireUseRelease {
+                acquire,
+                use_body,
+                release_exit_param,
+                release_body,
+                ..
+            } => {
+                release_exit_param.is_some()
+                    || acquire.needs_native_exit()
+                    || use_body.needs_native_exit()
+                    || release_body.needs_native_exit()
+            }
+            EffectKind::Succeed { .. }
+            | EffectKind::Fail { .. }
+            | EffectKind::Die { .. }
+            | EffectKind::Sync { .. }
+            | EffectKind::Try { .. }
+            | EffectKind::Promise { .. }
+            | EffectKind::TryPromise { .. }
+            | EffectKind::Service { .. }
+            | EffectKind::SchemaDecode { .. }
+            | EffectKind::CallCompiled { .. }
+            | EffectKind::CallServiceMethod { .. } => false,
+            EffectKind::Suspend { body }
+            | EffectKind::Map { inner: body, .. }
+            | EffectKind::MapError { inner: body, .. }
+            | EffectKind::Flip { inner: body }
+            | EffectKind::OrDie { inner: body, .. }
+            | EffectKind::Ignore { inner: body }
+            | EffectKind::As { inner: body, .. }
+            | EffectKind::MapBoth { inner: body, .. }
+            | EffectKind::Match { inner: body, .. }
+            | EffectKind::ForEach { body, .. }
+            | EffectKind::Filter { pred: body, .. }
+            | EffectKind::Partition { body, .. }
+            | EffectKind::AddFinalizer { finalizer: body, .. }
+            | EffectKind::ProvideService { inner: body, .. } => body.needs_native_exit(),
+            EffectKind::FlatMap { inner, body, .. }
+            | EffectKind::Tap { inner, body, .. }
+            | EffectKind::CatchAll {
+                inner,
+                handler: body,
+                ..
+            }
+            | EffectKind::CatchTag {
+                inner,
+                handler: body,
+                ..
+            }
+            | EffectKind::CatchDefect {
+                inner,
+                handler: body,
+                ..
+            }
+            | EffectKind::CatchIf {
+                inner,
+                handler: body,
+                ..
+            }
+            | EffectKind::Ensuring {
+                inner,
+                finalizer: body,
+            }
+            | EffectKind::TapError { inner, body, .. }
+            | EffectKind::Zip {
+                left: inner,
+                right: body,
+                ..
+            }
+            | EffectKind::AcquireRelease {
+                acquire: inner,
+                release: body,
+                ..
+            } => inner.needs_native_exit() || body.needs_native_exit(),
+            EffectKind::CatchTags { inner, cases } => {
+                inner.needs_native_exit() || cases.iter().any(|c| c.handler.needs_native_exit())
+            }
+            EffectKind::MatchEffect {
+                inner,
+                ok_body,
+                err_body,
+                ..
+            } => {
+                inner.needs_native_exit()
+                    || ok_body.needs_native_exit()
+                    || err_body.needs_native_exit()
+            }
+            EffectKind::All { items, .. } => items.iter().any(Self::needs_native_exit),
+            EffectKind::AllRecord { entries, .. } => {
+                entries.iter().any(|e| e.effect.needs_native_exit())
+            }
+            EffectKind::Gen { steps } => steps.iter().any(GenStep::needs_native_exit),
+            EffectKind::ProvideLayer { inner, layer } => {
+                inner.needs_native_exit() || layer.needs_native_exit()
+            }
+        }
+    }
+}
+
+impl GenStep {
+    fn needs_native_exit(&self) -> bool {
+        match self {
+            Self::YieldBind { effect, .. }
+            | Self::YieldAssign { effect, .. }
+            | Self::YieldExpr { effect }
+            | Self::YieldReturn { effect }
+            | Self::LocalThunk { effect, .. } => effect.needs_native_exit(),
+            Self::RawStmt { .. } | Self::ReturnExpr { .. } => false,
+            Self::If {
+                then_steps,
+                else_steps,
+                ..
+            } => {
+                then_steps.iter().any(Self::needs_native_exit)
+                    || else_steps
+                        .as_ref()
+                        .is_some_and(|s| s.iter().any(Self::needs_native_exit))
+            }
+            Self::Loop { body_steps, .. } => body_steps.iter().any(Self::needs_native_exit),
+            Self::TryBlock {
+                try_steps,
+                catch_steps,
+                finally_steps,
+                ..
+            } => {
+                try_steps.iter().any(Self::needs_native_exit)
+                    || catch_steps
+                        .as_ref()
+                        .is_some_and(|s| s.iter().any(Self::needs_native_exit))
+                    || finally_steps
+                        .as_ref()
+                        .is_some_and(|s| s.iter().any(Self::needs_native_exit))
+            }
+        }
+    }
+}
+
+impl LayerIr {
+    fn needs_native_exit(&self) -> bool {
+        match self {
+            Self::Empty { .. } | Self::Succeed { .. } | Self::Sync { .. } => false,
+            Self::Effect { effect, .. } => effect.needs_native_exit(),
+            Self::Merge { layers, .. } => layers.iter().any(Self::needs_native_exit),
+            Self::Provide {
+                target, dependency, ..
+            }
+            | Self::ProvideMerge {
+                target, dependency, ..
+            } => target.needs_native_exit() || dependency.needs_native_exit(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum EffectKind {
     Succeed {

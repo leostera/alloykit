@@ -434,3 +434,128 @@ export function d7_9() {
     );
     assert!(res.erased_packages.is_empty());
 }
+
+#[test]
+fn standalone_gen_with_effect_exit_preserves_native_exit_shape() {
+    let src_with_exit = r#"
+import { Effect, Exit } from "effect";
+export const prog = Effect.gen(function* () {
+  const exit = yield* Effect.exit(Effect.fail("boom"));
+  return exit;
+});
+"#;
+    let (_bmap, res, out) = run_effect_adapter(src_with_exit);
+    assert_eq!(res.compiled_sites, 1, "diagnostics: {:?}", res.diagnostics);
+    assert!(
+        res.erased_packages.is_empty(),
+        "standalone fused Effect.gen still references Effect/Exit, must NOT erase"
+    );
+    assert!(
+        out.contains("from \"effect\""),
+        "import must be preserved: {out}"
+    );
+    assert!(
+        out.contains("Exit.fail(") && !out.contains("_tag: \"Failure\""),
+        "must emit native Exit.fail(...) instead of plain object: {out}"
+    );
+
+    let src_without_exit = r#"
+import { Effect } from "effect";
+export const prog = Effect.gen(function* () {
+  const exit = yield* Effect.exit(Effect.fail("boom"));
+  return exit;
+});
+"#;
+    let (_bmap2, res2, out2) = run_effect_adapter(src_without_exit);
+    assert_eq!(res2.compiled_sites, 1, "diagnostics: {:?}", res2.diagnostics);
+    assert!(res2.erased_packages.is_empty());
+    assert!(
+        out2.contains("Effect.exit(") && !out2.contains("_tag: \"Failure\""),
+        "without Exit in scope, must fall through to Tier-2 CPS keeping native Effect.exit: {out2}"
+    );
+}
+
+#[test]
+fn esm_module_with_cps_erased_gen_keeps_effect_import() {
+    let src = r#"
+import * as Effect from "effect/Effect";
+import { Fetch } from "./index.js";
+
+export const setup = (script, config = {}) =>
+  Effect.gen(function* () {
+    const mock = makeMockClient(script);
+    const api = yield* Fetch.make({ baseUrl: "https://api.test", ...config }).pipe(
+      Effect.provide(mock.layer),
+    );
+    return { mock, api };
+  });
+"#;
+    let (_bmap, res, out) = run_effect_adapter(src);
+    assert_eq!(res.compiled_sites, 1, "diagnostics: {:?}", res.diagnostics);
+    assert!(
+        res.erased_packages.is_empty(),
+        "CPS output still calls Effect.suspend/Effect.map/Effect.provide; must NOT erase effect"
+    );
+    assert!(
+        out.contains("import * as Effect from \"effect/Effect\""),
+        "must preserve Effect import: {out}"
+    );
+    assert!(
+        out.contains("Effect.suspend(") && !out.contains("function*"),
+        "generator should still be CPS-erased: {out}"
+    );
+}
+
+#[test]
+fn esm_module_with_surviving_non_core_effect_import_keeps_import() {
+    let src = r#"
+import { Effect, Option } from "effect";
+export const run = (x) => {
+  const n = Effect.runSync(Effect.succeed(x + 1));
+  return Option.some(n);
+};
+"#;
+    let (_bmap, res, out) = run_effect_adapter(src);
+    assert_eq!(res.compiled_sites, 1, "diagnostics: {:?}", res.diagnostics);
+    assert!(
+        res.erased_packages.is_empty(),
+        "Option is still referenced; must NOT erase effect import"
+    );
+    assert!(
+        out.contains("import { Effect, Option } from \"effect\""),
+        "must preserve import containing surviving Option binding: {out}"
+    );
+    assert!(!out.contains("Effect.runSync"), "Effect.runSync should still be compiled: {out}");
+}
+
+#[test]
+fn hybrid_esm_module_never_deletes_live_local_schema_or_layer_decls() {
+    let src = r#"
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+
+export function buildCodec(extra) {
+  const errors = Schema.Union([Schema.String, extra]);
+  return {
+    errors,
+    run: Effect.gen(function* () {
+      const v = yield* Effect.succeed(1);
+      return { v, errors };
+    }),
+  };
+}
+"#;
+    let (_bmap, res, out) = run_effect_adapter(src);
+    assert_eq!(res.compiled_sites, 1, "diagnostics: {:?}", res.diagnostics);
+    assert!(res.erased_packages.is_empty());
+    assert!(
+        out.contains("const errors = Schema.Union"),
+        "live local Schema binding MUST NOT be deleted in hybrid mode: {out}"
+    );
+    assert!(
+        out.contains("import * as Schema from \"effect/Schema\""),
+        "Schema import must stay intact: {out}"
+    );
+}
+
+

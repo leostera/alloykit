@@ -148,18 +148,25 @@ impl BundleAdapter for EffectAdapter {
             };
         }
 
-        // Pass 4: Emit local compiled decls & neutralize dead Effect-only bindings when safe
-        let can_prune = fallback_count == 0;
-        apply_local_decl_edits(&decl_state.local_decls, can_prune, &mut edits);
+        // Pass 4: Compute which local compiled helpers are referenced, check full-erasure safety,
+        // then emit local compiled decls & prune dead Effect-only bindings only when 100% safe.
+        let needed_local_cnames = compute_needed_local_cnames(&decl_state.local_decls, &edits);
 
-        let all_effect_user_refs_eliminated = can_prune
+        let all_effect_user_refs_eliminated = fallback_count == 0
             && !has_surviving_effect_ns_refs(
                 ctx.program,
                 &bundle_map,
                 &edits,
-                &decl_state.prunable_top_edits,
-                &decl_state.candidate_tagged_errors,
+                &decl_state,
+                &needed_local_cnames,
             );
+
+        apply_local_decl_edits(
+            &decl_state.local_decls,
+            all_effect_user_refs_eliminated,
+            &needed_local_cnames,
+            &mut edits,
+        );
 
         if all_effect_user_refs_eliminated {
             for te in &decl_state.candidate_tagged_errors {
@@ -195,7 +202,24 @@ impl BundleAdapter for EffectAdapter {
         let mut erasure_init_markers = Vec::new();
         let mut erasure_decl_markers = Vec::new();
 
-        if all_effect_user_refs_eliminated {
+        let preamble_uses_effect_import = if all_effect_user_refs_eliminated && !preamble.is_empty()
+        {
+            let mut preamble_idents = FxHashSet::default();
+            collect_js_free_ident_tokens(&preamble, &mut preamble_idents);
+            preamble_idents.iter().any(|id| {
+                bundle_map.bindings.contains_key(id)
+                    || bundle_map.fiber_ambient.contains(id)
+                    || bundle_map.equal_hash.contains(id)
+                    || bundle_map.all_effect_imports.contains(id)
+            })
+        } else {
+            false
+        };
+
+        if all_effect_user_refs_eliminated
+            && !preamble_uses_effect_import
+            && !bundle_map.has_side_effect_import
+        {
             // Delete every unreachable `effect` library statement (including minified IIFE/dual
             // bindings and init mutations) while preserving any shared bundler helper still
             // referenced by surviving user code or exports.
@@ -283,7 +307,6 @@ struct LocalDeclEdit {
     is_single_decl: bool,
     compiled_name: Option<String>,
     compiled_init_expr: Option<String>,
-    orig_var_name: String,
 }
 
 #[derive(Default)]
@@ -918,7 +941,6 @@ fn register_local_var_declarator<'a>(
             is_single_decl,
             compiled_name: None,
             compiled_init_expr: None,
-            orig_var_name: name.to_string(),
         });
         return;
     }
@@ -943,7 +965,6 @@ fn register_local_var_declarator<'a>(
             is_single_decl,
             compiled_name: None,
             compiled_init_expr: None,
-            orig_var_name: name.to_string(),
         });
         return;
     }
@@ -979,7 +1000,6 @@ fn register_local_var_declarator<'a>(
             is_single_decl,
             compiled_name: Some(compiled_name),
             compiled_init_expr: Some(init_expr),
-            orig_var_name: name.to_string(),
         });
     }
 }
@@ -1586,10 +1606,21 @@ fn fuse_or_cps_generator<'c, 'a>(
             &FxHashMap::default(),
             &AnalyzeExtra::default(),
         ) {
-            if !eff_ir.caps.is_async && eff_ir.caps.services.is_empty() && !eff_ir.caps.needs_scope
+            let native_exit = env
+                .bundle_map
+                .first_ns_name(EffectNamespace::Exit)
+                .filter(|exit_ns| !fn_sh.contains(*exit_ns))
+                .map(str::to_string);
+            let needs_native_exit = eff_ir.needs_native_exit();
+            if !eff_ir.caps.is_async
+                && eff_ir.caps.services.is_empty()
+                && !eff_ir.caps.needs_scope
+                && (!needs_native_exit || native_exit.is_some())
             {
+                let prev_exit = std::mem::replace(&mut cg.native_exit_ns, native_exit);
                 let env_v = cg.env_var.clone();
                 let body_js = emit_effect_body(&eff_ir, cg, &env_v);
+                cg.native_exit_ns = prev_exit;
                 let expr = if !eff_ir.caps.can_fail && !eff_ir.caps.can_die {
                     format!("{ns}.sync(() => {{\n{body_js}\n}})")
                 } else if !eff_ir.caps.can_fail {
@@ -1774,17 +1805,61 @@ fn overlaps_any(edits: &[TextEdit], start: usize, end: usize) -> bool {
     edits.iter().any(|ed| !(end <= ed.start || start >= ed.end))
 }
 
+fn compute_needed_local_cnames(
+    local_decls: &[LocalDeclEdit],
+    edits: &[TextEdit],
+) -> FxHashSet<String> {
+    let mut needed: FxHashSet<String> = FxHashSet::default();
+    for ld in local_decls {
+        if let Some(cname) = &ld.compiled_name {
+            if edits.iter().any(|ed| ed.replacement.contains(cname.as_str())) {
+                needed.insert(cname.clone());
+            }
+        }
+    }
+    loop {
+        let mut progress = false;
+        for ld in local_decls {
+            let (Some(cname), Some(cexpr)) = (&ld.compiled_name, &ld.compiled_init_expr) else {
+                continue;
+            };
+            if !needed.contains(cname) {
+                continue;
+            }
+            for other in local_decls {
+                if let Some(other_cname) = &other.compiled_name {
+                    if !needed.contains(other_cname) && cexpr.contains(other_cname.as_str()) {
+                        needed.insert(other_cname.clone());
+                        progress = true;
+                    }
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    needed
+}
+
 fn apply_local_decl_edits(
     local_decls: &[LocalDeclEdit],
     can_prune: bool,
+    needed_local_cnames: &FxHashSet<String>,
     edits: &mut Vec<TextEdit>,
 ) {
     for ld in local_decls {
         if overlaps_any(edits, ld.declarator_start, ld.declarator_end) {
             continue;
         }
+        let needed_compiled = match (&ld.compiled_name, &ld.compiled_init_expr) {
+            (Some(cname), Some(cexpr)) if needed_local_cnames.contains(cname) => {
+                Some((cname, cexpr))
+            }
+            _ => None,
+        };
         if can_prune {
-            if let (Some(cname), Some(cexpr)) = (&ld.compiled_name, &ld.compiled_init_expr) {
+            if let Some((cname, cexpr)) = needed_compiled {
                 if ld.is_single_decl {
                     edits.push(TextEdit::new(
                         ld.stmt_start,
@@ -1805,7 +1880,7 @@ fn apply_local_decl_edits(
                 // Neutralize initializer to pure literal `0` inside multi-declarator `let/var`
                 edits.push(TextEdit::new(ld.init_start, ld.init_end, "0".to_string()));
             }
-        } else if let (Some(cname), Some(cexpr)) = (&ld.compiled_name, &ld.compiled_init_expr) {
+        } else if let Some((cname, cexpr)) = needed_compiled {
             if ld.is_single_decl {
                 edits.push(TextEdit::insert(
                     ld.stmt_end,
@@ -1819,7 +1894,6 @@ fn apply_local_decl_edits(
                 ));
             }
         }
-        let _ = &ld.orig_var_name;
     }
 }
 
@@ -1927,23 +2001,53 @@ fn has_surviving_effect_ns_refs(
     program: &oxc_ast::ast::Program<'_>,
     bundle_map: &EffectBundleMap,
     edits: &[TextEdit],
-    prunable_top_edits: &[PrunableEdit],
-    candidate_tagged_errors: &[CandidateTaggedError],
+    decl_state: &DeclRegistrationState,
+    needed_local_cnames: &FxHashSet<String>,
 ) -> bool {
     let mut ns_names: FxHashSet<String> = bundle_map.bindings.keys().cloned().collect();
     ns_names.extend(bundle_map.fiber_ambient.iter().cloned());
     ns_names.extend(bundle_map.equal_hash.iter().cloned());
+    ns_names.extend(bundle_map.all_effect_imports.iter().cloned());
+    ns_names.extend(decl_state.prunable_top_names.iter().cloned());
+
+    // Any replacement text (e.g. Tier-1 fused `Effect.sync(...)`, Tier-2 CPS `Effect.suspend(...)`,
+    // `Exit.fail(...)`, or embedded user subexpressions like `Effect.provide(...)`) that still
+    // references an Effect namespace/import/prunable top-level binding keeps the runtime alive.
+    let mut repl_idents: FxHashSet<String> = FxHashSet::default();
+    for ed in edits {
+        collect_js_free_ident_tokens(&ed.replacement, &mut repl_idents);
+    }
+    for pe in &decl_state.prunable_top_edits {
+        collect_js_free_ident_tokens(&pe.replacement, &mut repl_idents);
+    }
+    for ld in &decl_state.local_decls {
+        if let (Some(cname), Some(cexpr)) = (&ld.compiled_name, &ld.compiled_init_expr) {
+            if needed_local_cnames.contains(cname) {
+                collect_js_free_ident_tokens(cexpr, &mut repl_idents);
+            }
+        }
+    }
+    if repl_idents.iter().any(|id| ns_names.contains(id)) {
+        return true;
+    }
 
     let mut ignored_spans: Vec<(usize, usize)> = edits
         .iter()
         .filter(|e| e.start < e.end)
         .map(|e| (e.start, e.end))
         .collect();
-    for pe in prunable_top_edits {
+    for pe in &decl_state.prunable_top_edits {
         ignored_spans.push((pe.start, pe.end));
     }
-    for te in candidate_tagged_errors {
+    for te in &decl_state.candidate_tagged_errors {
         ignored_spans.push((te.start, te.end));
+    }
+    for ld in &decl_state.local_decls {
+        if ld.is_single_decl {
+            ignored_spans.push((ld.stmt_start, ld.stmt_end));
+        } else {
+            ignored_spans.push((ld.declarator_start, ld.declarator_end));
+        }
     }
 
     let mut checker = SurvivingRefChecker {
@@ -2179,6 +2283,71 @@ fn collect_ident_tokens(text: &str, out: &mut FxHashSet<String>) {
             }
             out.insert(text[start..i].to_string());
         } else {
+            i += 1;
+        }
+    }
+}
+
+/// Collect JS identifier tokens that are NOT inside string literals or comments and NOT
+/// immediately preceded by `.` (property access), so string tags like `__ak_efenv["Config"]`
+/// or property names like `obj.errors` do not produce false positives.
+fn collect_js_free_ident_tokens(text: &str, out: &mut FxHashSet<String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut prev_non_ws: u8 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let q = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_non_ws = q;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            // Skip object-literal property keys (`{ key: val }`), while keeping ternary `cond ? a : b`
+            // (a property key is preceded by `{`, `,`, or whitespace after those, and followed by `:`).
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let is_obj_key = j < bytes.len()
+                && bytes[j] == b':'
+                && matches!(prev_non_ws, b'{' | b',' | 0);
+            if prev_non_ws != b'.' && !is_obj_key {
+                out.insert(text[start..i].to_string());
+            }
+            prev_non_ws = b'a';
+        } else {
+            if !b.is_ascii_whitespace() {
+                prev_non_ws = b;
+            }
             i += 1;
         }
     }
