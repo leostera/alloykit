@@ -513,4 +513,69 @@ export function run(x) {
 `;
     await runDiff("R12-esm-outer-var", combined, (m) => m.run({ name: "ada" }), { minify: false });
   });
+
+  test("minify + hono (5095115b): preserve StringLiteral in import('...') & hoist Hono middleware factories once at registration", async () => {
+    // Bug #1 (5095115b): dynamic import("cloudflare:sockets") MUST keep a quoted StringLiteral
+    // (NOT TemplateLiteral `cloudflare:sockets`, which breaks Miniflare ERR_MODULE_DYNAMIC_SPEC!).
+    const importSrc = `export async function load() { return await import("cloudflare:sockets"); }\n`;
+    for (const engine of enginesToRun()) {
+      const compiled =
+        engine === "rust"
+          ? (
+              await compileBundleAuto(importSrc, {
+                filePath: "dyn-import.mjs",
+                target: "cloudflare-workerd-v8",
+                minify: true,
+                engine: "rust",
+              })
+            ).code
+          : (
+              await compileBundle(importSrc, {
+                filePath: "dyn-import.mjs",
+                target: "cloudflare-workerd-v8",
+                minify: true,
+              })
+            ).code;
+      expect(compiled).not.toContain("import(`cloudflare:sockets`)");
+      expect(compiled).toMatch(/import\(\s*["']cloudflare:sockets["']\s*\)/);
+    }
+
+    // Bug #2 (5095115b): Hono middleware factory calls `app.post("/items", makeMw("a"), makeMw("b"), handler)`
+    // MUST evaluate ONCE at app registration, NEVER re-invoked on every request!
+    await runDiff(
+      "R12-hono-mw-once",
+      `
+      import { Hono } from "hono";
+
+      let initCount = 0;
+      const makeMw = (tag: string) => {
+        initCount++;
+        let hits = 0;
+        return async (c: any, next: any) => {
+          hits++;
+          c.header("x-" + tag, String(hits));
+          await next();
+        };
+      };
+
+      const app = new Hono();
+      app.post("/items", makeMw("a"), makeMw("b"), (c) => c.json({ initCount }));
+
+      export async function run() {
+        const r1 = await app.fetch(new Request("http://l/items", { method: "POST" }));
+        const r2 = await app.fetch(new Request("http://l/items", { method: "POST" }));
+        return {
+          initCount,
+          b1: await r1.json(),
+          b2: await r2.json(),
+          a1: r1.headers.get("x-a"),
+          a2: r2.headers.get("x-a"),
+          bHdr2: r2.headers.get("x-b"),
+        };
+      }
+      `,
+      (m) => m.run(),
+      { bundleWithEsbuild: true },
+    );
+  });
 });
