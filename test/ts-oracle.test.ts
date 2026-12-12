@@ -1919,4 +1919,86 @@ export function process(nums: number[]) {
       await pair.cleanup();
     }
   });
+
+  test("Formal Audit #8 regressions (A8-1 bracket string/dynamic escape, A8-2 cfg.length/byteLength caller buffer, A8-3 TDZ hoisting)", async () => {
+    const src = `
+      // A8-1a: u["buffer"] escapes backing ArrayBuffer
+      export function a8_1_bracketBuffer() {
+        const u = new Uint8Array(4);
+        const ab = (u as any)["buffer"];
+        return [ab.byteLength, ab.detached];
+      }
+
+      // A8-1b: u["subarray"](0, 2) escapes alias view
+      export function a8_1_bracketSubarray() {
+        const u = new Uint8Array(4);
+        u[0] = 77;
+        const view = (u as any)["subarray"](0, 2);
+        return [view.length, view[0]];
+      }
+
+      // A8-1c: dynamic u[k] with k = "buffer"
+      export function a8_1_dynamicKey(k: any) {
+        const u = new Uint8Array(4);
+        const v = (u as any)[k];
+        return v.byteLength;
+      }
+
+      // A8-2a: new Uint8Array(cfg.length) with hostile { length: callerAb }
+      export function a8_2_cfgLength(cfg: { length: any }) {
+        const u = new Uint8Array(cfg.length);
+        u[0] = 42;
+        return u[0]!;
+      }
+
+      // A8-2b: new Uint8Array(cfg.byteLength) with hostile { byteLength: callerAb }
+      export function a8_2_cfgByteLength(cfg: { byteLength: any }) {
+        const u = new Uint8Array(cfg.byteLength);
+        u[0] = 99;
+        return u[0]!;
+      }
+
+      // A8-3a: TDZ preserved when outer name x is read before inner const x = ...
+      const x = 123;
+      export function a8_3_tdzShadow() {
+        const u = new Uint8Array(4);
+        const before = (x as any);
+        u[0] = before;
+        const x = u[0]! + 1;
+        return [before, x];
+      }
+
+      // A8-3b: TDZ preserved when closure reads x before const x = ...
+      export function a8_3_tdzClosure() {
+        const u = new Uint8Array(4);
+        const read = () => x;
+        let err = "";
+        try { read(); } catch (e: any) { err = e.name; }
+        const x = u[0]! + 5;
+        return [err, x];
+      }
+    `;
+
+    const pair = await buildTsPair(src);
+    try {
+      expect(pair.compiledMod.a8_1_bracketBuffer()).toEqual([4, false]);
+      expect(pair.compiledMod.a8_1_bracketSubarray()).toEqual([2, 77]);
+      expect(pair.compiledMod.a8_1_dynamicKey("buffer")).toBe(4);
+
+      const ab1 = new ArrayBuffer(8);
+      expect(pair.compiledMod.a8_2_cfgLength({ length: ab1 })).toBe(42);
+      expect((ab1 as { detached?: boolean }).detached).toBe(false);
+      expect(new Uint8Array(ab1)[0]).toBe(42);
+
+      const ab2 = new ArrayBuffer(8);
+      expect(pair.compiledMod.a8_2_cfgByteLength({ byteLength: ab2 })).toBe(99);
+      expect((ab2 as { detached?: boolean }).detached).toBe(false);
+      expect(new Uint8Array(ab2)[0]).toBe(99);
+
+      expect(() => pair.compiledMod.a8_3_tdzShadow()).toThrow(ReferenceError);
+      expect(pair.compiledMod.a8_3_tdzClosure()).toEqual(["ReferenceError", 5]);
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

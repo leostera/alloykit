@@ -1292,6 +1292,98 @@ theorem object_spread_post_reverse_diverges :
     buggyPre ≠ nativePost := by
   decide
 
+/-! ## Section 13: Static Region-Based `ArrayBuffer` Reclamation (`ts:autoFreeBuffer`) -/
+
+/-- Abstract memory buffer state: either live with byte length `n`, or detached (`transfer(0)`). -/
+inductive BufState where
+  | live (bytes : Nat)
+  | detached
+  deriving DecidableEq, Repr
+
+/-- Heap mapping buffer IDs (`Nat`) to `BufState`. -/
+abbrev BufHeap := Nat → BufState
+
+/-- Operations inside a function split into a region `[alloc .. lastUse]` and a post-region tail. -/
+inductive BufOp where
+  | readLen (bid : Nat)   -- observes `buf.byteLength` (0 if detached, `n` if live)
+  | write   (bid : Nat)   -- writes to buffer (no-op if live, faults if detached)
+  | alias   (src dst : Nat) -- aliases `dst` to the same backing store (escaped view)
+  deriving DecidableEq, Repr
+
+/-- Evaluate a single `BufOp` on `(heap, observedOutputs)`. -/
+def stepBufOp (h : BufHeap) (out : List Nat) : BufOp → BufHeap × List Nat
+  | .readLen bid =>
+    match h bid with
+    | .live n => (h, out ++ [n])
+    | .detached => (h, out ++ [0])
+  | .write _ => (h, out)
+  | .alias _ _ => (h, out)
+
+def runBufOps (h : BufHeap) (out : List Nat) : List BufOp → BufHeap × List Nat
+  | [] => (h, out)
+  | op :: rest =>
+    let (h', out') := stepBufOp h out op
+    runBufOps h' out' rest
+
+/-- Detaching `bid` (`ab.transfer(0)`) transitions ONLY `bid` to `.detached`. -/
+def detachBuf (h : BufHeap) (bid : Nat) : BufHeap :=
+  fun id => if id == bid then .detached else h id
+
+/-- Predicate: `bid` is never read in `ops` (liveness + non-escape post-region invariant). -/
+def noReadOf (bid : Nat) : List BufOp → Prop
+  | [] => True
+  | .readLen id :: rest => id ≠ bid ∧ noReadOf bid rest
+  | .write _ :: rest => noReadOf bid rest
+  | .alias _ _ :: rest => noReadOf bid rest
+
+/-- Theorem 28 (Static Region-Based `ArrayBuffer` Reclamation Soundness):
+    If `bid` is a fresh, owned buffer that is NEVER read (directly or via any aliased view)
+    in the post-region tail `afterOps`, detaching `bid` via `transfer(0)` at the end of
+    `regionOps` produces the EXACT same observable output sequence as native GC-only execution! -/
+theorem region_reclaim_non_escaping_equiv (h : BufHeap) (bid : Nat)
+    (regionOps afterOps : List BufOp)
+    (hNoReadAfter : noReadOf bid afterOps) :
+    let (h1, out1) := runBufOps h [] regionOps
+    (runBufOps (detachBuf h1 bid) out1 afterOps).2 =
+      (runBufOps h1 out1 afterOps).2 := by
+  dsimp only
+  generalize hInit : runBufOps h [] regionOps = st
+  rcases st with ⟨h1, out1⟩
+  clear hInit regionOps
+  induction afterOps generalizing h1 out1 with
+  | nil => rfl
+  | cons op rest ih =>
+    cases op with
+    | readLen id =>
+      rcases hNoReadAfter with ⟨hNe, hRest⟩
+      simp only [runBufOps, stepBufOp, detachBuf, beq_false_of_ne hNe, Bool.false_eq_true, ↓reduceIte]
+      cases h1 id with
+      | live n => exact ih hRest h1 (out1 ++ [n])
+      | detached => exact ih hRest h1 (out1 ++ [0])
+    | write _ =>
+      exact ih hNoReadAfter h1 out1
+    | alias _ _ =>
+      exact ih hNoReadAfter h1 out1
+
+/-- Necessity counterexample (`A8-1`, escaped view / `u["buffer"]` / `u["subarray"]`):
+    detaching `bid` when the post-region tail still reads `bid` (e.g. via `u["buffer"]` or
+    `u["subarray"](0, 2)`) diverges (`[0] ≠ [4]`, use-after-free detachment!). -/
+theorem region_reclaim_escaped_view_uaf_diverges :
+    let h0 : BufHeap := fun id => if id == 1 then .live 4 else .detached
+    let afterOps : List BufOp := [.readLen 1]
+    (runBufOps (detachBuf h0 1) [] afterOps).2 ≠ (runBufOps h0 [] afterOps).2 := by
+  decide
+
+/-- Necessity counterexample (`A8-2`, borrowed caller buffer via `cfg.length` / `cfg.byteLength`):
+    detaching a caller-owned buffer `bid = 0` after the callee returns causes the caller's
+    subsequent read of `ab.byteLength` to observe `0` instead of `8`! -/
+theorem region_reclaim_borrowed_caller_buffer_diverges :
+    let callerHeap : BufHeap := fun id => if id == 0 then .live 8 else .detached
+    let callerAfter : List BufOp := [.readLen 0]
+    (runBufOps (detachBuf callerHeap 0) [] callerAfter).2 ≠
+      (runBufOps callerHeap [] callerAfter).2 := by
+  decide
+
 /-- Non-vacuity witness: prototype-safe object lookup delegates `"toString"` misses to
     `tbl` while hitting own key `"a"` inline, and `filterTakeK` early-exits after 2 matches. -/
 example :

@@ -82,15 +82,21 @@ function unwrapParens(e: ts.Expression): ts.Expression {
   return cur;
 }
 
-/** Syntactically guaranteed to evaluate to a JS number (never an ArrayBuffer / SharedArrayBuffer!). */
-function isGuaranteedNumericSize(expr: ts.Expression): boolean {
+/**
+ * Syntactically guaranteed to evaluate to a JS number (never an ArrayBuffer / SharedArrayBuffer / string key!).
+ * Audit #8 A8-2: NEVER trust `.length`/`.byteLength` on arbitrary objects — a hostile `{ length: callerAb }`
+ * would bypass the `typeof === "number"` ownership guard!
+ */
+function isGuaranteedNumericExpr(expr: ts.Expression, numericVars: ReadonlySet<string> = new Set()): boolean {
   const u = unwrapParens(expr);
   if (ts.isNumericLiteral(u)) return true;
+  if (ts.isIdentifier(u) && numericVars.has(u.text)) return true;
   if (
     ts.isPrefixUnaryExpression(u) &&
     (u.operator === ts.SyntaxKind.PlusToken || u.operator === ts.SyntaxKind.MinusToken || u.operator === ts.SyntaxKind.TildeToken)
   ) {
-    return true;
+    // Reject BigInt literals (e.g. -1n)
+    return !ts.isBigIntLiteral(unwrapParens(u.operand));
   }
   if (ts.isBinaryExpression(u)) {
     const op = u.operatorToken.kind;
@@ -106,16 +112,58 @@ function isGuaranteedNumericSize(expr: ts.Expression): boolean {
       op === ts.SyntaxKind.AmpersandToken ||
       op === ts.SyntaxKind.CaretToken
     ) {
-      return true;
+      return !ts.isBigIntLiteral(unwrapParens(u.left)) && !ts.isBigIntLiteral(unwrapParens(u.right));
     }
     if (op === ts.SyntaxKind.PlusToken) {
-      return isGuaranteedNumericSize(u.left) && isGuaranteedNumericSize(u.right);
+      return isGuaranteedNumericExpr(u.left, numericVars) && isGuaranteedNumericExpr(u.right, numericVars);
     }
   }
-  if (ts.isPropertyAccessExpression(u) && (u.name.text === "length" || u.name.text === "byteLength")) {
-    return true;
-  }
   return false;
+}
+
+/** Check if `for (let i = <num>; ...; i++/--/+=<num>)` guarantees `i` is always a JS number inside its body. */
+function getNumericForLoopVar(forStmt: ts.ForStatement, outerNumeric: ReadonlySet<string>): string | null {
+  const init = forStmt.initializer;
+  if (!init || !ts.isVariableDeclarationList(init)) return null;
+  if (init.declarations.length !== 1) return null;
+  const d = init.declarations[0]!;
+  if (!ts.isIdentifier(d.name) || !d.initializer || !isGuaranteedNumericExpr(d.initializer, outerNumeric)) return null;
+  const name = d.name.text;
+  // Ensure `name` is never assigned a non-numeric value inside the condition, incrementor, or body
+  let unsafeAssign = false;
+  const checkAssign = (n: ts.Node): void => {
+    if (unsafeAssign) return;
+    if (ts.isBinaryExpression(n) && ts.isIdentifier(n.left) && n.left.text === name) {
+      const k = n.operatorToken.kind;
+      if (k === ts.SyntaxKind.EqualsToken || k === ts.SyntaxKind.PlusEqualsToken) {
+        if (!isGuaranteedNumericExpr(n.right, outerNumeric)) unsafeAssign = true;
+      } else if (
+        k === ts.SyntaxKind.MinusEqualsToken ||
+        k === ts.SyntaxKind.AsteriskEqualsToken ||
+        k === ts.SyntaxKind.SlashEqualsToken ||
+        k === ts.SyntaxKind.PercentEqualsToken ||
+        k === ts.SyntaxKind.LessThanLessThanEqualsToken ||
+        k === ts.SyntaxKind.GreaterThanGreaterThanEqualsToken ||
+        k === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken ||
+        k === ts.SyntaxKind.BarEqualsToken ||
+        k === ts.SyntaxKind.AmpersandEqualsToken ||
+        k === ts.SyntaxKind.CaretEqualsToken
+      ) {
+        // Always numeric
+      } else if (
+        k === ts.SyntaxKind.BarBarEqualsToken ||
+        k === ts.SyntaxKind.AmpersandAmpersandEqualsToken ||
+        k === ts.SyntaxKind.QuestionQuestionEqualsToken
+      ) {
+        unsafeAssign = true;
+      }
+    }
+    ts.forEachChild(n, checkAssign);
+  };
+  if (forStmt.condition) checkAssign(forStmt.condition);
+  if (forStmt.incrementor) checkAssign(forStmt.incrementor);
+  checkAssign(forStmt.statement);
+  return unsafeAssign ? null : name;
 }
 
 function isSafeCallbackArg(cb: ts.Expression, maxParams: number): boolean {
@@ -145,11 +193,18 @@ function isSafeBufferUse(
   id: ts.Identifier,
   isArrayBuffer: boolean,
   shadowed: ReadonlySet<string>,
+  numericVars: ReadonlySet<string>,
 ): boolean {
   const p = id.parent;
 
-  // 1. Indexed element read/write: `u[i]`, `u[i] = v`, `u[i] += v` (TypedArray only!)
-  if (!isArrayBuffer && ts.isElementAccessExpression(p) && p.expression === id) {
+  // 1. Indexed element read/write: `u[0]`, `u[i]` (TypedArray only, PROVABLY NUMERIC index!).
+  // Audit #8 A8-1: NEVER allow string keys like `u["buffer"]`, `u["subarray"]`, or dynamic `u[k]`!
+  if (
+    !isArrayBuffer &&
+    ts.isElementAccessExpression(p) &&
+    p.expression === id &&
+    isGuaranteedNumericExpr(p.argumentExpression, numericVars)
+  ) {
     return true;
   }
 
@@ -345,13 +400,14 @@ export function collectBufferReclaimPlan(
           n: ts.Node,
           builtinSh: ReadonlySet<string>,
           innerSh: ReadonlySet<string>,
+          numericVars: ReadonlySet<string>,
           inNestedFn: boolean,
         ): void => {
           if (ts.isTypeNode(n)) return;
           if (ts.isFunctionLike(n)) {
             const fnBuilt = extendShadowedScope(n, builtinSh);
             const fnInner = extendShadowedScope(n, innerSh);
-            ts.forEachChild(n, (c) => scanUse(c, fnBuilt, fnInner, true));
+            ts.forEachChild(n, (c) => scanUse(c, fnBuilt, fnInner, new Set(), true));
             return;
           }
           const introducesScope =
@@ -362,6 +418,25 @@ export function collectBufferReclaimPlan(
             ts.isCatchClause(n);
           const nextBuilt = introducesScope ? extendShadowedScope(n, builtinSh) : builtinSh;
           const nextInner = introducesScope ? extendShadowedScope(n, innerSh) : innerSh;
+          let nextNumeric: ReadonlySet<string> = numericVars;
+          if (ts.isForStatement(n)) {
+            const loopVar = getNumericForLoopVar(n, numericVars);
+            if (loopVar) {
+              const s = new Set(numericVars);
+              s.add(loopVar);
+              nextNumeric = s;
+            }
+          } else if (introducesScope && numericVars.size > 0) {
+            const localDecl = extendShadowedScope(n, new Set());
+            let copy: Set<string> | null = null;
+            for (const ld of localDecl) {
+              if (numericVars.has(ld)) {
+                if (!copy) copy = new Set(numericVars);
+                copy.delete(ld);
+              }
+            }
+            if (copy) nextNumeric = copy;
+          }
 
           if (ts.isIdentifier(n) && n.text === varName && !innerSh.has(varName) && isValueIdentifierReference(n)) {
             usedHere = true;
@@ -383,14 +458,14 @@ export function collectBufferReclaimPlan(
               } else if (ts.isReturnStatement(p) && p.expression === n) {
                 directlyReturned = true;
                 escaped = true;
-              } else if (!isSafeBufferUse(n, isArrayBuffer, nextBuilt)) {
+              } else if (!isSafeBufferUse(n, isArrayBuffer, nextBuilt, nextNumeric)) {
                 escaped = true;
               }
             }
           }
-          ts.forEachChild(n, (c) => scanUse(c, nextBuilt, nextInner, inNestedFn));
+          ts.forEachChild(n, (c) => scanUse(c, nextBuilt, nextInner, nextNumeric, inNestedFn));
         };
-        scanUse(s, blockSh, new Set(), false);
+        scanUse(s, blockSh, new Set(), new Set(), false);
 
         if (usedHere) lastUseIdx = j;
       }
@@ -452,6 +527,14 @@ export function collectBufferReclaimPlan(
             }
             const d = decls[0]!;
             const name = (d.name as ts.Identifier).text;
+            // Audit #8 A8-3: NEVER hoist `let x;` above `try` if `x` is referenced in any earlier
+            // statement `stmts[i+1 .. j-1]` OR in its own initializer — doing so would erase JS TDZ!
+            const refsBefore = collectReferencedIdentifiers(stmts.slice(i + 1, j));
+            const refsInInit = d.initializer ? collectReferencedIdentifiers([s]) : new Set<string>();
+            if (refsBefore.has(name) || refsInInit.has(name)) {
+              canWrapCleanly = false;
+              break;
+            }
             const typeAnn = d.type ? `: ${source.slice(d.type.getStart(sf), d.type.getEnd())}` : "";
             hoistLets.push(`${name}${typeAnn}`);
             if (d.initializer) {
@@ -476,7 +559,7 @@ export function collectBufferReclaimPlan(
       }
 
       const id = uid++;
-      const guaranteedNum = isArrayBuffer || isGuaranteedNumericSize(sizeArg);
+      const guaranteedNum = isArrayBuffer || isGuaranteedNumericExpr(sizeArg);
       const abExpr = isArrayBuffer ? varName : `${varName}.buffer`;
       let declSrc: string;
       let freeStmt: string;
