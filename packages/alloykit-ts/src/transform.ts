@@ -386,7 +386,59 @@ function extractPureUnaryCallback(
   const p = u.parameters[0]!;
   if (p.dotDotDotToken || p.initializer) return null;
 
-  const bodyExpr = extractSingleReturnBody(u);
+  let bodyExpr = extractSingleReturnBody(u);
+  // Support simple pure `const`-only block bodies: `(x) => { const a = e1; const b = e2; return ret; }`
+  // when each local `const` is statically pure & referenced <= 1 time (strict CBV single-eval!).
+  if (!bodyExpr && ts.isBlock(u.body) && u.body.statements.length >= 2 && u.body.statements.length <= 5 && ts.isIdentifier(p.name)) {
+    const stmts = u.body.statements;
+    const last = stmts[stmts.length - 1]!;
+    if (ts.isReturnStatement(last) && last.expression && isStaticallyPureExpr(last.expression)) {
+      const env = new Map<string, string>([[p.name.text, placeholder]]);
+      const paramName = p.name.text;
+      let ok = true;
+      for (let si = 0; si < stmts.length - 1; si++) {
+        const st = stmts[si]!;
+        if (
+          !ts.isVariableStatement(st) ||
+          (st.declarationList.flags & ts.NodeFlags.Const) === 0 ||
+          st.declarationList.declarations.length !== 1
+        ) {
+          ok = false;
+          break;
+        }
+        const d = st.declarationList.declarations[0]!;
+        if (!ts.isIdentifier(d.name) || !d.initializer || !isStaticallyPureExpr(d.initializer)) {
+          ok = false;
+          break;
+        }
+        const lname = d.name.text;
+        if (lname === paramName || env.has(lname)) {
+          ok = false;
+          break;
+        }
+        // Count references to `lname` across all remaining statements (require <= 1 for strict CBV single-eval!)
+        let refs = 0;
+        const countRefs = (n: ts.Node): void => {
+          if (ts.isTypeNode(n)) return;
+          if (ts.isIdentifier(n) && n.text === lname && isValueIdentifierReference(n)) refs++;
+          ts.forEachChild(n, countRefs);
+        };
+        for (let rj = si + 1; rj < stmts.length; rj++) countRefs(stmts[rj]!);
+        if (refs > 1) {
+          ok = false;
+          break;
+        }
+        const rhsSrc = parameterizePureExpr(d.initializer, sf, source, env);
+        env.set(lname, `(${rhsSrc})`);
+      }
+      if (ok) {
+        return {
+          paramPlaceholder: placeholder,
+          bodyExpr: parameterizePureExpr(last.expression, sf, source, env),
+        };
+      }
+    }
+  }
   if (!bodyExpr || !isStaticallyPureExpr(bodyExpr)) return null;
 
   if (ts.isIdentifier(p.name)) {
@@ -1773,7 +1825,7 @@ async function runTsPass(
         }
       }
       const foldedRead = evalStaticExpr(node, localConsts, shadowed);
-      if (foldedRead && foldedRead.kind === "prim" && !(typeof foldedRead.value === "string" && foldedRead.value.length > 128)) {
+      if (foldedRead && foldedRead.kind === "prim" && !(typeof foldedRead.value === "string" && foldedRead.value.length > budgets.maxConstStringFoldChars)) {
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: staticConstToLiteral(foldedRead) });
         sites++;
         options.onDiagnostic?.({ filePath, kind: "compiled", site: "ts:constFold" });
@@ -2150,7 +2202,7 @@ async function runTsPass(
       !(ts.isBinaryExpression(node.parent) && node.parent.left === node && isAssignmentOp(node.parent.operatorToken.kind))
     ) {
       const folded = evalStaticExpr(node, localConsts, shadowed);
-      if (folded && folded.kind === "prim" && !(typeof folded.value === "string" && folded.value.length > 128)) {
+      if (folded && folded.kind === "prim" && !(typeof folded.value === "string" && folded.value.length > budgets.maxConstStringFoldChars)) {
         // Only fold if it actually simplifies (not a plain literal) and avoids duplicating large strings (CSS/HTML/SVG!)
         edits.push({ start: node.getStart(sf), end: node.getEnd(), replacement: staticConstToLiteral(folded) });
         sites++;

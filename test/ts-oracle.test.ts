@@ -2037,6 +2037,17 @@ export function process(nums: number[]) {
       export function isRole(r: string): boolean {
         return ROLES.includes(r);
       }
+
+      export function blockMapReduce(xs: number[]): number {
+        return xs
+          .filter((x) => x > 0)
+          .map((x) => {
+            const doubled = x * 2;
+            const shifted = doubled + 1;
+            return shifted;
+          })
+          .reduce((a, b) => a + b, 0);
+      }
     `;
 
     const balanced = await transformTsSource(src, "prof-opts.ts", { optimize: "balanced" });
@@ -2044,9 +2055,13 @@ export function process(nums: number[]) {
     expect(balanced).not.toBeNull();
     expect(sizeMode).not.toBeNull();
 
-    // No 3x fixpoint re-lowering: __ak_fa appears only ONCE for sumFilteredForOf (not nested 3x!)
+    // No 3x fixpoint re-lowering AND no dead IIFE wrapping of __ak_fa else-branch!
     const faCount = (balanced!.code.match(/const __ak_fa\d+/g) ?? []).length;
     expect(faCount).toBe(1);
+    expect(balanced!.code).not.toMatch(/\}\)\(__ak_fa\d+\)/);
+    // Pure const-block .map().reduce() fused into a single loop!
+    const bmrSlice = balanced!.code.slice(balanced!.code.indexOf("function blockMapReduce"));
+    expect(bmrSlice).toContain("for (let");
 
     // optimize: "size" is strictly smaller than "balanced" (wires maxUnrollMembership=4 & skips unknown-receiver fallback bloat)
     expect(sizeMode!.code.length).toBeLessThan(balanced!.code.length);
@@ -2063,6 +2078,7 @@ export function process(nums: number[]) {
       expect(pair.compiledMod.mutatingObjectEntries({ a: 1, b: 2 })).toBe(3);
       expect(pair.compiledMod.isRole("c")).toBe(true);
       expect(pair.compiledMod.isRole("z")).toBe(false);
+      expect(pair.compiledMod.blockMapReduce([-2, 0, 1, 3, 5])).toBe(21);
     } finally {
       await pair.cleanup();
     }
