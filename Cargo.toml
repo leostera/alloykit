@@ -11,6 +11,7 @@ members = [
     "crates/alloyc-adapter",
     "crates/alloyc-adapter-drizzle",
     "crates/alloyc-adapter-hono",
+    "crates/alloyc-adapter-nextjs",
     "crates/alloyc-adapter-schema",
     "crates/alloyc-adapter-effect",
     "crates/alloyc-adapter-trpc",

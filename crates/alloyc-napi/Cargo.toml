@@ -13,6 +13,7 @@ alloyc-adapter = { path = "../alloyc-adapter" }
 alloyc-adapter-drizzle = { path = "../alloyc-adapter-drizzle" }
 alloyc-adapter-effect = { path = "../alloyc-adapter-effect" }
 alloyc-adapter-hono = { path = "../alloyc-adapter-hono" }
+alloyc-adapter-nextjs = { path = "../alloyc-adapter-nextjs" }
 alloyc-adapter-react = { path = "../alloyc-adapter-react" }
 alloyc-adapter-schema = { path = "../alloyc-adapter-schema" }
 alloyc-adapter-trpc = { path = "../alloyc-adapter-trpc" }

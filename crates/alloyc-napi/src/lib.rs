@@ -2,6 +2,7 @@ use alloyc_adapter::{BundleAdapter, Diagnostic, DiagnosticKind, SourceLineIndex}
 use alloyc_adapter_drizzle::DrizzleAdapter;
 use alloyc_adapter_effect::EffectAdapter;
 use alloyc_adapter_hono::HonoAdapter;
+use alloyc_adapter_nextjs::NextjsAdapter;
 use alloyc_adapter_react::ReactAdapter;
 use alloyc_adapter_schema::SchemaAdapter;
 use alloyc_adapter_trpc::TrpcAdapter;
@@ -162,12 +163,13 @@ pub fn compile_bundle_sync(
 
     let schema = SchemaAdapter;
     let hono = HonoAdapter;
+    let nextjs = NextjsAdapter;
     let trpc = TrpcAdapter;
     let drizzle = DrizzleAdapter;
     let xstate = XStateAdapter;
     let effect = EffectAdapter;
     let react = ReactAdapter;
-    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &trpc, &drizzle, &xstate, &effect, &react];
+    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &nextjs, &trpc, &drizzle, &xstate, &effect, &react];
 
     let res = compile_bundle(
         &bundle_code,

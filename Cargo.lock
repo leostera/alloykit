@@ -100,6 +100,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloyc-adapter-nextjs"
+version = "0.1.0"
+dependencies = [
+ "alloyc-adapter",
+ "alloyc-air",
+ "alloyc-codegen-js",
+ "alloyc-mir",
+ "alloyc-opt",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_sourcemap",
+ "oxc_span",
+ "oxc_syntax",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "alloyc-adapter-react"
 version = "0.1.0"
 dependencies = [
@@ -195,6 +217,7 @@ dependencies = [
  "alloyc-adapter-drizzle",
  "alloyc-adapter-effect",
  "alloyc-adapter-hono",
+ "alloyc-adapter-nextjs",
  "alloyc-adapter-react",
  "alloyc-adapter-schema",
  "alloyc-adapter-trpc",
@@ -244,6 +267,7 @@ dependencies = [
  "alloyc-adapter-drizzle",
  "alloyc-adapter-effect",
  "alloyc-adapter-hono",
+ "alloyc-adapter-nextjs",
  "alloyc-adapter-react",
  "alloyc-adapter-schema",
  "alloyc-adapter-trpc",

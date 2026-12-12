@@ -8,6 +8,7 @@ use alloyc_adapter::{
 use alloyc_adapter_drizzle::DrizzleAdapter;
 use alloyc_adapter_effect::EffectAdapter;
 use alloyc_adapter_hono::HonoAdapter;
+use alloyc_adapter_nextjs::NextjsAdapter;
 use alloyc_adapter_react::ReactAdapter;
 use alloyc_adapter_schema::SchemaAdapter;
 use alloyc_adapter_trpc::TrpcAdapter;
@@ -313,13 +314,14 @@ fn compile_chunk_with_hints(
 ) -> Result<CompileResult, CliError> {
     let schema = SchemaAdapter;
     let hono = HonoAdapter;
+    let nextjs = NextjsAdapter;
     let trpc = TrpcAdapter;
     let drizzle = DrizzleAdapter;
     let xstate = XStateAdapter;
     let effect = EffectAdapter;
     let react = ReactAdapter;
-    let adapters: [&dyn BundleAdapter; 7] =
-        [&schema, &hono, &trpc, &drizzle, &xstate, &effect, &react];
+    let adapters: [&dyn BundleAdapter; 8] =
+        [&schema, &hono, &nextjs, &trpc, &drizzle, &xstate, &effect, &react];
     let file_str = chunk.rel_path.to_string_lossy();
     compile_bundle_with_hints(
         &chunk.input_code,

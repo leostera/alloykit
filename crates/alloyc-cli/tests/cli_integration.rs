@@ -921,3 +921,61 @@ fn cross_chunk_shadcn_admin_real_vite_bundle_when_cached() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cli_compiles_nextjs_route_handler_and_reports_diagnostics() {
+    let dir = unique_temp_dir("alloyc-cli-nextjs");
+    let in_file = dir.join("route.mjs");
+    let out_file = dir.join("route.opt.mjs");
+    let bundle = r#"
+import { NextResponse } from "next/server";
+export function GET(req) {
+  if (req.nextUrl.pathname === "/health") {
+    return NextResponse.json({ ok: true, service: "edge" });
+  }
+  return NextResponse.next();
+}
+"#;
+    fs::write(&in_file, bundle).expect("write nextjs input");
+
+    let out = Command::new(alloyc_bin())
+        .args([
+            in_file.to_str().expect("in"),
+            "-o",
+            out_file.to_str().expect("out"),
+            "--diagnostics",
+            "json",
+        ])
+        .output()
+        .expect("run alloyc on nextjs bundle");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&out.stderr).expect("valid JSON report");
+    let diags = report["diagnostics"].as_array().expect("diagnostics array");
+    assert!(
+        diags
+            .iter()
+            .any(|d| d["source"] == "nextjs" && d["kind"] == "compiled"),
+        "expected nextjs compiled diagnostic: {diags:?}"
+    );
+    let erased: Vec<&str> = report["stats"]["erased_packages"]
+        .as_array()
+        .expect("erased_packages")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        erased.contains(&"next/server"),
+        "expected next/server erased: {erased:?}"
+    );
+
+    let compiled_code = fs::read_to_string(&out_file).expect("read compiled nextjs output");
+    assert!(!compiled_code.contains("next/server"));
+    assert!(!compiled_code.contains("nextUrl"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
