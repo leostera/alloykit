@@ -11,7 +11,10 @@ use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
 use rquickjs::{Context, Runtime};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::time::{Duration, Instant};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 #[derive(Debug)]
 pub struct SchemaAdapter;
@@ -594,9 +597,7 @@ impl BundleAdapter for SchemaAdapter {
         for stmt in &ctx.program.body {
             let s_span = stmt.span();
             let s_text = &ctx.source[s_span.start as usize..s_span.end as usize];
-            let pkg = ctx
-                .provenance
-                .map(|p| p.pkg_at(s_span.start as usize).to_string());
+            let pkg = ctx.provenance.map(|p| p.pkg_at(s_span.start as usize));
 
             // Structural fingerprint of hono/validator: contains ".addValidatedData(" and "instanceof Response"
             if s_text.contains(".addValidatedData(") && s_text.contains("instanceof Response") {
@@ -606,9 +607,9 @@ impl BundleAdapter for SchemaAdapter {
             if s_text.contains("compile() fallback requires a Zod, Valibot, ArkType, Yup, or Standard Schema v1 object") {
                 collect_top_level_decl_names(stmt, &mut alloykit_compile_fns);
             }
-            if let Some(p) = &pkg {
+            if let Some(p) = pkg {
                 if matches!(
-                    p.as_str(),
+                    p,
                     "@hono/zod-validator" | "@hono/standard-validator" | "@hono/valibot-validator"
                 ) {
                     collect_top_level_decl_names(stmt, &mut hono_wrapper_fns);
@@ -641,11 +642,12 @@ impl BundleAdapter for SchemaAdapter {
         // plus minified esbuild aliases like `var zo = nv;`!)
         if !hono_validator_fns.is_empty() {
             for stmt in &ctx.program.body {
-                let mut rc = RefCollector {
-                    refs: FxHashSet::default(),
+                let mut finder = ContainsAnyIdent {
+                    targets: &hono_validator_fns,
+                    found: false,
                 };
-                rc.visit_statement(stmt);
-                if rc.refs.iter().any(|r| hono_validator_fns.contains(r)) {
+                finder.visit_statement(stmt);
+                if finder.found {
                     collect_top_level_decl_names(stmt, &mut hono_wrapper_fns);
                 }
             }
@@ -1621,71 +1623,140 @@ fn looks_like_route_reg(expr: &Expression<'_>) -> bool {
     false
 }
 
-/// Pure-Rust transitive slicer over Oxc AST (with `globalThis` initialization dependency tracking!).
-fn slice_in_bundle_vars(program: &Program<'_>, source: &str, target_vars: &[String]) -> String {
-    let mut defs: FxHashMap<String, usize> = FxHashMap::default();
-    let mut stmt_names: Vec<Vec<String>> = Vec::with_capacity(program.body.len());
-    let mut stmt_refs: Vec<FxHashSet<String>> = Vec::with_capacity(program.body.len());
-    let mut mutators_by_name: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+struct ContainsAnyIdent<'a> {
+    targets: &'a FxHashSet<String>,
+    found: bool,
+}
+
+impl<'a> Visit<'a> for ContainsAnyIdent<'_> {
+    fn visit_statement(&mut self, stmt: &Statement<'a>) {
+        if self.found {
+            return;
+        }
+        walk::walk_statement(self, stmt);
+    }
+
+    fn visit_expression(&mut self, expr: &Expression<'a>) {
+        if self.found {
+            return;
+        }
+        walk::walk_expression(self, expr);
+    }
+
+    fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+        if !self.found && self.targets.contains(it.name.as_str()) {
+            self.found = true;
+        }
+    }
+}
+
+struct BorrowedRefCollector<'a> {
+    refs: FxHashSet<&'a str>,
+}
+
+impl<'a> Visit<'a> for BorrowedRefCollector<'a> {
+    fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+        self.refs.insert(it.name.as_str());
+    }
+}
+
+fn collect_binding_names_borrowed<'a>(pat: &BindingPattern<'a>, out: &mut Vec<&'a str>) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => out.push(id.name.as_str()),
+        BindingPattern::ObjectPattern(obj) => {
+            for p in &obj.properties {
+                collect_binding_names_borrowed(&p.value, out);
+            }
+            if let Some(r) = &obj.rest {
+                collect_binding_names_borrowed(&r.argument, out);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for el in &arr.elements {
+                if let Some(bp) = el.as_binding_pattern() {
+                    collect_binding_names_borrowed(bp, out);
+                }
+            }
+            if let Some(r) = &arr.rest {
+                collect_binding_names_borrowed(&r.argument, out);
+            }
+        }
+        BindingPattern::AssignmentPattern(a) => collect_binding_names_borrowed(&a.left, out),
+    }
+}
+
+/// Pure-Rust zero-copy transitive slicer over Oxc AST (with `globalThis` initialization dependency tracking!).
+fn slice_in_bundle_vars<'a>(
+    program: &'a Program<'a>,
+    source: &'a str,
+    target_vars: &[String],
+) -> String {
+    let stmt_count = program.body.len();
+    let mut defs: FxHashMap<&'a str, usize> = FxHashMap::default();
+    let mut stmt_names: Vec<Vec<&'a str>> = Vec::with_capacity(stmt_count);
+    let mut stmt_refs: Vec<FxHashSet<&'a str>> = Vec::with_capacity(stmt_count);
+    let mut mutators_by_name: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
 
     for (idx, stmt) in program.body.iter().enumerate() {
         let mut names = Vec::new();
         match stmt {
             Statement::VariableDeclaration(vd) => {
                 for d in &vd.declarations {
-                    collect_binding_names(&d.id, &mut names);
+                    collect_binding_names_borrowed(&d.id, &mut names);
                 }
             }
             Statement::FunctionDeclaration(f) => {
                 if let Some(id) = &f.id {
-                    names.push(id.name.as_str().to_string());
+                    names.push(id.name.as_str());
                 }
             }
             Statement::ClassDeclaration(c) => {
                 if let Some(id) = &c.id {
-                    names.push(id.name.as_str().to_string());
+                    names.push(id.name.as_str());
                 }
             }
             _ => {}
         }
-        let mut rc = RefCollector {
+        let mut rc = BorrowedRefCollector {
             refs: FxHashSet::default(),
         };
         rc.visit_statement(stmt);
 
         if let Statement::ExpressionStatement(es) = stmt {
             if !looks_like_route_reg(&es.expression) {
-                for r in &rc.refs {
-                    mutators_by_name.entry(r.clone()).or_default().push(idx);
+                for &r in &rc.refs {
+                    mutators_by_name.entry(r).or_default().push(idx);
                 }
             }
         }
 
-        for n in &names {
-            defs.insert(n.clone(), idx);
+        for &n in &names {
+            defs.insert(n, idx);
         }
         stmt_names.push(names);
         stmt_refs.push(rc.refs);
     }
 
-    let mut included = FxHashSet::default();
-    let mut visited_names = FxHashSet::default();
+    let mut included = vec![false; stmt_count];
+    let mut visited_names: FxHashSet<&'a str> = FxHashSet::default();
     let mut queue = Vec::new();
 
     for tv in target_vars {
-        if let Some(&idx) = defs.get(tv) {
-            if included.insert(idx) {
+        if let Some((&k, &idx)) = defs.get_key_value(tv.as_str()) {
+            if !included[idx] {
+                included[idx] = true;
                 queue.push(idx);
             }
-            visited_names.insert(tv.clone());
+            visited_names.insert(k);
         }
     }
 
     while let Some(cur_idx) = queue.pop() {
-        for dn in &stmt_names[cur_idx] {
+        for &dn in &stmt_names[cur_idx] {
             if let Some(muts) = mutators_by_name.get(dn) {
                 for &mi in muts {
-                    if included.insert(mi) {
+                    if !included[mi] {
+                        included[mi] = true;
                         queue.push(mi);
                     }
                 }
@@ -1695,16 +1766,18 @@ fn slice_in_bundle_vars(program: &Program<'_>, source: &str, target_vars: &[Stri
         if refs.contains("globalThis") {
             if let Some(gmuts) = mutators_by_name.get("globalThis") {
                 for &mi in gmuts {
-                    if included.insert(mi) {
+                    if !included[mi] {
+                        included[mi] = true;
                         queue.push(mi);
                     }
                 }
             }
         }
-        for r in refs {
-            if visited_names.insert(r.clone()) {
+        for &r in refs {
+            if visited_names.insert(r) {
                 if let Some(&d_idx) = defs.get(r) {
-                    if included.insert(d_idx) {
+                    if !included[d_idx] {
+                        included[d_idx] = true;
                         queue.push(d_idx);
                     }
                 }
@@ -1712,11 +1785,11 @@ fn slice_in_bundle_vars(program: &Program<'_>, source: &str, target_vars: &[Stri
         }
     }
 
-    let mut ordered: Vec<usize> = included.into_iter().collect();
-    ordered.sort_unstable();
-
     let mut out = String::new();
-    for idx in ordered {
+    for (idx, is_inc) in included.into_iter().enumerate() {
+        if !is_inc {
+            continue;
+        }
         let s = program.body[idx].span();
         let text = source[s.start as usize..s.end as usize]
             .trim_start_matches("export default ")
@@ -1730,19 +1803,86 @@ fn slice_in_bundle_vars(program: &Program<'_>, source: &str, target_vars: &[Stri
     out
 }
 
-/// Execute the sliced bundle JS inside a sandboxed QuickJS runtime (64 MB RAM cap, 250 ms CPU cap)
-/// and extract canonical `SchemaIr` + vendor (or structured fallback reason) for each target variable.
+fn monotonic_nanos() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let epoch = EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_nanos() as u64
+}
+
+const QJS_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+const QJS_EVAL_TIMEOUT_NS: u64 = 1_500_000_000;
+
+/// Thread-local pooled QuickJS runtime + context with `SCHEMA_INSPECTOR_JS` pre-evaluated
+/// once per thread and automatic `globalThis` key isolation between invocations.
+struct PooledQuickJs {
+    rt: Runtime,
+    ctx: Context,
+    deadline_ns: Arc<AtomicU64>,
+    evals: u32,
+}
+
+impl PooledQuickJs {
+    fn new() -> Result<Self, String> {
+        let rt = Runtime::new().map_err(|e| format!("quickjs runtime init failed: {e}"))?;
+        rt.set_memory_limit(QJS_MEMORY_LIMIT_BYTES);
+        let deadline_ns = Arc::new(AtomicU64::new(u64::MAX));
+        let deadline_ref = Arc::clone(&deadline_ns);
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            let limit = deadline_ref.load(Ordering::Relaxed);
+            limit != u64::MAX && monotonic_nanos() > limit
+        })));
+
+        let ctx = Context::full(&rt).map_err(|e| format!("quickjs context init failed: {e}"))?;
+        let bootstrap = format!(
+            "{SCHEMA_INSPECTOR_JS}\n\
+            const __ak_base_globals = new Set(Object.getOwnPropertyNames(globalThis));\n\
+            function __ak_reset_globals() {{\n\
+              for (const k of Object.getOwnPropertyNames(globalThis)) {{\n\
+                if (!__ak_base_globals.has(k)) {{\n\
+                  try {{ delete globalThis[k]; }} catch (_) {{}}\n\
+                }}\n\
+              }}\n\
+            }}\n"
+        );
+        ctx.with(|c| c.eval::<(), _>(bootstrap))
+            .map_err(|e| format!("quickjs inspector bootstrap failed: {e}"))?;
+
+        Ok(Self {
+            rt,
+            ctx,
+            deadline_ns,
+            evals: 0,
+        })
+    }
+
+    fn eval_script(&mut self, script: &str) -> Result<String, String> {
+        let limit = monotonic_nanos().saturating_add(QJS_EVAL_TIMEOUT_NS);
+        self.deadline_ns.store(limit, Ordering::Relaxed);
+        let result = self
+            .ctx
+            .with(|c| c.eval::<String, _>(script))
+            .map_err(|e| format!("quickjs eval failed: {e}"));
+        self.deadline_ns.store(u64::MAX, Ordering::Relaxed);
+
+        self.evals = self.evals.wrapping_add(1);
+        if self.evals % 16 == 0 {
+            self.rt.run_gc();
+        }
+        result
+    }
+}
+
+thread_local! {
+    static QJS_POOL: RefCell<Option<PooledQuickJs>> = const { RefCell::new(None) };
+}
+
+/// Execute the sliced bundle JS inside a pooled sandboxed QuickJS runtime (64 MB RAM cap,
+/// 1500 ms CPU cap, pre-evaluated inspector, isolated `globalThis`) and extract canonical
+/// `SchemaIr` + vendor (or structured fallback reason) for each target variable.
 fn eval_schemas_in_quickjs(
     slice_js: &str,
     target_vars: &[String],
 ) -> Result<QuickJsInspection, String> {
-    let rt = Runtime::new().map_err(|e| format!("quickjs runtime init failed: {e}"))?;
-    rt.set_memory_limit(64 * 1024 * 1024);
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
-
-    let ctx = Context::full(&rt).map_err(|e| format!("quickjs context init failed: {e}"))?;
-
     let entries: Vec<String> = target_vars
         .iter()
         .map(|v| {
@@ -1754,13 +1894,22 @@ fn eval_schemas_in_quickjs(
         .collect();
 
     let script = format!(
-        "(() => {{\n{slice_js}\n{SCHEMA_INSPECTOR_JS}\nconst __out = {{}};\n{}\nreturn JSON.stringify(__out);\n}})()",
+        "(() => {{\ntry {{\n{slice_js}\nconst __out = {{}};\n{}\nreturn JSON.stringify(__out);\n}} finally {{\n__ak_reset_globals();\n}}\n}})()",
         entries.join("\n")
     );
 
-    let json_str: String = ctx
-        .with(|ctx| ctx.eval::<String, _>(script))
-        .map_err(|e| format!("quickjs eval failed: {e}"))?;
+    let json_str = QJS_POOL.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(PooledQuickJs::new()?);
+        }
+        let res = slot.as_mut().unwrap().eval_script(&script);
+        if res.is_err() {
+            // Drop potentially poisoned runtime (timeout/OOM/corrupted state) so next call starts fresh.
+            *slot = None;
+        }
+        res
+    })?;
 
     let raw_map: FxHashMap<String, serde_json::Value> =
         serde_json::from_str(&json_str).map_err(|e| format!("schema ir decode failed: {e}"))?;
@@ -2061,5 +2210,26 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
             !res.erased_packages.contains("zod"),
             "fallback on z.lazy must NEVER partially strip zod"
         );
+    }
+
+    #[test]
+    fn pooled_quickjs_isolates_globals_across_calls() {
+        let slice1 = r#"
+            globalThis.__leaked_marker = "polluted";
+            const S1 = { kind: "schema", type: "string" };
+        "#;
+        let r1 = eval_schemas_in_quickjs(slice1, &["S1".to_string()]).expect("first eval");
+        assert!(r1.compiled.contains_key("S1"));
+
+        let slice2 = r#"
+            const S2 = typeof globalThis.__leaked_marker === "undefined"
+                ? { kind: "schema", type: "number" }
+                : { kind: "schema", type: "boolean" };
+        "#;
+        let r2 = eval_schemas_in_quickjs(slice2, &["S2".to_string()]).expect("second eval");
+        assert!(matches!(
+            r2.compiled.get("S2").map(|s| &s.ir),
+            Some(SchemaIr::Number { .. })
+        ));
     }
 }

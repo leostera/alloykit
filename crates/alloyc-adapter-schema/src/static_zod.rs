@@ -47,8 +47,20 @@ fn eval_literal(expr: &Expression<'_>) -> Option<serde_json::Value> {
             .value
             .as_str()
             .map(|v| serde_json::Value::String(v.to_string())),
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() => t
+            .quasis
+            .first()
+            .and_then(|q| q.value.cooked.as_ref())
+            .and_then(|c| c.as_str())
+            .map(|v| serde_json::Value::String(v.to_string())),
         Expression::NumericLiteral(n) => {
             serde_json::Number::from_f64(n.value).map(serde_json::Value::Number)
+        }
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
+            if let Expression::NumericLiteral(n) = unwrap_parens(&u.argument) {
+                return Some(serde_json::Value::Bool(n.value == 0.0));
+            }
+            None
         }
         Expression::UnaryExpression(_) => eval_num(expr)
             .and_then(serde_json::Number::from_f64)
@@ -86,6 +98,10 @@ impl StaticZodEnv {
         let mut namespaces = extra_namespaces.clone();
         let mut direct_factories: FxHashMap<String, &'static str> = FxHashMap::default();
         let mut zod_decls: FxHashSet<String> = FxHashSet::default();
+        // Verified Zod v4 class identifier -> canonical Zod class name (e.g. `ps` -> `"ZodString"`).
+        let mut zod_classes: FxHashMap<&str, &'static str> = FxHashMap::default();
+        // Verified Zod v4 internal core helper -> canonical ctor (e.g. `ia` -> `"string"`).
+        let mut zod_core_helpers: FxHashMap<&str, &'static str> = FxHashMap::default();
 
         for stmt in &program.body {
             let sp = stmt.span();
@@ -95,7 +111,29 @@ impl StaticZodEnv {
                 || text.contains("$Zod")
                 || text.contains("ZodObject")
                 || text.contains("ZodString")
+                || text.contains("ZodNumber")
+                || text.contains("ZodEnum")
                 || text.contains("_zod");
+
+            // Detect verified Zod v4 class bindings (`const ps = $constructor("ZodString", ...)`)
+            if let Statement::VariableDeclaration(vd) = stmt {
+                for d in &vd.declarations {
+                    if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
+                        if let Some(cls) = extract_zod_class_ctor_name(init) {
+                            zod_classes.insert(id.name.as_str(), cls);
+                        }
+                    }
+                }
+            }
+
+            // Detect verified Zod v4 internal core helpers (`function _string(Cls, p) { return new Cls(...{ type: "string" }...); }`)
+            if let Statement::FunctionDeclaration(f) = stmt {
+                if let (Some(id), Some(body)) = (&f.id, &f.body) {
+                    if let Some(core_kind) = detect_zod_core_helper(f, body) {
+                        zod_core_helpers.insert(id.name.as_str(), core_kind);
+                    }
+                }
+            }
 
             if looks_zod {
                 // Namespace object literal / __export(ns, { string: () => ..., object: () => ... })
@@ -215,6 +253,44 @@ impl StaticZodEnv {
             }
             if namespaces.len() == prev {
                 break;
+            }
+        }
+
+        // Detect direct tree-shaken Zod v4 factory functions (Rolldown, Bun, Vite):
+        // e.g. `function ms(e) { return ia(ps, e); }` or `function Ys(e, t) { ... return new Js(n); }`
+        if !zod_classes.is_empty() {
+            for stmt in &program.body {
+                let Statement::FunctionDeclaration(f) = stmt else {
+                    continue;
+                };
+                let (Some(id), Some(body)) = (&f.id, &f.body) else {
+                    continue;
+                };
+                let fn_name = id.name.as_str();
+                if direct_factories.contains_key(fn_name) {
+                    continue;
+                }
+                if let Some(canon) =
+                    detect_direct_zod_factory(f, body, source, &zod_classes, &zod_core_helpers)
+                {
+                    direct_factories.insert(fn_name.to_string(), canon);
+                }
+            }
+            // Propagate simple factory aliases (`var stringAlias = string2;`)
+            for stmt in &program.body {
+                if let Statement::VariableDeclaration(vd) = stmt {
+                    for d in &vd.declarations {
+                        if let (BindingPattern::BindingIdentifier(lhs), Some(init)) =
+                            (&d.id, &d.init)
+                        {
+                            if let Expression::Identifier(rhs) = unwrap_parens(init) {
+                                if let Some(&canon) = direct_factories.get(rhs.name.as_str()) {
+                                    direct_factories.insert(lhs.name.as_str().to_string(), canon);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -888,3 +964,183 @@ fn apply_zod_modifier(
         _ => None,
     }
 }
+
+/// Match Zod v4 class constructor calls: `const ps = $constructor("ZodString", (inst, def) => ...)`.
+fn extract_zod_class_ctor_name(init: &Expression<'_>) -> Option<&'static str> {
+    let Expression::CallExpression(call) = unwrap_parens(init) else {
+        return None;
+    };
+    if call.arguments.len() < 2 {
+        return None;
+    }
+    let arg1 = call.arguments[1].as_expression().map(unwrap_parens)?;
+    if !matches!(
+        arg1,
+        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+    ) {
+        return None;
+    }
+    let tag = eval_str(call.arguments[0].as_expression()?)?;
+    match tag.as_str() {
+        "ZodString" => Some("ZodString"),
+        "ZodNumber" => Some("ZodNumber"),
+        "ZodNumberFormat" => Some("ZodNumberFormat"),
+        "ZodBoolean" => Some("ZodBoolean"),
+        "ZodNull" => Some("ZodNull"),
+        "ZodArray" => Some("ZodArray"),
+        "ZodObject" => Some("ZodObject"),
+        "ZodEnum" => Some("ZodEnum"),
+        "ZodUnion" => Some("ZodUnion"),
+        "ZodLiteral" => Some("ZodLiteral"),
+        "ZodOptional" => Some("ZodOptional"),
+        "ZodNullable" => Some("ZodNullable"),
+        "ZodTuple" => Some("ZodTuple"),
+        "ZodRecord" => Some("ZodRecord"),
+        "ZodNever" => Some("ZodNever"),
+        _ => None,
+    }
+}
+
+/// Match Zod v4 internal core helper functions:
+/// `function _string(Class, params) { return new Class(_params({ type: "string", ... })); }`
+fn detect_zod_core_helper(
+    func: &oxc_ast::ast::Function<'_>,
+    body: &oxc_ast::ast::FunctionBody<'_>,
+) -> Option<&'static str> {
+    if body.statements.len() != 1 || func.params.items.is_empty() {
+        return None;
+    }
+    let BindingPattern::BindingIdentifier(cls_param) = &func.params.items[0].pattern else {
+        return None;
+    };
+    let Statement::ReturnStatement(ret) = &body.statements[0] else {
+        return None;
+    };
+    let Expression::NewExpression(ne) = unwrap_parens(ret.argument.as_ref()?) else {
+        return None;
+    };
+    let Expression::Identifier(callee) = unwrap_parens(&ne.callee) else {
+        return None;
+    };
+    if callee.name.as_str() != cls_param.name.as_str() || ne.arguments.len() != 1 {
+        return None;
+    }
+    let arg0 = unwrap_parens(ne.arguments[0].as_expression()?);
+    let obj = match arg0 {
+        Expression::ObjectExpression(o) => o,
+        Expression::CallExpression(c) if c.arguments.len() == 1 => {
+            if let Expression::ObjectExpression(o) = unwrap_parens(c.arguments[0].as_expression()?)
+            {
+                o
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    let mut def_type: Option<String> = None;
+    let mut format_str: Option<String> = None;
+    let mut has_check = false;
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(op) = prop else {
+            continue;
+        };
+        let Some(k) = prop_key_name(&op.key) else {
+            continue;
+        };
+        match k.as_str() {
+            "type" => def_type = eval_str(&op.value),
+            "format" => format_str = eval_str(&op.value),
+            "check" => has_check = true,
+            _ => {}
+        }
+    }
+
+    match def_type.as_deref()? {
+        "string" if !has_check && format_str.is_none() => Some("string"),
+        "number" if !has_check && format_str.is_none() => Some("number"),
+        "number" if format_str.as_deref() == Some("safeint") => Some("int"),
+        "boolean" if !has_check => Some("boolean"),
+        "null" if !has_check => Some("null"),
+        "array" if !has_check => Some("array"),
+        _ => None,
+    }
+}
+
+/// Match tree-shaken direct Zod v4 factory functions emitted by Rolldown, Bun, and Vite:
+///   - `function ms(e) { return ia(ps, e); }` -> `"string"`
+///   - `function Ys(e, t) { let n = { type: "object", shape: e ?? {}, ... }; return new Js(n); }` -> `"object"`
+fn detect_direct_zod_factory(
+    func: &oxc_ast::ast::Function<'_>,
+    body: &oxc_ast::ast::FunctionBody<'_>,
+    source: &str,
+    zod_classes: &FxHashMap<&str, &'static str>,
+    zod_core_helpers: &FxHashMap<&str, &'static str>,
+) -> Option<&'static str> {
+    let last_stmt = body.statements.last()?;
+    let Statement::ReturnStatement(ret) = last_stmt else {
+        return None;
+    };
+    let ret_expr = unwrap_parens(ret.argument.as_ref()?);
+
+    // Case A: Single-statement delegation `return _string(ZodString, params);`
+    if body.statements.len() == 1 {
+        if let Expression::CallExpression(call) = ret_expr {
+            if let Expression::Identifier(helper_id) = unwrap_parens(&call.callee) {
+                if let Some(&canon) = zod_core_helpers.get(helper_id.name.as_str()) {
+                    if let Some(Expression::Identifier(cls_id)) =
+                        call.arguments.first().and_then(|a| a.as_expression()).map(unwrap_parens)
+                    {
+                        if let Some(&cls_name) = zod_classes.get(cls_id.name.as_str()) {
+                            let valid = matches!(
+                                (canon, cls_name),
+                                ("string", "ZodString")
+                                    | ("number", "ZodNumber")
+                                    | ("int", "ZodNumberFormat")
+                                    | ("boolean", "ZodBoolean")
+                                    | ("null", "ZodNull")
+                                    | ("array", "ZodArray")
+                            );
+                            if valid {
+                                return Some(canon);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: Direct `return new <ZodClass>(...)` constructor
+    if let Expression::NewExpression(ne) = ret_expr {
+        if let Expression::Identifier(cls_id) = unwrap_parens(&ne.callee) {
+            if let Some(&cls_name) = zod_classes.get(cls_id.name.as_str()) {
+                let sp = func.span();
+                let fn_text = &source[sp.start as usize..sp.end as usize];
+                return match cls_name {
+                    // Only map plain `object` when there is no `catchall` (so `strictObject`/`looseObject` stay exact!)
+                    "ZodObject" if !fn_text.contains("catchall") => Some("object"),
+                    "ZodEnum" if fn_text.contains("entries") => Some("enum"),
+                    "ZodUnion"
+                        if fn_text.contains("options") && !fn_text.contains("discriminator") =>
+                    {
+                        Some("union")
+                    }
+                    "ZodLiteral" if fn_text.contains("literal") => Some("literal"),
+                    "ZodOptional" if fn_text.contains("innerType") => Some("optional"),
+                    "ZodNullable" if fn_text.contains("innerType") => Some("nullable"),
+                    "ZodTuple" if fn_text.contains("items") => Some("tuple"),
+                    "ZodRecord" if fn_text.contains("valueType") => Some("record"),
+                    "ZodBoolean" if fn_text.contains("boolean") => Some("boolean"),
+                    "ZodNull" if fn_text.contains("null") => Some("null"),
+                    "ZodArray" if fn_text.contains("element") => Some("array"),
+                    _ => None,
+                };
+            }
+        }
+    }
+
+    None
+}
+
