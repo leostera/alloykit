@@ -74,19 +74,26 @@ pub fn emit_valibot_parser(ir: &SchemaIr, prefix: &str) -> String {
     emit_parser_core(ir, prefix, "valibot", false)
 }
 
+/// Emit a zero-eval ArkType v2-compatible callable schema function (`T(v)`, `.assert(v)`, `.allows(v)`, `~standard`).
+pub fn emit_arktype_parser(ir: &SchemaIr, prefix: &str) -> String {
+    emit_parser_core(ir, prefix, "arktype", false)
+}
+
+/// Emit a zero-eval Yup v1-compatible validator object (`validateSync`, `isValidSync`, `validate`, `isValid`, `cast`, `~standard`).
+pub fn emit_yup_parser(ir: &SchemaIr, prefix: &str) -> String {
+    emit_parser_core(ir, prefix, "yup", false)
+}
+
 /// Emit a zero-eval `@alloykit/schema` `CompiledParser` object for `compile(schema)` sites
 /// (`parse`, `safeParse` returning `{ ok, value } | { ok: false, path, message }`, `is`, `~standard`).
 pub fn emit_alloykit_compiled_parser(ir: &SchemaIr, prefix: &str, vendor: &str) -> String {
-    emit_parser_core(
-        ir,
-        prefix,
-        if vendor == "valibot" {
-            "alloykit-valibot"
-        } else {
-            "alloykit-zod"
-        },
-        false,
-    )
+    let tag = match vendor {
+        "valibot" => "alloykit-valibot",
+        "arktype" => "alloykit-arktype",
+        "yup" => "alloykit-yup",
+        _ => "alloykit-zod",
+    };
+    emit_parser_core(ir, prefix, tag, false)
 }
 
 /// Emit a zero-eval `@alloykit/schema` `compileJson(schema)` parser function
@@ -206,6 +213,11 @@ fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: b
     };
 
     let root_fn = emit_node_fn(ir, &ectx, &mut st);
+    let yup_cast_fn = if vendor == "yup" {
+        Some(emit_yup_cast_fn(ir, &ectx, &mut st))
+    } else {
+        None
+    };
 
     let mut out = String::new();
     out.push_str("(() => {\n");
@@ -260,12 +272,7 @@ fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: b
         out.push_str(&format!(
             "return function(s){{let v;try{{v=JSON.parse(s)}}catch(e){{return{{ok:false,path:\"$\",message:e&&e.message?e.message:\"Invalid JSON\"}}}}const r={root_fn}(v);return r==={err_sym}?{{ok:false,path:_fmtPath({err_path}),message:{err_msg}}}:{{ok:true,value:r}}}};\n}})()"
         ));
-    } else if vendor == "alloykit-zod" || vendor == "alloykit-valibot" {
-        let std_vendor = if vendor == "alloykit-valibot" {
-            "valibot"
-        } else {
-            "zod"
-        };
+    } else if let Some(std_vendor) = vendor.strip_prefix("alloykit-") {
         out.push_str(
             "function _fmtPath(p){if(!p||!p.length)return \"$\";let s=\"$\";for(let i=0;i<p.length;i++){const k=p[i];s+=typeof k===\"number\"?\"[\"+k+\"]\":\".\"+k}return s}\n",
         );
@@ -277,6 +284,33 @@ fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: b
         ));
         out.push_str(&format!(
             "return{{\n  parse:_p,\n  safeParse:_sp,\n  is(v){{return {root_fn}(v)!=={err_sym}}},\n  \"~standard\":{{version:1,vendor:\"{std_vendor}\",validate(v){{const r={root_fn}(v);return r==={err_sym}?{{issues:[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}:{{value:r}}}}}}\n}};\n}})()"
+        ));
+    } else if vendor == "arktype" {
+        out.push_str(
+            "function _mkArkErr(m,p){const e=[{message:m,path:p||[]}];e.summary=m;e.count=1;e.throw=function(){throw new Error(m)};return e}\n",
+        );
+        out.push_str(&format!(
+            "function _ark(v){{const r={root_fn}(v);return r==={err_sym}?_mkArkErr({err_msg},{err_path}):r}}\n"
+        ));
+        out.push_str(&format!(
+            "_ark.assert=function(v){{const r={root_fn}(v);if(r==={err_sym})throw new Error({err_msg});return r}};\n"
+        ));
+        out.push_str(&format!(
+            "_ark.allows=function(v){{return {root_fn}(v)!=={err_sym}}};\n"
+        ));
+        out.push_str(&format!(
+            "_ark[\"~standard\"]={{version:1,vendor:\"arktype\",validate(v){{const r={root_fn}(v);return r==={err_sym}?{{issues:[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}:{{value:r}}}}}};\nreturn _ark;\n}})()"
+        ));
+    } else if vendor == "yup" {
+        let cast_fn = yup_cast_fn.as_deref().unwrap_or(root_fn.as_str());
+        out.push_str(&format!(
+            "function _mkYupErr(){{const e=new Error({err_msg});e.name=\"ValidationError\";e.errors=[{err_msg}];e.path=({err_path}&&{err_path}.length)?{err_path}.join(\".\"):\"\";return e}}\n"
+        ));
+        out.push_str(&format!(
+            "function _vs(v){{const r={root_fn}(v);if(r==={err_sym})throw _mkYupErr();return r}}\n"
+        ));
+        out.push_str(&format!(
+            "return{{\n  validateSync:_vs,\n  isValidSync(v){{return {root_fn}(v)!=={err_sym}}},\n  validate(v){{try{{return Promise.resolve(_vs(v))}}catch(e){{return Promise.reject(e)}}}},\n  isValid(v){{return Promise.resolve({root_fn}(v)!=={err_sym})}},\n  cast(v){{return {cast_fn}(v)}},\n  \"~standard\":{{version:1,vendor:\"yup\",validate(v){{const r={root_fn}(v);return r==={err_sym}?{{issues:[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}:{{value:r}}}}}}\n}};\n}})()"
         ));
     } else if vendor == "valibot" {
         out.push_str(
@@ -410,6 +444,7 @@ fn emit_object_body(
     mode: ObjectMode,
     catchall: Option<&SchemaIr>,
     skip_strict_check: bool,
+    preserve_descriptors: bool,
     ectx: &EmitCtx<'_>,
     st: &mut EmitState,
 ) -> String {
@@ -421,6 +456,72 @@ fn emit_object_body(
     let mut b = format!(
         "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");"
     );
+
+    if preserve_descriptors {
+        if effective_mode == ObjectMode::Strict && !skip_strict_check {
+            let allowed: Vec<String> = fields
+                .iter()
+                .map(|f| format!("k!=={}", js_str(&f.key)))
+                .collect();
+            if allowed.is_empty() {
+                b.push_str(&format!(
+                    "for(const k of Object.getOwnPropertyNames(v))return {fail_fn}(\"Unrecognized key\",[k]);"
+                ));
+            } else {
+                b.push_str(&format!(
+                    "for(const k of Object.getOwnPropertyNames(v))if({})return {fail_fn}(\"Unrecognized key\",[k]);",
+                    allowed.join("&&")
+                ));
+            }
+        }
+        b.push_str(
+            "const _o=Object.create(Object.getPrototypeOf(v));for(const _k of Reflect.ownKeys(v)){",
+        );
+        if effective_mode == ObjectMode::ArkDelete {
+            let allowed: Vec<String> = fields
+                .iter()
+                .map(|f| format!("_k!=={}", js_str(&f.key)))
+                .collect();
+            if allowed.is_empty() {
+                b.push_str("if(typeof _k===\"string\")continue;");
+            } else {
+                b.push_str(&format!(
+                    "if(typeof _k===\"string\"&&{})continue;",
+                    allowed.join("&&")
+                ));
+            }
+        }
+        b.push_str(
+            "const _d=Object.getOwnPropertyDescriptor(v,_k);if(_d)Object.defineProperty(_o,_k,_d)}",
+        );
+        for (fi, f) in fields.iter().enumerate() {
+            let f_fn = emit_node_fn(&f.schema, ectx, st);
+            let fv = format!("_f{fi}");
+            let read = prop_access("v", &f.key);
+            let key_js = js_str(&f.key);
+            let define_stmt = format!(
+                "{{const _d=Object.getOwnPropertyDescriptor(_o,{key_js});Object.defineProperty(_o,{key_js},{{value:{fv},enumerable:_d?_d.enumerable:true,writable:_d?_d.writable:true,configurable:_d?_d.configurable:true}})}}"
+            );
+            if matches!(
+                f.schema,
+                SchemaIr::Optional { .. } | SchemaIr::ExactOptional { .. }
+            ) {
+                b.push_str(&format!(
+                    "if(Object.prototype.hasOwnProperty.call(v,{key_js})){{const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}if({fv}!=={read}){define_stmt}}}"
+                ));
+            } else if matches!(f.schema, SchemaIr::Default { .. }) {
+                b.push_str(&format!(
+                    "const _h{fi}=Object.prototype.hasOwnProperty.call(v,{key_js});const {fv}={f_fn}(_h{fi}?{read}:undefined);if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}if(!_h{fi}||{fv}!=={read}){define_stmt}"
+                ));
+            } else {
+                b.push_str(&format!(
+                    "const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}if({fv}!=={read}){define_stmt}"
+                ));
+            }
+        }
+        b.push_str("return _o;");
+        return b;
+    }
 
     if effective_mode == ObjectMode::Strict && !skip_strict_check {
         let allowed: Vec<String> = fields
@@ -811,12 +912,14 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
             strict,
             mode,
             catchall,
+            preserve_descriptors,
         } => emit_object_body(
             fields,
             *strict,
             *mode,
             catchall.as_deref(),
             false,
+            *preserve_descriptors,
             ectx,
             st,
         ),
@@ -893,12 +996,14 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                         strict: ls,
                         mode: lm,
                         catchall: lca,
+                        ..
                     },
                     SchemaIr::Object {
                         fields: rf,
                         strict: rs,
                         mode: rm,
                         catchall: rca,
+                        ..
                     },
                 ) = (left.as_ref(), right.as_ref())
             {
@@ -929,13 +1034,13 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                         ));
                     }
                 }
-                let l_body = emit_object_body(lf, *ls, *lm, lca.as_deref(), true, ectx, st);
+                let l_body = emit_object_body(lf, *ls, *lm, lca.as_deref(), true, false, ectx, st);
                 let l_id = st.counter;
                 st.counter += 1;
                 let l_fn = format!("{}_n{l_id}", ectx.prefix);
                 st.decls.push_str(&format!("function {l_fn}(v){{{l_body}}}\n"));
 
-                let r_body = emit_object_body(rf, *rs, *rm, rca.as_deref(), true, ectx, st);
+                let r_body = emit_object_body(rf, *rs, *rm, rca.as_deref(), true, false, ectx, st);
                 let r_id = st.counter;
                 st.counter += 1;
                 let r_fn = format!("{}_n{r_id}", ectx.prefix);
@@ -982,6 +1087,41 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                 "const _tv={inner_fn}(v);if(_tv==={err_sym})return {err_sym};return {fvar}(_tv);"
             )
         }
+        SchemaIr::NotOneOf { inner, forbidden } => {
+            let inner_fn = emit_node_fn(inner, ectx, st);
+            let conds: Vec<String> = forbidden
+                .iter()
+                .map(|val| {
+                    format!(
+                        "_r==={}",
+                        serde_json::to_string(val).unwrap_or_else(|_| "null".to_string())
+                    )
+                })
+                .collect();
+            if conds.is_empty() {
+                format!("return {inner_fn}(v);")
+            } else {
+                format!(
+                    "const _r={inner_fn}(v);if(_r==={err_sym})return {err_sym};if({})return {fail_fn}(\"Forbidden value\");return _r;",
+                    conds.join("||")
+                )
+            }
+        }
+        SchemaIr::YupCoerce { target, inner } => {
+            let inner_fn = emit_node_fn(inner, ectx, st);
+            match target.as_str() {
+                "string" => format!(
+                    "if(v!==undefined&&v!==null&&typeof v!==\"string\"&&!Array.isArray(v)&&typeof v.toString===\"function\"){{const _s=v.toString();if(_s!==\"[object Object]\")v=_s}}return {inner_fn}(v);"
+                ),
+                "number" => format!(
+                    "if(typeof v===\"string\"){{const _t=v.trim();v=_t===\"\"?NaN:Number(_t)}}return {inner_fn}(v);"
+                ),
+                "boolean" => format!(
+                    "if(v===\"true\"||v===\"1\"||v===1)v=true;else if(v===\"false\"||v===\"0\"||v===0)v=false;return {inner_fn}(v);"
+                ),
+                _ => format!("return {inner_fn}(v);"),
+            }
+        }
         SchemaIr::Rec { .. } | SchemaIr::RecRef { .. } => {
             format!("return {fail_fn}(\"Unresolved recursive schema\");")
         }
@@ -989,5 +1129,141 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
     };
 
     st.decls.push_str(&format!("function {fn_name}(v){{{body}}}\n"));
+    fn_name
+}
+
+/// Emit a Yup `.cast(v)` coercion/default/transform function (does NOT throw validation errors).
+fn emit_yup_cast_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String {
+    let id = st.counter;
+    st.counter += 1;
+    let fn_name = format!("{}_c{id}", ectx.prefix);
+    let body = match ir {
+        SchemaIr::Default {
+            inner,
+            default_value,
+        } => {
+            let in_fn = emit_yup_cast_fn(inner, ectx, st);
+            let lit = serde_json::to_string(default_value).unwrap_or_else(|_| "undefined".to_string());
+            let def_expr = if default_value.is_object() || default_value.is_array() {
+                format!("JSON.parse({})", js_str(&lit))
+            } else {
+                lit
+            };
+            format!("if(v===undefined)return {def_expr};return {in_fn}(v);")
+        }
+        SchemaIr::Optional { inner } | SchemaIr::ExactOptional { inner } => {
+            let in_fn = emit_yup_cast_fn(inner, ectx, st);
+            format!("if(v===undefined)return undefined;return {in_fn}(v);")
+        }
+        SchemaIr::Nullable { inner } => {
+            let in_fn = emit_yup_cast_fn(inner, ectx, st);
+            format!("if(v===null)return null;return {in_fn}(v);")
+        }
+        SchemaIr::NotOneOf { inner, .. }
+        | SchemaIr::Readonly { inner }
+        | SchemaIr::NonOptional { inner } => {
+            let in_fn = emit_yup_cast_fn(inner, ectx, st);
+            format!("return {in_fn}(v);")
+        }
+        SchemaIr::YupCoerce { target, inner } => {
+            let in_fn = emit_yup_cast_fn(inner, ectx, st);
+            match target.as_str() {
+                "string" => format!(
+                    "if(v!==undefined&&v!==null&&typeof v!==\"string\"&&!Array.isArray(v)&&typeof v.toString===\"function\"){{const _s=v.toString();if(_s!==\"[object Object]\")v=_s}}return {in_fn}(v);"
+                ),
+                "number" => format!(
+                    "if(typeof v===\"string\"){{const _t=v.trim();v=_t===\"\"?NaN:Number(_t)}}return {in_fn}(v);"
+                ),
+                "boolean" => format!(
+                    "if(v===\"true\"||v===\"1\"||v===1)v=true;else if(v===\"false\"||v===\"0\"||v===0)v=false;return {in_fn}(v);"
+                ),
+                _ => format!("return {in_fn}(v);"),
+            }
+        }
+        SchemaIr::String {
+            steps,
+            trim,
+            to_lower,
+            to_upper,
+            ..
+        } => {
+            let mut b = String::from("if(typeof v!==\"string\")return v;");
+            if !steps.is_empty() {
+                for s in steps {
+                    match s {
+                        StringStep::Trim => b.push_str("v=v.trim();"),
+                        StringStep::TrimStart => b.push_str("v=v.trimStart();"),
+                        StringStep::TrimEnd => b.push_str("v=v.trimEnd();"),
+                        StringStep::ToLower => b.push_str("v=v.toLowerCase();"),
+                        StringStep::ToUpper => b.push_str("v=v.toUpperCase();"),
+                        _ => {}
+                    }
+                }
+            } else {
+                if *trim {
+                    b.push_str("v=v.trim();");
+                }
+                if *to_lower {
+                    b.push_str("v=v.toLowerCase();");
+                }
+                if *to_upper {
+                    b.push_str("v=v.toUpperCase();");
+                }
+            }
+            b.push_str("return v;");
+            b
+        }
+        SchemaIr::Array { element, .. } => {
+            let el_fn = emit_yup_cast_fn(element, ectx, st);
+            format!(
+                "if(!Array.isArray(v))return v;const o=new Array(v.length);for(let i=0;i<v.length;i++)o[i]={el_fn}(v[i]);return o;"
+            )
+        }
+        SchemaIr::Object {
+            fields,
+            strict,
+            mode,
+            ..
+        } => {
+            let mut b = String::from(
+                "if(typeof v!==\"object\"||v===null||Array.isArray(v))return v;const _o={};",
+            );
+            for f in fields {
+                let f_fn = emit_yup_cast_fn(&f.schema, ectx, st);
+                let read = prop_access("v", &f.key);
+                let key_js = js_str(&f.key);
+                let set_expr = prop_access("_o", &f.key);
+                if matches!(
+                    f.schema,
+                    SchemaIr::Optional { .. } | SchemaIr::ExactOptional { .. }
+                ) {
+                    b.push_str(&format!(
+                        "if(Object.prototype.hasOwnProperty.call(v,{key_js})){{{set_expr}={f_fn}({read})}}"
+                    ));
+                } else {
+                    b.push_str(&format!("{set_expr}={f_fn}({read});"));
+                }
+            }
+            if !*strict && *mode == ObjectMode::Passthrough {
+                let known: Vec<String> = fields
+                    .iter()
+                    .map(|f| format!("k!=={}", js_str(&f.key)))
+                    .collect();
+                let guard = if known.is_empty() {
+                    "k!==\"__proto__\"".to_string()
+                } else {
+                    format!("k!==\"__proto__\"&&{}", known.join("&&"))
+                };
+                b.push_str(&format!(
+                    "for(const k of Object.keys(v))if({guard})_o[k]=v[k];"
+                ));
+            }
+            b.push_str("return _o;");
+            b
+        }
+        _ => "return v;".to_string(),
+    };
+    st.decls
+        .push_str(&format!("function {fn_name}(v){{{body}}}\n"));
     fn_name
 }

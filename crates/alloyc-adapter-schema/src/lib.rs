@@ -1,11 +1,12 @@
 pub mod closed_fn;
 pub mod codegen;
 pub mod ir;
+mod static_valibot;
 mod static_zod;
 
 use crate::codegen::{
-    emit_alloykit_compiled_parser, emit_json_parser, emit_json_schema_expr, emit_stringify,
-    emit_valibot_parser, emit_zod_parser,
+    emit_alloykit_compiled_parser, emit_arktype_parser, emit_json_parser, emit_json_schema_expr,
+    emit_stringify, emit_valibot_parser, emit_yup_parser, emit_zod_parser,
 };
 use crate::ir::SchemaIr;
 use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter, Diagnostic};
@@ -811,6 +812,470 @@ function __ak_inspect_valibot(s, seen, ctx, skipFallback) {
   }
 }
 
+function __ak_is_arktype_obj(s) {
+  if (!s || (typeof s !== "function" && typeof s !== "object")) return false;
+  const node = (s.internal && typeof s.internal === "object" && typeof s.internal.kind === "string") ? s.internal : s;
+  if (!node || typeof node.kind !== "string" || !node.inner || typeof node.inner !== "object") return false;
+  if (node[" arkKind"] === "root" || s[" arkKind"] === "root") return true;
+  return typeof s === "function" && typeof s.allows === "function" && typeof s.assert === "function";
+}
+
+function __ak_unwrap_ark_node(s) {
+  if (!s || (typeof s !== "function" && typeof s !== "object")) return null;
+  if (s.internal && typeof s.internal === "object" && typeof s.internal.kind === "string" && s.internal.inner) return s.internal;
+  if (typeof s.kind === "string" && s.inner && typeof s.inner === "object") return s;
+  return null;
+}
+
+function __ak_inspect_arktype(s, seen, ctx) {
+  const setReason = (r) => { if (ctx && !ctx.reason) ctx.reason = r; };
+  const node = __ak_unwrap_ark_node(s);
+  if (!node) { setReason("arktype_node"); return null; }
+  if (seen.has(node)) { setReason("arktype_recursive"); return null; }
+  seen.add(node);
+  try {
+    const inner = node.inner;
+    switch (node.kind) {
+      case "domain": {
+        const d = inner.domain;
+        if (d === "string") return { kind: "string", coerce: false, steps: [] };
+        if (d === "number") return { kind: "number", coerce: false, int: false, finite: true, min: null, min_exclusive: false, max: null, max_exclusive: false, multiple_of: null };
+        if (d === "boolean") return { kind: "boolean", coerce: false };
+        if (d === "null") return { kind: "null" };
+        if (d === "undefined") return { kind: "undefined" };
+        if (d === "object") return { kind: "object", fields: [], strict: false, mode: "passthrough", catchall: null, preserve_descriptors: true };
+        setReason("ark_domain_" + String(d));
+        return null;
+      }
+      case "unit": {
+        const u = inner.unit;
+        if (u === undefined) return { kind: "undefined" };
+        if (u === null || typeof u === "string" || typeof u === "number" || typeof u === "boolean") {
+          return { kind: "literal", value: u };
+        }
+        setReason("ark_unit");
+        return null;
+      }
+      case "proto": {
+        if (inner.proto === Array) return { kind: "array", element: { kind: "any" }, min: null, max: null, exact_len: null };
+        if (inner.proto === Date) return { kind: "date", coerce: false, min_ms: null, max_ms: null };
+        setReason("ark_proto");
+        return null;
+      }
+      case "union": {
+        const branches = inner.branches;
+        if (!Array.isArray(branches) || !branches.length) { setReason("ark_union"); return null; }
+        const opts = [];
+        for (const b of branches) {
+          const sub = __ak_inspect_arktype(b, seen, ctx);
+          if (!sub) return null;
+          opts.push(sub);
+        }
+        // Auto-detect discriminator if all branches are objects with a common unique string literal key
+        let disc = null;
+        if (opts.length >= 2 && opts.every(o => o.kind === "object" && Array.isArray(o.fields))) {
+          const firstLitKeys = opts[0].fields
+            .filter(f => f.schema && f.schema.kind === "literal" && typeof f.schema.value === "string")
+            .map(f => f.key);
+          for (const k of firstLitKeys) {
+            const vals = new Set();
+            let allMatch = true;
+            for (const o of opts) {
+              const f = o.fields.find(ff => ff.key === k);
+              if (!f || !f.schema || f.schema.kind !== "literal" || typeof f.schema.value !== "string" || vals.has(f.schema.value)) {
+                allMatch = false;
+                break;
+              }
+              vals.add(f.schema.value);
+            }
+            if (allMatch) { disc = k; break; }
+          }
+        }
+        return { kind: "union", options: opts, discriminator: disc };
+      }
+      case "morph": {
+        const inNode = node.in || inner.in;
+        let cur = __ak_inspect_arktype(inNode, seen, ctx);
+        if (!cur) { setReason("ark_morph_in"); return null; }
+        const morphs = Array.isArray(inner.morphs) ? inner.morphs : [];
+        for (const m of morphs) {
+          if (__ak_unwrap_ark_node(m)) {
+            const nextIr = __ak_inspect_arktype(m, seen, ctx);
+            if (!nextIr) return null;
+            if (!(nextIr.kind === cur.kind && cur.kind === "string" && (!nextIr.steps || nextIr.steps.length === 0))) {
+              cur = { kind: "pipe", input: cur, output: nextIr };
+            }
+            continue;
+          }
+          if (typeof m === "function") {
+            const src = Function.prototype.toString.call(m).replace(/\s+/g, " ").trim();
+            if (/^\(?\s*([A-Za-z_$][\w$]*)\s*\)?\s*=>\s*\1\.trim\(\)$/.test(src) && cur.kind === "string") {
+              cur.steps.push({ op: "trim" });
+            } else if (/^\(?\s*([A-Za-z_$][\w$]*)\s*\)?\s*=>\s*\1\.toLowerCase\(\)$/.test(src) && cur.kind === "string") {
+              cur.steps.push({ op: "to_lower" });
+            } else if (/^\(?\s*([A-Za-z_$][\w$]*)\s*\)?\s*=>\s*\1\.toUpperCase\(\)$/.test(src) && cur.kind === "string") {
+              cur.steps.push({ op: "to_upper" });
+            } else {
+              setReason("ark_custom_morph");
+              return null;
+            }
+          } else {
+            setReason("ark_morph");
+            return null;
+          }
+        }
+        return cur;
+      }
+      case "intersection": {
+        const knownKeys = new Set(["domain", "proto", "min", "max", "minLength", "maxLength", "exactLength", "divisor", "pattern", "structure"]);
+        for (const k of Object.keys(inner)) {
+          if (!knownKeys.has(k)) { setReason("ark_inter_" + k); return null; }
+        }
+        const dom = inner.domain && inner.domain.inner ? inner.domain.inner.domain : inner.domain;
+        const proto = inner.proto && inner.proto.inner ? inner.proto.inner.proto : inner.proto;
+        if (dom === "string") {
+          const steps = [];
+          if (inner.minLength) {
+            const r = inner.minLength.inner ? inner.minLength.inner : inner.minLength;
+            const n = r.exclusive ? r.rule + 1 : r.rule;
+            steps.push({ op: "min", n });
+          }
+          if (inner.maxLength) {
+            const r = inner.maxLength.inner ? inner.maxLength.inner : inner.maxLength;
+            const n = r.exclusive ? r.rule - 1 : r.rule;
+            steps.push({ op: "max", n });
+          }
+          if (inner.exactLength) {
+            const r = inner.exactLength.inner ? inner.exactLength.inner : inner.exactLength;
+            steps.push({ op: "length", n: r.rule });
+          }
+          if (inner.pattern) {
+            const pats = Array.isArray(inner.pattern) ? inner.pattern : [inner.pattern];
+            for (const p of pats) {
+              const pr = p.inner ? p.inner : p;
+              const rule = pr.rule;
+              if (typeof rule === "string") {
+                steps.push({ op: "regex", pattern: rule, flags: pr.flags || "" });
+              } else if (rule instanceof RegExp) {
+                steps.push({ op: "regex", pattern: rule.source, flags: rule.flags || "" });
+              } else {
+                setReason("ark_pattern");
+                return null;
+              }
+            }
+          }
+          return { kind: "string", coerce: false, steps };
+        }
+        if (dom === "number") {
+          let int = false, min = null, min_exclusive = false, max = null, max_exclusive = false, multiple_of = null;
+          if (inner.divisor) {
+            const d = (inner.divisor.inner ? inner.divisor.inner : inner.divisor).rule;
+            if (d === 1) int = true;
+            else if (typeof d === "number" && d > 0) multiple_of = d;
+            else { setReason("ark_divisor"); return null; }
+          }
+          if (inner.min) {
+            const r = inner.min.inner ? inner.min.inner : inner.min;
+            min = r.rule;
+            min_exclusive = !!r.exclusive;
+          }
+          if (inner.max) {
+            const r = inner.max.inner ? inner.max.inner : inner.max;
+            max = r.rule;
+            max_exclusive = !!r.exclusive;
+          }
+          return { kind: "number", coerce: false, int, finite: true, min, min_exclusive, max, max_exclusive, multiple_of };
+        }
+        if (proto === Array) {
+          let min = null, max = null, exact_len = null;
+          if (inner.minLength) {
+            const r = inner.minLength.inner ? inner.minLength.inner : inner.minLength;
+            min = r.exclusive ? r.rule + 1 : r.rule;
+          }
+          if (inner.maxLength) {
+            const r = inner.maxLength.inner ? inner.maxLength.inner : inner.maxLength;
+            max = r.exclusive ? r.rule - 1 : r.rule;
+          }
+          if (inner.exactLength) {
+            const r = inner.exactLength.inner ? inner.exactLength.inner : inner.exactLength;
+            exact_len = r.rule;
+          }
+          const st = inner.structure && inner.structure.inner ? inner.structure.inner : inner.structure;
+          if (!st || !st.sequence) {
+            return { kind: "array", element: { kind: "any" }, min, max, exact_len };
+          }
+          const seq = st.sequence.inner ? st.sequence.inner : st.sequence;
+          if (seq.prefix && seq.prefix.length > 0 && !seq.optional) {
+            const items = [];
+            for (const p of seq.prefix) {
+              const sub = __ak_inspect_arktype(p, seen, ctx);
+              if (!sub) return null;
+              items.push(sub);
+            }
+            let rest = null;
+            if (seq.variadic) {
+              rest = __ak_inspect_arktype(seq.variadic, seen, ctx);
+              if (!rest) return null;
+            }
+            return { kind: "tuple", items, rest };
+          }
+          if (seq.variadic && !seq.prefix && !seq.optional) {
+            const el = __ak_inspect_arktype(seq.variadic, seen, ctx);
+            if (!el) return null;
+            return { kind: "array", element: el, min, max, exact_len };
+          }
+          setReason("ark_sequence");
+          return null;
+        }
+        if (dom === "object" && inner.structure) {
+          const st = inner.structure.inner ? inner.structure.inner : inner.structure;
+          if (st.index && st.index.length > 0) { setReason("ark_index"); return null; }
+          const undeclared = st.undeclared;
+          let mode = "passthrough";
+          let strict = false;
+          if (undeclared === "reject") { mode = "strict"; strict = true; }
+          else if (undeclared === "delete") { mode = "ark_delete"; }
+          else if (undeclared && undeclared !== "ignore") { setReason("ark_undeclared"); return null; }
+          const fields = [];
+          for (const req of (st.required || [])) {
+            const ri = req.inner ? req.inner : req;
+            if (typeof ri.key !== "string") { setReason("ark_sym_key"); return null; }
+            const sub = __ak_inspect_arktype(ri.value, seen, ctx);
+            if (!sub) return null;
+            fields.push({ key: ri.key, schema: sub });
+          }
+          for (const opt of (st.optional || [])) {
+            const oi = opt.inner ? opt.inner : opt;
+            if (typeof oi.key !== "string") { setReason("ark_sym_key"); return null; }
+            const sub = __ak_inspect_arktype(oi.value, seen, ctx);
+            if (!sub) return null;
+            if (Object.prototype.hasOwnProperty.call(oi, "default")) {
+              let defVal;
+              if (typeof oi.default === "function") {
+                const ex = __ak_extract_static_const(oi.default);
+                if (!ex.ok) { setReason(ex.reason); return null; }
+                defVal = ex.value;
+              } else if (__ak_is_json_const(oi.default)) {
+                defVal = oi.default;
+              } else {
+                setReason("ark_default");
+                return null;
+              }
+              fields.push({ key: oi.key, schema: { kind: "default", inner: sub, default_value: defVal } });
+            } else {
+              fields.push({ key: oi.key, schema: { kind: "exact_optional", inner: sub } });
+            }
+          }
+          return { kind: "object", fields, strict, mode, catchall: null, preserve_descriptors: true };
+        }
+        setReason("ark_inter_unsupported");
+        return null;
+      }
+      default:
+        setReason("ark_" + node.kind);
+        return null;
+    }
+  } finally {
+    seen.delete(node);
+  }
+}
+
+function __ak_is_yup_obj(s) {
+  return !!(s && typeof s === "object" && s.__isYupSchema__ === true && typeof s.type === "string");
+}
+
+function __ak_yup_norm_fn(fn) {
+  if (typeof fn !== "function") return "";
+  return Function.prototype.toString.call(fn).replace(/\s+/g, " ").trim();
+}
+
+function __ak_inspect_yup(s, ctx, parentStrict) {
+  const setReason = (r) => { if (ctx && !ctx.reason) ctx.reason = r; };
+  if (!__ak_is_yup_obj(s)) return null;
+  if (Array.isArray(s.conditions) && s.conditions.length > 0) { setReason("yup_when"); return null; }
+  if (Array.isArray(s.deps) && s.deps.length > 0) { setReason("yup_deps"); return null; }
+  const spec = s.spec || {};
+  const isStrict = !!(spec.strict || parentStrict);
+  const isOptional = spec.optional !== false;
+  const isNullable = !!spec.nullable;
+  const hasDefault = Object.prototype.hasOwnProperty.call(spec, "default") && spec.default !== undefined;
+  let defaultVal = undefined;
+  if (hasDefault) {
+    if (typeof spec.default === "function") {
+      const ex = __ak_extract_static_const(spec.default);
+      if (!ex.ok) { setReason(ex.reason); return null; }
+      defaultVal = ex.value;
+    } else if (__ak_is_json_const(spec.default)) {
+      defaultVal = spec.default;
+    } else {
+      setReason("yup_default");
+      return null;
+    }
+  }
+
+  let ir = null;
+  if (s.type === "string") {
+    const steps = [];
+    // Transforms (skip first default coerce transform; recognize trim / lowercase / uppercase)
+    const transforms = Array.isArray(s.transforms) ? s.transforms : [];
+    for (let i = 0; i < transforms.length; i++) {
+      const src = __ak_yup_norm_fn(transforms[i]);
+      if (i === 0 && src.includes("spec.coerce")) continue;
+      if (src.includes(".trim()")) steps.push({ op: "trim" });
+      else if (src.includes(".toLowerCase()")) steps.push({ op: "to_lower" });
+      else if (src.includes(".toUpperCase()")) steps.push({ op: "to_upper" });
+      else { setReason("yup_custom_transform"); return null; }
+    }
+    for (const t of (s.tests || [])) {
+      const opt = t && t.OPTIONS;
+      if (!opt) { setReason("yup_test"); return null; }
+      const nm = opt.name;
+      const params = opt.params || {};
+      if (nm === "required") {
+        steps.push({ op: "min", n: 1 });
+      } else if (nm === "min" && typeof params.min === "number") {
+        steps.push({ op: "min", n: params.min });
+      } else if (nm === "max" && typeof params.max === "number") {
+        steps.push({ op: "max", n: params.max });
+      } else if (nm === "length" && typeof params.length === "number") {
+        steps.push({ op: "length", n: params.length });
+      } else if (nm === "email") {
+        steps.push({ op: "email" });
+      } else if (nm === "url") {
+        steps.push({ op: "url" });
+      } else if (nm === "uuid") {
+        steps.push({ op: "uuid" });
+      } else if (nm === "matches" && params.regex instanceof RegExp) {
+        steps.push({ op: "regex", pattern: params.regex.source, flags: params.regex.flags || "" });
+      } else if (nm === "trim") {
+        if (isStrict) steps.push({ op: "regex", pattern: "^(?:|\\S|\\S[\\s\\S]*\\S)$", flags: "" });
+      } else if (nm === "string_case" || nm === "lowercase" || nm === "uppercase") {
+        if (isStrict) {
+          const tsrc = __ak_yup_norm_fn(opt.test);
+          if (tsrc.includes(".toLowerCase()")) steps.push({ op: "regex", pattern: "^[^A-Z]*$", flags: "" });
+          else if (tsrc.includes(".toUpperCase()")) steps.push({ op: "regex", pattern: "^[^a-z]*$", flags: "" });
+          else { setReason("yup_" + nm + "_test"); return null; }
+        }
+      } else {
+        setReason("yup_test_" + String(nm));
+        return null;
+      }
+    }
+    ir = { kind: "string", coerce: false, steps };
+  } else if (s.type === "number") {
+    const transforms = Array.isArray(s.transforms) ? s.transforms : [];
+    for (let i = 0; i < transforms.length; i++) {
+      const src = __ak_yup_norm_fn(transforms[i]);
+      if (i === 0 && (src.includes("spec.coerce") || src.includes("parseFloat") || src.includes("Number("))) continue;
+      setReason("yup_num_transform");
+      return null;
+    }
+    let int = false, min = null, min_exclusive = false, max = null, max_exclusive = false;
+    for (const t of (s.tests || [])) {
+      const opt = t && t.OPTIONS;
+      if (!opt) { setReason("yup_test"); return null; }
+      const nm = opt.name;
+      const params = opt.params || {};
+      if (nm === "integer") int = true;
+      else if (nm === "min" && typeof params.min === "number") { min = params.min; min_exclusive = false; }
+      else if (nm === "more" && typeof params.more === "number") { min = params.more; min_exclusive = true; }
+      else if (nm === "max" && typeof params.max === "number") { max = params.max; max_exclusive = false; }
+      else if (nm === "less" && typeof params.less === "number") { max = params.less; max_exclusive = true; }
+      else if (nm === "required") { /* handled by optional: false */ }
+      else { setReason("yup_num_test_" + String(nm)); return null; }
+    }
+    ir = { kind: "number", coerce: false, int, finite: true, min, min_exclusive, max, max_exclusive, multiple_of: null };
+  } else if (s.type === "boolean") {
+    const transforms = Array.isArray(s.transforms) ? s.transforms : [];
+    for (let i = 0; i < transforms.length; i++) {
+      const src = __ak_yup_norm_fn(transforms[i]);
+      if (i === 0 && (src.includes("spec.coerce") || src.includes("isType"))) continue;
+      setReason("yup_bool_transform");
+      return null;
+    }
+    for (const t of (s.tests || [])) {
+      const nm = t && t.OPTIONS && t.OPTIONS.name;
+      if (nm !== "required") { setReason("yup_bool_test_" + String(nm)); return null; }
+    }
+    ir = { kind: "boolean", coerce: false };
+  } else if (s.type === "array") {
+    if (!s.innerType) { setReason("yup_array_untyped"); return null; }
+    const el = __ak_inspect_yup(s.innerType, ctx, isStrict);
+    if (!el) return null;
+    let min = null, max = null, exact_len = null;
+    for (const t of (s.tests || [])) {
+      const opt = t && t.OPTIONS;
+      if (!opt) { setReason("yup_arr_test"); return null; }
+      const nm = opt.name;
+      const params = opt.params || {};
+      if (nm === "min" && typeof params.min === "number") min = params.min;
+      else if (nm === "max" && typeof params.max === "number") max = params.max;
+      else if (nm === "length" && typeof params.length === "number") exact_len = params.length;
+      else if (nm === "required") {}
+      else { setReason("yup_arr_test_" + String(nm)); return null; }
+    }
+    ir = { kind: "array", element: el, min, max, exact_len };
+  } else if (s.type === "object") {
+    const fields = [];
+    const rawFields = s.fields || {};
+    for (const k of Object.keys(rawFields)) {
+      const fIr = __ak_inspect_yup(rawFields[k], ctx, isStrict);
+      if (!fIr) return null;
+      fields.push({ key: k, schema: fIr });
+    }
+    let hasNoUnknown = !!spec.noUnknown;
+    for (const t of (s.tests || [])) {
+      const nm = t && t.OPTIONS && t.OPTIONS.name;
+      if (nm === "noUnknown") hasNoUnknown = true;
+      else if (nm === "required") {}
+      else { setReason("yup_obj_test_" + String(nm)); return null; }
+    }
+    // In Yup: strict + noUnknown rejects unknown keys; non-strict + noUnknown strips unknown keys; otherwise passthrough!
+    const mode = hasNoUnknown ? (isStrict ? "strict" : "strip") : "passthrough";
+    ir = { kind: "object", fields, strict: mode === "strict", mode, catchall: null, preserve_descriptors: false };
+  } else {
+    setReason("yup_type_" + s.type);
+    return null;
+  }
+
+  // Apply oneOf (_whitelist) & notOneOf (_blacklist)
+  const wl = s._whitelist && s._whitelist.size > 0 ? Array.from(s._whitelist) : null;
+  if (wl) {
+    if (wl.every(v => typeof v === "string") && s.type === "string") {
+      ir = { kind: "pipe", input: ir, output: { kind: "enum", values: wl } };
+    } else if (wl.every(v => v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean")) {
+      ir = { kind: "pipe", input: ir, output: { kind: "union", options: wl.map(v => ({ kind: "literal", value: v })), discriminator: null } };
+    } else {
+      setReason("yup_whitelist");
+      return null;
+    }
+  }
+  const bl = s._blacklist && s._blacklist.size > 0 ? Array.from(s._blacklist) : null;
+  if (bl) {
+    if (!bl.every(v => v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean")) {
+      setReason("yup_blacklist");
+      return null;
+    }
+    ir = { kind: "not_one_of", inner: ir, forbidden: bl };
+  }
+
+  // Wrap non-strict Yup coercion for primitives BEFORE optional/nullable/default
+  if (!isStrict && spec.coerce !== false && (s.type === "string" || s.type === "number" || s.type === "boolean")) {
+    ir = { kind: "yup_coerce", target: s.type, inner: ir };
+  }
+
+  // Wrap nullable, then optional / default (Yup: undefined -> default or allowed if optional; null -> allowed if nullable)
+  if (isNullable) {
+    ir = { kind: "nullable", inner: ir };
+  }
+  if (hasDefault) {
+    ir = { kind: "default", inner: ir, default_value: defaultVal };
+  } else if (isOptional) {
+    ir = { kind: "optional", inner: ir };
+  }
+  return ir;
+}
+
 function __ak_inspect_any(s) {
   if (__ak_is_zod_obj(s)) {
     const ctx = { reason: null };
@@ -823,6 +1288,18 @@ function __ak_inspect_any(s) {
     const v = __ak_inspect_valibot(s, new Map(), ctx, false);
     if (v) return { vendor: "valibot", ir: v };
     return { vendor: "valibot", fallback: ctx.reason || "unsupported" };
+  }
+  if (__ak_is_arktype_obj(s)) {
+    const ctx = { reason: null };
+    const a = __ak_inspect_arktype(s, new Set(), ctx);
+    if (a) return { vendor: "arktype", ir: a };
+    return { vendor: "arktype", fallback: ctx.reason || "unsupported" };
+  }
+  if (__ak_is_yup_obj(s)) {
+    const ctx = { reason: null };
+    const y = __ak_inspect_yup(s, ctx, false);
+    if (y) return { vendor: "yup", ir: y };
+    return { vendor: "yup", fallback: ctx.reason || "unsupported" };
   }
   return null;
 }
@@ -878,6 +1355,15 @@ struct JsonSchemaSite {
     refs: Vec<String>,
 }
 
+struct ValibotCallSite {
+    call_start: usize,
+    call_end: usize,
+    schema_var: String,
+    method: &'static str,
+    arg_start: usize,
+    arg_end: usize,
+}
+
 impl BundleAdapter for SchemaAdapter {
     fn name(&self) -> &'static str {
         "schema"
@@ -896,6 +1382,11 @@ impl BundleAdapter for SchemaAdapter {
             || ctx.source.contains("addValidatedData")
             || ctx.source.contains("~run")
             || ctx.source.contains("~standard")
+            || ctx.source.contains("arkKind")
+            || ctx.source.contains("ArkErrors")
+            || ctx.source.contains("__isYupSchema__")
+            || ctx.source.contains(".validateSync(")
+            || ctx.source.contains(".isValidSync(")
             || ctx.source.contains("zValidator")
             || ctx.source.contains("sValidator")
             || ctx.source.contains("vValidator"))
@@ -956,7 +1447,10 @@ impl BundleAdapter for SchemaAdapter {
                     }
                 }
             } else {
-                // Without provenance: ONLY recognize exact Zod compile/namespace markers (R10-10a: never arbitrary userObj.compile!)
+                // Without provenance: recognize Valibot ~run callers & exact Zod compile/namespace markers (R10-10a: never arbitrary userObj.compile!)
+                if s_text.contains("~run") && s_text.contains(".issues") {
+                    collect_top_level_decl_names(stmt, &mut valibot_call_fns);
+                }
                 if s_text.contains("new Function")
                     && (s_text.contains("_zod") || s_text.contains("ZodError") || s_text.contains("safeParse"))
                 {
@@ -1029,9 +1523,16 @@ impl BundleAdapter for SchemaAdapter {
             ctx.provenance,
         );
         zod_namespaces.extend(static_env.namespaces.iter().cloned());
+        let static_valibot_env =
+            static_valibot::StaticValibotEnv::detect(ctx.program, ctx.source, ctx.provenance);
+        let has_arktype = ctx.source.contains("arkKind")
+            || ctx.source.contains("ArkErrors")
+            || ctx.source.contains("arktype");
 
         // 2. Scan AST for:
         //    - schemaVar.safeParse/parse/safeParseAsync/parseAsync(...), schemaVar["~standard"]
+        //    - ArkType: T(x), T.assert(x), T.allows(x)
+        //    - Yup: S.validateSync(x), S.isValidSync(x), S.validate(x), S.isValid(x), S.cast(x)
         //    - zValidator("json", schemaVar) or zValidator("json", <inline schema expr>)
         //    - z.compile(schemaVar | <inline expr>, opts?) / compile / compileJson / compileStringify
         //    - z.toJSONSchema(S, opts?) / S["~standard"].jsonSchema.input/output(opts)
@@ -1045,10 +1546,12 @@ impl BundleAdapter for SchemaAdapter {
             alloykit_compile_json_fns: &alloykit_compile_json_fns,
             alloykit_compile_stringify_fns: &alloykit_compile_stringify_fns,
             zod_namespaces: &zod_namespaces,
+            has_arktype,
             candidates: FxHashSet::default(),
             inline_exprs: Vec::new(),
             compile_sites: Vec::new(),
             json_schema_sites: Vec::new(),
+            valibot_call_sites: Vec::new(),
         };
         scanner.visit_program(ctx.program);
 
@@ -1100,11 +1603,11 @@ impl BundleAdapter for SchemaAdapter {
         root_vars.sort();
         root_vars.dedup();
 
-        // 3a. Pure-Rust static Zod AST fast-path: resolve straightforward `z.object(...)` /
-        //     `z.string().email()` / etc. schemas directly from the Oxc AST with ZERO QuickJS startup!
+        // 3a. Pure-Rust static Zod & Valibot AST fast-paths: resolve straightforward schemas
+        //     directly from the Oxc AST with ZERO QuickJS startup!
         //     Only unresolved targets fall back to the QuickJS sandbox.
         let mut inspected_map: FxHashMap<String, InspectedSchema> = FxHashMap::default();
-        if !static_env.is_empty() {
+        if !static_env.is_empty() || !static_valibot_env.is_empty() {
             // Collect initializer AST expressions by var name
             let mut decl_exprs: FxHashMap<&str, &Expression<'_>> = FxHashMap::default();
             for stmt in &ctx.program.body {
@@ -1118,81 +1621,177 @@ impl BundleAdapter for SchemaAdapter {
                 }
             }
 
-            // Fixpoint extract root_vars (handles `const A = z.string(); const B = z.object({ a: A })`)
-            let mut resolved_ir: FxHashMap<String, SchemaIr> = FxHashMap::default();
-            for _ in 0..8 {
-                let prev = resolved_ir.len();
-                for v in &root_vars {
-                    if resolved_ir.contains_key(v) {
-                        continue;
-                    }
-                    if let Some(&init_expr) = decl_exprs.get(v.as_str()) {
-                        if let Some(ir) = static_zod::try_extract_zod_expr_for_binding(
-                            Some(v.as_str()),
-                            init_expr,
-                            &static_env,
-                            &resolved_ir,
-                        ) {
-                            resolved_ir.insert(v.clone(), ir);
+            if !static_env.is_empty() {
+                // Fixpoint extract root_vars (handles `const A = z.string(); const B = z.object({ a: A })`)
+                let mut resolved_ir: FxHashMap<String, SchemaIr> = FxHashMap::default();
+                for _ in 0..8 {
+                    let prev = resolved_ir.len();
+                    for v in &root_vars {
+                        if resolved_ir.contains_key(v) {
+                            continue;
                         }
-                    }
-                }
-                if resolved_ir.len() == prev {
-                    break;
-                }
-            }
-            for (v, ir) in &resolved_ir {
-                inspected_map.insert(
-                    v.clone(),
-                    InspectedSchema {
-                        vendor: "zod".to_string(),
-                        ir: ir.clone(),
-                    },
-                );
-            }
-
-            // Extract inline / compile-arg expressions in-place during a single AST walk
-            let mut span_to_tmp: FxHashMap<(usize, usize), String> = FxHashMap::default();
-            for (i, &(s, e, _)) in scanner.inline_exprs.iter().enumerate() {
-                span_to_tmp.insert((s, e), format!("__ak_inl_{i}"));
-            }
-            for (i, site) in scanner.compile_sites.iter().enumerate() {
-                span_to_tmp.insert((site.arg_start, site.arg_end), format!("__ak_cmp_{i}"));
-            }
-            if !span_to_tmp.is_empty() {
-                struct InlineStaticExtractor<'b> {
-                    span_to_tmp: &'b FxHashMap<(usize, usize), String>,
-                    env: &'b static_zod::StaticZodEnv,
-                    resolved: &'b FxHashMap<String, SchemaIr>,
-                    out: &'b mut FxHashMap<String, InspectedSchema>,
-                }
-                impl<'a> Visit<'a> for InlineStaticExtractor<'_> {
-                    fn visit_expression(&mut self, expr: &Expression<'a>) {
-                        let sp = expr.span();
-                        if let Some(tmp) = self.span_to_tmp.get(&(sp.start as usize, sp.end as usize))
-                        {
-                            if let Some(ir) =
-                                static_zod::try_extract_zod_expr(expr, self.env, self.resolved)
-                            {
-                                self.out.insert(
-                                    tmp.clone(),
-                                    InspectedSchema {
-                                        vendor: "zod".to_string(),
-                                        ir,
-                                    },
-                                );
+                        if let Some(&init_expr) = decl_exprs.get(v.as_str()) {
+                            if let Some(ir) = static_zod::try_extract_zod_expr_for_binding(
+                                Some(v.as_str()),
+                                init_expr,
+                                &static_env,
+                                &resolved_ir,
+                            ) {
+                                resolved_ir.insert(v.clone(), ir);
                             }
                         }
-                        walk::walk_expression(self, expr);
+                    }
+                    if resolved_ir.len() == prev {
+                        break;
                     }
                 }
-                let mut ext = InlineStaticExtractor {
-                    span_to_tmp: &span_to_tmp,
-                    env: &static_env,
-                    resolved: &resolved_ir,
-                    out: &mut inspected_map,
-                };
-                ext.visit_program(ctx.program);
+                for (v, ir) in &resolved_ir {
+                    inspected_map.insert(
+                        v.clone(),
+                        InspectedSchema {
+                            vendor: "zod".to_string(),
+                            ir: ir.clone(),
+                        },
+                    );
+                }
+
+                // Extract inline / compile-arg expressions in-place during a single AST walk
+                let mut span_to_tmp: FxHashMap<(usize, usize), String> = FxHashMap::default();
+                for (i, &(s, e, _)) in scanner.inline_exprs.iter().enumerate() {
+                    span_to_tmp.insert((s, e), format!("__ak_inl_{i}"));
+                }
+                for (i, site) in scanner.compile_sites.iter().enumerate() {
+                    span_to_tmp.insert((site.arg_start, site.arg_end), format!("__ak_cmp_{i}"));
+                }
+                if !span_to_tmp.is_empty() {
+                    struct InlineStaticExtractor<'b> {
+                        span_to_tmp: &'b FxHashMap<(usize, usize), String>,
+                        env: &'b static_zod::StaticZodEnv,
+                        resolved: &'b FxHashMap<String, SchemaIr>,
+                        out: &'b mut FxHashMap<String, InspectedSchema>,
+                    }
+                    impl<'a> Visit<'a> for InlineStaticExtractor<'_> {
+                        fn visit_expression(&mut self, expr: &Expression<'a>) {
+                            let sp = expr.span();
+                            if let Some(tmp) =
+                                self.span_to_tmp.get(&(sp.start as usize, sp.end as usize))
+                            {
+                                if let Some(ir) =
+                                    static_zod::try_extract_zod_expr(expr, self.env, self.resolved)
+                                {
+                                    self.out.insert(
+                                        tmp.clone(),
+                                        InspectedSchema {
+                                            vendor: "zod".to_string(),
+                                            ir,
+                                        },
+                                    );
+                                }
+                            }
+                            walk::walk_expression(self, expr);
+                        }
+                    }
+                    let mut ext = InlineStaticExtractor {
+                        span_to_tmp: &span_to_tmp,
+                        env: &static_env,
+                        resolved: &resolved_ir,
+                        out: &mut inspected_map,
+                    };
+                    ext.visit_program(ctx.program);
+                }
+            }
+
+            if !static_valibot_env.is_empty() {
+                let mut resolved_val_ir: FxHashMap<String, SchemaIr> = FxHashMap::default();
+                for _ in 0..8 {
+                    let prev = resolved_val_ir.len();
+                    for v in &root_vars {
+                        if inspected_map.contains_key(v) || resolved_val_ir.contains_key(v) {
+                            continue;
+                        }
+                        if let Some(&init_expr) = decl_exprs.get(v.as_str()) {
+                            if let Some(ir) = static_valibot::try_extract_valibot_expr_for_binding(
+                                Some(v.as_str()),
+                                init_expr,
+                                ctx.source,
+                                &static_valibot_env,
+                                &resolved_val_ir,
+                            ) {
+                                resolved_val_ir.insert(v.clone(), ir);
+                            }
+                        }
+                    }
+                    if resolved_val_ir.len() == prev {
+                        break;
+                    }
+                }
+                for (v, ir) in &resolved_val_ir {
+                    inspected_map.insert(
+                        v.clone(),
+                        InspectedSchema {
+                            vendor: "valibot".to_string(),
+                            ir: ir.clone(),
+                        },
+                    );
+                }
+
+                let mut span_to_tmp: FxHashMap<(usize, usize), String> = FxHashMap::default();
+                for (i, &(s, e, _)) in scanner.inline_exprs.iter().enumerate() {
+                    let tmp = format!("__ak_inl_{i}");
+                    if !inspected_map.contains_key(&tmp) {
+                        span_to_tmp.insert((s, e), tmp);
+                    }
+                }
+                for (i, site) in scanner.compile_sites.iter().enumerate() {
+                    let tmp = format!("__ak_cmp_{i}");
+                    if !inspected_map.contains_key(&tmp) {
+                        span_to_tmp.insert((site.arg_start, site.arg_end), tmp);
+                    }
+                }
+                if !span_to_tmp.is_empty() {
+                    struct InlineValibotExtractor<'b> {
+                        span_to_tmp: &'b FxHashMap<(usize, usize), String>,
+                        source: &'b str,
+                        env: &'b static_valibot::StaticValibotEnv,
+                        resolved: &'b FxHashMap<String, SchemaIr>,
+                        out: &'b mut FxHashMap<String, InspectedSchema>,
+                    }
+                    impl<'a> Visit<'a> for InlineValibotExtractor<'_> {
+                        fn visit_expression(&mut self, expr: &Expression<'a>) {
+                            let sp = expr.span();
+                            if let Some(tmp) =
+                                self.span_to_tmp.get(&(sp.start as usize, sp.end as usize))
+                            {
+                                if let Some(ir) =
+                                    static_valibot::try_extract_valibot_expr_for_binding(
+                                        None,
+                                        expr,
+                                        self.source,
+                                        self.env,
+                                        self.resolved,
+                                    )
+                                {
+                                    self.out.insert(
+                                        tmp.clone(),
+                                        InspectedSchema {
+                                            vendor: "valibot".to_string(),
+                                            ir,
+                                        },
+                                    );
+                                }
+                            }
+                            walk::walk_expression(self, expr);
+                        }
+                    }
+                    let mut ext = InlineValibotExtractor {
+                        span_to_tmp: &span_to_tmp,
+                        source: ctx.source,
+                        env: &static_valibot_env,
+                        resolved: &resolved_val_ir,
+                        out: &mut inspected_map,
+                    };
+                    ext.visit_program(ctx.program);
+                }
             }
         }
 
@@ -1347,6 +1946,12 @@ impl BundleAdapter for SchemaAdapter {
             }
         }
 
+        let arktype_vars: FxHashSet<String> = inspected_map
+            .iter()
+            .filter(|(_, insp)| insp.vendor == "arktype")
+            .map(|(k, _)| k.clone())
+            .collect();
+
         loop {
             let mut skip_spans: Vec<(usize, usize)> = compiled_inline_spans.clone();
             for v in &safe_root_vars {
@@ -1356,6 +1961,7 @@ impl BundleAdapter for SchemaAdapter {
             }
             let mut esc = SchemaEscapeVisitor {
                 safe_vars: &safe_root_vars,
+                arktype_vars: &arktype_vars,
                 hono_wrapper_fns: &hono_wrapper_fns,
                 valibot_call_fns: &valibot_call_fns,
                 skip_spans: &skip_spans,
@@ -1397,12 +2003,23 @@ impl BundleAdapter for SchemaAdapter {
                 continue;
             };
             let prefix = format!("__ak_z{idx}");
-            let parser_expr = if insp.vendor == "valibot" {
-                compiled_vendors.insert("valibot".to_string());
-                emit_valibot_parser(&insp.ir, &prefix)
-            } else {
-                compiled_vendors.insert("zod".to_string());
-                emit_zod_parser(&insp.ir, &prefix)
+            let parser_expr = match insp.vendor.as_str() {
+                "valibot" => {
+                    compiled_vendors.insert("valibot".to_string());
+                    emit_valibot_parser(&insp.ir, &prefix)
+                }
+                "arktype" => {
+                    compiled_vendors.insert("arktype".to_string());
+                    emit_arktype_parser(&insp.ir, &prefix)
+                }
+                "yup" => {
+                    compiled_vendors.insert("yup".to_string());
+                    emit_yup_parser(&insp.ir, &prefix)
+                }
+                _ => {
+                    compiled_vendors.insert("zod".to_string());
+                    emit_zod_parser(&insp.ir, &prefix)
+                }
             };
             edits.push(TextEdit::new(init_start, init_end, parser_expr));
             diagnostics.push(Diagnostic::compiled(
@@ -1447,15 +2064,24 @@ impl BundleAdapter for SchemaAdapter {
                     // Zod v4 z.compile(S) returns a schema object ({ parse, safeParse, ... })!
                     emit_zod_parser(&insp.ir, &prefix)
                 }
-                CompileSiteKind::InlineValidator => {
-                    if insp.vendor == "valibot" {
+                CompileSiteKind::InlineValidator => match insp.vendor.as_str() {
+                    "valibot" => {
                         compiled_vendors.insert("valibot".to_string());
                         emit_valibot_parser(&insp.ir, &prefix)
-                    } else {
+                    }
+                    "arktype" => {
+                        compiled_vendors.insert("arktype".to_string());
+                        emit_arktype_parser(&insp.ir, &prefix)
+                    }
+                    "yup" => {
+                        compiled_vendors.insert("yup".to_string());
+                        emit_yup_parser(&insp.ir, &prefix)
+                    }
+                    _ => {
                         compiled_vendors.insert("zod".to_string());
                         emit_zod_parser(&insp.ir, &prefix)
                     }
-                }
+                },
             };
             edits.push(TextEdit::new(target.start, target.end, replacement));
             diagnostics.push(Diagnostic::compiled(
@@ -1485,6 +2111,23 @@ impl BundleAdapter for SchemaAdapter {
                 Some((site.call_start, site.call_end)),
             ));
             compiled_sites += 1;
+        }
+
+        // Rewrite 2-arg Valibot calls `v.safeParse(S, x)` / `safeParse(S, x)` -> `S.safeParse(x)`
+        // when `S` was compiled AOT so Valibot's runtime wrapper functions become 100% dead!
+        for site in &scanner.valibot_call_sites {
+            if safe_root_vars.contains(&site.schema_var)
+                && inspected_map
+                    .get(&site.schema_var)
+                    .is_some_and(|insp| insp.vendor == "valibot")
+            {
+                let arg_src = &ctx.source[site.arg_start..site.arg_end];
+                edits.push(TextEdit::new(
+                    site.call_start,
+                    site.call_end,
+                    format!("{}.{}({arg_src})", site.schema_var, site.method),
+                ));
+            }
         }
 
         // Filter any overlapping edits (e.g. an inline expr inside a replaced top-level var)
@@ -1524,6 +2167,65 @@ impl BundleAdapter for SchemaAdapter {
         if erased_pkgs.contains("valibot") {
             erasure_decl_markers.push("~run");
         }
+        if erased_pkgs.contains("arktype") {
+            erasure_init_markers.extend_from_slice(&[
+                "ArkErrors",
+                "StampedFirst.prototype",
+                "isArkError",
+                "_registryName",
+                "registryName",
+                "$ark.",
+                "registerBuilderCompiler",
+                "flagBits",
+                "describeDiscriminant",
+                "rootKinds",
+                "bootstrapOnRead",
+                "resolveAmbient",
+                "setEngine",
+                "keywordPhrases",
+                "$arkTypeRegistry",
+                "arkExports",
+                "typeAttachments",
+                "Object.defineProperty(type, \"Record\"",
+            ]);
+            erasure_decl_markers.extend_from_slice(&[
+                "arkKind",
+                "ArkErrors",
+                "$arkTypeRegistry",
+                "arkExports",
+                "nodeImplementationsByKind",
+            ]);
+        }
+        if erased_pkgs.contains("yup") {
+            erasure_init_markers.extend_from_slice(&[
+                "__isYupRef",
+                "__isYupSchema__",
+                "Schema.prototype",
+                "MixedSchema.prototype",
+                "BooleanSchema.prototype",
+                "StringSchema.prototype",
+                "NumberSchema.prototype",
+                "DateSchema.prototype",
+                "DateSchema.INVALID_DATE",
+                "INVALID_DATE",
+                "ObjectSchema.prototype",
+                "ArraySchema.prototype",
+                "TupleSchema.prototype",
+            ]);
+            erasure_decl_markers.extend_from_slice(&[
+                "__isYupSchema__",
+                "__isYupRef",
+                "ValidationError",
+                "MixedSchema",
+                "ObjectSchema",
+                "StringSchema",
+                "NumberSchema",
+                "BooleanSchema",
+                "ArraySchema",
+                "DateSchema",
+                "TupleSchema",
+            ]);
+        }
 
         AdapterResult {
             edits: non_overlapping,
@@ -1561,7 +2263,7 @@ fn collect_top_level_decl_names(stmt: &Statement<'_>, out: &mut FxHashSet<String
     }
 }
 
-fn unwrap_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
+fn unwrap_parens<'r, 'a>(mut expr: &'r Expression<'a>) -> &'r Expression<'a> {
     while let Expression::ParenthesizedExpression(p) = expr {
         expr = &p.expression;
     }
@@ -1587,10 +2289,12 @@ struct SchemaCallScanner<'a> {
     alloykit_compile_json_fns: &'a FxHashSet<String>,
     alloykit_compile_stringify_fns: &'a FxHashSet<String>,
     zod_namespaces: &'a FxHashSet<String>,
+    has_arktype: bool,
     candidates: FxHashSet<String>,
     inline_exprs: Vec<(usize, usize, Vec<String>)>,
     compile_sites: Vec<CompileSite>,
     json_schema_sites: Vec<JsonSchemaSite>,
+    valibot_call_sites: Vec<ValibotCallSite>,
 }
 
 impl<'a> Visit<'a> for SchemaCallScanner<'_> {
@@ -1614,22 +2318,58 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         let callee = unwrap_parens(&call.callee);
 
-        // 1. schemaVar.safeParse / .parse / .safeParseAsync / .parseAsync(...)
+        // 1. schemaVar.safeParse / .parse / .assert / .allows / .validateSync / .isValidSync / .cast ...
         if let Expression::StaticMemberExpression(me) = callee {
             let prop = me.property.name.as_str();
-            if matches!(prop, "safeParse" | "parse" | "safeParseAsync" | "parseAsync") {
+            if matches!(
+                prop,
+                "safeParse"
+                    | "parse"
+                    | "safeParseAsync"
+                    | "parseAsync"
+                    | "is"
+                    | "assert"
+                    | "allows"
+                    | "validateSync"
+                    | "isValidSync"
+                    | "validate"
+                    | "isValid"
+                    | "cast"
+            ) {
                 if let Expression::Identifier(id) = unwrap_parens(&me.object) {
                     let name = id.name.as_str();
                     if self.decl_inits.contains_key(name) {
                         self.candidates.insert(name.to_string());
                     }
                 }
-                // Also handle v.safeParse(Schema, input) / v.parse(Schema, input)
-                if call.arguments.len() >= 2 {
+                // Also handle v.safeParse(Schema, input) / v.parse(Schema, input) / v.is(Schema, input)
+                if let Some(v_method) = match prop {
+                    "safeParse" => Some("safeParse"),
+                    "parse" => Some("parse"),
+                    "safeParseAsync" => Some("safeParseAsync"),
+                    "parseAsync" => Some("parseAsync"),
+                    "is" => Some("is"),
+                    _ => None,
+                } && call.arguments.len() >= 2
+                {
                     if let Some(arg0) = call.arguments[0].as_expression() {
                         if let Expression::Identifier(id) = unwrap_parens(arg0) {
                             if self.decl_inits.contains_key(id.name.as_str()) {
                                 self.candidates.insert(id.name.as_str().to_string());
+                                if call.arguments.len() == 2
+                                    && let Some(arg1) = call.arguments[1].as_expression()
+                                {
+                                    let cs = call.span();
+                                    let a1 = arg1.span();
+                                    self.valibot_call_sites.push(ValibotCallSite {
+                                        call_start: cs.start as usize,
+                                        call_end: cs.end as usize,
+                                        schema_var: id.name.as_str().to_string(),
+                                        method: v_method,
+                                        arg_start: a1.start as usize,
+                                        arg_end: a1.end as usize,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1748,6 +2488,28 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
                     if let Expression::Identifier(sid) = unwrap_parens(arg0) {
                         if self.decl_inits.contains_key(sid.name.as_str()) {
                             self.candidates.insert(sid.name.as_str().to_string());
+                            let stripped = fn_name.trim_end_matches(|c: char| c.is_ascii_digit());
+                            if let Some(v_method) = match stripped {
+                                "safeParse" => Some("safeParse"),
+                                "parse" => Some("parse"),
+                                "safeParseAsync" => Some("safeParseAsync"),
+                                "parseAsync" => Some("parseAsync"),
+                                "is" => Some("is"),
+                                _ => None,
+                            } && call.arguments.len() == 2
+                                && let Some(arg1) = call.arguments[1].as_expression()
+                            {
+                                let cs = call.span();
+                                let a1 = arg1.span();
+                                self.valibot_call_sites.push(ValibotCallSite {
+                                    call_start: cs.start as usize,
+                                    call_end: cs.end as usize,
+                                    schema_var: sid.name.as_str().to_string(),
+                                    method: v_method,
+                                    arg_start: a1.start as usize,
+                                    arg_end: a1.end as usize,
+                                });
+                            }
                         }
                     }
                 }
@@ -1824,6 +2586,11 @@ impl<'a> Visit<'a> for SchemaCallScanner<'_> {
                         kind: CompileSiteKind::ZodCompile,
                     });
                 }
+            } else if self.has_arktype
+                && call.arguments.len() == 1
+                && self.decl_inits.contains_key(fn_name)
+            {
+                self.candidates.insert(fn_name.to_string());
             }
         }
 
@@ -1887,6 +2654,7 @@ fn push_stmt_decl_names_filtered<'a, F: Fn(&str) -> bool>(
 
 struct SchemaEscapeVisitor<'a> {
     safe_vars: &'a FxHashSet<String>,
+    arktype_vars: &'a FxHashSet<String>,
     hono_wrapper_fns: &'a FxHashSet<String>,
     valibot_call_fns: &'a FxHashSet<String>,
     skip_spans: &'a [(usize, usize)],
@@ -1991,7 +2759,18 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'a> {
                 && !self.scope.is_shadowed(name)
                 && matches!(
                     me.property.name.as_str(),
-                    "parse" | "safeParse" | "parseAsync" | "safeParseAsync" | "is"
+                    "parse"
+                        | "safeParse"
+                        | "parseAsync"
+                        | "safeParseAsync"
+                        | "is"
+                        | "assert"
+                        | "allows"
+                        | "validateSync"
+                        | "isValidSync"
+                        | "validate"
+                        | "isValid"
+                        | "cast"
                 )
             {
                 return;
@@ -2003,6 +2782,16 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'a> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if let Expression::Identifier(fn_id) = unwrap_parens(&call.callee) {
             let fn_name = fn_id.name.as_str();
+            // ArkType direct invocation: `Order(x)` does NOT escape `Order`!
+            if self.arktype_vars.contains(fn_name)
+                && self.safe_vars.contains(fn_name)
+                && !self.scope.is_shadowed(fn_name)
+            {
+                for arg in &call.arguments {
+                    self.visit_argument(arg);
+                }
+                return;
+            }
             if (self.hono_wrapper_fns.contains(fn_name)
                 || matches!(fn_name, "zValidator" | "sValidator" | "vValidator"))
                 && call.arguments.len() >= 2
@@ -2028,6 +2817,29 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'a> {
                             arg.as_expression().map(unwrap_parens)
                         {
                             if self.safe_vars.contains(sid.name.as_str()) {
+                                continue;
+                            }
+                        }
+                    }
+                    self.visit_argument(arg);
+                }
+                return;
+            }
+        } else if let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) {
+            if matches!(
+                me.property.name.as_str(),
+                "parse" | "safeParse" | "parseAsync" | "safeParseAsync" | "is"
+            ) && call.arguments.len() >= 2
+            {
+                self.visit_expression(&me.object);
+                for (ai, arg) in call.arguments.iter().enumerate() {
+                    if ai == 0 {
+                        if let Some(Expression::Identifier(sid)) =
+                            arg.as_expression().map(unwrap_parens)
+                        {
+                            if self.safe_vars.contains(sid.name.as_str())
+                                && !self.scope.is_shadowed(sid.name.as_str())
+                            {
                                 continue;
                             }
                         }
@@ -2539,6 +3351,7 @@ export function f(x) { return [StaticUser.safeParse(x), DynamicUser.safeParse(x)
             strict: false,
             mode: crate::ir::ObjectMode::Strip,
             catchall: None,
+            preserve_descriptors: false,
         };
         let obj_parser = emit_zod_parser(&obj_ir, "__t0");
         let res = eval_js_json(&format!(
@@ -2611,6 +3424,7 @@ export function run(x) { return v.parse(S, x); }
             strict: false,
             mode: crate::ir::ObjectMode::Strip,
             catchall: None,
+            preserve_descriptors: false,
         };
         let zod_p = emit_zod_parser(&ir, "__s0");
         let val_p = emit_valibot_parser(&ir, "__s1");
@@ -2664,6 +3478,7 @@ export function run(x) { return v.parse(S, x); }
                 strict: true,
                 mode: crate::ir::ObjectMode::Strict,
                 catchall: None,
+                preserve_descriptors: false,
             }),
         };
         let parser = emit_zod_parser(&rec_ir, "__rec0");
@@ -2777,6 +3592,7 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
                     strict: true,
                     mode: crate::ir::ObjectMode::Strict,
                     catchall: None,
+                    preserve_descriptors: false,
                 },
                 SchemaIr::Object {
                     fields: vec![
@@ -2794,6 +3610,7 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
                     strict: true,
                     mode: crate::ir::ObjectMode::Strict,
                     catchall: None,
+                    preserve_descriptors: false,
                 },
             ],
         };
@@ -2824,6 +3641,7 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
                 strict: true,
                 mode: crate::ir::ObjectMode::Strict,
                 catchall: None,
+                preserve_descriptors: false,
             }),
             right: Box::new(SchemaIr::Object {
                 fields: vec![crate::ir::ObjectFieldIr {
@@ -2833,6 +3651,7 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
                 strict: true,
                 mode: crate::ir::ObjectMode::Strict,
                 catchall: None,
+                preserve_descriptors: false,
             }),
         };
         let ip = emit_zod_parser(&inter_ir, "__in");
@@ -2866,6 +3685,7 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
             strict: false,
             mode: crate::ir::ObjectMode::Strip,
             catchall: None,
+            preserve_descriptors: false,
         };
         let jp = emit_json_parser(&ir, "__jp");
         let sf = emit_stringify(&ir, "__sf");
@@ -2892,5 +3712,162 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
         assert!(!emit_json_schema_expr(r#"{"type":"string"}"#).contains("JSON.parse"));
         let big = format!(r#"{{"description":"{}"}}"#, "x".repeat(2500));
         assert!(emit_json_schema_expr(&big).starts_with("JSON.parse("));
+    }
+
+    #[test]
+    fn arktype_parser_emits_callable_assert_allows_and_preserves_descriptors() {
+        let ir = SchemaIr::Object {
+            fields: vec![
+                crate::ir::ObjectFieldIr {
+                    key: "a".to_string(),
+                    schema: SchemaIr::plain_number(),
+                },
+                crate::ir::ObjectFieldIr {
+                    key: "b".to_string(),
+                    schema: SchemaIr::ExactOptional {
+                        inner: Box::new(SchemaIr::plain_string()),
+                    },
+                },
+                crate::ir::ObjectFieldIr {
+                    key: "c".to_string(),
+                    schema: SchemaIr::Default {
+                        inner: Box::new(SchemaIr::plain_string()),
+                        default_value: serde_json::json!("def"),
+                    },
+                },
+            ],
+            strict: false,
+            mode: crate::ir::ObjectMode::ArkDelete,
+            catchall: None,
+            preserve_descriptors: true,
+        };
+        let p = emit_arktype_parser(&ir, "__ark");
+        let out = eval_js_json(&format!(
+            r#"(() => {{
+                const T = {p};
+                const obj = {{ extra: 99 }};
+                Object.defineProperty(obj, "a", {{ value: 7, enumerable: false, writable: true, configurable: true }});
+                const res = T(obj);
+                const bad = T({{ a: "nope" }});
+                return {{
+                    a: res.a,
+                    aEnum: Object.getOwnPropertyDescriptor(res, "a").enumerable,
+                    c: res.c,
+                    hasExtra: "extra" in res,
+                    allowsOk: T.allows({{ a: 1 }}),
+                    allowsExplicitUndef: T.allows({{ a: 1, b: undefined }}),
+                    badCount: bad.count,
+                    badSummaryType: typeof bad.summary
+                }};
+            }})()"#
+        ));
+        assert_eq!(out["a"], 7);
+        assert_eq!(out["aEnum"], false);
+        assert_eq!(out["c"], "def");
+        assert_eq!(out["hasExtra"], false);
+        assert_eq!(out["allowsOk"], true);
+        assert_eq!(out["allowsExplicitUndef"], false);
+        assert_eq!(out["badCount"], 1);
+        assert_eq!(out["badSummaryType"], "string");
+    }
+
+    #[test]
+    fn yup_parser_supports_coercion_not_one_of_and_cast() {
+        let mut label_str = SchemaIr::plain_string();
+        if let SchemaIr::String { ref mut steps, .. } = label_str {
+            steps.push(crate::ir::StringStep::Trim);
+            steps.push(crate::ir::StringStep::ToLower);
+            steps.push(crate::ir::StringStep::Min { n: 1 });
+        }
+        let ir = SchemaIr::Object {
+            fields: vec![
+                crate::ir::ObjectFieldIr {
+                    key: "count".to_string(),
+                    schema: SchemaIr::YupCoerce {
+                        target: "number".to_string(),
+                        inner: Box::new(SchemaIr::Number {
+                            coerce: false,
+                            int: true,
+                            finite: true,
+                            min: Some(1.0),
+                            min_exclusive: false,
+                            max: None,
+                            max_exclusive: false,
+                            multiple_of: None,
+                        }),
+                    },
+                },
+                crate::ir::ObjectFieldIr {
+                    key: "active".to_string(),
+                    schema: SchemaIr::Default {
+                        inner: Box::new(SchemaIr::YupCoerce {
+                            target: "boolean".to_string(),
+                            inner: Box::new(SchemaIr::Boolean { coerce: false }),
+                        }),
+                        default_value: serde_json::json!(false),
+                    },
+                },
+                crate::ir::ObjectFieldIr {
+                    key: "label".to_string(),
+                    schema: SchemaIr::NotOneOf {
+                        inner: Box::new(SchemaIr::YupCoerce {
+                            target: "string".to_string(),
+                            inner: Box::new(label_str),
+                        }),
+                        forbidden: vec![serde_json::json!("root")],
+                    },
+                },
+            ],
+            strict: false,
+            mode: crate::ir::ObjectMode::Strip,
+            catchall: None,
+            preserve_descriptors: false,
+        };
+        let p = emit_yup_parser(&ir, "__yup");
+        let out = eval_js_json(&format!(
+            r#"(() => {{
+                const S = {p};
+                return {{
+                    valid: S.validateSync({{ count: "7", label: "  Hi  ", extra: 1 }}),
+                    castZero: S.cast({{ count: "0", active: "1", label: "  ROOT  ", extra: 1 }}),
+                    rejectRoot: S.isValidSync({{ count: 1, label: "  ROOT " }}),
+                    rejectEmpty: S.isValidSync({{ count: 1, label: "   " }}),
+                    rejectBlankNum: S.isValidSync({{ count: "", label: "ok" }})
+                }};
+            }})()"#
+        ));
+        assert_eq!(out["valid"], serde_json::json!({ "count": 7, "active": false, "label": "hi" }));
+        assert_eq!(out["castZero"], serde_json::json!({ "count": 0, "active": true, "label": "root" }));
+        assert_eq!(out["rejectRoot"], false);
+        assert_eq!(out["rejectEmpty"], false);
+        assert_eq!(out["rejectBlankNum"], false);
+    }
+
+    #[test]
+    fn static_valibot_fast_path_extracts_without_quickjs() {
+        let src = r#"
+var valibot_exports = {};
+__export(valibot_exports, {
+  object: () => object,
+  strictObject: () => strictObject,
+  pipe: () => pipe,
+  string: () => string,
+  minLength: () => minLength,
+  trim: () => trim,
+  number: () => number,
+  integer: () => integer,
+  safeParse: () => safeParse
+});
+const S = valibot_exports.strictObject({
+  name: valibot_exports.pipe(valibot_exports.string(), valibot_exports.trim(), valibot_exports.minLength(2)),
+  age: valibot_exports.pipe(valibot_exports.number(), valibot_exports.integer())
+});
+// "~run" marker so static env recognizes valibot bundle
+const _m = "~run";
+export function run(x) { return valibot_exports.safeParse(S, x); }
+"#;
+        let res = run_adapter(src);
+        assert_eq!(res.compiled_sites, 1, "static valibot fast-path should compile S with zero QuickJS!");
+        assert!(res.erased_packages.contains("valibot"));
     }
 }

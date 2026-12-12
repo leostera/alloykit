@@ -37,6 +37,9 @@ pub enum ObjectMode {
     Strip,
     Strict,
     Passthrough,
+    /// ArkType `"+": "delete"`: deletes undeclared own string keys while preserving prototype,
+    /// symbols, and non-enumerable own descriptors.
+    ArkDelete,
 }
 
 /// Canonical schema IR shared across Zod v3/v4, Valibot, Standard Schema, and Hono validators.
@@ -156,6 +159,8 @@ pub enum SchemaIr {
         mode: ObjectMode,
         #[serde(default)]
         catchall: Option<Box<SchemaIr>>,
+        #[serde(default)]
+        preserve_descriptors: bool,
     },
     Record {
         value: Box<SchemaIr>,
@@ -184,6 +189,14 @@ pub enum SchemaIr {
     CustomTransform {
         inner: Box<SchemaIr>,
         transform_js: String,
+    },
+    NotOneOf {
+        inner: Box<SchemaIr>,
+        forbidden: Vec<serde_json::Value>,
+    },
+    YupCoerce {
+        target: String,
+        inner: Box<SchemaIr>,
     },
     Rec {
         id: usize,
@@ -256,6 +269,8 @@ impl SchemaIr {
             SchemaIr::Default { inner, .. }
             | SchemaIr::Prefault { inner, .. }
             | SchemaIr::Catch { inner, .. }
+            | SchemaIr::NotOneOf { inner, .. }
+            | SchemaIr::YupCoerce { inner, .. }
             | SchemaIr::Optional { inner }
             | SchemaIr::ExactOptional { inner }
             | SchemaIr::Nullable { inner }

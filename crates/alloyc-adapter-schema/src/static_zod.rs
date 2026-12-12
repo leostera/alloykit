@@ -690,6 +690,7 @@ fn extract_zod_ctor(
                 strict: mode == ObjectMode::Strict,
                 mode,
                 catchall: None,
+                preserve_descriptors: false,
             })
         }
         "union" if call.arguments.len() == 1 => {
@@ -867,6 +868,7 @@ fn apply_zod_modifier(
                 strict: true,
                 mode: ObjectMode::Strict,
                 catchall: None,
+                preserve_descriptors: false,
             }),
             _ => None,
         },
@@ -876,6 +878,7 @@ fn apply_zod_modifier(
                 strict: false,
                 mode: ObjectMode::Passthrough,
                 catchall: None,
+                preserve_descriptors: false,
             }),
             _ => None,
         },
@@ -887,6 +890,7 @@ fn apply_zod_modifier(
                     strict: false,
                     mode: ObjectMode::Strip,
                     catchall: Some(Box::new(ca)),
+                    preserve_descriptors: false,
                 })
             }
             _ => None,

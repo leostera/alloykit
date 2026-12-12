@@ -1,13 +1,48 @@
 # `alloyc-adapter-schema`
 
-Post-bundle **schema validation** adapter (`SchemaAdapter`) for **Zod v3/v4**, **Valibot**, and **Standard Schema**.
+Schema compiler adapter for `alloyc` that inspects static **Zod v3/v4**, **Valibot v1**, **ArkType v2**, **Yup v1**, and **Standard Schema v1 (`~standard`)** graphs at build time and emits zero-`eval`, monomorphic, V8/JSC-optimized validators directly into the bundle.
 
-## Responsibilities
-- Detects top-level schema declarations, `~standard` sites, inline validator arguments (`zValidator` / `sValidator` / `vValidator`), `z.compile(...)`, `z.toJSONSchema(...)` / `~standard.jsonSchema`, and `@alloykit/schema` `compile` / `compileJson` / `compileStringify` sites.
-- **Fast path (`static_zod.rs`):** Extracts static Zod AST chains (namespace objects, tree-shaken Rolldown/Bun direct factories, `discriminatedUnion`, `intersection`, `coerce`, `pipe`, `catch`, `prefault`, `looseObject`, `exactOptional`, and recursive `z.lazy`) directly into `SchemaIr` in pure Rust with zero JS runtime startup.
-- **Closed-function verifier (`closed_fn.rs`):** Verifies pure zero-capture predicates and transforms (`v.custom`, `v.check`, `v.transform`) via Oxc AST lexical scope analysis before hoisting AOT.
-- **Sandboxed fallback (`rquickjs`):** Zero-copy slices and evaluates dynamic/composed Zod v3/v4 & Valibot v1 schemas and static JSON Schemas inside a thread-local pooled QuickJS runtime (pre-evaluated inspector, `globalThis` isolation, 64 MB RAM / 1500 ms CPU cap, zero FS/network).
-- Lowers `SchemaIr` via `codegen.rs` (O(1) `switch` discriminated unions, strict/peer-key intersections, schema-specialized JSON parser & stringifier, static JSON Schema folding, Standard Schema v1 parity), performs lexical escape pruning, emits structured `Diagnostic::compiled` / `Diagnostic::fallback` entries, and withholds vendor erasure markers whenever any schema from that vendor falls back.
+## Supported Libraries & Entry Points
+
+- **Zod v3 & v4:**
+  - `S.parse`, `S.safeParse`, `S.parseAsync`, `S.safeParseAsync`, `S.is`, `S["~standard"].validate`
+  - `z.compile(S, opts?)` declaration-site compilation (zero `new Function()`)
+  - Static JSON Schema folding for `z.toJSONSchema(S, opts?)` and `S["~standard"].jsonSchema.input/output(...)` (inline literal `<= 2 KB`, fresh `JSON.parse(...)` `> 2 KB`)
+  - Hono `@hono/zod-validator` (`zValidator`), `@hono/standard-validator` (`sValidator`), `@hono/valibot-validator` (`vValidator`), and 2-hop `hono-openapi` `validator(...)`
+- **Valibot v1:**
+  - Standalone `v.parse(S, x)`, `v.safeParse(S, x)`, `v.parseAsync(S, x)`, `v.safeParseAsync(S, x)`, `v.is(S, x)` (both namespace and direct/minified tree-shaken calls without SourceMap provenance; 2-arg calls rewritten directly to `S.<method>(x)` and inline `v.parse(v.object(...), x)` hoisted AOT)
+  - Structured `PathItem[]` (`{ type, origin, key }`) issue paths (`undefined` at root)
+  - `v.strictObject`, `v.object`, `v.looseObject`, `v.objectWithRest`, `v.pipe`, `v.variant`, `v.union`, `v.intersect`, `v.tuple`, `v.tupleWithRest`, `v.record`, `v.optional`, `v.exactOptional`, `v.nullable`, `v.nullish`, `v.fallback`, `v.lazy`, `v.toNumber`/`v.toString`/`v.toBoolean`, `v.readonly`, `v.brand`/`v.flavor`
+  - Pure closed `v.custom(fn)`, `v.check(fn)`, and `v.transform(fn)` verified by Oxc AST lexical-scope analysis (`closed_fn.rs`) and hoisted AOT
+- **ArkType v2:**
+  - Direct callable `T(x)` (returns output or `ArkErrors`-compatible `{ summary, count, throw() }`), `T.assert(x)`, `T.allows(x)`, and `T["~standard"]`
+  - Strict (`"+": "reject"`), delete (`"+": "delete"`), and passthrough objects with full prototype, symbol, and non-enumerable own property descriptor preservation (zero prototype setter invocations)
+  - Required/optional (`exactOptional`) keys, deterministic defaults, discriminated & general unions, tuples, arrays, regex/length/numeric constraints, and built-in string morphs (`string.trim`, `string.lower`, `string.upper`)
+- **Yup v1:**
+  - `S.validateSync(x)`, `S.isValidSync(x)`, `S.validate(x)`, `S.isValid(x)`, `S.cast(x)`, and `S["~standard"]`
+  - Strict and non-strict coercion (`string`, `number`, `boolean`), `.noUnknown()`, `.required()`, `.optional()`, `.nullable()`, `.default(...)`, `.oneOf(...)`, `.notOneOf(...)`, `.trim()`/`.lowercase()`/`.uppercase()`, `.min()`/`.max()`/`.more()`/`.less()`/`.integer()`/`.length()`/`.email()`/`.url()`/`.uuid()`/`.matches()`
+- **`@alloykit/schema` Macros:**
+  - `compile(S)` -> `{ parse, safeParse, is, "~standard" }`
+  - `compileJson(S)` -> `(json: string) => { ok: true, value } | { ok: false, path, message }`
+  - `compileStringify(S)` -> schema-specialized JSON stringifier
+
+## Architecture
+
+- **`src/ir.rs`:** Canonical `SchemaIr` (ordered `StringStep`, `Number` with exclusive/inclusive bounds & `multipleOf` & `finite`, `Boolean`, `Date`, `Null`, `Undefined`, `Never`, `Literal`, `Enum`, `NotOneOf`, `YupCoerce`, `Optional`, `ExactOptional`, `NonOptional`, `Nullable`, `Default`, `Prefault`, `Catch`, `Readonly`, `Array`, `Tuple` with `rest`, `Object` with `Strip`/`Strict`/`Passthrough`/`ArkDelete`/`catchall`/`preserve_descriptors`, `Record` with constrained keys, `Union` with O(1) `switch` `discriminator`, `Intersection` with Zod peer-key strict merging, `Pipe`, `CustomCheck`, `CustomTransform`, `Rec`/`RecRef`, `Any`).
+- **`src/static_zod.rs`:** Pure-Rust Oxc AST extractor for static Zod v3/v4 schemas (namespace objects and tree-shaken Rolldown/Bun direct factories) — resolves common schemas directly from the AST with **zero QuickJS startup**.
+- **`src/static_valibot.rs`:** Pure-Rust Oxc AST extractor for static Valibot v1 schemas (namespace and direct tree-shaken calls) — resolves Valibot schemas directly from the AST with **zero QuickJS startup**.
+- **`src/closed_fn.rs`:** Pure-Rust Oxc AST lexical-scope verifier (`verify_closed_pure_fn`) for zero-capture synchronous JS functions used in `v.custom` / `v.check` / `v.transform` (rejects free non-builtin variables, `this`, `super`, `with`, `eval`, `Function`, `import()`, `import.meta`, `new.target`, `async`, and generators).
+- **`src/codegen.rs`:** Zero-`eval` JS validator, JSON parser, Yup `.cast()`, specialized stringifier, and JSON Schema expression emitters.
+- **`src/lib.rs`:** `SchemaAdapter` (`BundleAdapter` implementation) with zero-copy transitive pure-Rust slicing, thread-local pooled QuickJS sandbox fallback (pre-evaluated inspector, `globalThis` isolation, 64 MB RAM / 1500 ms CPU cap), fixed-point escape pruning, structured `Diagnostic::compiled` / `Diagnostic::fallback` reporting, and vendor-scoped erasure marker emission.
+
+## Soundness Invariants
+
+1. **Zero silent check dropping:** Unhandled `.refine()`, `.superRefine()`, `.transform()` (non-identity), `z.xor`, `z.codec`, `z.looseRecord`, dynamic `.when()`, or custom predicates/morphs emit `Diagnostic::fallback` and preserve the runtime schema intact.
+2. **No partial library erasure:** Vendor erasure markers are withheld for any vendor that had at least one schema fall back or escape to uncompiled runtime code.
+3. **Deterministic defaults/fallbacks only:** Function defaults and `v.fallback` / `.catch` thunks are verified via double invocation + Proxy side-effect traps before constant extraction; stateful/impure functions (e.g., `() => ++counter`) fall back cleanly.
+4. **`exactOptional` parity:** Distinct from `.optional()` — accepts absent keys, rejects explicit `{ key: undefined }` and standalone `undefined`.
+5. **Standard Schema v1 root path parity:** `~standard.validate` emits `path: undefined` at root and `PropertyKey[]` only for nested failures.
+6. **Prototype-pollution safety:** `__proto__` keys are skipped in records/passthrough objects and defined safely via `Object.defineProperty` on declared fields.
 
 ## Boundaries (Enforced by `semguard`)
 - Only crate permitted to depend on `rquickjs`.
