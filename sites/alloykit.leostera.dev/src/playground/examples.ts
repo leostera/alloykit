@@ -9,13 +9,14 @@ export interface PlaygroundExample {
 export const PLAYGROUND_EXAMPLES: readonly PlaygroundExample[] = [
   {
     id: "flambda",
-    title: "Flambda + ReScript Passes (TCO, Unbox, Narrow)",
+    title: "Flambda + ReScript + OCaml TRMC (Zero-Stack)",
     fileName: "flambda.ts",
-    blurb: "Self-TCO -> while(true), uncurrying, option-bag unboxing, flow narrowing, IIFE flattening, LICM",
-    code: `// 1. ReScript self-tail-call elimination -> labeled while (true) loop
-export function sumDown(n: number, acc: number): number {
-  if (n <= 0) return acc;
-  return sumDown(n - 1, acc + n);
+    blurb: "OCaml TRMC [@tail_mod_cons], uncurrying, option-bag unboxing, flow narrowing, IIFE flatten, LICM",
+    code: `// 1. OCaml TRMC ([@tail_mod_cons]): non-tail recursion -> zero-stack while(true)
+export function filterPos(arr: number[], i: number): number[] {
+  if (i >= arr.length) return [];
+  const v = arr[i]!;
+  return v > 0 ? [v, ...filterPos(arr, i + 1)] : filterPos(arr, i + 1);
 }
 
 // 2. ReScript uncurried arity specialization + fixpoint inlining -> x * y + 5

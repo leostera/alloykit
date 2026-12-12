@@ -1,3 +1,4 @@
+import { recoverOriginalSource, SourceMapPipeline } from "@alloykit/core";
 import { transformDrizzleSource } from "@alloykit/drizzle";
 import { transformEffectSource } from "@alloykit/effect";
 import { transformHonoSource } from "@alloykit/hono";
@@ -64,6 +65,8 @@ export interface CompileResponse {
   readonly ok: boolean;
   readonly output: string;
   readonly pretty: string;
+  readonly sourcemapJson: string | null;
+  readonly recoveredExact: boolean;
   readonly changed: boolean;
   readonly elapsedMs: number;
   readonly fired: readonly string[];
@@ -77,6 +80,7 @@ async function compileInPlayground(req: CompileRequest): Promise<CompileResponse
   const fired: string[] = [];
   let current = req.code;
   const filePath = `/playground/${req.fileName || "index.ts"}`;
+  const smPipeline = new SourceMapPipeline(filePath);
 
   const pushDiag =
     (adapter: string) =>
@@ -96,6 +100,7 @@ async function compileInPlayground(req: CompileRequest): Promise<CompileResponse
         onDiagnostic: pushDiag("@alloykit/effect"),
       });
       if (res && res.code !== current) {
+        smPipeline.recordStage(current, res.code);
         current = res.code;
         fired.push("@alloykit/effect");
       }
@@ -107,6 +112,7 @@ async function compileInPlayground(req: CompileRequest): Promise<CompileResponse
         onDiagnostic: pushDiag("@alloykit/schema"),
       });
       if (res && res.code !== current) {
+        smPipeline.recordStage(current, res.code);
         current = res.code;
         fired.push("@alloykit/schema");
       }
@@ -118,6 +124,7 @@ async function compileInPlayground(req: CompileRequest): Promise<CompileResponse
         onDiagnostic: pushDiag("@alloykit/drizzle"),
       });
       if (res && res.code !== current) {
+        smPipeline.recordStage(current, res.code);
         current = res.code;
         fired.push("@alloykit/drizzle");
       }
@@ -129,6 +136,7 @@ async function compileInPlayground(req: CompileRequest): Promise<CompileResponse
         onDiagnostic: pushDiag("@alloykit/xstate"),
       });
       if (res && res.code !== current) {
+        smPipeline.recordStage(current, res.code);
         current = res.code;
         fired.push("@alloykit/xstate");
       }
@@ -140,6 +148,7 @@ async function compileInPlayground(req: CompileRequest): Promise<CompileResponse
         onDiagnostic: pushDiag("@alloykit/trpc"),
       });
       if (res && res.code !== current) {
+        smPipeline.recordStage(current, res.code);
         current = res.code;
         fired.push("@alloykit/trpc");
       }
@@ -151,6 +160,7 @@ async function compileInPlayground(req: CompileRequest): Promise<CompileResponse
         onDiagnostic: pushDiag("@alloykit/hono"),
       });
       if (res && res.code !== current) {
+        smPipeline.recordStage(current, res.code);
         current = res.code;
         fired.push("@alloykit/hono");
       }
@@ -159,20 +169,29 @@ async function compileInPlayground(req: CompileRequest): Promise<CompileResponse
     if (req.adapters.ts) {
       const res = await transformTsSource(current, filePath, {
         onUnsupported: "fallback",
+        sourcemap: true,
         onDiagnostic: pushDiag("@alloykit/ts"),
       });
       if (res && res.code !== current) {
+        smPipeline.recordStage(current, res.code, res.map);
         current = res.code;
         fired.push("@alloykit/ts");
       }
     }
 
     const elapsedMs = performance.now() - started;
+    const map = smPipeline.getMap();
+    const sourcemapJson = map ? JSON.stringify(map, null, 2) : null;
+    const recoveredExact =
+      sourcemapJson !== null && recoverOriginalSource(sourcemapJson) === req.code;
+
     return {
       id: req.id,
       ok: true,
       output: current.replace(/^\s*\n+/, "").trimEnd(),
       pretty: formatCompiledJs(current),
+      sourcemapJson,
+      recoveredExact,
       changed: current !== req.code,
       elapsedMs,
       fired,
@@ -184,6 +203,8 @@ async function compileInPlayground(req: CompileRequest): Promise<CompileResponse
       ok: false,
       output: current,
       pretty: current,
+      sourcemapJson: null,
+      recoveredExact: false,
       changed: false,
       elapsedMs: performance.now() - started,
       fired,

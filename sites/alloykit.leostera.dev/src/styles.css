@@ -3187,6 +3187,33 @@ pre {
   .works-with-viewport {
     width: 100%;
   }
+}
 
+.play-map-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 16px 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(74, 222, 128, 0.1);
+  border: 1px solid rgba(74, 222, 128, 0.25);
+  color: #7ee3b3;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
 
+.play-map-copy {
+  border: 1px solid rgba(126, 227, 179, 0.4);
+  border-radius: 6px;
+  padding: 4px 9px;
+  background: rgba(126, 227, 179, 0.12);
+  color: #d9ffec;
+  font: 600 11.5px/1 var(--font-sans);
+  cursor: pointer;
+}
+
+.play-map-copy:hover {
+  background: rgba(126, 227, 179, 0.24);
 }

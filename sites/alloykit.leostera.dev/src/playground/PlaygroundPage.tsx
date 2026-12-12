@@ -93,7 +93,7 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
     ...(initialShared?.adapters ?? {}),
   });
   const [draft, setDraft] = useState<string | null>(null);
-  const [outputTab, setOutputTab] = useState<"js" | "raw" | "passes">("js");
+  const [outputTab, setOutputTab] = useState<"js" | "raw" | "map" | "passes">("js");
 
   const [compiling, setCompiling] = useState<boolean>(true);
   const [result, setResult] = useState<CompileResponse | null>(null);
@@ -227,7 +227,12 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
   }
 
   const inputLines = code.split("\n");
-  const outputText = outputTab === "raw" ? (result?.output ?? "") : (result?.pretty ?? "");
+  const outputText =
+    outputTab === "raw"
+      ? (result?.output ?? "")
+      : outputTab === "map"
+        ? (result?.sourcemapJson ?? "// No edits fired yet — edit the source to emit a V3 .js.map")
+        : (result?.pretty ?? "");
   const outputLines = outputText.split("\n");
   const diagCount = result?.diagnostics.length ?? 0;
 
@@ -392,6 +397,15 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
               <button
                 type="button"
                 role="tab"
+                aria-selected={outputTab === "map"}
+                className="play-out-tab"
+                onClick={() => setOutputTab("map")}
+              >
+                .map
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={outputTab === "passes"}
                 className="play-out-tab"
                 onClick={() => setOutputTab("passes")}
@@ -403,6 +417,23 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
 
           {outputTab !== "passes" ? (
             <div className="play-output-scroll">
+              {outputTab === "map" && result?.sourcemapJson ? (
+                <div className="play-map-banner">
+                  <span>
+                    ECMA-426 Source Map V3 ·{" "}
+                    {result.recoveredExact
+                      ? "lossless original source recovery verified ✓"
+                      : "chained multi-stage VLQ mappings"}
+                  </span>
+                  <button
+                    type="button"
+                    className="play-map-copy"
+                    onClick={() => onCopy(result.sourcemapJson!, "Copied Source Map V3 (.js.map)")}
+                  >
+                    Copy .map
+                  </button>
+                </div>
+              ) : null}
               <pre>
                 <code>
                   {outputLines.map((line, idx) => (
