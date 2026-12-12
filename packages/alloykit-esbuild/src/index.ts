@@ -5,8 +5,10 @@
  * optimization (@alloykit/ts).
  */
 
-import { readFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { readdir, readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ALLOYKIT_RUNTIME_SPECIFIERS = new Set([
@@ -50,6 +52,12 @@ import { transformXStateSource } from "@alloykit/xstate";
 import { transformTrpcSource } from "@alloykit/trpc";
 import { transformHonoSource } from "@alloykit/hono";
 import { runPreStagingConstFold, transformTsSource } from "@alloykit/ts/compiler";
+import { compileBundleAuto, type CompileBundleAutoOptions } from "@alloykit/alloyc";
+
+export type AlloyKitEsbuildPostBundleOptions = Omit<
+  CompileBundleAutoOptions,
+  "filePath" | "sourceMap" | "target" | "optimize"
+>;
 
 export interface AlloyKitEsbuildOptions extends Omit<EffectTransformOptions, "onDiagnostic"> {
   /** Diagnostic hook invoked per compiled or fallback site with `adapter` populated. */
@@ -80,12 +88,38 @@ export interface AlloyKitEsbuildOptions extends Omit<EffectTransformOptions, "on
   readonly sourcemap?: boolean;
   /** Target triple or short alias (e.g. "cloudflare-workerd-v8", "nodejs-node-v8"). */
   readonly target?: AlloyKitTargetInput;
+  /**
+   * Run AlloyKit's whole-program post-bundle compiler (`alloyc`, preferring native Rust
+   * `alloyc` with automatic TS fallback) in esbuild's `onEnd` hook instead of per-file.
+   * Works with both `write: false` (`result.outputFiles`) and `write: true` (`outfile`/`outdir`).
+   */
+  readonly postBundle?: boolean | AlloyKitEsbuildPostBundleOptions;
+  /**
+   * Run per-file transforms during `onLoad`.
+   * Defaults to `false` when `postBundle` is enabled, and `true` otherwise.
+   */
+  readonly perFile?: boolean;
   /** Additional custom AlloyKit adapters to run in the pipeline. */
   readonly adapters?: ReadonlyArray<AlloyKitAdapter>;
 }
 
+async function collectJsFilesInDir(dir: string): Promise<string[]> {
+  const out: string[] = [];
+  const entries = await readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...(await collectJsFilesInDir(full)));
+    } else if (entry.isFile() && /\.[cm]?js$/.test(entry.name)) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
 export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
   const filter = options.filter ?? /\.[cm]?[jt]sx?$/;
+  const runPerFile = options.perFile ?? !options.postBundle;
   const enabledBuiltins = new Set<string>();
   if (options.effect !== false) enabledBuiltins.add("effect");
   if (options.schema !== false) enabledBuiltins.add("schema");
@@ -99,12 +133,13 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
   return {
     name: "alloykit",
     setup(build) {
-      build.onResolve({ filter: /^@alloykit\/[a-z]+\/runtime$/ }, (args) => {
-        const resolved = resolveAlloyKitRuntime(args.path);
-        return resolved ? { path: resolved } : null;
-      });
+      if (runPerFile) {
+        build.onResolve({ filter: /^@alloykit\/[a-z]+\/runtime$/ }, (args) => {
+          const resolved = resolveAlloyKitRuntime(args.path);
+          return resolved ? { path: resolved } : null;
+        });
 
-      build.onLoad({ filter, namespace: "file" }, async (args) => {
+        build.onLoad({ filter, namespace: "file" }, async (args) => {
         if (args.path.includes("node_modules")) return null;
         let current = await readFile(args.path, "utf8");
         if (isSkippedLargeOrMinified(current)) return null;
@@ -244,8 +279,158 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
           return null;
         }
       });
+      }
+
+      if (options.postBundle) {
+        const pbOpts: AlloyKitEsbuildPostBundleOptions =
+          typeof options.postBundle === "object" ? options.postBundle : {};
+        const emitMap = options.sourcemap ?? Boolean(build.initialOptions.sourcemap);
+        const enc = new TextEncoder();
+
+        build.onEnd(async (result) => {
+          if (result.errors.length > 0) return;
+
+          // 1. In-memory builds (`write: false`): rewrite `result.outputFiles` in-place
+          if (result.outputFiles && result.outputFiles.length > 0) {
+            const byPath = new Map(result.outputFiles.map((f) => [f.path, f]));
+            for (const file of result.outputFiles) {
+              if (!/\.[cm]?js$/.test(file.path)) continue;
+              const mapFile = byPath.get(`${file.path}.map`);
+              const inputMap = mapFile?.text;
+              try {
+                const res = await compileBundleAuto(file.text, {
+                  filePath: file.path,
+                  ...(inputMap !== undefined ? { sourceMap: inputMap } : {}),
+                  ...(options.target !== undefined ? { target: options.target } : {}),
+                  ...(options.optimize !== undefined ? { optimize: options.optimize } : {}),
+                  ...(pbOpts.engine !== undefined ? { engine: pbOpts.engine } : {}),
+                  ...(pbOpts.nativeBinary !== undefined ? { nativeBinary: pbOpts.nativeBinary } : {}),
+                  minify: pbOpts.minify ?? true,
+                  frameworks: pbOpts.frameworks ?? true,
+                  tsOptimize: pbOpts.tsOptimize ?? true,
+                  ...(pbOpts.autoFreeBuffers !== undefined ? { autoFreeBuffers: pbOpts.autoFreeBuffers } : {}),
+                  ...(pbOpts.autoFreeMinBytes !== undefined ? { autoFreeMinBytes: pbOpts.autoFreeMinBytes } : {}),
+                  ...(pbOpts.esTarget !== undefined ? { esTarget: pbOpts.esTarget } : {}),
+                  emitSourceMap: pbOpts.emitSourceMap ?? (emitMap && inputMap !== undefined && pbOpts.engine !== "rust"),
+                });
+                file.contents = enc.encode(res.code);
+                Object.defineProperty(file, "text", { value: res.code, configurable: true, enumerable: true });
+                if (res.map && mapFile) {
+                  const mapJson = JSON.stringify(res.map);
+                  mapFile.contents = enc.encode(mapJson);
+                  Object.defineProperty(mapFile, "text", { value: mapJson, configurable: true, enumerable: true });
+                }
+              } catch (err) {
+                if (options.onUnsupported === "error") throw err;
+                options.onDiagnostic?.({
+                  adapter: "alloyc",
+                  filePath: file.path,
+                  kind: "fallback",
+                  site: "alloykit:esbuild:postBundle",
+                  reason: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
+            return;
+          }
+
+          // 2. On-disk builds (`write: true`, esbuild default)
+          if (build.initialOptions.write === false) return;
+          const absWorkingDir = build.initialOptions.absWorkingDir ?? process.cwd();
+          const jsTargets = new Set<string>();
+          if (result.metafile?.outputs) {
+            for (const outRel of Object.keys(result.metafile.outputs)) {
+              if (/\.[cm]?js$/.test(outRel)) {
+                jsTargets.add(resolve(absWorkingDir, outRel));
+              }
+            }
+          } else if (build.initialOptions.outfile) {
+            const p = resolve(absWorkingDir, build.initialOptions.outfile);
+            if (/\.[cm]?js$/.test(p) && existsSync(p)) jsTargets.add(p);
+          } else if (build.initialOptions.outdir) {
+            const outDir = resolve(absWorkingDir, build.initialOptions.outdir);
+            if (existsSync(outDir)) {
+              for (const p of await collectJsFilesInDir(outDir)) {
+                jsTargets.add(p);
+              }
+            }
+          }
+
+          for (const jsPath of jsTargets) {
+            const mapPath = `${jsPath}.map`;
+            const hasMap = existsSync(mapPath);
+            const code = await readFile(jsPath, "utf8");
+            const inputMap = hasMap ? await readFile(mapPath, "utf8") : undefined;
+            try {
+              const res = await compileBundleAuto(code, {
+                filePath: jsPath,
+                ...(inputMap !== undefined ? { sourceMap: inputMap } : {}),
+                ...(options.target !== undefined ? { target: options.target } : {}),
+                ...(options.optimize !== undefined ? { optimize: options.optimize } : {}),
+                ...(pbOpts.engine !== undefined ? { engine: pbOpts.engine } : {}),
+                ...(pbOpts.nativeBinary !== undefined ? { nativeBinary: pbOpts.nativeBinary } : {}),
+                minify: pbOpts.minify ?? true,
+                frameworks: pbOpts.frameworks ?? true,
+                tsOptimize: pbOpts.tsOptimize ?? true,
+                ...(pbOpts.autoFreeBuffers !== undefined ? { autoFreeBuffers: pbOpts.autoFreeBuffers } : {}),
+                ...(pbOpts.autoFreeMinBytes !== undefined ? { autoFreeMinBytes: pbOpts.autoFreeMinBytes } : {}),
+                ...(pbOpts.esTarget !== undefined ? { esTarget: pbOpts.esTarget } : {}),
+                emitSourceMap: pbOpts.emitSourceMap ?? (emitMap && inputMap !== undefined && pbOpts.engine !== "rust"),
+              });
+              await writeFile(jsPath, res.code, "utf8");
+              if (res.map && hasMap) {
+                await writeFile(mapPath, JSON.stringify(res.map), "utf8");
+              }
+            } catch (err) {
+              if (options.onUnsupported === "error") throw err;
+              options.onDiagnostic?.({
+                adapter: "alloyc",
+                filePath: jsPath,
+                kind: "fallback",
+                site: "alloykit:esbuild:postBundle",
+                reason: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
+        });
+      }
     },
   };
+}
+
+/**
+ * Shorthand for post-bundle-only esbuild integration powered by `alloyc` (native Rust preferred).
+ */
+export function alloykitEsbuildPostBundle(
+  options: Omit<AlloyKitEsbuildOptions, "postBundle" | "perFile"> & AlloyKitEsbuildPostBundleOptions = {},
+): Plugin {
+  const {
+    engine,
+    nativeBinary,
+    minify,
+    frameworks,
+    tsOptimize,
+    autoFreeBuffers,
+    autoFreeMinBytes,
+    esTarget,
+    emitSourceMap,
+    ...rest
+  } = options;
+  return alloykitEsbuild({
+    ...rest,
+    perFile: false,
+    postBundle: {
+      ...(engine !== undefined ? { engine } : {}),
+      ...(nativeBinary !== undefined ? { nativeBinary } : {}),
+      ...(minify !== undefined ? { minify } : {}),
+      ...(frameworks !== undefined ? { frameworks } : {}),
+      ...(tsOptimize !== undefined ? { tsOptimize } : {}),
+      ...(autoFreeBuffers !== undefined ? { autoFreeBuffers } : {}),
+      ...(autoFreeMinBytes !== undefined ? { autoFreeMinBytes } : {}),
+      ...(esTarget !== undefined ? { esTarget } : {}),
+      ...(emitSourceMap !== undefined ? { emitSourceMap } : {}),
+    },
+  });
 }
 
 export default alloykitEsbuild;

@@ -3,7 +3,8 @@
  * Runs Effect -> Schema -> Drizzle -> XState -> tRPC -> Hono -> custom adapters -> default @alloykit/ts.
  */
 
-import { readFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -47,6 +48,12 @@ import { transformXStateSource } from "@alloykit/xstate";
 import { transformTrpcSource } from "@alloykit/trpc";
 import { transformHonoSource } from "@alloykit/hono";
 import { runPreStagingConstFold, transformTsSource } from "@alloykit/ts/compiler";
+import { compileBundleAuto, type CompileBundleAutoOptions } from "@alloykit/alloyc";
+
+export type AlloyKitBunPostBundleOptions = Omit<
+  CompileBundleAutoOptions,
+  "filePath" | "sourceMap" | "target" | "optimize"
+>;
 
 export interface AlloyKitBunOptions extends Omit<EffectTransformOptions, "onDiagnostic"> {
   /** Diagnostic hook invoked per compiled or fallback site with `adapter` populated. */
@@ -70,12 +77,23 @@ export interface AlloyKitBunOptions extends Omit<EffectTransformOptions, "onDiag
   readonly sourcemap?: boolean;
   /** Target triple or short alias (defaults to "oven-bun-jsc"). */
   readonly target?: AlloyKitTargetInput;
+  /**
+   * Run AlloyKit's whole-program post-bundle compiler (`alloyc`, preferring native Rust
+   * `alloyc` with automatic TS fallback) in Bun.build's `onEnd` hook instead of per-file.
+   */
+  readonly postBundle?: boolean | AlloyKitBunPostBundleOptions;
+  /**
+   * Run per-file transforms during `onLoad`.
+   * Defaults to `false` when `postBundle` is enabled, and `true` otherwise.
+   */
+  readonly perFile?: boolean;
   /** Additional custom AlloyKit adapters to run in the pipeline. */
   readonly adapters?: ReadonlyArray<AlloyKitAdapter>;
 }
 
 export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
   const filter = options.filter ?? /\.[cm]?[jt]sx?$/;
+  const runPerFile = options.perFile ?? !options.postBundle;
   const enabledBuiltins = new Set<string>();
   if (options.effect !== false) enabledBuiltins.add("effect");
   if (options.schema !== false) enabledBuiltins.add("schema");
@@ -89,12 +107,13 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
   return {
     name: "alloykit",
     setup(build) {
-      build.onResolve({ filter: /^@alloykit\/[a-z]+\/runtime$/ }, (args) => {
-        const resolved = resolveAlloyKitRuntime(args.path);
-        return resolved ? { path: resolved } : undefined;
-      });
+      if (runPerFile) {
+        build.onResolve({ filter: /^@alloykit\/[a-z]+\/runtime$/ }, (args) => {
+          const resolved = resolveAlloyKitRuntime(args.path);
+          return resolved ? { path: resolved } : undefined;
+        });
 
-      build.onLoad({ filter }, async (args) => {
+        build.onLoad({ filter }, async (args) => {
         if (args.path.includes("node_modules")) return undefined;
         let current = await readFile(args.path, "utf8");
         if (isSkippedLargeOrMinified(current)) return undefined;
@@ -215,8 +234,104 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
           return undefined;
         }
       });
+      }
+
+      if (options.postBundle) {
+        const pbOpts: AlloyKitBunPostBundleOptions =
+          typeof options.postBundle === "object" ? options.postBundle : {};
+        const emitMap = Boolean(options.sourcemap);
+        const buildWithOnEnd = build as unknown as {
+          onEnd?: (
+            cb: (result: {
+              success?: boolean;
+              outputs?: ReadonlyArray<{ path: string; kind?: string; text?: () => Promise<string> }>;
+            }) => Promise<void> | void,
+          ) => void;
+        };
+
+        if (typeof buildWithOnEnd.onEnd === "function") {
+          buildWithOnEnd.onEnd(async (result) => {
+            if (result.success === false || !result.outputs) return;
+            for (const artifact of result.outputs) {
+              if (artifact.kind && artifact.kind !== "entry-point" && artifact.kind !== "chunk") continue;
+              if (!/\.[cm]?js$/.test(artifact.path) || !existsSync(artifact.path)) continue;
+
+              const mapPath = `${artifact.path}.map`;
+              const hasMap = existsSync(mapPath);
+              const code = await readFile(artifact.path, "utf8");
+              const inputMap = hasMap ? await readFile(mapPath, "utf8") : undefined;
+
+              try {
+                const res = await compileBundleAuto(code, {
+                  filePath: artifact.path,
+                  ...(inputMap !== undefined ? { sourceMap: inputMap } : {}),
+                  target: options.target ?? "oven-bun-jsc",
+                  ...(options.optimize !== undefined ? { optimize: options.optimize } : {}),
+                  ...(pbOpts.engine !== undefined ? { engine: pbOpts.engine } : {}),
+                  ...(pbOpts.nativeBinary !== undefined ? { nativeBinary: pbOpts.nativeBinary } : {}),
+                  minify: pbOpts.minify ?? true,
+                  frameworks: pbOpts.frameworks ?? true,
+                  tsOptimize: pbOpts.tsOptimize ?? true,
+                  ...(pbOpts.autoFreeBuffers !== undefined ? { autoFreeBuffers: pbOpts.autoFreeBuffers } : {}),
+                  ...(pbOpts.autoFreeMinBytes !== undefined ? { autoFreeMinBytes: pbOpts.autoFreeMinBytes } : {}),
+                  ...(pbOpts.esTarget !== undefined ? { esTarget: pbOpts.esTarget } : {}),
+                  emitSourceMap: pbOpts.emitSourceMap ?? (emitMap && inputMap !== undefined && pbOpts.engine !== "rust"),
+                });
+                await writeFile(artifact.path, res.code, "utf8");
+                if (res.map && hasMap) {
+                  await writeFile(mapPath, JSON.stringify(res.map), "utf8");
+                }
+              } catch (err) {
+                if (options.onUnsupported === "error") throw err;
+                options.onDiagnostic?.({
+                  adapter: "alloyc",
+                  filePath: artifact.path,
+                  kind: "fallback",
+                  site: "alloykit:bun:postBundle",
+                  reason: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
+          });
+        }
+      }
     },
   };
+}
+
+/**
+ * Shorthand for post-bundle-only Bun.build integration powered by `alloyc` (native Rust preferred).
+ */
+export function alloykitBunPostBundle(
+  options: Omit<AlloyKitBunOptions, "postBundle" | "perFile"> & AlloyKitBunPostBundleOptions = {},
+): BunPlugin {
+  const {
+    engine,
+    nativeBinary,
+    minify,
+    frameworks,
+    tsOptimize,
+    autoFreeBuffers,
+    autoFreeMinBytes,
+    esTarget,
+    emitSourceMap,
+    ...rest
+  } = options;
+  return alloykitBun({
+    ...rest,
+    perFile: false,
+    postBundle: {
+      ...(engine !== undefined ? { engine } : {}),
+      ...(nativeBinary !== undefined ? { nativeBinary } : {}),
+      ...(minify !== undefined ? { minify } : {}),
+      ...(frameworks !== undefined ? { frameworks } : {}),
+      ...(tsOptimize !== undefined ? { tsOptimize } : {}),
+      ...(autoFreeBuffers !== undefined ? { autoFreeBuffers } : {}),
+      ...(autoFreeMinBytes !== undefined ? { autoFreeMinBytes } : {}),
+      ...(esTarget !== undefined ? { esTarget } : {}),
+      ...(emitSourceMap !== undefined ? { emitSourceMap } : {}),
+    },
+  });
 }
 
 export default alloykitBun;

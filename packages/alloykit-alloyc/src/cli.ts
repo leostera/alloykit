@@ -13,7 +13,7 @@ import { readdir, readFile, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AlloyKitTargetInput, OptimizePreset } from "@alloykit/core";
-import { compileBundle } from "./pipeline.js";
+import { compileBundleAuto, type AlloycEngine } from "./native.js";
 
 interface ParsedArgs {
   inputPath?: string;
@@ -21,6 +21,7 @@ interface ParsedArgs {
   sourceMapPath?: string;
   autoSourceMap: boolean;
   emitSourceMap?: boolean;
+  engine: AlloycEngine;
   frameworks: boolean;
   tsOptimize: boolean;
   autoFreeBuffers: boolean;
@@ -53,6 +54,7 @@ Options:
   --no-auto-free-buffers    Disable automatic ArrayBuffer transfer(0) reclamation
   --auto-free-min-bytes <n> Minimum buffer size for auto transfer(0) (default: 4096)
   --optimize <preset>       Optimization preset: speed | balanced | size (default: balanced)
+  --engine <auto|rust|ts>   Compiler backend: auto (prefer native Rust alloyc), rust, or ts (default: auto)
   --target <triple>         AIR target triple (cloudflare-workerd-v8, oven-bun-jsc, mozilla-firefox-spidermonkey, generic-es-any)
   --es-target <es>          JS output syntax target (default: es2022)
   --stats                   Print size reduction & compile timing summary to stderr
@@ -63,6 +65,7 @@ Options:
 export function parseCliArgs(argv: ReadonlyArray<string>): ParsedArgs {
   const out: ParsedArgs = {
     autoSourceMap: true,
+    engine: "auto",
     frameworks: true,
     tsOptimize: true,
     autoFreeBuffers: true,
@@ -116,6 +119,12 @@ export function parseCliArgs(argv: ReadonlyArray<string>): ParsedArgs {
         throw new Error(`--optimize must be "speed", "balanced", or "size"`);
       }
       out.optimize = next;
+    } else if (arg === "--engine") {
+      const next = argv[++i];
+      if (next !== "auto" && next !== "rust" && next !== "ts") {
+        throw new Error(`--engine must be "auto", "rust", or "ts"`);
+      }
+      out.engine = next;
     } else if (arg === "--es-target") {
       const next = argv[++i];
       if (!next) throw new Error("--es-target requires a value (e.g. es2022)");
@@ -184,8 +193,9 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
     inputMapJson = await readFile(candidateMapPath, "utf8");
   }
 
-  const res = await compileBundle(inputCode, {
+  const res = await compileBundleAuto(inputCode, {
     filePath: absInput,
+    engine: args.engine,
     ...(inputMapJson !== undefined ? { sourceMap: inputMapJson } : {}),
     ...(args.emitSourceMap !== undefined ? { emitSourceMap: args.emitSourceMap } : {}),
     frameworks: args.frameworks,
@@ -213,17 +223,33 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
   }
 
   if (args.json) {
-    process.stderr.write(JSON.stringify({ stats: res.stats, timings: res.timings }, null, 2) + "\n");
+    if (res.engine === "rust" && res.nativeStats) {
+      process.stderr.write(JSON.stringify({ engine: "rust", stats: res.nativeStats }, null, 2) + "\n");
+    } else if (res.tsResult) {
+      process.stderr.write(
+        JSON.stringify({ engine: "ts", stats: res.tsResult.stats, timings: res.tsResult.timings }, null, 2) + "\n",
+      );
+    }
   } else if (args.stats) {
-    const s = res.stats;
-    const t = res.timings;
-    const lines = [
-      `alloyc ${basename(absInput)} -> ${effectiveOutputPath ? basename(effectiveOutputPath) : "stdout"} [${res.targetProfile.triple}] (${t.totalMs} ms)`,
-      `  size   : ${fmtKB(s.inputBytes)} -> ${fmtKB(s.outputBytes)} (${fmtPct(s.inputBytes, s.outputBytes)}) | gzip: ${fmtKB(s.inputGzipBytes)} -> ${fmtKB(s.outputGzipBytes)} (${fmtPct(s.inputGzipBytes, s.outputGzipBytes)})`,
-      `  aot    : schemas=${s.schemasCompiled}, hono=${s.honoAppsCompiled}, trpc=${s.trpcRoutersCompiled}, xstate=${s.xstateMachinesCompiled}/${s.xstateActorsCompiled}, ts=${s.tsSitesCompiled}`,
-      `  erased : ${s.erasedPackages.length > 0 ? s.erasedPackages.join(", ") : "(none)"} (${s.deletedLibraryStatements} statements)`,
-    ];
-    process.stderr.write(lines.join("\n") + "\n");
+    if (res.engine === "rust" && res.nativeStats) {
+      const ns = res.nativeStats;
+      const lines = [
+        `alloyc(rs) ${basename(absInput)} -> ${effectiveOutputPath ? basename(effectiveOutputPath) : "stdout"} [${ns.target}] (${ns.total_ms} ms)`,
+        `  size   : ${fmtKB(ns.input_bytes)} -> ${fmtKB(ns.output_bytes)} (${fmtPct(ns.input_bytes, ns.output_bytes)})`,
+        `  passes : adapters=${ns.adapter_sites}, erased=[${ns.erased_packages.join(", ")}] (${ns.deleted_library_statements} stmts), const_fold=${ns.const_fold_sites}`,
+      ];
+      process.stderr.write(lines.join("\n") + "\n");
+    } else if (res.tsResult) {
+      const s = res.tsResult.stats;
+      const t = res.tsResult.timings;
+      const lines = [
+        `alloyc ${basename(absInput)} -> ${effectiveOutputPath ? basename(effectiveOutputPath) : "stdout"} [${res.tsResult.targetProfile.triple}] (${t.totalMs} ms)`,
+        `  size   : ${fmtKB(s.inputBytes)} -> ${fmtKB(s.outputBytes)} (${fmtPct(s.inputBytes, s.outputBytes)}) | gzip: ${fmtKB(s.inputGzipBytes)} -> ${fmtKB(s.outputGzipBytes)} (${fmtPct(s.inputGzipBytes, s.outputGzipBytes)})`,
+        `  aot    : schemas=${s.schemasCompiled}, hono=${s.honoAppsCompiled}, trpc=${s.trpcRoutersCompiled}, xstate=${s.xstateMachinesCompiled}/${s.xstateActorsCompiled}, ts=${s.tsSitesCompiled}`,
+        `  erased : ${s.erasedPackages.length > 0 ? s.erasedPackages.join(", ") : "(none)"} (${s.deletedLibraryStatements} statements)`,
+      ];
+      process.stderr.write(lines.join("\n") + "\n");
+    }
   }
 
   return 0;

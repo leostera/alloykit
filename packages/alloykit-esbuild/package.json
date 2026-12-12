@@ -17,6 +17,7 @@
     "LICENSE"
   ],
   "dependencies": {
+    "@alloykit/alloyc": "workspace:*",
     "@alloykit/core": "workspace:*",
     "@alloykit/drizzle": "workspace:*",
     "@alloykit/effect": "workspace:*",

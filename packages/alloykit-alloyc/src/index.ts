@@ -37,3 +37,16 @@ export {
   computeDeadLibraryEraseEdits,
   type EraseLibraryResult,
 } from "./erase.js";
+
+export {
+  compileBundleAuto,
+  compileBundleNative,
+  compileFileNative,
+  resolveNativeAlloycBinary,
+  type AlloycEngine,
+  type CompileBundleAutoOptions,
+  type CompileBundleAutoResult,
+  type NativeAlloycStats,
+  type NativeCompileOptions,
+  type NativeCompileResult,
+} from "./native.js";
