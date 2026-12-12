@@ -46,7 +46,7 @@ import { transformXStateSource } from "@alloykit/xstate";
 import { transformTrpcSource } from "@alloykit/trpc";
 import { transformHonoSource } from "@alloykit/hono";
 import { runPreStagingConstFold, transformTsSource } from "@alloykit/ts/compiler";
-import { compileBundleAuto, type CompileBundleAutoOptions } from "@alloykit/alloyc";
+import { compileBundleAuto, forwardNativeDiagnostics, type CompileBundleAutoOptions } from "@alloykit/alloyc";
 
 export type AlloyKitPostBundleOptions = Omit<
   CompileBundleAutoOptions,
@@ -290,6 +290,7 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
                 if (res.map && mapAsset && mapAsset.type === "asset") {
                   mapAsset.source = JSON.stringify(res.map);
                 }
+                forwardNativeDiagnostics(res, fileName, options.onDiagnostic);
               } catch (err) {
                 if (options.onUnsupported === "error") throw err;
                 options.onDiagnostic?.({

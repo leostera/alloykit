@@ -7,7 +7,7 @@
  */
 
 import type { AlloyKitDiagnostic, AlloyKitTargetInput, OptimizePreset } from "@alloykit/core";
-import { compileBundleAuto, type CompileBundleAutoOptions } from "@alloykit/alloyc";
+import { compileBundleAuto, forwardNativeDiagnostics, type CompileBundleAutoOptions } from "@alloykit/alloyc";
 
 export type AlloyKitRolldownOptions = Omit<
   CompileBundleAutoOptions,
@@ -87,6 +87,7 @@ export function alloykitRolldown(options: AlloyKitRolldownOptions = {}): AlloyKi
           if (res.map && mapAsset && mapAsset.type === "asset") {
             mapAsset.source = JSON.stringify(res.map);
           }
+          forwardNativeDiagnostics(res, fileName, options.onDiagnostic);
         } catch (err) {
           if (options.onUnsupported === "error") throw err;
           options.onDiagnostic?.({
