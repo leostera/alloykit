@@ -892,10 +892,16 @@ class FuelEvaluator {
         const sep = args[0] === undefined ? "," : String(args[0]);
         return arr.map((x) => (x === null || x === undefined ? "" : String(x))).join(sep);
       }
-      case "includes":
-        return arr.includes(args[0]);
-      case "indexOf":
-        return arr.indexOf(args[0]);
+      case "includes": {
+        if (args.length > 2) this.abort();
+        if (args.length === 2 && args[1] !== undefined && typeof args[1] !== "number") this.abort();
+        return args.length >= 2 ? arr.includes(args[0], args[1] as number | undefined) : arr.includes(args[0]);
+      }
+      case "indexOf": {
+        if (args.length > 2) this.abort();
+        if (args.length === 2 && args[1] !== undefined && typeof args[1] !== "number") this.abort();
+        return args.length >= 2 ? arr.indexOf(args[0], args[1] as number | undefined) : arr.indexOf(args[0]);
+      }
       case "push": {
         if (!this.localOwned.has(arr)) this.abort();
         if (arr.length + args.length > MAX_COLLECTION_LEN) this.abort();
@@ -914,12 +920,25 @@ class FuelEvaluator {
       case "toUpperCase": return s.toUpperCase();
       case "trim": return s.trim();
       case "slice": return s.slice(args[0] as number | undefined, args[1] as number | undefined);
-      case "startsWith": return typeof args[0] === "string" ? s.startsWith(args[0]) : this.abort();
-      case "endsWith": return typeof args[0] === "string" ? s.endsWith(args[0]) : this.abort();
-      case "includes": return typeof args[0] === "string" ? s.includes(args[0]) : this.abort();
+      case "startsWith": {
+        if (typeof args[0] !== "string" || args.length > 2) this.abort();
+        if (args.length === 2 && args[1] !== undefined && typeof args[1] !== "number") this.abort();
+        return args.length >= 2 ? s.startsWith(args[0], args[1] as number | undefined) : s.startsWith(args[0]);
+      }
+      case "endsWith": {
+        if (typeof args[0] !== "string" || args.length > 2) this.abort();
+        if (args.length === 2 && args[1] !== undefined && typeof args[1] !== "number") this.abort();
+        return args.length >= 2 ? s.endsWith(args[0], args[1] as number | undefined) : s.endsWith(args[0]);
+      }
+      case "includes": {
+        if (typeof args[0] !== "string" || args.length > 2) this.abort();
+        if (args.length === 2 && args[1] !== undefined && typeof args[1] !== "number") this.abort();
+        return args.length >= 2 ? s.includes(args[0], args[1] as number | undefined) : s.includes(args[0]);
+      }
       case "split": {
-        if (typeof args[0] !== "string") this.abort();
-        const out = s.split(args[0]);
+        if (typeof args[0] !== "string" || args.length > 2) this.abort();
+        if (args.length === 2 && args[1] !== undefined && typeof args[1] !== "number") this.abort();
+        const out = args.length >= 2 ? s.split(args[0], args[1] as number | undefined) : s.split(args[0]);
         if (out.length > MAX_COLLECTION_LEN) this.abort();
         this.localOwned.add(out);
         return out;

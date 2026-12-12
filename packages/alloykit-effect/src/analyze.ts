@@ -1625,6 +1625,26 @@ async function applyEffectOp(
   }
 }
 
+function hasLexicalThisOrArguments(body: ts.Block): boolean {
+  let found = false;
+  const visit = (n: ts.Node): void => {
+    if (found) return;
+    if (n.kind === ts.SyntaxKind.ThisKeyword) {
+      found = true;
+      return;
+    }
+    if (ts.isIdentifier(n) && n.text === "arguments") {
+      found = true;
+      return;
+    }
+    // Arrow functions inherit lexical `this` and `arguments` from the enclosing generator!
+    if (ts.isFunctionLike(n) && !ts.isArrowFunction(n)) return;
+    ts.forEachChild(n, visit);
+  };
+  visit(body);
+  return found;
+}
+
 /** Analyze `Effect.gen(function* () { ... })` into GenStep[] + exact EffectCaps. */
 async function analyzeGenCall(
   u: ts.CallExpression,
@@ -1639,6 +1659,9 @@ async function analyzeGenCall(
   const genFn = unwrapParens(u.arguments[0]!);
   if (!ts.isFunctionExpression(genFn) || !genFn.asteriskToken) {
     throw new AlloyEffectUnsupportedError("Effect.gen expects a generator function* () { ... }");
+  }
+  if (hasLexicalThisOrArguments(genFn.body)) {
+    throw new AlloyEffectUnsupportedError("Effect.gen body references lexical `this` or `arguments`");
   }
   return analyzeGenBody(genFn.body, ctx, extendShadowedScope(genFn, shadowed), localServiceVars, extra);
 }

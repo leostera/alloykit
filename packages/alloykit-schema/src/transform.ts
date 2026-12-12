@@ -916,6 +916,8 @@ function collectCallSites(
   readonly prunableBindings: Set<string>;
   readonly prunableSchemaModules: Set<string>;
   readonly pureExportEdits: TextEdit[];
+  readonly arkTypeErrorChecks: Array<{ readonly binNode: ts.BinaryExpression; readonly rhsNode: ts.Expression }>;
+  readonly hasEscapingArkTypeErrorsRef: boolean;
 } {
   const imports = collectImportBindings(sf);
 
@@ -928,6 +930,8 @@ function collectCallSites(
   const valibotNamedFns = new Map<string, "parse" | "safeParse" | "is">();
   const valibotSeeds = new Set<string>();
   const arkSeeds = new Set<string>();
+  const arkTypeBindings = new Set<string>();
+  const arkErrorsBindings = new Set<string>();
   const yupSeeds = new Set<string>();
   const jsonSchemaNamedFns = new Set<string>();
   const jsonSchemaNamespaces = new Set<string>();
@@ -961,6 +965,8 @@ function collectCallSites(
       }
     } else if (ARKTYPE_SPECIFIERS.has(imp.moduleSpecifier)) {
       arkSeeds.add(imp.localName);
+      if (imp.importedName === "type") arkTypeBindings.add(imp.localName);
+      else if (imp.importedName === "ArkErrors") arkErrorsBindings.add(imp.localName);
     } else if (YUP_SPECIFIERS.has(imp.moduleSpecifier)) {
       yupSeeds.add(imp.localName);
     } else if (imp.moduleSpecifier === "@valibot/to-json-schema") {
@@ -1119,8 +1125,48 @@ function collectCallSites(
     return safe;
   };
 
+  const arkTypeErrorChecks: Array<{ readonly binNode: ts.BinaryExpression; readonly rhsNode: ts.Expression }> = [];
+  const handledArkErrorsNodes = new Set<ts.Node>();
+  let hasEscapingArkTypeErrorsRef = false;
+  const isArkErrorsExpr = (expr: ts.Expression, sh: ReadonlySet<string>): boolean => {
+    const u = unwrapParens(expr);
+    if (ts.isIdentifier(u) && arkErrorsBindings.has(u.text) && !sh.has(u.text)) return true;
+    if (
+      ts.isPropertyAccessExpression(u) &&
+      !u.questionDotToken &&
+      u.name.text === "errors" &&
+      ts.isIdentifier(u.expression) &&
+      arkTypeBindings.has(u.expression.text) &&
+      !sh.has(u.expression.text)
+    ) {
+      return true;
+    }
+    return false;
+  };
+
   const visit = (node: ts.Node, shadowed: ReadonlySet<string>): void => {
     if (skipSubtree.has(node)) return;
+
+    if (
+      arkSeeds.size > 0 &&
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword &&
+      isArkErrorsExpr(node.right, shadowed)
+    ) {
+      arkTypeErrorChecks.push({ binNode: node, rhsNode: node.right });
+      handledArkErrorsNodes.add(unwrapParens(node.right));
+      visit(node.left, shadowed);
+      return;
+    }
+    if (
+      arkSeeds.size > 0 &&
+      !handledArkErrorsNodes.has(node) &&
+      ts.isExpression(node) &&
+      isArkErrorsExpr(node, shadowed) &&
+      !(ts.isImportSpecifier(node.parent) || ts.isImportClause(node.parent))
+    ) {
+      hasEscapingArkTypeErrorsRef = true;
+    }
 
     if (ts.isCallExpression(node)) {
       // 1. Explicit macro calls: compile(S), compileJson(S), compileStringify(S)
@@ -1559,6 +1605,9 @@ function collectCallSites(
   };
 
   visit(sf, new Set<string>());
+  const filteredSites = hasEscapingArkTypeErrorsRef
+    ? sites.filter((s) => !(s.autoStyle === "arktype" && s.autoMethod === "apply"))
+    : sites;
   const allSchemaConstNames = new Set<string>([
     ...zodBindings.schemaConstNames,
     ...valibotBindings.schemaConstNames,
@@ -1568,7 +1617,15 @@ function collectCallSites(
   const pureExportEdits = auto
     ? collectPureExportedSchemaEdits(sf, source, allSchemaNames, allSchemaConstNames)
     : [];
-  return { sites, helpers, prunableBindings, prunableSchemaModules, pureExportEdits };
+  return {
+    sites: filteredSites,
+    helpers,
+    prunableBindings,
+    prunableSchemaModules,
+    pureExportEdits,
+    arkTypeErrorChecks,
+    hasEscapingArkTypeErrorsRef,
+  };
 }
 
 /**
@@ -1605,7 +1662,8 @@ export async function transformSchemaSource(
   const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.ESNext, true);
   const auto = options.auto ?? true;
   const onUnsupported = options.onUnsupported ?? "fallback";
-  const { sites, helpers, prunableBindings, prunableSchemaModules, pureExportEdits } = collectCallSites(sf, source, filePath, auto);
+  const { sites, helpers, prunableBindings, prunableSchemaModules, pureExportEdits, arkTypeErrorChecks } =
+    collectCallSites(sf, source, filePath, auto);
   if (sites.length === 0 && helpers.length === 0) {
     if (pureExportEdits.length === 0) return null;
     return { code: applyTextEdits(source, pureExportEdits), compiledSites: 0, fallbackSites: 0 };
@@ -1702,6 +1760,8 @@ export async function transformSchemaSource(
 
   let compiledSites = 0;
   let fallbackSites = 0;
+  let compiledArkApplySites = 0;
+  let failedArkApplySites = 0;
   let schemaCounter = 0;
   const jsonStringConsts = new Map<string, string>();
 
@@ -1846,6 +1906,9 @@ export async function transformSchemaSource(
           console.warn(`[alloykit/schema] fallback at ${filePath} (${site.label}): ${reason}`);
         }
         fallbackSites++;
+        if (site.autoStyle === "arktype" && site.autoMethod === "apply") {
+          failedArkApplySites++;
+        }
         options.onDiagnostic?.({
           adapter: "schema",
           filePath,
@@ -1895,6 +1958,9 @@ export async function transformSchemaSource(
     }
 
     compiledSites++;
+    if (site.autoStyle === "arktype" && site.autoMethod === "apply") {
+      compiledArkApplySites++;
+    }
     options.onDiagnostic?.({
       adapter: "schema",
       filePath,
@@ -2027,6 +2093,27 @@ export async function transformSchemaSource(
         });
       }
       // For Zod: `schema.safeParse(x)` / `schema.parse(x)` already matches compiled parser API!
+    }
+  }
+
+  if (compiledArkApplySites > 0 && arkTypeErrorChecks.length > 0) {
+    allUsedRuntime.add("ArkTypeErrors");
+    for (const chk of arkTypeErrorChecks) {
+      if (failedArkApplySites === 0) {
+        edits.push({
+          start: chk.rhsNode.getStart(sf),
+          end: chk.rhsNode.getEnd(),
+          replacement: `${rtPrefix}ArkTypeErrors`,
+        });
+      } else {
+        const lhsSrc = source.slice(chk.binNode.left.getStart(sf), chk.binNode.left.getEnd());
+        const rhsSrc = source.slice(chk.rhsNode.getStart(sf), chk.rhsNode.getEnd());
+        edits.push({
+          start: chk.binNode.getStart(sf),
+          end: chk.binNode.getEnd(),
+          replacement: `((${lhsSrc}) instanceof (${rhsSrc}) || (${lhsSrc}) instanceof ${rtPrefix}ArkTypeErrors)`,
+        });
+      }
     }
   }
 

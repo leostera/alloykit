@@ -34,6 +34,7 @@ const ALL_SUITES: ReadonlyArray<SuiteDef> = [
   { id: "audit10", file: "test/audit10-soundness.test.ts", timeoutMs: 30_000 },
   { id: "audit11", file: "test/audit11-soundness.test.ts", timeoutMs: 30_000 },
   { id: "audit12", file: "test/audit12-soundness.test.ts", timeoutMs: 30_000 },
+  { id: "audit13", file: "test/audit13-soundness.test.ts", timeoutMs: 30_000 },
   { id: "alloyc", file: "test/alloyc-oracle.test.ts", timeoutMs: 30_000 },
   { id: "plugins", file: "test/plugins-postbundle.test.ts", timeoutMs: 30_000 },
   { id: "hono", file: "test/hono-oracle.test.ts", timeoutMs: 30_000 },

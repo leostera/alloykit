@@ -71,7 +71,9 @@ function hasForbiddenInSameFn(node: ts.Node): boolean {
       found = true;
       return;
     }
-    if (n !== node && ts.isFunctionLike(n)) return;
+    // Arrow functions inherit lexical `this` and `arguments` from the enclosing generator!
+    // Only non-arrow function-like nodes (`function`, methods, accessors, constructors) rebind them.
+    if (n !== node && ts.isFunctionLike(n) && !ts.isArrowFunction(n)) return;
     ts.forEachChild(n, visit);
   };
   visit(node);

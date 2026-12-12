@@ -125,9 +125,25 @@ function emitChecks(ctx: EmitCtx, v: string, pathExpr: string, checks: ReadonlyA
         out += `if (!(${v} >= ${JSON.stringify(min)} && ${v} <= ${JSON.stringify(max)})) ${failStmt(ctx, pathExpr, `expected between ${min} and ${max}`)}\n`;
         break;
       }
-      case "effect/schema/isMultipleOf":
-        out += `if (${v} % ${JSON.stringify(p.divisor)} !== 0) ${failStmt(ctx, pathExpr, `expected multiple of ${p.divisor}`)}\n`;
+      case "effect/schema/isMultipleOf": {
+        const div = Number(p.divisor);
+        if (!Number.isFinite(div) || div === 0) {
+          throw new AlloyEffectUnsupportedError(`Invalid Effect Schema v4 isMultipleOf divisor: ${String(p.divisor)}`);
+        }
+        const absDiv = Math.abs(div);
+        if (Number.isInteger(absDiv)) {
+          out += `if (!Number.isInteger(${v}) || ${v} % ${JSON.stringify(absDiv)} !== 0) ${failStmt(ctx, pathExpr, `expected multiple of ${absDiv}`)}\n`;
+        } else {
+          // Exact BigInt scientific-integer remainder matching Effect v4 Number.remainder
+          const sci = absDiv.toExponential();
+          const eIdx = sci.indexOf("e");
+          const digits = sci.slice(0, eIdx).replace(".", "");
+          const dCoeff = BigInt(digits);
+          const dExp = Number(sci.slice(eIdx + 1)) - digits.length + 1;
+          out += `if (!Number.isFinite(${v}) || (() => { const _s = Number.isInteger(${v}) ? [BigInt(${v}), 0] : (() => { const _e = Math.abs(${v}).toExponential(); const _i = _e.indexOf("e"); const _d = _e.slice(0, _i).replace(".", ""); return [BigInt(_d) * (${v} < 0 ? -1n : 1n), Number(_e.slice(_i + 1)) - _d.length + 1]; })(); const _m = _s[1] < ${dExp} ? _s[1] : ${dExp}; return (_s[0] * 10n ** BigInt(_s[1] - _m)) % (${dCoeff}n * 10n ** BigInt(${dExp} - _m)) !== 0n; })()) ${failStmt(ctx, pathExpr, `expected multiple of ${absDiv}`)}\n`;
+        }
         break;
+      }
       default:
         throw new AlloyEffectUnsupportedError(`Unsupported Effect Schema v4 check: ${id ?? chk._tag ?? "unknown"}`);
     }
@@ -278,8 +294,8 @@ function emitNode(ctx: EmitCtx, ast: RawAst, v: string, pathExpr: string, hints?
           }
           const propVar = nextVar(ctx, "_p");
           const propPath = `${pathExpr} + "." + ${keyLit}`;
-          if (!rejectsUndefined(prop.type)) {
-            code += `if (!(${keyLit} in ${v})) ${failStmt(ctx, propPath, "missing required property")}\n`;
+          if (!rejectsUndefined(prop.type) || prop.name in Object.prototype) {
+            code += `if (!Object.prototype.hasOwnProperty.call(${v}, ${keyLit})) ${failStmt(ctx, propPath, "missing required property")}\n`;
           }
           code += `let ${propVar} = ${v}[${keyLit}];\n`;
           code += emitNode(ctx, prop.type, propVar, propPath);
@@ -305,21 +321,28 @@ function emitNode(ctx: EmitCtx, ast: RawAst, v: string, pathExpr: string, hints?
         const propVar = nextVar(ctx, "_p");
         const propPath = `${pathExpr} + "." + ${keyLit}`;
         const propCheck = emitNode(ctx, prop.type, propVar, propPath);
+        const assignOut =
+          prop.name === "__proto__"
+            ? `Object.defineProperty(${outVar}, "__proto__", { value: ${propVar}, enumerable: true, writable: true, configurable: true });`
+            : `${outVar}[${keyLit}] = ${propVar};`;
         if (isOpt) {
-          code += `if (${keyLit} in ${v}) {\n`;
+          // Audit #12/13 R12-18/R12-19:
+          // - Use own-property check so inherited Object.prototype keys (e.g. `toString`) are never copied.
+          // - Run `propCheck` unconditionally when own key is present: `Schema.optional(T)` has `Union(T, Undefined)`
+          //   so `{ k: undefined }` passes, while `Schema.optionalKey(T)` has `T` so `{ k: undefined }` is rejected!
+          // - Use `Object.defineProperty` for `"__proto__"` to prevent prototype pollution.
+          code += `if (Object.prototype.hasOwnProperty.call(${v}, ${keyLit})) {\n`;
           code += `  let ${propVar} = ${v}[${keyLit}];\n`;
-          code += `  if (${propVar} !== undefined) {\n`;
           code += propCheck;
-          code += `  }\n`;
-          code += `  ${outVar}[${keyLit}] = ${propVar};\n`;
+          code += `  ${assignOut}\n`;
           code += `}\n`;
         } else {
-          if (!rejectsUndefined(prop.type)) {
-            code += `if (!(${keyLit} in ${v})) ${failStmt(ctx, propPath, "missing required property")}\n`;
+          if (!rejectsUndefined(prop.type) || prop.name in Object.prototype) {
+            code += `if (!Object.prototype.hasOwnProperty.call(${v}, ${keyLit})) ${failStmt(ctx, propPath, "missing required property")}\n`;
           }
           code += `let ${propVar} = ${v}[${keyLit}];\n`;
           code += propCheck;
-          code += `${outVar}[${keyLit}] = ${propVar};\n`;
+          code += `${assignOut}\n`;
         }
       }
       code += `${v} = ${outVar};\n`;
