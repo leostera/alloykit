@@ -1,0 +1,120 @@
+{
+  "runtime": {
+    "node": "26.14.0",
+    "v8": "14.6.202.34-node.58",
+    "arch": "arm64",
+    "platform": "darwin",
+    "elapsedMs": 51748
+  },
+  "stringDispatch": [
+    {
+      "arms": 4,
+      "ifElseChainNs": 959.41,
+      "hoistedNullProtoIntSwitchNs": 703.23,
+      "hoistedMapIntSwitchNs": 700.04,
+      "inlineNullProtoIntSwitchNs": 1991.29,
+      "speedupVsIfElse": 1.36,
+      "speedupVsMap": 1,
+      "speedupVsInlineAlloc": 2.83
+    },
+    {
+      "arms": 8,
+      "ifElseChainNs": 1009.49,
+      "hoistedNullProtoIntSwitchNs": 592.79,
+      "hoistedMapIntSwitchNs": 767.98,
+      "inlineNullProtoIntSwitchNs": 3102.48,
+      "speedupVsIfElse": 1.7,
+      "speedupVsMap": 1.3,
+      "speedupVsInlineAlloc": 5.23
+    },
+    {
+      "arms": 16,
+      "ifElseChainNs": 808.32,
+      "hoistedNullProtoIntSwitchNs": 530.95,
+      "hoistedMapIntSwitchNs": 805.21,
+      "inlineNullProtoIntSwitchNs": 6879.92,
+      "speedupVsIfElse": 1.52,
+      "speedupVsMap": 1.52,
+      "speedupVsInlineAlloc": 12.96
+    },
+    {
+      "arms": 32,
+      "ifElseChainNs": 1898.87,
+      "hoistedNullProtoIntSwitchNs": 600.65,
+      "hoistedMapIntSwitchNs": 887.15,
+      "inlineNullProtoIntSwitchNs": 9167.42,
+      "speedupVsIfElse": 3.16,
+      "speedupVsMap": 1.48,
+      "speedupVsInlineAlloc": 15.26
+    },
+    {
+      "arms": 64,
+      "ifElseChainNs": 2925.6,
+      "hoistedNullProtoIntSwitchNs": 334.72,
+      "hoistedMapIntSwitchNs": 746.2,
+      "inlineNullProtoIntSwitchNs": 13207.95,
+      "speedupVsIfElse": 8.74,
+      "speedupVsMap": 2.23,
+      "speedupVsInlineAlloc": 39.46
+    }
+  ],
+  "hiddenClasses": {
+    "monomorphicReadNs": 17.67,
+    "polymorphicReadNs": 134.36,
+    "deleteDictReadNs": 131.4,
+    "readSpeedupVsPoly": 7.6,
+    "readSpeedupVsDelete": 7.44,
+    "monomorphicAllocReadNs": 11.59,
+    "polymorphicAllocReadNs": 84.81,
+    "deleteAllocReadNs": 760.89,
+    "allocSpeedupVsDelete": 65.65
+  },
+  "packedArrays": {
+    "packedSmiSumNs": 72.29,
+    "holeySmiSumNs": 68.33,
+    "speedupPackedVsHoley": 0.95
+  },
+  "nodeJsonAndBuffers": {
+    "responseInlineHeadersNs": 7527.33,
+    "responseHoistedPlainHeadersNs": 5268.47,
+    "responseHoistedHeadersInstNs": 5289.68,
+    "responseStaticJsonNs": 7069.36,
+    "hoistedPlainSpeedupVsResponseJson": 1.34,
+    "hoistedPlainSpeedupVsHeadersInst": 1,
+    "bufferByteLengthNs": 144.47,
+    "textEncoderByteLengthNs": 717.96,
+    "byteLengthSpeedup": 4.97,
+    "bufferFromUtf8Ns": 283.27,
+    "textEncoderEncodeNs": 709.03,
+    "utf8EncodeSpeedup": 2.5,
+    "bufferConcatNs": 397.43,
+    "uint8ArrayConcatNs": 724.76,
+    "concatSpeedup": 1.82
+  },
+  "autoFreeTransfer": [
+    {
+      "bytes": 1024,
+      "noFreeNs": 4913.63,
+      "autoFreeTransfer0Ns": 861.11,
+      "speedupAutoFree": 5.71
+    },
+    {
+      "bytes": 4096,
+      "noFreeNs": 8194.08,
+      "autoFreeTransfer0Ns": 906.11,
+      "speedupAutoFree": 9.04
+    },
+    {
+      "bytes": 16384,
+      "noFreeNs": 15483.17,
+      "autoFreeTransfer0Ns": 3113.42,
+      "speedupAutoFree": 4.97
+    },
+    {
+      "bytes": 65536,
+      "noFreeNs": 26450.47,
+      "autoFreeTransfer0Ns": 3113.1,
+      "speedupAutoFree": 8.5
+    }
+  ]
+}
