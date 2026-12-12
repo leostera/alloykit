@@ -187,6 +187,7 @@ export default function App() {
             <a href="/play" onClick={(e) => handleNavClick(e, "play")}>
               Playground
             </a>
+            <a href="/changelog">Changelog</a>
             <a
               href="/research"
               aria-current={route === "research" ? "page" : undefined}
@@ -348,6 +349,7 @@ export default function App() {
             <a href="/play" onClick={(e) => handleNavClick(e, "play")}>
               Playground
             </a>
+            <a href="/changelog">Changelog</a>
             <a href="/research" onClick={(e) => handleNavClick(e, "research")}>
               Research
             </a>

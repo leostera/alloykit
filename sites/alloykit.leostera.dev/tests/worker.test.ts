@@ -226,4 +226,59 @@ describe("alloykit.leostera.dev worker", () => {
     const ctVal = await evaluateExpressionSlice(sf, probeSource, "/playground/probe.ts", vars.ct!);
     expect(ctVal).toEqual([10, 20, 30]);
   });
+
+  test("serves /changelog, /changelog/v0.1, canonical 301 redirects, 404, and 405", async () => {
+    const env = {
+      ASSETS: {
+        fetch: async () => new Response("asset-fallback", { status: 200 }),
+      },
+    };
+
+    const idxRes = await app.fetch(new Request("https://alloykit.leostera.dev/changelog"), env);
+    expect(idxRes.status).toBe(200);
+    expect(idxRes.headers.get("content-type")).toContain("text/html");
+    const idxHtml = await idxRes.text();
+    expect(idxHtml).toContain("Changelog — AlloyKit");
+    expect(idxHtml).toContain("/changelog/v0.1");
+    expect(idxHtml).toContain("v0.1.0");
+
+    const postRes = await app.fetch(new Request("https://alloykit.leostera.dev/changelog/v0.1"), env);
+    expect(postRes.status).toBe(200);
+    const postHtml = await postRes.text();
+    expect(postHtml).toContain("Keep the library. Delete the runtime.");
+    expect(postHtml).toContain("@alloykit/comptime");
+    expect(postHtml).toContain("@alloykit/core");
+    expect(postHtml).toContain("[@tail_mod_cons]");
+    expect(postHtml).toContain("Source Map V3");
+    expect(postHtml).toContain("Zero Lean or Spock dependency in your builds");
+    expect(postHtml).toContain("4,136 LOC");
+    expect(postHtml).toContain("228 / 228 passing");
+    expect(postHtml).not.toContain("**");
+
+    // Canonical 301 redirects
+    for (const [from, to] of [
+      ["/changelog/", "/changelog"],
+      ["/changelog/v0.1/", "/changelog/v0.1"],
+      ["/changelog/v0.1.0", "/changelog/v0.1"],
+      ["/changelog/0.1", "/changelog/v0.1"],
+      ["/changelog/0.1.0", "/changelog/v0.1"],
+    ]) {
+      const r = await app.fetch(new Request(`https://alloykit.leostera.dev${from}`), env);
+      expect(r.status).toBe(301);
+      expect(r.headers.get("location")).toBe(to);
+    }
+
+    // 404 for unknown release slug
+    const nf = await app.fetch(new Request("https://alloykit.leostera.dev/changelog/v9.9"), env);
+    expect(nf.status).toBe(404);
+    expect(await nf.text()).toContain("Release not found");
+
+    // 405 for non-GET/HEAD
+    const badMethod = await app.fetch(
+      new Request("https://alloykit.leostera.dev/changelog", { method: "POST" }),
+      env,
+    );
+    expect(badMethod.status).toBe(405);
+    expect(badMethod.headers.get("allow")).toBe("GET, HEAD");
+  });
 });

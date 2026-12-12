@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { resolveChangelog } from "./changelog/index.ts";
 import {
   BENCH_META,
   BUNDLE_METRICS,
@@ -125,6 +126,8 @@ export const onboarding = [
   "",
   "## 8. Technical papers & repository",
   "",
+  "- Playground: https://alloykit.leostera.dev/play",
+  "- Changelog: https://alloykit.leostera.dev/changelog",
   "- Research: https://alloykit.leostera.dev/research",
   "- Paper: https://alloykit.leostera.dev/paper.pdf",
   "- Repository: https://github.com/leostera/alloykit",
@@ -137,6 +140,33 @@ app.get("/llms.txt", (c) => {
   c.header("Cache-Control", "public, max-age=300");
   c.header("X-Content-Type-Options", "nosniff");
   return c.text(onboarding);
+});
+
+app.all("/changelog*", (c) => {
+  const { pathname } = new URL(c.req.url);
+  const page = resolveChangelog(pathname);
+  if (!page) return c.env.ASSETS.fetch(c.req.raw);
+  if (c.req.method !== "GET" && c.req.method !== "HEAD") {
+    return new Response("Method not allowed", {
+      status: 405,
+      headers: { allow: "GET, HEAD" },
+    });
+  }
+  if (page.redirect) {
+    return new Response(null, {
+      status: page.status,
+      headers: { location: page.redirect },
+    });
+  }
+  return new Response(c.req.method === "HEAD" ? null : (page.html ?? ""), {
+    status: page.status,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "public, max-age=300",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "strict-origin-when-cross-origin",
+    },
+  });
 });
 
 app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));

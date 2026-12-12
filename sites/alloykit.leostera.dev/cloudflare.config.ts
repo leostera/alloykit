@@ -10,7 +10,7 @@ export default defineConfig(({ isPreview }) => ({
     workersDev: false,
     previewUrls: false,
     assets: {
-      runWorkerFirst: ["/llms.txt"],
+      runWorkerFirst: ["/llms.txt", "/changelog", "/changelog/*"],
       notFoundHandling: "single-page-application",
     },
     env: { ASSETS: bindings.assets() },
