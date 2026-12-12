@@ -75,13 +75,12 @@ impl BundleAdapter for HonoAdapter {
         "hono"
     }
 
-    fn pre_normalize(&self, ctx: &AdapterContext<'_>) -> Vec<TextEdit> {
-        let detected = find_hono_classes(ctx);
-        if detected.classes.is_empty() {
-            return Vec::new();
-        }
-        let factory_info = detect_hono_factory(ctx);
-        compute_unfold_edits(ctx, &detected, &factory_info)
+    fn pre_normalize(&self, _ctx: &AdapterContext<'_>) -> Vec<TextEdit> {
+        // Multi-declarator `var a = 1, app = new Hono()` and minified comma-chained
+        // `app.get(...), app.post(...);` / `return app.route(...), wrap(app);` are handled
+        // directly in `transform` so we NEVER trigger a full-bundle re-parse or invalidate
+        // SourceMap V3 provenance!
+        Vec::new()
     }
 
     fn transform(&self, ctx: &AdapterContext<'_>) -> AdapterResult {
@@ -161,8 +160,16 @@ impl BundleAdapter for HonoAdapter {
                 ));
             }
 
-            for &(s, e) in &app.reg_spans {
-                edits.push(TextEdit::new(s, e, String::new()));
+            for &(s, e, as_zero) in &app.reg_spans {
+                edits.push(TextEdit::new(
+                    s,
+                    e,
+                    if as_zero {
+                        "0".to_string()
+                    } else {
+                        String::new()
+                    },
+                ));
             }
             diagnostics.push(Diagnostic::compiled(
                 "hono",
@@ -184,8 +191,16 @@ impl BundleAdapter for HonoAdapter {
                 sub.init_end,
                 "void 0".to_string(),
             ));
-            for &(s, e) in &sub.reg_spans {
-                edits.push(TextEdit::new(s, e, String::new()));
+            for &(s, e, as_zero) in &sub.reg_spans {
+                edits.push(TextEdit::new(
+                    s,
+                    e,
+                    if as_zero {
+                        "0".to_string()
+                    } else {
+                        String::new()
+                    },
+                ));
             }
             diagnostics.push(Diagnostic::compiled(
                 "hono",
@@ -749,220 +764,12 @@ fn is_new_hono_root<'a>(
     false
 }
 
-fn expr_touches_any_app(expr: &Expression<'_>, app_names: &FxHashSet<String>) -> bool {
-    let mut cur = unwrap_parens(expr);
-    while let Expression::CallExpression(call) = cur {
-        if let Some(me) = call.callee.as_member_expression() {
-            cur = unwrap_parens(me.object());
-        } else {
-            break;
-        }
-    }
-    matches!(cur, Expression::Identifier(id) if app_names.contains(id.name.as_str()))
-}
-
-fn unfold_stmt_list(
-    stmts: &[Statement<'_>],
-    source: &str,
-    hono_classes: &FxHashSet<String>,
-    factory_info: &HonoFactoryInfo,
-    outer_factory_vars: &FxHashSet<String>,
-    edits: &mut Vec<TextEdit>,
-) {
-    let mut app_names = FxHashSet::default();
-    let mut local_factories = outer_factory_vars.clone();
-
-    for stmt in stmts {
-        if let Statement::VariableDeclaration(decl) = stmt {
-            let mut has_hono = false;
-            for d in &decl.declarations {
-                if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
-                    if is_zero_arg_create_factory(init, factory_info) {
-                        local_factories.insert(id.name.as_str().to_string());
-                    }
-                    if is_new_hono_root(init, hono_classes, &local_factories) {
-                        app_names.insert(id.name.as_str().to_string());
-                        has_hono = true;
-                    }
-                }
-            }
-            if has_hono && decl.declarations.len() > 1 {
-                let kw = match decl.kind {
-                    VariableDeclarationKind::Const => "const",
-                    VariableDeclarationKind::Let => "let",
-                    VariableDeclarationKind::Var => "var",
-                    _ => "var",
-                };
-                let split: Vec<String> = decl
-                    .declarations
-                    .iter()
-                    .map(|d| {
-                        let s = d.span();
-                        format!("{kw} {};", &source[s.start as usize..s.end as usize])
-                    })
-                    .collect();
-                edits.push(TextEdit::new(
-                    decl.span.start as usize,
-                    decl.span.end as usize,
-                    split.join("\n"),
-                ));
-            }
-        }
-    }
-
-    if app_names.is_empty() {
-        return;
-    }
-
-    for stmt in stmts {
-        match stmt {
-            Statement::ExpressionStatement(es) => {
-                if let Expression::SequenceExpression(seq) = unwrap_parens(&es.expression)
-                    && seq
-                        .expressions
-                        .iter()
-                        .any(|e| expr_touches_any_app(e, &app_names))
-                    {
-                        let split: Vec<String> = seq
-                            .expressions
-                            .iter()
-                            .map(|e| {
-                                let s = e.span();
-                                format!("{};", &source[s.start as usize..s.end as usize])
-                            })
-                            .collect();
-                        edits.push(TextEdit::new(
-                            es.span.start as usize,
-                            es.span.end as usize,
-                            split.join("\n"),
-                        ));
-                    }
-            }
-            Statement::ReturnStatement(ret) => {
-                if let Some(arg) = &ret.argument
-                    && let Expression::SequenceExpression(seq) = unwrap_parens(arg)
-                        && seq.expressions.len() >= 2
-                            && seq
-                                .expressions
-                                .iter()
-                                .any(|e| expr_touches_any_app(e, &app_names))
-                        {
-                            let mut parts: Vec<String> = seq.expressions
-                                [..seq.expressions.len() - 1]
-                                .iter()
-                                .map(|e| {
-                                    let s = e.span();
-                                    format!("{};", &source[s.start as usize..s.end as usize])
-                                })
-                                .collect();
-                            let last = seq.expressions.last().expect("seq len >= 2");
-                            let ls = last.span();
-                            parts.push(format!(
-                                "return {};",
-                                &source[ls.start as usize..ls.end as usize]
-                            ));
-                            edits.push(TextEdit::new(
-                                ret.span.start as usize,
-                                ret.span.end as usize,
-                                parts.join("\n"),
-                            ));
-                        }
-            }
-            _ => {}
-        }
-    }
-}
-
-struct UnfoldVisitor<'a> {
-    source: &'a str,
-    hono_classes: &'a FxHashSet<String>,
-    class_spans: &'a [(usize, usize)],
-    factory_info: &'a HonoFactoryInfo,
-    top_factories: &'a FxHashSet<String>,
-    edits: Vec<TextEdit>,
-}
-
-impl<'a> Visit<'a> for UnfoldVisitor<'a> {
-    fn visit_function_body(&mut self, body: &FunctionBody<'a>) {
-        let s = body.span.start as usize;
-        let e = body.span.end as usize;
-        if self
-            .class_spans
-            .iter()
-            .any(|&(cs, ce)| s >= cs && e <= ce)
-        {
-            return;
-        }
-        unfold_stmt_list(
-            &body.statements,
-            self.source,
-            self.hono_classes,
-            self.factory_info,
-            self.top_factories,
-            &mut self.edits,
-        );
-        walk::walk_function_body(self, body);
-    }
-}
-
-/// Unfold minified multi-declarator `var ..., Xr = new Io, ...`, comma-chained
-/// `kc.get(...), kc.post(...);` statements, AND factory comma-returns
-/// `return t.route("/v1", n), t.route("/v2", n), Sentry.withSentry(e, t);`.
-fn compute_unfold_edits(
-    ctx: &AdapterContext<'_>,
-    detected: &HonoClassDetection,
-    factory_info: &HonoFactoryInfo,
-) -> Vec<TextEdit> {
-    let mut top_factories = FxHashSet::default();
-    for stmt in &ctx.program.body {
-        if let Statement::VariableDeclaration(decl) = stmt {
-            for d in &decl.declarations {
-                if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init)
-                    && is_zero_arg_create_factory(init, factory_info) {
-                        top_factories.insert(id.name.as_str().to_string());
-                    }
-            }
-        }
-    }
-
-    let mut edits = Vec::new();
-    unfold_stmt_list(
-        &ctx.program.body,
-        ctx.source,
-        &detected.classes,
-        factory_info,
-        &top_factories,
-        &mut edits,
-    );
-
-    let mut visitor = UnfoldVisitor {
-        source: ctx.source,
-        hono_classes: &detected.classes,
-        class_spans: &detected.class_spans,
-        factory_info,
-        top_factories: &top_factories,
-        edits,
-    };
-    visitor.visit_program(ctx.program);
-
-    let mut edits = visitor.edits;
-    edits.sort_by_key(|e| (e.start, std::cmp::Reverse(e.end)));
-    let mut out: Vec<TextEdit> = Vec::with_capacity(edits.len());
-    let mut last_end = 0usize;
-    for e in edits {
-        if e.start >= last_end {
-            last_end = e.end;
-            out.push(e);
-        }
-    }
-    out
-}
-
 struct AnalyzedHonoApp {
     ir: HonoAppIr,
     init_start: usize,
     init_end: usize,
-    reg_spans: Vec<(usize, usize)>,
+    /// `(start, end, replace_with_zero)`: `true` for sequence-expression elements, `false` for standalone statements.
+    reg_spans: Vec<(usize, usize, bool)>,
     used_runtime: BTreeSet<&'static str>,
     /// True for function-scoped apps (emitted inline so lexical closures stay in scope).
     is_inline: bool,
@@ -972,7 +779,7 @@ struct MountedOnlyApp {
     var_name: String,
     init_start: usize,
     init_end: usize,
-    reg_spans: Vec<(usize, usize)>,
+    reg_spans: Vec<(usize, usize, bool)>,
 }
 
 struct HonoAnalysisResult {
@@ -1728,88 +1535,117 @@ fn extract_factory_sub_apps<'a>(
     let mut factories: FxHashMap<String, FactorySubAppIr> = FxHashMap::default();
     let empty_subs = FxHashMap::default();
 
+    struct FactoryCandidate<'a> {
+        name: &'a str,
+        params_empty: bool,
+        body_opt: Option<&'a FunctionBody<'a>>,
+        expr_opt: Option<&'a Expression<'a>>,
+        decl_span: (usize, usize),
+    }
+
     for _round in 0..4 {
         let prev_len = factories.len();
         for stmt in &ctx.program.body {
-            let stmt_span = (stmt.span().start as usize, stmt.span().end as usize);
-            let (fname, params_empty, body_opt, expr_opt): (
-                Option<&str>,
-                bool,
-                Option<&FunctionBody<'a>>,
-                Option<&Expression<'a>>,
-            ) = match stmt {
-                Statement::FunctionDeclaration(f) => (
-                    f.id.as_ref().map(|i| i.name.as_str()),
-                    f.params.items.is_empty() && f.params.rest.is_none(),
-                    f.body.as_deref(),
-                    None,
-                ),
-                Statement::VariableDeclaration(vd) if vd.declarations.len() == 1 => {
-                    let d = &vd.declarations[0];
-                    if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
-                        match unwrap_parens(init) {
-                            Expression::FunctionExpression(f) => (
-                                Some(id.name.as_str()),
-                                f.params.items.is_empty() && f.params.rest.is_none(),
-                                f.body.as_deref(),
-                                None,
-                            ),
-                            Expression::ArrowFunctionExpression(a) => match &a.body {
-                                ArrowFunctionBody::FunctionBody(fb) => (
-                                    Some(id.name.as_str()),
-                                    a.params.items.is_empty() && a.params.rest.is_none(),
-                                    Some(fb.as_ref()),
-                                    None,
-                                ),
-                                other => (
-                                    Some(id.name.as_str()),
-                                    a.params.items.is_empty() && a.params.rest.is_none(),
-                                    None,
-                                    other.as_expression(),
-                                ),
-                            },
-                            _ => (None, false, None, None),
-                        }
-                    } else {
-                        (None, false, None, None)
+            let mut candidates: Vec<FactoryCandidate<'a>> = Vec::new();
+            match stmt {
+                Statement::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        candidates.push(FactoryCandidate {
+                            name: id.name.as_str(),
+                            params_empty: f.params.items.is_empty() && f.params.rest.is_none(),
+                            body_opt: f.body.as_deref(),
+                            expr_opt: None,
+                            decl_span: (stmt.span().start as usize, stmt.span().end as usize),
+                        });
                     }
                 }
-                _ => (None, false, None, None),
-            };
-
-            let Some(name) = fname else { continue };
-            if !params_empty || factories.contains_key(name) {
-                continue;
+                Statement::VariableDeclaration(vd) => {
+                    for d in &vd.declarations {
+                        if let (BindingPattern::BindingIdentifier(id), Some(init)) =
+                            (&d.id, &d.init)
+                        {
+                            let decl_span = (d.span.start as usize, d.span.end as usize);
+                            match unwrap_parens(init) {
+                                Expression::FunctionExpression(f) => {
+                                    candidates.push(FactoryCandidate {
+                                        name: id.name.as_str(),
+                                        params_empty: f.params.items.is_empty()
+                                            && f.params.rest.is_none(),
+                                        body_opt: f.body.as_deref(),
+                                        expr_opt: None,
+                                        decl_span,
+                                    });
+                                }
+                                Expression::ArrowFunctionExpression(a) => match &a.body {
+                                    ArrowFunctionBody::FunctionBody(fb) => {
+                                        candidates.push(FactoryCandidate {
+                                            name: id.name.as_str(),
+                                            params_empty: a.params.items.is_empty()
+                                                && a.params.rest.is_none(),
+                                            body_opt: Some(fb.as_ref()),
+                                            expr_opt: None,
+                                            decl_span,
+                                        });
+                                    }
+                                    other => {
+                                        candidates.push(FactoryCandidate {
+                                            name: id.name.as_str(),
+                                            params_empty: a.params.items.is_empty()
+                                                && a.params.rest.is_none(),
+                                            body_opt: None,
+                                            expr_opt: other.as_expression(),
+                                            decl_span,
+                                        });
+                                    }
+                                },
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
 
-            let apply_env = CallApplyEnv {
-                source: ctx.source,
-                rt,
-                hono_wrapper_fns,
-                factory_info,
-                factory_vars: top_factory_vars,
-                handler_arrays: top_handler_arrays,
-                openapi,
-                known_sub_apps: &empty_subs,
-                factory_sub_apps: &factories,
-            };
+            for FactoryCandidate {
+                name,
+                params_empty,
+                body_opt,
+                expr_opt,
+                decl_span,
+            } in candidates
+            {
+                if !params_empty || factories.contains_key(name) {
+                    continue;
+                }
 
-            let mut target = CallApplyTarget {
-                routes: Vec::new(),
-                on_error: None,
-                not_found: None,
-                used_runtime: BTreeSet::new(),
-                mounted_subs: Vec::new(),
-                mounted_arg_spans: Vec::new(),
-                elided_openapi: false,
-                final_prefix: String::new(),
-            };
+                let apply_env = CallApplyEnv {
+                    source: ctx.source,
+                    rt,
+                    hono_wrapper_fns,
+                    factory_info,
+                    factory_vars: top_factory_vars,
+                    handler_arrays: top_handler_arrays,
+                    openapi,
+                    known_sub_apps: &empty_subs,
+                    factory_sub_apps: &factories,
+                };
 
-            // Expression-body arrow: `() => new Hono().get(...)`
-            if let Some(expr) = expr_opt {
-                if let Some(unwound) =
-                    unwind_new_hono_chain(expr, hono_classes, top_factory_vars)
-                    && apply_hono_calls(&unwound.calls, &apply_env, "", &mut target).is_ok()
+                let mut target = CallApplyTarget {
+                    routes: Vec::new(),
+                    on_error: None,
+                    not_found: None,
+                    used_runtime: BTreeSet::new(),
+                    mounted_subs: Vec::new(),
+                    mounted_arg_spans: Vec::new(),
+                    elided_openapi: false,
+                    final_prefix: String::new(),
+                };
+
+                // Expression-body arrow: `() => new Hono().get(...)`
+                if let Some(expr) = expr_opt {
+                    if let Some(unwound) =
+                        unwind_new_hono_chain(expr, hono_classes, top_factory_vars)
+                        && apply_hono_calls(&unwound.calls, &apply_env, "", &mut target).is_ok()
                         && target.not_found.is_none()
                     {
                         factories.insert(
@@ -1818,109 +1654,137 @@ fn extract_factory_sub_apps<'a>(
                                 routes: target.routes,
                                 on_error_handler: target.on_error,
                                 used_runtime: target.used_runtime,
-                                decl_span: stmt_span,
+                                decl_span,
                             },
                         );
                     }
-                continue;
-            }
+                    continue;
+                }
 
-            let Some(fb) = body_opt else { continue };
-            if fb.statements.is_empty() {
-                continue;
-            }
+                let Some(fb) = body_opt else { continue };
+                if fb.statements.is_empty() {
+                    continue;
+                }
 
-            // Single-statement `return new Hono().get(...)`
-            if fb.statements.len() == 1 {
-                if let Statement::ReturnStatement(ret) = &fb.statements[0]
-                    && let Some(arg) = &ret.argument
+                // Single-statement `return new Hono().get(...)`
+                if fb.statements.len() == 1 {
+                    if let Statement::ReturnStatement(ret) = &fb.statements[0]
+                        && let Some(arg) = &ret.argument
                         && let Some(unwound) =
                             unwind_new_hono_chain(arg, hono_classes, top_factory_vars)
-                            && apply_hono_calls(&unwound.calls, &apply_env, "", &mut target)
-                                .is_ok()
-                                && target.not_found.is_none()
-                            {
-                                factories.insert(
-                                    name.to_string(),
-                                    FactorySubAppIr {
-                                        routes: target.routes,
-                                        on_error_handler: target.on_error,
-                                        used_runtime: target.used_runtime,
-                                        decl_span: stmt_span,
-                                    },
-                                );
-                            }
-                continue;
-            }
+                        && apply_hono_calls(&unwound.calls, &apply_env, "", &mut target).is_ok()
+                        && target.not_found.is_none()
+                    {
+                        factories.insert(
+                            name.to_string(),
+                            FactorySubAppIr {
+                                routes: target.routes,
+                                on_error_handler: target.on_error,
+                                used_runtime: target.used_runtime,
+                                decl_span,
+                            },
+                        );
+                    }
+                    continue;
+                }
 
-            // Multi-statement `const s = new Hono(); s.get(...); return s;`
-            let Statement::VariableDeclaration(first_vd) = &fb.statements[0] else {
-                continue;
-            };
-            if first_vd.declarations.len() != 1 {
-                continue;
-            }
-            let fd = &first_vd.declarations[0];
-            let (BindingPattern::BindingIdentifier(local_id), Some(init)) = (&fd.id, &fd.init)
-            else {
-                continue;
-            };
-            let Some(unwound) = unwind_new_hono_chain(init, hono_classes, top_factory_vars) else {
-                continue;
-            };
-            let local_name = local_id.name.as_str();
-            let Some(Statement::ReturnStatement(last_ret)) = fb.statements.last() else {
-                continue;
-            };
-            let Some(ret_arg) = &last_ret.argument else {
-                continue;
-            };
-            if !matches!(unwrap_parens(ret_arg), Expression::Identifier(rid) if rid.name.as_str() == local_name)
-            {
-                continue;
-            }
-
-            let mut ok = apply_hono_calls(&unwound.calls, &apply_env, "", &mut target).is_ok();
-            let base_prefix = target.final_prefix.clone();
-            if ok {
+                // Multi-statement `const s = new Hono(); s.get(...), s.post(...); return s;`
+                // or `const s = new Hono(); return s.get(...), s;`
+                let Statement::VariableDeclaration(first_vd) = &fb.statements[0] else {
+                    continue;
+                };
+                if first_vd.declarations.len() != 1 {
+                    continue;
+                }
+                let fd = &first_vd.declarations[0];
+                let (BindingPattern::BindingIdentifier(local_id), Some(init)) = (&fd.id, &fd.init)
+                else {
+                    continue;
+                };
+                let Some(unwound) = unwind_new_hono_chain(init, hono_classes, top_factory_vars)
+                else {
+                    continue;
+                };
+                let local_name = local_id.name.as_str();
+                let Some(Statement::ReturnStatement(last_ret)) = fb.statements.last() else {
+                    continue;
+                };
+                let Some(ret_arg) = &last_ret.argument else {
+                    continue;
+                };
+                let mut reg_exprs: Vec<&Expression<'a>> = Vec::new();
+                let mut ok = true;
                 for mid in &fb.statements[1..fb.statements.len() - 1] {
                     let Statement::ExpressionStatement(es) = mid else {
                         ok = false;
                         break;
                     };
-                    let mut calls: Vec<&CallExpression<'_>> = Vec::new();
-                    let mut cur = unwrap_parens(&es.expression);
-                    while let Expression::CallExpression(c) = cur {
-                        if let Some(me) = c.callee.as_member_expression() {
-                            calls.push(c.as_ref());
-                            cur = unwrap_parens(me.object());
-                        } else {
+                    if let Expression::SequenceExpression(seq) = unwrap_parens(&es.expression) {
+                        for e in &seq.expressions {
+                            reg_exprs.push(e);
+                        }
+                    } else {
+                        reg_exprs.push(&es.expression);
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                match unwrap_parens(ret_arg) {
+                    Expression::Identifier(rid) if rid.name.as_str() == local_name => {}
+                    Expression::SequenceExpression(seq) if seq.expressions.len() >= 2 => {
+                        if !matches!(
+                            seq.expressions.last().map(unwrap_parens),
+                            Some(Expression::Identifier(rid)) if rid.name.as_str() == local_name
+                        ) {
+                            continue;
+                        }
+                        for e in &seq.expressions[..seq.expressions.len() - 1] {
+                            reg_exprs.push(e);
+                        }
+                    }
+                    _ => continue,
+                }
+
+                ok = apply_hono_calls(&unwound.calls, &apply_env, "", &mut target).is_ok();
+                let base_prefix = target.final_prefix.clone();
+                if ok {
+                    for expr in reg_exprs {
+                        let mut calls: Vec<&CallExpression<'_>> = Vec::new();
+                        let mut cur = unwrap_parens(expr);
+                        while let Expression::CallExpression(c) = cur {
+                            if let Some(me) = c.callee.as_member_expression() {
+                                calls.push(c.as_ref());
+                                cur = unwrap_parens(me.object());
+                            } else {
+                                break;
+                            }
+                        }
+                        if !matches!(cur, Expression::Identifier(id) if id.name.as_str() == local_name)
+                            || calls.is_empty()
+                        {
+                            ok = false;
+                            break;
+                        }
+                        calls.reverse();
+                        if apply_hono_calls(&calls, &apply_env, &base_prefix, &mut target).is_err()
+                        {
+                            ok = false;
                             break;
                         }
                     }
-                    if !matches!(cur, Expression::Identifier(id) if id.name.as_str() == local_name)
-                        || calls.is_empty()
-                    {
-                        ok = false;
-                        break;
-                    }
-                    calls.reverse();
-                    if apply_hono_calls(&calls, &apply_env, &base_prefix, &mut target).is_err() {
-                        ok = false;
-                        break;
-                    }
                 }
-            }
-            if ok && target.not_found.is_none() {
-                factories.insert(
-                    name.to_string(),
-                    FactorySubAppIr {
-                        routes: target.routes,
-                        on_error_handler: target.on_error,
-                        used_runtime: target.used_runtime,
-                        decl_span: stmt_span,
-                    },
-                );
+                if ok && target.not_found.is_none() {
+                    factories.insert(
+                        name.to_string(),
+                        FactorySubAppIr {
+                            routes: target.routes,
+                            on_error_handler: target.on_error,
+                            used_runtime: target.used_runtime,
+                            decl_span,
+                        },
+                    );
+                }
             }
         }
         if factories.len() == prev_len {
@@ -2081,7 +1945,6 @@ impl<'a> Visit<'a> for ParamFetchOnlyVisitor<'_> {
 
 struct AppState {
     var_name: String,
-    decl_stmt_idx: usize,
     is_const_decl: bool,
     init_start: usize,
     init_end: usize,
@@ -2090,8 +1953,8 @@ struct AppState {
     routes: Vec<RouteEntryIr>,
     on_error_handler: Option<String>,
     not_found_handler: Option<String>,
-    reg_spans: Vec<(usize, usize)>,
-    reg_stmt_indices: FxHashSet<usize>,
+    /// `(start, end, replace_with_zero)` for each accepted route registration.
+    reg_spans: Vec<(usize, usize, bool)>,
     /// Exact byte spans of the root `app` receiver identifiers in `app.get(...)` registration statements.
     reg_receiver_spans: FxHashSet<(usize, usize)>,
     /// Exact byte spans of `sub` identifier arguments mounted via `app.route(prefix, sub)`.
@@ -2155,7 +2018,7 @@ fn pass1_collect_scope<'a>(
             snap
         };
 
-    for (stmt_idx, stmt) in stmts.iter().enumerate() {
+    for stmt in stmts {
         if let Statement::VariableDeclaration(decl) = stmt {
             let is_const = matches!(decl.kind, VariableDeclarationKind::Const);
             for d in &decl.declarations {
@@ -2163,51 +2026,47 @@ fn pass1_collect_scope<'a>(
                     let var_name = id.name.as_str();
                     if is_zero_arg_create_factory(init, factory_info) {
                         factory_vars.insert(var_name.to_string());
-                    } else if let Some(elems) =
+                        continue;
+                    }
+                    if let Some(elems) =
                         try_extract_create_handlers(init, factory_info, &factory_vars)
                     {
                         handler_arrays.insert(var_name.to_string(), elems);
+                        continue;
                     }
-                }
-            }
-
-            if decl.declarations.len() == 1 {
-                let d = &decl.declarations[0];
-                if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
-                    let var_name = id.name.as_str().to_string();
+                    let var_name = var_name.to_string();
                     // Check `const sub = createSub()` (factory alias for multi-mount!)
                     if let Expression::CallExpression(fc) = unwrap_parens(init)
                         && fc.arguments.is_empty()
-                            && let Expression::Identifier(fid) = unwrap_parens(&fc.callee)
-                                && let Some(fac) = factory_sub_apps.get(fid.name.as_str()) {
-                                    let span = init.span();
-                                    order.push(var_name.clone());
-                                    apps.insert(
-                                        var_name.clone(),
-                                        AppState {
-                                            var_name,
-                                            decl_stmt_idx: stmt_idx,
-                                            is_const_decl: is_const,
-                                            init_start: span.start as usize,
-                                            init_end: span.end as usize,
-                                            strict_trailing_slash: true,
-                                            base_path: String::new(),
-                                            routes: fac.routes.clone(),
-                                            on_error_handler: fac.on_error_handler.clone(),
-                                            not_found_handler: None,
-                                            reg_spans: Vec::new(),
-                                            reg_stmt_indices: FxHashSet::default(),
-                                            reg_receiver_spans: FxHashSet::default(),
-                                            mounted_arg_spans: Vec::new(),
-                                            mounted_subs: Vec::new(),
-                                            used_runtime: fac.used_runtime.clone(),
-                                            fallback_reason: None,
-                                            is_factory_alias: true,
-                                            elided_openapi: false,
-                                        },
-                                    );
-                                    continue;
-                                }
+                        && let Expression::Identifier(fid) = unwrap_parens(&fc.callee)
+                        && let Some(fac) = factory_sub_apps.get(fid.name.as_str())
+                    {
+                        let span = init.span();
+                        order.push(var_name.clone());
+                        apps.insert(
+                            var_name.clone(),
+                            AppState {
+                                var_name,
+                                is_const_decl: is_const,
+                                init_start: span.start as usize,
+                                init_end: span.end as usize,
+                                strict_trailing_slash: true,
+                                base_path: String::new(),
+                                routes: fac.routes.clone(),
+                                on_error_handler: fac.on_error_handler.clone(),
+                                not_found_handler: None,
+                                reg_spans: Vec::new(),
+                                reg_receiver_spans: FxHashSet::default(),
+                                mounted_arg_spans: Vec::new(),
+                                mounted_subs: Vec::new(),
+                                used_runtime: fac.used_runtime.clone(),
+                                fallback_reason: None,
+                                is_factory_alias: true,
+                                elided_openapi: false,
+                            },
+                        );
+                        continue;
+                    }
 
                     // Check `const app = new Hono(...)` / chained / `factory.createApp()`
                     if let Some(unwound) =
@@ -2246,7 +2105,6 @@ fn pass1_collect_scope<'a>(
                             var_name.clone(),
                             AppState {
                                 var_name,
-                                decl_stmt_idx: stmt_idx,
                                 is_const_decl: is_const,
                                 init_start: span.start as usize,
                                 init_end: span.end as usize,
@@ -2256,7 +2114,6 @@ fn pass1_collect_scope<'a>(
                                 on_error_handler: target.on_error,
                                 not_found_handler: target.not_found,
                                 reg_spans: Vec::new(),
-                                reg_stmt_indices: FxHashSet::default(),
                                 reg_receiver_spans: FxHashSet::default(),
                                 mounted_arg_spans: target.mounted_arg_spans,
                                 mounted_subs: target.mounted_subs,
@@ -2266,15 +2123,51 @@ fn pass1_collect_scope<'a>(
                                 elided_openapi: target.elided_openapi,
                             },
                         );
-                        continue;
                     }
                 }
             }
+            continue;
         }
 
-        if let Statement::ExpressionStatement(es) = stmt {
+        // Collect registration candidate expressions:
+        // - Standalone `app.get(...);` -> replace whole statement span with `""`
+        // - Minified comma-chained `app.get(...), app.post(...);` -> replace each reg expr span with `"0"`
+        // - Minified factory comma-return `return app.route(...), Sentry.withSentry(opts, app);` ->
+        //   process all non-final sequence items and replace each reg expr span with `"0"`.
+        let mut reg_candidates: Vec<(&Expression<'a>, usize, usize, bool)> = Vec::new();
+        match stmt {
+            Statement::ExpressionStatement(es) => {
+                if let Expression::SequenceExpression(seq) = unwrap_parens(&es.expression) {
+                    for e in &seq.expressions {
+                        let sp = e.span();
+                        reg_candidates.push((e, sp.start as usize, sp.end as usize, true));
+                    }
+                } else {
+                    reg_candidates.push((
+                        &es.expression,
+                        es.span.start as usize,
+                        es.span.end as usize,
+                        false,
+                    ));
+                }
+            }
+            Statement::ReturnStatement(ret) => {
+                if let Some(arg) = &ret.argument
+                    && let Expression::SequenceExpression(seq) = unwrap_parens(arg)
+                    && seq.expressions.len() >= 2
+                {
+                    for e in &seq.expressions[..seq.expressions.len() - 1] {
+                        let sp = e.span();
+                        reg_candidates.push((e, sp.start as usize, sp.end as usize, true));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        for (expr, span_start, span_end, as_zero) in reg_candidates {
             let mut calls: Vec<&CallExpression<'_>> = Vec::new();
-            let mut cur = unwrap_parens(&es.expression);
+            let mut cur = unwrap_parens(expr);
             while let Expression::CallExpression(call) = cur {
                 if let Some(me) = call.callee.as_member_expression() {
                     calls.push(call);
@@ -2284,67 +2177,66 @@ fn pass1_collect_scope<'a>(
                 }
             }
             if !calls.is_empty()
-                && let Expression::Identifier(root_id) = cur {
-                    let root_name = root_id.name.as_str();
-                    if apps.get(root_name).is_some_and(AppState::is_supported) {
-                        if apps.get(root_name).is_some_and(|a| a.is_factory_alias) {
-                            if let Some(app) = apps.get_mut(root_name) {
-                                app.fallback_reason =
-                                    Some(HonoFallbackError::MutatedFactorySubAppAlias);
-                            }
-                            continue;
+                && let Expression::Identifier(root_id) = cur
+            {
+                let root_name = root_id.name.as_str();
+                if apps.get(root_name).is_some_and(AppState::is_supported) {
+                    if apps.get(root_name).is_some_and(|a| a.is_factory_alias) {
+                        if let Some(app) = apps.get_mut(root_name) {
+                            app.fallback_reason =
+                                Some(HonoFallbackError::MutatedFactorySubAppAlias);
                         }
-                        let sub_snapshot = build_sub_snapshot(&apps, Some(root_name));
-                        let apply_env = CallApplyEnv {
-                            source,
-                            rt,
-                            hono_wrapper_fns,
-                            factory_info,
-                            factory_vars: &factory_vars,
-                            handler_arrays: &handler_arrays,
-                            openapi,
-                            known_sub_apps: &sub_snapshot,
-                            factory_sub_apps,
-                        };
-                        let app = apps
-                            .get_mut(root_name)
-                            .expect("checked apps.get(root_name).is_some()");
-                        calls.reverse();
-                        let base_prefix = app.base_path.clone();
-                        let mut target = CallApplyTarget {
-                            routes: std::mem::take(&mut app.routes),
-                            on_error: app.on_error_handler.take(),
-                            not_found: app.not_found_handler.take(),
-                            used_runtime: std::mem::take(&mut app.used_runtime),
-                            mounted_subs: std::mem::take(&mut app.mounted_subs),
-                            mounted_arg_spans: std::mem::take(&mut app.mounted_arg_spans),
-                            elided_openapi: app.elided_openapi,
-                            final_prefix: base_prefix.clone(),
-                        };
-                        let res = apply_hono_calls(&calls, &apply_env, &base_prefix, &mut target);
-                        app.routes = target.routes;
-                        app.on_error_handler = target.on_error;
-                        app.not_found_handler = target.not_found;
-                        app.used_runtime = target.used_runtime;
-                        app.mounted_subs = target.mounted_subs;
-                        app.mounted_arg_spans = target.mounted_arg_spans;
-                        app.elided_openapi = target.elided_openapi;
-                        match res {
-                            Ok(()) => {
-                                app.reg_spans
-                                    .push((es.span.start as usize, es.span.end as usize));
-                                app.reg_stmt_indices.insert(stmt_idx);
-                                app.reg_receiver_spans.insert((
-                                    root_id.span.start as usize,
-                                    root_id.span.end as usize,
-                                ));
-                            }
-                            Err(reason) => {
-                                app.fallback_reason = Some(reason);
-                            }
+                        continue;
+                    }
+                    let sub_snapshot = build_sub_snapshot(&apps, Some(root_name));
+                    let apply_env = CallApplyEnv {
+                        source,
+                        rt,
+                        hono_wrapper_fns,
+                        factory_info,
+                        factory_vars: &factory_vars,
+                        handler_arrays: &handler_arrays,
+                        openapi,
+                        known_sub_apps: &sub_snapshot,
+                        factory_sub_apps,
+                    };
+                    let app = apps
+                        .get_mut(root_name)
+                        .expect("checked apps.get(root_name).is_some()");
+                    calls.reverse();
+                    let base_prefix = app.base_path.clone();
+                    let mut target = CallApplyTarget {
+                        routes: std::mem::take(&mut app.routes),
+                        on_error: app.on_error_handler.take(),
+                        not_found: app.not_found_handler.take(),
+                        used_runtime: std::mem::take(&mut app.used_runtime),
+                        mounted_subs: std::mem::take(&mut app.mounted_subs),
+                        mounted_arg_spans: std::mem::take(&mut app.mounted_arg_spans),
+                        elided_openapi: app.elided_openapi,
+                        final_prefix: base_prefix.clone(),
+                    };
+                    let res = apply_hono_calls(&calls, &apply_env, &base_prefix, &mut target);
+                    app.routes = target.routes;
+                    app.on_error_handler = target.on_error;
+                    app.not_found_handler = target.not_found;
+                    app.used_runtime = target.used_runtime;
+                    app.mounted_subs = target.mounted_subs;
+                    app.mounted_arg_spans = target.mounted_arg_spans;
+                    app.elided_openapi = target.elided_openapi;
+                    match res {
+                        Ok(()) => {
+                            app.reg_spans.push((span_start, span_end, as_zero));
+                            app.reg_receiver_spans.insert((
+                                root_id.span.start as usize,
+                                root_id.span.end as usize,
+                            ));
+                        }
+                        Err(reason) => {
+                            app.fallback_reason = Some(reason);
                         }
                     }
                 }
+            }
         }
     }
 
@@ -2431,7 +2323,7 @@ fn run_fixpoint_escape_check(
             .collect();
         non_route_refs.clear();
 
-        for (stmt_idx, stmt) in stmts.iter().enumerate() {
+        for stmt in stmts {
             let mut checker = EscapeChecker {
                 active_app_names: &active_app_names,
                 active_allowed_spans: &active_allowed_spans,
@@ -2446,19 +2338,16 @@ fn run_fixpoint_escape_check(
             checker.visit_statement(stmt);
             for esc_name in checker.escaped {
                 if let Some(app) = apps.get_mut(&esc_name)
-                    && app.is_supported() {
-                        app.fallback_reason = Some(HonoFallbackError::EscapedApp);
-                        changed = true;
-                    }
+                    && app.is_supported()
+                {
+                    app.fallback_reason = Some(HonoFallbackError::EscapedApp);
+                    changed = true;
+                }
             }
             for used_name in checker.safe_fetch_used {
-                if let Some(app) = apps.get(&used_name)
-                    && app.is_supported()
-                        && app.decl_stmt_idx != stmt_idx
-                        && !app.reg_stmt_indices.contains(&stmt_idx)
-                    {
-                        non_route_refs.insert(used_name);
-                    }
+                if apps.get(&used_name).is_some_and(AppState::is_supported) {
+                    non_route_refs.insert(used_name);
+                }
             }
         }
 
@@ -2804,7 +2693,8 @@ impl<'a, 'b> Visit<'a> for NestedScopeAnalyzer<'a, 'b> {
                     }
                     if local_mounted_subs.contains(&name) && !non_route_refs.contains(&name) {
                         self.compiled_spans.push((app.init_start, app.init_end));
-                        self.compiled_spans.extend(app.reg_spans.iter().copied());
+                        self.compiled_spans
+                            .extend(app.reg_spans.iter().map(|&(s, e, _)| (s, e)));
                         self.mounted_only_apps.push(MountedOnlyApp {
                             var_name: app.var_name,
                             init_start: app.init_start,
@@ -2818,7 +2708,8 @@ impl<'a, 'b> Visit<'a> for NestedScopeAnalyzer<'a, 'b> {
                             self.elided_openapi = true;
                         }
                         self.compiled_spans.push((app.init_start, app.init_end));
-                        self.compiled_spans.extend(app.reg_spans.iter().copied());
+                        self.compiled_spans
+                            .extend(app.reg_spans.iter().map(|&(s, e, _)| (s, e)));
                         self.compiled_apps.push(AnalyzedHonoApp {
                             ir: HonoAppIr {
                                 var_name: app.var_name,
@@ -2938,11 +2829,11 @@ fn count_uncompiled_hono_apps(
     let mut eliminated_spans: Vec<(usize, usize)> = Vec::new();
     for app in compiled_apps {
         eliminated_spans.push((app.init_start, app.init_end));
-        eliminated_spans.extend(app.reg_spans.iter().copied());
+        eliminated_spans.extend(app.reg_spans.iter().map(|&(s, e, _)| (s, e)));
     }
     for sub in mounted_only_apps {
         eliminated_spans.push((sub.init_start, sub.init_end));
-        eliminated_spans.extend(sub.reg_spans.iter().copied());
+        eliminated_spans.extend(sub.reg_spans.iter().map(|&(s, e, _)| (s, e)));
     }
 
     // Determine which factory sub-apps are transitively dead (no live callers outside eliminated spans).
@@ -3419,13 +3310,32 @@ impl<'a> Visit<'a> for EscapeChecker<'a> {
     fn visit_return_statement(&mut self, ret: &oxc_ast::ast::ReturnStatement<'a>) {
         if self.allow_direct_return
             && let Some(arg) = &ret.argument
-                && let Expression::Identifier(id) = unwrap_parens(arg) {
+        {
+            match unwrap_parens(arg) {
+                Expression::Identifier(id) => {
                     let name = id.name.as_str();
                     if self.active_app_names.contains(name) && !self.scope.is_shadowed(name) {
                         self.safe_fetch_used.insert(name.to_string());
                         return;
                     }
                 }
+                Expression::SequenceExpression(seq) if seq.expressions.len() >= 2 => {
+                    if let Some(Expression::Identifier(id)) =
+                        seq.expressions.last().map(unwrap_parens)
+                    {
+                        let name = id.name.as_str();
+                        if self.active_app_names.contains(name) && !self.scope.is_shadowed(name) {
+                            for e in &seq.expressions[..seq.expressions.len() - 1] {
+                                self.visit_expression(e);
+                            }
+                            self.safe_fetch_used.insert(name.to_string());
+                            return;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         walk::walk_return_statement(self, ret);
     }
 
