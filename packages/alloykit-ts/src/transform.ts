@@ -107,6 +107,8 @@ export interface TsTransformOptions {
    * Defaults to `true`.
    */
   readonly autoFreeBuffers?: boolean;
+  /** Minimum buffer byteLength for automatic `transfer(0)` reclamation (default: 4096 to avoid V8/JSC/SM small-buffer cliffs). */
+  readonly autoFreeMinBytes?: number;
   readonly onDiagnostic?: (diag: {
     readonly filePath: string;
     readonly kind: "compiled" | "fallback";
@@ -2806,7 +2808,7 @@ async function runTsPass(
       ...coveredSpans,
       ...edits.map((e) => ({ start: e.start, end: e.end })),
     ];
-    const bufPlan = collectBufferReclaimPlan(sf, source, existingSpans, uid);
+    const bufPlan = collectBufferReclaimPlan(sf, source, existingSpans, uid, fileMutatedIds, options.autoFreeMinBytes ?? 4096);
     uid += bufPlan.edits.length;
     for (const e of bufPlan.edits) edits.push(e);
     sites += bufPlan.edits.length;

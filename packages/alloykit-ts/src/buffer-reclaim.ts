@@ -340,11 +340,40 @@ export interface BufferReclaimPlan {
  * allocations that do not escape, and inject deterministic `try { ... } finally { transfer(0) }`
  * reclamation regions ending right after the buffer's last use!
  */
+/** Evaluate static numeric byte length if known at compile time (e.g. `4096`, `1024 * 8`), else null. */
+function tryEvalStaticByteCount(expr: ts.Expression, bytesPerElem: number): number | null {
+  const u = unwrapParens(expr);
+  if (ts.isNumericLiteral(u)) return Number(u.text) * bytesPerElem;
+  if (ts.isBinaryExpression(u) && u.operatorToken.kind === ts.SyntaxKind.AsteriskToken) {
+    const l = tryEvalStaticByteCount(u.left, 1);
+    const r = tryEvalStaticByteCount(u.right, 1);
+    if (l !== null && r !== null) return l * r * bytesPerElem;
+  }
+  return null;
+}
+
+const TYPED_ARRAY_BPE: Record<string, number> = {
+  ArrayBuffer: 1,
+  Uint8Array: 1,
+  Int8Array: 1,
+  Uint8ClampedArray: 1,
+  Uint16Array: 2,
+  Int16Array: 2,
+  Uint32Array: 4,
+  Int32Array: 4,
+  Float32Array: 4,
+  Float64Array: 8,
+  BigInt64Array: 8,
+  BigUint64Array: 8,
+};
+
 export function collectBufferReclaimPlan(
   sf: ts.SourceFile,
   source: string,
   existingCoveredSpans: ReadonlyArray<{ readonly start: number; readonly end: number }>,
   uidStart: number,
+  mutatedIds: ReadonlySet<string> = new Set(),
+  minByteLength = 4096,
 ): BufferReclaimPlan {
   const edits: TextEdit[] = [];
   const coveredSpans: Array<{ readonly start: number; readonly end: number }> = [];
@@ -365,25 +394,63 @@ export function collectBufferReclaimPlan(
     for (let i = 0; i < stmts.length; i++) {
       const stmt = stmts[i]!;
       if (!ts.isVariableStatement(stmt)) continue;
-      if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) continue;
-      if (stmt.declarationList.declarations.length !== 1) continue;
+      const isConstStmt = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+      const isLetStmt = (stmt.declarationList.flags & ts.NodeFlags.Let) !== 0;
+      if (!isConstStmt && !isLetStmt) continue;
+      const declListKw = isConstStmt ? "const" : "let";
 
-      const decl = stmt.declarationList.declarations[0]!;
-      if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
-      const varName = decl.name.text;
+      // Support single-declarator AND minified multi-declarator (`let a = 1, buf = new Uint8Array(8192), b = 2;`)!
+      const allDecls = stmt.declarationList.declarations;
+      let targetDeclIdx = -1;
+      for (let di = 0; di < allDecls.length; di++) {
+        const cand = allDecls[di]!;
+        if (!ts.isIdentifier(cand.name) || !cand.initializer) continue;
+        // For `let`, require the binding is NEVER reassigned anywhere in the module
+        if (isLetStmt && mutatedIds.has(cand.name.text)) continue;
+        const candInit = unwrapParens(cand.initializer);
+        if (!ts.isNewExpression(candInit) || !ts.isIdentifier(candInit.expression)) continue;
+        const c = candInit.expression.text;
+        if (c === "ArrayBuffer" || TYPED_ARRAY_CTORS.has(c)) {
+          targetDeclIdx = di;
+          break;
+        }
+      }
+      if (targetDeclIdx === -1) continue;
 
-      const init = unwrapParens(decl.initializer);
-      if (!ts.isNewExpression(init) || !ts.isIdentifier(init.expression)) continue;
-      const ctor = init.expression.text;
+      const decl = allDecls[targetDeclIdx]!;
+      const varName = (decl.name as ts.Identifier).text;
+      const beforeDecls = allDecls.slice(0, targetDeclIdx);
+      const afterDecls = allDecls.slice(targetDeclIdx + 1);
+      // If multi-declarator has trailing declarators referencing `varName`, bail cleanly
+      if (afterDecls.length > 0) {
+        let trailingUsesBuf = false;
+        const chk = (n: ts.Node): void => {
+          if (trailingUsesBuf || ts.isTypeNode(n)) return;
+          if (ts.isIdentifier(n) && n.text === varName && isValueIdentifierReference(n)) {
+            trailingUsesBuf = true;
+            return;
+          }
+          ts.forEachChild(n, chk);
+        };
+        for (const ad of afterDecls) chk(ad);
+        if (trailingUsesBuf) continue;
+      }
+
+      const init = unwrapParens(decl.initializer!) as ts.NewExpression;
+      const ctor = (init.expression as ts.Identifier).text;
       const isArrayBuffer = ctor === "ArrayBuffer";
-      const isTypedArray = TYPED_ARRAY_CTORS.has(ctor);
-      if (!isArrayBuffer && !isTypedArray) continue;
       if (blockSh.has(ctor)) continue;
 
       // Require 1-arg constructor (`new ArrayBuffer(n)` or `new Uint8Array(n)`) with no spread
       if (!init.arguments || init.arguments.length !== 1) continue;
       const sizeArg = init.arguments[0]!;
       if (ts.isSpreadElement(sizeArg)) continue;
+
+      // Cross-engine JIT threshold (V8/JSC/SpiderMonkey all materialize lazy ArrayBuffer wrappers on small
+      // TypedArrays <= 64B-2KB, causing 5x-23x slowdowns; skip small static buffers < minByteLength!).
+      const bpe = TYPED_ARRAY_BPE[ctor] ?? 1;
+      const staticBytes = tryEvalStaticByteCount(sizeArg, bpe);
+      if (staticBytes !== null && staticBytes < minByteLength) continue;
 
       // Scan all subsequent statements in this block for references to `varName`!
       // Track `innerSh` separately from `blockSh` because `blockSh` already includes `varName` itself.
@@ -564,16 +631,28 @@ export function collectBufferReclaimPlan(
       let declSrc: string;
       let freeStmt: string;
 
+      const beforePrefix =
+        beforeDecls.length > 0
+          ? `${declListKw} ${beforeDecls.map((d) => source.slice(d.getStart(sf), d.getEnd())).join(", ")};\n`
+          : "";
+      const afterDeclLine =
+        afterDecls.length > 0
+          ? `\n${declListKw} ${afterDecls.map((d) => source.slice(d.getStart(sf), d.getEnd())).join(", ")};`
+          : "";
+      const minGuard = staticBytes !== null ? "" : `${varName}.byteLength >= ${minByteLength} && `;
+      const singleDeclSrc = `${declListKw} ${source.slice(decl.getStart(sf), decl.getEnd())};`;
+
       if (guaranteedNum) {
-        declSrc = source.slice(stmt.getStart(sf), stmt.getEnd());
-        freeStmt = `if (!${abExpr}.detached && typeof ${abExpr}.transfer === "function") ${abExpr}.transfer(0);`;
+        declSrc = `${beforePrefix}${singleDeclSrc}${afterDeclLine}`;
+        freeStmt = `if (${minGuard}!${abExpr}.detached && typeof ${abExpr}.transfer === "function") ${abExpr}.transfer(0);`;
       } else {
-        // Single-eval size arg & runtime ownership check so `new Uint8Array(callerArrayBuffer)` NEVER detaches caller's buffer!
+        // Single-eval size arg & runtime ownership + minByteLength check so small TypedArrays never pay lazy .buffer
+        // materialization AND `new Uint8Array(callerArrayBuffer)` NEVER detaches caller's buffer!
         const szVar = `__ak_bsz${id}`;
         const sizeSrc = source.slice(sizeArg.getStart(sf), sizeArg.getEnd());
         const declTypeAnn = decl.type ? `: ${source.slice(decl.type.getStart(sf), decl.type.getEnd())}` : "";
-        declSrc = `const ${szVar} = ${sizeSrc}; const ${varName}${declTypeAnn} = new ${ctor}(${szVar});`;
-        freeStmt = `if (typeof ${szVar} === "number" && !${abExpr}.detached && typeof ${abExpr}.transfer === "function") ${abExpr}.transfer(0);`;
+        declSrc = `${beforePrefix}const ${szVar} = ${sizeSrc}; ${declListKw} ${varName}${declTypeAnn} = new ${ctor}(${szVar});${afterDeclLine}`;
+        freeStmt = `if (typeof ${szVar} === "number" && ${minGuard}!${abExpr}.detached && typeof ${abExpr}.transfer === "function") ${abExpr}.transfer(0);`;
       }
 
       const hoistPrefix = hoistLets.length > 0 ? hoistLets.map((h) => `let ${h};`).join("\n") + "\n" : "";

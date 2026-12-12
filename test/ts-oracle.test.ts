@@ -1685,7 +1685,7 @@ export function process(nums: number[]) {
   test("Static Region-Based ArrayBuffer / TypedArray Reclamation (ts:autoFreeBuffer + ts:bufferMayLeak)", async () => {
     const src = `
       export function hashScratch(seed: number): number {
-        const scratch = new Uint8Array(1024);
+        const scratch = new Uint8Array(8192);
         scratch.fill(seed & 0xff);
         scratch[0] = (seed + 1) & 0xff;
         let sum = 0;
@@ -1694,7 +1694,7 @@ export function process(nums: number[]) {
       }
 
       export function earlyReturnAndThrow(flag: number): number {
-        const buf = new Uint8Array(256);
+        const buf = new Uint8Array(4096);
         buf.fill(3);
         if (flag === 1) return buf[0]!;
         if (flag === 2) throw new Error("boom");
@@ -1702,15 +1702,15 @@ export function process(nums: number[]) {
       }
 
       export async function freedBeforeAwait(seed: number): Promise<number> {
-        const tmp = new Uint8Array(512);
+        const tmp = new Uint8Array(4096);
         tmp.fill(seed & 0xff);
-        const total = tmp[0]! + tmp[511]!;
+        const total = tmp[0]! + tmp[4095]!;
         const extra = await Promise.resolve(10);
         return total + extra;
       }
 
       export function rawArrayBufferSlice(n: number): number {
-        const ab = new ArrayBuffer(64);
+        const ab = new ArrayBuffer(8192);
         const copy = ab.slice(0, n);
         return copy.byteLength;
       }
@@ -1718,11 +1718,17 @@ export function process(nums: number[]) {
       export function loopScratch(iters: number): number {
         let total = 0;
         for (let k = 0; k < iters; k++) {
-          const chunk = new Uint8Array(16);
-          chunk.fill(k + 1);
-          total += chunk[0]!;
+          let a = k + 1, chunk = new Uint8Array(4096), b = 2;
+          chunk.fill(a);
+          total += chunk[0]! + b - 2;
         }
         return total;
+      }
+
+      export function tinyScratchSkipped(seed: number): number {
+        const tiny = new Uint8Array(64);
+        tiny.fill(seed & 0xff);
+        return tiny[0]!;
       }
 
       export function dynamicSizeArg(sizeOrBuf: any): number {
@@ -1731,25 +1737,25 @@ export function process(nums: number[]) {
       }
 
       export function escapedReturn(): Uint8Array {
-        const u = new Uint8Array(8);
+        const u = new Uint8Array(4096);
         u.fill(9);
         return u;
       }
 
       export function escapedSubarray(): Uint8Array {
-        const u = new Uint8Array(8);
+        const u = new Uint8Array(4096);
         u.fill(5);
         return u.subarray(0, 4);
       }
 
       export function escapedClosure(): () => number {
-        const u = new Uint8Array(8);
+        const u = new Uint8Array(4096);
         u[0] = 77;
         return () => u[0]!;
       }
 
       export function escapedFillReturn(): Uint8Array {
-        const u = new Uint8Array(4);
+        const u = new Uint8Array(4096);
         const alias = u.fill(4);
         return alias;
       }
@@ -1785,6 +1791,11 @@ export function process(nums: number[]) {
     const awaitFnBody = compiled.slice(awaitFnStart, awaitFnEnd);
     expect(awaitFnBody.indexOf(".transfer(0)")).toBeGreaterThan(-1);
     expect(awaitFnBody.indexOf(".transfer(0)")).toBeLessThan(awaitFnBody.indexOf("await Promise.resolve(10)"));
+
+    // Verify tiny 64-byte buffer is NOT wrapped with .transfer(0) (avoids V8/JSC/SM small-buffer cliff!)
+    const tinyFnStart = compiled.indexOf("export function tinyScratchSkipped");
+    const tinyFnEnd = compiled.indexOf("export function dynamicSizeArg");
+    expect(compiled.slice(tinyFnStart, tinyFnEnd)).not.toContain(".transfer(0)");
 
     // Runtime differential parity + non-detachment verification!
     const pair = await buildTsPair(src);
@@ -1924,14 +1935,14 @@ export function process(nums: number[]) {
     const src = `
       // A8-1a: u["buffer"] escapes backing ArrayBuffer
       export function a8_1_bracketBuffer() {
-        const u = new Uint8Array(4);
+        const u = new Uint8Array(4096);
         const ab = (u as any)["buffer"];
         return [ab.byteLength, ab.detached];
       }
 
       // A8-1b: u["subarray"](0, 2) escapes alias view
       export function a8_1_bracketSubarray() {
-        const u = new Uint8Array(4);
+        const u = new Uint8Array(4096);
         u[0] = 77;
         const view = (u as any)["subarray"](0, 2);
         return [view.length, view[0]];
@@ -1939,7 +1950,7 @@ export function process(nums: number[]) {
 
       // A8-1c: dynamic u[k] with k = "buffer"
       export function a8_1_dynamicKey(k: any) {
-        const u = new Uint8Array(4);
+        const u = new Uint8Array(4096);
         const v = (u as any)[k];
         return v.byteLength;
       }
@@ -1961,7 +1972,7 @@ export function process(nums: number[]) {
       // A8-3a: TDZ preserved when outer name x is read before inner const x = ...
       const x = 123;
       export function a8_3_tdzShadow() {
-        const u = new Uint8Array(4);
+        const u = new Uint8Array(4096);
         const before = (x as any);
         u[0] = before;
         const x = u[0]! + 1;
@@ -1970,7 +1981,7 @@ export function process(nums: number[]) {
 
       // A8-3b: TDZ preserved when closure reads x before const x = ...
       export function a8_3_tdzClosure() {
-        const u = new Uint8Array(4);
+        const u = new Uint8Array(4096);
         const read = () => x;
         let err = "";
         try { read(); } catch (e: any) { err = e.name; }
@@ -1981,9 +1992,9 @@ export function process(nums: number[]) {
 
     const pair = await buildTsPair(src);
     try {
-      expect(pair.compiledMod.a8_1_bracketBuffer()).toEqual([4, false]);
+      expect(pair.compiledMod.a8_1_bracketBuffer()).toEqual([4096, false]);
       expect(pair.compiledMod.a8_1_bracketSubarray()).toEqual([2, 77]);
-      expect(pair.compiledMod.a8_1_dynamicKey("buffer")).toBe(4);
+      expect(pair.compiledMod.a8_1_dynamicKey("buffer")).toBe(4096);
 
       const ab1 = new ArrayBuffer(8);
       expect(pair.compiledMod.a8_2_cfgLength({ length: ab1 })).toBe(42);

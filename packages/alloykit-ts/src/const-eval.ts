@@ -723,7 +723,64 @@ export function collectImmutableConsts(
     }
   }
 
-  // Pass 1: evaluate candidate top-level const & non-exported enum declarations in declaration order
+  // Pre-scan for esbuild `var`-as-`const` parity (strictly guarded against duplicate var decls,
+  // reassignments, destructuring writes, and pre-initializer hoisted reads like `log(X); var X = 1;`!):
+  const topVarCounts = new Map<string, number>();
+  const mutatedVarNames = new Set<string>();
+  const earliestReadPos = new Map<string, number>();
+
+  const recordBindingTarget = (n: ts.Node): void => {
+    if (ts.isIdentifier(n)) {
+      mutatedVarNames.add(n.text);
+      return;
+    }
+    if (ts.isObjectLiteralExpression(n)) {
+      for (const p of n.properties) {
+        if (ts.isShorthandPropertyAssignment(p)) mutatedVarNames.add(p.name.text);
+        else if (ts.isPropertyAssignment(p)) recordBindingTarget(p.initializer);
+        else if (ts.isSpreadAssignment(p)) recordBindingTarget(p.expression);
+      }
+    } else if (ts.isArrayLiteralExpression(n)) {
+      for (const el of n.elements) {
+        if (ts.isSpreadElement(el)) recordBindingTarget(el.expression);
+        else if (!ts.isOmittedExpression(el)) recordBindingTarget(el);
+      }
+    } else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      recordBindingTarget(n.left);
+    }
+  };
+
+  const preScanVars = (n: ts.Node, inFn: boolean): void => {
+    if (ts.isTypeNode(n)) return;
+    if (!inFn && ts.isVariableDeclarationList(n) && (n.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0) {
+      for (const d of n.declarations) {
+        if (ts.isIdentifier(d.name)) {
+          topVarCounts.set(d.name.text, (topVarCounts.get(d.name.text) ?? 0) + 1);
+        }
+      }
+    }
+    if (ts.isBinaryExpression(n) && isAssignmentOp(n.operatorToken.kind)) {
+      recordBindingTarget(n.left);
+    } else if (
+      (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
+      (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken) &&
+      ts.isIdentifier(n.operand)
+    ) {
+      mutatedVarNames.add(n.operand.text);
+    } else if ((ts.isForInStatement(n) || ts.isForOfStatement(n)) && !ts.isVariableDeclarationList(n.initializer)) {
+      recordBindingTarget(n.initializer);
+    }
+    if (ts.isIdentifier(n) && isValueIdentifierReference(n)) {
+      const pos = n.getStart(sf);
+      const prev = earliestReadPos.get(n.text);
+      if (prev === undefined || pos < prev) earliestReadPos.set(n.text, pos);
+    }
+    const nextInFn = inFn || ts.isFunctionLike(n);
+    ts.forEachChild(n, (c) => preScanVars(c, nextInFn));
+  };
+  preScanVars(sf, false);
+
+  // Pass 1: evaluate candidate top-level const, effectively-const var (esbuild bundles), & non-exported enum declarations
   for (const stmt of sf.statements) {
     if (ts.isEnumDeclaration(stmt)) {
       const isExp = Boolean(stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
@@ -759,10 +816,20 @@ export function collectImmutableConsts(
       continue;
     }
     if (!ts.isVariableStatement(stmt)) continue;
-    if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) continue;
+    const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+    const isVar = (stmt.declarationList.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) === 0;
+    if (!isConst && !isVar) continue;
     const isExp = Boolean(stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
     for (const decl of stmt.declarationList.declarations) {
       if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+      if (isVar) {
+        const name = decl.name.text;
+        // Strict soundness: single top-level var decl, never mutated, never read before its initializer!
+        if (topVarCounts.get(name) !== 1) continue;
+        if (mutatedVarNames.has(name)) continue;
+        const firstRead = earliestReadPos.get(name);
+        if (firstRead !== undefined && firstRead < decl.getEnd()) continue;
+      }
       const val = evalStaticExpr(decl.initializer, env, new Set());
       if (!val) continue;
       candidates.set(decl.name.text, { val, isExported: isExp, isImported: false });
