@@ -1,6 +1,6 @@
 use crate::HonoAdapter;
 use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter, DiagnosticKind};
-use alloyc_air::CLOUDFLARE_WORKERD_V8;
+use alloyc_air::{TargetProfile, CLOUDFLARE_WORKERD_V8, OVEN_BUN_JSC};
 use alloyc_mir::apply_text_edits;
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
@@ -19,8 +19,11 @@ class Hono extends HonoBase {}
 "#;
 
 fn run_adapter(user_code: &str) -> (String, AdapterResult) {
+    run_adapter_for_target(user_code, &CLOUDFLARE_WORKERD_V8)
+}
+
+fn run_adapter_for_target(user_code: &str, target: &TargetProfile) -> (String, AdapterResult) {
     let full = format!("{MOCK_HONO_RUNTIME}\n{user_code}");
-    let target = CLOUDFLARE_WORKERD_V8;
     let adapter = HonoAdapter;
 
     // Pass 1: pre_normalize
@@ -31,7 +34,7 @@ fn run_adapter(user_code: &str) -> (String, AdapterResult) {
             source: &full,
             program: &parsed.program,
             provenance: None,
-            target: &target,
+            target,
         };
         let norm_edits = adapter.pre_normalize(&ctx);
         if norm_edits.is_empty() {
@@ -48,7 +51,7 @@ fn run_adapter(user_code: &str) -> (String, AdapterResult) {
         source: &normalized,
         program: &parsed.program,
         provenance: None,
-        target: &target,
+        target,
     };
     let res = adapter.transform(&ctx);
     let out = if res.edits.is_empty() {
@@ -429,4 +432,33 @@ fn m2_workerd_sync_get_fast_path_response_json_static_json_and_hoisted_regex() {
         re_pos < fetch_pos,
         "route RegExp must be hoisted before fetch function"
     );
+}
+
+#[test]
+fn m2_hoisted_string_dispatch_uses_target_profile_null_proto_on_workerd_and_map_on_bun() {
+    let mut routes = String::from("const app = new Hono();\n");
+    for i in 0..16 {
+        routes.push_str(&format!(
+            "app.get(\"/r{i}\", (c) => c.json({{ route: {i} }}));\n"
+        ));
+    }
+    routes.push_str("export default app;\n");
+
+    let (workerd_out, workerd_res) = run_adapter_for_target(&routes, &CLOUDFLARE_WORKERD_V8);
+    assert_eq!(workerd_res.compiled_sites, 1);
+    assert!(workerd_res.erased_packages.contains("hono"));
+    assert!(workerd_out.contains("Object.assign(Object.create(null),{"));
+    assert!(workerd_out.contains("switch(__ak_rh_fetch_0_st0[__ak_p]){"));
+    let w_fetch = workerd_out.find("function __ak_rh_fetch_0(").unwrap();
+    let w_tbl = workerd_out.find("const __ak_rh_fetch_0_st0=").unwrap();
+    assert!(w_tbl < w_fetch, "jump table must be hoisted before fetch");
+
+    let (bun_out, bun_res) = run_adapter_for_target(&routes, &OVEN_BUN_JSC);
+    assert_eq!(bun_res.compiled_sites, 1);
+    assert!(bun_res.erased_packages.contains("hono"));
+    assert!(bun_out.contains("new Map(["));
+    assert!(bun_out.contains("switch(__ak_rh_fetch_0_st0.get(__ak_p)){"));
+    let b_fetch = bun_out.find("function __ak_rh_fetch_0(").unwrap();
+    let b_tbl = bun_out.find("const __ak_rh_fetch_0_st0=").unwrap();
+    assert!(b_tbl < b_fetch, "Map jump table must be hoisted before fetch");
 }

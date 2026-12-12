@@ -1,6 +1,8 @@
 use crate::ir::{HonoAppIr, HonoRuntimeRefs, HttpMethod, ParsedPath, PathSegment};
-use alloyc_air::{JsonResponseSpec, TargetProfile};
-use alloyc_codegen_js::emit_json_response_for_profile;
+use alloyc_air::{JsonResponseSpec, StringDispatchArm, StringDispatchTable, TargetProfile};
+use alloyc_codegen_js::{
+    emit_hoisted_string_dispatch_for_profile, emit_json_response_for_profile,
+};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone)]
@@ -615,7 +617,75 @@ fn emit_scalar_fast_path(
         }
     };
 
-    for (idx, route) in app.routes.iter().enumerate() {
+    let mut idx = 0usize;
+    let mut table_counter = 0usize;
+    while idx < app.routes.len() {
+        // Group contiguous static non-ALL/non-HEAD runs by HTTP method and lower through
+        // `alloyc-codegen-js`'s `emit_hoisted_string_dispatch_for_profile`:
+        // - Below `target.string_dispatch_threshold`: compact `if`/`else if` chain checking method once.
+        // - At/above threshold: module-hoisted O(1) lookup table (V8 null-proto Smi jump table on
+        //   workerd/V8, `Map` int switch on Bun/JSC/SpiderMonkey).
+        if app.routes[idx].path.is_static
+            && !matches!(app.routes[idx].method, HttpMethod::All | HttpMethod::Head)
+        {
+            let run_start = idx;
+            while idx < app.routes.len()
+                && app.routes[idx].path.is_static
+                && !matches!(app.routes[idx].method, HttpMethod::All | HttpMethod::Head)
+            {
+                idx += 1;
+            }
+            let run = &app.routes[run_start..idx];
+            let mut method_order: Vec<HttpMethod> = Vec::new();
+            for r in run {
+                if !method_order.contains(&r.method) {
+                    method_order.push(r.method);
+                }
+            }
+            for method in method_order {
+                let is_head_eligible = method == HttpMethod::Get;
+                let method_cond = if method == HttpMethod::Get {
+                    "__ak_em === \"GET\"".to_string()
+                } else {
+                    format!("__ak_m === \"{}\"", method.as_str())
+                };
+                let arms: Vec<StringDispatchArm> = run
+                    .iter()
+                    .filter(|r| r.method == method)
+                    .map(|r| {
+                        let ret = emit_handler_return(&r.handlers[0], is_head_eligible);
+                        StringDispatchArm {
+                            key: r.path.raw.clone(),
+                            body_js: format!(
+                                "try {{ {ret} }} catch (__ak_e) {{ return {}(__ak_e); }}",
+                                rt.on_error
+                            ),
+                        }
+                    })
+                    .collect();
+                let table_var = format!("{fn_name}_st{table_counter}");
+                table_counter += 1;
+                let dispatched = emit_hoisted_string_dispatch_for_profile(
+                    &StringDispatchTable {
+                        scrutinee_js: "__ak_p".to_string(),
+                        arms,
+                        default_js: None,
+                    },
+                    &table_var,
+                    target,
+                );
+                if let Some(decl) = dispatched.hoisted_decl {
+                    hoisted_decls.push(decl);
+                }
+                body.push_str(&format!(
+                    "if ({method_cond}) {{\n  {}\n}}\n",
+                    dispatched.dispatch_stmt
+                ));
+            }
+            continue;
+        }
+
+        let route = &app.routes[idx];
         let h = &route.handlers[0];
         let method_cond = match route.method {
             HttpMethod::All => "true".to_string(),
@@ -696,6 +766,7 @@ fn emit_scalar_fast_path(
                 ));
             }
         }
+        idx += 1;
     }
 
     body.push_str(&format!("return {}();\n", rt.not_found));
