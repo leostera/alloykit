@@ -5,6 +5,7 @@ use alloyc_adapter::{
     BundleAdapter, ChunkImportProvenance, ChunkModuleInfo, ChunkUsageSnapshot, CrossChunkGraph,
     DiagnosticKind, ProvenanceIndex,
 };
+use alloyc_adapter_angular::AngularAdapter;
 use alloyc_adapter_drizzle::DrizzleAdapter;
 use alloyc_adapter_effect::EffectAdapter;
 use alloyc_adapter_hono::HonoAdapter;
@@ -324,8 +325,10 @@ fn compile_chunk_with_hints(
     let react = ReactAdapter;
     let solid = SolidAdapter;
     let svelte = SvelteAdapter;
-    let adapters: [&dyn BundleAdapter; 10] = [
+    let angular = AngularAdapter;
+    let adapters: [&dyn BundleAdapter; 11] = [
         &schema, &hono, &nextjs, &trpc, &drizzle, &xstate, &effect, &react, &solid, &svelte,
+        &angular,
     ];
     let file_str = chunk.rel_path.to_string_lossy();
     compile_bundle_with_hints(

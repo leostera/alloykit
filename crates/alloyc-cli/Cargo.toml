@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 alloyc-adapter = { path = "../alloyc-adapter" }
+alloyc-adapter-angular = { path = "../alloyc-adapter-angular" }
 alloyc-adapter-drizzle = { path = "../alloyc-adapter-drizzle" }
 alloyc-adapter-effect = { path = "../alloyc-adapter-effect" }
 alloyc-adapter-hono = { path = "../alloyc-adapter-hono" }

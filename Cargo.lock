@@ -42,6 +42,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloyc-adapter-angular"
+version = "0.1.0"
+dependencies = [
+ "alloyc-adapter",
+ "alloyc-air",
+ "alloyc-mir",
+ "alloyc-opt",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_sourcemap",
+ "oxc_span",
+ "oxc_syntax",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "alloyc-adapter-drizzle"
 version = "0.1.0"
 dependencies = [
@@ -256,6 +277,7 @@ name = "alloyc-cli"
 version = "0.1.0"
 dependencies = [
  "alloyc-adapter",
+ "alloyc-adapter-angular",
  "alloyc-adapter-drizzle",
  "alloyc-adapter-effect",
  "alloyc-adapter-hono",
@@ -308,6 +330,7 @@ name = "alloyc-napi"
 version = "0.1.0"
 dependencies = [
  "alloyc-adapter",
+ "alloyc-adapter-angular",
  "alloyc-adapter-drizzle",
  "alloyc-adapter-effect",
  "alloyc-adapter-hono",

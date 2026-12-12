@@ -1,4 +1,5 @@
 use alloyc_adapter::{BundleAdapter, Diagnostic, DiagnosticKind, SourceLineIndex};
+use alloyc_adapter_angular::AngularAdapter;
 use alloyc_adapter_drizzle::DrizzleAdapter;
 use alloyc_adapter_effect::EffectAdapter;
 use alloyc_adapter_hono::HonoAdapter;
@@ -173,8 +174,10 @@ pub fn compile_bundle_sync(
     let react = ReactAdapter;
     let solid = SolidAdapter;
     let svelte = SvelteAdapter;
+    let angular = AngularAdapter;
     let adapters: Vec<&dyn BundleAdapter> = vec![
         &schema, &hono, &nextjs, &trpc, &drizzle, &xstate, &effect, &react, &solid, &svelte,
+        &angular,
     ];
 
     let res = compile_bundle(

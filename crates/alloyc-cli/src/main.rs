@@ -2,6 +2,7 @@ mod diagnostics_fmt;
 mod directory;
 
 use alloyc_adapter::BundleAdapter;
+use alloyc_adapter_angular::AngularAdapter;
 use alloyc_adapter_drizzle::DrizzleAdapter;
 use alloyc_adapter_effect::EffectAdapter;
 use alloyc_adapter_hono::HonoAdapter;
@@ -178,8 +179,10 @@ fn run_single_file(cli: &Cli, input_path: &Path, out_path: Option<&Path>) -> Res
     let react = ReactAdapter;
     let solid = SolidAdapter;
     let svelte = SvelteAdapter;
+    let angular = AngularAdapter;
     let adapters: Vec<&dyn BundleAdapter> = vec![
         &schema, &hono, &nextjs, &trpc, &drizzle, &xstate, &effect, &react, &solid, &svelte,
+        &angular,
     ];
     let file_str = input_path.to_string_lossy();
 
