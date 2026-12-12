@@ -430,4 +430,50 @@ theorem eliding_catch_on_failing_effect_diverges :
   refine ⟨.fail { tag := 1, code := 404 }, 1, fun _ => .succeed 99, fun _ => 0, [], rfl, ?_⟩
   decide
 
+/-! ## Audit #7: `Effect.gen` `try/finally` Suspension Semantics (`D7-9`) -/
+
+/-- Native Effect v4 `Effect.gen` `try { body } finally { fin }`:
+    When `body` suspends at `yield* Effect.fail(e)` (Outcome.fail), the JS generator is
+    abandoned without calling `.return()`, so `fin` DOES NOT RUN!
+    `fin` runs ONLY when `body` completes normally (`ok`) or throws synchronously (`die`). -/
+def evalGenTryFinallyNative (body fin : EffectExpr) (env : Env) (tr : Trace) : Outcome × Trace :=
+  match evalRef env tr body with
+  | (.fail err, tr1) => (.fail err, tr1)
+  | (out, tr1) =>
+    let (_, tr2) := evalRef env tr1 fin
+    (out, tr2)
+
+/-- Buggy lowering of `try { body } finally { fin }` that emits `if (_isFail(_y)) return _y;`
+    inside a native JS `try/finally`: JS executes `fin` on early `return` even on `fail`! -/
+def evalGenTryFinallyBuggyReturn (body fin : EffectExpr) (env : Env) (tr : Trace) : Outcome × Trace :=
+  let (out, tr1) := evalRef env tr body
+  let (_, tr2) := evalRef env tr1 fin
+  (out, tr2)
+
+/-- Soundness condition for lowering `Effect.gen` `try/finally`: when `body` cannot fail
+    (`(inferCaps body).canFail = false`), native generator suspension never triggers `fail`,
+    so native JS `try/finally` lowering is exact! -/
+theorem gen_try_finally_infallible_equiv (body fin : EffectExpr) (env : Env) (tr : Trace)
+    (hNoFail : (inferCaps body).canFail = false) :
+    evalGenTryFinallyBuggyReturn body fin env tr = evalGenTryFinallyNative body fin env tr := by
+  unfold evalGenTryFinallyBuggyReturn evalGenTryFinallyNative
+  have hNf := canFail_sound body env tr hNoFail
+  cases hb : evalRef env tr body with
+  | mk o tr1 =>
+    cases o with
+    | ok v => rfl
+    | die d => rfl
+    | fail err =>
+      exact False.elim (hNf err tr1 hb)
+
+/-- Necessity counterexample (`D7-9`): lowering `try { yield* Effect.fail(...); } finally { log.push(...) }`
+    via early `return` inside JS `try/finally` spuriously executes `fin` on typed failure,
+    diverging in trace from native Effect v4! -/
+theorem gen_try_finally_on_fail_diverges :
+    let body : EffectExpr := .flatMap (.act 1 0) (fun _ => .fail { tag := 1, code := 500 })
+    let fin  : EffectExpr := .act 2 0
+    evalGenTryFinallyBuggyReturn body fin (fun _ => 0) [] ≠
+      evalGenTryFinallyNative body fin (fun _ => 0) [] := by
+  decide
+
 end AlloyKit.EffectLowering

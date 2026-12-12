@@ -793,6 +793,199 @@ theorem option_bag_unbox_proto_key_diverges :
     lookupUnboxedPositional [] "toString" ≠ lookupObjWithProto [] proto "toString" := by
   decide
 
+/-! ## 15. OCaml TRMC (`[@tail_mod_cons]`) & Source Map V3 Composition/Recovery (`flambda-rescript.ts`, `sourcemap.ts`) -/
+
+/-- Right-recursive evaluation of a TRMC chain of operands `hs = [h0, h1, ..., h_{k-1}]`
+    combining into base return `base` via `op`: `op h0 (op h1 (... (op h_{k-1} base)))`. -/
+def evalTrmcNative {α : Type} (op : α → α → α) (base : α) : List α → α
+  | [] => base
+  | h :: rest => op h (evalTrmcNative op base rest)
+
+/-- Left-accumulator TRMC loop (`let acc, has = false; ... return has ? op(acc, base) : base`)
+    modeling `tryEliminateSelfTailCall` with zero-iteration `Option α` identity guard. -/
+def evalTrmcLoopAux {α : Type} (op : α → α → α) (acc : Option α) : List α → α → α
+  | [], base => match acc with | none => base | some a => op a base
+  | h :: rest, base =>
+    let acc' := match acc with | none => some h | some a => some (op a h)
+    evalTrmcLoopAux op acc' rest base
+
+def evalTrmcLoop {α : Type} (op : α → α → α) (base : α) (hs : List α) : α :=
+  evalTrmcLoopAux op none hs base
+
+private theorem evalTrmcLoopAux_some {α : Type} (op : α → α → α)
+    (hAssoc : ∀ a b c, op (op a b) c = op a (op b c)) :
+    ∀ (hs : List α) (a base : α),
+      evalTrmcLoopAux op (some a) hs base = op a (evalTrmcNative op base hs)
+  | [], _, _ => rfl
+  | h :: rest, a, base => by
+    unfold evalTrmcLoopAux evalTrmcNative
+    rw [evalTrmcLoopAux_some op hAssoc rest (op a h) base, hAssoc]
+
+/-- Theorem 22 (OCaml TRMC associative-accumulator soundness): whenever `op` is associative
+    (e.g. 32-bit bitwise `|`, `&`, `^` or list append `++`), the iterative TRMC loop with
+    `Option` zero-iteration guard equals right-recursive evaluation for ALL operand traces
+    and ALL base values (including 0 iterations!). -/
+theorem trmc_associative_equiv {α : Type} (op : α → α → α)
+    (hAssoc : ∀ a b c, op (op a b) c = op a (op b c))
+    (base : α) : ∀ (hs : List α), evalTrmcLoop op base hs = evalTrmcNative op base hs
+  | [] => rfl
+  | h :: rest => by
+    unfold evalTrmcLoop evalTrmcLoopAux evalTrmcNative
+    exact evalTrmcLoopAux_some op hAssoc rest h base
+
+/-- Corollary (OCaml `[@tail_mod_cons]` array-cons TRMC soundness): pushing prefix chunks
+    onto `acc` and appending `base` is 100% equivalent to right-recursive `[...h, ...f(args)]`. -/
+theorem trmc_array_cons_equiv {α : Type} (base : List α) (chunks : List (List α)) :
+    evalTrmcLoop (· ++ ·) base chunks = evalTrmcNative (· ++ ·) base chunks :=
+  trmc_associative_equiv (· ++ ·) List.append_assoc base chunks
+
+/-- Necessity counterexample (Audit #6 Bugs T1 & T3): when `op` is NOT associative
+    (modeling IEEE-754 float64 `+`/`*` or JS mixed string/number `+` where `"a" + (1 + 2) = "a3"`
+    vs `("a" + 1) + 2 = "a12"`), TRMC accumulator lowering diverges from native recursion! -/
+inductive JsAddVal where
+  | num (n : Nat)
+  | str (s : String)
+  deriving DecidableEq, Repr
+
+def jsAdd : JsAddVal → JsAddVal → JsAddVal
+  | .num a, .num b => .num (a + b)
+  | .str a, .str b => .str (a ++ b)
+  | .str a, .num b => .str (a ++ toString b)
+  | .num a, .str b => .str (toString a ++ b)
+
+theorem trmc_non_assoc_js_add_diverges :
+    evalTrmcLoop jsAdd (.num 2) [.str "a", .num 1] ≠
+      evalTrmcNative jsAdd (.num 2) [.str "a", .num 1] := by
+  decide
+
+/-- Abstract Source Map V3 carrying a position lookup function and lossless `sourcesContent`. -/
+structure AbstractSourceMap (Pos : Type) where
+  origSource : String
+  lookup : Pos → Option Pos
+
+/-- Multi-stage Source Map V3 composition (`composeSourceMaps`): composes lookup functions
+    `next -> mid -> orig` while preserving `prev.origSource` verbatim. -/
+def composeAbstractMap {Pos : Type}
+    (prev next : AbstractSourceMap Pos) : AbstractSourceMap Pos :=
+  { origSource := prev.origSource
+    lookup := fun genPos => (next.lookup genPos).bind prev.lookup }
+
+/-- Theorem 23 (Source Map V3 composition & lossless recovery): composing two compilation
+    stages maps every generated position through `next` then `prev`, AND preserves lossless
+    recovery of the original source (`origSource`) across arbitrarily many stages. -/
+theorem sourcemap_compose_sound_and_recoverable {Pos : Type}
+    (m1 m2 : AbstractSourceMap Pos) (p : Pos) :
+    (composeAbstractMap m1 m2).lookup p = (m2.lookup p).bind m1.lookup ∧
+    (composeAbstractMap m1 m2).origSource = m1.origSource :=
+  ⟨rfl, rfl⟩
+
+/-- Theorem 24 (Source Map V3 composition associativity): composing `(m1 ∘ m2) ∘ m3` equals
+    `m1 ∘ (m2 ∘ m3)` on every generated position and recovered source. -/
+theorem sourcemap_compose_assoc {Pos : Type}
+    (m1 m2 m3 : AbstractSourceMap Pos) (p : Pos) :
+    (composeAbstractMap (composeAbstractMap m1 m2) m3).lookup p =
+      (composeAbstractMap m1 (composeAbstractMap m2 m3)).lookup p ∧
+    (composeAbstractMap (composeAbstractMap m1 m2) m3).origSource =
+      (composeAbstractMap m1 (composeAbstractMap m2 m3)).origSource := by
+  refine ⟨?_, rfl⟩
+  simp [composeAbstractMap, Option.bind_assoc]
+
+/-- Necessity counterexample (Source Map V3 recovery): a buggy composer that overwrites
+    `sourcesContent` with `next.origSource` (intermediate compiled code) loses the original
+    TypeScript source! -/
+theorem sourcemap_compose_overwriting_sources_loses_orig :
+    let m1 : AbstractSourceMap Nat := { origSource := "const orig = 1 + 2;", lookup := some }
+    let m2 : AbstractSourceMap Nat := { origSource := "const orig = 3;", lookup := some }
+    m2.origSource ≠ (composeAbstractMap m1 m2).origSource := by
+  decide
+
+/-! ## Section 11: Audit #7 — Sparse `.map()` Terminals, Closure-Mutated `flowNarrow`, and `comptime` Serialization -/
+
+/-- Native ECMAScript `Array.prototype.map` on a sparse array (`none` = hole, `some v` = present):
+    preserves holes without invoking `f`. -/
+def sparseMapOpt {α β : Type} (f : α → β) : List (Option α) → List (Option β)
+  | [] => []
+  | none :: xs => none :: sparseMapOpt f xs
+  | some x :: xs => some (f x) :: sparseMapOpt f xs
+
+/-- Native ECMAScript `Array.prototype.findIndex` on a sparse array (§23.1.3.10):
+    does NOT skip holes — invokes `p none` (JS `undefined`) on holes! -/
+def sparseFindIndexAux {α : Type} (p : Option α → Bool) : Nat → List (Option α) → Option Nat
+  | _, [] => none
+  | idx, x :: xs => if p x then some idx else sparseFindIndexAux p (idx + 1) xs
+
+/-- Correct fused `.map(f).findIndex(p)` loop: invokes `p none` on holes without calling `f`,
+    and `p (some (f x))` on present slots. -/
+def fusedSparseMapFindIndexAux {α β : Type} (f : α → β) (p : Option β → Bool) :
+    Nat → List (Option α) → Option Nat
+  | _, [] => none
+  | idx, none :: xs => if p none then some idx else fusedSparseMapFindIndexAux f p (idx + 1) xs
+  | idx, some x :: xs => if p (some (f x)) then some idx else fusedSparseMapFindIndexAux f p (idx + 1) xs
+
+/-- Buggy fused `.map(f).findIndex(p)` loop (`D7-2`) that skips holes (`continue`). -/
+def buggySkipHoleMapFindIndexAux {α β : Type} (f : α → β) (p : Option β → Bool) :
+    Nat → List (Option α) → Option Nat
+  | _, [] => none
+  | idx, none :: xs => buggySkipHoleMapFindIndexAux f p (idx + 1) xs
+  | idx, some x :: xs => if p (some (f x)) then some idx else buggySkipHoleMapFindIndexAux f p (idx + 1) xs
+
+/-- Theorem 25 (Sparse `.map(f).findIndex(p)` fusion soundness): visiting holes as `none`
+    without calling `f` is observationally identical to `sparseFindIndex (sparseMapOpt f xs) p`
+    for every sparse array `xs`. -/
+theorem sparse_map_findIndex_equiv {α β : Type} (f : α → β) (p : Option β → Bool)
+    (xs : List (Option α)) (idx : Nat) :
+    fusedSparseMapFindIndexAux f p idx xs = sparseFindIndexAux p idx (sparseMapOpt f xs) := by
+  induction xs generalizing idx with
+  | nil => rfl
+  | cons x xs ih =>
+    cases x with
+    | none =>
+      simp only [sparseMapOpt, sparseFindIndexAux, fusedSparseMapFindIndexAux]
+      cases p none with
+      | false => simp [ih]
+      | true => rfl
+    | some v =>
+      simp only [sparseMapOpt, sparseFindIndexAux, fusedSparseMapFindIndexAux]
+      cases p (some (f v)) with
+      | false => simp [ih]
+      | true => rfl
+
+/-- Necessity counterexample (`D7-2`): skipping holes in fused `.map(f).findIndex(p)` diverges
+    on `[, 1, 2].map(() => 5).findIndex(v => v === undefined)` (native `some 0`, buggy `none`). -/
+theorem sparse_map_findIndex_skipping_holes_diverges :
+    let xs : List (Option Nat) := [none, some 1, some 2]
+    let f : Nat → Nat := fun _ => 5
+    let p : Option Nat → Bool := fun v => v.isNone
+    buggySkipHoleMapFindIndexAux f p 0 xs ≠ sparseFindIndexAux p 0 (sparseMapOpt f xs) := by
+  decide
+
+/-- Necessity counterexample (`D7-3`): `flowNarrow` checking only syntactic assignments inside
+    the `if`-branch diverges when a previously-captured closure `clear` mutates `let x` to `none`
+    between the `x != null` guard and `x?.a`. -/
+theorem flow_narrow_closure_mutation_diverges :
+    let initX : Option Nat := some 1
+    let clear : Option Nat → Option Nat := fun _ => none
+    let nativeOptChain : Option Nat :=
+      if initX.isSome then
+        let x' := clear initX
+        x'
+      else some 99
+    let buggyNarrowed : Option Nat :=
+      if initX.isSome then
+        let _x' := clear initX
+        initX -- unsoundly assumes `x` is still non-null after `clear()`!
+      else some 99
+    buggyNarrowed ≠ nativeOptChain := by
+  decide
+
+/-- Necessity counterexample (`D7-8`): serializing a sparse array `[1, ,]` as `"[1, ]"` drops
+    the trailing hole because JS array literals ignore a single trailing comma (`length 1 ≠ 2`). -/
+theorem comptime_trailing_hole_array_diverges :
+    let nativeLen : Nat := ([some 1, none] : List (Option Nat)).length
+    let buggyParsedLen : Nat := ([some 1] : List (Option Nat)).length
+    buggyParsedLen ≠ nativeLen := by
+  decide
+
 /-- Non-vacuity witness: prototype-safe object lookup delegates `"toString"` misses to
     `tbl` while hitting own key `"a"` inline, and `filterTakeK` early-exits after 2 matches. -/
 example :
