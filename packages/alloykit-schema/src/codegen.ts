@@ -362,7 +362,7 @@ function canonicalSubgraphKey(ir: CompiledIR, rootId: NodeId, nonStrict: boolean
           .join(",");
         return (
           meta +
-          `${modeStr}|${n.acceptsArray ? 1 : 0}|${n.ownExtraKeys ? 1 : 0}|${n.acceptsFunction ? 1 : 0}|${n.ownKeysOnly ? 1 : 0}|${n.plainObjectOnly ? 1 : 0}|${n.omitUndefinedProps ? 1 : 0}|${n.preserveObjectIdentity ? 1 : 0}|${n.yupObject ?? ""}|${canonicalUnknown(n.yupFnDefaultKeys)}|${canonicalUnknown(n.yupStrictFieldKeys)}|${canonicalUnknown(n.yupProtoRejectKeys)}|[${propsStr}]`
+          `${modeStr}|${n.acceptsArray ? 1 : 0}|${n.ownExtraKeys ? 1 : 0}|${n.acceptsFunction ? 1 : 0}|${n.ownKeysOnly ? 1 : 0}|${n.plainObjectOnly ? 1 : 0}|${n.omitUndefinedProps ? 1 : 0}|${n.preserveObjectIdentity ? 1 : 0}|${n.arkStripV3 ? 1 : 0}|${n.yupObject ?? ""}|${canonicalUnknown(n.yupFnDefaultKeys)}|${canonicalUnknown(n.yupStrictFieldKeys)}|${canonicalUnknown(n.yupProtoRejectKeys)}|[${propsStr}]`
         );
       }
       case "array":
@@ -1586,21 +1586,50 @@ class SchemaCodeEmitter {
         lines.push(`    _hasEx = true; break;`);
       }
       lines.push(`  }`);
-      lines.push(`  if (_hasEx) {`);
+      const copyGuard = (keyLit: string) =>
+        node.arkStripV3
+          ? `Object.hasOwn(_src, ${keyLit})`
+          : `Object.prototype.propertyIsEnumerable.call(_src, ${keyLit})`;
+      if (node.arkStripV3) {
+        lines.push(`  if (_hasEx || (_o === v && Object.getPrototypeOf(v) === Object.prototype)) {`);
+      } else {
+        lines.push(`  if (_hasEx) {`);
+      }
       lines.push(`    const _src = _o;`);
       lines.push(`    const _proto = Object.getPrototypeOf(v);`);
-      lines.push(`    _o = _proto === Object.prototype ? {} : Object.create(_proto);`);
+      lines.push(`    if (_proto === Object.prototype) {`);
+      lines.push(`      _o = {};`);
       for (const prop of node.properties) {
         const keyLit = jsString(prop.key);
         const readSrc = jsPropAccess("_src", prop.key);
-        lines.push(`    if (Object.hasOwn(_src, ${keyLit})) {`);
-        lines.push(emitWriteProp("      ", prop.key, readSrc));
-        lines.push(`    }`);
+        lines.push(`      if (${copyGuard(keyLit)}) {`);
+        lines.push(emitWriteProp("        ", prop.key, readSrc));
+        lines.push(`      }`);
       }
-      lines.push(`    const _syms = Object.getOwnPropertySymbols(_src);`);
-      lines.push(`    for (let _si = 0; _si < _syms.length; _si++) { const _s = _syms[_si]; if (Object.prototype.propertyIsEnumerable.call(_src, _s)) _o[_s] = _src[_s]; }`);
-      lines.push(`  } else if (_o === v && Object.getPrototypeOf(v) === Object.prototype) {`);
-      lines.push(`    _o = ${arkClone()}(v);`);
+      if (!node.arkStripV3) {
+        lines.push(`      const _syms = Object.getOwnPropertySymbols(_src);`);
+        lines.push(`      for (let _si = 0; _si < _syms.length; _si++) { const _s = _syms[_si]; if (Object.prototype.propertyIsEnumerable.call(_src, _s)) _o[_s] = _src[_s]; }`);
+      }
+      lines.push(`    } else {`);
+      lines.push(`      _o = Object.create(_proto);`);
+      for (const prop of node.properties) {
+        const keyLit = jsString(prop.key);
+        const readSrc = jsPropAccess("_src", prop.key);
+        lines.push(
+          `      if (${copyGuard(keyLit)}) Object.defineProperty(_o, ${keyLit}, { value: ${readSrc}, enumerable: true, configurable: true, writable: true });`,
+        );
+      }
+      if (!node.arkStripV3) {
+        lines.push(`      const _syms = Object.getOwnPropertySymbols(_src);`);
+        lines.push(
+          `      for (let _si = 0; _si < _syms.length; _si++) { const _s = _syms[_si]; if (Object.prototype.propertyIsEnumerable.call(_src, _s)) Object.defineProperty(_o, _s, { value: _src[_s], enumerable: true, configurable: true, writable: true }); }`,
+        );
+      }
+      lines.push(`    }`);
+      if (!node.arkStripV3) {
+        lines.push(`  } else if (_o === v && Object.getPrototypeOf(v) === Object.prototype) {`);
+        lines.push(`    _o = ${arkClone()}(v);`);
+      }
       lines.push(`  }`);
     } else if (effectiveMode.kind === "catchall") {
       lines.push(`  for (const _k of Object.keys(v)) {`);
@@ -1622,9 +1651,15 @@ class SchemaCodeEmitter {
       lines.push(`  if (_o !== v) {`);
       for (const prop of node.properties) {
         const keyLit = jsString(prop.key);
-        lines.push(
-          `    if (Object.hasOwn(v, ${keyLit}) && !Object.hasOwn(_o, ${keyLit})) { const _d = Object.getOwnPropertyDescriptor(v, ${keyLit}); if (_d) Object.defineProperty(_o, ${keyLit}, _d); }`,
-        );
+        if (node.arkStripV3) {
+          lines.push(
+            `    if (Object.hasOwn(v, ${keyLit}) && !Object.hasOwn(_o, ${keyLit})) Object.defineProperty(_o, ${keyLit}, { value: ${jsPropAccess("v", prop.key)}, enumerable: true, configurable: true, writable: true });`,
+          );
+        } else {
+          lines.push(
+            `    if (Object.hasOwn(v, ${keyLit}) && !Object.hasOwn(_o, ${keyLit})) { const _d = Object.getOwnPropertyDescriptor(v, ${keyLit}); if (_d) Object.defineProperty(_o, ${keyLit}, _d); }`,
+          );
+        }
       }
       lines.push(`  }`);
     }

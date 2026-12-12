@@ -702,4 +702,43 @@ describe("@alloykit/effect differential oracle", () => {
       await pair.cleanup();
     }
   });
+
+  test("Formal Audit #9 A9-1: sibling functions declaring same-named local Effect thunks/helpers/layers never collide", async () => {
+    const src = `
+      import { Effect } from "effect";
+
+      export function f1(): number {
+        const prog = Effect.succeed(1);
+        return Effect.runSync(prog);
+      }
+
+      export function f2(): number {
+        const prog = Effect.succeed(2);
+        return Effect.runSync(prog);
+      }
+
+      export function f3(n: number): number {
+        const helper = (x: number) => Effect.succeed(x + 10);
+        return Effect.runSync(helper(n));
+      }
+
+      export function f4(n: number): number {
+        const helper = (x: number) => Effect.succeed(x * 10);
+        return Effect.runSync(helper(n));
+      }
+    `;
+    const pair = await buildAndLoadPair(src, { onUnsupported: "error" });
+    try {
+      expect(pair.compiledMod.f1()).toBe(1);
+      expect(pair.compiledMod.f2()).toBe(2);
+      expect(pair.compiledMod.f3(3)).toBe(13);
+      expect(pair.compiledMod.f4(3)).toBe(30);
+      expect(pair.compiledMod.f1()).toBe(pair.nativeMod.f1());
+      expect(pair.compiledMod.f2()).toBe(pair.nativeMod.f2());
+      expect(pair.compiledMod.f3(3)).toBe(pair.nativeMod.f3(3));
+      expect(pair.compiledMod.f4(3)).toBe(pair.nativeMod.f4(3));
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

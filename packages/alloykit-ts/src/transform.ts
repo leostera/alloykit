@@ -376,7 +376,13 @@ function extractPureUnaryCallback(
   source: string,
   placeholder: string,
   shadowed?: ReadonlySet<string>,
-): { readonly paramPlaceholder: string; readonly bodyExpr: string; readonly rawBody?: ts.Expression; readonly paramName?: string } | null {
+): {
+  readonly paramPlaceholder: string;
+  readonly bodyExpr: string;
+  readonly prelude?: ReadonlyArray<string>;
+  readonly rawBody?: ts.Expression;
+  readonly paramName?: string;
+} | null {
   if (!arg) return null;
   const u = unwrapParens(arg);
 
@@ -395,13 +401,16 @@ function extractPureUnaryCallback(
   if (p.dotDotDotToken || p.initializer) return null;
 
   let bodyExpr = extractSingleReturnBody(u);
-  // Support simple pure `const`-only block bodies: `(x) => { const a = e1; const b = e2; return ret; }`
-  // when each local `const` is statically pure & referenced <= 1 time (strict CBV single-eval!).
+  // Audit #9 A9-7: Support pure const-only block bodies: (x) => { const a = e1; const b = e2; return ret; }
+  // by emitting strict-CBV const prelude statements directly inside the fused loop body (exact
+  // left-to-right evaluation order, never drops throwing unused consts, never skips behind short-circuits,
+  // and supports multiple references to each local const with zero closures & zero duplicate reads!).
   if (!bodyExpr && ts.isBlock(u.body) && u.body.statements.length >= 2 && u.body.statements.length <= 5 && ts.isIdentifier(p.name)) {
     const stmts = u.body.statements;
     const last = stmts[stmts.length - 1]!;
     if (ts.isReturnStatement(last) && last.expression && isStaticallyPureExpr(last.expression)) {
       const env = new Map<string, string>([[p.name.text, placeholder]]);
+      const prelude: string[] = [];
       const paramName = p.name.text;
       let ok = true;
       for (let si = 0; si < stmts.length - 1; si++) {
@@ -424,25 +433,16 @@ function extractPureUnaryCallback(
           ok = false;
           break;
         }
-        // Count references to `lname` across all remaining statements (require <= 1 for strict CBV single-eval!)
-        let refs = 0;
-        const countRefs = (n: ts.Node): void => {
-          if (ts.isTypeNode(n)) return;
-          if (ts.isIdentifier(n) && n.text === lname && isValueIdentifierReference(n)) refs++;
-          ts.forEachChild(n, countRefs);
-        };
-        for (let rj = si + 1; rj < stmts.length; rj++) countRefs(stmts[rj]!);
-        if (refs > 1) {
-          ok = false;
-          break;
-        }
+        const fresh = `__AK_BL__${si}`;
         const rhsSrc = parameterizePureExpr(d.initializer, sf, source, env);
-        env.set(lname, `(${rhsSrc})`);
+        prelude.push(`const ${fresh} = ${rhsSrc};`);
+        env.set(lname, fresh);
       }
       if (ok) {
         return {
           paramPlaceholder: placeholder,
           bodyExpr: parameterizePureExpr(last.expression, sf, source, env),
+          prelude,
         };
       }
     }
@@ -753,7 +753,7 @@ function matchArrayPipeline(
           }
         }
       }
-      stages.push({ kind: step.method, param: cb.paramPlaceholder, bodyExpr: cb.bodyExpr });
+      stages.push({ kind: step.method, param: cb.paramPlaceholder, bodyExpr: cb.bodyExpr, ...(cb.prelude ? { prelude: cb.prelude } : {}) });
       continue;
     }
 
@@ -778,7 +778,7 @@ function matchArrayPipeline(
       if (args.length !== 1) return null;
       const cb = extractPureUnaryCallback(args[0], sf, source, "__AK_TERM__");
       if (!cb) return null;
-      terminal = { kind: step.method, param: cb.paramPlaceholder, bodyExpr: cb.bodyExpr };
+      terminal = { kind: step.method, param: cb.paramPlaceholder, bodyExpr: cb.bodyExpr, ...(cb.prelude ? { prelude: cb.prelude } : {}) };
       continue;
     }
 

@@ -13,9 +13,9 @@ export class AlloyTsUnsupportedError extends Error {
 }
 
 export type PipelineStage =
-  | { readonly kind: "map"; readonly param: string; readonly bodyExpr: string }
-  | { readonly kind: "filter"; readonly param: string; readonly bodyExpr: string }
-  | { readonly kind: "flatMap"; readonly param: string; readonly bodyExpr: string };
+  | { readonly kind: "map"; readonly param: string; readonly bodyExpr: string; readonly prelude?: ReadonlyArray<string> }
+  | { readonly kind: "filter"; readonly param: string; readonly bodyExpr: string; readonly prelude?: ReadonlyArray<string> }
+  | { readonly kind: "flatMap"; readonly param: string; readonly bodyExpr: string; readonly prelude?: ReadonlyArray<string> };
 
 export type PipelineTerminal =
   | { readonly kind: "collect" }
@@ -26,10 +26,10 @@ export type PipelineTerminal =
       readonly bodyExpr: string;
       readonly initExpr: string;
     }
-  | { readonly kind: "some"; readonly param: string; readonly bodyExpr: string }
-  | { readonly kind: "every"; readonly param: string; readonly bodyExpr: string }
-  | { readonly kind: "find"; readonly param: string; readonly bodyExpr: string }
-  | { readonly kind: "findIndex"; readonly param: string; readonly bodyExpr: string }
+  | { readonly kind: "some"; readonly param: string; readonly bodyExpr: string; readonly prelude?: ReadonlyArray<string> }
+  | { readonly kind: "every"; readonly param: string; readonly bodyExpr: string; readonly prelude?: ReadonlyArray<string> }
+  | { readonly kind: "find"; readonly param: string; readonly bodyExpr: string; readonly prelude?: ReadonlyArray<string> }
+  | { readonly kind: "findIndex"; readonly param: string; readonly bodyExpr: string; readonly prelude?: ReadonlyArray<string> }
   | { readonly kind: "join"; readonly sepExpr: string }
   | { readonly kind: "count" }
   | { readonly kind: "first" }
@@ -69,9 +69,10 @@ export interface ArrayPipelineIR {
  *   4. `new Map(xs.map(x => [k, v]))` and `Object.fromEntries(xs.map(x => [k, v]))`
  *      scalarize the `[k, v]` pair completely (zero intermediate array AND zero N tuple allocations!).
  */
-export function emitFusedPipeline(ir: ArrayPipelineIR, id: number, target: TargetProfile = GENERIC_ES_ANY): string {
-  const hasIdx = (arr: string, idx: string): string =>
-    target.arrayHoleCheck === "hasOwn" ? `Object.hasOwn(${arr}, ${idx})` : `(${idx} in ${arr})`;
+export function emitFusedPipeline(ir: ArrayPipelineIR, id: number, _target: TargetProfile = GENERIC_ES_ANY): string {
+  // Audit #9 A9-6: Always emit exact ECMA-262 HasProperty (idx in arr) — preserves
+  // inherited sparse-array indices AND cannot crash when Object is shadowed in scope!
+  const hasIdx = (arr: string, idx: string): string => `(${idx} in ${arr})`;
   const arrVar = `__ak_a${id}`;
   const idxVar = `__ak_i${id}`;
   const lenVar = `__ak_n${id}`;
@@ -91,9 +92,13 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number, target: Targe
       return emitLeaf(curVar);
     }
     const st = ir.stages[stageIdx]!;
+    const blPrefix = `__ak_bl${id}_${stageIdx}_`;
+    const subst = (s: string) => s.replaceAll(st.param, curVar).replaceAll("__AK_BL__", blPrefix);
+    const pre = (st.prelude ?? []).map(subst);
     if (st.kind === "filter") {
-      const cond = st.bodyExpr.replaceAll(st.param, curVar);
+      const cond = subst(st.bodyExpr);
       return [
+        ...pre,
         `if (${cond}) {`,
         ...buildStageBody(stageIdx + 1, curVar, emitLeaf),
         `}`,
@@ -101,8 +106,9 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number, target: Targe
     }
     if (st.kind === "map") {
       const nextVar = `__ak_s${id}_${stageIdx}`;
-      const mapped = st.bodyExpr.replaceAll(st.param, curVar);
+      const mapped = subst(st.bodyExpr);
       return [
+        ...pre,
         `const ${nextVar} = ${mapped};`,
         ...buildStageBody(stageIdx + 1, nextVar, emitLeaf),
       ];
@@ -112,8 +118,9 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number, target: Targe
     const subIdx = `__ak_si${id}_${stageIdx}`;
     const subLen = `__ak_sn${id}_${stageIdx}`;
     const subEl = `__ak_se${id}_${stageIdx}`;
-    const expr = st.bodyExpr.replaceAll(st.param, curVar);
+    const expr = subst(st.bodyExpr);
     return [
+      ...pre,
       `const ${subVar} = ${expr};`,
       `if (Array.isArray(${subVar})) {`,
       `const ${subLen} = ${subVar}.length;`,
@@ -157,9 +164,12 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number, target: Targe
 
     case "some": {
       const t = ir.terminal;
+      const blPrefix = `__ak_blt${id}_`;
       leafEmitter = (v) => {
-        const cond = t.bodyExpr.replaceAll(t.param, v);
-        return [`if (${cond}) return true;`];
+        const subst = (s: string) => s.replaceAll(t.param, v).replaceAll("__AK_BL__", blPrefix);
+        const pre = (t.prelude ?? []).map(subst);
+        const cond = subst(t.bodyExpr);
+        return [...pre, `if (${cond}) return true;`];
       };
       epilogue.push(`return false;`);
       break;
@@ -167,9 +177,12 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number, target: Targe
 
     case "every": {
       const t = ir.terminal;
+      const blPrefix = `__ak_blt${id}_`;
       leafEmitter = (v) => {
-        const cond = t.bodyExpr.replaceAll(t.param, v);
-        return [`if (!(${cond})) return false;`];
+        const subst = (s: string) => s.replaceAll(t.param, v).replaceAll("__AK_BL__", blPrefix);
+        const pre = (t.prelude ?? []).map(subst);
+        const cond = subst(t.bodyExpr);
+        return [...pre, `if (!(${cond})) return false;`];
       };
       epilogue.push(`return true;`);
       break;
@@ -177,9 +190,12 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number, target: Targe
 
     case "find": {
       const t = ir.terminal;
+      const blPrefix = `__ak_blt${id}_`;
       leafEmitter = (v) => {
-        const cond = t.bodyExpr.replaceAll(t.param, v);
-        return [`if (${cond}) return ${v};`];
+        const subst = (s: string) => s.replaceAll(t.param, v).replaceAll("__AK_BL__", blPrefix);
+        const pre = (t.prelude ?? []).map(subst);
+        const cond = subst(t.bodyExpr);
+        return [...pre, `if (${cond}) return ${v};`];
       };
       epilogue.push(`return undefined;`);
       break;
@@ -187,10 +203,13 @@ export function emitFusedPipeline(ir: ArrayPipelineIR, id: number, target: Targe
 
     case "findIndex": {
       const t = ir.terminal;
+      const blPrefix = `__ak_blt${id}_`;
       prologue.push(`let ${cntVar} = 0;`);
       leafEmitter = (v) => {
-        const cond = t.bodyExpr.replaceAll(t.param, v);
-        return [`if (${cond}) return ${cntVar};`, `${cntVar}++;`];
+        const subst = (s: string) => s.replaceAll(t.param, v).replaceAll("__AK_BL__", blPrefix);
+        const pre = (t.prelude ?? []).map(subst);
+        const cond = subst(t.bodyExpr);
+        return [...pre, `if (${cond}) return ${cntVar};`, `${cntVar}++;`];
       };
       epilogue.push(`return -1;`);
       break;

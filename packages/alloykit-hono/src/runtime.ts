@@ -120,18 +120,25 @@ export function _json(
   status?: number | ResponseInit,
   headers?: HeadersInit,
 ): Response {
-  if (status === undefined && headers === undefined && data !== undefined && _exactResJson !== 2) {
-    if (_exactResJson === 1) return Response.json(data);
-    if (typeof Response.json === "function") {
-      const r = Response.json(data);
-      if (r.headers.get("content-type") === "application/json") {
+  if (status === undefined && headers === undefined && _exactResJson !== 2) {
+    if (_exactResJson === 0) {
+      // Audit #9 A9-2: Always probe with serializable `null` (never arbitrary caller `data`)
+      // so the first call never aborts probing or diverges before latching!
+      if (
+        typeof Response.json === "function" &&
+        Response.json(null).headers.get("content-type") === "application/json"
+      ) {
         _exactResJson = 1;
-        return r;
+      } else {
+        _exactResJson = 2;
       }
     }
-    _exactResJson = 2;
+    if (_exactResJson === 1) return Response.json(data);
   }
   const body = JSON.stringify(data);
+  // Exact Hono v5 parity (hono/src/context.ts): throw TypeError when JSON.stringify(data) === undefined
+  // (undefined, function, Symbol, { toJSON() { return undefined } }) across ALL runtimes (workerd/Node/Bun)!
+  if (body === undefined) throw new TypeError("Value is not JSON serializable");
   if (typeof status === "object") {
     return new Response(body, {
       ...status,
@@ -537,7 +544,10 @@ export class _HonoCtx {
   }
 
   json(data: unknown, status?: number | ResponseInit, headers?: HeadersInit): Response {
-    return this ? this._build(JSON.stringify(data), JSON_HDR, status, headers) : _json(data, status, headers);
+    if (!this) return _json(data, status, headers);
+    const body = JSON.stringify(data);
+    if (body === undefined) throw new TypeError("Value is not JSON serializable");
+    return this._build(body, JSON_HDR, status, headers);
   }
 
   html(data: string, status?: number | ResponseInit, headers?: HeadersInit): Response {

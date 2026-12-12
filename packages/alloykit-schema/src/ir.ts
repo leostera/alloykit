@@ -145,6 +145,7 @@ export type IRNode =
       readonly plainObjectOnly?: boolean;
       readonly omitUndefinedProps?: boolean;
       readonly preserveObjectIdentity?: boolean;
+      readonly arkStripV3?: boolean;
       readonly yupObject?: "strict" | "validate" | "cast";
       readonly yupFnDefaultKeys?: ReadonlyArray<string>;
       readonly yupStrictFieldKeys?: ReadonlyArray<string>;

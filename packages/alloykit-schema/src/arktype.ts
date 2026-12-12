@@ -258,6 +258,11 @@ function assertOnlyKeys(
 }
 
 export function extractArkTypeIR(schema: unknown): CompiledIR {
+  const rootRaw = unwrapArkNode(schema);
+  const isArkV3 =
+    rootRaw !== null &&
+    typeof (rootRaw as unknown as Record<string, unknown>).tApply === "function" &&
+    typeof (rootRaw as unknown as Record<string, unknown>).traverseApply !== "function";
   const nodes: Array<IRNode | undefined> = [];
   const seen = new Map<object, NodeId>();
 
@@ -370,6 +375,7 @@ export function extractArkTypeIR(schema: unknown): CompiledIR {
       acceptsFunction: true,
       ownKeysOnly: true,
       preserveObjectIdentity: true,
+      ...(isArkV3 && mode.kind === "strip" ? { arkStripV3: true } : {}),
     };
   }
 

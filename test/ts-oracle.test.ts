@@ -18,7 +18,7 @@ import { lookupOriginalPosition, recoverOriginalSource, type SourceMapV3 } from 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const TS_PKG_ENTRY = resolve(REPO_ROOT, "packages/alloykit-ts/src/index.ts");
 
-async function buildTsPair(src: string) {
+async function buildTsPair(src: string, opts?: Parameters<typeof alloykitEsbuild>[0]) {
   const dir = await mkdtemp(join(tmpdir(), "alloykit-ts-"));
   const entry = join(dir, "mod.ts");
   await writeFile(entry, src);
@@ -41,7 +41,7 @@ async function buildTsPair(src: string) {
       nodePaths: [join(REPO_ROOT, "node_modules")],
       alias: { "@alloykit/ts": TS_PKG_ENTRY },
       write: false,
-      plugins: [alloykitEsbuild()],
+      plugins: [alloykitEsbuild(opts)],
     }),
   ]);
 
@@ -2151,14 +2151,14 @@ export function process(nums: number[]) {
     expect(pureShield!.code).toContain("/*#__PURE__*/ (() => (makeObj(makeField())))()");
     expect(pureShield!.code).toContain("Plain = (3)");
 
-    // 1. cloudflare-workerd-v8: omits typeof ab.transfer check, keeps 4096 B gate, emits preAwaitDrop (`parsed = undefined;`), hoists static Uint8Array
+    // 1. cloudflare-workerd-v8: omits typeof ab.transfer check, keeps 4096 B gate, emits preAwaitDrop (`parsed = void 0;`), hoists static Uint8Array
     const workerd = await transformTsSource(src, "target-test.ts", { target: "cloudflare-workerd-v8" });
     expect(workerd).not.toBeNull();
     expect(workerd!.code).toContain(".transfer(0)");
     expect(workerd!.code).not.toContain('typeof buf.buffer.transfer === "function"');
-    expect(workerd!.code).toContain("parsed = undefined;");
-    expect(workerd!.code).not.toContain("kept = undefined;");
-    expect(workerd!.code).not.toContain("payload = undefined;");
+    expect(workerd!.code).toContain("parsed = void 0;");
+    expect(workerd!.code).not.toContain("kept = void 0;");
+    expect(workerd!.code).not.toContain("payload = void 0;");
     expect(workerd!.code).toContain("/*#__PURE__*/ new Uint8Array([104, 101, 108, 108, 111])");
     expect(workerd!.code).toContain(".slice()");
 
@@ -2166,13 +2166,13 @@ export function process(nums: number[]) {
     const bunRes = await transformTsSource(src, "target-test.ts", { target: "oven-bun-jsc" });
     expect(bunRes).not.toBeNull();
     expect(bunRes!.code).not.toContain(".transfer(0)");
-    expect(bunRes!.code).not.toContain("parsed = undefined;");
+    expect(bunRes!.code).not.toContain("parsed = void 0;");
 
-    // 3. mozilla-firefox-spidermonkey: indexed Object.keys loop + Object.hasOwn hole check
+    // 3. mozilla-firefox-spidermonkey: indexed Object.keys loop + exact ECMA-262 (i in arr) hole check (A9-6)
     const smRes = await transformTsSource(src, "target-test.ts", { target: "mozilla-firefox-spidermonkey" });
     expect(smRes).not.toBeNull();
     expect(smRes!.code).toContain("Object.keys(");
-    expect(smRes!.code).toContain("Object.hasOwn(");
+    expect(smRes!.code).not.toContain("Object.hasOwn(");
 
     // 4. Hono target-driven O(1) Map.get + dense switch(int) for >= 8 routes on workerd!
     const honoRoutes = Array.from({ length: 10 }, (_, i) => `app.get("/r${i}", (c) => c.text("v${i}"));`).join("\n");
@@ -2195,6 +2195,127 @@ export function process(nums: number[]) {
       expect(u2[0]).toBe(104);
       expect(await pair.compiledMod.fetchWithDeadPayload('{"a":1,"b":2}', async (n: number) => n * 10)).toBe(24);
       expect(await pair.compiledMod.closureCapturesLocal(async () => 8)).toBe(50);
+    } finally {
+      await pair.cleanup();
+    }
+  });
+
+  test("Formal Audit #9 regressions (A9-4 hoisted/destructured var, A9-5 mutated const preAwaitDrop, A9-6 spidermonkey in/Object shadow, A9-7 const-block callback CBV order)", async () => {
+    const src = `
+      // A9-4a: hoisted function reading var before its initializer
+      export const beforeHoistedVar = getHoistedX();
+      var HOISTED_X = 42;
+      function getHoistedX(): unknown { return HOISTED_X; }
+
+      // A9-4b: destructuring var redeclaration
+      var REDECL_X = 1;
+      var { REDECL_X } = { REDECL_X: 99 };
+      export function getRedeclX(): number { return REDECL_X + 1; }
+
+      // A9-6a & A9-6b: sparse array inheriting index on prototype & shadowed Object parameter (spidermonkey target)
+      export function sparseWithShadowedObject(xs: any[], Object: any): number[] {
+        return xs.filter((x) => x !== undefined).map((x) => x + 1);
+      }
+
+      // A9-7a: unused const throwing initializer in .map block body
+      export function blockUnusedThrow(xs: any[]): string {
+        try {
+          xs.map((x) => {
+            const unused = x.a.b;
+            return 1;
+          });
+          return "no-throw";
+        } catch (e: any) {
+          return e.name;
+        }
+      }
+
+      // A9-7b: getter order in .map block body (const a = x.p; const b = x.q; return b + a)
+      export function blockGetterOrder(xs: any[]): number[] {
+        return xs.map((x) => {
+          const a = x.p;
+          const b = x.q;
+          return b + a;
+        });
+      }
+
+      // A9-7c: short-circuit return must still evaluate preceding const initializer
+      export function blockShortCircuit(xs: any[]): number[] {
+        return xs.map((x) => {
+          const a = x.p;
+          return x.flag ? 10 : a;
+        });
+      }
+    `;
+
+    const pair = await buildTsPair(src, { target: "mozilla-firefox-spidermonkey" });
+    try {
+      // A9-4a & A9-4b
+      expect(pair.compiledMod.beforeHoistedVar).toBe(pair.nativeMod.beforeHoistedVar);
+      expect(pair.compiledMod.beforeHoistedVar).toBeUndefined();
+      expect(pair.compiledMod.getRedeclX()).toBe(pair.nativeMod.getRedeclX());
+      expect(pair.compiledMod.getRedeclX()).toBe(100);
+
+      // A9-5: mutated const in plain JS async function MUST preserve runtime TypeError under workerd preAwaitDrop!
+      const a95Js = `
+        async function mutatedConstPreAwait(raw) {
+          const x = JSON.parse(raw);
+          let err = "none";
+          try {
+            x = 123;
+          } catch (e) {
+            err = e.name;
+          }
+          await Promise.resolve();
+          return err;
+        }
+      `;
+      const workerdA95 = await transformTsSource(a95Js, "a95.js", { target: "cloudflare-workerd-v8" });
+      const compiledA95Js = workerdA95?.code ?? a95Js;
+      expect(compiledA95Js).toContain("const x = JSON.parse(raw)");
+      const vm = await import("node:vm");
+      const natFn = vm.runInNewContext(`${a95Js};\nmutatedConstPreAwait`) as (raw: string) => Promise<string>;
+      const cmpFn = vm.runInNewContext(`${compiledA95Js};\nmutatedConstPreAwait`) as (raw: string) => Promise<string>;
+      expect(await cmpFn('{"k":1}')).toBe(await natFn('{"k":1}'));
+      expect(await cmpFn('{"k":1}')).toBe("TypeError");
+
+      // A9-6a & A9-6b
+      const arrProto = Object.create(Array.prototype);
+      arrProto[0] = 98;
+      const sparse = new Array(2);
+      sparse[1] = 1;
+      Object.setPrototypeOf(sparse, arrProto);
+      expect(pair.compiledMod.sparseWithShadowedObject(sparse, null)).toEqual(
+        pair.nativeMod.sparseWithShadowedObject(sparse, null),
+      );
+      expect(pair.compiledMod.sparseWithShadowedObject(sparse, null)).toEqual([99, 2]);
+
+      // A9-7a
+      expect(pair.compiledMod.blockUnusedThrow([{}])).toBe(pair.nativeMod.blockUnusedThrow([{}]));
+      expect(pair.compiledMod.blockUnusedThrow([{}])).toBe("TypeError");
+
+      // A9-7b
+      const makeLogged = (flag: boolean) => {
+        const log: string[] = [];
+        const obj = {
+          flag,
+          get p() { log.push("p"); return 1; },
+          get q() { log.push("q"); return 2; },
+        };
+        return { obj, log };
+      };
+      const natB = makeLogged(false);
+      const cmpB = makeLogged(false);
+      expect(pair.compiledMod.blockGetterOrder([cmpB.obj])).toEqual(pair.nativeMod.blockGetterOrder([natB.obj]));
+      expect(cmpB.log).toEqual(natB.log);
+      expect(cmpB.log).toEqual(["p", "q"]);
+
+      // A9-7c
+      const natC = makeLogged(true);
+      const cmpC = makeLogged(true);
+      expect(pair.compiledMod.blockShortCircuit([cmpC.obj])).toEqual(pair.nativeMod.blockShortCircuit([natC.obj]));
+      expect(cmpC.log).toEqual(natC.log);
+      expect(cmpC.log).toEqual(["p"]);
     } finally {
       await pair.cleanup();
     }

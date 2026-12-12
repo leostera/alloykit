@@ -219,6 +219,8 @@ export async function transformEffectSource(
     stmt: ts.Statement,
     isTopLevel: boolean,
     shadowed: ReadonlySet<string>,
+    targetCtx: ModuleAnalysisContext = ctx,
+    fnLocalNames?: Set<string>,
   ): Promise<void> {
     if (isTopLevel && ts.isClassDeclaration(stmt)) {
       const svc = matchServiceClass(stmt, ctx);
@@ -274,10 +276,13 @@ export async function transformEffectSource(
 
       // Layer declaration
       try {
-        const layerIr = await analyzeLayerExpr(init, ctx, shadowed, emitBodyFn, new Map(), name);
-        ctx.layers.set(name, layerIr);
+        const layerIr = await analyzeLayerExpr(init, targetCtx, shadowed, emitBodyFn, new Map(), name);
+        targetCtx.layers.set(name, layerIr);
         if (isTopLevel && !isExportedStatement(stmt)) ctx.prunableBindings.add(name);
-        else if (!isTopLevel) localPrunableStmts.push({ stmt, name });
+        else if (!isTopLevel) {
+          fnLocalNames?.add(name);
+          localPrunableStmts.push({ stmt, name });
+        }
         return;
       } catch {
         // Not a Layer expression
@@ -305,14 +310,15 @@ export async function transformEffectSource(
           if (true) {
             try {
               const params = genArg.parameters.map((p) => source.slice(p.name.getStart(sf), p.name.getEnd()));
-              const bodyIr = await analyzeGenBody(genArg.body, ctx, extendShadowedScope(genArg, shadowed), new Map(), {
+              const bodyIr = await analyzeGenBody(genArg.body, targetCtx, extendShadowedScope(genArg, shadowed), new Map(), {
                 emitEffectBodyFn: emitBodyFn,
                 disallowSelfName: name,
               });
               const compiledName = isTopLevel ? `${prefix}fn_${name}` : `${prefix}lfn_${name}_${stmt.getStart(sf)}`;
-              ctx.helpers.set(name, { name, compiledName, params, bodyIr, isThunk: false, stmt });
+              targetCtx.helpers.set(name, { name, compiledName, params, bodyIr, isThunk: false, stmt });
               if (isTopLevel && !isExportedStatement(stmt)) ctx.prunableBindings.add(name);
               else if (!isTopLevel) {
+                fnLocalNames?.add(name);
                 const needsEnv = bodyIr.caps.services.size > 0;
                 const asyncKw = bodyIr.caps.isAsync ? "async " : "";
                 const fullParams = needsEnv ? [...params, cgCtx.envVar] : params;
@@ -346,16 +352,17 @@ export async function transformEffectSource(
           try {
             const bodyIr = await analyzeEffectExpr(
               bodyExpr,
-              ctx,
+              targetCtx,
               extendShadowedScope(init, shadowed),
               new Map(),
               { emitEffectBodyFn: emitBodyFn, disallowSelfName: name },
             );
             const params = init.parameters.map((p) => source.slice(p.name.getStart(sf), p.name.getEnd()));
             const compiledName = isTopLevel ? `${prefix}fn_${name}` : `${prefix}lfn_${name}_${stmt.getStart(sf)}`;
-            ctx.helpers.set(name, { name, compiledName, params, bodyIr, isThunk: false, stmt });
+            targetCtx.helpers.set(name, { name, compiledName, params, bodyIr, isThunk: false, stmt });
             if (isTopLevel && !isExportedStatement(stmt)) ctx.prunableBindings.add(name);
             else if (!isTopLevel) {
+              fnLocalNames?.add(name);
               const needsEnv = bodyIr.caps.services.size > 0;
               const asyncKw = bodyIr.caps.isAsync ? "async " : "";
               const fullParams = needsEnv ? [...params, cgCtx.envVar] : params;
@@ -375,13 +382,14 @@ export async function transformEffectSource(
 
       // Lazy Effect thunk: `const inc = Effect.sync(...)`
       try {
-        const bodyIr = await analyzeEffectExpr(init, ctx, shadowed, new Map(), {
+        const bodyIr = await analyzeEffectExpr(init, targetCtx, shadowed, new Map(), {
           emitEffectBodyFn: emitBodyFn,
         });
         const compiledName = isTopLevel ? `${prefix}eff_${name}` : `${prefix}leff_${name}_${stmt.getStart(sf)}`;
-        ctx.helpers.set(name, { name, compiledName, params: [], bodyIr, isThunk: true, stmt });
+        targetCtx.helpers.set(name, { name, compiledName, params: [], bodyIr, isThunk: true, stmt });
         if (isTopLevel && !isExportedStatement(stmt)) ctx.prunableBindings.add(name);
         else if (!isTopLevel) {
+          fnLocalNames?.add(name);
           const needsEnv = bodyIr.caps.services.size > 0;
           const asyncKw = bodyIr.caps.isAsync ? "async " : "";
           const fullParams = needsEnv ? [cgCtx.envVar] : [];
@@ -430,18 +438,31 @@ export async function transformEffectSource(
     }
   }
 
+  // Audit #9 A9-1: Register top-level declarations first, then isolate each top-level
+  // function's local Layers/helpers into its own lexical ModuleAnalysisContext so sibling
+  // functions declaring the same local name never overwrite each other!
   for (const stmt of sf.statements) {
-    await registerBindingStatement(stmt, true, new Set());
-    // Also scan immediate body of top-level functions (e.g. Worker fetch/handler functions)
+    await registerBindingStatement(stmt, true, new Set(), ctx);
+  }
+  const fnScopedCtxs = new Map<
+    ts.FunctionDeclaration,
+    { readonly ctx: ModuleAnalysisContext; readonly localNames: Set<string> }
+  >();
+  for (const stmt of sf.statements) {
     if (ts.isFunctionDeclaration(stmt) && stmt.body) {
       const fnShadowed = extendShadowedScope(stmt, new Set());
+      const fnCtx: ModuleAnalysisContext = {
+        ...ctx,
+        layers: new Map(ctx.layers),
+        helpers: new Map(ctx.helpers),
+      };
+      const fnLocalNames = new Set<string>();
       for (const inner of stmt.body.statements) {
-        await registerBindingStatement(inner, false, fnShadowed);
+        await registerBindingStatement(inner, false, fnShadowed, fnCtx, fnLocalNames);
       }
+      fnScopedCtxs.set(stmt, { ctx: fnCtx, localNames: fnLocalNames });
     }
   }
-
-  const localBindingNames = new Set(localPrunableStmts.map((l) => l.name));
 
   // ── Pass 2: Walk AST to find & rewrite boundary call sites ──
 
@@ -449,12 +470,11 @@ export async function transformEffectSource(
     readonly kind: "runSync" | "runSyncExit" | "runPromise" | "runPromiseExit" | "mrtRunSync" | "mrtRunSyncExit" | "mrtRunPromise" | "mrtRunPromiseExit" | "exitIsSuccess" | "exitIsFailure" | "match" | "schemaDecodeSync" | "schemaIs" | "schemaStandardV1" | "bridgeTestEffect" | "fusedGen" | "fusedFnUntraced";
     readonly node: ts.CallExpression;
     readonly shadowed: ReadonlySet<string>;
+    readonly ownerFn?: ts.FunctionDeclaration | undefined;
     readonly bridgeExpr?: ts.Expression;
     readonly mrtName?: string;
     readonly disallowSelfName?: string | undefined;
   }> = [];
-
-  const localPrunableNames = new Set(localPrunableStmts.map((l) => l.name));
   const coveredSpans: Array<{ start: number; end: number }> = [];
   // Check conservatively whether any source call could construct a _Die sentinel (Effect.die / dieSync / orDie / orDieWith)
   const moduleMayConstructDie = /\b(die|dieSync|orDie|orDieWith)\b/.test(source);
@@ -464,29 +484,34 @@ export async function transformEffectSource(
     return coveredSpans.some((r) => s >= r.start && e <= r.end);
   };
 
-  const walk = (node: ts.Node, shadowed: ReadonlySet<string>) => {
+  const walk = (node: ts.Node, shadowed: ReadonlySet<string>, ownerFn?: ts.FunctionDeclaration) => {
     if (ts.isTypeNode(node)) return;
     if (isInsideCovered(node)) return;
 
+    const nextOwnerFn =
+      ts.isFunctionDeclaration(node) && fnScopedCtxs.has(node) ? node : ownerFn;
+    const ownerInfo = nextOwnerFn ? fnScopedCtxs.get(nextOwnerFn) : undefined;
+    const callCtx = ownerInfo?.ctx ?? ctx;
+
     if (ts.isCallExpression(node)) {
       // Boundary Effect runners
-      if (isNsMember(node.expression, "Effect", "runSync", ctx, shadowed) && node.arguments.length === 1) {
-        pendingCalls.push({ kind: "runSync", node, shadowed });
+      if (isNsMember(node.expression, "Effect", "runSync", callCtx, shadowed) && node.arguments.length === 1) {
+        pendingCalls.push({ kind: "runSync", node, shadowed, ownerFn: nextOwnerFn });
         coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
         return;
       }
-      if (isNsMember(node.expression, "Effect", "runSyncExit", ctx, shadowed) && node.arguments.length === 1) {
-        pendingCalls.push({ kind: "runSyncExit", node, shadowed });
+      if (isNsMember(node.expression, "Effect", "runSyncExit", callCtx, shadowed) && node.arguments.length === 1) {
+        pendingCalls.push({ kind: "runSyncExit", node, shadowed, ownerFn: nextOwnerFn });
         coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
         return;
       }
-      if (isNsMember(node.expression, "Effect", "runPromise", ctx, shadowed) && node.arguments.length === 1) {
-        pendingCalls.push({ kind: "runPromise", node, shadowed });
+      if (isNsMember(node.expression, "Effect", "runPromise", callCtx, shadowed) && node.arguments.length === 1) {
+        pendingCalls.push({ kind: "runPromise", node, shadowed, ownerFn: nextOwnerFn });
         coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
         return;
       }
-      if (isNsMember(node.expression, "Effect", "runPromiseExit", ctx, shadowed) && node.arguments.length === 1) {
-        pendingCalls.push({ kind: "runPromiseExit", node, shadowed });
+      if (isNsMember(node.expression, "Effect", "runPromiseExit", callCtx, shadowed) && node.arguments.length === 1) {
+        pendingCalls.push({ kind: "runPromiseExit", node, shadowed, ownerFn: nextOwnerFn });
         coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
         return;
       }
@@ -502,28 +527,28 @@ export async function transformEffectSource(
         const m = node.expression.name.text;
         if (m === "runSync" || m === "runSyncExit" || m === "runPromise" || m === "runPromiseExit") {
           const mrtKind = m === "runSync" ? "mrtRunSync" : m === "runSyncExit" ? "mrtRunSyncExit" : m === "runPromise" ? "mrtRunPromise" : "mrtRunPromiseExit";
-          pendingCalls.push({ kind: mrtKind, node, shadowed, mrtName: node.expression.expression.text });
+          pendingCalls.push({ kind: mrtKind, node, shadowed, ownerFn: nextOwnerFn, mrtName: node.expression.expression.text });
           coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
           return;
         }
       }
-      if (isNsMember(node.expression, "Exit", "isSuccess", ctx, shadowed) && node.arguments.length === 1) {
-        pendingCalls.push({ kind: "exitIsSuccess", node, shadowed });
+      if (isNsMember(node.expression, "Exit", "isSuccess", callCtx, shadowed) && node.arguments.length === 1) {
+        pendingCalls.push({ kind: "exitIsSuccess", node, shadowed, ownerFn: nextOwnerFn });
         coveredSpans.push({ start: node.expression.getStart(sf), end: node.expression.getEnd() });
-        // Audit #7 D7-10: Still walk the argument so nested `Effect.runSyncExit(prog)` compiles cleanly!
-        walk(node.arguments[0]!, shadowed);
+        // Audit #7 D7-10: Still walk the argument so nested Effect.runSyncExit(prog) compiles cleanly!
+        walk(node.arguments[0]!, shadowed, nextOwnerFn);
         return;
       }
-      if (isNsMember(node.expression, "Exit", "isFailure", ctx, shadowed) && node.arguments.length === 1) {
-        pendingCalls.push({ kind: "exitIsFailure", node, shadowed });
+      if (isNsMember(node.expression, "Exit", "isFailure", callCtx, shadowed) && node.arguments.length === 1) {
+        pendingCalls.push({ kind: "exitIsFailure", node, shadowed, ownerFn: nextOwnerFn });
         coveredSpans.push({ start: node.expression.getStart(sf), end: node.expression.getEnd() });
-        walk(node.arguments[0]!, shadowed);
+        walk(node.arguments[0]!, shadowed, nextOwnerFn);
         return;
       }
 
       // Standalone Schema.toStandardSchemaV1(S) -> zero-dep Standard Schema v1 (~standard)!
-      if (isNsMember(node.expression, "Schema", "toStandardSchemaV1", ctx, shadowed) && node.arguments.length === 1) {
-        pendingCalls.push({ kind: "schemaStandardV1", node, shadowed });
+      if (isNsMember(node.expression, "Schema", "toStandardSchemaV1", callCtx, shadowed) && node.arguments.length === 1) {
+        pendingCalls.push({ kind: "schemaStandardV1", node, shadowed, ownerFn: nextOwnerFn });
         coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
         return;
       }
@@ -531,13 +556,13 @@ export async function transformEffectSource(
       // Standalone Schema.decodeUnknownSync(S)(raw) / Schema.is(S)(raw)
       if (ts.isCallExpression(unwrapParens(node.expression)) && node.arguments.length === 1) {
         const outer = unwrapParens(node.expression) as ts.CallExpression;
-        if (isNsMember(outer.expression, "Schema", "decodeUnknownSync", ctx, shadowed) && outer.arguments.length === 1) {
-          pendingCalls.push({ kind: "schemaDecodeSync", node, shadowed });
+        if (isNsMember(outer.expression, "Schema", "decodeUnknownSync", callCtx, shadowed) && outer.arguments.length === 1) {
+          pendingCalls.push({ kind: "schemaDecodeSync", node, shadowed, ownerFn: nextOwnerFn });
           coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
           return;
         }
-        if (isNsMember(outer.expression, "Schema", "is", ctx, shadowed) && outer.arguments.length === 1) {
-          pendingCalls.push({ kind: "schemaIs", node, shadowed });
+        if (isNsMember(outer.expression, "Schema", "is", callCtx, shadowed) && outer.arguments.length === 1) {
+          pendingCalls.push({ kind: "schemaIs", node, shadowed, ownerFn: nextOwnerFn });
           coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
           return;
         }
@@ -546,9 +571,6 @@ export async function transformEffectSource(
       // Standalone library Effect.gen(function*() { ... }) & Effect.fnUntraced(function*(...args) { ... })
       // Fuses pure/failable sync generators into zero-generator Effect.sync / Effect.suspend leaves!
       if (nativeEffectNs !== null) {
-        // Walk up to check if this Effect.gen/fnUntraced sits inside a prunable Layer/Effect
-        // declaration (e.g. `const UsersLive = Layer.effect(Users, Effect.gen(...))`).
-        // If so, skip opportunistic standalone fusion so Pass 4 can prune the whole declaration cleanly.
         let selfName: string | undefined;
         let isInsidePrunable = false;
         if (ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)) {
@@ -558,7 +580,7 @@ export async function transformEffectSource(
           if (
             ts.isVariableDeclaration(anc) &&
             ts.isIdentifier(anc.name) &&
-            (ctx.prunableBindings.has(anc.name.text) || localPrunableNames.has(anc.name.text))
+            (ctx.prunableBindings.has(anc.name.text) || Boolean(ownerInfo?.localNames.has(anc.name.text)))
           ) {
             isInsidePrunable = true;
             break;
@@ -572,12 +594,12 @@ export async function transformEffectSource(
 
         if (
           !isPrunableHelperInit &&
-          isNsMember(node.expression, "Effect", "gen", ctx, shadowed) &&
+          isNsMember(node.expression, "Effect", "gen", callCtx, shadowed) &&
           node.arguments.length === 1
         ) {
           const genArg = unwrapParens(node.arguments[0]!);
           if (ts.isFunctionExpression(genArg) && genArg.asteriskToken && genArg.parameters.length === 0) {
-            pendingCalls.push({ kind: "fusedGen", node, shadowed, disallowSelfName: selfName });
+            pendingCalls.push({ kind: "fusedGen", node, shadowed, ownerFn: nextOwnerFn, disallowSelfName: selfName });
             coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
             return;
           }
@@ -585,12 +607,12 @@ export async function transformEffectSource(
 
         if (
           !isPrunableHelperInit &&
-          isNsMember(node.expression, "Effect", "fnUntraced", ctx, shadowed) &&
+          isNsMember(node.expression, "Effect", "fnUntraced", callCtx, shadowed) &&
           node.arguments.length === 1
         ) {
           const genArg = unwrapParens(node.arguments[0]!);
           if (ts.isFunctionExpression(genArg) && genArg.asteriskToken) {
-            pendingCalls.push({ kind: "fusedFnUntraced", node, shadowed, disallowSelfName: selfName });
+            pendingCalls.push({ kind: "fusedFnUntraced", node, shadowed, ownerFn: nextOwnerFn, disallowSelfName: selfName });
             coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
             return;
           }
@@ -598,9 +620,9 @@ export async function transformEffectSource(
       }
 
       // Match.value(x).pipe(...)
-      const matchIr = tryAnalyzeMatchExpr(node, ctx, shadowed);
+      const matchIr = tryAnalyzeMatchExpr(node, callCtx, shadowed);
       if (matchIr) {
-        pendingCalls.push({ kind: "match", node, shadowed });
+        pendingCalls.push({ kind: "match", node, shadowed, ownerFn: nextOwnerFn });
         coveredSpans.push({ start: node.getStart(sf), end: node.getEnd() });
         return;
       }
@@ -631,6 +653,7 @@ export async function transformEffectSource(
               kind: "bridgeTestEffect",
               node,
               shadowed: extendShadowedScope(fnArg, shadowed),
+              ownerFn: nextOwnerFn,
               bridgeExpr: bodyExpr,
             });
             coveredSpans.push({ start: bodyExpr.getStart(sf), end: bodyExpr.getEnd() });
@@ -641,24 +664,28 @@ export async function transformEffectSource(
     }
 
     let nextShadowed = extendShadowedScope(node, shadowed);
-    // Do not self-shadow function-local Layers/helpers inside their own declaring function block
-    if (ts.isBlock(node) && node.parent && ts.isFunctionDeclaration(node.parent) && localBindingNames.size > 0) {
-      const filtered = new Set(nextShadowed);
-      for (const name of localBindingNames) filtered.delete(name);
-      nextShadowed = filtered;
+    // Do not self-shadow THIS function's own local Layers/helpers inside its declaring block
+    if (ts.isBlock(node) && node.parent && ts.isFunctionDeclaration(node.parent)) {
+      const ownLocals = fnScopedCtxs.get(node.parent)?.localNames;
+      if (ownLocals && ownLocals.size > 0) {
+        const filtered = new Set(nextShadowed);
+        for (const name of ownLocals) filtered.delete(name);
+        nextShadowed = filtered;
+      }
     }
-    ts.forEachChild(node, (c) => walk(c, nextShadowed));
+    ts.forEachChild(node, (c) => walk(c, nextShadowed, nextOwnerFn));
   };
 
   for (const stmt of sf.statements) {
-    walk(stmt, new Set());
+    walk(stmt, new Set(), undefined);
   }
 
   for (const call of pendingCalls) {
+    const callCtx = call.ownerFn ? (fnScopedCtxs.get(call.ownerFn)?.ctx ?? ctx) : ctx;
     try {
       if (call.kind === "bridgeTestEffect") {
         if (!call.bridgeExpr) continue;
-        const effIr = await analyzeEffectExpr(call.bridgeExpr, ctx, call.shadowed, new Map(), {
+        const effIr = await analyzeEffectExpr(call.bridgeExpr, callCtx, call.shadowed, new Map(), {
           emitEffectBodyFn: emitBodyFn,
         });
         if (effIr.caps.services.size > 0 || effIr.caps.needsScope) {
@@ -719,7 +746,7 @@ export async function transformEffectSource(
       }
 
       if (call.kind === "match") {
-        const matchIr = tryAnalyzeMatchExpr(call.node, ctx, call.shadowed)!;
+        const matchIr = tryAnalyzeMatchExpr(call.node, callCtx, call.shadowed)!;
         edits.push({
           start: call.node.getStart(sf),
           end: call.node.getEnd(),
@@ -767,7 +794,7 @@ export async function transformEffectSource(
         try {
           const effIr = await analyzeGenBody(
             genArg.body,
-            ctx,
+            callCtx,
             extendShadowedScope(genArg, call.shadowed),
             new Map(),
             { emitEffectBodyFn: emitBodyFn, ...(call.disallowSelfName ? { disallowSelfName: call.disallowSelfName } : {}) },
@@ -814,7 +841,7 @@ export async function transformEffectSource(
         try {
           const effIr = await analyzeGenBody(
             genArg.body,
-            ctx,
+            callCtx,
             extendShadowedScope(genArg, call.shadowed),
             new Map(),
             { emitEffectBodyFn: emitBodyFn, ...(call.disallowSelfName ? { disallowSelfName: call.disallowSelfName } : {}) },
@@ -910,7 +937,7 @@ export async function transformEffectSource(
       ) {
         if (!call.mrtName) continue;
         const mrt = managedRuntimes.get(call.mrtName)!;
-        const effIr = await analyzeEffectExpr(call.node.arguments[0]!, ctx, call.shadowed, new Map(), {
+        const effIr = await analyzeEffectExpr(call.node.arguments[0]!, callCtx, call.shadowed, new Map(), {
           emitEffectBodyFn: emitBodyFn,
         });
         if (effIr.caps.needsScope) {
@@ -954,7 +981,7 @@ export async function transformEffectSource(
       }
 
       // Effect.runSync / runSyncExit / runPromise / runPromiseExit
-      const effIr = await analyzeEffectExpr(call.node.arguments[0]!, ctx, call.shadowed, new Map(), {
+      const effIr = await analyzeEffectExpr(call.node.arguments[0]!, callCtx, call.shadowed, new Map(), {
         emitEffectBodyFn: emitBodyFn,
       });
 

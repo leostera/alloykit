@@ -836,6 +836,123 @@ describe("@alloykit/schema differential oracle", () => {
     expect(p.safeParse({ a: "hi" }).ok).toBe(false);
     expect(p.is({ a: "hello" })).toBe(true);
     expect(p.is({ a: "hi" })).toBe(false);
+
+    // Audit #9 A9-3: custom prototype with read-only property, prototype setter, and read-only symbol in ArkType "+": "delete" mode
+    const delSrc = `
+      import { type } from "arktype";
+      const Strip = type({ "+": "delete", a: "number", b: "string" });
+      export const strip = (x: unknown) => Strip(x);
+    `;
+    const delPair = await buildPair(delSrc, { onUnsupported: "error" });
+    try {
+      const sym = Symbol("roSym");
+      const proto: Record<PropertyKey, unknown> = {};
+      Object.defineProperty(proto, "a", { value: 0, writable: false, enumerable: true, configurable: false });
+      let setterCalls = 0;
+      Object.defineProperty(proto, "b", {
+        get() { return "protoB"; },
+        set() { setterCalls++; },
+        enumerable: true,
+        configurable: true,
+      });
+      Object.defineProperty(proto, sym, { value: "protoSym", writable: false, enumerable: true, configurable: false });
+
+      const makeInput = () => {
+        const obj = Object.create(proto) as Record<PropertyKey, unknown>;
+        Object.defineProperty(obj, "a", { value: 42, writable: true, enumerable: true, configurable: true });
+        Object.defineProperty(obj, "b", { value: "ok", writable: true, enumerable: true, configurable: true });
+        Object.defineProperty(obj, sym, { value: "ownSym", writable: true, enumerable: true, configurable: true });
+        obj.extra = 999;
+        return obj;
+      };
+
+      const natDel = delPair.nativeMod.strip!(makeInput()) as Record<PropertyKey, unknown>;
+      const cmpDel = delPair.compiledMod.strip!(makeInput()) as Record<PropertyKey, unknown>;
+      expect(setterCalls).toBe(0);
+      expect(Object.getPrototypeOf(cmpDel)).toBe(proto);
+      expect(cmpDel.a).toBe(natDel.a);
+      expect(cmpDel.b).toBe(natDel.b);
+      expect(cmpDel[sym]).toBe(natDel[sym]);
+      expect(Object.keys(cmpDel)).toEqual(Object.keys(natDel));
+      expect("extra" in cmpDel).toBe(false);
+
+      // Non-enumerable own declared property in "+": "delete" mode preserves enumerable: false in ArkType v2!
+      const nonEnumIn = { b: "ok", extra: 1 } as Record<string, unknown>;
+      Object.defineProperty(nonEnumIn, "a", { value: 7, enumerable: false, writable: true, configurable: true });
+      const cmpNonEnum = delPair.compiledMod.strip!(nonEnumIn) as Record<string, unknown>;
+      expect(cmpNonEnum.a).toBe(7);
+      expect(Object.getOwnPropertyDescriptor(cmpNonEnum, "a")?.enumerable).toBe(false);
+      expect("extra" in cmpNonEnum).toBe(false);
+
+      // ArkType v3 parity (root node_modules/arktype): strips undeclared own symbols & promotes non-enum declared keys to enumerable: true!
+      const v3Dir = await mkdtemp(join(tmpdir(), "alloykit-arkv3-"));
+      try {
+        const v3Entry = join(v3Dir, "v3.ts");
+        await writeFile(v3Entry, delSrc);
+        const v3NodePaths = [join(REPO_ROOT, "node_modules")];
+        const v3Alias = { "@alloykit/schema": SCHEMA_INDEX, "@alloykit/schema/runtime": SCHEMA_RUNTIME };
+        const [v3NatRes, v3CmpRes] = await Promise.all([
+          esbuild.build({ entryPoints: [v3Entry], bundle: true, format: "esm", platform: "neutral", mainFields: ["module", "main"], nodePaths: v3NodePaths, alias: v3Alias, write: false }),
+          esbuild.build({
+            entryPoints: [v3Entry],
+            bundle: true,
+            format: "esm",
+            platform: "neutral",
+            mainFields: ["module", "main"],
+            nodePaths: v3NodePaths,
+            alias: v3Alias,
+            plugins: [{
+              name: "alloykit-schema-v3-test",
+              setup(build) {
+                build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async (args) => {
+                  if (args.path.includes("node_modules")) return null;
+                  const src = await Bun.file(args.path).text();
+                  const out = await transformSchemaSource(src, args.path, { onUnsupported: "error", nodePaths: v3NodePaths });
+                  return out ? { contents: out.code, loader: "ts" } : null;
+                });
+              },
+            }],
+            write: false,
+          }),
+        ]);
+        const v3NatPath = join(v3Dir, "nat.mjs");
+        const v3CmpPath = join(v3Dir, "cmp.mjs");
+        await Promise.all([
+          writeFile(v3NatPath, v3NatRes.outputFiles![0]!.text),
+          writeFile(v3CmpPath, v3CmpRes.outputFiles![0]!.text),
+        ]);
+        const v3NatMod = (await import(pathToFileURL(v3NatPath).href)) as { strip: (x: unknown) => Record<PropertyKey, unknown> };
+        const v3CmpMod = (await import(pathToFileURL(v3CmpPath).href)) as { strip: (x: unknown) => Record<PropertyKey, unknown> };
+
+        // 1. Custom proto with read-only a, setter b, read-only symbol + extra key
+        const v3Nat1 = v3NatMod.strip(makeInput());
+        const v3Cmp1 = v3CmpMod.strip(makeInput());
+        expect(setterCalls).toBe(0);
+        expect(Object.getPrototypeOf(v3Cmp1)).toBe(proto);
+        expect(Object.getOwnPropertySymbols(v3Cmp1).length).toBe(Object.getOwnPropertySymbols(v3Nat1).length);
+        expect(v3Cmp1[sym]).toBe(v3Nat1[sym]);
+        expect(Object.keys(v3Cmp1)).toEqual(Object.keys(v3Nat1));
+
+        // 2. Non-enumerable own declared key `a` with extra key -> enumerable: true in ArkType v3!
+        const makeNonEnum = (withExtra: boolean) => {
+          const o: Record<string, unknown> = withExtra ? { b: "ok", extra: 99 } : { b: "ok" };
+          Object.defineProperty(o, "a", { value: 7, enumerable: false, writable: true, configurable: true });
+          return o;
+        };
+        for (const withExtra of [true, false]) {
+          const n = v3NatMod.strip(makeNonEnum(withExtra));
+          const c = v3CmpMod.strip(makeNonEnum(withExtra));
+          expect(Object.keys(c)).toEqual(Object.keys(n));
+          expect(Object.getOwnPropertyDescriptor(c, "a")?.enumerable).toBe(
+            Object.getOwnPropertyDescriptor(n, "a")?.enumerable,
+          );
+        }
+      } finally {
+        await rm(v3Dir, { recursive: true, force: true });
+      }
+    } finally {
+      await delPair.cleanup();
+    }
   });
 
   test("Cloudflare Workflows patterns: pure closed v.custom / v.check / v.transform, 0-arg deterministic defaults/fallbacks, and wrapped v.array(row) helper specialization strip Valibot 100%", async () => {

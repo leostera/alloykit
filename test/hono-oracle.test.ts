@@ -701,4 +701,32 @@ describe("@alloykit/hono differential oracle", () => {
       await pair.cleanup();
     }
   });
+
+  test("Formal Audit #9 A9-2: c.json() with undefined, function, Symbol, or { toJSON() { return undefined } } matches native Hono v5 TypeError parity across all runtimes", async () => {
+    const src = `
+      import { Hono } from "hono";
+
+      const app = new Hono();
+      app.onError((err, c) => c.json({ err: err.name + ":" + err.message }, 400));
+      app.get("/undef", (c) => c.json(undefined as any));
+      app.get("/fn", (c) => c.json((() => {}) as any));
+      app.get("/sym", (c) => c.json(Symbol("s") as any));
+      app.get("/tojson-undef", (c) => c.json({ toJSON() { return undefined; } } as any));
+      app.get("/status-fn", (c) => c.json((() => {}) as any, 201));
+      app.get("/ok", (c) => c.json({ ok: true }));
+      export default app;
+    `;
+    const pair = await buildHonoPair(src);
+    try {
+      for (const path of ["/undef", "/fn", "/sym", "/tojson-undef", "/status-fn", "/ok"]) {
+        const nRes = await pair.nativeApp.fetch(new Request(`http://localhost${path}`));
+        const cRes = await pair.compiledApp.fetch(new Request(`http://localhost${path}`));
+        expect(cRes.status).toBe(nRes.status);
+        expect(await cRes.text()).toBe(await nRes.text());
+        expect(cRes.headers.get("content-type")).toBe(nRes.headers.get("content-type"));
+      }
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

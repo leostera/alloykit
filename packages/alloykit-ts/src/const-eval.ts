@@ -12,7 +12,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import ts from "typescript";
-import { extendShadowedScope, isValueIdentifierReference } from "@alloykit/core";
+import { collectBindingNames, extendShadowedScope, isValueIdentifierReference } from "@alloykit/core";
 
 export type StaticConstValue =
   | { readonly kind: "prim"; readonly value: string | number | boolean | null | undefined }
@@ -750,14 +750,92 @@ export function collectImmutableConsts(
     }
   };
 
+  // Audit #9 A9-4a: Track identifiers read inside top-level hoisted FunctionDeclarations
+  // (or nested functions inside them), plus any top-level executable statement preceding a var!
+  const readInsideHoistedFn = new Set<string>();
+  const collectReadsInSubtree = (node: ts.Node): void => {
+    if (ts.isTypeNode(node)) return;
+    if (ts.isIdentifier(node) && isValueIdentifierReference(node)) {
+      readInsideHoistedFn.add(node.text);
+    }
+    ts.forEachChild(node, collectReadsInSubtree);
+  };
+  for (const st of sf.statements) {
+    if (ts.isFunctionDeclaration(st)) collectReadsInSubtree(st);
+  }
+
+  const isPureTopLevelExpr = (expr: ts.Expression): boolean => {
+    let e = expr;
+    while (ts.isParenthesizedExpression(e)) e = e.expression;
+    if (
+      ts.isStringLiteral(e) ||
+      ts.isNoSubstitutionTemplateLiteral(e) ||
+      ts.isNumericLiteral(e) ||
+      ts.isBigIntLiteral(e) ||
+      ts.isRegularExpressionLiteral(e) ||
+      e.kind === ts.SyntaxKind.TrueKeyword ||
+      e.kind === ts.SyntaxKind.FalseKeyword ||
+      e.kind === ts.SyntaxKind.NullKeyword ||
+      ts.isArrowFunction(e) ||
+      ts.isFunctionExpression(e)
+    ) {
+      return true;
+    }
+    if (ts.isPrefixUnaryExpression(e)) {
+      return (
+        (e.operator === ts.SyntaxKind.MinusToken ||
+          e.operator === ts.SyntaxKind.PlusToken ||
+          e.operator === ts.SyntaxKind.ExclamationToken ||
+          e.operator === ts.SyntaxKind.TildeToken) &&
+        isPureTopLevelExpr(e.operand)
+      );
+    }
+    if (ts.isArrayLiteralExpression(e)) {
+      return e.elements.every((el) => !ts.isSpreadElement(el) && (ts.isOmittedExpression(el) || isPureTopLevelExpr(el)));
+    }
+    if (ts.isObjectLiteralExpression(e)) {
+      return e.properties.every(
+        (p) =>
+          ts.isPropertyAssignment(p) &&
+          (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name) || ts.isNumericLiteral(p.name)) &&
+          isPureTopLevelExpr(p.initializer),
+      );
+    }
+    return false;
+  };
+
+  const stmtMayExecuteCode = (st: ts.Statement): boolean => {
+    if (
+      ts.isImportDeclaration(st) ||
+      ts.isTypeAliasDeclaration(st) ||
+      ts.isInterfaceDeclaration(st) ||
+      ts.isFunctionDeclaration(st) ||
+      ts.isEmptyStatement(st) ||
+      ts.isExportDeclaration(st)
+    ) {
+      return false;
+    }
+    if (ts.isVariableStatement(st)) {
+      return !st.declarationList.declarations.every(
+        (d) => ts.isIdentifier(d.name) && (!d.initializer || isPureTopLevelExpr(d.initializer)),
+      );
+    }
+    return true;
+  };
+
   const preScanVars = (n: ts.Node, inFn: boolean): void => {
     if (ts.isTypeNode(n)) return;
     if (!inFn && ts.isVariableDeclarationList(n) && (n.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0) {
+      // Audit #9 A9-4b: Walk ALL destructured binding names (var { X } = ..., for (var { X } of ...))!
       for (const d of n.declarations) {
-        if (ts.isIdentifier(d.name)) {
-          topVarCounts.set(d.name.text, (topVarCounts.get(d.name.text) ?? 0) + 1);
+        const names = new Set<string>();
+        collectBindingNames(d.name, names);
+        for (const bn of names) {
+          topVarCounts.set(bn, (topVarCounts.get(bn) ?? 0) + 1);
         }
       }
+    } else if (!inFn && ts.isFunctionDeclaration(n) && n.name) {
+      topVarCounts.set(n.name.text, (topVarCounts.get(n.name.text) ?? 0) + 1);
     }
     if (ts.isBinaryExpression(n) && isAssignmentOp(n.operatorToken.kind)) {
       recordBindingTarget(n.left);
@@ -781,7 +859,10 @@ export function collectImmutableConsts(
   preScanVars(sf, false);
 
   // Pass 1: evaluate candidate top-level const, effectively-const var (esbuild bundles), & non-exported enum declarations
+  let hasTopLevelExecBefore = false;
   for (const stmt of sf.statements) {
+    const execBeforeThisStmt = hasTopLevelExecBefore;
+    if (stmtMayExecuteCode(stmt)) hasTopLevelExecBefore = true;
     if (ts.isEnumDeclaration(stmt)) {
       const isExp = Boolean(stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
       if (isExp) continue;
@@ -824,11 +905,13 @@ export function collectImmutableConsts(
       if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
       if (isVar) {
         const name = decl.name.text;
-        // Strict soundness: single top-level var decl, never mutated, never read before its initializer!
+        // Strict soundness: single top-level var decl, never mutated, never read before its initializer,
+        // and never reachable from a hoisted FunctionDeclaration called by an earlier top-level statement!
         if (topVarCounts.get(name) !== 1) continue;
         if (mutatedVarNames.has(name)) continue;
         const firstRead = earliestReadPos.get(name);
         if (firstRead !== undefined && firstRead < decl.getEnd()) continue;
+        if (execBeforeThisStmt && readInsideHoistedFn.has(name)) continue;
       }
       const val = evalStaticExpr(decl.initializer, env, new Set());
       if (!val) continue;

@@ -799,6 +799,47 @@ export function collectPreAwaitDropPlan(
     if (!stmtHasAwait.some(Boolean)) return;
 
     const stmtRefs: Array<Set<string>> = stmts.map((s) => collectReferencedIdentifiers([s]));
+    // Audit #9 A9-5: Track any variable written anywhere in the block so we NEVER rewrite
+    // a mutated const x -> let x (which would erase JS runtime TypeError: Assignment to constant variable)!
+    const mutatedInBlock = new Set<string>();
+    const recordWriteTarget = (t: ts.Node): void => {
+      if (ts.isParenthesizedExpression(t)) { recordWriteTarget(t.expression); return; }
+      if (ts.isIdentifier(t)) { mutatedInBlock.add(t.text); return; }
+      if (ts.isObjectLiteralExpression(t)) {
+        for (const p of t.properties) {
+          if (ts.isShorthandPropertyAssignment(p)) mutatedInBlock.add(p.name.text);
+          else if (ts.isPropertyAssignment(p)) recordWriteTarget(p.initializer);
+          else if (ts.isSpreadAssignment(p)) recordWriteTarget(p.expression);
+        }
+      } else if (ts.isArrayLiteralExpression(t)) {
+        for (const el of t.elements) {
+          if (ts.isSpreadElement(el)) recordWriteTarget(el.expression);
+          else if (!ts.isOmittedExpression(el)) recordWriteTarget(el);
+        }
+      } else if (ts.isBinaryExpression(t) && t.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        recordWriteTarget(t.left);
+      }
+    };
+    const scanWrites = (n: ts.Node): void => {
+      if (ts.isTypeNode(n)) return;
+      if (
+        ts.isBinaryExpression(n) &&
+        n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        n.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+      ) {
+        recordWriteTarget(n.left);
+      } else if (
+        (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
+        (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)
+      ) {
+        recordWriteTarget(n.operand);
+      } else if ((ts.isForInStatement(n) || ts.isForOfStatement(n)) && !ts.isVariableDeclarationList(n.initializer)) {
+        recordWriteTarget(n.initializer);
+      }
+      ts.forEachChild(n, scanWrites);
+    };
+    for (const s of stmts) scanWrites(s);
+
     const capturedInNestedFn = new Set<string>();
     const scanNested = (n: ts.Node, inNested: boolean): void => {
       if (
@@ -838,6 +879,7 @@ export function collectPreAwaitDropPlan(
       if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
       const varName = decl.name.text;
       if (varName.startsWith("__ak_") || capturedInNestedFn.has(varName)) continue;
+      if (isConst && mutatedInBlock.has(varName)) continue;
       if (!isLikelyHeapPayloadInit(decl.initializer)) continue;
       if (ts.isNewExpression(decl.initializer) && ts.isIdentifier(decl.initializer.expression)) {
         const cn = decl.initializer.expression.text;
@@ -879,7 +921,7 @@ export function collectPreAwaitDropPlan(
     for (const [awaitIdx, names] of dropsBeforeStmt) {
       const awaitStmt = stmts[awaitIdx]!;
       const pos = awaitStmt.getStart(sf);
-      const dropCode = names.map((n) => `${n} = undefined;`).join(" ") + " ";
+      const dropCode = names.map((n) => `${n} = void 0;`).join(" ") + " ";
       edits.push({ start: pos, end: pos, replacement: dropCode });
       coveredSpans.push({ start: pos, end: pos + 1 });
       diagnostics.push({ kind: "compiled", site: "ts:preAwaitDrop" });
