@@ -15,7 +15,7 @@ use crate::ir::{
     ProjectionNodeIr, TableSchemaIr, TerminalKind, UpdateAssignIr, WhereExprIr, WhereRightIr,
 };
 use alloyc_adapter::{AdapterContext, Diagnostic};
-use alloyc_mir::ScopeStack;
+use alloyc_mir::{unwrap_parens_and_ts as unwrap_parens, ScopeStack};
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, BindingPattern, CallExpression, Class, ClassElement, Declaration,
     ExportDefaultDeclarationKind, Expression, Function, FunctionBody, ModuleExportName,
@@ -95,17 +95,7 @@ pub struct DrizzleAnalysisResult {
 
 // AST Utility Helpers
 
-fn unwrap_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
-    loop {
-        match expr {
-            Expression::ParenthesizedExpression(p) => expr = &p.expression,
-            Expression::TSAsExpression(a) => expr = &a.expression,
-            Expression::TSSatisfiesExpression(s) => expr = &s.expression,
-            Expression::TSNonNullExpression(n) => expr = &n.expression,
-            _ => return expr,
-        }
-    }
-}
+
 
 fn get_property_key_name(key: &PropertyKey<'_>) -> Option<String> {
     if !key.is_expression() {

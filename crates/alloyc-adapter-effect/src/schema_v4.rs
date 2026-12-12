@@ -4,6 +4,7 @@
 //! monomorphic, zero-dependency JS validators matching `packages/alloykit-effect/src/schema-v4.ts`.
 
 use crate::ir::UnsupportedEffect;
+use alloyc_mir::unwrap_parens;
 use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey, UnaryOperator};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -1210,12 +1211,7 @@ fn emit_discriminated_union(
     code
 }
 
-fn unwrap_parens<'b, 'a>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
-    while let Expression::ParenthesizedExpression(p) = expr {
-        expr = &p.expression;
-    }
-    expr
-}
+
 
 fn eval_num(expr: &Expression<'_>) -> Result<f64, UnsupportedEffect> {
     match unwrap_parens(expr) {

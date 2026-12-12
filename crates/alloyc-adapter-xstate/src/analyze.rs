@@ -11,7 +11,7 @@ use crate::ir::{
     XStateUnsupportedError,
 };
 use alloyc_adapter::AdapterContext;
-use alloyc_mir::{ScopeStack, TextEdit};
+use alloyc_mir::{push_binding_names, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     ArrayAssignmentTargetElement, ArrowFunctionBody, AssignmentTarget, AssignmentTargetProperty,
     BindingPattern, BlockStatement, CallExpression, CatchClause, Declaration, Expression,
@@ -248,30 +248,7 @@ fn is_xstate_call(
     }
 }
 
-fn push_binding_names<'a>(pat: &BindingPattern<'a>, scope: &mut ScopeStack<'a>) {
-    match pat {
-        BindingPattern::BindingIdentifier(id) => scope.push(id.name.as_str()),
-        BindingPattern::ObjectPattern(obj) => {
-            for prop in &obj.properties {
-                push_binding_names(&prop.value, scope);
-            }
-            if let Some(rest) = &obj.rest {
-                push_binding_names(&rest.argument, scope);
-            }
-        }
-        BindingPattern::ArrayPattern(arr) => {
-            for elem in &arr.elements {
-                if let Some(bp) = elem.as_binding_pattern() {
-                    push_binding_names(bp, scope);
-                }
-            }
-            if let Some(rest) = &arr.rest {
-                push_binding_names(&rest.argument, scope);
-            }
-        }
-        BindingPattern::AssignmentPattern(assign) => push_binding_names(&assign.left, scope),
-    }
-}
+
 
 fn push_stmt_decls<'a>(stmts: &[Statement<'a>], scope: &mut ScopeStack<'a>) {
     for stmt in stmts {

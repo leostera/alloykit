@@ -1,4 +1,5 @@
 use crate::ir::{MultipleOfMode, ObjectFieldIr, ObjectMode, SchemaIr, StringStep};
+use alloyc_mir::unwrap_parens;
 use oxc_ast::ast::{
     ArrowFunctionBody, BindingPattern, CallExpression, Expression, ObjectPropertyKind, Program,
     PropertyKey, Statement, UnaryOperator,
@@ -6,12 +7,7 @@ use oxc_ast::ast::{
 use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-fn unwrap_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
-    while let Expression::ParenthesizedExpression(p) = expr {
-        expr = &p.expression;
-    }
-    expr
-}
+
 
 fn eval_num(expr: &Expression<'_>) -> Option<f64> {
     match unwrap_parens(expr) {

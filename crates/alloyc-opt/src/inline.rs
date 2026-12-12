@@ -1,4 +1,4 @@
-use alloyc_mir::{pick_safe_prefix, ScopeStack, TextEdit};
+use alloyc_mir::{pick_safe_prefix, push_binding_names, push_binding_names_filtered, push_stmt_decl_names as push_stmt_decls, push_stmt_decl_names_filtered as push_stmt_decls_filtered, unwrap_parens, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentTarget, AssignmentTargetMaybeDefault,
     AssignmentTargetProperty, BindingPattern, CallExpression, Declaration, Expression,
@@ -105,116 +105,7 @@ pub fn run_inline_pass(program: &Program<'_>, source: &str) -> InlineOutput {
     }
 }
 
-fn unwrap_parens<'p, 'a>(mut expr: &'p Expression<'a>) -> &'p Expression<'a> {
-    while let Expression::ParenthesizedExpression(p) = expr {
-        expr = &p.expression;
-    }
-    expr
-}
 
-fn push_binding_names_filtered<'a, F: Fn(&str) -> bool>(
-    pat: &BindingPattern<'a>,
-    scope: &mut ScopeStack<'a>,
-    pred: &F,
-) {
-    match pat {
-        BindingPattern::BindingIdentifier(id) => scope.push_if(id.name.as_str(), pred),
-        BindingPattern::ObjectPattern(obj) => {
-            for p in &obj.properties {
-                push_binding_names_filtered(&p.value, scope, pred);
-            }
-            if let Some(r) = &obj.rest {
-                push_binding_names_filtered(&r.argument, scope, pred);
-            }
-        }
-        BindingPattern::ArrayPattern(arr) => {
-            for el in &arr.elements {
-                if let Some(bp) = el.as_binding_pattern() {
-                    push_binding_names_filtered(bp, scope, pred);
-                }
-            }
-            if let Some(r) = &arr.rest {
-                push_binding_names_filtered(&r.argument, scope, pred);
-            }
-        }
-        BindingPattern::AssignmentPattern(a) => push_binding_names_filtered(&a.left, scope, pred),
-    }
-}
-
-fn push_stmt_decls_filtered<'a, F: Fn(&str) -> bool>(
-    stmts: &[Statement<'a>],
-    scope: &mut ScopeStack<'a>,
-    pred: &F,
-) {
-    for stmt in stmts {
-        match stmt {
-            Statement::VariableDeclaration(vd) => {
-                for d in &vd.declarations {
-                    push_binding_names_filtered(&d.id, scope, pred);
-                }
-            }
-            Statement::FunctionDeclaration(f) => {
-                if let Some(id) = &f.id {
-                    scope.push_if(id.name.as_str(), pred);
-                }
-            }
-            Statement::ClassDeclaration(c) => {
-                if let Some(id) = &c.id {
-                    scope.push_if(id.name.as_str(), pred);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn push_binding_names<'a>(pat: &BindingPattern<'a>, scope: &mut ScopeStack<'a>) {
-    match pat {
-        BindingPattern::BindingIdentifier(id) => scope.push(id.name.as_str()),
-        BindingPattern::ObjectPattern(obj) => {
-            for p in &obj.properties {
-                push_binding_names(&p.value, scope);
-            }
-            if let Some(r) = &obj.rest {
-                push_binding_names(&r.argument, scope);
-            }
-        }
-        BindingPattern::ArrayPattern(arr) => {
-            for el in &arr.elements {
-                if let Some(bp) = el.as_binding_pattern() {
-                    push_binding_names(bp, scope);
-                }
-            }
-            if let Some(r) = &arr.rest {
-                push_binding_names(&r.argument, scope);
-            }
-        }
-        BindingPattern::AssignmentPattern(a) => push_binding_names(&a.left, scope),
-    }
-}
-
-fn push_stmt_decls<'a>(stmts: &[Statement<'a>], scope: &mut ScopeStack<'a>) {
-    for stmt in stmts {
-        match stmt {
-            Statement::VariableDeclaration(vd) => {
-                for d in &vd.declarations {
-                    push_binding_names(&d.id, scope);
-                }
-            }
-            Statement::FunctionDeclaration(f) => {
-                if let Some(id) = &f.id {
-                    scope.push(id.name.as_str());
-                }
-            }
-            Statement::ClassDeclaration(c) => {
-                if let Some(id) = &c.id {
-                    scope.push(id.name.as_str());
-                }
-            }
-            _ => {}
-        }
-    }
-}
 
 fn collect_binding_names_into<'a>(pat: &BindingPattern<'a>, out: &mut Vec<&'a str>) {
     match pat {

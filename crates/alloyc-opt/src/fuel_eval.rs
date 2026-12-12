@@ -1,5 +1,5 @@
 use crate::const_fold::collect_immutable_const_env;
-use alloyc_mir::{ConstPrim, ConstValue, ScopeStack, TextEdit};
+use alloyc_mir::{push_binding_names_filtered, unwrap_parens, ConstPrim, ConstValue, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     ArrayExpressionElement, ArrowFunctionBody, AssignmentOperator, AssignmentTarget,
     AssignmentTargetMaybeDefault, AssignmentTargetProperty, BinaryOperator, BindingPattern,
@@ -95,12 +95,7 @@ pub fn run_fuel_eval_pass(program: &Program<'_>, source: &str) -> FuelEvalOutput
     }
 }
 
-fn unwrap_parens<'p, 'a>(mut expr: &'p Expression<'a>) -> &'p Expression<'a> {
-    while let Expression::ParenthesizedExpression(p) = expr {
-        expr = &p.expression;
-    }
-    expr
-}
+
 
 fn collect_binding_str<'a>(pat: &BindingPattern<'a>, out: &mut FxHashSet<&'a str>) {
     match pat {
@@ -129,34 +124,7 @@ fn collect_binding_str<'a>(pat: &BindingPattern<'a>, out: &mut FxHashSet<&'a str
     }
 }
 
-fn push_binding_names_filtered<'a, F: Fn(&str) -> bool>(
-    pat: &BindingPattern<'a>,
-    scope: &mut ScopeStack<'a>,
-    pred: &F,
-) {
-    match pat {
-        BindingPattern::BindingIdentifier(id) => scope.push_if(id.name.as_str(), pred),
-        BindingPattern::ObjectPattern(obj) => {
-            for p in &obj.properties {
-                push_binding_names_filtered(&p.value, scope, pred);
-            }
-            if let Some(r) = &obj.rest {
-                push_binding_names_filtered(&r.argument, scope, pred);
-            }
-        }
-        BindingPattern::ArrayPattern(arr) => {
-            for el in &arr.elements {
-                if let Some(bp) = el.as_binding_pattern() {
-                    push_binding_names_filtered(bp, scope, pred);
-                }
-            }
-            if let Some(r) = &arr.rest {
-                push_binding_names_filtered(&r.argument, scope, pred);
-            }
-        }
-        BindingPattern::AssignmentPattern(a) => push_binding_names_filtered(&a.left, scope, pred),
-    }
-}
+
 
 fn push_stmt_decls_filtered<'a, F: Fn(&str) -> bool>(
     stmts: &[Statement<'a>],

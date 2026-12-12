@@ -2,112 +2,12 @@ use crate::ir::{CompiledHandlerIr, HonoRuntimeRefs};
 use crate::{
     get_static_string, push_binding_names_filtered, push_stmt_decl_names_filtered, unwrap_parens,
 };
-use alloyc_mir::{apply_text_edits, ScopeStack, TextEdit};
-use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, BindingPattern, CallExpression, Expression, ObjectPropertyKind,
-    PropertyKey, UnaryOperator,
-};
+use alloyc_mir::{apply_text_edits, try_eval_static_json, ScopeStack, TextEdit};
+use oxc_ast::ast::{Argument, ArrowFunctionBody, BindingPattern, CallExpression, Expression};
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
-
-/// Evaluate a pure compile-time JSON literal expression (`{ ok: true, count: 42 }`, `[1, "a"]`, etc.)
-/// into a `serde_json::Value` so `c.json(...)` can pre-serialize it at compile time (zero runtime
-/// `JSON.stringify` and zero object allocation!). Returns `None` on any dynamic or non-JSON syntax.
-fn try_eval_static_json(expr: &Expression<'_>) -> Option<serde_json::Value> {
-    match unwrap_parens(expr) {
-        Expression::NullLiteral(_) => Some(serde_json::Value::Null),
-        Expression::BooleanLiteral(b) => Some(serde_json::Value::Bool(b.value)),
-        Expression::StringLiteral(s) => Some(serde_json::Value::String(s.value.as_str()?.to_string())),
-        Expression::NumericLiteral(n) => {
-            if !n.value.is_finite() {
-                return None;
-            }
-            if n.value == 0.0 {
-                // JS `JSON.stringify(-0)` is `"0"`, preserve exact integer representation.
-                return Some(serde_json::Value::Number(serde_json::Number::from(0)));
-            }
-            if n.value.fract() == 0.0 && n.value >= (i64::MIN as f64) && n.value <= (i64::MAX as f64) {
-                return Some(serde_json::Value::Number(serde_json::Number::from(
-                    n.value as i64,
-                )));
-            }
-            serde_json::Number::from_f64(n.value).map(serde_json::Value::Number)
-        }
-        Expression::UnaryExpression(u) => match u.operator {
-            UnaryOperator::UnaryNegation => {
-                let Expression::NumericLiteral(n) = unwrap_parens(&u.argument) else {
-                    return None;
-                };
-                let v = -n.value;
-                if !v.is_finite() {
-                    return None;
-                }
-                if v == 0.0 {
-                    return Some(serde_json::Value::Number(serde_json::Number::from(0)));
-                }
-                if v.fract() == 0.0 && v >= (i64::MIN as f64) && v <= (i64::MAX as f64) {
-                    return Some(serde_json::Value::Number(serde_json::Number::from(v as i64)));
-                }
-                serde_json::Number::from_f64(v).map(serde_json::Value::Number)
-            }
-            UnaryOperator::UnaryPlus => {
-                let Expression::NumericLiteral(n) = unwrap_parens(&u.argument) else {
-                    return None;
-                };
-                if !n.value.is_finite() {
-                    return None;
-                }
-                if n.value == 0.0 {
-                    return Some(serde_json::Value::Number(serde_json::Number::from(0)));
-                }
-                if n.value.fract() == 0.0
-                    && n.value >= (i64::MIN as f64)
-                    && n.value <= (i64::MAX as f64)
-                {
-                    return Some(serde_json::Value::Number(serde_json::Number::from(
-                        n.value as i64,
-                    )));
-                }
-                serde_json::Number::from_f64(n.value).map(serde_json::Value::Number)
-            }
-            _ => None,
-        },
-        Expression::ArrayExpression(arr) => {
-            let mut out = Vec::with_capacity(arr.elements.len());
-            for el in &arr.elements {
-                let e = el.as_expression()?;
-                out.push(try_eval_static_json(e)?);
-            }
-            Some(serde_json::Value::Array(out))
-        }
-        Expression::ObjectExpression(obj) => {
-            let mut map = serde_json::Map::with_capacity(obj.properties.len());
-            let mut seen = FxHashSet::default();
-            for prop in &obj.properties {
-                let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                    return None;
-                };
-                if p.shorthand {
-                    return None;
-                }
-                let key = match &p.key {
-                    PropertyKey::StaticIdentifier(id) => id.name.as_str().to_string(),
-                    PropertyKey::StringLiteral(s) => s.value.as_str()?.to_string(),
-                    _ => return None,
-                };
-                if key == "__proto__" || !seen.insert(key.clone()) {
-                    return None;
-                }
-                let val = try_eval_static_json(&p.value)?;
-                map.insert(key, val);
-            }
-            Some(serde_json::Value::Object(map))
-        }
-        _ => None,
-    }
-}
 
 fn try_eval_static_http_status(expr: &Expression<'_>) -> Option<u16> {
     let Expression::NumericLiteral(n) = unwrap_parens(expr) else {

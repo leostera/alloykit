@@ -11,6 +11,7 @@ use crate::ir::{
 };
 use crate::scalarize::scalarize_handler;
 use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter, Diagnostic};
+pub(crate) use alloyc_mir::{get_static_string, push_binding_names_filtered, push_one_stmt_decl_names_filtered as push_stmt_decl_names_filtered, unwrap_parens};
 use alloyc_mir::{ScopeStack, TextEdit};
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, AssignmentTarget, BindingPattern, CallExpression,
@@ -554,27 +555,7 @@ fn pick_safe_prefix(source: &str, base: &str) -> String {
     }
 }
 
-pub(crate) fn unwrap_parens<'b, 'a>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
-    while let Expression::ParenthesizedExpression(p) = expr {
-        expr = &p.expression;
-    }
-    expr
-}
 
-pub(crate) fn get_static_string(expr: &Expression<'_>) -> Option<String> {
-    match unwrap_parens(expr) {
-        Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
-        Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => {
-            t.quasis[0]
-                .value
-                .cooked
-                .as_ref()
-                .and_then(|c| c.as_str())
-                .map(str::to_string)
-        }
-        _ => None,
-    }
-}
 
 fn is_undefined_expr(expr: &Expression<'_>) -> bool {
     match unwrap_parens(expr) {
@@ -3439,61 +3420,7 @@ struct EscapeChecker<'a> {
     safe_fetch_used: FxHashSet<String>,
 }
 
-pub(crate) fn push_binding_names_filtered<'a, F: Fn(&str) -> bool>(
-    pat: &BindingPattern<'a>,
-    scope: &mut ScopeStack<'a>,
-    pred: &F,
-) {
-    match pat {
-        BindingPattern::BindingIdentifier(id) => scope.push_if(id.name.as_str(), pred),
-        BindingPattern::ObjectPattern(obj) => {
-            for prop in &obj.properties {
-                push_binding_names_filtered(&prop.value, scope, pred);
-            }
-            if let Some(rest) = &obj.rest {
-                push_binding_names_filtered(&rest.argument, scope, pred);
-            }
-        }
-        BindingPattern::ArrayPattern(arr) => {
-            for elem in &arr.elements {
-                if let Some(bp) = elem.as_binding_pattern() {
-                    push_binding_names_filtered(bp, scope, pred);
-                }
-            }
-            if let Some(rest) = &arr.rest {
-                push_binding_names_filtered(&rest.argument, scope, pred);
-            }
-        }
-        BindingPattern::AssignmentPattern(assign) => {
-            push_binding_names_filtered(&assign.left, scope, pred);
-        }
-    }
-}
 
-pub(crate) fn push_stmt_decl_names_filtered<'a, F: Fn(&str) -> bool>(
-    stmt: &Statement<'a>,
-    scope: &mut ScopeStack<'a>,
-    pred: &F,
-) {
-    match stmt {
-        Statement::VariableDeclaration(vd) => {
-            for d in &vd.declarations {
-                push_binding_names_filtered(&d.id, scope, pred);
-            }
-        }
-        Statement::FunctionDeclaration(f) => {
-            if let Some(id) = &f.id {
-                scope.push_if(id.name.as_str(), pred);
-            }
-        }
-        Statement::ClassDeclaration(c) => {
-            if let Some(id) = &c.id {
-                scope.push_if(id.name.as_str(), pred);
-            }
-        }
-        _ => {}
-    }
-}
 
 impl<'a> Visit<'a> for EscapeChecker<'a> {
     fn visit_statement(&mut self, stmt: &Statement<'a>) {

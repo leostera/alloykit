@@ -12,6 +12,7 @@ use crate::ir::{
 };
 use crate::schema_v4::{emit_schema_validator, SchemaEmitConfig, SchemaParseEnv};
 use alloyc_adapter::ProvenanceIndex;
+pub use alloyc_mir::unwrap_parens;
 use alloyc_mir::ScopeStack;
 use oxc_ast::ast::{
     ArrowFunctionBody, AssignmentOperator, BindingPattern, CallExpression, Class, Expression,
@@ -1021,12 +1022,7 @@ impl<'a> AnalysisEnv<'a> {
     }
 }
 
-pub fn unwrap_parens<'b, 'a>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
-    while let Expression::ParenthesizedExpression(p) = expr {
-        expr = &p.expression;
-    }
-    expr
-}
+
 
 pub fn get_string_lit(expr: &Expression<'_>) -> Option<String> {
     match unwrap_parens(expr) {

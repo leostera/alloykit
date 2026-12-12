@@ -1,6 +1,6 @@
 use alloyc_adapter::provenance::classify_source_path;
 use alloyc_adapter::ProvenanceIndex;
-use alloyc_mir::{ScopeStack, TextEdit};
+use alloyc_mir::{push_binding_names_filtered, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     BindingPattern, ClassElement, Expression, ObjectPropertyKind, Program, Statement,
     VariableDeclarationKind,
@@ -18,36 +18,7 @@ pub struct ErasureMarkers<'a> {
     pub decl_markers: &'a [&'static str],
 }
 
-fn push_binding_names_filtered<'a, F: Fn(&str) -> bool>(
-    pat: &BindingPattern<'a>,
-    scope: &mut ScopeStack<'a>,
-    pred: &F,
-) {
-    match pat {
-        BindingPattern::BindingIdentifier(id) => scope.push_if(id.name.as_str(), pred),
-        BindingPattern::ObjectPattern(obj) => {
-            for prop in &obj.properties {
-                push_binding_names_filtered(&prop.value, scope, pred);
-            }
-            if let Some(rest) = &obj.rest {
-                push_binding_names_filtered(&rest.argument, scope, pred);
-            }
-        }
-        BindingPattern::ArrayPattern(arr) => {
-            for elem in &arr.elements {
-                if let Some(bp) = elem.as_binding_pattern() {
-                    push_binding_names_filtered(bp, scope, pred);
-                }
-            }
-            if let Some(rest) = &arr.rest {
-                push_binding_names_filtered(&rest.argument, scope, pred);
-            }
-        }
-        BindingPattern::AssignmentPattern(assign) => {
-            push_binding_names_filtered(&assign.left, scope, pred)
-        }
-    }
-}
+
 
 fn push_block_decls_filtered<'a, F: Fn(&str) -> bool>(
     stmts: &[Statement<'a>],

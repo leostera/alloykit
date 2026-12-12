@@ -1,5 +1,5 @@
 use alloyc_air::TargetProfile;
-use alloyc_mir::{pick_safe_prefix, ScopeStack, TextEdit};
+use alloyc_mir::{pick_safe_prefix, push_binding_names, unwrap_parens, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentTarget, AssignmentTargetMaybeDefault,
     AssignmentTargetProperty, BinaryOperator, BindingPattern, CallExpression, Declaration,
@@ -123,12 +123,7 @@ fn is_safe_reduce_method(m: &str) -> bool {
     matches!(m, "reduce" | "reduceRight")
 }
 
-fn unwrap_parens<'p, 'a>(mut expr: &'p Expression<'a>) -> &'p Expression<'a> {
-    while let Expression::ParenthesizedExpression(p) = expr {
-        expr = &p.expression;
-    }
-    expr
-}
+
 
 #[inline]
 fn is_buffer_reclaim_tracked_global(name: &str) -> bool {
@@ -267,30 +262,7 @@ fn collect_stmt_decl_names_vec(stmts: &[Statement<'_>], out: &mut Vec<String>) {
     }
 }
 
-fn push_binding_names<'a>(pat: &BindingPattern<'a>, scope: &mut ScopeStack<'a>) {
-    match pat {
-        BindingPattern::BindingIdentifier(id) => scope.push(id.name.as_str()),
-        BindingPattern::ObjectPattern(obj) => {
-            for p in &obj.properties {
-                push_binding_names(&p.value, scope);
-            }
-            if let Some(r) = &obj.rest {
-                push_binding_names(&r.argument, scope);
-            }
-        }
-        BindingPattern::ArrayPattern(arr) => {
-            for el in &arr.elements {
-                if let Some(bp) = el.as_binding_pattern() {
-                    push_binding_names(bp, scope);
-                }
-            }
-            if let Some(r) = &arr.rest {
-                push_binding_names(&r.argument, scope);
-            }
-        }
-        BindingPattern::AssignmentPattern(a) => push_binding_names(&a.left, scope),
-    }
-}
+
 
 fn collect_binding_names_vec(pat: &BindingPattern<'_>, out: &mut Vec<String>) {
     match pat {

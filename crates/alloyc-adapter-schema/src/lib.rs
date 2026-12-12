@@ -10,7 +10,7 @@ use crate::codegen::{
 };
 use crate::ir::SchemaIr;
 use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter, Diagnostic};
-use alloyc_mir::{ScopeStack, TextEdit};
+use alloyc_mir::{push_binding_names_filtered, push_one_stmt_decl_names_filtered as push_stmt_decl_names_filtered, unwrap_parens, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     BinaryExpression, BindingPattern, CallExpression, Expression, Program, Statement,
 };
@@ -2505,12 +2505,7 @@ fn collect_top_level_decl_names(stmt: &Statement<'_>, out: &mut FxHashSet<String
     }
 }
 
-fn unwrap_parens<'r, 'a>(mut expr: &'r Expression<'a>) -> &'r Expression<'a> {
-    while let Expression::ParenthesizedExpression(p) = expr {
-        expr = &p.expression;
-    }
-    expr
-}
+
 
 fn is_valid_hono_target_str(expr: &Expression<'_>) -> bool {
     if let Expression::StringLiteral(s) = unwrap_parens(expr) {
@@ -3087,59 +3082,7 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
     }
 }
 
-fn push_binding_names_filtered<'a, F: Fn(&str) -> bool>(
-    pat: &BindingPattern<'a>,
-    scope: &mut ScopeStack<'a>,
-    pred: &F,
-) {
-    match pat {
-        BindingPattern::BindingIdentifier(id) => scope.push_if(id.name.as_str(), pred),
-        BindingPattern::ObjectPattern(obj) => {
-            for p in &obj.properties {
-                push_binding_names_filtered(&p.value, scope, pred);
-            }
-            if let Some(r) = &obj.rest {
-                push_binding_names_filtered(&r.argument, scope, pred);
-            }
-        }
-        BindingPattern::ArrayPattern(arr) => {
-            for el in &arr.elements {
-                if let Some(bp) = el.as_binding_pattern() {
-                    push_binding_names_filtered(bp, scope, pred);
-                }
-            }
-            if let Some(r) = &arr.rest {
-                push_binding_names_filtered(&r.argument, scope, pred);
-            }
-        }
-        BindingPattern::AssignmentPattern(a) => push_binding_names_filtered(&a.left, scope, pred),
-    }
-}
 
-fn push_stmt_decl_names_filtered<'a, F: Fn(&str) -> bool>(
-    stmt: &Statement<'a>,
-    scope: &mut ScopeStack<'a>,
-    pred: &F,
-) {
-    match stmt {
-        Statement::VariableDeclaration(vd) => {
-            for d in &vd.declarations {
-                push_binding_names_filtered(&d.id, scope, pred);
-            }
-        }
-        Statement::FunctionDeclaration(f) => {
-            if let Some(id) = &f.id {
-                scope.push_if(id.name.as_str(), pred);
-            }
-        }
-        Statement::ClassDeclaration(c) => {
-            if let Some(id) = &c.id {
-                scope.push_if(id.name.as_str(), pred);
-            }
-        }
-        _ => {}
-    }
-}
 
 struct SchemaEscapeVisitor<'a> {
     safe_vars: &'a FxHashSet<String>,

@@ -1,5 +1,5 @@
 use alloyc_air::{TargetProfile, GENERIC_ES_ANY};
-use alloyc_mir::{pick_safe_prefix, ScopeStack, TextEdit};
+use alloyc_mir::{pick_safe_prefix, push_binding_names_filtered, unwrap_parens, ScopeStack, TextEdit};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     ArrowFunctionExpression, BindingPattern, CallExpression, Declaration, Expression,
@@ -116,12 +116,7 @@ pub fn run_licm_pass_for_target(
     }
 }
 
-fn unwrap_parens<'p, 'a>(mut expr: &'p Expression<'a>) -> &'p Expression<'a> {
-    while let Expression::ParenthesizedExpression(p) = expr {
-        expr = &p.expression;
-    }
-    expr
-}
+
 
 fn collect_binding_str<'a>(pat: &BindingPattern<'a>, out: &mut FxHashSet<&'a str>) {
     match pat {
@@ -239,30 +234,7 @@ fn is_licm_tracked_global(name: &str) -> bool {
 }
 
 fn push_binding_names<'a>(pat: &BindingPattern<'a>, scope: &mut ScopeStack<'a>) {
-    match pat {
-        BindingPattern::BindingIdentifier(id) => {
-            scope.push_if(id.name.as_str(), is_licm_tracked_global);
-        }
-        BindingPattern::ObjectPattern(obj) => {
-            for p in &obj.properties {
-                push_binding_names(&p.value, scope);
-            }
-            if let Some(r) = &obj.rest {
-                push_binding_names(&r.argument, scope);
-            }
-        }
-        BindingPattern::ArrayPattern(arr) => {
-            for el in &arr.elements {
-                if let Some(bp) = el.as_binding_pattern() {
-                    push_binding_names(bp, scope);
-                }
-            }
-            if let Some(r) = &arr.rest {
-                push_binding_names(&r.argument, scope);
-            }
-        }
-        BindingPattern::AssignmentPattern(a) => push_binding_names(&a.left, scope),
-    }
+    push_binding_names_filtered(pat, scope, &is_licm_tracked_global);
 }
 
 fn push_stmt_decls<'a>(stmts: &[Statement<'a>], scope: &mut ScopeStack<'a>) {

@@ -15,16 +15,12 @@
 //! - Preserves `let` mutability by binding `let x = __ak_cvN;` inside the continuation.
 //! - Tail `return yield* e` emits `return (e);` with zero extra continuation frame.
 
+use alloyc_mir::unwrap_parens;
 use oxc_ast::ast::{Expression, Statement, VariableDeclarationKind};
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
 
-fn unwrap_parens<'b, 'a>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
-    while let Expression::ParenthesizedExpression(p) = expr {
-        expr = &p.expression;
-    }
-    expr
-}
+
 
 struct SameFnScanner {
     found_yield: bool,

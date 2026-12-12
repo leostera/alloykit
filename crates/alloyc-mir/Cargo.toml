@@ -6,5 +6,11 @@ license.workspace = true
 description = "Mid-level IR for alloyc: byte-offset edit engine, const lattice, and O(V+E) statement reachability graph."
 
 [dependencies]
+oxc_allocator = "0.162"
+oxc_ast = "0.162"
+oxc_ast_visit = "0.162"
+oxc_parser = "0.162"
+oxc_span = "0.162"
+oxc_syntax = "0.162"
 rustc-hash = "2"
 serde_json = "1"

@@ -1,4 +1,4 @@
-use alloyc_mir::{ScopeStack, TextEdit};
+use alloyc_mir::{push_binding_names_filtered, unwrap_parens, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     AssignmentTarget, BindingPattern, CallExpression, Expression, ForStatementInit,
     ForStatementLeft, ObjectPropertyKind, Program, PropertyKey, SimpleAssignmentTarget, Statement,
@@ -107,12 +107,7 @@ impl ConstPrim {
     }
 }
 
-fn unwrap_parens<'b, 'a>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
-    while let Expression::ParenthesizedExpression(p) = expr {
-        expr = &p.expression;
-    }
-    expr
-}
+
 
 /// Fast O(1)-depth pre-filter to decide whether a top-level `const`/`let`/`var` initializer
 /// can possibly evaluate to a `ConstValue`. Filters out functions, classes, `new` calls,
@@ -387,34 +382,7 @@ fn has_hoisted_var_or_func(stmt: &Statement<'_>) -> bool {
     }
 }
 
-fn push_binding_names_filtered<'a, F: Fn(&str) -> bool>(
-    pat: &BindingPattern<'a>,
-    scope: &mut ScopeStack<'a>,
-    pred: &F,
-) {
-    match pat {
-        BindingPattern::BindingIdentifier(id) => scope.push_if(id.name.as_str(), pred),
-        BindingPattern::ObjectPattern(obj) => {
-            for p in &obj.properties {
-                push_binding_names_filtered(&p.value, scope, pred);
-            }
-            if let Some(r) = &obj.rest {
-                push_binding_names_filtered(&r.argument, scope, pred);
-            }
-        }
-        BindingPattern::ArrayPattern(arr) => {
-            for el in &arr.elements {
-                if let Some(bp) = el.as_binding_pattern() {
-                    push_binding_names_filtered(bp, scope, pred);
-                }
-            }
-            if let Some(r) = &arr.rest {
-                push_binding_names_filtered(&r.argument, scope, pred);
-            }
-        }
-        BindingPattern::AssignmentPattern(a) => push_binding_names_filtered(&a.left, scope, pred),
-    }
-}
+
 
 fn push_stmt_local_names_filtered<'a, F: Fn(&str) -> bool>(
     stmt: &Statement<'a>,
