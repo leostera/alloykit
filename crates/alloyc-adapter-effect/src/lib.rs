@@ -212,6 +212,7 @@ impl BundleAdapter for EffectAdapter {
                     edits.push(TextEdit::delete(s, e));
                 }
             }
+            strip_effect_banner_comments(ctx.source, &mut edits);
             for stmt in &ctx.program.body {
                 if let Statement::ImportDeclaration(imp) = stmt {
                     if let Some(spec) = imp.source.value.as_str() {
@@ -2040,6 +2041,26 @@ fn build_preamble(preview: &str, top_env: &AnalysisEnv<'_>, cg: &mut CodegenCont
         parts.push(emitted_mrt_decls.join("\n"));
     }
     parts.join("\n")
+}
+
+/// Strip standalone esbuild module-banner comments for erased `effect` files
+/// (e.g. `// node_modules/.bun/effect@4.2.1/node_modules/effect/dist/Schema.js`).
+fn strip_effect_banner_comments(source: &str, edits: &mut Vec<TextEdit>) {
+    let mut offset = 0usize;
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//")
+            && (trimmed.contains("node_modules/effect/")
+                || trimmed.contains("node_modules/@effect/"))
+        {
+            let start = offset;
+            let end = offset + line.len();
+            if !overlaps_any(edits, start, end) {
+                edits.push(TextEdit::delete(start, end));
+            }
+        }
+        offset += line.len();
+    }
 }
 
 /// Compute which top-level statements in `bundle_map.lib_stmts` are provably unreachable

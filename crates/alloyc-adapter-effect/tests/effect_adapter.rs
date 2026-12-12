@@ -130,7 +130,9 @@ import { Effect, Schema } from "effect";
 
 const UserSchema = Schema.Struct({
   id: Schema.String.check(Schema.isMinLength(1)),
+  sku: Schema.String.pipe(Schema.check(Schema.isMinLength(1))),
   age: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  amount: Schema.Number.pipe(Schema.check(Schema.isGreaterThan(0))),
   role: Schema.Union([Schema.Literal("admin"), Schema.Literal("guest")]),
   tags: Schema.Array(Schema.String),
   nick: Schema.optional(Schema.String),
