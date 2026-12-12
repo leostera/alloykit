@@ -59,7 +59,7 @@ export const V0_1: ReleasePost = {
           rows: [
             [
               "`@alloykit/core`",
-              "Shared compiler kernel: `.akx` cross-module summaries, scope & purity analysis, batched slice evaluation, dead-code pruning, and `SourceMapPipeline` (ECMA-426 V3).",
+              "Shared compiler kernel: LLVM-style AIR Target Triples (`cloudflare-workerd-v8`, `oven-bun-jsc`, `nodejs-node-v8`, `mozilla-firefox-spidermonkey`, `oracle-graalvm-graaljs`, `generic-es-any`), `.akx` cross-module summaries, scope & purity analysis, batched slice evaluation, dead-code pruning, and `SourceMapPipeline` (ECMA-426 V3).",
             ],
             [
               "`@alloykit/ts`",
@@ -180,7 +180,7 @@ export const FACT_10 = 3628800;`,
             "**Uncurried arity specialization:** Lowers multi-arg curried helpers (`mulAdd(x)(y)(5)`) directly into uncurried calls and composes with fixpoint inlining straight into `x * y + 5`.",
             "**Flambda worker-wrapper option-bag unboxing:** Rewrites private `function formatUrl({ host, port = 443, tls = true })` into flat positional arguments `function formatUrl(host, port = 443, tls = true)` with zero per-call object allocation (preserving exact JS evaluation order).",
             "**Two-level lexical return-IIFE flattening & flow-sensitive shape narrowing:** Flattens pipeline IIFEs into enclosing statements and tracks proven `Array.isArray`, `typeof`, `!= null`, and `_tag` facts (with mutated-`let` guards) so redundant `Array.isArray` fallbacks disappear inside guarded branches.",
-            "**LICM hoisting & `OptimizePreset` cost model:** Hoists `new TextEncoder()`, `Set`, and `Map` out of loops with `/*#__PURE__*/` annotations, and wires a benefit-vs-size budget to `optimize: \"size\" | \"balanced\" | \"speed\"`.",
+            "**AIR Target Triples & Cross-Engine JIT Codegen:** Target-driven O(1) Map/null-proto + dense int switch in Hono & tRPC, no-`delete` Schema strip mode + `URL.canParse`, direct class fields & `Response.json` fast paths on `workerd`, flattened sync Effect IIFEs, `ts:preAwaitDrop` NLL `x = undefined` before `await`, hoisted `/*#__PURE__*/` static `TextEncoder` + Perceus `ArrayBuffer.transfer(0)` reclamation, and `optimize: \"size\" | \"balanced\" | \"speed\"` cost presets.",
           ],
         },
         {
@@ -329,18 +329,18 @@ const pos = lookupOriginalPosition(res.map, /* compiledLine */ 4, /* compiledCol
             ],
             [
               "**Spock v0.15.0** (dual-semantics)",
-              "62 executable `obs_equiv` specs · 228 models",
-              "**228 / 228 passing**",
+              "Executable `obs_equiv` specs · 232 models",
+              "**232 / 232 passing**",
             ],
             [
               "**Local differential & fuzz oracles**",
-              "79 test suites across all 12 packages",
-              "**2,529 / 2,529 assertions**",
+              "88 test suites across all 12 packages",
+              "**2,670+ assertions passing**",
             ],
             [
               "**Upstream Effect & Hono suites**",
               "`effect@4.2.1` (1,379) + 3 Effect libs (2,754) + `hono@5.0.0` (619)",
-              "**4,752 / 4,752 passing** (7,281 core checks)",
+              "**4,752 / 4,752 passing** (7,422+ core checks)",
             ],
             [
               "**Cloudflare Workflows** (production)",

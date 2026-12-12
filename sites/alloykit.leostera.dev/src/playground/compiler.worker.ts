@@ -1,4 +1,4 @@
-import { recoverOriginalSource, SourceMapPipeline } from "@alloykit/core";
+import { recoverOriginalSource, SourceMapPipeline, type AlloyKitTarget } from "@alloykit/core";
 import { transformDrizzleSource } from "@alloykit/drizzle";
 import { transformEffectSource } from "@alloykit/effect";
 import { transformHonoSource } from "@alloykit/hono";
@@ -57,6 +57,7 @@ export interface CompileRequest {
   readonly id: number;
   readonly code: string;
   readonly fileName: string;
+  readonly target: AlloyKitTarget;
   readonly adapters: AdapterToggles;
 }
 
@@ -109,6 +110,7 @@ async function compileInPlayground(req: CompileRequest): Promise<CompileResponse
     if (req.adapters.schema) {
       const res = await transformSchemaSource(current, filePath, {
         onUnsupported: "fallback",
+        target: req.target,
         onDiagnostic: pushDiag("@alloykit/schema"),
       });
       if (res && res.code !== current) {
@@ -145,6 +147,7 @@ async function compileInPlayground(req: CompileRequest): Promise<CompileResponse
     if (req.adapters.trpc) {
       const res = transformTrpcSource(current, filePath, {
         onUnsupported: "fallback",
+        target: req.target,
         onDiagnostic: pushDiag("@alloykit/trpc"),
       });
       if (res && res.code !== current) {
@@ -157,6 +160,7 @@ async function compileInPlayground(req: CompileRequest): Promise<CompileResponse
     if (req.adapters.hono) {
       const res = transformHonoSource(current, filePath, {
         onUnsupported: "fallback",
+        target: req.target,
         onDiagnostic: pushDiag("@alloykit/hono"),
       });
       if (res && res.code !== current) {
@@ -169,6 +173,7 @@ async function compileInPlayground(req: CompileRequest): Promise<CompileResponse
     if (req.adapters.ts) {
       const res = await transformTsSource(current, filePath, {
         onUnsupported: "fallback",
+        target: req.target,
         sourcemap: true,
         onDiagnostic: pushDiag("@alloykit/ts"),
       });

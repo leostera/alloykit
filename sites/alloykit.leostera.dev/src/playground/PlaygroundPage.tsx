@@ -2,11 +2,24 @@ import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from
 import { AlloyMark } from "../AlloyMark";
 import { BrandIcon, type BrandIconId } from "../brandIcons";
 import { highlightLine } from "../CodeStage";
+import type { AlloyKitTarget } from "@alloykit/core";
 import type {
   AdapterToggles,
   CompileRequest,
   CompileResponse,
 } from "./compiler.worker";
+
+const TARGET_TRIPLES: readonly { readonly id: AlloyKitTarget; readonly label: string }[] = [
+  { id: "cloudflare-workerd-v8", label: "cloudflare-workerd-v8" },
+  { id: "oven-bun-jsc", label: "oven-bun-jsc" },
+  { id: "nodejs-node-v8", label: "nodejs-node-v8" },
+  { id: "google-chromium-v8", label: "google-chromium-v8" },
+  { id: "apple-safari-jsc", label: "apple-safari-jsc" },
+  { id: "mozilla-firefox-spidermonkey", label: "mozilla-firefox-spidermonkey" },
+  { id: "fastly-compute-spidermonkey", label: "fastly-compute-spidermonkey" },
+  { id: "oracle-graalvm-graaljs", label: "oracle-graalvm-graaljs" },
+  { id: "generic-es-any", label: "generic-es-any" },
+];
 import { PLAYGROUND_EXAMPLES } from "./examples";
 
 interface PlaygroundPageProps {
@@ -38,8 +51,12 @@ const ADAPTER_PILLS: readonly {
   { key: "trpc", label: "tRPC", icon: "trpc" },
 ];
 
-function encodeShareHash(code: string, adapters: AdapterToggles): string {
-  const payload = JSON.stringify({ c: code, a: adapters });
+function encodeShareHash(
+  code: string,
+  adapters: AdapterToggles,
+  target: AlloyKitTarget,
+): string {
+  const payload = JSON.stringify({ c: code, a: adapters, t: target });
   const bytes = new TextEncoder().encode(payload);
   let bin = "";
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]!);
@@ -48,7 +65,11 @@ function encodeShareHash(code: string, adapters: AdapterToggles): string {
 
 function decodeShareHash(
   hash: string,
-): { readonly code: string; readonly adapters?: Partial<AdapterToggles> } | null {
+): {
+  readonly code: string;
+  readonly adapters?: Partial<AdapterToggles>;
+  readonly target?: AlloyKitTarget;
+} | null {
   if (!hash.startsWith("#code=")) return null;
   try {
     const raw = hash.slice(6).replace(/-/g, "+").replace(/_/g, "/");
@@ -59,9 +80,10 @@ function decodeShareHash(
     const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
       c?: unknown;
       a?: Partial<AdapterToggles>;
+      t?: AlloyKitTarget;
     };
     if (typeof parsed.c === "string") {
-      return { code: parsed.c, adapters: parsed.a };
+      return { code: parsed.c, adapters: parsed.a, target: parsed.t };
     }
   } catch {
     // Ignore malformed share links
@@ -87,6 +109,9 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
   );
   const [blurb, setBlurb] = useState<string>(
     initialShared ? "Shared snippet" : firstExample.blurb,
+  );
+  const [target, setTarget] = useState<AlloyKitTarget>(
+    initialShared?.target ?? "cloudflare-workerd-v8",
   );
   const [adapters, setAdapters] = useState<AdapterToggles>({
     ...DEFAULT_ADAPTERS,
@@ -130,7 +155,12 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
     };
   }, []);
 
-  function runCompile(nextCode: string, nextFile: string, nextAdapters: AdapterToggles) {
+  function runCompile(
+    nextCode: string,
+    nextFile: string,
+    nextAdapters: AdapterToggles,
+    nextTarget: AlloyKitTarget,
+  ) {
     const worker = workerRef.current;
     if (!worker) return;
     const id = ++reqIdRef.current;
@@ -139,18 +169,19 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
       id,
       code: nextCode,
       fileName: nextFile,
+      target: nextTarget,
       adapters: nextAdapters,
     };
     worker.postMessage(req);
   }
 
-  // Real-time compilation on every edit / adapter toggle (110ms debounce)
+  // Real-time compilation on every edit / adapter / target toggle (110ms debounce)
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      runCompile(code, fileName, adapters);
+      runCompile(code, fileName, adapters, target);
     }, 110);
     return () => window.clearTimeout(timer);
-  }, [code, fileName, adapters]);
+  }, [code, fileName, adapters, target]);
 
   function handleSelectExample(id: string) {
     if (!id) {
@@ -203,7 +234,7 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
   function handleEditorKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
-      runCompile(code, fileName, adapters);
+      runCompile(code, fileName, adapters, target);
       return;
     }
     if (e.key === "Tab") {
@@ -220,7 +251,7 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
   }
 
   function handleShare() {
-    const hash = encodeShareHash(code, adapters);
+    const hash = encodeShareHash(code, adapters, target);
     const url = `${window.location.origin}/play${hash}`;
     window.history.replaceState({}, "", `/play${hash}`);
     onCopy(url, "Copied shareable playground link");
@@ -258,6 +289,21 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
               </option>
             ))}
             <option value="">Your code</option>
+          </select>
+        </label>
+
+        <label className="play-field">
+          <span>Target</span>
+          <select
+            value={target}
+            onChange={(e) => setTarget(e.target.value as AlloyKitTarget)}
+            aria-label="Choose AIR target triple"
+          >
+            {TARGET_TRIPLES.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.label}
+              </option>
+            ))}
           </select>
         </label>
 

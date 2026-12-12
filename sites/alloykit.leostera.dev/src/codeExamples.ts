@@ -158,7 +158,7 @@ app.post("/orders/:tenant", async (c) => {
 export default app;`,
     rightTitle: "worker.compiled.js",
     rightTag: "Both runtimes stripped",
-    rightCode: `// hono@5.0.0 AND effect@4.2.1 100% erased · 5.19 KB min (2.10 KB gz)
+    rightCode: `// hono@5.0.0 AND effect@4.2.1 100% erased · 5.46 KB min (2.20 KB gz)
 const JSON_HDR = { "content-type": "application/json; charset=UTF-8" };
 
 export default {
@@ -190,7 +190,7 @@ export default {
   },
 };`,
     footnote:
-      "Hono ⋈ Effect ⋈ Schema fusion on workerd: 385.1 KB -> 5.19 KB minified (74.2× smaller), 6,529 KB -> 10 KB OS RSS (652.9× smaller), 619/619 upstream Hono tests passing.",
+      "Hono ⋈ Effect ⋈ Schema fusion on workerd: 385.1 KB -> 5.46 KB minified (70.5× smaller), 6,512 KB -> 14 KB OS RSS (465.1× smaller), 1.2–1.5× faster HTTP, 619/619 upstream Hono tests passing.",
   },
   {
     id: "ts",
@@ -350,7 +350,7 @@ export const ARCHITECTURE_TABS: readonly ArchitectureTab[] = [
       "Adapter #2 (@alloykit/hono) works 100% standalone without Effect — lowering Hono routes, params, query lookups, and middleware into a flat Worker fetch handler — and fuses directly with @alloykit/effect when combined.",
     points: [
       "Standalone: 619/619 upstream honojs/hono@5.0.0 tests (0 Effect imports, 202 apps compiled AOT, 0 regressions).",
-      "Fused with Effect + Schema: cuts bundles 74.2× (385.1 KB -> 5.19 KB) and isolate OS RSS 652.9× (6,529 KB -> 10 KB).",
+      "Fused with Effect + Schema: cuts bundles 70.5× (385.1 KB -> 5.46 KB) and isolate OS RSS 465.1× (6,512 KB -> 14 KB), 1.2–1.5× faster HTTP.",
       "Proven sound in Lean 4 (HonoRouting.lean, 0 sorry) with exact middleware onion order and 404/onError parity.",
     ],
     traceTitle: "cross-library staging · @alloykit/hono",
@@ -359,8 +359,8 @@ export const ARCHITECTURE_TABS: readonly ArchitectureTab[] = [
       { kind: "key", text: "  routes  : GET /users/:id, POST /orders/:tenant -> flat fetch" },
       { kind: "key", text: "  context : c.req.param + c.req.query + c.json -> scalarized" },
       { kind: "key", text: "  effect  : rt.runSyncExit fused into HTTP 200 / 400 branch" },
-      { kind: "pass", text: "  bundle  : 385.08 KB -> 5.19 KB min (74.2x) · 0 eval" },
-      { kind: "pass", text: "  rss     : 6,529 KB -> 10 KB / isolate (652.9x smaller)" },
+      { kind: "pass", text: "  bundle  : 385.08 KB -> 5.46 KB min (70.5x) · 0 eval" },
+      { kind: "pass", text: "  rss     : 6,512 KB -> 14 KB / isolate (465.1x smaller)" },
       { kind: "accent", text: "ok: works standalone OR fused · 619/619 hono@5.0.0 tests pass" },
     ],
   },
@@ -368,21 +368,21 @@ export const ARCHITECTURE_TABS: readonly ArchitectureTab[] = [
     id: "ts-adapters",
     title: "Plain TS & 7 adapters",
     summary:
-      "All 7 built-in adapters compose in one pass — Effect, Schema (Zod/Valibot/ArkType/Yup), Drizzle, XState, tRPC, Hono, and default-on @alloykit/ts (up to 125.9× faster on plain TS) — plus custom user AlloyKitAdapter[] plugins.",
+      "All 7 built-in adapters compose in one pass with LLVM-style AIR Target Triples (cloudflare-workerd-v8, oven-bun-jsc, nodejs-node-v8, mozilla-firefox-spidermonkey, oracle-graalvm-graaljs, generic-es-any) — up to 102.1× faster on plain TS — plus custom AlloyKitAdapter[] plugins.",
     points: [
-      "OCaml Flambda + TRMC + ReScript passes: .akx cross-module summaries, pre-staging dead-branch folding, self-TCO & TRMC [@tail_mod_cons] -> while(true), uncurrying, option-bag unboxing, flow narrowing, return-IIFE flattening, LICM, and chained recoverable ECMA-426 Source Maps (.js.map).",
+      "OCaml Flambda + TRMC + ReScript + AIR cross-engine codegen: target-driven O(1) dispatch, no-delete Schema strip, ts:preAwaitDrop NLL, hoisted TextEncoder, Perceus buffer reclamation, self-TCO & TRMC [@tail_mod_cons], and chained ECMA-426 Source Maps V3.",
       "Standalone @alloykit/comptime, Standard Schema v1 (~standard + Effect Schema.toStandardSchemaV1), Hono sValidator/zValidator/vValidator + c.req.valid() fusion, tRPC .input()/.output() fusion, and 0 ms build-time JSON Schema folding.",
       "Lean 4 & Spock run strictly offline in AlloyKit's own repo to verify our compiler's rewrite rules — user builds run only pure TypeScript inside Vite, esbuild, or Bun with zero Lean dependency.",
     ],
-    traceTitle: "offline compiler verification · main (7,281 checks)",
+    traceTitle: "offline compiler verification · main (7,422+ checks)",
     traceLines: [
       { kind: "dim", text: "offline formal & upstream oracle suite · 12 packages (zero Lean in user builds)" },
       { kind: "pass", text: "  pass  Effect-TS/effect@4.2.1 + 3 repos     4,133 / 4,133" },
       { kind: "pass", text: "  pass  honojs/hono@5.0.0 (19 suites, AOT)     619 / 619" },
-      { kind: "pass", text: "  pass  Local oracle + fuzz (79/79 suites)   2,529 / 2,529" },
+      { kind: "pass", text: "  pass  Local oracle + fuzz (88/88 suites)   2,670+ / 2,670+" },
       { kind: "pass", text: "  pass  CF Workflows (22 Vite 8 Workers)     2,850+ / 0 regr." },
-      { kind: "pass", text: "  pass  Lean 4.36.0 (offline) & Spock        11/11 · 228/228" },
-      { kind: "accent", text: "total   7,281 core checks · 2,850+ CF Workflows · 0 semguard errors" },
+      { kind: "pass", text: "  pass  Lean 4.36.0 (offline) & Spock        11/11 · 232/232" },
+      { kind: "accent", text: "total   7,422+ core checks · 2,850+ CF Workflows · 0 semguard errors" },
     ],
   },
 ];
