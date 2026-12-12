@@ -119,8 +119,8 @@ pub fn parse_hono_path(raw: &str) -> ParsedPath {
             } else {
                 (rest, false)
             };
-            if let Some(brace_idx) = base.find('{') {
-                if base.ends_with('}') {
+            if let Some(brace_idx) = base.find('{')
+                && base.ends_with('}') {
                     let name = base[..brace_idx].to_string();
                     let regex = base[brace_idx + 1..base.len() - 1].to_string();
                     param_names.push(name.clone());
@@ -131,7 +131,6 @@ pub fn parse_hono_path(raw: &str) -> ParsedPath {
                     });
                     continue;
                 }
-            }
             let name = base.to_string();
             param_names.push(name.clone());
             segments.push(PathSegment::Param {
