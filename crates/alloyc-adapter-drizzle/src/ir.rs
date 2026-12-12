@@ -644,6 +644,14 @@ pub fn compile_query_to_sql(query: &DrizzleQueryIr) -> Result<CompiledSql, Drizz
                                 codec: col.codec,
                                 undef_fallback_js: None,
                             }));
+                        } else if col.has_dynamic_default {
+                            // R11-8: A non-literal insert value may evaluate to `undefined` at
+                            // runtime, which must invoke `$defaultFn` / dynamic default rather
+                            // than inserting NULL.
+                            return Err(DrizzleError::unsupported(format!(
+                                "Column \"{}\" has dynamic default and non-literal insert value; falling back",
+                                col.js_name
+                            )));
                         } else if dialect == DrizzleDialect::Sqlite {
                             let fallback = if col.has_static_default {
                                 col.static_default_js

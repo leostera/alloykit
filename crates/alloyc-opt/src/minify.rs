@@ -113,7 +113,7 @@ pub fn minify_program_with_chain<'a>(
     chain_ctx: Option<&ChainedSourceContext<'_>>,
 ) -> Result<MinifyOutput, CompileError> {
     if options.mangle
-        && let Some(guarded_owned) = guard_tdz_hazards(source, &program)
+        && let Some((guarded_owned, tdz_edits)) = guard_tdz_hazards(source, &program)
     {
         let guarded_alloc = Allocator::default();
         let guarded_parsed = Parser::new(&guarded_alloc, &guarded_owned, SourceType::mjs()).parse();
@@ -123,13 +123,24 @@ pub fn minify_program_with_chain<'a>(
                 source: Box::new(diag),
             });
         }
+        // R11-7: Record the TDZ-guard edits into the EditOffsetChain so SourceMap V3
+        // line/column mappings never shift by the prepended TDZ helper newlines.
+        let mut extended_chain = chain_ctx
+            .map(|ctx| ctx.chain.clone())
+            .unwrap_or_default();
+        extended_chain.record_pass(source, &tdz_edits);
+        let extended_ctx = ChainedSourceContext {
+            original_bundle: chain_ctx.map_or(source, |ctx| ctx.original_bundle),
+            post_edit_code: &guarded_owned,
+            chain: &extended_chain,
+        };
         return finish_minify_program(
             &guarded_alloc,
             guarded_parsed.program,
             &guarded_owned,
             options,
             parsed_input_map,
-            chain_ctx,
+            Some(&extended_ctx),
         );
     }
 
@@ -498,7 +509,7 @@ fn rewrite_expr_children<'a>(alloc: &'a Allocator, expr: &mut Expression<'a>) {
 /// between the closure's creation and the lexical declaration's initialization) and wraps ONLY
 /// those reads in an opaque zero-allocation helper (`function __ak_tdz(v){0 in arguments;return v;}`)
 /// so `oxc_minifier` preserves exact JS TDZ semantics with zero overhead on normal bundles.
-fn guard_tdz_hazards(source: &str, program: &Program<'_>) -> Option<String> {
+fn guard_tdz_hazards(source: &str, program: &Program<'_>) -> Option<(String, Vec<TextEdit>)> {
     let mut scan = TdzHazardScan::new();
     scan.visit_program(program);
     if scan.hazards.is_empty() {
@@ -524,7 +535,8 @@ fn guard_tdz_hazards(source: &str, program: &Program<'_>) -> Option<String> {
         };
         edits.push(TextEdit::new(hazard.start, hazard.end, repl));
     }
-    Some(apply_text_edits(source, &edits))
+    let out = apply_text_edits(source, &edits);
+    Some((out, edits))
 }
 
 struct TdzHazard {

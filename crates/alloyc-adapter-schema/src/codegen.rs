@@ -16,6 +16,16 @@ fn is_valid_js_ident(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
+/// Audit #11 R11-4: True when an absent object key is accepted and must be omitted
+/// from the parsed output object (including `z.string().optional().nullable()`).
+fn is_optional_like(schema: &SchemaIr) -> bool {
+    match schema {
+        SchemaIr::Optional { .. } | SchemaIr::ExactOptional { .. } => true,
+        SchemaIr::Nullable { inner } => is_optional_like(inner),
+        _ => false,
+    }
+}
+
 fn prop_access(obj: &str, key: &str) -> String {
     if is_valid_js_ident(key) {
         format!("{obj}.{key}")
@@ -502,10 +512,7 @@ fn emit_object_body(
             let define_stmt = format!(
                 "{{const _d=Object.getOwnPropertyDescriptor(_o,{key_js});Object.defineProperty(_o,{key_js},{{value:{fv},enumerable:_d?_d.enumerable:true,writable:_d?_d.writable:true,configurable:_d?_d.configurable:true}})}}"
             );
-            if matches!(
-                f.schema,
-                SchemaIr::Optional { .. } | SchemaIr::ExactOptional { .. }
-            ) {
+            if is_optional_like(&f.schema) {
                 b.push_str(&format!(
                     "if(Object.prototype.hasOwnProperty.call(v,{key_js})){{const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}if({fv}!=={read}){define_stmt}}}"
                 ));
@@ -540,12 +547,7 @@ fn emit_object_body(
         }
     }
 
-    let has_optional = fields.iter().any(|f| {
-        matches!(
-            f.schema,
-            SchemaIr::Optional { .. } | SchemaIr::ExactOptional { .. }
-        )
-    });
+    let has_optional = fields.iter().any(|f| is_optional_like(&f.schema));
     let needs_dynamic_out =
         has_optional || effective_mode == ObjectMode::Passthrough || catchall.is_some();
 
@@ -576,10 +578,7 @@ fn emit_object_body(
             } else {
                 format!("{}={fv}", prop_access("_o", &f.key))
             };
-            if matches!(
-                f.schema,
-                SchemaIr::Optional { .. } | SchemaIr::ExactOptional { .. }
-            ) {
+            if is_optional_like(&f.schema) {
                 b.push_str(&format!(
                     "if(Object.prototype.hasOwnProperty.call(v,{key_js})){{const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}{set_expr};}}"
                 ));
@@ -719,7 +718,7 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
             }
             if *int {
                 b.push_str(&format!(
-                    "if(!Number.isInteger(v))return {fail_fn}(\"Expected integer\");"
+                    "if(!Number.isSafeInteger(v))return {fail_fn}(\"Expected integer\");"
                 ));
             }
             if let Some(m) = min {

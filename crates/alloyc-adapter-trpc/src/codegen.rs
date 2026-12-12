@@ -352,10 +352,12 @@ pub fn emit_trpc_runtime(
         || used.contains(&TrpcRuntimeFeature::ParseInput)
         || used.contains(&TrpcRuntimeFeature::ParseOutput)
         || used.contains(&TrpcRuntimeFeature::RunStages)
-        || used.contains(&TrpcRuntimeFeature::HandleFetch);
+        || used.contains(&TrpcRuntimeFeature::HandleFetch)
+        || used.contains(&TrpcRuntimeFeature::MakeCallerFactory);
 
     let need_to_err = used.contains(&TrpcRuntimeFeature::RunStages)
-        || used.contains(&TrpcRuntimeFeature::HandleFetch);
+        || used.contains(&TrpcRuntimeFeature::HandleFetch)
+        || used.contains(&TrpcRuntimeFeature::MakeCallerFactory);
 
     let need_parse_input = used.contains(&TrpcRuntimeFeature::ParseInput)
         || used.contains(&TrpcRuntimeFeature::RunStages);
@@ -732,11 +734,12 @@ if(nx===undefined||typeof nx!==\"object\"||nx===null){{nx=Object.create(null);cu
 cur=nx;\
 }}\
 const leaf=segs[segs.length-1],fp=segs.join(\".\");\
-cur[leaf]=(raw)=>dispatch(fp,ctx,()=>Promise.resolve(raw),null);\
+cur[leaf]=(raw)=>{{try{{return Promise.resolve(dispatch(fp,ctx,()=>Promise.resolve(raw),null)).catch(e=>{{throw {to}(e)}})}}catch(e){{return Promise.reject({to}(e))}}}};\
 }}\
 return root;\
 }};\
 }}",
-        mc = refs.make_caller_factory
+        mc = refs.make_caller_factory,
+        to = refs.to_trpc_error
     ));
 }

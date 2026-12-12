@@ -613,11 +613,11 @@ pub fn emit_runtime_prelude(
     for &helper in used {
         match helper {
             RuntimeOp::BunAll => decls.push(format!(
-                "function {}(db, sql, params, hydrate) {{ const rows = {}(db, sql).values(...params), len = rows.length, out = new Array(len); for (let i = 0; i < len; i++) out[i] = hydrate(rows[i]); return out; }}",
+                "function {}(db, sql, params, hydrate) {{ const st = {}(db, sql), rows = typeof st.values === \"function\" ? st.values(...params) : st.raw(true).all(...params), len = rows.length, out = new Array(len); for (let i = 0; i < len; i++) out[i] = hydrate(rows[i]); return out; }}",
                 refs.bun_all, refs.prep_bun
             )),
             RuntimeOp::BunGet => decls.push(format!(
-                "function {}(db, sql, params, hydrate) {{ const rows = {}(db, sql).values(...params), first = rows[0]; return first !== void 0 ? hydrate(first) : void 0; }}",
+                "function {}(db, sql, params, hydrate) {{ const st = {}(db, sql), rows = typeof st.values === \"function\" ? st.values(...params) : st.raw(true).all(...params), first = rows[0]; return first !== void 0 ? hydrate(first) : void 0; }}",
                 refs.bun_get, refs.prep_bun
             )),
             RuntimeOp::BunRun => decls.push(format!(
@@ -625,7 +625,7 @@ pub fn emit_runtime_prelude(
                 refs.bun_run, refs.prep_bun
             )),
             RuntimeOp::BunValues => decls.push(format!(
-                "function {}(db, sql, params) {{ return {}(db, sql).values(...params); }}",
+                "function {}(db, sql, params) {{ const st = {}(db, sql); return typeof st.values === \"function\" ? st.values(...params) : st.raw(true).all(...params); }}",
                 refs.bun_values, refs.prep_bun
             )),
             RuntimeOp::D1All => decls.push(format!(

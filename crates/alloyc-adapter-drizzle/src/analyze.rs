@@ -2893,6 +2893,23 @@ fn parse_query_chain<'a>(
                                     "Dynamic SQL in update().set() for \"{key}\": {unsafe_reason}"
                                 )));
                             }
+                            // R11-10: In Drizzle, `update().set({ col: undefined })` omits the
+                            // column from SET (preserving its existing DB value rather than wiping
+                            // it to NULL). Fall back when a value expression might evaluate to
+                            // `undefined` at runtime.
+                            let guaranteed_defined = is_static_scalar_literal(unwrapped)
+                                || matches!(
+                                    unwrapped,
+                                    Expression::ObjectExpression(_)
+                                        | Expression::ArrayExpression(_)
+                                        | Expression::TemplateLiteral(_)
+                                        | Expression::NewExpression(_)
+                                );
+                            if !guaranteed_defined {
+                                return Err(DrizzleError::unsupported(format!(
+                                    "Possibly-undefined value in update().set() for \"{key}\""
+                                )));
+                            }
                             assigns.push(UpdateAssignIr {
                                 col,
                                 value_js: safe_expr_slice(&p.value, source),
