@@ -443,6 +443,7 @@ fn push_stmt_local_names_filtered<'a, F: Fn(&str) -> bool>(
 
 struct MutationAndEscapeScan<'a, 'b> {
     candidates: &'b FxHashSet<&'a str>,
+    top_decls: &'b FxHashSet<&'a str>,
     mutated: FxHashSet<&'a str>,
     container_escaped: FxHashSet<&'a str>,
     spread_roots: FxHashSet<&'a str>,
@@ -676,7 +677,10 @@ impl<'a> Visit<'a> for MutationAndEscapeScan<'a, '_> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        if !self.in_function && self.first_call_stmt_idx.is_none() {
+        if !self.in_function
+            && self.first_call_stmt_idx.is_none()
+            && !is_pure_top_level_builtin_call(it, self.top_decls)
+        {
             self.first_call_stmt_idx = Some(self.cur_stmt_idx);
         }
         match unwrap_parens(&it.callee) {
@@ -715,7 +719,10 @@ impl<'a> Visit<'a> for MutationAndEscapeScan<'a, '_> {
     }
 
     fn visit_new_expression(&mut self, it: &oxc_ast::ast::NewExpression<'a>) {
-        if !self.in_function && self.first_call_stmt_idx.is_none() {
+        if !self.in_function
+            && self.first_call_stmt_idx.is_none()
+            && !is_pure_top_level_builtin_new(it, self.top_decls)
+        {
             self.first_call_stmt_idx = Some(self.cur_stmt_idx);
         }
         mark_root_escaped(&it.callee, &mut self.container_escaped);
@@ -1437,12 +1444,59 @@ fn to_mir_const_value(val: ConstValue) -> alloyc_mir::ConstValue {
     }
 }
 
+fn collect_top_level_decls<'a>(program: &'a Program<'a>) -> FxHashSet<&'a str> {
+    let mut top_decls = FxHashSet::default();
+    for stmt in &program.body {
+        match stmt {
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    top_decls.insert(id.name.as_str());
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    top_decls.insert(id.name.as_str());
+                }
+            }
+            Statement::ImportDeclaration(imp) => {
+                if let Some(specs) = &imp.specifiers {
+                    for s in specs {
+                        match s {
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(sp) => {
+                                top_decls.insert(sp.local.name.as_str());
+                            }
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                                top_decls.insert(d.local.name.as_str());
+                            }
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(
+                                n,
+                            ) => {
+                                top_decls.insert(n.local.name.as_str());
+                            }
+                        }
+                    }
+                }
+            }
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    if let BindingPattern::BindingIdentifier(id) = &d.id {
+                        top_decls.insert(id.name.as_str());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    top_decls
+}
+
 /// Build the sound top-level immutable constant environment (`const` and unmutated
 /// single-declaration `let`/`var` whose container never escapes or aliases).
 pub fn collect_immutable_const_env(
     program: &Program<'_>,
 ) -> FxHashMap<String, alloyc_mir::ConstValue> {
     let mut candidates: FxHashSet<&str> = FxHashSet::default();
+    let top_decls = collect_top_level_decls(program);
     let mut decl_counts: FxHashMap<&str, usize> = FxHashMap::default();
     let mut var_decl_stmt_idx: FxHashMap<&str, usize> = FxHashMap::default();
     let mut candidate_stmts: Vec<(usize, &str, VariableDeclarationKind, &Expression<'_>)> =
@@ -1472,6 +1526,7 @@ pub fn collect_immutable_const_env(
 
     let mut scan = MutationAndEscapeScan {
         candidates: &candidates,
+        top_decls: &top_decls,
         mutated: FxHashSet::default(),
         container_escaped: FxHashSet::default(),
         spread_roots: FxHashSet::default(),
@@ -1532,40 +1587,167 @@ pub fn collect_immutable_const_env(
 /// Sound against Audit #10 R10-7 (escaped/mutated containers, nested object/array aliases,
 /// `delete cfg.k`, `for..in`/`for..of` mutations), R10-8 (hoisted `var`/`function` in untaken
 /// branches), and R10-9 (hoisted `var` read before assignment).
+fn is_pure_literal_data(expr: &Expression<'_>) -> bool {
+    match unwrap_parens(expr) {
+        Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_) => true,
+        Expression::ArrayExpression(arr) => arr
+            .elements
+            .iter()
+            .all(|el| el.as_expression().is_some_and(is_pure_literal_data)),
+        Expression::ObjectExpression(obj) => obj.properties.iter().all(|p| match p {
+            ObjectPropertyKind::ObjectProperty(op) => {
+                matches!(
+                    op.key,
+                    PropertyKey::StaticIdentifier(_)
+                        | PropertyKey::StaticStringLiteral(_)
+                        | PropertyKey::StringLiteral(_)
+                        | PropertyKey::NumericLiteral(_)
+                ) && is_pure_literal_data(&op.value)
+            }
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+/// True when a top-level `new Builtin(pureLiterals...)` cannot invoke user code or observe
+/// hoisted `var` bindings (e.g. hoisted `new Headers(...)`, `new RegExp(...)`, `new Map(...)`).
+fn is_pure_top_level_builtin_new(
+    ne: &oxc_ast::ast::NewExpression<'_>,
+    top_decls: &FxHashSet<&str>,
+) -> bool {
+    let Expression::Identifier(id) = unwrap_parens(&ne.callee) else {
+        return false;
+    };
+    let name = id.name.as_str();
+    if top_decls.contains(name) {
+        return false;
+    }
+    if !matches!(
+        name,
+        "Headers" | "RegExp" | "TextEncoder" | "TextDecoder" | "Map" | "Set"
+    ) {
+        return false;
+    }
+    ne.arguments
+        .iter()
+        .all(|a| a.as_expression().is_some_and(is_pure_literal_data))
+}
+
+/// True when a top-level call is `Object.create(null)` or
+/// `Object.assign(Object.create(null), { pureLiterals... })` with unshadowed `Object`.
+fn is_pure_top_level_builtin_call(call: &CallExpression<'_>, top_decls: &FxHashSet<&str>) -> bool {
+    if call.optional || top_decls.contains("Object") {
+        return false;
+    }
+    let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) else {
+        return false;
+    };
+    if me.optional {
+        return false;
+    }
+    let Expression::Identifier(obj) = unwrap_parens(&me.object) else {
+        return false;
+    };
+    if obj.name.as_str() != "Object" {
+        return false;
+    }
+    match me.property.name.as_str() {
+        "create" => {
+            call.arguments.len() == 1
+                && matches!(
+                    call.arguments[0].as_expression().map(unwrap_parens),
+                    Some(Expression::NullLiteral(_))
+                )
+        }
+        "assign" => {
+            call.arguments.len() == 2
+                && matches!(
+                    call.arguments[0].as_expression().map(unwrap_parens),
+                    Some(Expression::CallExpression(inner)) if is_pure_top_level_builtin_call(inner, top_decls)
+                )
+                && call.arguments[1]
+                    .as_expression()
+                    .is_some_and(is_pure_literal_data)
+        }
+        _ => false,
+    }
+}
+
 pub fn run_const_fold_pass(program: &Program<'_>, source: &str) -> ConstFoldOutput {
     // Pass 1: Collect ONLY top-level `const`/`let`/`var` candidates whose initializer can
     // possibly evaluate to a compile-time constant!
     let mut candidates: FxHashSet<&str> = FxHashSet::default();
+    let mut top_decls: FxHashSet<&str> = FxHashSet::default();
     let mut decl_counts: FxHashMap<&str, usize> = FxHashMap::default();
     let mut var_decl_stmt_idx: FxHashMap<&str, usize> = FxHashMap::default();
     let mut candidate_stmts: Vec<(usize, &str, VariableDeclarationKind, &Expression<'_>)> =
         Vec::new();
 
     for (stmt_idx, stmt) in program.body.iter().enumerate() {
-        let Statement::VariableDeclaration(vd) = stmt else {
-            continue;
-        };
-        for d in &vd.declarations {
-            let BindingPattern::BindingIdentifier(id) = &d.id else {
-                continue;
-            };
-            let name = id.name.as_str();
-            *decl_counts.entry(name).or_insert(0) += 1;
-            if let Some(init) = &d.init
-                && is_potentially_const_expr(init)
-            {
-                candidates.insert(name);
-                if vd.kind == VariableDeclarationKind::Var {
-                    var_decl_stmt_idx.insert(name, stmt_idx);
+        match stmt {
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    top_decls.insert(id.name.as_str());
                 }
-                candidate_stmts.push((stmt_idx, name, vd.kind, init));
+                continue;
             }
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    top_decls.insert(id.name.as_str());
+                }
+                continue;
+            }
+            Statement::ImportDeclaration(imp) => {
+                if let Some(specs) = &imp.specifiers {
+                    for s in specs {
+                        match s {
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(sp) => {
+                                top_decls.insert(sp.local.name.as_str());
+                            }
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                                top_decls.insert(d.local.name.as_str());
+                            }
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(
+                                n,
+                            ) => {
+                                top_decls.insert(n.local.name.as_str());
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    let BindingPattern::BindingIdentifier(id) = &d.id else {
+                        continue;
+                    };
+                    let name = id.name.as_str();
+                    top_decls.insert(name);
+                    *decl_counts.entry(name).or_insert(0) += 1;
+                    if let Some(init) = &d.init
+                        && is_potentially_const_expr(init)
+                    {
+                        candidates.insert(name);
+                        if vd.kind == VariableDeclarationKind::Var {
+                            var_decl_stmt_idx.insert(name, stmt_idx);
+                        }
+                        candidate_stmts.push((stmt_idx, name, vd.kind, init));
+                    }
+                }
+            }
+            _ => continue,
         }
     }
 
     // Pass 2: Scan whole AST for mutations, container escapes, nested reads, and R10-9 hoisted `var` reads!
     let mut scan = MutationAndEscapeScan {
         candidates: &candidates,
+        top_decls: &top_decls,
         mutated: FxHashSet::default(),
         container_escaped: FxHashSet::default(),
         spread_roots: FxHashSet::default(),

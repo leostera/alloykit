@@ -1,6 +1,7 @@
 use alloyc_mir::apply_text_edits;
 use alloyc_opt::inline::run_inline_pass;
-use alloyc_opt::licm::run_licm_pass;
+use alloyc_air::{CLOUDFLARE_WORKERD_V8, GENERIC_ES_ANY};
+use alloyc_opt::licm::{run_licm_pass, run_licm_pass_for_target};
 use alloyc_opt::trmc::run_trmc_pass;
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
@@ -177,4 +178,97 @@ export function nonComputedProto(n) {
         code.contains("Reflect.ownKeys"),
         "must preserve ToPropertyKey order:\n{code}"
     );
+}
+
+#[test]
+fn licm_workerd_jsg_hoists_text_decoder_headers_and_lowers_url_can_parse() {
+    let src = r#"
+export function handle(bytes, body, st, u, b) {
+  const s1 = new TextDecoder().decode(bytes);
+  const s2 = new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: false });
+  const streaming = new TextDecoder().decode(bytes, { stream: true });
+  const badLbl = new TextDecoder("not-a-real-encoding").decode(bytes);
+  const r1 = new Response(body, { status: 200, headers: { "content-type": "application/json" } });
+  const r2 = new Response(body, { status: st, headers: new Headers({ "x-mode": "edge" }) });
+  const badHdr = new Response(body, { status: 200, headers: { "bad\nname": "v" } });
+  return [s1, s2, streaming, badLbl, r1, r2, badHdr];
+}
+export function isUrl1(u) {
+  try {
+    new URL(u);
+    return true;
+  } catch {
+    return false;
+  }
+}
+export function isUrl2(u, base) {
+  if (u) try {
+    new URL(u, base);
+    return true;
+  } catch {
+    return false;
+  }
+  return false;
+}
+export function shadowedUrl(u) {
+  const URL = class {};
+  try {
+    new URL(u);
+    return true;
+  } catch {
+    return false;
+  }
+}
+"#;
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, src, SourceType::mjs()).parse();
+
+    // Generic target must NOT emit workerd/JSG-specific lowerings
+    let generic_out = run_licm_pass_for_target(&parsed.program, src, &GENERIC_ES_ANY);
+    assert_eq!(generic_out.hoisted_sites, 0, "generic target must gate JSG LICM");
+
+    // Workerd target hoists stateless TextDecoder (2), constant ResponseInit (1), dynamic-status
+    // read-only `new Headers` (1), and lowers 1-arg + 2-arg `URL.canParse` (2) = 6 sites!
+    let out = run_licm_pass_for_target(&parsed.program, src, &CLOUDFLARE_WORKERD_V8);
+    let code = apply_text_edits(src, &out.edits);
+    parse_and_verify(&code);
+
+    assert_eq!(out.hoisted_sites, 6, "unexpected workerd LICM count:\n{code}");
+    assert!(code.contains("/* @__PURE__ */new TextDecoder()"), "{code}");
+    assert!(
+        code.contains("/* @__PURE__ */new TextDecoder(\"utf-8\", { fatal: true })"),
+        "{code}"
+    );
+    assert!(
+        code.contains("new TextDecoder().decode(bytes, { stream: true })"),
+        "streaming TextDecoder MUST NOT be hoisted:\n{code}"
+    );
+    assert!(
+        code.contains("new TextDecoder(\"not-a-real-encoding\").decode(bytes)"),
+        "invalid encoding label MUST NOT be hoisted:\n{code}"
+    );
+    assert!(
+        code.contains("headers:new Headers({ \"content-type\": \"application/json\" })"),
+        "constant ResponseInit should promote to hoisted new Headers:\n{code}"
+    );
+    assert!(
+        code.contains("/* @__PURE__ */new Headers({ \"x-mode\": \"edge\" })"),
+        "read-only new Headers inside dynamic-status ResponseInit should hoist:\n{code}"
+    );
+    assert!(
+        code.contains("\"bad\\nname\""),
+        "invalid HTTP header name MUST NOT be hoisted:\n{code}"
+    );
+    assert!(
+        code.contains("{if(typeof u===\"string\")return URL.canParse(u);"),
+        "1-arg try/new URL should lower to guarded URL.canParse:\n{code}"
+    );
+    assert!(
+        code.contains(
+            "{if(typeof u===\"string\"&&(typeof base===\"string\"||base===undefined))return URL.canParse(u,base);"
+        ),
+        "2-arg try/new URL should lower to guarded URL.canParse:\n{code}"
+    );
+    // Shadowed URL must remain untouched (only 2 URL.canParse occurrences total)
+    assert_eq!(code.matches("URL.canParse(").count(), 2, "{code}");
 }

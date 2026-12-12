@@ -1,7 +1,11 @@
 use crate::ir::{HonoAppIr, HonoRuntimeRefs, HttpMethod, ParsedPath, PathSegment};
-use alloyc_air::{JsonResponseSpec, StringDispatchArm, StringDispatchTable, TargetProfile};
+use alloyc_air::{
+    JsonResponseSpec, StringDispatchArm, StringDispatchTable, TargetEngine, TargetProfile,
+};
 use alloyc_codegen_js::{
-    emit_hoisted_string_dispatch_for_profile, emit_json_response_for_profile,
+    emit_default_json_response_for_profile, emit_fast_query_get_fn_for_profile,
+    emit_hoisted_headers_for_profile, emit_hoisted_string_dispatch_for_profile,
+    emit_json_response_for_profile,
 };
 use std::collections::BTreeSet;
 
@@ -34,10 +38,7 @@ fn emit_inline_runtime(
         ));
     }
     if used.contains("query") {
-        parts.push(format!(
-            "function {}(u,k){{const q=u.indexOf(\"?\");if(q===-1)return undefined;const p=new URLSearchParams(u.slice(q+1));return k===undefined?Object.fromEntries(p.entries()):(p.has(k)?p.get(k):undefined)}}",
-            rt.query
-        ));
+        parts.push(emit_fast_query_get_fn_for_profile(&rt.query, target));
     }
     if used.contains("queries") {
         parts.push(format!(
@@ -46,13 +47,16 @@ fn emit_inline_runtime(
         ));
     }
     if used.contains("json") || used.contains("json_hdrs") {
+        let jh = emit_hoisted_headers_for_profile(&[("content-type", "application/json")], target);
         parts.push(format!(
-            "const {j}_JH={{\"content-type\":\"application/json\"}},{j}_JI={{status:200,headers:{j}_JH}};",
+            "const {j}_JH={jh},{j}_JI={{status:200,headers:{j}_JH}};",
             j = rt.json
         ));
     }
     if used.contains("json") {
         if target.use_fast_json_response {
+            let fast_default =
+                emit_default_json_response_for_profile("d", &format!("{}_JI", rt.json), target);
             let fast_status = emit_json_response_for_profile(
                 &JsonResponseSpec {
                     payload_js: "d".to_string(),
@@ -69,8 +73,16 @@ fn emit_inline_runtime(
                 },
                 target,
             );
+            let default_branch = if target.engine == TargetEngine::V8 {
+                format!(
+                    "if(!s&&!h){{const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");return new Response(b,{j}_JI)}}",
+                    j = rt.json
+                )
+            } else {
+                String::new()
+            };
             parts.push(format!(
-                "function {j}(d,s,h){{if(d===undefined||typeof d===\"function\"||typeof d===\"symbol\")throw new TypeError(\"Value is not JSON serializable\");if(d&&typeof d===\"object\"&&typeof d.toJSON===\"function\"){{const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");if(!s&&!h)return new Response(b,{j}_JI);const st=typeof s===\"number\"?s:(s&&s.status)||200;const eh=h||(s&&s.headers);if(!eh)return new Response(b,{{status:st,headers:{j}_JH}});const hd=new Headers(eh);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"application/json\");return new Response(b,{{status:st,headers:hd}})}}if(!s&&!h)return Response.json(d,{j}_JI);if(typeof s===\"number\"&&!h)return {fast_status};const st=typeof s===\"number\"?s:(s&&s.status)||200;const eh=h||(s&&s.headers);if(!eh)return Response.json(d,{{status:st,headers:{j}_JH}});const hd=new Headers(eh);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"application/json\");return {fast_custom}}}",
+                "function {j}(d,s,h){{{default_branch}if(d===undefined||typeof d===\"function\"||typeof d===\"symbol\")throw new TypeError(\"Value is not JSON serializable\");if(d&&typeof d===\"object\"&&typeof d.toJSON===\"function\"){{const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");if(!s&&!h)return new Response(b,{j}_JI);const st=typeof s===\"number\"?s:(s&&s.status)||200;const eh=h||(s&&s.headers);if(!eh)return new Response(b,{{status:st,headers:{j}_JH}});const hd=new Headers(eh);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"application/json\");return new Response(b,{{status:st,headers:hd}})}}if(!s&&!h)return {fast_default};if(typeof s===\"number\"&&!h)return {fast_status};const st=typeof s===\"number\"?s:(s&&s.status)||200;const eh=h||(s&&s.headers);if(!eh)return Response.json(d,{{status:st,headers:{j}_JH}});const hd=new Headers(eh);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"application/json\");return {fast_custom}}}",
                 j = rt.json
             ));
         } else {
@@ -81,9 +93,13 @@ fn emit_inline_runtime(
         }
     }
     if used.contains("text") {
+        let th = emit_hoisted_headers_for_profile(
+            &[("content-type", "text/plain; charset=UTF-8")],
+            target,
+        );
         parts.push(format!(
-            "const {}_TH={{\"content-type\":\"text/plain; charset=UTF-8\"}};function {}(t,s,h){{if(!s&&!h)return new Response(t);if(typeof s===\"object\"){{const hd=new Headers(s.headers);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"text/plain; charset=UTF-8\");return new Response(t,{{...s,headers:hd}})}}if(h){{const hd=new Headers(h);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"text/plain; charset=UTF-8\");return new Response(t,{{status:s||200,headers:hd}})}}return new Response(t,{{status:s||200,headers:{}_TH}})}}",
-            rt.text, rt.text, rt.text
+            "const {t}_TH={th};function {t}(t,s,h){{if(!s&&!h)return new Response(t);if(typeof s===\"object\"){{const hd=new Headers(s.headers);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"text/plain; charset=UTF-8\");return new Response(t,{{...s,headers:hd}})}}if(h){{const hd=new Headers(h);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"text/plain; charset=UTF-8\");return new Response(t,{{status:s||200,headers:hd}})}}return new Response(t,{{status:s||200,headers:{t}_TH}})}}",
+            t = rt.text
         ));
     }
     if used.contains("html") {
@@ -123,29 +139,43 @@ fn emit_inline_runtime(
         }
     }
     if used.contains("not_found") {
+        let nfh = emit_hoisted_headers_for_profile(
+            &[("content-type", "text/plain; charset=UTF-8")],
+            target,
+        );
         parts.push(format!(
-            "function {}(){{return new Response(\"404 Not Found\",{{status:404,headers:{{\"content-type\":\"text/plain; charset=UTF-8\"}}}})}}",
-            rt.not_found
+            "const {nf}_I={{status:404,headers:{nfh}}};function {nf}(){{return new Response(\"404 Not Found\",{nf}_I)}}",
+            nf = rt.not_found
         ));
     }
     if used.contains("on_error") {
+        let oeh = emit_hoisted_headers_for_profile(
+            &[("content-type", "text/plain; charset=UTF-8")],
+            target,
+        );
         parts.push(format!(
-            "function {}(e){{if(e&&typeof e.getResponse===\"function\")return e.getResponse();return new Response(\"Internal Server Error\",{{status:500,headers:{{\"content-type\":\"text/plain; charset=UTF-8\"}}}})}}",
-            rt.on_error
+            "const {oe}_I={{status:500,headers:{oeh}}};function {oe}(e){{if(e&&typeof e.getResponse===\"function\")return e.getResponse();return new Response(\"Internal Server Error\",{oe}_I)}}",
+            oe = rt.on_error
         ));
     }
     if used.contains("ctx_class") {
         let ctx_json_fast = if target.use_fast_json_response {
+            let fast_resp = emit_default_json_response_for_profile(
+                "d",
+                &format!("{}_JI", rt.ctx_class),
+                target,
+            );
             format!(
-                "if(!this._h&&!this._res&&!this._st&&!s&&!h&&!this.finalized&&d!==undefined&&typeof d!==\"function\"&&typeof d!==\"symbol\"&&!(d&&typeof d===\"object\"&&typeof d.toJSON===\"function\"))return this._fin(Response.json(d,{c}_JI));",
-                c = rt.ctx_class
+                "if(!this._h&&!this._res&&!this._st&&!s&&!h&&!this.finalized&&d!==undefined&&typeof d!==\"function\"&&typeof d!==\"symbol\"&&!(d&&typeof d===\"object\"&&typeof d.toJSON===\"function\"))return this._fin({fast_resp});",
             )
         } else {
             String::new()
         };
         let ctx_ji_decl = if target.use_fast_json_response {
+            let jh =
+                emit_hoisted_headers_for_profile(&[("content-type", "application/json")], target);
             format!(
-                "const {c}_JI={{status:200,headers:{{\"content-type\":\"application/json\"}}}};",
+                "const {c}_JI={{status:200,headers:{jh}}};",
                 c = rt.ctx_class
             )
         } else {

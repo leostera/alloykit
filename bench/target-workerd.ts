@@ -742,10 +742,130 @@ async function runSuiteCE2E(workerdBin: string) {
   }
 }
 
+async function runSuiteADynamicPathnameDispatch(workerdBin: string) {
+  const sizes = [8, 16, 32, 64, 128];
+  const makeDispatchers = (n: number) => {
+    const keys = Array.from({ length: n }, (_, i) => `/api/v1/svc${i % 4}/res-${i}`);
+    const nullEntries = keys.map((k, i) => `${JSON.stringify(k)}:${i}`).join(",");
+    const mapEntries = keys.map((k, i) => `[${JSON.stringify(k)},${i}]`).join(",");
+    const cases = keys.map((_, i) => `case ${i}:return ${i};`).join("");
+    const ifChain = keys
+      .map((k, i) => `${i === 0 ? "if" : "else if"}(p===${JSON.stringify(k)})return ${i};`)
+      .join("");
+    const urls = [...keys.map((k) => `https://worker.example.com${k}?t=1`), "https://worker.example.com/api/v1/not-found?t=1"];
+    return `
+const NULL_${n} = Object.assign(Object.create(null), {${nullEntries}});
+const MAP_${n} = new Map([${mapEntries}]);
+function dispNull_${n}(p) { switch (NULL_${n}[p]) { ${cases} default: return -1; } }
+function dispMap_${n}(p) { switch (MAP_${n}.get(p)) { ${cases} default: return -1; } }
+function dispIf_${n}(p) { ${ifChain} return -1; }
+const URLS_${n} = ${JSON.stringify(urls)};
+`;
+  };
+
+  const workerJs = `
+function extractPath(u) {
+  const s = u.indexOf("://"), a = s === -1 ? 0 : u.indexOf("/", s + 3);
+  if (a === -1) return "/";
+  const q = u.indexOf("?", a);
+  return q === -1 ? u.slice(a) : u.slice(a, q);
+}
+function dynPath(baseUrl, salt) {
+  return extractPath(baseUrl + "&x=" + salt);
+}
+${sizes.map(makeDispatchers).join("\n")}
+const OPS = {
+  ${sizes
+    .map(
+      (n) => `
+  "overhead_${n}": (iters) => { let a = 0; const us = URLS_${n}, len = us.length; for (let i = 0; i < iters; i++) a += dynPath(us[i % len], i & 7).length; return a; },
+  "null_${n}": (iters) => { let a = 0; const us = URLS_${n}, len = us.length; for (let i = 0; i < iters; i++) a += dispNull_${n}(dynPath(us[i % len], i & 7)); return a; },
+  "map_${n}": (iters) => { let a = 0; const us = URLS_${n}, len = us.length; for (let i = 0; i < iters; i++) a += dispMap_${n}(dynPath(us[i % len], i & 7)); return a; },
+  "if_${n}": (iters) => { let a = 0; const us = URLS_${n}, len = us.length; for (let i = 0; i < iters; i++) a += dispIf_${n}(dynPath(us[i % len], i & 7)); return a; },
+  `,
+    )
+    .join("")}
+};
+export default {
+  fetch(req) {
+    const u = new URL(req.url);
+    if (u.pathname === "/health") return new Response("ok");
+    if (u.pathname === "/op") {
+      const name = u.searchParams.get("name") || "noop";
+      const n = Number(u.searchParams.get("n") || "0");
+      if (name === "noop") return new Response("0");
+      return new Response(String(OPS[name](n)));
+    }
+    return new Response("404", { status: 404 });
+  },
+};
+`;
+
+  const dir = await mkdtemp(join(tmpdir(), "ak-workerd-dyn-disp-"));
+  const port = await findFreePort();
+  const cfgPath = join(dir, "config.capnp");
+  await writeFile(join(dir, "worker.mjs"), workerJs, "utf8");
+  await writeFile(
+    cfgPath,
+    `using Workerd = import "/workerd/workerd.capnp";
+const config :Workerd.Config = (
+  services = [ (name = "main", worker = .mainWorker) ],
+  sockets = [ (name = "http", address = "${LOOP_HOST}:${port}", http = (), service = "main") ],
+);
+const mainWorker :Workerd.Worker = (
+  modules = [ (name = "worker.mjs", esModule = embed "worker.mjs") ],
+  compatibilityDate = "2026-03-15",
+);
+`,
+    "utf8",
+  );
+
+  const proc = Bun.spawn([workerdBin, "serve", cfgPath], { stdout: "ignore", stderr: "pipe" });
+  try {
+    await pollHealthUntilReady(`http://${LOOP_HOST}:${port}/health`, Date.now() + 15_000);
+    const results: Record<
+      string,
+      {
+        overheadP50Ns: number;
+        nullProtoNetNs: number;
+        mapNetNs: number;
+        ifChainNetNs: number;
+        nullVsMapSpeedup: number;
+        nullVsIfSpeedup: number;
+        winner: string;
+      }
+    > = {};
+    for (const sz of sizes) {
+      const iters = 120_000;
+      const ov = await measureOpStats(port, `overhead_${sz}`, iters);
+      const np = await measureOpStats(port, `null_${sz}`, iters);
+      const mp = await measureOpStats(port, `map_${sz}`, iters);
+      const ic = await measureOpStats(port, `if_${sz}`, iters);
+      const npNet = round2(Math.max(0.01, np.p50Ns - ov.p50Ns));
+      const mpNet = round2(Math.max(0.01, mp.p50Ns - ov.p50Ns));
+      const icNet = round2(Math.max(0.01, ic.p50Ns - ov.p50Ns));
+      results[`routes_${sz}`] = {
+        overheadP50Ns: ov.p50Ns,
+        nullProtoNetNs: npNet,
+        mapNetNs: mpNet,
+        ifChainNetNs: icNet,
+        nullVsMapSpeedup: round2(mpNet / npNet),
+        nullVsIfSpeedup: round2(icNet / npNet),
+        winner: npNet <= mpNet ? "NullProtoIntSwitch" : "MapIntSwitch",
+      };
+    }
+    return results;
+  } finally {
+    proc.kill("SIGKILL");
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const workerdBin = resolveWorkerdBin();
   console.log(`[target-workerd] Using native workerd: ${workerdBin}`);
   const suiteA = await runSuiteAJsgPrimitives(workerdBin);
+  const suiteADynDispatch = await runSuiteADynamicPathnameDispatch(workerdBin);
   const suiteB = await runSuiteBColdStart(workerdBin);
   const suiteC = await runSuiteCE2E(workerdBin);
 
@@ -755,6 +875,7 @@ async function main() {
     platform: `${platform()}-${arch()}`,
     workerdBin,
     suiteA_jsg_primitives: suiteA,
+    suiteA2_dynamic_pathname_dispatch: suiteADynDispatch,
     suiteB_cold_start_16iso: suiteB,
     suiteC_e2e_hono_zod: suiteC,
   };

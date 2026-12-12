@@ -5,7 +5,7 @@ use crate::erase::{compute_dead_library_erase, ErasureMarkers};
 use crate::error::CompileError;
 use crate::fuel_eval::run_fuel_eval_pass;
 use crate::inline::run_inline_pass;
-use crate::licm::run_licm_pass;
+use crate::licm::run_licm_pass_for_target;
 use crate::minify::{minify_js_with_parsed_chain, minify_program_with_chain, MinifyOptions};
 use crate::sourcemap::{ChainedSourceContext, EditOffsetChain};
 use crate::trmc::run_trmc_pass;
@@ -265,7 +265,7 @@ fn finish_from_parsed<'a>(
         }
     }
     if first_dirty.is_none() {
-        let lc0 = run_licm_pass(&program, code);
+        let lc0 = run_licm_pass_for_target(&program, code, &options.target);
         if !lc0.edits.is_empty() {
             const_fold_sites += lc0.hoisted_sites;
             chain.record_pass(code, &lc0.edits);
@@ -372,7 +372,7 @@ fn finish_from_parsed<'a>(
                     tc.edits
                 }
                 7 => {
-                    let lc = run_licm_pass(&parsed.program, &cur_code);
+                    let lc = run_licm_pass_for_target(&parsed.program, &cur_code, &options.target);
                     const_fold_sites += lc.hoisted_sites;
                     stage = 8;
                     lc.edits
