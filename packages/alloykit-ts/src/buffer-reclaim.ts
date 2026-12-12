@@ -131,31 +131,75 @@ function getNumericForLoopVar(forStmt: ts.ForStatement, outerNumeric: ReadonlySe
   const name = d.name.text;
   // Ensure `name` is never assigned a non-numeric value inside the condition, incrementor, or body
   let unsafeAssign = false;
+  const checkDestructTarget = (lhs: ts.Expression): void => {
+    if (unsafeAssign) return;
+    const u = unwrapParens(lhs);
+    if (ts.isIdentifier(u)) {
+      if (u.text === name) unsafeAssign = true;
+      return;
+    }
+    if (ts.isArrayLiteralExpression(u)) {
+      for (const el of u.elements) {
+        if (ts.isSpreadElement(el)) checkDestructTarget(el.expression);
+        else if (ts.isBinaryExpression(el) && el.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+          checkDestructTarget(el.left);
+        } else {
+          checkDestructTarget(el);
+        }
+      }
+      return;
+    }
+    if (ts.isObjectLiteralExpression(u)) {
+      for (const prop of u.properties) {
+        if (ts.isShorthandPropertyAssignment(prop)) {
+          if (prop.name.text === name) unsafeAssign = true;
+        } else if (ts.isPropertyAssignment(prop)) {
+          const init = prop.initializer;
+          if (ts.isBinaryExpression(init) && init.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+            checkDestructTarget(init.left);
+          } else {
+            checkDestructTarget(init);
+          }
+        } else if (ts.isSpreadAssignment(prop)) {
+          checkDestructTarget(prop.expression);
+        }
+      }
+    }
+  };
   const checkAssign = (n: ts.Node): void => {
     if (unsafeAssign) return;
-    if (ts.isBinaryExpression(n) && ts.isIdentifier(n.left) && n.left.text === name) {
+    if (ts.isForOfStatement(n) || ts.isForInStatement(n)) {
+      if (!ts.isVariableDeclarationList(n.initializer)) {
+        checkDestructTarget(n.initializer);
+      }
+    }
+    if (ts.isBinaryExpression(n)) {
       const k = n.operatorToken.kind;
-      if (k === ts.SyntaxKind.EqualsToken || k === ts.SyntaxKind.PlusEqualsToken) {
-        if (!isGuaranteedNumericExpr(n.right, outerNumeric)) unsafeAssign = true;
-      } else if (
-        k === ts.SyntaxKind.MinusEqualsToken ||
-        k === ts.SyntaxKind.AsteriskEqualsToken ||
-        k === ts.SyntaxKind.SlashEqualsToken ||
-        k === ts.SyntaxKind.PercentEqualsToken ||
-        k === ts.SyntaxKind.LessThanLessThanEqualsToken ||
-        k === ts.SyntaxKind.GreaterThanGreaterThanEqualsToken ||
-        k === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken ||
-        k === ts.SyntaxKind.BarEqualsToken ||
-        k === ts.SyntaxKind.AmpersandEqualsToken ||
-        k === ts.SyntaxKind.CaretEqualsToken
-      ) {
-        // Always numeric
-      } else if (
-        k === ts.SyntaxKind.BarBarEqualsToken ||
-        k === ts.SyntaxKind.AmpersandAmpersandEqualsToken ||
-        k === ts.SyntaxKind.QuestionQuestionEqualsToken
-      ) {
-        unsafeAssign = true;
+      if (k === ts.SyntaxKind.EqualsToken && (ts.isArrayLiteralExpression(unwrapParens(n.left)) || ts.isObjectLiteralExpression(unwrapParens(n.left)))) {
+        checkDestructTarget(n.left);
+      } else if (ts.isIdentifier(n.left) && n.left.text === name) {
+        if (k === ts.SyntaxKind.EqualsToken || k === ts.SyntaxKind.PlusEqualsToken) {
+          if (!isGuaranteedNumericExpr(n.right, outerNumeric)) unsafeAssign = true;
+        } else if (
+          k === ts.SyntaxKind.MinusEqualsToken ||
+          k === ts.SyntaxKind.AsteriskEqualsToken ||
+          k === ts.SyntaxKind.SlashEqualsToken ||
+          k === ts.SyntaxKind.PercentEqualsToken ||
+          k === ts.SyntaxKind.LessThanLessThanEqualsToken ||
+          k === ts.SyntaxKind.GreaterThanGreaterThanEqualsToken ||
+          k === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken ||
+          k === ts.SyntaxKind.BarEqualsToken ||
+          k === ts.SyntaxKind.AmpersandEqualsToken ||
+          k === ts.SyntaxKind.CaretEqualsToken
+        ) {
+          // Always numeric
+        } else if (
+          k === ts.SyntaxKind.BarBarEqualsToken ||
+          k === ts.SyntaxKind.AmpersandAmpersandEqualsToken ||
+          k === ts.SyntaxKind.QuestionQuestionEqualsToken
+        ) {
+          unsafeAssign = true;
+        }
       }
     }
     ts.forEachChild(n, checkAssign);

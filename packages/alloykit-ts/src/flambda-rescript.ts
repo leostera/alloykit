@@ -42,23 +42,26 @@ function extractSmallIntLiteral(expr: ts.Expression): number | null {
 function isGuaranteedPrimitiveNumberExpr(expr: ts.Expression): boolean {
   const u = unwrapParens(expr);
   if (ts.isNumericLiteral(u)) return true;
-  if (
-    ts.isPrefixUnaryExpression(u) &&
-    (u.operator === ts.SyntaxKind.MinusToken ||
-      u.operator === ts.SyntaxKind.PlusToken ||
-      u.operator === ts.SyntaxKind.TildeToken)
-  ) {
-    // Unary + / - / ~ ALWAYS coerces its operand to primitive number (or throws on BigInt/Symbol) right now!
-    return true;
+  if (ts.isPrefixUnaryExpression(u)) {
+    // Unary `+` ALWAYS coerces to primitive number (throws TypeError on BigInt/Symbol)!
+    if (u.operator === ts.SyntaxKind.PlusToken) return true;
+    // Audit #12 R12-17: Unary `-` and `~` return BigInt when given a runtime BigInt!
+    if (u.operator === ts.SyntaxKind.MinusToken || u.operator === ts.SyntaxKind.TildeToken) {
+      return isGuaranteedPrimitiveNumberExpr(u.operand);
+    }
   }
   if (ts.isBinaryExpression(u)) {
     const op = u.operatorToken.kind;
-    // Bitwise shifts & numeric arithmetic ALWAYS coerce both operands immediately and produce a primitive number
-    // (or throw TypeError on mixed BigInt — never returning an object with deferred valueOf!).
+    // `>>>` is undefined on BigInt in ECMA-262 — ALWAYS throws on BigInt and produces a Uint32 number!
+    if (op === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken) {
+      return true;
+    }
+    // Audit #12 R12-17: `-`, `*`, `/`, `%`, `<<`, `>>`, `|`, `&`, `^` all produce BigInt when both
+    // operands are runtime BigInt! Require at least one operand to be provably a primitive number
+    // so mixed BigInt throws TypeError and the result is guaranteed to be a primitive `number`.
     if (
       op === ts.SyntaxKind.LessThanLessThanToken ||
       op === ts.SyntaxKind.GreaterThanGreaterThanToken ||
-      op === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken ||
       op === ts.SyntaxKind.BarToken ||
       op === ts.SyntaxKind.AmpersandToken ||
       op === ts.SyntaxKind.CaretToken ||
@@ -67,25 +70,10 @@ function isGuaranteedPrimitiveNumberExpr(expr: ts.Expression): boolean {
       op === ts.SyntaxKind.SlashToken ||
       op === ts.SyntaxKind.PercentToken
     ) {
-      // Reject BigInt literals inside bitwise/arithmetic so we stay strictly in Int32 number domain
-      return !containsBigIntLiteral(u);
+      return isGuaranteedPrimitiveNumberExpr(u.left) || isGuaranteedPrimitiveNumberExpr(u.right);
     }
   }
   return false;
-}
-
-function containsBigIntLiteral(node: ts.Node): boolean {
-  let found = false;
-  const walk = (n: ts.Node): void => {
-    if (found) return;
-    if (ts.isBigIntLiteral(n)) {
-      found = true;
-      return;
-    }
-    ts.forEachChild(n, walk);
-  };
-  walk(node);
-  return found;
 }
 
 /**
