@@ -1,0 +1,540 @@
+// Dual-semantics Spock formal soundness specification for `alloyc-adapter-react`
+// post-bundle AOT compilation (JSX devirtualization, static JSX hoisting, and
+// SSR `renderToString` / `renderToStaticMarkup` specialization).
+//
+// Formalizes four core soundness invariants across React 18 and React 19:
+//   1. Element shape parity:
+//      - React 18: `$$typeof = Symbol.for("react.element")`, `ref` stripped from `props`
+//        and moved to top-level `element.ref`.
+//      - React 19: `$$typeof = Symbol.for("react.transitional.element")`, `ref` retained
+//        in `props` and mirrored on top-level `element.ref`.
+//   2. Static JSX hoisting soundness:
+//      - Hoisting is sound ONLY when the subtree has no dynamic lexical captures,
+//        no `ref` prop, no observable props/element mutation or side-effecting getters,
+//        and preserves exact `key` string coercion and stripping from `props`.
+//   3. SSR `renderToString` vs `renderToStaticMarkup` exact byte-for-byte parity:
+//      - Adjacent text/number comment boundaries (`<!-- -->` in `renderToString`,
+//        omitted in `renderToStaticMarkup`), with `null`/`undefined`/`false`/`true`
+//        elided and `0` rendered as `"0"`.
+//      - Boolean attributes, void tags, XSS HTML/attribute escaping,
+//        `dangerouslySetInnerHTML`, and CSS `style` serialization (kebab-case,
+//        unitless numbers, nonzero `px`, `--custom` properties).
+//   4. Safe bailout on spread props, Hooks/Context/Suspense/ErrorBoundary, and
+//      lexically shadowed `jsx`/`jsxs`/`renderToString` bindings.
+
+const GUARD_VERSION_SHAPE: Bool;
+const GUARD_HOIST_NO_DYNAMIC: Bool;
+const GUARD_HOIST_NO_REF: Bool;
+const GUARD_HOIST_NO_MUTATION: Bool;
+const GUARD_HOIST_PRESERVE_KEY: Bool;
+const GUARD_SSR_COMMENT_BOUNDARIES: Bool;
+const GUARD_SSR_HTML_RULES: Bool;
+const GUARD_BAILOUT_SPREAD: Bool;
+const GUARD_BAILOUT_STATEFUL: Bool;
+const GUARD_BAILOUT_SHADOWED: Bool;
+
+type ReactVersion =
+    | React18
+    | React19
+
+type SsrMode =
+    | ModeRenderToString
+    | ModeStaticMarkup
+
+type Scenario =
+// Clean optimizable cases
+    | StaticPureJsx
+    | StaticJsxWithKey
+    | SsrAdjacentTextAndZero
+    | SsrAttrsVoidXssStyleRaw
+    // Element shape parity
+    | RefElementShape
+    // Static JSX hoisting hazards
+    | DynamicCaptureJsx
+    | RefPropJsx
+    | MutatedOrGetterPropsJsx
+    // Safe bailout cases
+    | SpreadPropsJsx
+    | HooksContextSuspenseBoundary
+    | ShadowedRuntimeBinding
+
+type Phase =
+    | Analyze
+    | Lower
+    | Execute
+    | Done
+
+// Encoded observable output tag:
+//   100 = React18 element (react.element, ref stripped from props)
+//   101 = React19 element (react.transitional.element, ref kept in props)
+//   110 = Static JSX fresh/hoisted pure match
+//   111 = Static JSX keyed match (key coerced & stripped from props)
+//   112 = Static JSX key corrupted / dropped
+//   120 = Dynamic capture fresh render (current value)
+//   121 = Dynamic capture stale hoisted value (BUG)
+//   130 = Ref preserved per render
+//   131 = Ref hoisted / shared across mounts (BUG)
+//   140 = Unshared props / getter invoked per render
+//   141 = Mutated/getter leaked via hoisted object (BUG)
+//   200 = SSR renderToString with `<!-- -->` text boundaries & `"0"` kept
+//   201 = SSR renderToStaticMarkup without `<!-- -->` & `"0"` kept
+//   202 = SSR comment-boundary mismatch (BUG)
+//   210 = SSR exact boolean/void/XSS/style/dangerouslySetInnerHTML HTML
+//   211 = SSR HTML rule mismatch (BUG)
+//   300 = Safe dynamic bailout (spread / hooks / context / suspense / boundary)
+//   301 = Unsound compilation of spread props (BUG)
+//   302 = Unsound SSR inlining across hooks/context/suspense/error-boundary (BUG)
+//   310 = Shadowed binding calls user function
+//   311 = Shadowed binding miscompiled as React runtime (BUG)
+struct State {
+    version: ReactVersion,
+    ssr_mode: SsrMode,
+    scenario: Scenario,
+    phase: Phase,
+    // Analysis decisions
+    hoisted: Bool,
+    ssr_compiled: Bool,
+    bailed_out: Bool,
+    // Dual-semantics observables
+    nat_obs: 0..400,
+    opt_obs: 0..400,
+}
+
+impl State {
+    action init() -> State {
+        any ver: ReactVersion,
+        mode: SsrMode,
+        sc: Scenario {
+            State {
+                version: ver,
+                ssr_mode: mode,
+                scenario: sc,
+                phase: Analyze,
+                hoisted: false,
+                ssr_compiled: false,
+                bailed_out: false,
+                nat_obs: 0,
+                opt_obs: 0,
+            }
+        }
+    }
+
+    action analyze(self) -> State {
+        require self.phase == Analyze;
+        if self.scenario == StaticPureJsx {
+            Self {
+                ..self,
+                phase: Lower,
+                hoisted: true,
+            }
+        } else if self.scenario == StaticJsxWithKey {
+            Self {
+                ..self,
+                phase: Lower,
+                hoisted: true,
+            }
+        } else if self.scenario == SsrAdjacentTextAndZero
+        || self.scenario == SsrAttrsVoidXssStyleRaw {
+            Self {
+                ..self,
+                phase: Lower,
+                ssr_compiled: true,
+            }
+        } else if self.scenario == RefElementShape {
+            // Devirtualized JSX element (not hoisted because of ref)
+            Self {
+                ..self,
+                phase: Lower,
+                hoisted: false,
+            }
+        } else if self.scenario == DynamicCaptureJsx {
+            let do_hoist = !GUARD_HOIST_NO_DYNAMIC;
+            Self {
+                ..self,
+                phase: Lower,
+                hoisted: do_hoist,
+                bailed_out: !do_hoist,
+            }
+        } else if self.scenario == RefPropJsx {
+            let do_hoist = !GUARD_HOIST_NO_REF;
+            Self {
+                ..self,
+                phase: Lower,
+                hoisted: do_hoist,
+                bailed_out: !do_hoist,
+            }
+        } else if self.scenario == MutatedOrGetterPropsJsx {
+            let do_hoist = !GUARD_HOIST_NO_MUTATION;
+            Self {
+                ..self,
+                phase: Lower,
+                hoisted: do_hoist,
+                bailed_out: !do_hoist,
+            }
+        } else if self.scenario == SpreadPropsJsx {
+            Self {
+                ..self,
+                phase: Lower,
+                bailed_out: GUARD_BAILOUT_SPREAD,
+            }
+        } else if self.scenario == HooksContextSuspenseBoundary {
+            let bail = GUARD_BAILOUT_STATEFUL;
+            Self {
+                ..self,
+                phase: Lower,
+                ssr_compiled: !bail,
+                bailed_out: bail,
+            }
+        } else {
+            // ShadowedRuntimeBinding
+            Self {
+                ..self,
+                phase: Lower,
+                bailed_out: GUARD_BAILOUT_SHADOWED,
+            }
+        }
+    }
+
+    action lower(self) -> State {
+        require self.phase == Lower;
+        // Lowering preserves analysis choices and moves to Execute
+        Self {
+            ..self,
+            phase: Execute,
+        }
+    }
+
+    action execute(self) -> State {
+        require self.phase == Execute;
+        if self.scenario == StaticPureJsx {
+            Self {
+                ..self,
+                phase: Done,
+                nat_obs: 110,
+                opt_obs: 110,
+            }
+        } else if self.scenario == StaticJsxWithKey {
+            let opt = if GUARD_HOIST_PRESERVE_KEY { 111 } else { 112 };
+            Self {
+                ..self,
+                phase: Done,
+                nat_obs: 111,
+                opt_obs: opt,
+            }
+        } else if self.scenario == RefElementShape {
+            let nat = if self.version == React18 { 100 } else { 101 };
+            // Buggy version-shape emitter hardcodes React 18 shape even for React 19
+            let opt = if GUARD_VERSION_SHAPE { nat } else { 100 };
+            Self {
+                ..self,
+                phase: Done,
+                nat_obs: nat,
+                opt_obs: opt,
+            }
+        } else if self.scenario == DynamicCaptureJsx {
+            let opt = if self.hoisted { 121 } else { 120 };
+            Self {
+                ..self,
+                phase: Done,
+                nat_obs: 120,
+                opt_obs: opt,
+            }
+        } else if self.scenario == RefPropJsx {
+            let opt = if self.hoisted { 131 } else { 130 };
+            Self {
+                ..self,
+                phase: Done,
+                nat_obs: 130,
+                opt_obs: opt,
+            }
+        } else if self.scenario == MutatedOrGetterPropsJsx {
+            let opt = if self.hoisted { 141 } else { 140 };
+            Self {
+                ..self,
+                phase: Done,
+                nat_obs: 140,
+                opt_obs: opt,
+            }
+        } else if self.scenario == SsrAdjacentTextAndZero {
+            let nat = if self.ssr_mode == ModeRenderToString { 200 } else { 201 };
+            // Buggy SSR emitter ignores renderToString vs renderToStaticMarkup comment boundaries
+            let opt = if GUARD_SSR_COMMENT_BOUNDARIES { nat } else { 202 };
+            Self {
+                ..self,
+                phase: Done,
+                nat_obs: nat,
+                opt_obs: opt,
+            }
+        } else if self.scenario == SsrAttrsVoidXssStyleRaw {
+            let opt = if GUARD_SSR_HTML_RULES { 210 } else { 211 };
+            Self {
+                ..self,
+                phase: Done,
+                nat_obs: 210,
+                opt_obs: opt,
+            }
+        } else if self.scenario == SpreadPropsJsx {
+            let opt = if self.bailed_out { 300 } else { 301 };
+            Self {
+                ..self,
+                phase: Done,
+                nat_obs: 300,
+                opt_obs: opt,
+            }
+        } else if self.scenario == HooksContextSuspenseBoundary {
+            let opt = if self.bailed_out { 300 } else { 302 };
+            Self {
+                ..self,
+                phase: Done,
+                nat_obs: 300,
+                opt_obs: opt,
+            }
+        } else {
+            // ShadowedRuntimeBinding
+            let opt = if self.bailed_out { 310 } else { 311 };
+            Self {
+                ..self,
+                phase: Done,
+                nat_obs: 310,
+                opt_obs: opt,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any { self.analyze(), self.lower(), self.execute(), }
+    }
+
+    fn is_done(self) -> Bool {
+        self.phase == Done
+    }
+
+    // Core observational equivalence: native React == alloyc compiled output
+    fn obs_equiv(self) -> Bool {
+        !self.is_done() || self.nat_obs == self.opt_obs
+    }
+
+    // Non-vacuity: clean static JSX is actually hoisted
+    fn clean_static_hoists(self) -> Bool {
+        !(self.is_done() && self.scenario == StaticPureJsx) || self.hoisted
+    }
+
+    // Non-vacuity: clean SSR subtrees actually compile AOT
+    fn clean_ssr_compiles(self) -> Bool {
+        !(
+            self.is_done()
+            && (self.scenario == SsrAdjacentTextAndZero || self.scenario == SsrAttrsVoidXssStyleRaw)
+        )
+        || self.ssr_compiled
+    }
+
+    // Safety: unsafe bailout scenarios never compile SSR or hoist
+    fn unsafe_scenarios_bail_out(self) -> Bool {
+        let must_bail = self.scenario == SpreadPropsJsx
+        || self.scenario == HooksContextSuspenseBoundary
+        || self.scenario == ShadowedRuntimeBinding;
+        !(self.is_done() && must_bail) || (self.bailed_out && !self.hoisted && !self.ssr_compiled)
+    }
+}
+
+model sound_react_adapter {
+    const GUARD_VERSION_SHAPE = true;
+    const GUARD_HOIST_NO_DYNAMIC = true;
+    const GUARD_HOIST_NO_REF = true;
+    const GUARD_HOIST_NO_MUTATION = true;
+    const GUARD_HOIST_PRESERVE_KEY = true;
+    const GUARD_SSR_COMMENT_BOUNDARIES = true;
+    const GUARD_SSR_HTML_RULES = true;
+    const GUARD_BAILOUT_SPREAD = true;
+    const GUARD_BAILOUT_STATEFUL = true;
+    const GUARD_BAILOUT_SHADOWED = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [
+        State::obs_equiv,
+        State::clean_static_hoists,
+        State::clean_ssr_compiles,
+        State::unsafe_scenarios_bail_out,
+    ];
+}
+
+model buggy_react18_shape_on_react19 {
+    const GUARD_VERSION_SHAPE = false;
+    const GUARD_HOIST_NO_DYNAMIC = true;
+    const GUARD_HOIST_NO_REF = true;
+    const GUARD_HOIST_NO_MUTATION = true;
+    const GUARD_HOIST_PRESERVE_KEY = true;
+    const GUARD_SSR_COMMENT_BOUNDARIES = true;
+    const GUARD_SSR_HTML_RULES = true;
+    const GUARD_BAILOUT_SPREAD = true;
+    const GUARD_BAILOUT_STATEFUL = true;
+    const GUARD_BAILOUT_SHADOWED = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_hoist_dynamic_capture {
+    const GUARD_VERSION_SHAPE = true;
+    const GUARD_HOIST_NO_DYNAMIC = false;
+    const GUARD_HOIST_NO_REF = true;
+    const GUARD_HOIST_NO_MUTATION = true;
+    const GUARD_HOIST_PRESERVE_KEY = true;
+    const GUARD_SSR_COMMENT_BOUNDARIES = true;
+    const GUARD_SSR_HTML_RULES = true;
+    const GUARD_BAILOUT_SPREAD = true;
+    const GUARD_BAILOUT_STATEFUL = true;
+    const GUARD_BAILOUT_SHADOWED = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_hoist_with_ref {
+    const GUARD_VERSION_SHAPE = true;
+    const GUARD_HOIST_NO_DYNAMIC = true;
+    const GUARD_HOIST_NO_REF = false;
+    const GUARD_HOIST_NO_MUTATION = true;
+    const GUARD_HOIST_PRESERVE_KEY = true;
+    const GUARD_SSR_COMMENT_BOUNDARIES = true;
+    const GUARD_SSR_HTML_RULES = true;
+    const GUARD_BAILOUT_SPREAD = true;
+    const GUARD_BAILOUT_STATEFUL = true;
+    const GUARD_BAILOUT_SHADOWED = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_hoist_mutated_or_getter_props {
+    const GUARD_VERSION_SHAPE = true;
+    const GUARD_HOIST_NO_DYNAMIC = true;
+    const GUARD_HOIST_NO_REF = true;
+    const GUARD_HOIST_NO_MUTATION = false;
+    const GUARD_HOIST_PRESERVE_KEY = true;
+    const GUARD_SSR_COMMENT_BOUNDARIES = true;
+    const GUARD_SSR_HTML_RULES = true;
+    const GUARD_BAILOUT_SPREAD = true;
+    const GUARD_BAILOUT_STATEFUL = true;
+    const GUARD_BAILOUT_SHADOWED = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_hoist_drops_key {
+    const GUARD_VERSION_SHAPE = true;
+    const GUARD_HOIST_NO_DYNAMIC = true;
+    const GUARD_HOIST_NO_REF = true;
+    const GUARD_HOIST_NO_MUTATION = true;
+    const GUARD_HOIST_PRESERVE_KEY = false;
+    const GUARD_SSR_COMMENT_BOUNDARIES = true;
+    const GUARD_SSR_HTML_RULES = true;
+    const GUARD_BAILOUT_SPREAD = true;
+    const GUARD_BAILOUT_STATEFUL = true;
+    const GUARD_BAILOUT_SHADOWED = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_ssr_comment_boundary_mismatch {
+    const GUARD_VERSION_SHAPE = true;
+    const GUARD_HOIST_NO_DYNAMIC = true;
+    const GUARD_HOIST_NO_REF = true;
+    const GUARD_HOIST_NO_MUTATION = true;
+    const GUARD_HOIST_PRESERVE_KEY = true;
+    const GUARD_SSR_COMMENT_BOUNDARIES = false;
+    const GUARD_SSR_HTML_RULES = true;
+    const GUARD_BAILOUT_SPREAD = true;
+    const GUARD_BAILOUT_STATEFUL = true;
+    const GUARD_BAILOUT_SHADOWED = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_ssr_html_rules_mismatch {
+    const GUARD_VERSION_SHAPE = true;
+    const GUARD_HOIST_NO_DYNAMIC = true;
+    const GUARD_HOIST_NO_REF = true;
+    const GUARD_HOIST_NO_MUTATION = true;
+    const GUARD_HOIST_PRESERVE_KEY = true;
+    const GUARD_SSR_COMMENT_BOUNDARIES = true;
+    const GUARD_SSR_HTML_RULES = false;
+    const GUARD_BAILOUT_SPREAD = true;
+    const GUARD_BAILOUT_STATEFUL = true;
+    const GUARD_BAILOUT_SHADOWED = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_compile_spread_props {
+    const GUARD_VERSION_SHAPE = true;
+    const GUARD_HOIST_NO_DYNAMIC = true;
+    const GUARD_HOIST_NO_REF = true;
+    const GUARD_HOIST_NO_MUTATION = true;
+    const GUARD_HOIST_PRESERVE_KEY = true;
+    const GUARD_SSR_COMMENT_BOUNDARIES = true;
+    const GUARD_SSR_HTML_RULES = true;
+    const GUARD_BAILOUT_SPREAD = false;
+    const GUARD_BAILOUT_STATEFUL = true;
+    const GUARD_BAILOUT_SHADOWED = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_inline_stateful_hooks_context_suspense {
+    const GUARD_VERSION_SHAPE = true;
+    const GUARD_HOIST_NO_DYNAMIC = true;
+    const GUARD_HOIST_NO_REF = true;
+    const GUARD_HOIST_NO_MUTATION = true;
+    const GUARD_HOIST_PRESERVE_KEY = true;
+    const GUARD_SSR_COMMENT_BOUNDARIES = true;
+    const GUARD_SSR_HTML_RULES = true;
+    const GUARD_BAILOUT_SPREAD = true;
+    const GUARD_BAILOUT_STATEFUL = false;
+    const GUARD_BAILOUT_SHADOWED = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}
+
+model buggy_miscompile_shadowed_binding {
+    const GUARD_VERSION_SHAPE = true;
+    const GUARD_HOIST_NO_DYNAMIC = true;
+    const GUARD_HOIST_NO_REF = true;
+    const GUARD_HOIST_NO_MUTATION = true;
+    const GUARD_HOIST_PRESERVE_KEY = true;
+    const GUARD_SSR_COMMENT_BOUNDARIES = true;
+    const GUARD_SSR_HTML_RULES = true;
+    const GUARD_BAILOUT_SPREAD = true;
+    const GUARD_BAILOUT_STATEFUL = true;
+    const GUARD_BAILOUT_SHADOWED = false;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant;
+}

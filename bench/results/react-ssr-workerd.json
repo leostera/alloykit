@@ -1,0 +1,98 @@
+{
+  "benchmark": "React 19 SSR (`renderToString` & `renderToStaticMarkup`): native vs alloyc",
+  "runtime": "Cloudflare workerd (V8)",
+  "timestamp": "2026-12-12T21:33:40.181Z",
+  "environment": {
+    "platform": "darwin-arm64",
+    "cpu": "Apple M4 Pro",
+    "reactVersion": "19.3.1",
+    "reactDomVersion": "19.3.1",
+    "isolateReplicas": 16
+  },
+  "zeroEval": true,
+  "reactDomServerStripped": false,
+  "parity": {
+    "staticString": {
+      "exactMatch": true,
+      "htmlBytes": 934
+    },
+    "staticMarkup": {
+      "exactMatch": true,
+      "htmlBytes": 934
+    },
+    "catalogString": {
+      "exactMatch": true,
+      "htmlBytes": 9030
+    },
+    "catalogMarkup": {
+      "exactMatch": true,
+      "htmlBytes": 8606
+    },
+    "mixedString": {
+      "exactMatch": true,
+      "htmlBytes": 546
+    },
+    "mixedMarkup": {
+      "exactMatch": true,
+      "htmlBytes": 506
+    }
+  },
+  "bundle": {
+    "nativeMinKb": 222.5,
+    "compiledMinKb": 220.51,
+    "nativeGzKb": 68.68,
+    "compiledGzKb": 67.52,
+    "gzReductionPct": 1.7
+  },
+  "workloads": {
+    "staticString": {
+      "nativeUs": 27.5,
+      "compiledUs": 23.5,
+      "speedupX": 1.17,
+      "nativeRendersPerSec": 36364,
+      "compiledRendersPerSec": 42553
+    },
+    "staticMarkup": {
+      "nativeUs": 29,
+      "compiledUs": 26.5,
+      "speedupX": 1.09,
+      "nativeRendersPerSec": 34483,
+      "compiledRendersPerSec": 37736
+    },
+    "catalogString": {
+      "nativeUs": 281.67,
+      "compiledUs": 271.67,
+      "speedupX": 1.04,
+      "nativeRendersPerSec": 3550,
+      "compiledRendersPerSec": 3681
+    },
+    "catalogMarkup": {
+      "nativeUs": 216.67,
+      "compiledUs": 213.33,
+      "speedupX": 1.02,
+      "nativeRendersPerSec": 4615,
+      "compiledRendersPerSec": 4688
+    },
+    "mixedString": {
+      "nativeUs": 10,
+      "compiledUs": 12,
+      "speedupX": 0.83,
+      "nativeRendersPerSec": 100000,
+      "compiledRendersPerSec": 83333
+    },
+    "mixedMarkup": {
+      "nativeUs": 15,
+      "compiledUs": 11,
+      "speedupX": 1.36,
+      "nativeRendersPerSec": 66667,
+      "compiledRendersPerSec": 90909
+    }
+  },
+  "isolateFootprint": {
+    "emptyRssKb": 53392,
+    "nativeRssDeltaPerIsoKb": 2788,
+    "compiledRssDeltaPerIsoKb": 2809,
+    "nativeBootMs": 5.19,
+    "compiledBootMs": 4.31
+  }
+}
