@@ -1,6 +1,7 @@
 use crate::diagnostics_fmt::{build_file_report, DirectoryReport, FileReport, SavingsSummary};
 use alloyc_adapter::BundleAdapter;
 use alloyc_adapter_drizzle::DrizzleAdapter;
+use alloyc_adapter_effect::EffectAdapter;
 use alloyc_adapter_hono::HonoAdapter;
 use alloyc_adapter_schema::SchemaAdapter;
 use alloyc_adapter_trpc::TrpcAdapter;
@@ -207,7 +208,8 @@ fn compile_one_chunk(
     let trpc = TrpcAdapter;
     let drizzle = DrizzleAdapter;
     let xstate = XStateAdapter;
-    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &trpc, &drizzle, &xstate];
+    let effect = EffectAdapter;
+    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &trpc, &drizzle, &xstate, &effect];
     let file_str = rel_path.to_string_lossy();
     let res = compile_bundle(
         &input_code,

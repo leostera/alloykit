@@ -1,0 +1,434 @@
+//! Comprehensive unit and integration tests for `alloyc-adapter-effect`.
+
+use alloyc_adapter::{AdapterContext, BundleAdapter, DiagnosticKind};
+use alloyc_adapter_effect::analyze::EffectBundleMap;
+use alloyc_adapter_effect::cps::try_emit_cps_gen_body;
+use alloyc_adapter_effect::ir::{EffectCaps, LayerIr};
+use alloyc_adapter_effect::EffectAdapter;
+use alloyc_air::target::CLOUDFLARE_WORKERD_V8;
+use alloyc_mir::apply_text_edits;
+use alloyc_opt::{compile_bundle, CompileOptions};
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{Expression, Statement};
+use oxc_parser::Parser;
+use oxc_span::SourceType;
+
+fn run_effect_adapter(source: &str) -> (EffectBundleMap, alloyc_adapter::AdapterResult, String) {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "parse errors: {:?}",
+        parsed.diagnostics
+    );
+    let bmap = EffectBundleMap::detect(&parsed.program, source, None);
+    let ctx = AdapterContext {
+        source,
+        program: &parsed.program,
+        target: &CLOUDFLARE_WORKERD_V8,
+        provenance: None,
+    };
+    let res = EffectAdapter.transform(&ctx);
+    let out = apply_text_edits(source, &res.edits);
+    (bmap, res, out)
+}
+
+fn compile_with_opt(source: &str) -> alloyc_opt::CompileResult {
+    let adapter = EffectAdapter;
+    let adapters: Vec<&dyn BundleAdapter> = vec![&adapter];
+    let opts = CompileOptions {
+        file_path: "test.mjs",
+        source_map_json: None,
+        target: CLOUDFLARE_WORKERD_V8,
+        enable_adapters: true,
+        enable_const_fold: true,
+        minify: true,
+        compute_gzip_stats: false,
+    };
+    compile_bundle(source, &adapters, &opts).expect("compile_bundle should succeed")
+}
+
+#[test]
+fn ir_effect_caps_lattice_operations() {
+    let mut a = EffectCaps::pure();
+    assert!(!a.is_async && !a.can_fail && !a.can_die && !a.needs_scope && a.services.is_empty());
+
+    a.can_fail = true;
+    a.services.insert("Db".to_string());
+
+    let mut b = EffectCaps::pure();
+    b.is_async = true;
+    b.can_die = true;
+    b.needs_scope = true;
+    b.services.insert("Auth".to_string());
+
+    let merged = a.merge(&b);
+    assert!(merged.is_async);
+    assert!(merged.can_fail);
+    assert!(merged.can_die);
+    assert!(merged.needs_scope);
+    assert!(merged.services.contains("Db"));
+    assert!(merged.services.contains("Auth"));
+
+    let cleared = merged.without_services(&["Db".to_string()].into_iter().collect());
+    assert!(cleared.is_async);
+    assert!(cleared.can_fail);
+    assert!(cleared.can_die);
+    assert!(cleared.needs_scope);
+    assert!(!cleared.services.contains("Db"));
+    assert!(cleared.services.contains("Auth"));
+
+    let empty_layer = LayerIr::Empty {
+        id: "empty".to_string(),
+        caps: EffectCaps::pure(),
+    };
+    assert!(empty_layer.provided_tags().is_empty());
+    assert!(!empty_layer.caps().is_async);
+}
+
+#[test]
+fn esm_effect_succeed_fail_try_promise_all_pipe() {
+    let src = r#"
+import { Effect } from "effect";
+
+export const runSyncVal = () => Effect.runSync(Effect.succeed(42));
+
+export const runPiped = (x) =>
+  Effect.runSync(
+    Effect.succeed(x).pipe(
+      Effect.map((n) => n + 1),
+      Effect.flatMap((n) => (n > 0 ? Effect.succeed(n * 2) : Effect.fail("nonpos"))),
+      Effect.catch((e) => Effect.succeed("err:" + e)),
+    ),
+  );
+
+export const runAsyncTryPromise = (url) =>
+  Effect.runPromise(
+    Effect.tryPromise({
+      try: () => fetch(url),
+      catch: (err) => ({ _tag: "NetErr", err }),
+    }),
+  );
+
+export const runAll = () =>
+  Effect.runSync(Effect.all([Effect.succeed(1), Effect.succeed(2), Effect.succeed(3)]));
+"#;
+    let (bmap, res, out) = run_effect_adapter(src);
+    assert!(bmap.has_effect);
+    assert_eq!(res.compiled_sites, 4, "diagnostics: {:?}", res.diagnostics);
+    assert!(res.erased_packages.contains("effect"));
+    assert!(!out.contains("Effect.runSync"), "out = {out}");
+    assert!(!out.contains("Effect.runPromise"), "out = {out}");
+    assert!(!out.contains("from \"effect\""), "import should be erased: {out}");
+    assert!(!out.contains("eval(") && !out.contains("new Function"));
+}
+
+#[test]
+fn esm_schema_v4_struct_union_checks_and_standard_schema() {
+    let src = r#"
+import { Effect, Schema } from "effect";
+
+const UserSchema = Schema.Struct({
+  id: Schema.String.check(Schema.isMinLength(1)),
+  age: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  role: Schema.Union([Schema.Literal("admin"), Schema.Literal("guest")]),
+  tags: Schema.Array(Schema.String),
+  nick: Schema.optional(Schema.String),
+});
+
+export const decodeSync = (raw) => Schema.decodeUnknownSync(UserSchema)(raw);
+export const isUser = (raw) => Schema.is(UserSchema)(raw);
+export const stdV1 = Schema.toStandardSchemaV1(UserSchema);
+export const decodeEff = (raw) => Effect.runSyncExit(Schema.decodeUnknownEffect(UserSchema)(raw));
+"#;
+    let (_bmap, res, out) = run_effect_adapter(src);
+    assert_eq!(res.compiled_sites, 4, "diagnostics: {:?}", res.diagnostics);
+    assert!(res.erased_packages.contains("effect"));
+    assert!(!out.contains("Schema.Struct"), "schema should be pruned: {out}");
+    assert!(!out.contains("Schema.decodeUnknownSync"));
+    assert!(!out.contains("Schema.toStandardSchemaV1"));
+    assert!(!out.contains("new Function") && !out.contains("eval("));
+    assert!(out.contains("Number.isSafeInteger"), "Int check should emit isSafeInteger: {out}");
+    assert!(out.contains("~standard"), "Standard Schema v1 helper should be emitted: {out}");
+}
+
+#[test]
+fn esm_match_and_scoped_and_exit_helpers() {
+    let src = r#"
+import { Effect, Exit, Match } from "effect";
+
+export function classify(x) {
+  return Match.value(x).pipe(
+    Match.tag("A", (a) => a.n + 1),
+    Match.tag("B", (b) => b.s.length),
+    Match.orElse(() => 0),
+  );
+}
+
+export function withScope() {
+  const log = [];
+  const exit = Effect.runSyncExit(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const res = yield* Effect.acquireRelease(
+          Effect.sync(() => { log.push("acq"); return 7; }),
+          () => Effect.sync(() => { log.push("rel"); }),
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(() => { log.push("fin"); }));
+        return res;
+      }),
+    ),
+  );
+  return { ok: Exit.isSuccess(exit), fail: Exit.isFailure(exit), log };
+}
+"#;
+    let (_bmap, res, out) = run_effect_adapter(src);
+    assert_eq!(res.compiled_sites, 4, "diagnostics: {:?}", res.diagnostics);
+    assert!(res.erased_packages.contains("effect"));
+    assert!(out.contains("switch ("), "Match should compile to switch: {out}");
+    assert!(!out.contains("Match.value"));
+    assert!(!out.contains("Exit.isSuccess"));
+    assert!(!out.contains("Exit.isFailure"));
+    assert!(!out.contains("Effect.scoped"));
+}
+
+#[test]
+fn cps_tier2_generator_erasure_and_sound_bailout() {
+    let parse_gen_stmts = |code: &str, ns: &str| -> Option<String> {
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, code, SourceType::mjs()).parse();
+        assert!(parsed.diagnostics.is_empty());
+        let Statement::ExpressionStatement(es) = &parsed.program.body[0] else {
+            panic!("expected expression statement");
+        };
+        let Expression::FunctionExpression(f) =
+            alloyc_adapter_effect::analyze::unwrap_parens(&es.expression)
+        else {
+            panic!("expected function* expression");
+        };
+        try_emit_cps_gen_body(&f.body.as_ref().unwrap().statements, code, ns)
+    };
+
+    // Linear yield* chain -> Effect.flatMap + tail Effect.map (zero generator allocation!)
+    let linear = "(function* () { const a = yield* getA(); const b = yield* getB(a); return a + b; });";
+    let cps = parse_gen_stmts(linear, "Ef").expect("linear gen must CPS-erase");
+    assert!(cps.contains("Ef.flatMap"), "cps = {cps}");
+    assert!(cps.contains("Ef.map"), "cps = {cps}");
+    assert!(!cps.contains("function*"), "generator must be erased: {cps}");
+
+    // Branching with early return + continuation
+    let branch = "(function* () { const x = yield* load(); if (x < 0) { return yield* Ef.fail('neg'); } const y = yield* step(x); return y; });";
+    let cps_b = parse_gen_stmts(branch, "Ef").expect("branching gen must CPS-erase");
+    assert!(cps_b.contains("Ef.flatMap"), "cps_b = {cps_b}");
+    assert!(!cps_b.contains("function*"), "cps_b = {cps_b}");
+
+    // D7-9 soundness: try/finally containing yield* MUST bail out (return None)
+    let try_fin = "(function* () { try { yield* Ef.fail('boom'); } finally { cleanup(); } });";
+    assert!(
+        parse_gen_stmts(try_fin, "Ef").is_none(),
+        "try/finally with yield* must bail out soundly"
+    );
+
+    // Loop containing yield* MUST bail out (return None)
+    let loop_yield = "(function* () { for (let i = 0; i < 3; i++) { yield* work(i); } });";
+    assert!(
+        parse_gen_stmts(loop_yield, "Ef").is_none(),
+        "loop with yield* must bail out soundly"
+    );
+}
+
+#[test]
+fn hybrid_fallback_emits_diagnostics_and_preserves_runtime() {
+    let src = r#"
+import { Effect } from "effect";
+
+export const hot = (x) => Effect.runSync(Effect.succeed(x + 1));
+export const fiberOp = () => Effect.runPromise(Effect.fork(Effect.succeed(1)));
+"#;
+    let (_bmap, res, out) = run_effect_adapter(src);
+    assert_eq!(res.compiled_sites, 1, "hot path compiles while fork falls back");
+    assert!(
+        res.erased_packages.is_empty(),
+        "effect runtime MUST NOT be erased when a fallback exists"
+    );
+    assert!(
+        out.contains("from \"effect\""),
+        "ESM import must stay intact for hybrid fallback"
+    );
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::Fallback && d.code == "effect.runner.fallback"),
+        "must emit structured fallback diagnostic: {:?}",
+        res.diagnostics
+    );
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::Warning && d.code == "effect.hybrid.partial"),
+        "must emit hybrid partial warning diagnostic: {:?}",
+        res.diagnostics
+    );
+}
+
+#[test]
+fn bundled_esbuild_worker_app_erases_effect_end_to_end() {
+    let src = r#"
+var __export = (target, all) => { for (var name in all) Object.defineProperty(target, name, { get: all[name], enumerable: true }); };
+var FiberTag = "~effect/Fiber/currentFiber";
+var Context_exports = {};
+__export(Context_exports, { Service: () => Service, ServiceTypeId: () => ServiceTypeId, Reference: () => Reference });
+var Data_exports = {};
+__export(Data_exports, { TaggedError: () => TaggedError, Class: () => Class });
+var Effect_exports = {};
+__export(Effect_exports, { gen: () => gen, runSync: () => runSync, runPromise: () => runPromise, succeed: () => succeed, fail: () => fail, flatMap: () => flatMap, promise: () => promise, catchTags: () => catchTags, catch: () => catch_, provide: () => provide, fn: () => fn });
+var Layer_exports = {};
+__export(Layer_exports, { succeed: () => l_succeed, effect: () => l_effect, merge: () => l_merge, provide: () => l_provide, empty: () => l_empty });
+var Schema_exports = {};
+__export(Schema_exports, { Struct: () => Struct, String: () => SString, Int: () => SInt, Literal: () => Literal, Union: () => Union, Class: () => SClass, TaggedError: () => STaggedErr, isMinLength: () => isMinLength, isGreaterThanOrEqualTo: () => isGte, decodeUnknownEffect: () => decodeUnknownEffect });
+var ManagedRuntime_exports = {};
+__export(ManagedRuntime_exports, { isManagedRuntime: () => isMrt, make: () => makeMrt });
+
+var NotFound = class extends Data_exports.TaggedError("NotFound") {};
+var Forbidden = class extends Data_exports.TaggedError("Forbidden") {};
+var RequestSchema = Schema_exports.Union([
+  Schema_exports.Struct({
+    action: Schema_exports.Literal("get_user"),
+    id: Schema_exports.String.check(Schema_exports.isMinLength(1)),
+    role: Schema_exports.Union([Schema_exports.Literal("admin"), Schema_exports.Literal("guest")])
+  }),
+  Schema_exports.Struct({
+    action: Schema_exports.Literal("ping"),
+    seq: Schema_exports.Int.check(Schema_exports.isGreaterThanOrEqualTo(0))
+  })
+]);
+var Config = class extends Context_exports.Service()("Config") {};
+var Users = class extends Context_exports.Service()("Users") {};
+var Auth = class extends Context_exports.Service()("Auth") {};
+var ConfigLive = Layer_exports.succeed(Config, { tenant: "cf" });
+var UsersLive = Layer_exports.effect(
+  Users,
+  Effect_exports.gen(function* () {
+    const cfg = yield* Config;
+    return {
+      find: (id2) => id2 === "u1" ? Effect_exports.succeed({ id: id2, name: cfg.tenant + ":alice" }) : Effect_exports.fail(new NotFound({ id: id2 })),
+      findAsync: (id2) => id2 === "u1" ? Effect_exports.promise(() => Promise.resolve({ id: id2, name: cfg.tenant + ":alice" })) : Effect_exports.fail(new NotFound({ id: id2 }))
+    };
+  })
+).pipe(Layer_exports.provide(ConfigLive));
+var AuthLive = Layer_exports.effect(
+  Auth,
+  Effect_exports.gen(function* () {
+    yield* Config;
+    return {
+      requireAdmin: (role) => role === "admin" ? Effect_exports.succeed(void 0) : Effect_exports.fail(new Forbidden({ role }))
+    };
+  })
+).pipe(Layer_exports.provide(ConfigLive));
+var AppLive = Layer_exports.merge(UsersLive, AuthLive);
+var AppRuntime = ManagedRuntime_exports.make(AppLive);
+var processSync = Effect_exports.fn("processSync")(function* (raw) {
+  const req = yield* Schema_exports.decodeUnknownEffect(RequestSchema)(raw);
+  if (req.action === "ping") {
+    return { status: 200, body: "pong:" + req.seq };
+  }
+  const auth = yield* Auth;
+  const users = yield* Users;
+  yield* auth.requireAdmin(req.role);
+  const user = yield* users.find(req.id);
+  return { status: 200, body: user.name };
+});
+export function handleSync(raw) {
+  return Effect_exports.runSync(
+    processSync(raw).pipe(
+      Effect_exports.catchTags({
+        NotFound: (e) => Effect_exports.succeed({ status: 404, body: "not_found:" + e.id }),
+        Forbidden: (e) => Effect_exports.succeed({ status: 403, body: "forbidden:" + e.role })
+      }),
+      Effect_exports.catch(() => Effect_exports.succeed({ status: 400, body: "bad_request" })),
+      Effect_exports.provide(AppLive)
+    )
+  );
+}
+export function handleManaged(raw) {
+  return AppRuntime.runSync(
+    processSync(raw).pipe(
+      Effect_exports.catchTags({
+        NotFound: (e) => Effect_exports.succeed({ status: 404, body: "not_found:" + e.id }),
+        Forbidden: (e) => Effect_exports.succeed({ status: 403, body: "forbidden:" + e.role })
+      }),
+      Effect_exports.catch(() => Effect_exports.succeed({ status: 400, body: "bad_request" }))
+    )
+  );
+}
+"#;
+    let compiled = compile_with_opt(src);
+    assert_eq!(compiled.stats.adapter_sites, 4);
+    assert_eq!(compiled.stats.erased_packages, vec!["effect".to_string()]);
+    assert!(!compiled.code.contains("effect/Fiber"), "code = {}", compiled.code);
+    assert!(!compiled.code.contains("Effect_exports"), "code = {}", compiled.code);
+    assert!(!compiled.code.contains("Schema_exports"), "code = {}", compiled.code);
+    assert!(!compiled.code.contains("Layer_exports"), "code = {}", compiled.code);
+    assert!(!compiled.code.contains("new Function") && !compiled.code.contains("eval("));
+}
+
+#[test]
+fn minified_gen_sequence_and_ternary_return_compiles() {
+    let src = r#"
+var Yp = (t, a) => { for (var n in a) Object.defineProperty(t, n, { get: a[n], enumerable: true }); };
+var ve = {};
+Yp(ve, { gen: () => g, runSync: () => rs, succeed: () => s, fail: () => f, die: () => d, flatMap: () => fm, ensuring: () => ens, sync: () => sy, catch: () => ca });
+function XI(e){let t=[],r=ve.gen(function*(){return t.push("start"),e<0?yield*ve.fail("neg"):e===0?yield*ve.die("zero"):e*2}).pipe(ve.ensuring(ve.sync(()=>{t.push("cleanup")})),ve.catch(n=>ve.succeed("caught:"+n)));return{res:ve.runSync(r),log:t}}export{XI as run};
+"#;
+    let compiled = compile_with_opt(src);
+    assert_eq!(compiled.stats.adapter_sites, 1);
+    assert_eq!(compiled.stats.erased_packages, vec!["effect".to_string()]);
+    assert!(!compiled.code.contains("function*"), "generator must be erased: {}", compiled.code);
+}
+
+#[test]
+fn audit_a9_1_sibling_functions_local_effect_bindings_do_not_collide() {
+    let src = r#"
+import { Effect } from "effect";
+export function f1() {
+  const prog = Effect.succeed(1);
+  return Effect.runSync(prog);
+}
+export function f2() {
+  const prog = Effect.succeed(2);
+  return Effect.runSync(prog);
+}
+"#;
+    let (_bmap, res, out) = run_effect_adapter(src);
+    assert_eq!(res.compiled_sites, 2, "diagnostics: {:?}", res.diagnostics);
+    assert!(res.erased_packages.contains("effect"));
+    assert!(!out.contains("Effect.runSync"), "out = {out}");
+}
+
+#[test]
+fn audit_d7_9_try_finally_with_fallible_yield_falls_back_soundly() {
+    let src = r#"
+import { Effect, Exit } from "effect";
+export function d7_9() {
+  const log = [];
+  const exit = Effect.runSyncExit(Effect.gen(function* () {
+    try {
+      log.push("try");
+      yield* Effect.fail("boom");
+    } finally {
+      log.push("finally");
+    }
+  }));
+  return { ok: Exit.isSuccess(exit), log };
+}
+"#;
+    let (_bmap, res, _out) = run_effect_adapter(src);
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::Fallback && d.code == "effect.runner.fallback"),
+        "try/finally with fallible yield* MUST fall back: {:?}",
+        res.diagnostics
+    );
+    assert!(res.erased_packages.is_empty());
+}
