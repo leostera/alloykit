@@ -1,8 +1,36 @@
 use crate::ScopeStack;
 use oxc_ast::ast::{
-    BindingPattern, Expression, ObjectPropertyKind, PropertyKey, Statement, UnaryOperator,
+    BindingPattern, Expression, ObjectPropertyKind, Program, PropertyKey, Statement, UnaryOperator,
 };
 use rustc_hash::FxHashSet;
+
+/// Compute the safe byte offset for inserting module-scoped hoisted declarations:
+/// immediately after all directive prologues (`"use strict"`, `"use client"`, etc.)
+/// and all static top-level `import` declarations.
+pub fn compute_hoist_insert_pos(program: &Program<'_>) -> usize {
+    let mut pos = 0usize;
+    for dir in &program.directives {
+        pos = pos.max(dir.span.end as usize);
+    }
+    let mut in_prologue = true;
+    for stmt in &program.body {
+        match stmt {
+            Statement::ImportDeclaration(imp) => {
+                pos = pos.max(imp.span.end as usize);
+            }
+            Statement::ExpressionStatement(es)
+                if in_prologue
+                    && matches!(unwrap_parens(&es.expression), Expression::StringLiteral(_)) =>
+            {
+                pos = pos.max(es.span.end as usize);
+            }
+            _ => {
+                in_prologue = false;
+            }
+        }
+    }
+    pos
+}
 
 /// Strip any number of enclosing parenthesized expressions.
 #[inline]

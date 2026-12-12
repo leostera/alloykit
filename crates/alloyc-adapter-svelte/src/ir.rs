@@ -1,29 +1,8 @@
 //! Pure intermediate representation and exact Svelte 5 compile-time evaluators
 //! for `alloyc-adapter-svelte`. Zero Oxc or bundler dependencies.
 
-use serde::{Deserialize, Serialize};
+pub use alloyc_mir::ByteSpan;
 use thiserror::Error;
-
-/// Source byte span `(start, end)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ByteSpan {
-    pub start: usize,
-    pub end: usize,
-}
-
-impl ByteSpan {
-    pub const fn new(start: usize, end: usize) -> Self {
-        Self { start, end }
-    }
-
-    pub const fn as_tuple(self) -> (usize, usize) {
-        (self.start, self.end)
-    }
-
-    pub const fn contains(self, other: Self) -> bool {
-        self.start <= other.start && other.end <= self.end
-    }
-}
 
 /// Structured fallback reasons emitted when a Svelte 5 construct cannot be statically lowered.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

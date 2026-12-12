@@ -1,26 +1,10 @@
 //! Pure intermediate representation for `alloyc-adapter-trpc`.
 //! Zero dependency on Oxc, `@trpc/server`, or any bundler.
 
+pub use alloyc_mir::ByteSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-
-/// Source byte span `(start, end)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ByteSpan {
-    pub start: usize,
-    pub end: usize,
-}
-
-impl ByteSpan {
-    pub fn new(start: usize, end: usize) -> Self {
-        Self { start, end }
-    }
-
-    pub fn as_tuple(self) -> (usize, usize) {
-        (self.start, self.end)
-    }
-}
 
 /// Structured unsupported-construct error emitted during static tRPC analysis.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

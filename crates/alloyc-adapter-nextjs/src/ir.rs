@@ -22,29 +22,7 @@ pub enum NextjsError {
     UnsupportedRedirectStatus { status: u16 },
 }
 
-/// Half-open byte span `[start, end)` in the input bundle source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
-pub struct ByteSpan {
-    pub start: usize,
-    pub end: usize,
-}
-
-impl ByteSpan {
-    #[inline]
-    pub const fn new(start: usize, end: usize) -> Self {
-        Self { start, end }
-    }
-
-    #[inline]
-    pub const fn as_tuple(self) -> (usize, usize) {
-        (self.start, self.end)
-    }
-
-    #[inline]
-    pub const fn contains(self, inner: Self) -> bool {
-        inner.start >= self.start && inner.end <= self.end
-    }
-}
+pub use alloyc_mir::ByteSpan;
 
 /// Collision-free runtime helper identifiers generated from `pick_safe_prefix`.
 #[derive(Debug, Clone, PartialEq, Eq)]

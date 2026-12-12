@@ -12,8 +12,6 @@ use crate::codegen::{emit_vue_runtime, VueRuntimeRefs};
 use crate::ir::js_string_literal;
 use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter, Diagnostic};
 use alloyc_mir::{pick_safe_prefix, TextEdit};
-use oxc_ast::ast::Statement;
-use oxc_span::GetSpan;
 use rustc_hash::FxHashSet;
 
 /// Top-level init markers safe to drop when `@vue/server-renderer` is 100% erased.
@@ -85,13 +83,7 @@ const VUE_CORE_ERASURE_DECL_MARKERS: &[&str] = &[
 pub struct VueAdapter;
 
 fn find_after_imports_offset(ctx: &AdapterContext<'_>) -> usize {
-    let mut offset = 0usize;
-    for stmt in &ctx.program.body {
-        if matches!(stmt, Statement::ImportDeclaration(_)) {
-            offset = stmt.span().end as usize;
-        }
-    }
-    offset
+    alloyc_mir::compute_hoist_insert_pos(ctx.program)
 }
 
 impl BundleAdapter for VueAdapter {

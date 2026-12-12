@@ -1,30 +1,9 @@
 //! Pure intermediate representation for `alloyc-adapter-angular`.
 //! Zero dependency on Oxc, `@angular/core`, or any bundler.
 
+pub use alloyc_mir::ByteSpan;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-
-/// Source byte span `(start, end)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct ByteSpan {
-    pub start: usize,
-    pub end: usize,
-}
-
-impl ByteSpan {
-    pub fn new(start: usize, end: usize) -> Self {
-        Self { start, end }
-    }
-
-    pub fn as_tuple(self) -> (usize, usize) {
-        (self.start, self.end)
-    }
-
-    /// Returns `true` if `other` is strictly or non-strictly contained inside `self`.
-    pub fn contains(self, other: ByteSpan) -> bool {
-        self.start <= other.start && other.end <= self.end
-    }
-}
 
 /// Typed reason why a candidate `providedIn: "root"` service cannot use the static DI fast path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]

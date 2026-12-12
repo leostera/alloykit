@@ -1431,23 +1431,7 @@ fn is_fn_decl_or_fn_var(stmt: &Statement<'_>) -> bool {
     }
 }
 
-fn compute_hoist_insert_pos(program: &Program<'_>) -> usize {
-    let mut pos = 0usize;
-    for stmt in &program.body {
-        match stmt {
-            Statement::ImportDeclaration(imp) => {
-                pos = imp.span.end as usize;
-            }
-            Statement::ExpressionStatement(es)
-                if matches!(unwrap_parens(&es.expression), Expression::StringLiteral(_)) =>
-            {
-                pos = es.span.end as usize;
-            }
-            _ => break,
-        }
-    }
-    pos
-}
+use alloyc_mir::compute_hoist_insert_pos;
 
 impl BundleAdapter for SchemaAdapter {
     fn name(&self) -> &'static str {

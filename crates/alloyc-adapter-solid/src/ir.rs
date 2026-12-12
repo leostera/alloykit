@@ -3,27 +3,9 @@
 //! Contains zero Oxc AST references so all folding, HTML escaping, prop merging/splitting,
 //! and SSR chunk fusion logic can be unit-tested independently.
 
+pub use alloyc_mir::ByteSpan;
 use rustc_hash::FxHashSet;
 use thiserror::Error;
-
-/// Exact byte span `[start, end)` in the JS source string.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ByteSpan {
-    pub start: usize,
-    pub end: usize,
-}
-
-impl ByteSpan {
-    #[inline]
-    pub const fn new(start: usize, end: usize) -> Self {
-        Self { start, end }
-    }
-
-    #[inline]
-    pub const fn as_tuple(self) -> (usize, usize) {
-        (self.start, self.end)
-    }
-}
 
 /// Typed errors returned during SolidJS IR evaluation / validation.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]

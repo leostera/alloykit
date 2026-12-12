@@ -52,11 +52,7 @@ const SOLID_ERASURE_DECL_MARKERS: &[&str] = &[
     "classList.toggle",
 ];
 
-fn overlaps_any(spans: &[ByteSpan], span: ByteSpan) -> bool {
-    spans
-        .iter()
-        .any(|s| span.start < s.end && s.start < span.end)
-}
+use alloyc_mir::overlaps_any_span as overlaps_any;
 
 impl BundleAdapter for SolidAdapter {
     fn name(&self) -> &'static str {

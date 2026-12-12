@@ -7,32 +7,8 @@ use crate::ir::{
     SvelteOptPlan, SveltePrim, TemplateDedupGroup, format_js_number,
 };
 use alloyc_adapter::Diagnostic;
+pub use alloyc_mir::emit_js_string;
 use alloyc_mir::TextEdit;
-
-/// Emit a safely quoted JavaScript double-quoted string literal (escaping `\u2028`/`\u2029` too).
-pub fn emit_js_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x08' => out.push_str("\\b"),
-            '\x0C' => out.push_str("\\f"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
 
 /// Escape text for safe embedding inside a JS template literal quasi (`` `...` ``).
 pub fn escape_template_quasi(s: &str) -> String {

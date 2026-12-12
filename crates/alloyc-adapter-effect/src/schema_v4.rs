@@ -1296,16 +1296,7 @@ fn format_js_number(n: f64) -> String {
     }
 }
 
-fn is_valid_js_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
-        return false;
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-}
+use alloyc_mir::is_valid_js_ident;
 
 fn format_obj_literal_key(name: &str, key_lit: &str) -> String {
     if name == "__proto__" {

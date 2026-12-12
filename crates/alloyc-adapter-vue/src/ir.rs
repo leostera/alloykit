@@ -5,26 +5,9 @@
 //! `normalizeClass`, `normalizeStyle`, and `ssrRenderAttrs` logic here matches
 //! `@vue/shared` and `@vue/server-renderer` semantics verbatim.
 
+pub use alloyc_mir::ByteSpan;
+use alloyc_mir::{emit_js_string, emit_prop_key, escape_html_with_apos};
 use thiserror::Error;
-
-/// Byte span `(start, end)` in UTF-8 JS source text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ByteSpan {
-    pub start: usize,
-    pub end: usize,
-}
-
-impl ByteSpan {
-    #[inline]
-    pub const fn new(start: usize, end: usize) -> Self {
-        Self { start, end }
-    }
-
-    #[inline]
-    pub const fn as_tuple(self) -> (usize, usize) {
-        (self.start, self.end)
-    }
-}
 
 /// Typed fallback error describing why a Vue 3 construct conservatively falls back
 /// to the runtime implementation.
@@ -217,26 +200,9 @@ impl VueSymbolKind {
 }
 
 /// Exact `@vue/shared` `escapeHtml` implementation (`"`, `&`, `'`, `<`, `>`).
+#[inline]
 pub fn escape_html(input: &str) -> String {
-    let bytes = input.as_bytes();
-    if !bytes
-        .iter()
-        .any(|&b| matches!(b, b'"' | b'&' | b'\'' | b'<' | b'>'))
-    {
-        return input.to_string();
-    }
-    let mut out = String::with_capacity(input.len() + 16);
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("&quot;"),
-            '&' => out.push_str("&amp;"),
-            '\'' => out.push_str("&#39;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
-    out
+    escape_html_with_apos(input, "&#39;")
 }
 
 /// Exact `@vue/shared` `hyphenate` (`str.replace(/\B([A-Z])/g, '-$1').toLowerCase()`).
@@ -269,50 +235,16 @@ pub fn js_number_to_string(n: f64) -> String {
     format!("{n}")
 }
 
-/// Emit a safely escaped double-quoted JS string literal (also escaping `</script` and U+2028/U+2029).
+/// Emit a safely escaped double-quoted JS string literal (escaping U+2028/U+2029 and controls).
+#[inline]
 pub fn js_string_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000C}' => out.push_str("\\f"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    emit_js_string(s)
 }
 
 /// Format an object property key for JS emission (unquoted identifier when valid, quoted otherwise).
+#[inline]
 pub fn js_object_key(key: &str) -> String {
-    if is_simple_js_ident(key) {
-        key.to_string()
-    } else {
-        js_string_literal(key)
-    }
-}
-
-fn is_simple_js_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
-        return false;
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    emit_prop_key(key)
 }
 
 /// Exact `@vue/shared` `parseStringStyle`:

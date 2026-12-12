@@ -1,3 +1,67 @@
+use oxc_span::Span;
+use serde::{Deserialize, Serialize};
+
+/// Half-open byte span `[start, end)` in UTF-8 JS source text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ByteSpan {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl ByteSpan {
+    #[inline]
+    pub const fn new(start: usize, end: usize) -> Self {
+        Self { start, end }
+    }
+
+    #[inline]
+    pub const fn from_oxc(span: Span) -> Self {
+        Self {
+            start: span.start as usize,
+            end: span.end as usize,
+        }
+    }
+
+    #[inline]
+    pub const fn as_tuple(self) -> (usize, usize) {
+        (self.start, self.end)
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.start >= self.end
+    }
+
+    #[inline]
+    pub const fn len(self) -> usize {
+        self.end.saturating_sub(self.start)
+    }
+
+    /// Returns `true` when `other` is contained inside `self` (`self.start <= other.start && other.end <= self.end`).
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        self.start <= other.start && other.end <= self.end
+    }
+
+    /// Returns `true` when half-open spans `[self.start, self.end)` and `[other.start, other.end)` overlap.
+    #[inline]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+
+    /// Slice `source` at this span, clamping defensively to bounds.
+    #[inline]
+    pub fn slice<'a>(self, source: &'a str) -> &'a str {
+        source.get(self.start..self.end).unwrap_or("")
+    }
+}
+
+/// Returns `true` if `span` overlaps any span in `spans`.
+#[inline]
+pub fn overlaps_any_span(spans: &[ByteSpan], span: ByteSpan) -> bool {
+    spans.iter().any(|s| s.overlaps(span))
+}
+
 /// Non-overlapping byte-offset edit into UTF-8 JS source text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextEdit {

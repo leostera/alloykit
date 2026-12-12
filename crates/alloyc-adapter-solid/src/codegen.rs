@@ -3,28 +3,12 @@
 //! Lowers analyzed SolidJS IR sites directly into native DOM / JS expressions with
 //! zero injected runtime helpers.
 
+use crate::ir::format_js_number;
 use crate::ir::{
     ClassListLowering, ComponentDevirtLowering, InsertLowering, MergePropsLowering, SolidOptKind,
     SplitPropsLowering, SsrLowering, StaticPropEntry, StaticValue, StyleLowering,
 };
-use crate::ir::format_js_number;
-
-/// Return true if `s` is a safe unquoted ECMAScript identifier for property keys.
-pub fn is_valid_js_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
-        return false;
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-}
-
-/// Format a JS string literal using valid JSON escaping.
-pub fn emit_js_string(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
-}
+pub use alloyc_mir::{emit_js_string, emit_prop_key, is_valid_js_ident};
 
 /// Format a static primitive value as a JS literal expression.
 pub fn emit_static_value(val: &StaticValue) -> String {
@@ -35,15 +19,6 @@ pub fn emit_static_value(val: &StaticValue) -> String {
         StaticValue::Bool(false) => "false".to_string(),
         StaticValue::Null => "null".to_string(),
         StaticValue::Undefined => "void 0".to_string(),
-    }
-}
-
-/// Format a property key (`foo` or `"foo-bar"`).
-pub fn emit_prop_key(key: &str) -> String {
-    if is_valid_js_ident(key) {
-        key.to_string()
-    } else {
-        emit_js_string(key)
     }
 }
 

@@ -88,14 +88,7 @@ function {mm}(d){{return{{__ak_fsm:1,...d}};}}",
     out
 }
 
-fn is_valid_js_ident(key: &str) -> bool {
-    let mut chars = key.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    let ok_start = first.is_ascii_alphabetic() || first == '_' || first == '$';
-    ok_start && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-}
+use alloyc_mir::is_valid_js_ident;
 
 fn safe_prop_key(key: &str) -> String {
     if is_valid_js_ident(key) {

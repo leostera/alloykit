@@ -1,30 +1,8 @@
 //! Pure React 18/19 IR types, typed errors, and HTML/CSS SSR parity tables.
 
+pub use alloyc_mir::ByteSpan;
+use alloyc_mir::{escape_html_with_apos, is_html_raw_text_element, is_html_void_element};
 use thiserror::Error;
-
-/// Byte span `(start, end)` in the input bundle source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ByteSpan {
-    pub start: usize,
-    pub end: usize,
-}
-
-impl ByteSpan {
-    #[inline]
-    pub const fn new(start: usize, end: usize) -> Self {
-        Self { start, end }
-    }
-
-    #[inline]
-    pub const fn as_tuple(self) -> (usize, usize) {
-        (self.start, self.end)
-    }
-
-    #[inline]
-    pub const fn contains(self, other: Self) -> bool {
-        other.start >= self.start && other.end <= self.end
-    }
-}
 
 /// Typed error enum for React analysis and lowering fallbacks.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -316,54 +294,21 @@ pub enum PropHtmlMapping {
 }
 
 /// Escape HTML text and attribute values with exact React 18/19 parity (`&`, `<`, `>`, `"`, `'`).
+#[inline]
 pub fn escape_html(input: &str) -> String {
-    if !input
-        .as_bytes()
-        .iter()
-        .any(|&b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
-    {
-        return input.to_string();
-    }
-    let mut out = String::with_capacity(input.len() + 8);
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            other => out.push(other),
-        }
-    }
-    out
+    escape_html_with_apos(input, "&#x27;")
 }
 
 /// True for HTML void elements (`<br/>`, `<img .../>`, `<input .../>`, etc.) matching React DOM.
+#[inline]
 pub fn is_void_element(tag: &str) -> bool {
-    matches!(
-        tag,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "keygen"
-            | "link"
-            | "menuitem"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
+    is_html_void_element(tag) || matches!(tag, "keygen" | "menuitem")
 }
 
 /// True for HTML raw text elements (`script`, `style`) whose text children are not HTML-escaped.
+#[inline]
 pub fn is_raw_text_element(tag: &str) -> bool {
-    matches!(tag, "script" | "style")
+    is_html_raw_text_element(tag)
 }
 
 /// True for React event handler prop names (`onClick`, `onMouseEnter`, `onKeyDown`, etc.).

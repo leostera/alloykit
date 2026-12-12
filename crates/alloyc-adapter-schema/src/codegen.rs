@@ -1,19 +1,9 @@
 use crate::ir::{MultipleOfMode, ObjectMode, SchemaIr, StringStep};
+use alloyc_mir::is_valid_js_ident;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
-}
-
-fn is_valid_js_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
-        return false;
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
 /// Audit #11 R11-4: True when an absent object key is accepted and must be omitted

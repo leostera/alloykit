@@ -118,14 +118,7 @@ pub struct EmittedQuery {
     pub used_runtime: BTreeSet<RuntimeOp>,
 }
 
-fn is_valid_js_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    let first_ok = first.is_ascii_alphabetic() || first == '_' || first == '$';
-    first_ok && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-}
+use alloyc_mir::is_valid_js_ident;
 
 fn js_string_lit(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
