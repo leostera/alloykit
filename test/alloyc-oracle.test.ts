@@ -427,4 +427,83 @@ export default {
     expect(jscRes.targetProfile.triple).toBe("oven-bun-jsc");
     expect(jscRes.targetProfile.engine).toBe("jsc");
   });
+
+  test("External runtime/asset imports & partial Zod v4 z.enum() survival when Hono + partial Zod compile", async () => {
+    const dir = await makeTempDir("alloyc-partial-zod-");
+    const entry = join(dir, "partial-zod-worker.ts");
+    await writeFile(
+      entry,
+      [
+        'import { Hono } from "hono";',
+        'import { z } from "zod";',
+        'import { createHash } from "node:crypto";',
+        'const StaticInput = z.object({ name: z.string().min(2) });',
+        'export const DynamicEnum = z.enum(["alpha", "beta", "gamma"]);',
+        'const app = new Hono();',
+        'app.post("/check", async (c) => {',
+        '  const body = await c.req.json();',
+        '  const s = StaticInput.safeParse(body);',
+        '  if (!s.success) return c.json({ ok: false }, 400);',
+        '  const h = createHash("sha256").update(s.data.name).digest("hex").slice(0, 8);',
+        '  return c.json({ ok: true, h });',
+        '});',
+        'export default app;',
+      ].join("\n"),
+    );
+
+    const bundlePath = join(dir, "partial-zod.bundle.mjs");
+    await esbuild.build({
+      entryPoints: [entry],
+      bundle: true,
+      format: "esm",
+      minify: true,
+      sourcemap: "external",
+      external: ["node:crypto", "cloudflare:workers"],
+      nodePaths: [ROOT_NODE_MODULES, join(REPO_ROOT, ".cache/upstream/schema/node_modules")],
+      outfile: bundlePath,
+    });
+
+    const rawCode = await readFile(bundlePath, "utf8");
+    const rawMap = await readFile(bundlePath + ".map", "utf8");
+    const res = await compileBundle(rawCode, {
+      filePath: bundlePath,
+      sourceMap: rawMap,
+      target: "cloudflare-workerd-v8",
+      minify: true,
+    });
+
+    // External node:crypto import MUST be preserved cleanly (never crash Stage 3B esbuild!)
+    expect(res.code).toContain("node:crypto");
+    // Hono MUST be compiled & erased, while DynamicEnum (Zod v4 z.enum) MUST still initialize & validate cleanly!
+    expect(res.stats.honoAppsCompiled).toBe(1);
+    expect(res.stats.erasedPackages).toContain("hono");
+
+    const optPath = join(dir, "partial-zod.opt.mjs");
+    await writeFile(optPath, res.code);
+    const mod = (await import(pathToFileURL(optPath).href + "?t=" + Date.now())) as {
+      default: { fetch: (r: Request) => Promise<Response> | Response };
+      DynamicEnum: { safeParse: (v: unknown) => { success: boolean; data?: unknown; error?: unknown } };
+    };
+
+    // Valid & invalid DynamicEnum checks MUST NOT throw localeError TypeError!
+    const okEnum = mod.DynamicEnum.safeParse("beta");
+    expect(okEnum.success).toBe(true);
+    expect(okEnum.data).toBe("beta");
+    const badEnum = mod.DynamicEnum.safeParse("invalid_choice");
+    expect(badEnum.success).toBe(false);
+    expect(badEnum.error).toBeDefined();
+
+    // Compiled Hono route + StaticInput + external node:crypto all work end-to-end!
+    const rOk = await mod.default.fetch(
+      new Request("http://localhost/check", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "alloy" }),
+      }),
+    );
+    expect(rOk.status).toBe(200);
+    const jOk = (await rOk.json()) as { ok: boolean; h: string };
+    expect(jOk.ok).toBe(true);
+    expect(jOk.h.length).toBe(8);
+  });
 });

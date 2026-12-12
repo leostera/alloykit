@@ -57,6 +57,12 @@ export function createEmbeddedRuntimePlugin(): esbuild.Plugin {
         path: args.path,
         namespace: "alloyc-runtime",
       }));
+      // Any other import already present in the input bundle (cloudflare:workers, node:*,
+      // ./assets/*.wasm, ./assets/*.sql, etc.) is intentionally external to the bundle!
+      build.onResolve({ filter: /.*/ }, (args) => {
+        if (args.kind === "entry-point" || args.namespace === "alloyc-runtime") return null;
+        return { path: args.path, external: true };
+      });
       build.onLoad({ filter: /.*/, namespace: "alloyc-runtime" }, async (args) => {
         const m = /^virtual:alloykit-(hono|schema|trpc|xstate)-runtime$/.exec(args.path);
         const id = m?.[1] as AlloycRuntimeId | undefined;

@@ -19,43 +19,103 @@ import {
 } from "@alloykit/core";
 import type { BundleProvenanceIndex } from "./provenance.js";
 
-function collectRefs(node: ts.Node, out: Set<string>): void {
+/**
+ * Collect free (non-shadowed) top-level value identifier references inside `node`.
+ * Lexically tracks function/catch/block parameters and local `var`/`let`/`const`/
+ * `function`/`class` bindings so minified local variables (`e`, `r`, `i`, `o`, `t`, `n`)
+ * inside user handlers NEVER collide with top-level minified library bindings!
+ */
+function collectRefs(node: ts.Node, out: Set<string>, shadowed?: ReadonlySet<string>): void {
   if (ts.isIdentifier(node) && isValueIdentifierReference(node)) {
-    out.add(node.text);
+    if (!shadowed?.has(node.text)) out.add(node.text);
     return;
   }
   if (ts.isShorthandPropertyAssignment(node)) {
-    out.add(node.name.text);
+    if (!shadowed?.has(node.name.text)) out.add(node.name.text);
     return;
   }
   if (ts.isExportDeclaration(node) && node.exportClause && ts.isNamedExports(node.exportClause)) {
     for (const el of node.exportClause.elements) {
-      out.add((el.propertyName ?? el.name).text);
+      const name = (el.propertyName ?? el.name).text;
+      if (!shadowed?.has(name)) out.add(name);
     }
     return;
   }
-  ts.forEachChild(node, (c) => collectRefs(c, out));
+  if (
+    ts.isArrowFunction(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isFunctionDeclaration(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node) ||
+    ts.isConstructorDeclaration(node)
+  ) {
+    const inner = new Set(shadowed);
+    if ((ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) && node.name) {
+      inner.add(node.name.text);
+    }
+    for (const p of node.parameters) {
+      collectBindingNames(p.name, inner);
+      if (p.initializer) collectRefs(p.initializer, out, inner);
+    }
+    if (node.body) collectRefs(node.body, out, inner);
+    return;
+  }
+  if (ts.isCatchClause(node)) {
+    const inner = new Set(shadowed);
+    if (node.variableDeclaration) collectBindingNames(node.variableDeclaration.name, inner);
+    collectRefs(node.block, out, inner);
+    return;
+  }
+  if (ts.isBlock(node)) {
+    const inner = new Set(shadowed);
+    for (const st of node.statements) {
+      if (ts.isVariableStatement(st)) {
+        for (const d of st.declarationList.declarations) collectBindingNames(d.name, inner);
+      } else if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) && st.name) {
+        inner.add(st.name.text);
+      }
+    }
+    for (const st of node.statements) collectRefs(st, out, inner);
+    return;
+  }
+  if (ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isForInStatement(node)) {
+    const inner = new Set(shadowed);
+    if (node.initializer && ts.isVariableDeclarationList(node.initializer)) {
+      for (const d of node.initializer.declarations) collectBindingNames(d.name, inner);
+    }
+    ts.forEachChild(node, (c) => collectRefs(c, out, inner));
+    return;
+  }
+  ts.forEachChild(node, (c) => collectRefs(c, out, shadowed));
 }
 
-function isKnownLibraryInitExpr(text: string): boolean {
+/**
+ * Identify top-level expression statements that are library initialization boilerplate ONLY
+ * for packages explicitly in erasedPkgs. Never drops initializers of unrelated or
+ * partially-surviving packages (e.g. Zod v4's globalConfig / localeError setup!).
+ */
+function isErasedPackageInitExpr(text: string, erasedPkgs: ReadonlySet<string>): boolean {
   const t = text.trim();
   if (
-    t.includes("__zod_globalConfig") ||
-    t.includes("__export") ||
-    t.includes("defineProperty") ||
-    t.includes("SmartRouter") ||
-    t.includes("xstate.init")
+    erasedPkgs.has("zod") &&
+    (t.includes("__zod_globalConfig") ||
+      t.includes("__zod_globalRegistry") ||
+      t.includes("ZodFirstPartyTypeKind"))
   ) {
     return true;
   }
-  // esbuild/rolldown minified `__export(ns, { a: () => b, ... })`
-  if (/^[A-Za-z_$][\w$]*\(\s*[A-Za-z_$][\w$]*\s*,\s*\{[\s\S]*=>/.test(t)) {
-    return true;
-  }
-  // esbuild `__esm` / `__commonJS` bare init thunk call `init_foo()`
-  if (/^init_[A-Za-z0-9_$]+\(\);?$/.test(t)) {
-    return true;
-  }
+  if (erasedPkgs.has("hono") && t.includes("SmartRouter")) return true;
+  if (erasedPkgs.has("xstate") && t.includes("xstate.init")) return true;
+  return false;
+}
+
+function isGenericBundlerInitExpr(text: string): boolean {
+  const t = text.trim();
+  if (t.includes("__export") || t.includes("defineProperty")) return true;
+  if (/^[A-Za-z_$][\w$]*\(\s*[A-Za-z_$][\w$]*\s*,\s*\{[\s\S]*=>/.test(t)) return true;
+  if (/^init_[A-Za-z0-9_$]+\(\);?$/.test(t)) return true;
+  if (/^[A-Za-z_$][\w$]*\s*\|\|\s*\([A-Za-z_$][\w$]*\s*=\s*\{\}\);?$/.test(t)) return true;
   return false;
 }
 
@@ -112,10 +172,14 @@ export function computeDeadLibraryEraseEdits(
       const text = source.slice(stmt.getStart(sf), stmt.getEnd());
       if (provenance) {
         const pkg = provenance.pkgAt(stmt.getStart(sf));
-        if (!erasedPkgs.has(pkg) && !isKnownLibraryInitExpr(text)) {
+        // Statements belonging to a concrete NON-erased package (e.g. "zod" when only "hono" is erased,
+        // or "<user>") ALWAYS stay live roots! Bundler-synthesized "<unmapped>" init helpers
+        // (`__export(ns, ...)`, `init_*()`) are skipped as roots so fully-erased packages die to 0 B,
+        // and revived below if any package they touch survives.
+        if (!erasedPkgs.has(pkg) && !(pkg === "<unmapped>" && isGenericBundlerInitExpr(text))) {
           liveStmts.add(idx);
         }
-      } else if (!isKnownLibraryInitExpr(text)) {
+      } else if (!isErasedPackageInitExpr(text, erasedPkgs) && !isGenericBundlerInitExpr(text)) {
         liveStmts.add(idx);
       }
     }
@@ -137,6 +201,163 @@ export function computeDeadLibraryEraseEdits(
   };
   runBfs(liveStmts);
 
+  // Partial-erasure safety guard: if ANY live statement belonging to a non-erased package (or `<user>`
+  // code / `export`) still transitively references a binding defined inside an `erasedPkgs` package
+  // (e.g. a surviving dynamic `z.enum(...)` or uncompiled schema!), that package is ONLY partially
+  // erased! Keep all side-effecting init statements of that surviving package so runtime setup
+  // (like Zod v4's `globalConfig` / `localeError`) never breaks!
+  const survivingPkgs = new Set<string>();
+  const isBundlerRuntimeHelper = (name: string): boolean =>
+    name.startsWith("__") &&
+    (name === "__defProp" ||
+      name === "__export" ||
+      name === "__esm" ||
+      name === "__commonJS" ||
+      name === "__toESM" ||
+      name === "__toCommonJS" ||
+      name === "__copyProps" ||
+      name === "__reExport" ||
+      name === "__require" ||
+      name === "__getOwnPropNames" ||
+      name === "__getOwnPropDesc" ||
+      name === "__getProtoOf" ||
+      name === "__hasOwnProp");
+
+  if (provenance) {
+    // A package in `erasedPkgs` truly survives iff a live statement OUTSIDE `erasedPkgs`
+    // reaches a non-helper binding defined inside that package! For merged minified multi-declarator
+    // `var` statements, check only the LIVE declarators (avoiding dead schema bindings merged into
+    // the same `var` statement as live user exports!).
+    const pkgOfStmt = sf.statements.map((s) => provenance.pkgAt(s.getStart(sf)));
+    const liveRefCounts = new Map<string, number>();
+    for (const lIdx of liveStmts) {
+      for (const r of stmtRefs[lIdx]!) liveRefCounts.set(r, (liveRefCounts.get(r) ?? 0) + 1);
+    }
+    for (const lIdx of liveStmts) {
+      const stmt = sf.statements[lIdx]!;
+      const p = pkgOfStmt[lIdx]!;
+      if (erasedPkgs.has(p)) continue;
+      const activeRefs: Iterable<string> =
+        ts.isVariableStatement(stmt) && stmt.declarationList.declarations.length > 1
+          ? (() => {
+              const rs = new Set<string>();
+              const ownRefs = stmtRefs[lIdx]!;
+              for (const d of stmt.declarationList.declarations) {
+                const ns = new Set<string>();
+                collectBindingNames(d.name, ns);
+                const extUsed = [...ns].some((n) => (liveRefCounts.get(n) ?? 0) > (ownRefs.has(n) ? 1 : 0));
+                if (extUsed && d.initializer) collectRefs(d.initializer, rs);
+              }
+              return rs;
+            })()
+          : stmtRefs[lIdx]!;
+      for (const r of activeRefs) {
+        if (isBundlerRuntimeHelper(r)) continue;
+        const dIdx = defsByName.get(r);
+        if (dIdx !== undefined) {
+          const dp = pkgOfStmt[dIdx]!;
+          if (erasedPkgs.has(dp)) survivingPkgs.add(dp);
+        }
+      }
+    }
+    if (survivingPkgs.size > 0) {
+      const reviveRoots: number[] = [];
+      sf.statements.forEach((stmt, idx) => {
+        if (liveStmts.has(idx) || !ts.isExpressionStatement(stmt)) return;
+        if (survivingPkgs.has(pkgOfStmt[idx]!)) {
+          liveStmts.add(idx);
+          reviveRoots.push(idx);
+        }
+      });
+      if (reviveRoots.length > 0) runBfs(reviveRoots);
+    }
+    // Revive bundler-synthesized `<unmapped>` `__export(ns, ...)` / `init_*()` statements that
+    // initialize a surviving or non-erased package (e.g. Zod when only Hono is erased!).
+    const unmappedRevive: number[] = [];
+    sf.statements.forEach((stmt, idx) => {
+      if (liveStmts.has(idx) || !ts.isExpressionStatement(stmt)) return;
+      if (pkgOfStmt[idx] !== "<unmapped>") return;
+      const touchesKeptPkg = [...stmtRefs[idx]!].some((r) => {
+        if (isBundlerRuntimeHelper(r)) return false;
+        const dIdx = defsByName.get(r);
+        if (dIdx === undefined) return false;
+        const dp = pkgOfStmt[dIdx]!;
+        return survivingPkgs.has(dp) || (!erasedPkgs.has(dp) && dp !== "<unmapped>");
+      });
+      if (touchesKeptPkg) {
+        liveStmts.add(idx);
+        unmappedRevive.push(idx);
+      }
+    });
+    if (unmappedRevive.length > 0) runBfs(unmappedRevive);
+  } else {
+    const textHasZod = (t: string): boolean =>
+      t.includes("__zod_globalConfig") || t.includes("._zod") || t.includes("localeError");
+    // Per-declarator reachability from true roots (exports + kept expression statements) so
+    // dead schema declarators merged into a minified `var` statement never falsely revive Zod,
+    // while any truly surviving `z.enum(...)` / dynamic schema DOES revive Zod's init statements!
+    const liveHasZod = (() => {
+      const declByName = new Map<string, { readonly refs: Set<string>; readonly text: string }>();
+      sf.statements.forEach((stmt, idx) => {
+        if (ts.isVariableStatement(stmt)) {
+          for (const d of stmt.declarationList.declarations) {
+            const ns = new Set<string>();
+            collectBindingNames(d.name, ns);
+            const rs = new Set<string>();
+            if (d.initializer) collectRefs(d.initializer, rs);
+            const txt = source.slice(d.getStart(sf), d.getEnd());
+            for (const n of ns) declByName.set(n, { refs: rs, text: txt });
+          }
+        } else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) {
+          declByName.set(stmt.name.text, {
+            refs: stmtRefs[idx]!,
+            text: source.slice(stmt.getStart(sf), stmt.getEnd()),
+          });
+        }
+      });
+      const reached = new Set<string>();
+      const q: string[] = [];
+      const enqueue = (n: string) => {
+        if (!reached.has(n)) {
+          reached.add(n);
+          q.push(n);
+        }
+      };
+      sf.statements.forEach((stmt, idx) => {
+        if (!liveStmts.has(idx)) return;
+        if (
+          ts.isExportDeclaration(stmt) ||
+          ts.isExportAssignment(stmt) ||
+          ts.isExpressionStatement(stmt) ||
+          (ts.canHaveModifiers(stmt) && ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword))
+        ) {
+          for (const r of stmtRefs[idx]!) enqueue(r);
+        }
+      });
+      while (q.length > 0) {
+        const name = q.pop()!;
+        const entry = declByName.get(name);
+        if (!entry) continue;
+        if (textHasZod(entry.text)) return true;
+        for (const r of entry.refs) enqueue(r);
+      }
+      return false;
+    })();
+    if (liveHasZod) {
+      survivingPkgs.add("zod");
+      const reviveRoots: number[] = [];
+      sf.statements.forEach((stmt, idx) => {
+        if (liveStmts.has(idx) || !ts.isExpressionStatement(stmt)) return;
+        const t = source.slice(stmt.getStart(sf), stmt.getEnd());
+        if (t.includes("__zod_globalConfig") || t.includes("localeError") || isGenericBundlerInitExpr(t)) {
+          liveStmts.add(idx);
+          reviveRoots.push(idx);
+        }
+      });
+      if (reviveRoots.length > 0) runBfs(reviveRoots);
+    }
+  }
+
   // Determine which unreachable statements are actually safe to delete.
   // Any unreachable `<user>` variable declaration whose initializer references an erased
   // package (e.g., dead `const TaskInput = object(...)`, `const t = initTRPC.create()`,
@@ -145,8 +366,9 @@ export function computeDeadLibraryEraseEdits(
   // to keep MUST be added to `liveStmts` and re-traced so we NEVER delete a symbol
   // referenced by a kept statement (zero ReferenceError invariant!).
   const stmtBelongsToErasedPkg = (idx: number): boolean => {
-    if (!provenance) return true;
+    if (!provenance) return survivingPkgs.size === 0;
     const pkg = provenance.pkgAt(sf.statements[idx]!.getStart(sf));
+    if (survivingPkgs.has(pkg)) return false;
     return erasedPkgs.has(pkg) || pkg === "<unmapped>";
   };
 
@@ -193,6 +415,10 @@ export function computeDeadLibraryEraseEdits(
   sf.statements.forEach((stmt, idx) => {
     if (liveStmts.has(idx)) {
       // Prune dead library declarators inside a live minified multi-declarator `var a=..., b=...;`
+      // Per-declarator soundness: keep any declarator that is needed externally OR belongs to a
+      // non-erased / surviving package (so side-effecting init declarators like `var _e = config(en())`
+      // inside surviving packages are NEVER dropped, while dead declarators from fully-erased
+      // packages inside a merged minified `var` statement ARE pruned!).
       if (ts.isVariableStatement(stmt) && stmt.declarationList.declarations.length > 1) {
         const decls = stmt.declarationList.declarations;
         const localDefs = new Map<string, number>();
@@ -218,7 +444,13 @@ export function computeDeadLibraryEraseEdits(
             const self = stmtOwnRefs.has(n) ? 1 : 0;
             return total > self;
           });
-          if (neededExternally) {
+          const declPkg = provenance ? provenance.pkgAt(d.getStart(sf)) : null;
+          const mustKeepPkg =
+            declPkg !== null
+              ? survivingPkgs.has(declPkg) ||
+                (!erasedPkgs.has(declPkg) && declPkg !== "<user>" && declPkg !== "<unmapped>")
+              : survivingPkgs.size > 0;
+          if (neededExternally || mustKeepPkg) {
             keep.add(di);
             lq.push(di);
           }
