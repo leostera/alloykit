@@ -792,20 +792,20 @@ pub fn discover_drizzle_symbols(ctx: &AdapterContext<'_>) -> DrizzleSymbols {
         }
     }
 
-    // 2. Bundled AST fingerprinting (works WITH or WITHOUT SourceMap V3!)
+    // 2. Bundled AST fingerprinting (works WITH or WITHOUT SourceMap V3!).
+    //    Pass 2a: ONLY inspect class/entityKind declarations first; if no Drizzle entityKind
+    //    classes exist AND no ESM Drizzle imports were found, bail immediately without walking
+    //    every function body in multi-megabyte non-Drizzle bundles!
     let mut class_entity_kinds: FxHashMap<String, String> = FxHashMap::default();
-    let mut top_fns: Vec<TopLevelFnInfo> = Vec::new();
-    let mut simple_aliases: Vec<(String, String, usize)> = Vec::new();
+    let has_drizzle_sym = ctx.source.contains("drizzle:");
+    let has_drizzle_init_hint = ctx.source.contains(".prototype.getSQL")
+        || ctx.source.contains("SQL.Aliased")
+        || ctx.source.contains("applyMixins(")
+        || ctx.source.contains(".empty")
+        || ctx.source.contains(".fromList=")
+        || ctx.source.contains(".mock");
 
     for (stmt_idx, stmt) in program.body.iter().enumerate() {
-        // If provenance says this top-level statement came from `drizzle-orm`, mark it internal.
-        if let Some(prov) = ctx.provenance {
-            let sp = stmt.span();
-            if prov.pkg_at(sp.start as usize) == "drizzle-orm" {
-                symbols.drizzle_stmt_indices.insert(stmt_idx);
-            }
-        }
-
         match stmt {
             Statement::ClassDeclaration(c) => {
                 if let (Some(id), Some(kind)) = (&c.id, extract_class_entity_kind(c)) {
@@ -813,7 +813,93 @@ pub fn discover_drizzle_symbols(ctx: &AdapterContext<'_>) -> DrizzleSymbols {
                     symbols.drizzle_stmt_indices.insert(stmt_idx);
                 }
             }
-            Statement::FunctionDeclaration(f) => {
+            Statement::VariableDeclaration(vd) => {
+                for decl in &vd.declarations {
+                    let BindingPattern::BindingIdentifier(id) = &decl.id else {
+                        continue;
+                    };
+                    let Some(init) = &decl.init else {
+                        continue;
+                    };
+                    match unwrap_parens(init) {
+                        Expression::ClassExpression(c) => {
+                            if let Some(kind) = extract_class_entity_kind(c) {
+                                class_entity_kinds.insert(id.name.as_str().to_string(), kind);
+                                symbols.drizzle_stmt_indices.insert(stmt_idx);
+                            }
+                        }
+                        _ if has_drizzle_sym => {
+                            let sp = init.span();
+                            let text = &ctx.source[sp.start as usize..sp.end as usize];
+                            if text.contains("Symbol.for(\"drizzle:")
+                                || text.contains("Symbol.for('drizzle:")
+                            {
+                                symbols.drizzle_stmt_indices.insert(stmt_idx);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Statement::ExpressionStatement(es) => {
+                // Also detect downleveled class static fields: `__publicField(Cls, entityKind, "SQLiteTable")`
+                if let Expression::CallExpression(call) = unwrap_parens(&es.expression)
+                    && call.arguments.len() == 3
+                    && let (Some(a0), Some(a2)) = (
+                        call.arguments[0].as_expression(),
+                        call.arguments[2].as_expression(),
+                    )
+                    && let (Expression::Identifier(cls_id), Some(kind)) =
+                        (unwrap_parens(a0), extract_static_string(a2))
+                    && (driver_from_entity_kind(&kind).is_some()
+                        || col_builder_from_entity_kind(&kind).is_some()
+                        || matches!(
+                            kind.as_str(),
+                            "SQL" | "StringChunk" | "SQLiteTable" | "PgTable" | "MySqlTable"
+                        ))
+                {
+                    class_entity_kinds.insert(cls_id.name.as_str().to_string(), kind);
+                    symbols.drizzle_stmt_indices.insert(stmt_idx);
+                }
+                if has_drizzle_init_hint {
+                    let sp = es.span();
+                    let text = &ctx.source[sp.start as usize..sp.end as usize];
+                    if text.contains(".prototype.getSQL")
+                        || text.contains("SQL.Aliased")
+                        || text.contains("applyMixins(")
+                        || text.contains(".empty = empty")
+                        || text.contains(".empty=")
+                        || text.contains(".fromList=")
+                        || text.contains(".mock = mock")
+                        || text.contains(".mock=")
+                    {
+                        symbols.drizzle_stmt_indices.insert(stmt_idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if class_entity_kinds.is_empty() && symbols.is_empty() {
+        return symbols;
+    }
+
+    // Pass 2b: Only summarize top-level functions & collect aliases / provenance when Drizzle
+    // is actually present in the bundle!
+    let mut top_fns: Vec<TopLevelFnInfo> = Vec::new();
+    let mut simple_aliases: Vec<(String, String, usize)> = Vec::new();
+    let need_top_fns = !class_entity_kinds.is_empty();
+
+    for (stmt_idx, stmt) in program.body.iter().enumerate() {
+        if let Some(prov) = ctx.provenance {
+            let sp = stmt.span();
+            if prov.pkg_at(sp.start as usize) == "drizzle-orm" {
+                symbols.drizzle_stmt_indices.insert(stmt_idx);
+            }
+        }
+        match stmt {
+            Statement::FunctionDeclaration(f) if need_top_fns => {
                 if let (Some(id), Some(body)) = (&f.id, &f.body) {
                     top_fns.push(TopLevelFnInfo {
                         name: id.name.as_str().to_string(),
@@ -825,18 +911,19 @@ pub fn discover_drizzle_symbols(ctx: &AdapterContext<'_>) -> DrizzleSymbols {
                     });
                 }
             }
-            Statement::ExportDeclaration(exp) => {
+            Statement::ExportDeclaration(exp) if need_top_fns => {
                 if let Declaration::FunctionDeclaration(f) = &exp.declaration
-                    && let (Some(id), Some(body)) = (&f.id, &f.body) {
-                        top_fns.push(TopLevelFnInfo {
-                            name: id.name.as_str().to_string(),
-                            stmt_idx,
-                            param_count: f.params.items.len(),
-                            is_async: f.r#async,
-                            is_exported: true,
-                            summary: summarize_fn_body(body),
-                        });
-                    }
+                    && let (Some(id), Some(body)) = (&f.id, &f.body)
+                {
+                    top_fns.push(TopLevelFnInfo {
+                        name: id.name.as_str().to_string(),
+                        stmt_idx,
+                        param_count: f.params.items.len(),
+                        is_async: f.r#async,
+                        is_exported: true,
+                        summary: summarize_fn_body(body),
+                    });
+                }
             }
             Statement::VariableDeclaration(vd) => {
                 for decl in &vd.declarations {
@@ -846,18 +933,11 @@ pub fn discover_drizzle_symbols(ctx: &AdapterContext<'_>) -> DrizzleSymbols {
                     let Some(init) = &decl.init else {
                         continue;
                     };
-                    let name = id.name.as_str().to_string();
                     match unwrap_parens(init) {
-                        Expression::ClassExpression(c) => {
-                            if let Some(kind) = extract_class_entity_kind(c) {
-                                class_entity_kinds.insert(name, kind);
-                                symbols.drizzle_stmt_indices.insert(stmt_idx);
-                            }
-                        }
-                        Expression::FunctionExpression(f) => {
+                        Expression::FunctionExpression(f) if need_top_fns => {
                             if let Some(body) = &f.body {
                                 top_fns.push(TopLevelFnInfo {
-                                    name,
+                                    name: id.name.as_str().to_string(),
                                     stmt_idx,
                                     param_count: f.params.items.len(),
                                     is_async: f.r#async,
@@ -866,9 +946,9 @@ pub fn discover_drizzle_symbols(ctx: &AdapterContext<'_>) -> DrizzleSymbols {
                                 });
                             }
                         }
-                        Expression::ArrowFunctionExpression(a) => {
+                        Expression::ArrowFunctionExpression(a) if need_top_fns => {
                             top_fns.push(TopLevelFnInfo {
-                                name,
+                                name: id.name.as_str().to_string(),
                                 stmt_idx,
                                 param_count: a.params.items.len(),
                                 is_async: a.r#async,
@@ -877,54 +957,14 @@ pub fn discover_drizzle_symbols(ctx: &AdapterContext<'_>) -> DrizzleSymbols {
                             });
                         }
                         Expression::Identifier(rhs) => {
-                            simple_aliases.push((name, rhs.name.as_str().to_string(), stmt_idx));
+                            simple_aliases.push((
+                                id.name.as_str().to_string(),
+                                rhs.name.as_str().to_string(),
+                                stmt_idx,
+                            ));
                         }
-                        _ => {
-                            let sp = init.span();
-                            let text = &ctx.source[sp.start as usize..sp.end as usize];
-                            if text.contains("Symbol.for(\"drizzle:")
-                                || text.contains("Symbol.for('drizzle:")
-                            {
-                                symbols.drizzle_stmt_indices.insert(stmt_idx);
-                            }
-                        }
+                        _ => {}
                     }
-                }
-            }
-            Statement::ExpressionStatement(es) => {
-                // Also detect downleveled class static fields: `__publicField(Cls, entityKind, "SQLiteTable")`
-                // or `Cls[entityKind] = "SQLiteTable"`.
-                if let Expression::CallExpression(call) = unwrap_parens(&es.expression)
-                    && call.arguments.len() == 3
-                        && let (Some(a0), Some(a2)) = (
-                            call.arguments[0].as_expression(),
-                            call.arguments[2].as_expression(),
-                        )
-                            && let (Expression::Identifier(cls_id), Some(kind)) =
-                                (unwrap_parens(a0), extract_static_string(a2))
-                                && (driver_from_entity_kind(&kind).is_some()
-                                    || col_builder_from_entity_kind(&kind).is_some()
-                                    || matches!(
-                                        kind.as_str(),
-                                        "SQL" | "StringChunk" | "SQLiteTable" | "PgTable" | "MySqlTable"
-                                    ))
-                                {
-                                    class_entity_kinds
-                                        .insert(cls_id.name.as_str().to_string(), kind);
-                                    symbols.drizzle_stmt_indices.insert(stmt_idx);
-                                }
-                let sp = es.span();
-                let text = &ctx.source[sp.start as usize..sp.end as usize];
-                if text.contains(".prototype.getSQL")
-                    || text.contains("SQL.Aliased")
-                    || text.contains("applyMixins(")
-                    || text.contains(".empty = empty")
-                    || text.contains(".empty=")
-                    || text.contains(".fromList=")
-                    || text.contains(".mock = mock")
-                    || text.contains(".mock=")
-                {
-                    symbols.drizzle_stmt_indices.insert(stmt_idx);
                 }
             }
             _ => {}

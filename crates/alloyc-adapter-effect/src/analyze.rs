@@ -79,10 +79,12 @@ impl EffectBundleMap {
         provenance: Option<&ProvenanceIndex>,
     ) -> Self {
         let mut map = Self::default();
-        collect_exported_names(program, &mut map.exported_names);
         collect_esm_imports(program, &mut map);
         detect_bundled_namespaces(program, source, provenance, &mut map);
         map.has_effect = !map.bindings.is_empty();
+        if map.has_effect {
+            collect_exported_names(program, &mut map.exported_names);
+        }
         map
     }
 
