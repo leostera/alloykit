@@ -729,4 +729,54 @@ describe("@alloykit/hono differential oracle", () => {
       await pair.cleanup();
     }
   });
+
+  test("Chained single-return factory sub-routers + sub-app .onError + Sentry.withSentry(opts, app) inside createApp() strip hono 100%", async () => {
+    const src = `
+      import { Hono } from "hono";
+      const Sentry = {
+        withSentry(_opts: any, handler: { fetch: (r: Request, e?: any, c?: any) => any }) {
+          return { fetch: (req: Request, env?: any, ctx?: any) => handler.fetch(req, env, ctx) };
+        },
+      };
+      function createLeafRoutes() {
+        return new Hono()
+          .get("/items", (c) => c.json({ list: true }))
+          .post("/items", (c) => c.json({ created: true }, 201))
+          .get("/boom", () => { throw new Error("leaf-err"); });
+      }
+      function createSubApp() {
+        return new Hono()
+          .onError((err, c) => c.text("sub:" + err.message, 500))
+          .use("/items", async (c, next) => { c.header("x-sub", "yes"); await next(); })
+          .route("/", createLeafRoutes());
+      }
+      function createApp(opts = {}) {
+        const app = new Hono();
+        const sub = createSubApp();
+        app.route("/v1", sub);
+        app.route("/v2", sub);
+        return Sentry.withSentry(opts, app);
+      }
+      export default { fetch: (req: Request) => createApp().fetch(req) };
+    `;
+    const pair = await buildHonoPair(src);
+    try {
+      expect(pair.compiledCode).not.toContain("SmartRouter");
+      for (const [method, path] of [
+        ["GET", "/v1/items"],
+        ["POST", "/v2/items"],
+        ["GET", "/v1/boom"],
+        ["GET", "/v2/boom"],
+        ["GET", "/missing"],
+      ] as const) {
+        const nRes = await pair.nativeApp.fetch(new Request(`http://localhost${path}`, { method }));
+        const cRes = await pair.compiledApp.fetch(new Request(`http://localhost${path}`, { method }));
+        expect(cRes.status).toBe(nRes.status);
+        expect(cRes.headers.get("x-sub")).toBe(nRes.headers.get("x-sub"));
+        expect(await cRes.text()).toBe(await nRes.text());
+      }
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

@@ -3,7 +3,7 @@
  */
 
 import ts from "typescript";
-import { applyTextEdits, pruneDeadCode, resolveTargetProfile, type AlloyKitTargetInput, type TextEdit } from "@alloykit/core";
+import { applyTextEdits, isValueIdentifierReference, pruneDeadCode, resolveTargetProfile, type AlloyKitTargetInput, type TextEdit } from "@alloykit/core";
 import { analyzeHonoModule, collectHonoImports, HONO_VALIDATOR_MODULES, isHonoModuleSpecifier } from "./analyze.js";
 import { emitHonoFetch, type HonoRuntimeRefs } from "./codegen.js";
 import { AlloyHonoUnsupportedError } from "./ir.js";
@@ -109,7 +109,72 @@ export function transformHonoSource(
   const prunableBindings = new Set<string>();
   let compiledApps = 0;
 
+  // Detect mounted-only sub-routers with zero external uses so we don't emit duplicate dead `_makeApp(...)`
+  // or keep dead factory sub-router calls alive!
+  const parentRegSpans: Array<{ readonly start: number; readonly end: number }> = [];
   for (const app of accepted) {
+    for (const rs of app.registrationStmts) {
+      parentRegSpans.push({ start: rs.getStart(sf), end: rs.getEnd() });
+    }
+  }
+  const subAppCandidates = new Map<string, Array<typeof accepted[number]>>();
+  for (const app of accepted) {
+    if (app.isSubAppOnly) {
+      let arr = subAppCandidates.get(app.ir.varName);
+      if (!arr) {
+        arr = [];
+        subAppCandidates.set(app.ir.varName, arr);
+      }
+      arr.push(app);
+    }
+  }
+  const externalRefSubApps = new Set<string>();
+  if (subAppCandidates.size > 0) {
+    const scanRefs = (n: ts.Node): void => {
+      if (ts.isTypeNode(n)) return;
+      if (ts.isIdentifier(n) && subAppCandidates.has(n.text) && isValueIdentifierReference(n)) {
+        const pos = n.getStart(sf);
+        for (const app of subAppCandidates.get(n.text)!) {
+          const scopeNode = app.isTopLevel ? sf : (app.declStmt.parent ?? sf);
+          if (pos < scopeNode.getStart(sf) || pos > scopeNode.getEnd()) continue;
+          const insideOwnDecl = pos >= app.declStmt.getStart(sf) && pos <= app.declStmt.getEnd();
+          const insideCompiledReg = parentRegSpans.some((r) => pos >= r.start && pos <= r.end);
+          if (!insideOwnDecl && !insideCompiledReg) {
+            externalRefSubApps.add(app.id);
+          }
+        }
+        return;
+      }
+      if (ts.isExportDeclaration(n) && n.exportClause && ts.isNamedExports(n.exportClause)) {
+        for (const el of n.exportClause.elements) {
+          const orig = (el.propertyName ?? el.name).text;
+          const appsForName = subAppCandidates.get(orig);
+          if (appsForName) {
+            for (const a of appsForName) {
+              if (a.isTopLevel) externalRefSubApps.add(a.id);
+            }
+          }
+        }
+        return;
+      }
+      ts.forEachChild(n, scanRefs);
+    };
+    scanRefs(sf);
+  }
+
+  for (const app of accepted) {
+    if (app.isSubAppOnly && !externalRefSubApps.has(app.id)) {
+      edits.push({
+        start: app.declInit.getStart(sf),
+        end: app.declInit.getEnd(),
+        replacement: "void 0",
+      });
+      for (const regStmt of app.registrationStmts) {
+        edits.push({ start: regStmt.getFullStart(), end: regStmt.getEnd(), replacement: "" });
+      }
+      if (app.isTopLevel) prunableBindings.add(app.ir.varName);
+      continue;
+    }
     const fnName = `__ak_hono_fetch_${app.id}`;
     const emitted = emitHonoFetch(app.ir, fnName, RUNTIME_REF_MAP, resolveTargetProfile(options.target));
 

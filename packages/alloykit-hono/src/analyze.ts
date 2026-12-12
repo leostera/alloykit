@@ -673,9 +673,19 @@ function isSafeFetchWrapperArg(
   const argIdx = call.arguments.indexOf(cur as ts.Expression);
   if (argIdx < 0) return false;
 
-  const callee = unwrapParens(call.expression);
-  if (!ts.isIdentifier(callee)) return false;
-  const calleeName = callee.text;
+  let callee = unwrapParens(call.expression);
+  if (ts.isBinaryExpression(callee) && callee.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+    callee = unwrapParens(callee.right);
+  }
+  let calleeIdent: string | null = null;
+  let calleeMethod: string | null = null;
+  if (ts.isIdentifier(callee)) {
+    calleeIdent = callee.text;
+    calleeMethod = callee.text;
+  } else if (ts.isPropertyAccessExpression(callee)) {
+    calleeMethod = callee.name.text;
+  }
+  if (!calleeMethod) return false;
 
   let cp: ts.Node = call;
   while (cp.parent && ts.isParenthesizedExpression(cp.parent)) cp = cp.parent;
@@ -691,15 +701,18 @@ function isSafeFetchWrapperArg(
   );
 
   // 1. Interprocedural body verification (works even when minified, including Proxy-based wrappers!)
-  const fnDecl = idx.fnDeclsByName.get(calleeName);
-  if (fnDecl && isFunctionParamFetchOnly(fnDecl, argIdx, inEntrypointPos)) {
-    return true;
+  if (calleeIdent) {
+    const fnDecl = idx.fnDeclsByName.get(calleeIdent);
+    if (fnDecl && isFunctionParamFetchOnly(fnDecl, argIdx, inEntrypointPos)) {
+      return true;
+    }
   }
 
   // 2. Known external Cloudflare Worker `{ fetch }` wrappers in entrypoint/factory-return position
+  //    (supports both direct `withSentry(opts, app)` and namespace `Sentry.withSentry(opts, app)`!)
   const isKnownWrapper =
-    (/^withSentry(?:_\d+)?$/.test(calleeName) && argIdx === 1) ||
-    (/^instrument(?:_\d+)?$/.test(calleeName) && argIdx === 0);
+    (/^withSentry(?:_\d+)?$/.test(calleeMethod) && argIdx === 1) ||
+    (/^instrument(?:_\d+)?$/.test(calleeMethod) && argIdx === 0);
   if (isKnownWrapper && inEntrypointPos) {
     return true;
   }
