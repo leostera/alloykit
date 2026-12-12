@@ -535,22 +535,51 @@ fn mark_effect_library_stmts(
     }
 
     for (idx, stmt) in program.body.iter().enumerate() {
-        let Statement::ExpressionStatement(es) = stmt else {
-            continue;
-        };
-        if map.lib_stmts.contains(&idx) {
-            map.lib_init_stmts.insert(idx);
-            continue;
-        }
         let is_prov_effect = provenance.is_some_and(|p| {
             let pkg = p.pkg_at(stmt.span().start as usize);
             pkg == "effect" || pkg.starts_with("@effect/")
         });
-        if is_prov_effect || is_lib_mutator_expr(&es.expression, &lib_defined_names) {
-            map.lib_stmts.insert(idx);
-            map.lib_init_stmts.insert(idx);
+        match stmt {
+            Statement::ExpressionStatement(es) => {
+                if map.lib_stmts.contains(&idx) {
+                    map.lib_init_stmts.insert(idx);
+                    continue;
+                }
+                if is_prov_effect || is_lib_mutator_expr(&es.expression, &lib_defined_names) {
+                    map.lib_stmts.insert(idx);
+                    map.lib_init_stmts.insert(idx);
+                }
+            }
+            Statement::ForStatement(fs) => {
+                if is_prov_effect || is_lib_init_for_loop(fs, &lib_defined_names) {
+                    map.lib_stmts.insert(idx);
+                    map.lib_init_stmts.insert(idx);
+                }
+            }
+            _ => {}
         }
     }
+}
+
+/// Detect internal `effect` lookup-table init loops like
+/// `for (let i = 0; i < base64.length; i++) lookup[base64.charCodeAt(i)] = i;`
+/// where the loop body only assigns into a known `effect` library variable.
+fn is_lib_init_for_loop(
+    fs: &oxc_ast::ast::ForStatement<'_>,
+    lib_names: &FxHashSet<String>,
+) -> bool {
+    let body_expr = match &fs.body {
+        Statement::ExpressionStatement(es) => &es.expression,
+        Statement::BlockStatement(b) if b.body.len() == 1 => {
+            if let Statement::ExpressionStatement(es) = &b.body[0] {
+                &es.expression
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    };
+    is_lib_mutator_expr(body_expr, lib_names)
 }
 
 fn has_effect_marker(text: &str) -> bool {
@@ -574,6 +603,12 @@ fn is_lib_mutator_expr(expr: &Expression<'_>, lib_names: &FxHashSet<String>) -> 
         Expression::AssignmentExpression(assign) => {
             if let Some(target_ident) = extract_assignment_root_ident(&assign.left) {
                 return lib_names.contains(target_ident);
+            }
+            false
+        }
+        Expression::StaticMemberExpression(me) => {
+            if let Expression::Identifier(obj) = unwrap_parens(&me.object) {
+                return lib_names.contains(obj.name.as_str());
             }
             false
         }

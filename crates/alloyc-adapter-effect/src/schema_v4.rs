@@ -231,6 +231,23 @@ impl<'a> SchemaParseEnv<'a> {
                     let arg_expr = arg.as_expression().ok_or_else(|| {
                         UnsupportedEffect::new("Spread argument unsupported in Schema.check/pipe")
                     })?;
+                    if method == "pipe" {
+                        if let Expression::CallExpression(chk_call) = unwrap_parens(arg_expr) {
+                            if self.schema_member(&chk_call.callee) == Some("check") {
+                                let mut checks = Vec::with_capacity(chk_call.arguments.len());
+                                for ca in &chk_call.arguments {
+                                    let ce = ca.as_expression().ok_or_else(|| {
+                                        UnsupportedEffect::new(
+                                            "Spread argument unsupported in Schema.check",
+                                        )
+                                    })?;
+                                    checks.push(self.parse_check(ce)?);
+                                }
+                                base.push_checks(checks)?;
+                                continue;
+                            }
+                        }
+                    }
                     let check = self.parse_check(arg_expr)?;
                     base.push_checks(vec![check])?;
                 }
