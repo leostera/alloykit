@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 alloyc-adapter = { path = "../alloyc-adapter" }
 alloyc-adapter-hono = { path = "../alloyc-adapter-hono" }
 alloyc-adapter-schema = { path = "../alloyc-adapter-schema" }
+alloyc-adapter-xstate = { path = "../alloyc-adapter-xstate" }
 alloyc-air = { path = "../alloyc-air" }
 alloyc-opt = { path = "../alloyc-opt" }
 napi = { version = "3", default-features = false, features = ["napi8"] }

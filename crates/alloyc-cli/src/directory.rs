@@ -2,6 +2,7 @@ use crate::diagnostics_fmt::{build_file_report, DirectoryReport, FileReport, Sav
 use alloyc_adapter::BundleAdapter;
 use alloyc_adapter_hono::HonoAdapter;
 use alloyc_adapter_schema::SchemaAdapter;
+use alloyc_adapter_xstate::XStateAdapter;
 use alloyc_air::TargetProfile;
 use alloyc_opt::{compile_bundle, CompileError, CompileOptions};
 use rayon::prelude::*;
@@ -201,7 +202,8 @@ fn compile_one_chunk(
 
     let schema = SchemaAdapter;
     let hono = HonoAdapter;
-    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono];
+    let xstate = XStateAdapter;
+    let adapters: Vec<&dyn BundleAdapter> = vec![&schema, &hono, &xstate];
     let file_str = rel_path.to_string_lossy();
     let res = compile_bundle(
         &input_code,

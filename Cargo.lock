@@ -73,6 +73,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloyc-adapter-xstate"
+version = "0.1.0"
+dependencies = [
+ "alloyc-adapter",
+ "alloyc-air",
+ "alloyc-mir",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_span",
+ "oxc_syntax",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "alloyc-air"
 version = "0.1.0"
 dependencies = [
@@ -86,6 +104,7 @@ dependencies = [
  "alloyc-adapter",
  "alloyc-adapter-hono",
  "alloyc-adapter-schema",
+ "alloyc-adapter-xstate",
  "alloyc-air",
  "alloyc-opt",
  "clap",
@@ -119,6 +138,7 @@ dependencies = [
  "alloyc-adapter",
  "alloyc-adapter-hono",
  "alloyc-adapter-schema",
+ "alloyc-adapter-xstate",
  "alloyc-air",
  "alloyc-opt",
  "napi",
