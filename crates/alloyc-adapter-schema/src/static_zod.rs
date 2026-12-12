@@ -1,4 +1,4 @@
-use crate::ir::{ObjectFieldIr, ObjectMode, SchemaIr, StringStep};
+use crate::ir::{MultipleOfMode, ObjectFieldIr, ObjectMode, SchemaIr, StringStep};
 use oxc_ast::ast::{
     ArrowFunctionBody, BindingPattern, CallExpression, Expression, ObjectPropertyKind, Program,
     PropertyKey, Statement, UnaryOperator,
@@ -80,12 +80,22 @@ fn prop_key_name(key: &PropertyKey<'_>) -> Option<String> {
     }
 }
 
+/// Detected Zod major version in the bundle (used for Zod v4 vs v3 semantic differences
+/// like exhaustive enum-keyed `z.record` and `multipleOf` floating-point remainder).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZodMajorVersion {
+    V4,
+    V3,
+    Unknown,
+}
+
 /// Detect verified Zod namespace objects (`z`, minified `l`, etc.) and verified direct Zod
 /// constructor functions (when bundlers tree-shake `import { z } from "zod"` or `zod/v4-mini`).
 pub struct StaticZodEnv {
     pub namespaces: FxHashSet<String>,
     /// Direct top-level factory identifier -> canonical Zod method name (e.g. `object`, `string`)
     pub direct_factories: FxHashMap<String, &'static str>,
+    pub version: ZodMajorVersion,
 }
 
 impl StaticZodEnv {
@@ -108,6 +118,7 @@ impl StaticZodEnv {
             return Self {
                 namespaces,
                 direct_factories,
+                version: ZodMajorVersion::Unknown,
             };
         }
 
@@ -129,34 +140,30 @@ impl StaticZodEnv {
                 && let Statement::VariableDeclaration(vd) = stmt
             {
                 for d in &vd.declarations {
-                    if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
-                        if let Some(cls) = extract_zod_class_ctor_name(init) {
+                    if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init)
+                        && let Some(cls) = extract_zod_class_ctor_name(init) {
                             zod_classes.insert(id.name.as_str(), cls);
                         }
-                    }
                 }
             }
 
             // Detect verified Zod v4 internal core helpers (`function _string(Cls, p) { return new Cls(...{ type: "string" }...); }`)
             if has_zod_marker
                 && let Statement::FunctionDeclaration(f) = stmt
-            {
-                if let (Some(id), Some(body)) = (&f.id, &f.body) {
-                    if let Some(core_kind) = detect_zod_core_helper(f, body) {
+                && let (Some(id), Some(body)) = (&f.id, &f.body)
+                    && let Some(core_kind) = detect_zod_core_helper(f, body) {
                         zod_core_helpers.insert(id.name.as_str(), core_kind);
                     }
-                }
-            }
 
             if looks_zod {
                 // Namespace object literal / __export(ns, { string: () => ..., object: () => ... })
                 if text.contains("string") && text.contains("object") && text.contains("number") {
                     collect_stmt_var_names(stmt, &mut namespaces);
                 }
-                if let Statement::ExpressionStatement(es) = stmt {
-                    if let Expression::CallExpression(call) = unwrap_parens(&es.expression) {
-                        if call.arguments.len() == 2 {
-                            if let (
+                if let Statement::ExpressionStatement(es) = stmt
+                    && let Expression::CallExpression(call) = unwrap_parens(&es.expression)
+                        && call.arguments.len() == 2
+                            && let (
                                 Some(Expression::Identifier(ns_id)),
                                 Some(Expression::ObjectExpression(obj)),
                             ) = (
@@ -166,37 +173,30 @@ impl StaticZodEnv {
                                 let mut has_str = false;
                                 let mut has_obj = false;
                                 for p in &obj.properties {
-                                    if let ObjectPropertyKind::ObjectProperty(op) = p {
-                                        if let Some(k) = prop_key_name(&op.key) {
+                                    if let ObjectPropertyKind::ObjectProperty(op) = p
+                                        && let Some(k) = prop_key_name(&op.key) {
                                             if k == "string" {
                                                 has_str = true;
                                             } else if k == "object" {
                                                 has_obj = true;
                                             }
                                         }
-                                    }
                                 }
                                 if has_str && has_obj {
                                     namespaces.insert(ns_id.name.as_str().to_string());
                                     // Map exported getters `{ string: () => fnName }` to direct factories!
                                     for p in &obj.properties {
-                                        if let ObjectPropertyKind::ObjectProperty(op) = p {
-                                            if let Some(k) = prop_key_name(&op.key) {
-                                                if let Some(canon) = canonical_zod_ctor(&k) {
-                                                    if let Some(fn_name) =
+                                        if let ObjectPropertyKind::ObjectProperty(op) = p
+                                            && let Some(k) = prop_key_name(&op.key)
+                                                && let Some(canon) = canonical_zod_ctor(&k)
+                                                    && let Some(fn_name) =
                                                         extract_getter_ident(&op.value)
                                                     {
                                                         direct_factories.insert(fn_name, canon);
                                                     }
-                                                }
-                                            }
-                                        }
                                     }
                                 }
                             }
-                        }
-                    }
-                }
                 collect_stmt_var_names(stmt, &mut zod_decls);
             }
         }
@@ -222,8 +222,8 @@ impl StaticZodEnv {
                                 let mut has_obj = false;
                                 let mut zod_member = false;
                                 for p in &obj.properties {
-                                    if let ObjectPropertyKind::ObjectProperty(op) = p {
-                                        if let Some(k) = prop_key_name(&op.key) {
+                                    if let ObjectPropertyKind::ObjectProperty(op) = p
+                                        && let Some(k) = prop_key_name(&op.key) {
                                             if k == "string" {
                                                 has_str = true;
                                             } else if k == "object" {
@@ -231,21 +231,18 @@ impl StaticZodEnv {
                                             }
                                             if let Expression::Identifier(vid) =
                                                 unwrap_parens(&op.value)
-                                            {
-                                                if zod_decls.contains(vid.name.as_str()) {
+                                                && zod_decls.contains(vid.name.as_str()) {
                                                     zod_member = true;
                                                 }
-                                            }
                                         }
-                                    }
                                 }
                                 if has_str && has_obj && zod_member {
                                     namespaces.insert(lhs.name.as_str().to_string());
                                     for p in &obj.properties {
-                                        if let ObjectPropertyKind::ObjectProperty(op) = p {
-                                            if let Some(k) = prop_key_name(&op.key) {
-                                                if let Some(canon) = canonical_zod_ctor(&k) {
-                                                    if let Expression::Identifier(vid) =
+                                        if let ObjectPropertyKind::ObjectProperty(op) = p
+                                            && let Some(k) = prop_key_name(&op.key)
+                                                && let Some(canon) = canonical_zod_ctor(&k)
+                                                    && let Expression::Identifier(vid) =
                                                         unwrap_parens(&op.value)
                                                     {
                                                         direct_factories.insert(
@@ -253,9 +250,6 @@ impl StaticZodEnv {
                                                             canon,
                                                         );
                                                     }
-                                                }
-                                            }
-                                        }
                                     }
                                 }
                             }
@@ -295,21 +289,28 @@ impl StaticZodEnv {
                     for d in &vd.declarations {
                         if let (BindingPattern::BindingIdentifier(lhs), Some(init)) =
                             (&d.id, &d.init)
-                        {
-                            if let Expression::Identifier(rhs) = unwrap_parens(init) {
-                                if let Some(&canon) = direct_factories.get(rhs.name.as_str()) {
+                            && let Expression::Identifier(rhs) = unwrap_parens(init)
+                                && let Some(&canon) = direct_factories.get(rhs.name.as_str()) {
                                     direct_factories.insert(lhs.name.as_str().to_string(), canon);
                                 }
-                            }
-                        }
                     }
                 }
             }
         }
 
+        let has_v4 =
+            source.contains("_zod") || source.contains("$Zod") || !zod_classes.is_empty();
+        let has_v3 = source.contains("ZodFirstPartyTypeKind");
+        let version = match (has_v4, has_v3) {
+            (true, false) => ZodMajorVersion::V4,
+            (false, true) => ZodMajorVersion::V3,
+            _ => ZodMajorVersion::Unknown,
+        };
+
         Self {
             namespaces,
             direct_factories,
+            version,
         }
     }
 
@@ -362,17 +363,14 @@ fn extract_getter_ident(expr: &Expression<'_>) -> Option<String> {
                 if let Expression::Identifier(id) = unwrap_parens(expr) {
                     return Some(id.name.as_str().to_string());
                 }
-            } else if let ArrowFunctionBody::FunctionBody(fb) = &arrow.body {
-                if fb.statements.len() == 1 {
-                    if let Statement::ReturnStatement(ret) = &fb.statements[0] {
-                        if let Some(Expression::Identifier(id)) =
+            } else if let ArrowFunctionBody::FunctionBody(fb) = &arrow.body
+                && fb.statements.len() == 1
+                    && let Statement::ReturnStatement(ret) = &fb.statements[0]
+                        && let Some(Expression::Identifier(id)) =
                             ret.argument.as_ref().map(unwrap_parens)
                         {
                             return Some(id.name.as_str().to_string());
                         }
-                    }
-                }
-            }
             None
         }
         _ => None,
@@ -414,22 +412,19 @@ fn extract_thunk_body<'a>(expr: &'a Expression<'a>) -> Option<&'a Expression<'a>
             if let Some(e) = arrow.body.as_expression() {
                 return Some(e);
             }
-            if let ArrowFunctionBody::FunctionBody(fb) = &arrow.body {
-                if fb.statements.len() == 1 {
-                    if let Statement::ReturnStatement(ret) = &fb.statements[0] {
+            if let ArrowFunctionBody::FunctionBody(fb) = &arrow.body
+                && fb.statements.len() == 1
+                    && let Statement::ReturnStatement(ret) = &fb.statements[0] {
                         return ret.argument.as_ref();
                     }
-                }
-            }
             None
         }
         Expression::FunctionExpression(f) if f.params.items.is_empty() && !f.r#async && !f.generator => {
             let body = f.body.as_ref()?;
-            if body.statements.len() == 1 {
-                if let Statement::ReturnStatement(ret) = &body.statements[0] {
+            if body.statements.len() == 1
+                && let Statement::ReturnStatement(ret) = &body.statements[0] {
                     return ret.argument.as_ref();
                 }
-            }
             None
         }
         _ => None,
@@ -495,11 +490,10 @@ fn try_extract_zod_inner(
     let method = me.property.name.as_str();
 
     // 2a: Verified Zod namespace call `z.<ctor>(...)`
-    if let Expression::Identifier(obj_id) = unwrap_parens(&me.object) {
-        if env.namespaces.contains(obj_id.name.as_str()) {
+    if let Expression::Identifier(obj_id) = unwrap_parens(&me.object)
+        && env.namespaces.contains(obj_id.name.as_str()) {
             return extract_zod_ctor(binding_name, method, call, env, resolved, rec);
         }
-    }
 
     // 2a-coerce: `z.coerce.string()` / `z.coerce.number()` / `z.coerce.boolean()` / `z.coerce.date()`
     if let Expression::StaticMemberExpression(outer_me) = unwrap_parens(&me.object)
@@ -579,6 +573,7 @@ fn extract_zod_ctor(
             max: Some(9007199254740991.0),
             max_exclusive: false,
             multiple_of: None,
+            multiple_of_mode: MultipleOfMode::ZodV4,
         }),
         "int32" if call.arguments.is_empty() => Some(SchemaIr::Number {
             coerce: false,
@@ -589,6 +584,7 @@ fn extract_zod_ctor(
             max: Some(2147483647.0),
             max_exclusive: false,
             multiple_of: None,
+            multiple_of_mode: MultipleOfMode::ZodV4,
         }),
         "uint32" if call.arguments.is_empty() => Some(SchemaIr::Number {
             coerce: false,
@@ -599,6 +595,7 @@ fn extract_zod_ctor(
             max: Some(4294967295.0),
             max_exclusive: false,
             multiple_of: None,
+            multiple_of_mode: MultipleOfMode::ZodV4,
         }),
         "boolean" if call.arguments.is_empty() => Some(SchemaIr::Boolean { coerce: false }),
         "date" if call.arguments.is_empty() => Some(SchemaIr::Date {
@@ -768,10 +765,19 @@ fn extract_zod_ctor(
                 };
                 (k, call.arguments[1].as_expression()?)
             };
+            let exhaustive = match &key_schema {
+                Some(k) if matches!(k.as_ref(), SchemaIr::Enum { .. }) => match env.version {
+                    ZodMajorVersion::V4 => true,
+                    ZodMajorVersion::V3 => false,
+                    ZodMajorVersion::Unknown => return None,
+                },
+                _ => false,
+            };
             let value = try_extract_zod_inner(None, val_arg, env, resolved, rec)?;
             Some(SchemaIr::Record {
                 value: Box::new(value),
                 key: key_schema,
+                exhaustive,
             })
         }
         "optional" if call.arguments.len() == 1 => {
@@ -942,6 +948,7 @@ fn apply_zod_modifier(
                     max,
                     max_exclusive,
                     multiple_of,
+                    multiple_of_mode,
                 } => {
                     if min.is_none_or(|m| v > m) {
                         min = Some(v);
@@ -956,6 +963,7 @@ fn apply_zod_modifier(
                         max,
                         max_exclusive,
                         multiple_of,
+                        multiple_of_mode,
                     })
                 }
                 SchemaIr::Array {
@@ -1003,6 +1011,7 @@ fn apply_zod_modifier(
                     mut max,
                     mut max_exclusive,
                     multiple_of,
+                    multiple_of_mode,
                 } => {
                     if max.is_none_or(|m| v < m) {
                         max = Some(v);
@@ -1017,6 +1026,7 @@ fn apply_zod_modifier(
                         max,
                         max_exclusive,
                         multiple_of,
+                        multiple_of_mode,
                     })
                 }
                 SchemaIr::Array {
@@ -1052,6 +1062,7 @@ fn apply_zod_modifier(
                     max,
                     max_exclusive,
                     multiple_of,
+                    multiple_of_mode,
                 } => {
                     if min.is_none_or(|m| v >= m) {
                         min = Some(v);
@@ -1066,6 +1077,7 @@ fn apply_zod_modifier(
                         max,
                         max_exclusive,
                         multiple_of,
+                        multiple_of_mode,
                     })
                 }
                 _ => None,
@@ -1083,6 +1095,7 @@ fn apply_zod_modifier(
                     mut max,
                     mut max_exclusive,
                     multiple_of,
+                    multiple_of_mode,
                 } => {
                     if max.is_none_or(|m| v <= m) {
                         max = Some(v);
@@ -1097,6 +1110,7 @@ fn apply_zod_modifier(
                         max,
                         max_exclusive,
                         multiple_of,
+                        multiple_of_mode,
                     })
                 }
                 _ => None,
@@ -1115,6 +1129,7 @@ fn apply_zod_modifier(
                     mut max,
                     mut max_exclusive,
                     multiple_of,
+                    multiple_of_mode,
                 } => {
                     match method {
                         "positive" => {
@@ -1154,6 +1169,7 @@ fn apply_zod_modifier(
                         max,
                         max_exclusive,
                         multiple_of,
+                        multiple_of_mode,
                     })
                 }
                 _ => None,
@@ -1164,6 +1180,11 @@ fn apply_zod_modifier(
             if v <= 0.0 || !v.is_finite() {
                 return None;
             }
+            let mode = match env.version {
+                ZodMajorVersion::V4 => MultipleOfMode::ZodV4,
+                ZodMajorVersion::V3 => MultipleOfMode::ZodV3,
+                ZodMajorVersion::Unknown => return None,
+            };
             match base {
                 SchemaIr::Number {
                     coerce,
@@ -1174,6 +1195,7 @@ fn apply_zod_modifier(
                     max,
                     max_exclusive,
                     multiple_of: None,
+                    ..
                 } => Some(SchemaIr::Number {
                     coerce,
                     int,
@@ -1183,6 +1205,7 @@ fn apply_zod_modifier(
                     max,
                     max_exclusive,
                     multiple_of: Some(v),
+                    multiple_of_mode: mode,
                 }),
                 _ => None,
             }
@@ -1416,14 +1439,13 @@ fn detect_direct_zod_factory(
     let ret_expr = unwrap_parens(ret.argument.as_ref()?);
 
     // Case A: Single-statement delegation `return _string(ZodString, params);`
-    if body.statements.len() == 1 {
-        if let Expression::CallExpression(call) = ret_expr {
-            if let Expression::Identifier(helper_id) = unwrap_parens(&call.callee) {
-                if let Some(&canon) = zod_core_helpers.get(helper_id.name.as_str()) {
-                    if let Some(Expression::Identifier(cls_id)) =
+    if body.statements.len() == 1
+        && let Expression::CallExpression(call) = ret_expr
+            && let Expression::Identifier(helper_id) = unwrap_parens(&call.callee)
+                && let Some(&canon) = zod_core_helpers.get(helper_id.name.as_str())
+                    && let Some(Expression::Identifier(cls_id)) =
                         call.arguments.first().and_then(|a| a.as_expression()).map(unwrap_parens)
-                    {
-                        if let Some(&cls_name) = zod_classes.get(cls_id.name.as_str()) {
+                        && let Some(&cls_name) = zod_classes.get(cls_id.name.as_str()) {
                             let valid = matches!(
                                 (canon, cls_name),
                                 ("string", "ZodString")
@@ -1437,16 +1459,11 @@ fn detect_direct_zod_factory(
                                 return Some(canon);
                             }
                         }
-                    }
-                }
-            }
-        }
-    }
 
     // Case B: Direct `return new <ZodClass>(...)` constructor
-    if let Expression::NewExpression(ne) = ret_expr {
-        if let Expression::Identifier(cls_id) = unwrap_parens(&ne.callee) {
-            if let Some(&cls_name) = zod_classes.get(cls_id.name.as_str()) {
+    if let Expression::NewExpression(ne) = ret_expr
+        && let Expression::Identifier(cls_id) = unwrap_parens(&ne.callee)
+            && let Some(&cls_name) = zod_classes.get(cls_id.name.as_str()) {
                 let sp = func.span();
                 let fn_text = &source[sp.start as usize..sp.end as usize];
                 return match cls_name {
@@ -1469,8 +1486,6 @@ fn detect_direct_zod_factory(
                     _ => None,
                 };
             }
-        }
-    }
 
     None
 }

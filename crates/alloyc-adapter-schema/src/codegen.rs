@@ -1,4 +1,4 @@
-use crate::ir::{ObjectMode, SchemaIr, StringStep};
+use crate::ir::{MultipleOfMode, ObjectMode, SchemaIr, StringStep};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 fn js_str(s: &str) -> String {
@@ -450,16 +450,24 @@ fn try_extract_disc_literal<'a>(opt: &'a SchemaIr, disc_key: &str) -> Option<&'a
     None
 }
 
-fn emit_object_body(
-    fields: &[crate::ir::ObjectFieldIr],
+struct ObjectEmitSpec<'a> {
+    fields: &'a [crate::ir::ObjectFieldIr],
     strict: bool,
     mode: ObjectMode,
-    catchall: Option<&SchemaIr>,
+    catchall: Option<&'a SchemaIr>,
     skip_strict_check: bool,
     preserve_descriptors: bool,
-    ectx: &EmitCtx<'_>,
-    st: &mut EmitState,
-) -> String {
+}
+
+fn emit_object_body(spec: ObjectEmitSpec<'_>, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String {
+    let ObjectEmitSpec {
+        fields,
+        strict,
+        mode,
+        catchall,
+        skip_strict_check,
+        preserve_descriptors,
+    } = spec;
     let err_sym = ectx.err_sym;
     let fail_fn = ectx.fail_fn;
     let err_path = ectx.err_path;
@@ -705,6 +713,7 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
             max,
             max_exclusive,
             multiple_of,
+            multiple_of_mode,
         } => {
             let mut b = String::new();
             if *coerce {
@@ -746,9 +755,28 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                 ));
             }
             if let Some(step) = multiple_of {
-                b.push_str(&format!(
-                    "if(Math.abs(v%{step})>1e-12&&Math.abs(Math.abs(v%{step})-{step})>1e-12)return {fail_fn}(\"Invalid multiple\");"
-                ));
+                match multiple_of_mode {
+                    MultipleOfMode::ExactMod => {
+                        // Audit #13 R13-17: Valibot `v.multipleOf(step)` and ArkType `number % step`
+                        // use exact IEEE-754 remainder (`v % step === 0`).
+                        b.push_str(&format!(
+                            "if(v%{step}!==0)return {fail_fn}(\"Invalid multiple\");"
+                        ));
+                    }
+                    MultipleOfMode::ZodV4 => {
+                        // Zod v4 `floatSafeRemainder(v, step) === 0`: scaled 4*EPSILON ratio check.
+                        // Use `!(diff < tol)` so NaN (if v/step overflows to Infinity) also fails.
+                        b.push_str(&format!(
+                            "{{const _q=v/{step},_r=Math.round(_q);if(!(Math.abs(_q-_r)<4*Number.EPSILON*Math.max(Math.abs(_q),1)))return {fail_fn}(\"Invalid multiple\")}}"
+                        ));
+                    }
+                    MultipleOfMode::ZodV3 => {
+                        // Zod v3 `floatSafeRemainder(v, step) === 0`: decimal-place integer scaling.
+                        b.push_str(&format!(
+                            "{{const _vd=(String(v).split(\".\")[1]||\"\").length,_sd=(String({step}).split(\".\")[1]||\"\").length,_dc=_vd>_sd?_vd:_sd,_vi=Number.parseInt(v.toFixed(_dc).replace(\".\",\"\")),_si=Number.parseInt(({step}).toFixed(_dc).replace(\".\",\"\"));if((_vi%_si)/10**_dc!==0)return {fail_fn}(\"Invalid multiple\")}}"
+                        ));
+                    }
+                }
             }
             b.push_str("return v;");
             b
@@ -925,21 +953,72 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
             catchall,
             preserve_descriptors,
         } => emit_object_body(
-            fields,
-            *strict,
-            *mode,
-            catchall.as_deref(),
-            false,
-            *preserve_descriptors,
+            ObjectEmitSpec {
+                fields,
+                strict: *strict,
+                mode: *mode,
+                catchall: catchall.as_deref(),
+                skip_strict_check: false,
+                preserve_descriptors: *preserve_descriptors,
+            },
             ectx,
             st,
         ),
-        SchemaIr::Record { value, key } => {
+        SchemaIr::Record {
+            value,
+            key,
+            exhaustive,
+        } => {
             let val_fn = emit_node_fn(value, ectx, st);
-            if let Some(key_schema) = key {
+            if *exhaustive
+                && let Some(SchemaIr::Enum { values }) = key.as_deref()
+            {
+                // Audit #13 R13-16: Zod v4 `z.record(z.enum([...]), V)` requires EVERY enum key
+                // to be validated against V and rejects any unrecognized own enumerable key.
+                // A declared `"__proto__"` key is allowed (not unrecognized) and stripped from output.
+                let mut unique_keys: Vec<&str> = Vec::with_capacity(values.len());
+                for ev in values {
+                    if !unique_keys.contains(&ev.as_str()) {
+                        unique_keys.push(ev.as_str());
+                    }
+                }
+                let mut b = format!(
+                    "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");"
+                );
+                if unique_keys.is_empty() {
+                    b.push_str(&format!(
+                        "for(const k of Object.keys(v))return {fail_fn}(\"Unrecognized key\",[k]);return{{}};"
+                    ));
+                } else {
+                    let allowed: Vec<String> = unique_keys
+                        .iter()
+                        .map(|k| format!("k!=={}", js_str(k)))
+                        .collect();
+                    b.push_str(&format!(
+                        "for(const k of Object.keys(v))if({})return {fail_fn}(\"Unrecognized key\",[k]);const o={{}};",
+                        allowed.join("&&")
+                    ));
+                    for (ki, ev) in unique_keys.iter().enumerate() {
+                        if *ev == "__proto__" {
+                            continue;
+                        }
+                        let read = prop_access("v", ev);
+                        let write = prop_access("o", ev);
+                        let key_js = js_str(ev);
+                        let rv = format!("_r{ki}");
+                        b.push_str(&format!(
+                            "const {rv}={val_fn}({read});if({rv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}{write}={rv};"
+                        ));
+                    }
+                    b.push_str("return o;");
+                }
+                b
+            } else if let Some(key_schema) = key {
                 let key_fn = emit_node_fn(key_schema, ectx, st);
+                // Audit #13 R13-15: Re-check `kr === "__proto__"` AFTER `key_fn(k)` runs so key
+                // transforms like `z.string().trim()` on `" __proto__ "` cannot pollute `o`'s prototype.
                 format!(
-                    "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const kr={key_fn}(k);if(kr==={err_sym}){{{err_path}=[k];return {err_sym}}}const r={val_fn}(v[k]);if(r==={err_sym}){{{err_path}={err_path}?[k,...{err_path}]:[k];return {err_sym}}}o[kr]=r}}return o;"
+                    "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const kr={key_fn}(k);if(kr==={err_sym}){{{err_path}=[k];return {err_sym}}}if(kr===\"__proto__\")continue;const r={val_fn}(v[k]);if(r==={err_sym}){{{err_path}={err_path}?[k,...{err_path}]:[k];return {err_sym}}}o[kr]=r}}return o;"
                 )
             } else {
                 format!(
@@ -1045,13 +1124,35 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                         ));
                     }
                 }
-                let l_body = emit_object_body(lf, *ls, *lm, lca.as_deref(), true, false, ectx, st);
+                let l_body = emit_object_body(
+                    ObjectEmitSpec {
+                        fields: lf,
+                        strict: *ls,
+                        mode: *lm,
+                        catchall: lca.as_deref(),
+                        skip_strict_check: true,
+                        preserve_descriptors: false,
+                    },
+                    ectx,
+                    st,
+                );
                 let l_id = st.counter;
                 st.counter += 1;
                 let l_fn = format!("{}_n{l_id}", ectx.prefix);
                 st.decls.push_str(&format!("function {l_fn}(v){{{l_body}}}\n"));
 
-                let r_body = emit_object_body(rf, *rs, *rm, rca.as_deref(), true, false, ectx, st);
+                let r_body = emit_object_body(
+                    ObjectEmitSpec {
+                        fields: rf,
+                        strict: *rs,
+                        mode: *rm,
+                        catchall: rca.as_deref(),
+                        skip_strict_check: true,
+                        preserve_descriptors: false,
+                    },
+                    ectx,
+                    st,
+                );
                 let r_id = st.counter;
                 st.counter += 1;
                 let r_fn = format!("{}_n{r_id}", ectx.prefix);

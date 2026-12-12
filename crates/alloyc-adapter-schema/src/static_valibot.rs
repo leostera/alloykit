@@ -1,5 +1,5 @@
 use crate::closed_fn::verify_closed_pure_fn;
-use crate::ir::{ObjectFieldIr, ObjectMode, SchemaIr, StringStep};
+use crate::ir::{MultipleOfMode, ObjectFieldIr, ObjectMode, SchemaIr, StringStep};
 use oxc_ast::ast::{
     ArrowFunctionBody, BindingPattern, Expression, ObjectPropertyKind, Program, PropertyKey,
     Statement, UnaryOperator,
@@ -442,6 +442,7 @@ fn try_extract_valibot_inner(
             max: None,
             max_exclusive: false,
             multiple_of: None,
+            multiple_of_mode: MultipleOfMode::ExactMod,
         }),
         "boolean" if call.arguments.len() <= 1 => Some(SchemaIr::Boolean { coerce: false }),
         "null_" if call.arguments.len() <= 1 => Some(SchemaIr::Null),
@@ -722,6 +723,7 @@ fn try_extract_valibot_inner(
             Some(SchemaIr::Record {
                 value: Box::new(value),
                 key,
+                exhaustive: false,
             })
         }
         "union" if !call.arguments.is_empty() && call.arguments.len() <= 2 => {
@@ -858,6 +860,7 @@ fn apply_valibot_pipe_step(
                 max: None,
                 max_exclusive: false,
                 multiple_of: None,
+                multiple_of_mode: MultipleOfMode::ExactMod,
             }),
         }),
         "toString" => {
@@ -1003,6 +1006,7 @@ fn apply_valibot_pipe_step(
                     max,
                     max_exclusive,
                     multiple_of,
+                    multiple_of_mode,
                     ..
                 } = num
                 else {
@@ -1045,6 +1049,7 @@ fn apply_valibot_pipe_step(
                             return false;
                         }
                         *multiple_of = Some(v);
+                        *multiple_of_mode = MultipleOfMode::ExactMod;
                     }
                     _ => return false,
                 }
@@ -1073,6 +1078,7 @@ fn apply_valibot_pipe_step(
                 max: None,
                 max_exclusive: false,
                 multiple_of: None,
+                multiple_of_mode: MultipleOfMode::ExactMod,
             };
             if apply_to_num(&mut num) {
                 Some(SchemaIr::Pipe {

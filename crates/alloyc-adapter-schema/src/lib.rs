@@ -258,7 +258,8 @@ function __ak_inspect_zod(s, seen, ctx) {
       } else if (cd.check === "custom" || cd.check === "super_refine") { setReason("refine"); return null; }
       else { setReason("number_check"); return null; }
     }
-    return { kind: "number", coerce: !!def.coerce, int: isInt, finite: true, min, min_exclusive, max, max_exclusive, multiple_of };
+    const multiple_of_mode = s._zod ? "zod_v4" : "zod_v3";
+    return { kind: "number", coerce: !!def.coerce, int: isInt, finite: true, min, min_exclusive, max, max_exclusive, multiple_of, multiple_of_mode };
   }
   if (t === "boolean" || t === "ZodBoolean") {
     if (__ak_has_checks(def)) { setReason("refine"); return null; }
@@ -468,8 +469,13 @@ function __ak_inspect_zod(s, seen, ctx) {
         return null;
       }
     }
+    const hasEnumerableKeys = !!(s._zod && !def.partial && def.keyType && def.keyType._zod && def.keyType._zod.values);
+    if (hasEnumerableKeys && (!keyIr || keyIr.kind !== "enum")) {
+      setReason("record_key");
+      return null;
+    }
     const vIr = __ak_inspect_zod(def.valueType, seen, ctx);
-    return vIr ? { kind: "record", value: vIr, key: keyIr } : null;
+    return vIr ? { kind: "record", value: vIr, key: keyIr, exhaustive: hasEnumerableKeys } : null;
   }
   if (t === "union" || t === "ZodUnion" || t === "ZodDiscriminatedUnion") {
     if (__ak_has_checks(def)) { setReason("refine"); return null; }
@@ -520,7 +526,7 @@ function __ak_apply_valibot_trailing(base, actions, seen, ctx) {
       if (act.type === "brand" || act.type === "flavor") continue;
       if (act.type === "readonly") { cur = { kind: "readonly", inner: cur }; continue; }
       if (act.type === "to_number") {
-        cur = { kind: "pipe", input: cur, output: { kind: "number", coerce: true, int: false, finite: false, min: null, min_exclusive: false, max: null, max_exclusive: false, multiple_of: null } };
+        cur = { kind: "pipe", input: cur, output: { kind: "number", coerce: true, int: false, finite: false, min: null, min_exclusive: false, max: null, max_exclusive: false, multiple_of: null, multiple_of_mode: "exact_mod" } };
         continue;
       }
       if (act.type === "to_string") {
@@ -571,7 +577,7 @@ function __ak_apply_valibot_trailing(base, actions, seen, ctx) {
       }
       const numTarget = cur.kind === "number" ? cur : (cur.kind === "pipe" && cur.output && cur.output.kind === "number" ? cur.output : null);
       if (act.type === "integer" || act.type === "finite" || act.type === "min_value" || act.type === "max_value" || act.type === "gt_value" || act.type === "lt_value" || act.type === "multiple_of") {
-        const nt = numTarget || { kind: "number", coerce: false, int: false, finite: false, min: null, min_exclusive: false, max: null, max_exclusive: false, multiple_of: null };
+        const nt = numTarget || { kind: "number", coerce: false, int: false, finite: false, min: null, min_exclusive: false, max: null, max_exclusive: false, multiple_of: null, multiple_of_mode: "exact_mod" };
         let ok = false;
         if (act.type === "integer") { nt.int = true; ok = true; }
         else if (act.type === "finite") { nt.finite = true; ok = true; }
@@ -589,6 +595,7 @@ function __ak_apply_valibot_trailing(base, actions, seen, ctx) {
           ok = true;
         } else if (act.type === "multiple_of" && typeof act.requirement === "number" && act.requirement > 0 && nt.multiple_of === null) {
           nt.multiple_of = act.requirement;
+          nt.multiple_of_mode = "exact_mod";
           ok = true;
         }
         if (ok) {
@@ -668,7 +675,7 @@ function __ak_inspect_valibot(s, seen, ctx, skipFallback) {
       return entry.used ? { kind: "rec", id, body } : body;
     }
     case "string": return { kind: "string", coerce: false, steps: [] };
-    case "number": return { kind: "number", coerce: false, int: false, finite: false, min: null, min_exclusive: false, max: null, max_exclusive: false, multiple_of: null };
+    case "number": return { kind: "number", coerce: false, int: false, finite: false, min: null, min_exclusive: false, max: null, max_exclusive: false, multiple_of: null, multiple_of_mode: "exact_mod" };
     case "boolean": return { kind: "boolean", coerce: false };
     case "date": return { kind: "date", coerce: false, min_ms: null, max_ms: null };
     case "null": return { kind: "null" };
@@ -774,7 +781,7 @@ function __ak_inspect_valibot(s, seen, ctx, skipFallback) {
         }
       }
       const vIr = __ak_inspect_valibot(s.value, seen, ctx, false);
-      return vIr ? { kind: "record", value: vIr, key: keyIr } : null;
+      return vIr ? { kind: "record", value: vIr, key: keyIr, exhaustive: false } : null;
     }
     case "union": {
       const opts = [];
@@ -842,7 +849,7 @@ function __ak_inspect_arktype(s, seen, ctx) {
       case "domain": {
         const d = inner.domain;
         if (d === "string") return { kind: "string", coerce: false, steps: [] };
-        if (d === "number") return { kind: "number", coerce: false, int: false, finite: true, min: null, min_exclusive: false, max: null, max_exclusive: false, multiple_of: null };
+        if (d === "number") return { kind: "number", coerce: false, int: false, finite: true, min: null, min_exclusive: false, max: null, max_exclusive: false, multiple_of: null, multiple_of_mode: "exact_mod" };
         if (d === "boolean") return { kind: "boolean", coerce: false };
         if (d === "null") return { kind: "null" };
         if (d === "undefined") return { kind: "undefined" };
@@ -987,7 +994,7 @@ function __ak_inspect_arktype(s, seen, ctx) {
             max = r.rule;
             max_exclusive = !!r.exclusive;
           }
-          return { kind: "number", coerce: false, int, finite: true, min, min_exclusive, max, max_exclusive, multiple_of };
+          return { kind: "number", coerce: false, int, finite: true, min, min_exclusive, max, max_exclusive, multiple_of, multiple_of_mode: "exact_mod" };
         }
         if (proto === Array) {
           let min = null, max = null, exact_len = null;
@@ -1622,13 +1629,11 @@ impl BundleAdapter for SchemaAdapter {
                 for stmt in &ctx.program.body {
                     if let Statement::VariableDeclaration(vd) = stmt {
                         for d in &vd.declarations {
-                            if let (BindingPattern::BindingIdentifier(lhs), Some(init)) = (&d.id, &d.init) {
-                                if let Expression::Identifier(rhs) = unwrap_parens(init) {
-                                    if hono_wrapper_fns.contains(rhs.name.as_str()) {
+                            if let (BindingPattern::BindingIdentifier(lhs), Some(init)) = (&d.id, &d.init)
+                                && let Expression::Identifier(rhs) = unwrap_parens(init)
+                                    && hono_wrapper_fns.contains(rhs.name.as_str()) {
                                         hono_wrapper_fns.insert(lhs.name.as_str().to_string());
                                     }
-                                }
-                            }
                         }
                     }
                 }
@@ -1796,8 +1801,8 @@ impl BundleAdapter for SchemaAdapter {
                         if resolved_ir.contains_key(v) {
                             continue;
                         }
-                        if let Some(&init_expr) = decl_exprs.get(v.as_str()) {
-                            if let Some(ir) = static_zod::try_extract_zod_expr_for_binding(
+                        if let Some(&init_expr) = decl_exprs.get(v.as_str())
+                            && let Some(ir) = static_zod::try_extract_zod_expr_for_binding(
                                 Some(v.as_str()),
                                 init_expr,
                                 &static_env,
@@ -1805,7 +1810,6 @@ impl BundleAdapter for SchemaAdapter {
                             ) {
                                 resolved_ir.insert(v.clone(), ir);
                             }
-                        }
                     }
                     if resolved_ir.len() == prev {
                         break;
@@ -1841,8 +1845,7 @@ impl BundleAdapter for SchemaAdapter {
                             let sp = expr.span();
                             if let Some(tmp) =
                                 self.span_to_tmp.get(&(sp.start as usize, sp.end as usize))
-                            {
-                                if let Some(ir) =
+                                && let Some(ir) =
                                     static_zod::try_extract_zod_expr(expr, self.env, self.resolved)
                                 {
                                     self.out.insert(
@@ -1853,7 +1856,6 @@ impl BundleAdapter for SchemaAdapter {
                                         },
                                     );
                                 }
-                            }
                             walk::walk_expression(self, expr);
                         }
                     }
@@ -1875,8 +1877,8 @@ impl BundleAdapter for SchemaAdapter {
                         if inspected_map.contains_key(v) || resolved_val_ir.contains_key(v) {
                             continue;
                         }
-                        if let Some(&init_expr) = decl_exprs.get(v.as_str()) {
-                            if let Some(ir) = static_valibot::try_extract_valibot_expr_for_binding(
+                        if let Some(&init_expr) = decl_exprs.get(v.as_str())
+                            && let Some(ir) = static_valibot::try_extract_valibot_expr_for_binding(
                                 Some(v.as_str()),
                                 init_expr,
                                 ctx.source,
@@ -1885,7 +1887,6 @@ impl BundleAdapter for SchemaAdapter {
                             ) {
                                 resolved_val_ir.insert(v.clone(), ir);
                             }
-                        }
                     }
                     if resolved_val_ir.len() == prev {
                         break;
@@ -1933,8 +1934,7 @@ impl BundleAdapter for SchemaAdapter {
                             let sp = expr.span();
                             if let Some(tmp) =
                                 self.span_to_tmp.get(&(sp.start as usize, sp.end as usize))
-                            {
-                                if let Some(ir) =
+                                && let Some(ir) =
                                     static_valibot::try_extract_valibot_expr_for_binding(
                                         None,
                                         expr,
@@ -1951,7 +1951,6 @@ impl BundleAdapter for SchemaAdapter {
                                         },
                                     );
                                 }
-                            }
                             walk::walk_expression(self, expr);
                         }
                     }
@@ -2609,7 +2608,7 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
         let decls = self.decl_inits;
         let pred = |n: &str| decls.contains_key(n);
         if let Some(id) = &func.id {
-            self.scope.push_if(id.name.as_str(), &pred);
+            self.scope.push_if(id.name.as_str(), pred);
         }
         for p in &func.params.items {
             push_scanner_binding_filtered(&p.pattern, &mut self.scope, &pred);
@@ -2710,16 +2709,14 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
         &mut self,
         me: &oxc_ast::ast::ComputedMemberExpression<'a>,
     ) {
-        if let Expression::StringLiteral(lit) = unwrap_parens(&me.expression) {
-            if lit.value.as_str() == Some("~standard") {
-                if let Expression::Identifier(id) = unwrap_parens(&me.object) {
+        if let Expression::StringLiteral(lit) = unwrap_parens(&me.expression)
+            && lit.value.as_str() == Some("~standard")
+                && let Expression::Identifier(id) = unwrap_parens(&me.object) {
                     let name = id.name.as_str();
                     if self.decl_inits.contains_key(name) && !self.scope.is_shadowed(name) {
                         self.candidates.insert(name.to_string());
                     }
                 }
-            }
-        }
         walk::walk_computed_member_expression(self, me);
     }
 
@@ -2758,8 +2755,7 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
                         _ => None,
                     }
                     && call.arguments.len() >= 2
-                {
-                    if let Some(arg0) = call.arguments[0].as_expression() {
+                    && let Some(arg0) = call.arguments[0].as_expression() {
                         let a0u = unwrap_parens(arg0);
                         if let Expression::Identifier(id) = a0u {
                             if self.decl_inits.contains_key(id.name.as_str())
@@ -2811,7 +2807,6 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
                             }
                         }
                     }
-                }
             }
             // Handle namespace Hono validator calls (`ns.validator("json", schema)` / `ns.sValidator(...)`)
             if (matches!(prop, "zValidator" | "sValidator" | "vValidator")
@@ -2886,20 +2881,17 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
                 }
             }
             // Handle Standard Schema RPC builder hooks: `.input(Schema)` / `.output(Schema)`
-            if matches!(prop, "input" | "output") && call.arguments.len() == 1 {
-                if let Some(arg0) = call.arguments[0].as_expression() {
-                    if let Expression::Identifier(id) = unwrap_parens(arg0) {
-                        if self.decl_inits.contains_key(id.name.as_str()) {
+            if matches!(prop, "input" | "output") && call.arguments.len() == 1
+                && let Some(arg0) = call.arguments[0].as_expression()
+                    && let Expression::Identifier(id) = unwrap_parens(arg0)
+                        && self.decl_inits.contains_key(id.name.as_str()) {
                             self.candidates.insert(id.name.as_str().to_string());
                         }
-                    }
-                }
-            }
             // R10-10a: ONLY rewrite `obj.compile(Schema, opts?)` if `obj` is a verified Zod namespace!
-            if prop == "compile" && !call.arguments.is_empty() && call.arguments.len() <= 2 {
-                if let Expression::Identifier(obj_id) = unwrap_parens(&me.object) {
-                    if self.zod_namespaces.contains(obj_id.name.as_str()) {
-                        if let Some(arg0) = call.arguments[0].as_expression() {
+            if prop == "compile" && !call.arguments.is_empty() && call.arguments.len() <= 2
+                && let Expression::Identifier(obj_id) = unwrap_parens(&me.object)
+                    && self.zod_namespaces.contains(obj_id.name.as_str())
+                        && let Some(arg0) = call.arguments[0].as_expression() {
                             let mut rc = RefCollector {
                                 refs: FxHashSet::default(),
                             };
@@ -2915,9 +2907,6 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
                                 kind: CompileSiteKind::ZodCompile,
                             });
                         }
-                    }
-                }
-            }
         }
 
         // 2. Direct call: zValidator("json", schema) / sValidator / vValidator / hono-openapi validator / compile / valibot parse/safeParse/is
@@ -2928,12 +2917,12 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
                 || (self.has_hono_validator
                     && fn_name.trim_end_matches(|c: char| c.is_ascii_digit()) == "validator");
             if is_hono_validator_call {
-                if call.arguments.len() >= 2 {
-                    if let (Some(a0), Some(a1)) = (
+                if call.arguments.len() >= 2
+                    && let (Some(a0), Some(a1)) = (
                         call.arguments[0].as_expression(),
                         call.arguments[1].as_expression(),
-                    ) {
-                        if is_valid_hono_target_str(a0) {
+                    )
+                        && is_valid_hono_target_str(a0) {
                             let a1u = unwrap_parens(a1);
                             if let Expression::Identifier(sid) = a1u {
                                 if self.decl_inits.contains_key(sid.name.as_str()) {
@@ -2956,8 +2945,6 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
                                 ));
                             }
                         }
-                    }
-                }
             } else if let Some(&v_method) = self.valibot_call_fns.get(fn_name)
                 && call.arguments.len() >= 2
             {
@@ -3178,7 +3165,7 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'a> {
         let mark = self.scope.mark();
         let pred = |n: &str| self.safe_vars.contains(n);
         if let Some(id) = &func.id {
-            self.scope.push_if(id.name.as_str(), &pred);
+            self.scope.push_if(id.name.as_str(), pred);
         }
         for p in &func.params.items {
             push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
@@ -3238,16 +3225,14 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'a> {
         &mut self,
         me: &oxc_ast::ast::ComputedMemberExpression<'a>,
     ) {
-        if let Expression::StringLiteral(lit) = unwrap_parens(&me.expression) {
-            if lit.value.as_str() == Some("~standard") {
-                if let Expression::Identifier(id) = unwrap_parens(&me.object) {
+        if let Expression::StringLiteral(lit) = unwrap_parens(&me.expression)
+            && lit.value.as_str() == Some("~standard")
+                && let Expression::Identifier(id) = unwrap_parens(&me.object) {
                     let name = id.name.as_str();
                     if self.safe_vars.contains(name) && !self.scope.is_shadowed(name) {
                         return;
                     }
                 }
-            }
-        }
         walk::walk_computed_member_expression(self, me);
     }
 
@@ -3298,30 +3283,24 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'a> {
                 && call.arguments.len() >= 2
             {
                 for (ai, arg) in call.arguments.iter().enumerate() {
-                    if ai == 1 {
-                        if let Some(Expression::Identifier(sid)) =
+                    if ai == 1
+                        && let Some(Expression::Identifier(sid)) =
                             arg.as_expression().map(unwrap_parens)
-                        {
-                            if self.safe_vars.contains(sid.name.as_str()) {
+                            && self.safe_vars.contains(sid.name.as_str()) {
                                 continue;
                             }
-                        }
-                    }
                     self.visit_argument(arg);
                 }
                 return;
             }
             if self.valibot_call_fns.contains_key(fn_name) && call.arguments.len() >= 2 {
                 for (ai, arg) in call.arguments.iter().enumerate() {
-                    if ai == 0 {
-                        if let Some(Expression::Identifier(sid)) =
+                    if ai == 0
+                        && let Some(Expression::Identifier(sid)) =
                             arg.as_expression().map(unwrap_parens)
-                        {
-                            if self.safe_vars.contains(sid.name.as_str()) {
+                            && self.safe_vars.contains(sid.name.as_str()) {
                                 continue;
                             }
-                        }
-                    }
                     self.visit_argument(arg);
                 }
                 return;
@@ -3335,17 +3314,14 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'a> {
             {
                 self.visit_expression(&me.object);
                 for (ai, arg) in call.arguments.iter().enumerate() {
-                    if ai == 0 {
-                        if let Some(Expression::Identifier(sid)) =
+                    if ai == 0
+                        && let Some(Expression::Identifier(sid)) =
                             arg.as_expression().map(unwrap_parens)
-                        {
-                            if self.safe_vars.contains(sid.name.as_str())
+                            && self.safe_vars.contains(sid.name.as_str())
                                 && !self.scope.is_shadowed(sid.name.as_str())
                             {
                                 continue;
                             }
-                        }
-                    }
                     self.visit_argument(arg);
                 }
                 return;
@@ -3356,25 +3332,22 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'a> {
             {
                 self.visit_expression(&me.object);
                 for (ai, arg) in call.arguments.iter().enumerate() {
-                    if ai == 1 {
-                        if let Some(Expression::Identifier(sid)) =
+                    if ai == 1
+                        && let Some(Expression::Identifier(sid)) =
                             arg.as_expression().map(unwrap_parens)
-                        {
-                            if self.safe_vars.contains(sid.name.as_str())
+                            && self.safe_vars.contains(sid.name.as_str())
                                 && !self.scope.is_shadowed(sid.name.as_str())
                             {
                                 continue;
                             }
-                        }
-                    }
                     self.visit_argument(arg);
                 }
                 return;
             }
         }
-        if let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) {
-            if matches!(me.property.name.as_str(), "input" | "output") && call.arguments.len() == 1 {
-                if let Some(Expression::Identifier(sid)) =
+        if let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
+            && matches!(me.property.name.as_str(), "input" | "output") && call.arguments.len() == 1
+                && let Some(Expression::Identifier(sid)) =
                     call.arguments[0].as_expression().map(unwrap_parens)
                 {
                     let sname = sid.name.as_str();
@@ -3383,8 +3356,6 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'a> {
                         return;
                     }
                 }
-            }
-        }
         walk::walk_call_expression(self, call);
     }
 
@@ -3435,14 +3406,13 @@ fn looks_like_route_reg(expr: &Expression<'_>) -> bool {
     let mut cur = unwrap_parens(expr);
     while let Expression::CallExpression(call) = cur {
         if let Some(me) = call.callee.as_member_expression() {
-            if let Some(m) = me.static_property_name().and_then(|s| s.as_str()) {
-                if matches!(
+            if let Some(m) = me.static_property_name().and_then(|s| s.as_str())
+                && matches!(
                     m,
                     "get" | "post" | "put" | "delete" | "patch" | "options" | "all" | "use" | "route"
                 ) {
                     return true;
                 }
-            }
             cur = unwrap_parens(me.object());
         } else {
             break;
@@ -3550,13 +3520,12 @@ fn slice_in_bundle_vars<'a>(
         };
         rc.visit_statement(stmt);
 
-        if let Statement::ExpressionStatement(es) = stmt {
-            if !looks_like_route_reg(&es.expression) {
+        if let Statement::ExpressionStatement(es) = stmt
+            && !looks_like_route_reg(&es.expression) {
                 for &r in &rc.refs {
                     mutators_by_name.entry(r).or_default().push(idx);
                 }
             }
-        }
 
         for &n in &names {
             defs.insert(n, idx);
@@ -3591,8 +3560,8 @@ fn slice_in_bundle_vars<'a>(
             }
         }
         let refs = &stmt_refs[cur_idx];
-        if refs.contains("globalThis") {
-            if let Some(gmuts) = mutators_by_name.get("globalThis") {
+        if refs.contains("globalThis")
+            && let Some(gmuts) = mutators_by_name.get("globalThis") {
                 for &mi in gmuts {
                     if !included[mi] {
                         included[mi] = true;
@@ -3600,16 +3569,13 @@ fn slice_in_bundle_vars<'a>(
                     }
                 }
             }
-        }
         for &r in refs {
-            if visited_names.insert(r) {
-                if let Some(&d_idx) = defs.get(r) {
-                    if !included[d_idx] {
+            if visited_names.insert(r)
+                && let Some(&d_idx) = defs.get(r)
+                    && !included[d_idx] {
                         included[d_idx] = true;
                         queue.push(d_idx);
                     }
-                }
-            }
         }
     }
 
@@ -3694,7 +3660,7 @@ impl PooledQuickJs {
         self.deadline_ns.store(u64::MAX, Ordering::Relaxed);
 
         self.evals = self.evals.wrapping_add(1);
-        if self.evals % 16 == 0 {
+        if self.evals.is_multiple_of(16) {
             self.rt.run_gc();
         }
         result
@@ -4375,6 +4341,7 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
                             max: None,
                             max_exclusive: false,
                             multiple_of: None,
+                            multiple_of_mode: crate::ir::MultipleOfMode::ZodV4,
                         }),
                     },
                 },
@@ -4597,6 +4564,7 @@ export const mw2 = validator2("query", object({ q: string() }));
             int: true,
             finite: true,
             multiple_of: None,
+            multiple_of_mode: crate::ir::MultipleOfMode::ZodV4,
             coerce: false,
         };
         let zod_js = emit_zod_parser(&int_ir, "__ak_z");
@@ -4655,5 +4623,142 @@ export function parse(v) {
             target: &alloyc_air::CLOUDFLARE_WORKERD_V8,
         };
         assert!(user_code_uses_arktype_errors_instanceof(&ctx));
+    }
+
+    #[test]
+    fn r13_15_16_17_record_proto_exhaustive_enum_and_multiple_of_parity() {
+        use crate::ir::{MultipleOfMode, ObjectFieldIr, ObjectMode, StringStep};
+
+        // 1. R13-15: Record with key transform (`z.string().trim()`) must guard `kr === "__proto__"`
+        //    AFTER running `key_fn(k)` so `" __proto__ "` never pollutes `o`'s prototype.
+        let mut trimmed_str = SchemaIr::plain_string();
+        if let SchemaIr::String { ref mut steps, .. } = trimmed_str {
+            steps.push(StringStep::Trim);
+        }
+        let rec_proto_ir = SchemaIr::Record {
+            key: Some(Box::new(trimmed_str)),
+            value: Box::new(SchemaIr::Object {
+                fields: vec![ObjectFieldIr {
+                    key: "admin".to_string(),
+                    schema: SchemaIr::Boolean { coerce: false },
+                }],
+                strict: false,
+                mode: ObjectMode::Strip,
+                catchall: None,
+                preserve_descriptors: false,
+            }),
+            exhaustive: false,
+        };
+        let rec_proto_js = emit_zod_parser(&rec_proto_ir, "__ak_r15");
+
+        // 2. R13-16: Zod v4 exhaustive enum-keyed record requires all enum keys & rejects extras,
+        //    whereas non-exhaustive (Zod v3 / Valibot) allows partial subsets.
+        let enum_rec_exhaustive = SchemaIr::Record {
+            key: Some(Box::new(SchemaIr::Enum {
+                values: vec!["a".to_string(), "b".to_string()],
+            })),
+            value: Box::new(SchemaIr::plain_number()),
+            exhaustive: true,
+        };
+        let enum_rec_partial = SchemaIr::Record {
+            key: Some(Box::new(SchemaIr::Enum {
+                values: vec!["a".to_string(), "b".to_string()],
+            })),
+            value: Box::new(SchemaIr::plain_number()),
+            exhaustive: false,
+        };
+        let enum_ex_js = emit_zod_parser(&enum_rec_exhaustive, "__ak_r16e");
+        let enum_part_js = emit_valibot_parser(&enum_rec_partial, "__ak_r16p");
+
+        // 3. R13-17: Valibot multipleOf(0.1) uses exact IEEE-754 `%` (0.3/1.0/2.0 fail, 0.2/0 pass);
+        //    Zod v4 multipleOf(0.1) uses floatSafeRemainder (0.3/1.0/2.0 pass, 0.35/0.15 fail).
+        let val_mult_ir = SchemaIr::Number {
+            coerce: false,
+            int: false,
+            finite: false,
+            min: None,
+            min_exclusive: false,
+            max: None,
+            max_exclusive: false,
+            multiple_of: Some(0.1),
+            multiple_of_mode: MultipleOfMode::ExactMod,
+        };
+        let zod_mult_ir = SchemaIr::Number {
+            coerce: false,
+            int: false,
+            finite: true,
+            min: None,
+            min_exclusive: false,
+            max: None,
+            max_exclusive: false,
+            multiple_of: Some(0.1),
+            multiple_of_mode: MultipleOfMode::ZodV4,
+        };
+        let val_mult_js = emit_valibot_parser(&val_mult_ir, "__ak_r17v");
+        let zod_mult_js = emit_zod_parser(&zod_mult_ir, "__ak_r17z");
+
+        let rt = Runtime::new().expect("quickjs runtime");
+        let ctx = Context::full(&rt).expect("quickjs context");
+        let out: String = ctx.with(|c| {
+            let script = format!(
+                r#"(() => {{
+                  const RecProto = {rec_proto_js};
+                  const out = RecProto.parse({{ " __proto__ ": {{ admin: true }}, ok: {{ admin: false }} }});
+                  const r15 = {{
+                    admin: out.admin ?? null,
+                    globalAdmin: ({{}}).admin ?? null,
+                    okAdmin: out.ok?.admin ?? null,
+                    ownProto: Object.prototype.hasOwnProperty.call(out, "__proto__"),
+                  }};
+
+                  const EnumEx = {enum_ex_js};
+                  const EnumPart = {enum_part_js};
+                  const r16 = {{
+                    exOnlyA: EnumEx.safeParse({{ a: 1 }}).success,
+                    exBoth: EnumEx.safeParse({{ a: 1, b: 2 }}).success,
+                    exExtra: EnumEx.safeParse({{ a: 1, b: 2, c: 3 }}).success,
+                    partOnlyA: EnumPart.safeParse({{ a: 1 }}).success,
+                    partExtra: EnumPart.safeParse({{ a: 1, c: 3 }}).success,
+                  }};
+
+                  const ValMult = {val_mult_js};
+                  const ZodMult = {zod_mult_js};
+                  const r17 = {{
+                    val: [0, 0.2, 0.3, 0.35, 1.0, 2.0].map(n => ValMult.safeParse(n).success),
+                    zod: [0, 0.2, 0.3, 0.35, 0.15, 1.0, 2.0].map(n => ZodMult.safeParse(n).success),
+                  }};
+                  return JSON.stringify({{ r15, r16, r17 }});
+                }})()"#
+            );
+            c.eval::<String, _>(script).expect("eval audit13 schema")
+        });
+
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("parse json");
+        assert_eq!(
+            parsed["r15"],
+            serde_json::json!({
+                "admin": null,
+                "globalAdmin": null,
+                "okAdmin": false,
+                "ownProto": false,
+            })
+        );
+        assert_eq!(
+            parsed["r16"],
+            serde_json::json!({
+                "exOnlyA": false,
+                "exBoth": true,
+                "exExtra": false,
+                "partOnlyA": true,
+                "partExtra": false,
+            })
+        );
+        assert_eq!(
+            parsed["r17"],
+            serde_json::json!({
+                "val": [true, true, false, false, false, false],
+                "zod": [true, true, true, false, false, true, true],
+            })
+        );
     }
 }

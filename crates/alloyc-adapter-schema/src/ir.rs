@@ -42,6 +42,19 @@ pub enum ObjectMode {
     ArkDelete,
 }
 
+/// Floating-point remainder semantics for `Number.multiple_of`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultipleOfMode {
+    /// Zod v4 `floatSafeRemainder`: scaled `4 * Number.EPSILON` ratio check.
+    #[default]
+    ZodV4,
+    /// Valibot `v.multipleOf(step)` & ArkType `number % step`: exact IEEE-754 `v % step === 0`.
+    ExactMod,
+    /// Zod v3 `floatSafeRemainder`: decimal-place integer scaling.
+    ZodV3,
+}
+
 /// Canonical schema IR shared across Zod v3/v4, Valibot, Standard Schema, and Hono validators.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -88,6 +101,8 @@ pub enum SchemaIr {
         max_exclusive: bool,
         #[serde(default)]
         multiple_of: Option<f64>,
+        #[serde(default)]
+        multiple_of_mode: MultipleOfMode,
     },
     Boolean {
         #[serde(default)]
@@ -166,6 +181,10 @@ pub enum SchemaIr {
         value: Box<SchemaIr>,
         #[serde(default)]
         key: Option<Box<SchemaIr>>,
+        /// Zod v4 `z.record(z.enum([...]), V)` requires every enumerable key to be present
+        /// and rejects any unrecognized own key (unlike Zod v3, Zod v4 `partialRecord`, and Valibot).
+        #[serde(default)]
+        exhaustive: bool,
     },
     Union {
         options: Vec<SchemaIr>,
@@ -235,6 +254,7 @@ impl SchemaIr {
             max: None,
             max_exclusive: false,
             multiple_of: None,
+            multiple_of_mode: MultipleOfMode::ZodV4,
         }
     }
 
@@ -285,7 +305,7 @@ impl SchemaIr {
                 fields.iter_mut().all(|f| f.schema.verify_closed_fns())
                     && catchall.as_mut().is_none_or(|c| c.verify_closed_fns())
             }
-            SchemaIr::Record { value, key } => {
+            SchemaIr::Record { value, key, .. } => {
                 value.verify_closed_fns() && key.as_mut().is_none_or(|k| k.verify_closed_fns())
             }
             SchemaIr::Union { options, .. } => options.iter_mut().all(SchemaIr::verify_closed_fns),
