@@ -1,4 +1,4 @@
-use alloyc_air::schema::{ObjectFieldIr, SchemaIr};
+use crate::ir::{ObjectFieldIr, SchemaIr};
 use oxc_ast::ast::{
     ArrowFunctionBody, BindingPattern, CallExpression, Expression, ObjectPropertyKind, Program,
     PropertyKey, Statement, UnaryOperator,

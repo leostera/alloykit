@@ -43,6 +43,17 @@ violation(File, Line, "only alloyc-adapter-schema may depend on rquickjs") :-
   File != "crates/alloyc-adapter-schema/Cargo.toml",
   matchesRegex(Key, "#dependencies\\.rquickjs").
 
+violation(File, Line, "alloyc-target-* crates may only depend on alloyc-air and alloyc-codegen-js") :-
+  defined_at(Key, File, Line),
+  matchesRegex(File, "^crates/alloyc-target-[^/]+/Cargo\\.toml$"),
+  matchesRegex(Key, "#dependencies\\.(oxc_|rquickjs|alloyc-mir|alloyc-adapter|alloyc-opt|alloyc-target-)").
+
+violation(File, Line, "alloyc-air, alloyc-codegen-js, and alloyc-target-* must never contain framework-specific code (put it in alloyc-adapter-*)") :-
+  rust:text(NodeId, Text),
+  rust:node(NodeId, "string_literal", File, Line, _),
+  matchesRegex(File, "^crates/(alloyc-air|alloyc-codegen-js|alloyc-target-[^/]+)/src/"),
+  matchesRegex(Text, "(SmartRouter|HonoBase|RegExpRouter|__zod_global|\\$Zod|ZodError|initTRPC|createMachine|xstate\\.init)").
+
 violation(File, Line, "crates/alloyc-opt/src must not hardcode framework-specific library markers (declare them on BundleAdapter instead)") :-
   rust:text(NodeId, Text),
   rust:node(NodeId, "string_literal", File, Line, _),

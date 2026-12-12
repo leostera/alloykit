@@ -1,9 +1,12 @@
-use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter};
-use alloyc_air::hono::{
+pub mod codegen;
+pub mod ir;
+
+use crate::codegen::emit_hono_fetch;
+use crate::ir::{
     join_hono_paths, parse_hono_path, CompiledHandlerIr, HonoAppIr, HonoRuntimeRefs, HttpMethod,
     RouteEntryIr, ValidatorSpecIr,
 };
-use alloyc_codegen_js::emit_hono_fetch;
+use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter};
 use alloyc_mir::{apply_text_edits, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, BindingPattern, CallExpression, ExportDefaultDeclarationKind,
@@ -137,6 +140,7 @@ impl BundleAdapter for HonoAdapter {
                 "LinearRouter",
                 "TrieRouter",
             ],
+            diagnostics: Vec::new(),
         }
     }
 }

@@ -3,6 +3,10 @@ resolver = "2"
 members = [
     "crates/alloyc-air",
     "crates/alloyc-codegen-js",
+    "crates/alloyc-target-workerd",
+    "crates/alloyc-target-v8",
+    "crates/alloyc-target-jsc",
+    "crates/alloyc-target-bun",
     "crates/alloyc-mir",
     "crates/alloyc-adapter",
     "crates/alloyc-adapter-hono",

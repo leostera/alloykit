@@ -1,8 +1,10 @@
+pub mod codegen;
+pub mod ir;
 mod static_zod;
 
+use crate::codegen::{emit_valibot_parser, emit_zod_parser};
+use crate::ir::SchemaIr;
 use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter};
-use alloyc_air::schema::SchemaIr;
-use alloyc_codegen_js::{emit_valibot_parser, emit_zod_parser};
 use alloyc_mir::{ScopeStack, TextEdit};
 use oxc_ast::ast::{BindingPattern, CallExpression, Expression, Program, Statement};
 use oxc_ast_visit::{walk, Visit};
@@ -776,6 +778,7 @@ impl BundleAdapter for SchemaAdapter {
             erased_packages: erased_pkgs,
             erasure_init_markers,
             erasure_decl_markers,
+            diagnostics: Vec::new(),
         }
     }
 }

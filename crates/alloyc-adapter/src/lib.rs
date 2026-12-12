@@ -1,3 +1,4 @@
+pub mod diagnostic;
 pub mod provenance;
 
 use alloyc_air::TargetProfile;
@@ -6,6 +7,7 @@ use oxc_ast::ast::Program;
 use provenance::BundleProvenanceIndex;
 use rustc_hash::FxHashSet;
 
+pub use diagnostic::{Diagnostic, DiagnosticKind};
 pub use provenance::{classify_source_path, BundleProvenanceIndex as ProvenanceIndex};
 
 /// Output produced by a single post-bundle framework adapter pass.
@@ -21,6 +23,8 @@ pub struct AdapterResult {
     /// Framework-specific declaration substrings identifying library code when SourceMap V3
     /// provenance is unavailable (e.g. `"$Zod"`, `"HonoBase"`, `"~run"`).
     pub erasure_decl_markers: Vec<&'static str>,
+    /// Structured compile/fallback/warning diagnostics for `--explain` and bundler UX.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// Shared read-only context passed to every `BundleAdapter`.

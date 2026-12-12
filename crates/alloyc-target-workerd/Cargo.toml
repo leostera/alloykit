@@ -1,0 +1,10 @@
+[package]
+name = "alloyc-target-workerd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cloudflare Workers (workerd / V8) target profile and JS lowering hooks for alloyc."
+
+[dependencies]
+alloyc-air = { path = "../alloyc-air" }
+alloyc-codegen-js = { path = "../alloyc-codegen-js" }

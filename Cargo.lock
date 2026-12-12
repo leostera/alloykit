@@ -33,6 +33,7 @@ dependencies = [
  "oxc_sourcemap",
  "oxc_span",
  "rustc-hash",
+ "serde",
 ]
 
 [[package]]
@@ -41,13 +42,14 @@ version = "0.1.0"
 dependencies = [
  "alloyc-adapter",
  "alloyc-air",
- "alloyc-codegen-js",
  "alloyc-mir",
  "oxc_ast",
  "oxc_ast_visit",
  "oxc_span",
  "oxc_syntax",
  "rustc-hash",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -56,7 +58,6 @@ version = "0.1.0"
 dependencies = [
  "alloyc-adapter",
  "alloyc-air",
- "alloyc-codegen-js",
  "alloyc-mir",
  "oxc_ast",
  "oxc_ast_visit",
@@ -64,6 +65,7 @@ dependencies = [
  "oxc_syntax",
  "rquickjs",
  "rustc-hash",
+ "serde",
  "serde_json",
 ]
 
@@ -72,7 +74,6 @@ name = "alloyc-air"
 version = "0.1.0"
 dependencies = [
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -140,6 +141,38 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "alloyc-target-bun"
+version = "0.1.0"
+dependencies = [
+ "alloyc-air",
+ "alloyc-codegen-js",
+]
+
+[[package]]
+name = "alloyc-target-jsc"
+version = "0.1.0"
+dependencies = [
+ "alloyc-air",
+ "alloyc-codegen-js",
+]
+
+[[package]]
+name = "alloyc-target-v8"
+version = "0.1.0"
+dependencies = [
+ "alloyc-air",
+ "alloyc-codegen-js",
+]
+
+[[package]]
+name = "alloyc-target-workerd"
+version = "0.1.0"
+dependencies = [
+ "alloyc-air",
+ "alloyc-codegen-js",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 use crate::const_fold::run_const_fold_pass;
 use crate::erase::{compute_dead_library_erase, ErasureMarkers};
 use crate::minify::minify_js_with_map;
-use alloyc_adapter::{AdapterContext, BundleAdapter, ProvenanceIndex};
+use alloyc_adapter::{AdapterContext, BundleAdapter, Diagnostic, ProvenanceIndex};
 use alloyc_air::TargetProfile;
 use alloyc_mir::apply_text_edits;
 use flate2::{write::GzEncoder, Compression};
@@ -52,6 +52,7 @@ pub struct CompileResult {
     pub target: TargetProfile,
     pub stats: CompileStats,
     pub timings: CompileTimings,
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 fn round_ms(elapsed: std::time::Duration) -> f64 {
@@ -96,6 +97,7 @@ pub fn compile_bundle(
     let mut erased_packages = FxHashSet::default();
     let mut erasure_init_markers: Vec<&'static str> = Vec::new();
     let mut erasure_decl_markers: Vec<&'static str> = Vec::new();
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
     // 2. Framework Adapters (pre_normalize + sequential transform; reuse parsed AST whenever unchanged!)
     if options.enable_adapters && !adapters.is_empty() {
@@ -130,6 +132,7 @@ pub fn compile_bundle(
                     let res = adapter.transform(&ctx0);
                     adapters_ms += round_ms(t_ad_i.elapsed());
                     next_idx = i + 1;
+                    diagnostics.extend(res.diagnostics);
                     if res.compiled_sites > 0 && !res.edits.is_empty() {
                         adapter_sites += res.compiled_sites;
                         erased_packages.extend(res.erased_packages);
@@ -169,6 +172,7 @@ pub fn compile_bundle(
                     let res = adapters[idx].transform(&ctx_a);
                     adapters_ms += round_ms(t_ad.elapsed());
                     idx += 1;
+                    diagnostics.extend(res.diagnostics);
                     if res.compiled_sites > 0 && !res.edits.is_empty() {
                         adapter_sites += res.compiled_sites;
                         erased_packages.extend(res.erased_packages);
@@ -274,5 +278,6 @@ pub fn compile_bundle(
             minify_ms,
             total_ms,
         },
+        diagnostics,
     })
 }

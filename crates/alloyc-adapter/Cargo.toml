@@ -12,3 +12,4 @@ oxc_ast = "0.162"
 oxc_sourcemap = "11.0"
 oxc_span = "0.162"
 rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }

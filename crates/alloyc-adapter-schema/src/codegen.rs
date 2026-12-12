@@ -1,4 +1,4 @@
-use alloyc_air::SchemaIr;
+use crate::ir::SchemaIr;
 
 fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())

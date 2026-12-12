@@ -1,4 +1,4 @@
-use alloyc_air::hono::{HonoAppIr, HonoRuntimeRefs, HttpMethod, ParsedPath, PathSegment};
+use crate::ir::{HonoAppIr, HonoRuntimeRefs, HttpMethod, ParsedPath, PathSegment};
 use alloyc_air::TargetProfile;
 use std::collections::BTreeSet;
 
