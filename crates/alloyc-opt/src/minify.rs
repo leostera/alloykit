@@ -3,9 +3,10 @@ use crate::sourcemap::{compose_source_maps, ChainedSourceContext};
 use alloyc_mir::{apply_text_edits, pick_safe_prefix, TextEdit};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    BindingPattern, Expression, ForStatementInit, ForStatementLeft, ObjectProperty, Program,
-    Statement, VariableDeclarationKind,
+    ArrowFunctionBody, BinaryOperator, BindingPattern, Expression, ForStatementInit,
+    ForStatementLeft, ObjectProperty, Program, Statement, VariableDeclarationKind,
 };
+use oxc_ast::builder::AstBuilder;
 use oxc_ast_visit::{walk, Visit};
 use oxc_codegen::{Codegen, CodegenOptions, CommentOptions, LegalComment};
 use oxc_minifier::{CompressOptions, MangleOptions, Minifier, MinifierOptions};
@@ -156,7 +157,9 @@ fn finish_minify_program<'a>(
             compress: Some(CompressOptions::smallest()),
             ..MinifierOptions::default()
         };
-        Some(Minifier::new(min_opts).minify(allocator, &mut program).scoping)
+        let sc = Minifier::new(min_opts).minify(allocator, &mut program).scoping;
+        split_for_init_with_in(allocator, &mut program);
+        Some(sc)
     } else {
         None
     };
@@ -211,6 +214,279 @@ fn finish_minify_program<'a>(
         code: printed.code,
         source_map: out_map,
     })
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// JavaScriptCore / Bun `for (<init-containing-in>; ...)` Parser Bug Workaround
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// `oxc_minifier` (`join_vars`) aggressively merges preceding `var` declarations
+// (including arrow/function initializers whose bodies contain `k in obj`) into
+// a subsequent `for (var ...; ...)` init header. While valid per ECMAScript,
+// JavaScriptCore (Bun 1.4.x) fails to clear its `In`-disallowed parser state
+// inside function bodies nested within a `ForStatement` init, throwing:
+//   `SyntaxError: Unexpected keyword 'in'. Expected ')' to end an 'if' condition.`
+//
+// Moving any `var`/expression `ForStatement.init` that contains a `BinaryOperator::In`
+// into a statement immediately preceding the `ForStatement` preserves exact
+// semantics, `SymbolId` mangling, and SourceMap V3 spans while guaranteeing
+// valid syntax across V8, JSC/Bun, and SpiderMonkey.
+
+struct HasInOp(bool);
+
+impl<'a> Visit<'a> for HasInOp {
+    fn visit_binary_expression(&mut self, expr: &oxc_ast::ast::BinaryExpression<'a>) {
+        if expr.operator == BinaryOperator::In {
+            self.0 = true;
+            return;
+        }
+        walk::walk_binary_expression(self, expr);
+    }
+}
+
+fn for_init_has_in(init: &ForStatementInit<'_>) -> bool {
+    let mut scan = HasInOp(false);
+    scan.visit_for_statement_init(init);
+    scan.0
+}
+
+fn extract_hoistable_for_init<'a>(
+    alloc: &'a Allocator,
+    stmt: &mut Statement<'a>,
+) -> Option<Statement<'a>> {
+    let Statement::ForStatement(for_stmt) = stmt else {
+        return None;
+    };
+    let should_hoist = match for_stmt.init.as_ref() {
+        Some(ForStatementInit::VariableDeclaration(vd)) => {
+            vd.kind == VariableDeclarationKind::Var && for_init_has_in(for_stmt.init.as_ref()?)
+        }
+        Some(init) => init.is_expression() && for_init_has_in(init),
+        None => false,
+    };
+    if !should_hoist {
+        return None;
+    }
+    let init = for_stmt.init.take()?;
+    let ast = AstBuilder::new(alloc);
+    match init {
+        ForStatementInit::VariableDeclaration(vd) => Some(Statement::VariableDeclaration(vd)),
+        other => {
+            let expr = other.into_expression();
+            let span = expr.span();
+            Some(Statement::new_expression_statement(span, expr, &ast))
+        }
+    }
+}
+
+fn split_for_init_with_in<'a>(alloc: &'a Allocator, program: &mut Program<'a>) {
+    rewrite_stmt_list(alloc, &mut program.body);
+}
+
+fn rewrite_stmt_list<'a>(
+    alloc: &'a Allocator,
+    stmts: &mut oxc_allocator::Vec<'a, Statement<'a>>,
+) {
+    let mut i = 0;
+    while i < stmts.len() {
+        rewrite_stmt_children(alloc, &mut stmts[i]);
+        if let Some(hoisted) = extract_hoistable_for_init(alloc, &mut stmts[i]) {
+            stmts.insert(i, hoisted);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn rewrite_single_stmt<'a>(alloc: &'a Allocator, stmt: &mut Statement<'a>) {
+    rewrite_stmt_children(alloc, stmt);
+    if let Some(hoisted) = extract_hoistable_for_init(alloc, stmt) {
+        let ast = AstBuilder::new(alloc);
+        let span = stmt.span();
+        let placeholder = Statement::new_empty_statement(span, &ast);
+        let for_stmt = std::mem::replace(stmt, placeholder);
+        let mut body = oxc_allocator::Vec::with_capacity_in(2, &ast);
+        body.push(hoisted);
+        body.push(for_stmt);
+        *stmt = Statement::new_block_statement(span, body, &ast);
+    }
+}
+
+fn rewrite_stmt_children<'a>(alloc: &'a Allocator, stmt: &mut Statement<'a>) {
+    match stmt {
+        Statement::BlockStatement(b) => rewrite_stmt_list(alloc, &mut b.body),
+        Statement::IfStatement(s) => {
+            rewrite_single_stmt(alloc, &mut s.consequent);
+            if let Some(alt) = &mut s.alternate {
+                rewrite_single_stmt(alloc, alt);
+            }
+        }
+        Statement::ForStatement(s) => {
+            if let Some(init) = &mut s.init {
+                match init {
+                    ForStatementInit::VariableDeclaration(vd) => {
+                        for d in &mut vd.declarations {
+                            if let Some(e) = &mut d.init {
+                                rewrite_expr_children(alloc, e);
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(e) = other.as_expression_mut() {
+                            rewrite_expr_children(alloc, e);
+                        }
+                    }
+                }
+            }
+            rewrite_single_stmt(alloc, &mut s.body);
+        }
+        Statement::ForInStatement(s) => rewrite_single_stmt(alloc, &mut s.body),
+        Statement::ForOfStatement(s) => rewrite_single_stmt(alloc, &mut s.body),
+        Statement::WhileStatement(s) => rewrite_single_stmt(alloc, &mut s.body),
+        Statement::DoWhileStatement(s) => rewrite_single_stmt(alloc, &mut s.body),
+        Statement::LabeledStatement(s) => rewrite_single_stmt(alloc, &mut s.body),
+        Statement::WithStatement(s) => rewrite_single_stmt(alloc, &mut s.body),
+        Statement::SwitchStatement(s) => {
+            for c in &mut s.cases {
+                rewrite_stmt_list(alloc, &mut c.consequent);
+            }
+        }
+        Statement::TryStatement(s) => {
+            rewrite_stmt_list(alloc, &mut s.block.body);
+            if let Some(h) = &mut s.handler {
+                rewrite_stmt_list(alloc, &mut h.body.body);
+            }
+            if let Some(f) = &mut s.finalizer {
+                rewrite_stmt_list(alloc, &mut f.body);
+            }
+        }
+        Statement::FunctionDeclaration(f) => {
+            if let Some(body) = &mut f.body {
+                rewrite_stmt_list(alloc, &mut body.statements);
+            }
+        }
+        Statement::VariableDeclaration(vd) => {
+            for d in &mut vd.declarations {
+                if let Some(e) = &mut d.init {
+                    rewrite_expr_children(alloc, e);
+                }
+            }
+        }
+        Statement::ExpressionStatement(es) => rewrite_expr_children(alloc, &mut es.expression),
+        Statement::ReturnStatement(r) => {
+            if let Some(arg) = &mut r.argument {
+                rewrite_expr_children(alloc, arg);
+            }
+        }
+        Statement::ClassDeclaration(c) => {
+            for el in &mut c.body.body {
+                match el {
+                    oxc_ast::ast::ClassElement::MethodDefinition(m) => {
+                        if let Some(body) = &mut m.value.body {
+                            rewrite_stmt_list(alloc, &mut body.statements);
+                        }
+                    }
+                    oxc_ast::ast::ClassElement::StaticBlock(sb) => {
+                        rewrite_stmt_list(alloc, &mut sb.body);
+                    }
+                    oxc_ast::ast::ClassElement::PropertyDefinition(p) => {
+                        if let Some(v) = &mut p.value {
+                            rewrite_expr_children(alloc, v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Statement::ExportDefaultDeclaration(ed) => match &mut ed.declaration {
+            oxc_ast::ast::ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                if let Some(body) = &mut f.body {
+                    rewrite_stmt_list(alloc, &mut body.statements);
+                }
+            }
+            other => {
+                if let Some(e) = other.as_expression_mut() {
+                    rewrite_expr_children(alloc, e);
+                }
+            }
+        },
+        Statement::ExportDeclaration(ed) => match &mut ed.declaration {
+            oxc_ast::ast::Declaration::FunctionDeclaration(f) => {
+                if let Some(body) = &mut f.body {
+                    rewrite_stmt_list(alloc, &mut body.statements);
+                }
+            }
+            oxc_ast::ast::Declaration::VariableDeclaration(vd) => {
+                for d in &mut vd.declarations {
+                    if let Some(e) = &mut d.init {
+                        rewrite_expr_children(alloc, e);
+                    }
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn rewrite_expr_children<'a>(alloc: &'a Allocator, expr: &mut Expression<'a>) {
+    match expr {
+        Expression::FunctionExpression(f) => {
+            if let Some(body) = &mut f.body {
+                rewrite_stmt_list(alloc, &mut body.statements);
+            }
+        }
+        Expression::ArrowFunctionExpression(a) => match &mut a.body {
+            ArrowFunctionBody::FunctionBody(fb) => {
+                rewrite_stmt_list(alloc, &mut fb.statements);
+            }
+            other => {
+                if let Some(e) = other.as_expression_mut() {
+                    rewrite_expr_children(alloc, e);
+                }
+            }
+        },
+        Expression::ParenthesizedExpression(p) => rewrite_expr_children(alloc, &mut p.expression),
+        Expression::CallExpression(c) => {
+            rewrite_expr_children(alloc, &mut c.callee);
+            for arg in &mut c.arguments {
+                if let Some(e) = arg.as_expression_mut() {
+                    rewrite_expr_children(alloc, e);
+                }
+            }
+        }
+        Expression::SequenceExpression(s) => {
+            for e in &mut s.expressions {
+                rewrite_expr_children(alloc, e);
+            }
+        }
+        Expression::AssignmentExpression(a) => rewrite_expr_children(alloc, &mut a.right),
+        Expression::LogicalExpression(l) => {
+            rewrite_expr_children(alloc, &mut l.left);
+            rewrite_expr_children(alloc, &mut l.right);
+        }
+        Expression::ConditionalExpression(c) => {
+            rewrite_expr_children(alloc, &mut c.test);
+            rewrite_expr_children(alloc, &mut c.consequent);
+            rewrite_expr_children(alloc, &mut c.alternate);
+        }
+        Expression::ObjectExpression(o) => {
+            for prop in &mut o.properties {
+                if let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(p) = prop {
+                    rewrite_expr_children(alloc, &mut p.value);
+                }
+            }
+        }
+        Expression::ArrayExpression(a) => {
+            for el in &mut a.elements {
+                if let Some(e) = el.as_expression_mut() {
+                    rewrite_expr_children(alloc, e);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `oxc_minifier` explicitly assumes JS programs never trigger Temporal Dead Zone (TDZ)

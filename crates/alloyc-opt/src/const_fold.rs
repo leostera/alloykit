@@ -1409,6 +1409,125 @@ pub struct ConstFoldOutput {
     pub needs_fixpoint: bool,
 }
 
+fn to_mir_const_value(val: ConstValue) -> alloyc_mir::ConstValue {
+    match val {
+        ConstValue::Prim(ConstPrim::Str(s)) => {
+            alloyc_mir::ConstValue::Prim(alloyc_mir::ConstPrim::Str(s))
+        }
+        ConstValue::Prim(ConstPrim::Num(n)) => {
+            alloyc_mir::ConstValue::Prim(alloyc_mir::ConstPrim::Num(n))
+        }
+        ConstValue::Prim(ConstPrim::Bool(b)) => {
+            alloyc_mir::ConstValue::Prim(alloyc_mir::ConstPrim::Bool(b))
+        }
+        ConstValue::Prim(ConstPrim::Null) => {
+            alloyc_mir::ConstValue::Prim(alloyc_mir::ConstPrim::Null)
+        }
+        ConstValue::Prim(ConstPrim::Undef) => {
+            alloyc_mir::ConstValue::Prim(alloyc_mir::ConstPrim::Undefined)
+        }
+        ConstValue::Obj(map) => alloyc_mir::ConstValue::Obj(
+            map.into_iter()
+                .map(|(k, v)| (k, to_mir_const_value(v)))
+                .collect(),
+        ),
+        ConstValue::Arr(items) => {
+            alloyc_mir::ConstValue::Arr(items.into_iter().map(to_mir_const_value).collect())
+        }
+    }
+}
+
+/// Build the sound top-level immutable constant environment (`const` and unmutated
+/// single-declaration `let`/`var` whose container never escapes or aliases).
+pub fn collect_immutable_const_env(
+    program: &Program<'_>,
+) -> FxHashMap<String, alloyc_mir::ConstValue> {
+    let mut candidates: FxHashSet<&str> = FxHashSet::default();
+    let mut decl_counts: FxHashMap<&str, usize> = FxHashMap::default();
+    let mut var_decl_stmt_idx: FxHashMap<&str, usize> = FxHashMap::default();
+    let mut candidate_stmts: Vec<(usize, &str, VariableDeclarationKind, &Expression<'_>)> =
+        Vec::new();
+
+    for (stmt_idx, stmt) in program.body.iter().enumerate() {
+        let Statement::VariableDeclaration(vd) = stmt else {
+            continue;
+        };
+        for d in &vd.declarations {
+            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                continue;
+            };
+            let name = id.name.as_str();
+            *decl_counts.entry(name).or_insert(0) += 1;
+            if let Some(init) = &d.init
+                && is_potentially_const_expr(init)
+            {
+                candidates.insert(name);
+                if vd.kind == VariableDeclarationKind::Var {
+                    var_decl_stmt_idx.insert(name, stmt_idx);
+                }
+                candidate_stmts.push((stmt_idx, name, vd.kind, init));
+            }
+        }
+    }
+
+    let mut scan = MutationAndEscapeScan {
+        candidates: &candidates,
+        mutated: FxHashSet::default(),
+        container_escaped: FxHashSet::default(),
+        spread_roots: FxHashSet::default(),
+        read_paths: FxHashMap::default(),
+        includes_paths: FxHashMap::default(),
+        fold_used_candidates: FxHashSet::default(),
+        saw_literal_fold_site: false,
+        scope: ScopeStack::new(),
+        in_function: false,
+        var_read_in_hoisted_fn: FxHashSet::default(),
+        var_read_before_decl: FxHashSet::default(),
+        var_decl_stmt_idx: &var_decl_stmt_idx,
+        cur_stmt_idx: 0,
+        first_call_stmt_idx: None,
+    };
+
+    for (stmt_idx, stmt) in program.body.iter().enumerate() {
+        scan.cur_stmt_idx = stmt_idx;
+        scan.visit_statement(stmt);
+    }
+
+    let mut env: FxHashMap<&str, ConstValue> = FxHashMap::default();
+    let empty_scope = ScopeStack::new();
+    for &(stmt_idx, name, kind, init) in &candidate_stmts {
+        if decl_counts.get(name).copied().unwrap_or(0) > 1 {
+            continue;
+        }
+        if scan.mutated.contains(name) {
+            continue;
+        }
+        if kind == VariableDeclarationKind::Var {
+            if scan.var_read_before_decl.contains(name) {
+                continue;
+            }
+            if scan.var_read_in_hoisted_fn.contains(name)
+                && scan
+                    .first_call_stmt_idx
+                    .is_some_and(|first_call| first_call < stmt_idx)
+            {
+                continue;
+            }
+        }
+        if let Some(val) = eval_const(init, &env, &empty_scope, 0) {
+            let is_container = !matches!(val, ConstValue::Prim(_));
+            if is_container && is_container_escaped_or_aliased(name, &val, &scan) {
+                continue;
+            }
+            env.insert(name, val);
+        }
+    }
+
+    env.into_iter()
+        .map(|(k, v)| (k.to_string(), to_mir_const_value(v)))
+        .collect()
+}
+
 /// Compute whole-program constant folding + dead branch elimination edits on a single pass.
 /// Sound against Audit #10 R10-7 (escaped/mutated containers, nested object/array aliases,
 /// `delete cfg.k`, `for..in`/`for..of` mutations), R10-8 (hoisted `var`/`function` in untaken

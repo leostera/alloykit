@@ -1,0 +1,1180 @@
+use alloyc_mir::{pick_safe_prefix, ScopeStack, TextEdit};
+use oxc_ast::ast::{
+    Argument, ArrowFunctionExpression, BindingPattern, CallExpression, Expression,
+    ForStatementInit, ForStatementLeft, Function, Program, Statement,
+};
+use oxc_ast_visit::{walk, Visit};
+use oxc_span::GetSpan;
+
+#[derive(Debug)]
+pub struct DeforestOutput {
+    pub edits: Vec<TextEdit>,
+    pub compiled_sites: usize,
+}
+
+/// Framework-agnostic deforestation / loop-fusion pass:
+///   1. Array pipeline fusion: `.map()` / `.filter()` chains ending in `.map()`, `.filter()`,
+///      `.reduce(fn, init)`, `.some()`, `.every()`, `.find()`, `.findIndex()`, `.forEach()`,
+///      `.length`, or `.slice(0, K)` — plus standalone `.reduce(fn, init)`.
+///   2. Zero-tuple `Object.entries(obj)` pipelines (`.filter(([k, v]) => ...).map(...)`, `.reduce`,
+///      `.length`, `Object.fromEntries(Object.entries(obj)...)`), strictly obeying
+///      `specs/ts_object_entries_fusion.spock` (`typeof o === "object" && o !== null` +
+///      `Object.prototype.hasOwnProperty.call(o, k)`).
+///   3. `Math.max(...xs)` / `Math.min(...xs)` and `Math.max(...xs.filter/map(...))` loop fusion
+///      with exact `NaN`, `-0`/`+0`, and sparse-hole semantics.
+pub fn run_deforest_pass(program: &Program<'_>, source: &str) -> DeforestOutput {
+    let prefix = pick_safe_prefix(source, "__ak_df");
+    let mut visitor = DeforestVisitor {
+        source,
+        prefix,
+        scope: ScopeStack::new(),
+        edits: Vec::new(),
+        compiled_sites: 0,
+        uid: 0,
+    };
+    visitor.visit_program(program);
+    DeforestOutput {
+        edits: visitor.edits,
+        compiled_sites: visitor.compiled_sites,
+    }
+}
+
+fn unwrap_parens<'p, 'a>(mut expr: &'p Expression<'a>) -> &'p Expression<'a> {
+    while let Expression::ParenthesizedExpression(p) = expr {
+        expr = &p.expression;
+    }
+    expr
+}
+
+fn span_text<'s>(source: &'s str, span: oxc_span::Span) -> &'s str {
+    &source[span.start as usize..span.end as usize]
+}
+
+fn push_binding_names<'a>(pat: &BindingPattern<'a>, scope: &mut ScopeStack<'a>) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => scope.push(id.name.as_str()),
+        BindingPattern::ObjectPattern(obj) => {
+            for p in &obj.properties {
+                push_binding_names(&p.value, scope);
+            }
+            if let Some(r) = &obj.rest {
+                push_binding_names(&r.argument, scope);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for el in &arr.elements {
+                if let Some(bp) = el.as_binding_pattern() {
+                    push_binding_names(bp, scope);
+                }
+            }
+            if let Some(r) = &arr.rest {
+                push_binding_names(&r.argument, scope);
+            }
+        }
+        BindingPattern::AssignmentPattern(a) => push_binding_names(&a.left, scope),
+    }
+}
+
+fn push_stmt_decls<'a>(stmts: &[Statement<'a>], scope: &mut ScopeStack<'a>) {
+    for stmt in stmts {
+        match stmt {
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    push_binding_names(&d.id, scope);
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    scope.push(id.name.as_str());
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    scope.push(id.name.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Verify an arrow expression body contains no `this`, `super`, `await`, `yield`, `arguments`,
+/// or `return`/`break`/`continue` hazards (expression arrows only!).
+struct SafeCallbackCheck {
+    safe: bool,
+}
+
+impl<'a> Visit<'a> for SafeCallbackCheck {
+    fn visit_this_expression(&mut self, _it: &oxc_ast::ast::ThisExpression) {
+        self.safe = false;
+    }
+    fn visit_super(&mut self, _it: &oxc_ast::ast::Super) {
+        self.safe = false;
+    }
+    fn visit_await_expression(&mut self, _it: &oxc_ast::ast::AwaitExpression<'a>) {
+        self.safe = false;
+    }
+    fn visit_yield_expression(&mut self, _it: &oxc_ast::ast::YieldExpression<'a>) {
+        self.safe = false;
+    }
+    fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+        if it.name.as_str() == "arguments" {
+            self.safe = false;
+        }
+    }
+    fn visit_function(&mut self, _f: &Function<'a>, _flags: oxc_syntax::scope::ScopeFlags) {
+        // Inner `function` rebinds `this`/`arguments` cleanly; still disallow nested `await`/`yield` outside.
+    }
+}
+
+fn is_safe_inline_expr(expr: &Expression<'_>) -> bool {
+    let mut chk = SafeCallbackCheck { safe: true };
+    chk.visit_expression(expr);
+    chk.safe
+}
+
+#[derive(Clone)]
+struct UnaryCb {
+    param: String,
+    body_src: String,
+}
+
+#[derive(Clone)]
+struct ReduceCb {
+    acc_param: String,
+    val_param: String,
+    body_src: String,
+    init_src: String,
+}
+
+#[derive(Clone)]
+struct EntryCb {
+    key_param: Option<String>,
+    val_param: Option<String>,
+    body_src: String,
+}
+
+fn extract_unary_cb(
+    arg: &Argument<'_>,
+    source: &str,
+    scope: &ScopeStack<'_>,
+) -> Option<UnaryCb> {
+    let expr = unwrap_parens(arg.as_expression()?);
+    // Point-free pure builtins: `.filter(Boolean)`, `.map(Number)`, `.map(String)`
+    if let Expression::Identifier(id) = expr {
+        let name = id.name.as_str();
+        if matches!(name, "Boolean" | "Number" | "String") && !scope.is_shadowed(name) {
+            return Some(UnaryCb {
+                param: "__v".to_string(),
+                body_src: format!("{name}(__v)"),
+            });
+        }
+        return None;
+    }
+    let Expression::ArrowFunctionExpression(arrow) = expr else {
+        return None;
+    };
+    if arrow.r#async || arrow.params.rest.is_some() || arrow.params.items.len() != 1 {
+        return None;
+    }
+    let p = &arrow.params.items[0];
+    if p.initializer.is_some() {
+        return None;
+    }
+    let BindingPattern::BindingIdentifier(id) = &p.pattern else {
+        return None;
+    };
+    let body_expr = arrow.body.as_expression()?;
+    if !is_safe_inline_expr(body_expr) {
+        return None;
+    }
+    Some(UnaryCb {
+        param: id.name.as_str().to_string(),
+        body_src: span_text(source, body_expr.span()).to_string(),
+    })
+}
+
+fn extract_reduce_cb(call: &CallExpression<'_>, source: &str) -> Option<ReduceCb> {
+    if call.arguments.len() != 2 {
+        return None;
+    }
+    let cb_expr = unwrap_parens(call.arguments[0].as_expression()?);
+    let init_expr = call.arguments[1].as_expression()?;
+    let Expression::ArrowFunctionExpression(arrow) = cb_expr else {
+        return None;
+    };
+    if arrow.r#async || arrow.params.rest.is_some() || arrow.params.items.len() != 2 {
+        return None;
+    }
+    let p0 = &arrow.params.items[0];
+    let p1 = &arrow.params.items[1];
+    if p0.initializer.is_some() || p1.initializer.is_some() {
+        return None;
+    }
+    let (BindingPattern::BindingIdentifier(acc_id), BindingPattern::BindingIdentifier(val_id)) =
+        (&p0.pattern, &p1.pattern)
+    else {
+        return None;
+    };
+    if acc_id.name.as_str() == val_id.name.as_str() {
+        return None;
+    }
+    let body_expr = arrow.body.as_expression()?;
+    if !is_safe_inline_expr(body_expr) {
+        return None;
+    }
+    Some(ReduceCb {
+        acc_param: acc_id.name.as_str().to_string(),
+        val_param: val_id.name.as_str().to_string(),
+        body_src: span_text(source, body_expr.span()).to_string(),
+        init_src: span_text(source, init_expr.span()).to_string(),
+    })
+}
+
+fn extract_entry_cb(arg: &Argument<'_>, source: &str) -> Option<EntryCb> {
+    let expr = unwrap_parens(arg.as_expression()?);
+    let Expression::ArrowFunctionExpression(arrow) = expr else {
+        return None;
+    };
+    if arrow.r#async || arrow.params.rest.is_some() || arrow.params.items.len() != 1 {
+        return None;
+    }
+    let p = &arrow.params.items[0];
+    if p.initializer.is_some() {
+        return None;
+    }
+    let BindingPattern::ArrayPattern(arr) = &p.pattern else {
+        return None;
+    };
+    if arr.rest.is_some() || arr.elements.is_empty() || arr.elements.len() > 2 {
+        return None;
+    }
+    let key_param = match arr.elements.first() {
+        Some(el) => match el.as_binding_pattern() {
+            Some(BindingPattern::BindingIdentifier(id)) => Some(id.name.as_str().to_string()),
+            None => None,
+            _ => return None,
+        },
+        None => None,
+    };
+    let val_param = match arr.elements.get(1) {
+        Some(el) => match el.as_binding_pattern() {
+            Some(BindingPattern::BindingIdentifier(id)) => Some(id.name.as_str().to_string()),
+            None => None,
+            _ => return None,
+        },
+        None => None,
+    };
+    if key_param.is_some() && key_param == val_param {
+        return None;
+    }
+    let body_expr = arrow.body.as_expression()?;
+    if !is_safe_inline_expr(body_expr) {
+        return None;
+    }
+    Some(EntryCb {
+        key_param,
+        val_param,
+        body_src: span_text(source, body_expr.span()).to_string(),
+    })
+}
+
+enum ArrayStage {
+    Map(UnaryCb),
+    Filter(UnaryCb),
+}
+
+enum ArrayTerminal {
+    ToArray,
+    Reduce(ReduceCb),
+    Some(UnaryCb),
+    Every(UnaryCb),
+    Find(UnaryCb),
+    FindIndex(UnaryCb),
+    ForEach(UnaryCb),
+    Length,
+    SliceTake(String),
+}
+
+struct ArrayPipeline<'a> {
+    base: &'a Expression<'a>,
+    stages: Vec<ArrayStage>,
+    terminal: ArrayTerminal,
+    tail_src: String,
+}
+
+struct EntriesPipeline<'a> {
+    obj_expr: &'a Expression<'a>,
+    entry_filters: Vec<EntryCb>,
+    mapped_entry: Option<EntryCb>,
+    post_stages: Vec<ArrayStage>,
+    terminal: ArrayTerminal,
+    tail_src: String,
+}
+
+fn is_object_entries_call<'a>(expr: &'a Expression<'a>, scope: &ScopeStack<'_>) -> Option<&'a Expression<'a>> {
+    if scope.is_shadowed("Object") {
+        return None;
+    }
+    let Expression::CallExpression(call) = unwrap_parens(expr) else {
+        return None;
+    };
+    if call.arguments.len() != 1 {
+        return None;
+    }
+    let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) else {
+        return None;
+    };
+    let Expression::Identifier(id) = unwrap_parens(&me.object) else {
+        return None;
+    };
+    if id.name.as_str() == "Object" && me.property.name.as_str() == "entries" {
+        call.arguments[0].as_expression()
+    } else {
+        None
+    }
+}
+
+fn is_generated_fallback_ident(expr: &Expression<'_>) -> bool {
+    if let Expression::Identifier(id) = unwrap_parens(expr) {
+        return id.name.as_str().starts_with("__ak_df");
+    }
+    false
+}
+
+/// Clean non-allocating array pipeline matcher for method calls (`map`/`filter`/`reduce`/terminals).
+fn match_array_pipeline_from_call<'a>(
+    call: &'a CallExpression<'a>,
+    source: &str,
+    scope: &ScopeStack<'_>,
+    allow_single_stage: bool,
+) -> Option<ArrayPipeline<'a>> {
+    let Expression::StaticMemberExpression(outer_me) = unwrap_parens(&call.callee) else {
+        return None;
+    };
+    if outer_me.optional || call.optional {
+        return None;
+    }
+
+    let mut rev_stages: Vec<ArrayStage> = Vec::new();
+    let outer_method = outer_me.property.name.as_str();
+    let (terminal, mut cur): (ArrayTerminal, &'a Expression<'a>) = match outer_method {
+        "map" if call.arguments.len() == 1 => {
+            rev_stages.push(ArrayStage::Map(extract_unary_cb(&call.arguments[0], source, scope)?));
+            (ArrayTerminal::ToArray, &outer_me.object)
+        }
+        "filter" if call.arguments.len() == 1 => {
+            rev_stages.push(ArrayStage::Filter(extract_unary_cb(&call.arguments[0], source, scope)?));
+            (ArrayTerminal::ToArray, &outer_me.object)
+        }
+        "reduce" => (ArrayTerminal::Reduce(extract_reduce_cb(call, source)?), &outer_me.object),
+        "some" if call.arguments.len() == 1 => (
+            ArrayTerminal::Some(extract_unary_cb(&call.arguments[0], source, scope)?),
+            &outer_me.object,
+        ),
+        "every" if call.arguments.len() == 1 => (
+            ArrayTerminal::Every(extract_unary_cb(&call.arguments[0], source, scope)?),
+            &outer_me.object,
+        ),
+        "find" if call.arguments.len() == 1 => (
+            ArrayTerminal::Find(extract_unary_cb(&call.arguments[0], source, scope)?),
+            &outer_me.object,
+        ),
+        "findIndex" if call.arguments.len() == 1 => (
+            ArrayTerminal::FindIndex(extract_unary_cb(&call.arguments[0], source, scope)?),
+            &outer_me.object,
+        ),
+        "forEach" if call.arguments.len() == 1 => (
+            ArrayTerminal::ForEach(extract_unary_cb(&call.arguments[0], source, scope)?),
+            &outer_me.object,
+        ),
+        "slice" if call.arguments.len() == 2 => {
+            let a0 = call.arguments[0].as_expression()?;
+            let a1 = call.arguments[1].as_expression()?;
+            if matches!(unwrap_parens(a0), Expression::NumericLiteral(n) if n.value == 0.0)
+                && matches!(unwrap_parens(a1), Expression::NumericLiteral(k) if k.value >= 0.0 && k.value.is_finite())
+            {
+                (
+                    ArrayTerminal::SliceTake(span_text(source, a1.span()).to_string()),
+                    &outer_me.object,
+                )
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    while let Expression::CallExpression(inner_call) = unwrap_parens(cur) {
+        if inner_call.optional || inner_call.arguments.len() != 1 {
+            break;
+        }
+        let Expression::StaticMemberExpression(me) = unwrap_parens(&inner_call.callee) else {
+            break;
+        };
+        if me.optional {
+            break;
+        }
+        match me.property.name.as_str() {
+            "map" => {
+                let Some(cb) = extract_unary_cb(&inner_call.arguments[0], source, scope) else {
+                    break;
+                };
+                rev_stages.push(ArrayStage::Map(cb));
+                cur = &me.object;
+            }
+            "filter" => {
+                let Some(cb) = extract_unary_cb(&inner_call.arguments[0], source, scope) else {
+                    break;
+                };
+                rev_stages.push(ArrayStage::Filter(cb));
+                cur = &me.object;
+            }
+            _ => break,
+        }
+    }
+
+    if is_generated_fallback_ident(cur) {
+        return None;
+    }
+    // Require >= 2 total stages for ToArray / SliceTake / terminals, or standalone `.reduce(fn, init)`!
+    let total_stages = rev_stages.len() + usize::from(!matches!(terminal, ArrayTerminal::ToArray));
+    let worth_fusing = match terminal {
+        ArrayTerminal::Reduce(_) => total_stages >= 1,
+        _ => total_stages >= if allow_single_stage { 1 } else { 2 },
+    };
+    if !worth_fusing {
+        return None;
+    }
+    // Don't double-match `Object.entries(obj)...` here if we can zero-tuple fuse it instead.
+    if is_object_entries_call(cur, scope).is_some() {
+        return None;
+    }
+
+    rev_stages.reverse();
+    let base_end = cur.span().end as usize;
+    let call_end = call.span.end as usize;
+    let tail_src = source[base_end..call_end].to_string();
+
+    Some(ArrayPipeline {
+        base: cur,
+        stages: rev_stages,
+        terminal,
+        tail_src,
+    })
+}
+
+/// Match `xs.filter(p)[.map(f)].length` -> zero-alloc count loop!
+fn match_filter_length<'a>(
+    me: &'a oxc_ast::ast::StaticMemberExpression<'a>,
+    source: &str,
+    scope: &ScopeStack<'_>,
+) -> Option<ArrayPipeline<'a>> {
+    if me.optional || me.property.name.as_str() != "length" {
+        return None;
+    }
+    let Expression::CallExpression(inner) = unwrap_parens(&me.object) else {
+        return None;
+    };
+    let mut pipe = match_array_pipeline_from_call(inner, source, scope, true)?;
+    if !matches!(pipe.terminal, ArrayTerminal::ToArray) {
+        return None;
+    }
+    // Must contain at least one `.filter(...)` (for pure `.map().length`, length is unchanged!).
+    if !pipe.stages.iter().any(|s| matches!(s, ArrayStage::Filter(_))) {
+        return None;
+    }
+    pipe.terminal = ArrayTerminal::Length;
+    pipe.tail_src.push_str(".length");
+    Some(pipe)
+}
+
+/// Match zero-tuple `Object.entries(obj).filter(([k,v]) => ...).map(([k,v]) => ...)[...]`!
+fn match_entries_pipeline_from_call<'a>(
+    call: &'a CallExpression<'a>,
+    source: &str,
+    scope: &ScopeStack<'_>,
+) -> Option<EntriesPipeline<'a>> {
+    let Expression::StaticMemberExpression(outer_me) = unwrap_parens(&call.callee) else {
+        return None;
+    };
+    if outer_me.optional || call.optional {
+        return None;
+    }
+
+    // Collect the chain of calls from outer back to `Object.entries(obj)`.
+    let mut chain: Vec<(&'a str, &'a CallExpression<'a>)> = Vec::new();
+    let mut cur: &'a Expression<'a> = unwrap_parens(&outer_me.object);
+    chain.push((outer_me.property.name.as_str(), call));
+
+    while is_object_entries_call(cur, scope).is_none() {
+        let Expression::CallExpression(c) = unwrap_parens(cur) else {
+            return None;
+        };
+        if c.optional {
+            return None;
+        }
+        let Expression::StaticMemberExpression(me) = unwrap_parens(&c.callee) else {
+            return None;
+        };
+        if me.optional {
+            return None;
+        }
+        chain.push((me.property.name.as_str(), c));
+        cur = &me.object;
+    }
+
+    let obj_expr = is_object_entries_call(cur, scope)?;
+    if is_generated_fallback_ident(obj_expr) {
+        return None;
+    }
+    chain.reverse(); // Now from `Object.entries(obj)` outward!
+
+    let mut entry_filters: Vec<EntryCb> = Vec::new();
+    let mut mapped_entry: Option<EntryCb> = None;
+    let mut post_stages: Vec<ArrayStage> = Vec::new();
+    let mut terminal = ArrayTerminal::ToArray;
+
+    for (i, &(method, c)) in chain.iter().enumerate() {
+        let is_last = i + 1 == chain.len();
+        if mapped_entry.is_none() {
+            match method {
+                "filter" if c.arguments.len() == 1 => {
+                    entry_filters.push(extract_entry_cb(&c.arguments[0], source)?);
+                }
+                "map" if c.arguments.len() == 1 => {
+                    mapped_entry = Some(extract_entry_cb(&c.arguments[0], source)?);
+                }
+                _ => return None,
+            }
+        } else {
+            match method {
+                "map" if c.arguments.len() == 1 => {
+                    post_stages.push(ArrayStage::Map(extract_unary_cb(&c.arguments[0], source, scope)?));
+                }
+                "filter" if c.arguments.len() == 1 => {
+                    post_stages.push(ArrayStage::Filter(extract_unary_cb(&c.arguments[0], source, scope)?));
+                }
+                "reduce" if is_last => {
+                    terminal = ArrayTerminal::Reduce(extract_reduce_cb(c, source)?);
+                }
+                "some" if is_last && c.arguments.len() == 1 => {
+                    terminal = ArrayTerminal::Some(extract_unary_cb(&c.arguments[0], source, scope)?);
+                }
+                "every" if is_last && c.arguments.len() == 1 => {
+                    terminal = ArrayTerminal::Every(extract_unary_cb(&c.arguments[0], source, scope)?);
+                }
+                "find" if is_last && c.arguments.len() == 1 => {
+                    terminal = ArrayTerminal::Find(extract_unary_cb(&c.arguments[0], source, scope)?);
+                }
+                "findIndex" if is_last && c.arguments.len() == 1 => {
+                    terminal = ArrayTerminal::FindIndex(extract_unary_cb(&c.arguments[0], source, scope)?);
+                }
+                "forEach" if is_last && c.arguments.len() == 1 => {
+                    terminal = ArrayTerminal::ForEach(extract_unary_cb(&c.arguments[0], source, scope)?);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    if entry_filters.is_empty() && mapped_entry.is_none() {
+        return None;
+    }
+
+    let entries_end = cur.span().end as usize;
+    let call_end = call.span.end as usize;
+    let tail_src = source[entries_end..call_end].to_string();
+
+    Some(EntriesPipeline {
+        obj_expr,
+        entry_filters,
+        mapped_entry,
+        post_stages,
+        terminal,
+        tail_src,
+    })
+}
+
+fn emit_array_pipeline(
+    pipe: &ArrayPipeline<'_>,
+    source: &str,
+    prefix: &str,
+    uid: &mut usize,
+) -> String {
+    let id = *uid;
+    *uid += 1;
+    let a = format!("{prefix}a{id}");
+    let i = format!("{prefix}i{id}");
+    let n = format!("{prefix}n{id}");
+    let out = format!("{prefix}o{id}");
+    let cur = format!("{prefix}v{id}");
+    let base_src = span_text(source, pipe.base.span());
+
+    let has_filter = pipe.stages.iter().any(|s| matches!(s, ArrayStage::Filter(_)));
+    let mut body = String::new();
+
+    // Terminal-specific preamble
+    match &pipe.terminal {
+        ArrayTerminal::ToArray => body.push_str(&format!("const {out}=[];")),
+        ArrayTerminal::SliceTake(lim) => {
+            body.push_str(&format!("const {out}=[],{prefix}k{id}=({lim});if({prefix}k{id}<=0)return {out};"));
+        }
+        ArrayTerminal::Reduce(rcb) => {
+            body.push_str(&format!("let {out}=({});", rcb.init_src));
+        }
+        ArrayTerminal::Length => body.push_str(&format!("let {out}=0;")),
+        ArrayTerminal::FindIndex(_) => body.push_str(&format!("let {prefix}fi{id}=0;")),
+        ArrayTerminal::Some(_)
+        | ArrayTerminal::Every(_)
+        | ArrayTerminal::Find(_)
+        | ArrayTerminal::ForEach(_) => {}
+    }
+
+    // Loop header
+    body.push_str(&format!("for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{"));
+
+    // Sparse-hole handling (Audit #7 D7-1 & D7-2!)
+    let sparse_preserving_map_only =
+        !has_filter && matches!(pipe.terminal, ArrayTerminal::ToArray);
+    let sparse_find_on_map_only =
+        !has_filter && matches!(pipe.terminal, ArrayTerminal::Find(_) | ArrayTerminal::FindIndex(_));
+
+    if sparse_preserving_map_only {
+        body.push_str(&format!("if(!({i} in {a})){{{out}.length++;continue;}}"));
+    } else if sparse_find_on_map_only {
+        // `.map(f).find(p)` visits holes left by `.map` as `undefined` without calling `f`!
+        body.push_str(&format!("let {cur};if({i} in {a}){{{cur}={a}[{i}];"));
+    } else {
+        body.push_str(&format!("if(!({i} in {a}))continue;let {cur}={a}[{i}];"));
+    }
+
+    // Pipeline stages (CBV lexical block per stage to prevent param name collisions!)
+    for stage in &pipe.stages {
+        match stage {
+            ArrayStage::Map(cb) => {
+                body.push_str(&format!(
+                    "{{const {p}={cur};{cur}=({b});}}",
+                    p = cb.param,
+                    b = cb.body_src
+                ));
+            }
+            ArrayStage::Filter(cb) => {
+                body.push_str(&format!(
+                    "{{const {p}={cur};if(!({b}))continue;}}",
+                    p = cb.param,
+                    b = cb.body_src
+                ));
+            }
+        }
+    }
+
+    if sparse_find_on_map_only {
+        body.push('}');
+    }
+
+    // Terminal body
+    match &pipe.terminal {
+        ArrayTerminal::ToArray => {
+            body.push_str(&format!("{out}.push({cur});"));
+        }
+        ArrayTerminal::SliceTake(_) => {
+            body.push_str(&format!("{out}.push({cur});if({out}.length>={prefix}k{id})break;"));
+        }
+        ArrayTerminal::Reduce(rcb) => {
+            body.push_str(&format!(
+                "{{const {ap}={out},{vp}={cur};{out}=({b});}}",
+                ap = rcb.acc_param,
+                vp = rcb.val_param,
+                b = rcb.body_src
+            ));
+        }
+        ArrayTerminal::Some(cb) => {
+            body.push_str(&format!(
+                "{{const {p}={cur};if({b})return true;}}",
+                p = cb.param,
+                b = cb.body_src
+            ));
+        }
+        ArrayTerminal::Every(cb) => {
+            body.push_str(&format!(
+                "{{const {p}={cur};if(!({b}))return false;}}",
+                p = cb.param,
+                b = cb.body_src
+            ));
+        }
+        ArrayTerminal::Find(cb) => {
+            body.push_str(&format!(
+                "{{const {p}={cur};if({b})return {cur};}}",
+                p = cb.param,
+                b = cb.body_src
+            ));
+        }
+        ArrayTerminal::FindIndex(cb) => {
+            body.push_str(&format!(
+                "{{const {p}={cur};if({b})return {prefix}fi{id};}}{prefix}fi{id}++;",
+                p = cb.param,
+                b = cb.body_src
+            ));
+        }
+        ArrayTerminal::ForEach(cb) => {
+            body.push_str(&format!(
+                "{{const {p}={cur};({b});}}",
+                p = cb.param,
+                b = cb.body_src
+            ));
+        }
+        ArrayTerminal::Length => {
+            body.push_str(&format!("{out}++;"));
+        }
+    }
+
+    body.push('}');
+
+    // Terminal return
+    match &pipe.terminal {
+        ArrayTerminal::ToArray
+        | ArrayTerminal::SliceTake(_)
+        | ArrayTerminal::Reduce(_)
+        | ArrayTerminal::Length => body.push_str(&format!("return {out};")),
+        ArrayTerminal::Some(_) => body.push_str("return false;"),
+        ArrayTerminal::Every(_) => body.push_str("return true;"),
+        ArrayTerminal::Find(_) => body.push_str("return void 0;"),
+        ArrayTerminal::FindIndex(_) => body.push_str("return -1;"),
+        ArrayTerminal::ForEach(_) => {}
+    }
+
+    format!(
+        "(({a})=>{{if(!Array.isArray({a}))return {a}{tail};{body}}})({base_src})",
+        tail = pipe.tail_src
+    )
+}
+
+fn emit_entries_pipeline(
+    pipe: &EntriesPipeline<'_>,
+    source: &str,
+    prefix: &str,
+    uid: &mut usize,
+) -> String {
+    let id = *uid;
+    *uid += 1;
+    let o = format!("{prefix}e{id}");
+    let k = format!("{prefix}k{id}");
+    let v = format!("{prefix}v{id}");
+    let out = format!("{prefix}o{id}");
+    let cur = format!("{prefix}c{id}");
+    let obj_src = span_text(source, pipe.obj_expr.span());
+
+    let mut body = String::new();
+    match &pipe.terminal {
+        ArrayTerminal::ToArray => body.push_str(&format!("const {out}=[];")),
+        ArrayTerminal::Reduce(rcb) => body.push_str(&format!("let {out}=({});", rcb.init_src)),
+        ArrayTerminal::Length => body.push_str(&format!("let {out}=0;")),
+        ArrayTerminal::FindIndex(_) => body.push_str(&format!("let {prefix}fi{id}=0;")),
+        _ => {}
+    }
+
+    body.push_str(&format!(
+        "for(const {k} in {o}){{if(!Object.prototype.hasOwnProperty.call({o},{k}))continue;const {v}={o}[{k}];"
+    ));
+
+    // Entry-level filters (zero tuple allocation!)
+    for fcb in &pipe.entry_filters {
+        let mut bind = String::new();
+        if let Some(kp) = &fcb.key_param {
+            bind.push_str(&format!("const {kp}={k};"));
+        }
+        if let Some(vp) = &fcb.val_param {
+            bind.push_str(&format!("const {vp}={v};"));
+        }
+        body.push_str(&format!("{{{bind}if(!({b}))continue;}}", b = fcb.body_src));
+    }
+
+    // Entry-level map (or `[k, v]` if filter-only)
+    if let Some(mcb) = &pipe.mapped_entry {
+        let mut bind = String::new();
+        if let Some(kp) = &mcb.key_param {
+            bind.push_str(&format!("const {kp}={k};"));
+        }
+        if let Some(vp) = &mcb.val_param {
+            bind.push_str(&format!("const {vp}={v};"));
+        }
+        body.push_str(&format!("let {cur};{{{bind}{cur}=({b});}}", b = mcb.body_src));
+    } else {
+        body.push_str(&format!("let {cur}=[{k},{v}];"));
+    }
+
+    // Post-map stages
+    for stage in &pipe.post_stages {
+        match stage {
+            ArrayStage::Map(cb) => {
+                body.push_str(&format!(
+                    "{{const {p}={cur};{cur}=({b});}}",
+                    p = cb.param,
+                    b = cb.body_src
+                ));
+            }
+            ArrayStage::Filter(cb) => {
+                body.push_str(&format!(
+                    "{{const {p}={cur};if(!({b}))continue;}}",
+                    p = cb.param,
+                    b = cb.body_src
+                ));
+            }
+        }
+    }
+
+    // Terminal
+    match &pipe.terminal {
+        ArrayTerminal::ToArray => body.push_str(&format!("{out}.push({cur});")),
+        ArrayTerminal::Reduce(rcb) => {
+            body.push_str(&format!(
+                "{{const {ap}={out},{vp}={cur};{out}=({b});}}",
+                ap = rcb.acc_param,
+                vp = rcb.val_param,
+                b = rcb.body_src
+            ));
+        }
+        ArrayTerminal::Some(cb) => {
+            body.push_str(&format!(
+                "{{const {p}={cur};if({b})return true;}}",
+                p = cb.param,
+                b = cb.body_src
+            ));
+        }
+        ArrayTerminal::Every(cb) => {
+            body.push_str(&format!(
+                "{{const {p}={cur};if(!({b}))return false;}}",
+                p = cb.param,
+                b = cb.body_src
+            ));
+        }
+        ArrayTerminal::Find(cb) => {
+            body.push_str(&format!(
+                "{{const {p}={cur};if({b})return {cur};}}",
+                p = cb.param,
+                b = cb.body_src
+            ));
+        }
+        ArrayTerminal::FindIndex(cb) => {
+            body.push_str(&format!(
+                "{{const {p}={cur};if({b})return {prefix}fi{id};}}{prefix}fi{id}++;",
+                p = cb.param,
+                b = cb.body_src
+            ));
+        }
+        ArrayTerminal::ForEach(cb) => {
+            body.push_str(&format!(
+                "{{const {p}={cur};({b});}}",
+                p = cb.param,
+                b = cb.body_src
+            ));
+        }
+        ArrayTerminal::Length => body.push_str(&format!("{out}++;")),
+        ArrayTerminal::SliceTake(_) => {}
+    }
+
+    body.push('}');
+
+    match &pipe.terminal {
+        ArrayTerminal::ToArray | ArrayTerminal::Reduce(_) | ArrayTerminal::Length => {
+            body.push_str(&format!("return {out};"))
+        }
+        ArrayTerminal::Some(_) => body.push_str("return false;"),
+        ArrayTerminal::Every(_) => body.push_str("return true;"),
+        ArrayTerminal::Find(_) => body.push_str("return void 0;"),
+        ArrayTerminal::FindIndex(_) => body.push_str("return -1;"),
+        ArrayTerminal::ForEach(_) | ArrayTerminal::SliceTake(_) => {}
+    }
+
+    format!(
+        "(({o})=>{{if(typeof {o}!==\"object\"||{o}===null)return Object.entries({o}){tail};{body}}})({obj_src})",
+        tail = pipe.tail_src
+    )
+}
+
+/// Emit loop-fused `Math.max(...arr)` / `Math.min(...arr)` (and `Math.max(...arr.filter/map(...))`)
+/// with exact `NaN`, `-0`/`+0`, and sparse-hole semantics!
+fn try_emit_math_minmax_spread(
+    call: &CallExpression<'_>,
+    source: &str,
+    scope: &ScopeStack<'_>,
+    prefix: &str,
+    uid: &mut usize,
+) -> Option<String> {
+    if scope.is_shadowed("Math") || scope.is_shadowed("Array") {
+        return None;
+    }
+    if call.optional || call.arguments.len() != 1 {
+        return None;
+    }
+    let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) else {
+        return None;
+    };
+    if me.optional {
+        return None;
+    }
+    let Expression::Identifier(math_id) = unwrap_parens(&me.object) else {
+        return None;
+    };
+    if math_id.name.as_str() != "Math" {
+        return None;
+    }
+    let op = me.property.name.as_str();
+    let is_max = match op {
+        "max" => true,
+        "min" => false,
+        _ => return None,
+    };
+    let Argument::SpreadElement(sp) = &call.arguments[0] else {
+        return None;
+    };
+    let arg_expr = unwrap_parens(&sp.argument);
+    if is_generated_fallback_ident(arg_expr) {
+        return None;
+    }
+
+    // Unwrap optional `.filter`/`.map` stages on the spread argument!
+    let mut rev_stages: Vec<ArrayStage> = Vec::new();
+    let mut cur = arg_expr;
+    while let Expression::CallExpression(ic) = unwrap_parens(cur) {
+        if ic.optional || ic.arguments.len() != 1 {
+            break;
+        }
+        let Expression::StaticMemberExpression(ime) = unwrap_parens(&ic.callee) else {
+            break;
+        };
+        if ime.optional {
+            break;
+        }
+        match ime.property.name.as_str() {
+            "map" => {
+                let Some(cb) = extract_unary_cb(&ic.arguments[0], source, scope) else {
+                    break;
+                };
+                rev_stages.push(ArrayStage::Map(cb));
+                cur = &ime.object;
+            }
+            "filter" => {
+                let Some(cb) = extract_unary_cb(&ic.arguments[0], source, scope) else {
+                    break;
+                };
+                rev_stages.push(ArrayStage::Filter(cb));
+                cur = &ime.object;
+            }
+            _ => break,
+        }
+    }
+    if is_generated_fallback_ident(cur) {
+        return None;
+    }
+    rev_stages.reverse();
+
+    let id = *uid;
+    *uid += 1;
+    let a = format!("{prefix}a{id}");
+    let i = format!("{prefix}i{id}");
+    let n = format!("{prefix}n{id}");
+    let acc = format!("{prefix}m{id}");
+    let v = format!("{prefix}v{id}");
+    let x = format!("{prefix}x{id}");
+
+    let base_src = span_text(source, cur.span());
+    let tail_src = &source[cur.span().end as usize..arg_expr.span().end as usize];
+    let init = if is_max { "-Infinity" } else { "Infinity" };
+    let cmp = if is_max { ">" } else { "<" };
+    let has_filter = rev_stages.iter().any(|s| matches!(s, ArrayStage::Filter(_)));
+
+    let mut loop_body = String::new();
+    if has_filter {
+        loop_body.push_str(&format!("if(!({i} in {a}))continue;let {v}={a}[{i}];"));
+    } else if !rev_stages.is_empty() {
+        // `.map` skips holes -> hole in mapped array -> spread passes `undefined` -> `+undefined` is `NaN`!
+        loop_body.push_str(&format!("if(!({i} in {a}))return NaN;let {v}={a}[{i}];"));
+    } else {
+        loop_body.push_str(&format!("if(!({i} in {a}))return NaN;let {v}={a}[{i}];"));
+    }
+
+    for stage in &rev_stages {
+        match stage {
+            ArrayStage::Map(cb) => {
+                loop_body.push_str(&format!(
+                    "{{const {p}={v};{v}=({b});}}",
+                    p = cb.param,
+                    b = cb.body_src
+                ));
+            }
+            ArrayStage::Filter(cb) => {
+                loop_body.push_str(&format!(
+                    "{{const {p}={v};if(!({b}))continue;}}",
+                    p = cb.param,
+                    b = cb.body_src
+                ));
+            }
+        }
+    }
+
+    // Exact IEEE-754 Math.max/min semantics: ToNumber, NaN short-circuit, and -0/+0 tie-break!
+    loop_body.push_str(&format!(
+        "const {x}=+{v};if({x}!=={x})return NaN;if({x}{cmp}{acc}||({x}===0&&{acc}===0&&1/{x}{cmp}1/{acc})){acc}={x};"
+    ));
+
+    Some(format!(
+        "(({a})=>{{if(!Array.isArray({a}))return Math.{op}(...{a}{tail_src});let {acc}={init};for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{{loop_body}}}return {acc};}})({base_src})"
+    ))
+}
+
+struct DeforestVisitor<'a> {
+    source: &'a str,
+    prefix: String,
+    scope: ScopeStack<'a>,
+    edits: Vec<TextEdit>,
+    compiled_sites: usize,
+    uid: usize,
+}
+
+impl<'a> Visit<'a> for DeforestVisitor<'a> {
+    fn visit_static_member_expression(&mut self, me: &oxc_ast::ast::StaticMemberExpression<'a>) {
+        if !self.scope.is_shadowed("Array") {
+            if let Some(pipe) = match_filter_length(me, self.source, &self.scope) {
+                let code = emit_array_pipeline(&pipe, self.source, &self.prefix, &mut self.uid);
+                self.edits.push(TextEdit::new(
+                    me.span.start as usize,
+                    me.span.end as usize,
+                    code,
+                ));
+                self.compiled_sites += 1;
+                return;
+            }
+        }
+        walk::walk_static_member_expression(self, me);
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        // 1. Math.max(...arr) / Math.min(...arr) loop fusion
+        if let Some(code) =
+            try_emit_math_minmax_spread(call, self.source, &self.scope, &self.prefix, &mut self.uid)
+        {
+            self.edits.push(TextEdit::new(
+                call.span.start as usize,
+                call.span.end as usize,
+                code,
+            ));
+            self.compiled_sites += 1;
+            return;
+        }
+
+        // 2. Zero-tuple `Object.entries(obj).filter/map(...)` fusion
+        if !self.scope.is_shadowed("Object") {
+            if let Some(epipe) = match_entries_pipeline_from_call(call, self.source, &self.scope) {
+                let code = emit_entries_pipeline(&epipe, self.source, &self.prefix, &mut self.uid);
+                self.edits.push(TextEdit::new(
+                    call.span.start as usize,
+                    call.span.end as usize,
+                    code,
+                ));
+                self.compiled_sites += 1;
+                return;
+            }
+        }
+
+        // 3. Array pipeline fusion (`.map().filter().reduce()`, `.some()`, `.find()`, etc.)
+        if !self.scope.is_shadowed("Array") {
+            if let Some(apipe) = match_array_pipeline_from_call(call, self.source, &self.scope, false) {
+                let code = emit_array_pipeline(&apipe, self.source, &self.prefix, &mut self.uid);
+                self.edits.push(TextEdit::new(
+                    call.span.start as usize,
+                    call.span.end as usize,
+                    code,
+                ));
+                self.compiled_sites += 1;
+                return;
+            }
+        }
+
+        walk::walk_call_expression(self, call);
+    }
+
+    fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+        let mark = self.scope.mark();
+        if let Some(id) = &func.id {
+            self.scope.push(id.name.as_str());
+        }
+        for p in &func.params.items {
+            push_binding_names(&p.pattern, &mut self.scope);
+        }
+        if let Some(r) = &func.params.rest {
+            push_binding_names(&r.rest.argument, &mut self.scope);
+        }
+        walk::walk_function(self, func, flags);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
+        let mark = self.scope.mark();
+        for p in &arrow.params.items {
+            push_binding_names(&p.pattern, &mut self.scope);
+        }
+        if let Some(r) = &arrow.params.rest {
+            push_binding_names(&r.rest.argument, &mut self.scope);
+        }
+        walk::walk_arrow_function_expression(self, arrow);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_function_body(&mut self, body: &oxc_ast::ast::FunctionBody<'a>) {
+        let mark = self.scope.mark();
+        push_stmt_decls(&body.statements, &mut self.scope);
+        walk::walk_function_body(self, body);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
+        let mark = self.scope.mark();
+        push_stmt_decls(&block.body, &mut self.scope);
+        walk::walk_block_statement(self, block);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        if let Some(param) = &clause.param {
+            push_binding_names(&param.pattern, &mut self.scope);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
+        let mark = self.scope.mark();
+        if let Some(ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.scope);
+            }
+        }
+        walk::walk_for_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
+        let mark = self.scope.mark();
+        if let ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.scope);
+            }
+        }
+        walk::walk_for_in_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
+        let mark = self.scope.mark();
+        if let ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.scope);
+            }
+        }
+        walk::walk_for_of_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+}

@@ -1,8 +1,14 @@
+use crate::buffer_reclaim::run_buffer_reclaim_pass;
 use crate::const_fold::run_const_fold_pass;
+use crate::deforest::run_deforest_pass;
 use crate::erase::{compute_dead_library_erase, ErasureMarkers};
 use crate::error::CompileError;
+use crate::fuel_eval::run_fuel_eval_pass;
+use crate::inline::run_inline_pass;
+use crate::licm::run_licm_pass;
 use crate::minify::{minify_js_with_parsed_chain, minify_program_with_chain, MinifyOptions};
 use crate::sourcemap::{ChainedSourceContext, EditOffsetChain};
+use crate::trmc::run_trmc_pass;
 use alloyc_adapter::{AdapterContext, BundleAdapter, Diagnostic, ProvenanceIndex};
 use alloyc_air::TargetProfile;
 use alloyc_mir::{apply_text_edits, TextEdit};
@@ -199,8 +205,84 @@ fn finish_from_parsed<'a>(
         });
     }
 
-    let cf0 = run_const_fold_pass(&program, code);
-    if cf0.edits.is_empty() {
+    // Whole-program optimizer pipeline reusing parsed Oxc ASTs across every consecutive
+    // no-op pass:
+    //   0. fuel_eval (@alloykit/comptime + pure fn/generator partial eval)
+    //   1. const_fold (pass 1)
+    //   2. fuel_eval + const_fold fixpoint (only when pass 0/1 changed or simplified a branch)
+    //   3. deforest (array pipelines, Object.entries, Math.max/min(...arr))
+    //   4. inline (pure small-function inlining)
+    //   5. trmc (self-TCO & TRMC lowering)
+    //   6. licm (stateless TextEncoder / RegExp / Intl hoisting)
+    //   7. buffer_reclaim (TargetProfile-gated ArrayBuffer transfer(0) + pre_await_drop)
+    //
+    // Fast path: run all passes directly against the already-parsed `(allocator, program)`
+    // until the first pass produces edits. If NO pass produces edits, hand `(allocator,
+    // program)` straight into `minify_program_with_chain` with ZERO extra parses!
+    let mut const_fold_sites = 0usize;
+    let mut first_dirty: Option<(usize, String)> = None;
+
+    // Pass 0..7 fast path on the borrowed `(allocator, &program, code)`
+    {
+        let fe0 = run_fuel_eval_pass(&program, code);
+        if !fe0.edits.is_empty() {
+            const_fold_sites += fe0.compiled_sites;
+            chain.record_pass(code, &fe0.edits);
+            first_dirty = Some((1, apply_text_edits(code, &fe0.edits)));
+        }
+    }
+    if first_dirty.is_none() {
+        let cf0 = run_const_fold_pass(&program, code);
+        if !cf0.edits.is_empty() {
+            const_fold_sites += cf0.compiled_sites;
+            chain.record_pass(code, &cf0.edits);
+            let next_stage = if cf0.needs_fixpoint { 2 } else { 4 };
+            first_dirty = Some((next_stage, apply_text_edits(code, &cf0.edits)));
+        }
+    }
+    if first_dirty.is_none() {
+        let df0 = run_deforest_pass(&program, code);
+        if !df0.edits.is_empty() {
+            const_fold_sites += df0.compiled_sites;
+            chain.record_pass(code, &df0.edits);
+            first_dirty = Some((5, apply_text_edits(code, &df0.edits)));
+        }
+    }
+    if first_dirty.is_none() {
+        let inl0 = run_inline_pass(&program, code);
+        if !inl0.edits.is_empty() {
+            const_fold_sites += inl0.compiled_sites;
+            chain.record_pass(code, &inl0.edits);
+            first_dirty = Some((6, apply_text_edits(code, &inl0.edits)));
+        }
+    }
+    if first_dirty.is_none() {
+        let tc0 = run_trmc_pass(&program, code);
+        if !tc0.edits.is_empty() {
+            const_fold_sites += tc0.compiled_sites;
+            chain.record_pass(code, &tc0.edits);
+            first_dirty = Some((7, apply_text_edits(code, &tc0.edits)));
+        }
+    }
+    if first_dirty.is_none() {
+        let lc0 = run_licm_pass(&program, code);
+        if !lc0.edits.is_empty() {
+            const_fold_sites += lc0.hoisted_sites;
+            chain.record_pass(code, &lc0.edits);
+            first_dirty = Some((8, apply_text_edits(code, &lc0.edits)));
+        }
+    }
+    if first_dirty.is_none() {
+        let br0 = run_buffer_reclaim_pass(&program, code, &options.target);
+        if !br0.edits.is_empty() {
+            const_fold_sites += br0.auto_free_sites + br0.pre_await_drop_sites;
+            chain.record_pass(code, &br0.edits);
+            first_dirty = Some((9, apply_text_edits(code, &br0.edits)));
+        }
+    }
+
+    let Some((mut stage, mut cur_code)) = first_dirty else {
+        // ZERO optimizer edits — reuse `(allocator, program)` directly into minify!
         let const_fold_ms = round_ms(t_cf.elapsed());
         let t_min = Instant::now();
         let (out_code, out_map) = if options.minify || options.source_map_json.is_some() {
@@ -232,93 +314,135 @@ fn finish_from_parsed<'a>(
             const_fold_ms,
             minify_ms: round_ms(t_min.elapsed()),
         });
-    }
+    };
 
-    let mut const_fold_sites = cf0.compiled_sites;
-    chain.record_pass(code, &cf0.edits);
-    let code1 = apply_text_edits(code, &cf0.edits);
-    if !cf0.needs_fixpoint {
-        let const_fold_ms = round_ms(t_cf.elapsed());
-        let t_min = Instant::now();
-        let (out_code, out_map) = if options.minify || options.source_map_json.is_some() {
-            let chain_ctx = ChainedSourceContext {
-                original_bundle: initial_code,
-                post_edit_code: &code1,
-                chain,
+    // Remaining stages (`1..9`), reusing a single parsed AST across every consecutive
+    // no-op stage and handing the last parsed AST straight into `minify_program_with_chain`!
+    // Stages:
+    //   1: const_fold (after fuel_eval pass 0)
+    //   2: fuel_eval (fixpoint pass 2)
+    //   3: const_fold (fixpoint pass 2)
+    //   4: deforest
+    //   5: inline
+    //   6: trmc
+    //   7: licm
+    //   8: buffer_reclaim
+    //   9: done -> minify
+    while stage < 9 {
+        let iter_alloc = Allocator::default();
+        let parsed = Parser::new(&iter_alloc, &cur_code, SourceType::mjs()).parse();
+        let mut next_code: Option<String> = None;
+
+        while stage < 9 {
+            let edits = match stage {
+                1 => {
+                    let cf = run_const_fold_pass(&parsed.program, &cur_code);
+                    const_fold_sites += cf.compiled_sites;
+                    stage = 2;
+                    cf.edits
+                }
+                2 => {
+                    let fe = run_fuel_eval_pass(&parsed.program, &cur_code);
+                    const_fold_sites += fe.compiled_sites;
+                    stage = 3;
+                    fe.edits
+                }
+                3 => {
+                    let cf = run_const_fold_pass(&parsed.program, &cur_code);
+                    const_fold_sites += cf.compiled_sites;
+                    stage = 4;
+                    cf.edits
+                }
+                4 => {
+                    let df = run_deforest_pass(&parsed.program, &cur_code);
+                    const_fold_sites += df.compiled_sites;
+                    stage = 5;
+                    df.edits
+                }
+                5 => {
+                    let inl = run_inline_pass(&parsed.program, &cur_code);
+                    const_fold_sites += inl.compiled_sites;
+                    stage = 6;
+                    inl.edits
+                }
+                6 => {
+                    let tc = run_trmc_pass(&parsed.program, &cur_code);
+                    const_fold_sites += tc.compiled_sites;
+                    stage = 7;
+                    tc.edits
+                }
+                7 => {
+                    let lc = run_licm_pass(&parsed.program, &cur_code);
+                    const_fold_sites += lc.hoisted_sites;
+                    stage = 8;
+                    lc.edits
+                }
+                8 => {
+                    let br = run_buffer_reclaim_pass(&parsed.program, &cur_code, &options.target);
+                    const_fold_sites += br.auto_free_sites + br.pre_await_drop_sites;
+                    stage = 9;
+                    br.edits
+                }
+                _ => {
+                    stage = 9;
+                    Vec::new()
+                }
             };
-            let min_out = minify_js_with_parsed_chain(
-                &code1,
-                &MinifyOptions {
-                    file_path: options.file_path,
-                    mangle: options.minify,
-                    input_map_json: options.source_map_json,
-                },
-                parsed_input_map,
-                Some(&chain_ctx),
-            )?;
-            (min_out.code, min_out.source_map)
-        } else {
-            (code1, None)
-        };
-        return Ok(FinishOutput {
-            code: out_code,
-            source_map: out_map,
-            const_fold_sites,
-            const_fold_ms,
-            minify_ms: round_ms(t_min.elapsed()),
-        });
-    }
+            if !edits.is_empty() {
+                chain.record_pass(&cur_code, &edits);
+                next_code = Some(apply_text_edits(&cur_code, &edits));
+                break;
+            }
+        }
 
-    let alloc1 = Allocator::default();
-    let parsed1 = Parser::new(&alloc1, &code1, SourceType::mjs()).parse();
-    let cf1 = run_const_fold_pass(&parsed1.program, &code1);
-    if cf1.edits.is_empty() {
-        let const_fold_ms = round_ms(t_cf.elapsed());
-        let t_min = Instant::now();
-        let (out_code, out_map) = if options.minify || options.source_map_json.is_some() {
-            let chain_ctx = ChainedSourceContext {
-                original_bundle: initial_code,
-                post_edit_code: &code1,
-                chain,
+        if let Some(updated) = next_code {
+            cur_code = updated;
+        } else {
+            // Reached stage 9 with no edits on `parsed.program` — reuse it directly for minify!
+            let const_fold_ms = round_ms(t_cf.elapsed());
+            let t_min = Instant::now();
+            let (out_code, out_map) = if options.minify || options.source_map_json.is_some() {
+                let chain_ctx = ChainedSourceContext {
+                    original_bundle: initial_code,
+                    post_edit_code: &cur_code,
+                    chain,
+                };
+                let min_out = minify_program_with_chain(
+                    &iter_alloc,
+                    parsed.program,
+                    &cur_code,
+                    &MinifyOptions {
+                        file_path: options.file_path,
+                        mangle: options.minify,
+                        input_map_json: options.source_map_json,
+                    },
+                    parsed_input_map,
+                    Some(&chain_ctx),
+                )?;
+                (min_out.code, min_out.source_map)
+            } else {
+                (cur_code, None)
             };
-            let min_out = minify_program_with_chain(
-                &alloc1,
-                parsed1.program,
-                &code1,
-                &MinifyOptions {
-                    file_path: options.file_path,
-                    mangle: options.minify,
-                    input_map_json: options.source_map_json,
-                },
-                parsed_input_map,
-                Some(&chain_ctx),
-            )?;
-            (min_out.code, min_out.source_map)
-        } else {
-            (code1, None)
-        };
-        return Ok(FinishOutput {
-            code: out_code,
-            source_map: out_map,
-            const_fold_sites,
-            const_fold_ms,
-            minify_ms: round_ms(t_min.elapsed()),
-        });
+            return Ok(FinishOutput {
+                code: out_code,
+                source_map: out_map,
+                const_fold_sites,
+                const_fold_ms,
+                minify_ms: round_ms(t_min.elapsed()),
+            });
+        }
     }
 
-    const_fold_sites += cf1.compiled_sites;
-    chain.record_pass(&code1, &cf1.edits);
-    let code2 = apply_text_edits(&code1, &cf1.edits);
     let const_fold_ms = round_ms(t_cf.elapsed());
     let t_min = Instant::now();
     let (out_code, out_map) = if options.minify || options.source_map_json.is_some() {
         let chain_ctx = ChainedSourceContext {
             original_bundle: initial_code,
-            post_edit_code: &code2,
+            post_edit_code: &cur_code,
             chain,
         };
         let min_out = minify_js_with_parsed_chain(
-            &code2,
+            &cur_code,
             &MinifyOptions {
                 file_path: options.file_path,
                 mangle: options.minify,
@@ -329,7 +453,7 @@ fn finish_from_parsed<'a>(
         )?;
         (min_out.code, min_out.source_map)
     } else {
-        (code2, None)
+        (cur_code, None)
     };
     Ok(FinishOutput {
         code: out_code,

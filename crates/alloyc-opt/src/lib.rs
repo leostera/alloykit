@@ -1,9 +1,15 @@
+pub mod buffer_reclaim;
 pub mod const_fold;
+pub mod deforest;
 pub mod erase;
 pub mod error;
+pub mod fuel_eval;
+pub mod inline;
+pub mod licm;
 pub mod minify;
 pub mod pipeline;
 pub mod sourcemap;
+pub mod trmc;
 
 pub use error::{CompileError, CompileStage};
 pub use minify::{minify_js, minify_js_with_chain, minify_js_with_map, MinifyOptions, MinifyOutput};

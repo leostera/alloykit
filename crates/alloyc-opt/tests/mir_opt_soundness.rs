@@ -199,3 +199,35 @@ export { a };
         "normal mutually recursive functions without intervening sync calls must not emit TDZ guard:\n{min_normal}"
     );
 }
+
+#[test]
+fn minify_splits_for_init_containing_in_operator_for_jsc_compat() {
+    // Regression: oxc_minifier `join_vars` merges preceding `var` arrow initializers
+    // containing `k in obj` into a subsequent `for (var ...; ...)` init clause, which
+    // triggers a JavaScriptCore/Bun 1.4.x parser bug (`Unexpected keyword 'in'`).
+    let src = r#"
+var check = (r) => {
+  if ("toJSON" in r) return 1;
+  return 0;
+};
+var k = "$ark";
+var i = 2;
+while (k in globalThis) {
+  k = "$ark" + i++;
+}
+export const out = check({ toJSON: 1 }) + (k.length > 0 ? 1 : 0);
+"#;
+    let out = minify_js(src, true).expect("minify succeeded");
+    assert!(
+        !out.contains("for(var ")
+            || !out
+                .split("for(var ")
+                .nth(1)
+                .unwrap_or("")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .contains("in "),
+        "for-statement var init must never contain `in` operator (JSC parser bug):\n{out}"
+    );
+}
