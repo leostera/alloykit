@@ -9,7 +9,10 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
+use oxc_syntax::number::ToJsString;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::cmp::Ordering;
+use std::fmt::Write as _;
 
 const MAX_FUEL_STEPS: usize = 4096;
 const MAX_COMPTIME_FUEL_STEPS: usize = 16_384;
@@ -577,13 +580,112 @@ fn collect_top_level_reassignments<'a>(program: &Program<'a>) -> FxHashSet<&'a s
 
 // --- Runtime values & arena heap for fuel-bounded interpreter ---
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum JsStr {
+    Utf8(String),
+    Utf16(Vec<u16>),
+}
+
+impl JsStr {
+    fn from_utf8(s: String) -> Self {
+        Self::Utf8(s)
+    }
+
+    fn from_utf16(units: &[u16]) -> Self {
+        match String::from_utf16(units) {
+            Ok(s) => Self::Utf8(s),
+            Err(_) => Self::Utf16(units.to_vec()),
+        }
+    }
+
+    fn as_utf8(&self) -> Option<&str> {
+        match self {
+            Self::Utf8(s) => Some(s.as_str()),
+            Self::Utf16(_) => None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Utf8(s) => s.is_empty(),
+            Self::Utf16(u) => u.is_empty(),
+        }
+    }
+
+    fn utf16_len(&self) -> usize {
+        match self {
+            Self::Utf8(s) => s.encode_utf16().count(),
+            Self::Utf16(u) => u.len(),
+        }
+    }
+
+    fn utf16_units(&self) -> Vec<u16> {
+        match self {
+            Self::Utf8(s) => s.encode_utf16().collect(),
+            Self::Utf16(u) => u.clone(),
+        }
+    }
+
+    fn concat(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Utf8(a), Self::Utf8(b)) => Self::Utf8(format!("{a}{b}")),
+            _ => {
+                let mut units = self.utf16_units();
+                units.extend(other.utf16_units());
+                Self::from_utf16(&units)
+            }
+        }
+    }
+
+    fn cmp_utf16(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Utf8(a), Self::Utf8(b)) => a.encode_utf16().cmp(b.encode_utf16()),
+            (Self::Utf8(a), Self::Utf16(b)) => a.encode_utf16().cmp(b.iter().copied()),
+            (Self::Utf16(a), Self::Utf8(b)) => a.iter().copied().cmp(b.encode_utf16()),
+            (Self::Utf16(a), Self::Utf16(b)) => a.cmp(b),
+        }
+    }
+
+    fn serialize_js(&self) -> EvalResult<String> {
+        match self {
+            Self::Utf8(s) => serde_json::to_string(s).map_err(|_| FuelAbort),
+            Self::Utf16(units) => Ok(serialize_utf16_js_string(units)),
+        }
+    }
+}
+
+fn serialize_utf16_js_string(units: &[u16]) -> String {
+    let mut out = String::with_capacity(units.len() + 2);
+    out.push('"');
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        match decoded {
+            Ok('"') => out.push_str("\\\""),
+            Ok('\\') => out.push_str("\\\\"),
+            Ok('\u{0008}') => out.push_str("\\b"),
+            Ok('\u{000C}') => out.push_str("\\f"),
+            Ok('\n') => out.push_str("\\n"),
+            Ok('\r') => out.push_str("\\r"),
+            Ok('\t') => out.push_str("\\t"),
+            Ok(c) if (c as u32) < 0x20 || matches!(c, '\u{2028}' | '\u{2029}') => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            Ok(c) => out.push(c),
+            Err(e) => {
+                let _ = write!(out, "\\u{:04x}", e.unpaired_surrogate());
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[derive(Clone, Debug)]
 enum JsVal<'p, 'a> {
     Undefined,
     Null,
     Bool(bool),
     Num(f64),
-    Str(String),
+    Str(JsStr),
     Heap(usize),
     Closure {
         node: PureFnNode<'p, 'a>,
@@ -608,21 +710,28 @@ impl<'p, 'a> JsVal<'p, 'a> {
             Self::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
             Self::Null => Some(0.0),
             Self::Undefined => Some(f64::NAN),
-            Self::Str(s) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    Some(0.0)
-                } else {
-                    Some(t.parse::<f64>().unwrap_or(f64::NAN))
-                }
-            }
+            Self::Str(JsStr::Utf8(s)) => Some(ecma_string_to_number(s)),
+            Self::Str(JsStr::Utf16(_)) => Some(f64::NAN),
+            Self::Heap(_) | Self::Closure { .. } => None,
+        }
+    }
+
+    fn to_js_str(&self) -> Option<JsStr> {
+        match self {
+            Self::Str(s) => Some(s.clone()),
+            Self::Num(n) => Some(JsStr::from_utf8(format_js_number(*n))),
+            Self::Bool(b) => Some(JsStr::from_utf8(
+                if *b { "true" } else { "false" }.to_string(),
+            )),
+            Self::Null => Some(JsStr::from_utf8("null".to_string())),
+            Self::Undefined => Some(JsStr::from_utf8("undefined".to_string())),
             Self::Heap(_) | Self::Closure { .. } => None,
         }
     }
 
     fn to_js_string(&self) -> Option<String> {
         match self {
-            Self::Str(s) => Some(s.clone()),
+            Self::Str(s) => s.as_utf8().map(str::to_string),
             Self::Num(n) => Some(format_js_number(*n)),
             Self::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
             Self::Null => Some("null".to_string()),
@@ -644,26 +753,14 @@ impl<'p, 'a> JsVal<'p, 'a> {
 }
 
 fn format_js_number(n: f64) -> String {
-    if n.is_nan() {
-        "NaN".to_string()
-    } else if n.is_infinite() {
-        if n > 0.0 { "Infinity" } else { "-Infinity" }.to_string()
-    } else if n == 0.0 {
-        "0".to_string()
-    } else {
-        format!("{n}")
-    }
+    n.to_js_string()
 }
 
 fn format_js_number_literal(n: f64) -> String {
-    if n.is_nan() {
-        "NaN".to_string()
-    } else if n.is_infinite() {
-        if n > 0.0 { "Infinity" } else { "-Infinity" }.to_string()
-    } else if n == 0.0 && n.is_sign_negative() {
+    if n == 0.0 && n.is_sign_negative() {
         "-0".to_string()
     } else {
-        format!("{n}")
+        n.to_js_string()
     }
 }
 
@@ -765,7 +862,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
     fn import_const_val(&mut self, v: &ConstValue) -> EvalResult<JsVal<'p, 'a>> {
         match v {
             ConstValue::Prim(p) => Ok(match p {
-                ConstPrim::Str(s) => JsVal::Str(s.clone()),
+                ConstPrim::Str(s) => JsVal::Str(JsStr::from_utf8(s.clone())),
                 ConstPrim::Num(n) => JsVal::Num(*n),
                 ConstPrim::Bool(b) => JsVal::Bool(*b),
                 ConstPrim::Null => JsVal::Null,
@@ -954,8 +1051,19 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
         val: &JsVal<'p, 'a>,
     ) -> EvalResult<(Vec<JsVal<'p, 'a>>, JsVal<'p, 'a>)> {
         match val {
-            JsVal::Str(s) => Ok((
-                s.chars().map(|c| JsVal::Str(c.to_string())).collect(),
+            JsVal::Str(JsStr::Utf8(s)) => Ok((
+                s.chars()
+                    .map(|c| JsVal::Str(JsStr::from_utf8(c.to_string())))
+                    .collect(),
+                JsVal::Undefined,
+            )),
+            JsVal::Str(JsStr::Utf16(units)) => Ok((
+                char::decode_utf16(units.iter().copied())
+                    .map(|res| match res {
+                        Ok(c) => JsVal::Str(JsStr::from_utf8(c.to_string())),
+                        Err(e) => JsVal::Str(JsStr::Utf16(vec![e.unpaired_surrogate()])),
+                    })
+                    .collect(),
                 JsVal::Undefined,
             )),
             JsVal::Heap(hid) => match &mut self.heap[*hid] {
@@ -1019,11 +1127,14 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                 if key == "length" {
                     return Ok(JsVal::Num(items.len() as f64));
                 }
-                if let Ok(idx) = key.parse::<usize>() {
+                if let Some(idx) = parse_canonical_array_index(key) {
                     return Ok(items
                         .get(idx)
                         .and_then(|o| o.clone())
                         .unwrap_or(JsVal::Undefined));
+                }
+                if is_non_canonical_numeric_key(key) {
+                    return Ok(JsVal::Undefined);
                 }
                 Err(FuelAbort)
             }
@@ -1031,10 +1142,19 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                 if key == "length" || key == "byteLength" {
                     return Ok(JsVal::Num(bytes.len() as f64));
                 }
-                if let Ok(idx) = key.parse::<usize>() {
+                if key == "byteOffset" {
+                    return Ok(JsVal::Num(0.0));
+                }
+                if key == "BYTES_PER_ELEMENT" {
+                    return Ok(JsVal::Num(1.0));
+                }
+                if let Some(idx) = parse_canonical_array_index(key) {
                     return Ok(bytes
                         .get(idx)
                         .map_or(JsVal::Undefined, |&b| JsVal::Num(f64::from(b))));
+                }
+                if is_non_canonical_numeric_key(key) {
+                    return Ok(JsVal::Undefined);
                 }
                 Err(FuelAbort)
             }
@@ -1045,8 +1165,8 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                 flags,
                 last_index,
             } => match key {
-                "source" => Ok(JsVal::Str(pattern.clone())),
-                "flags" => Ok(JsVal::Str(flags.clone())),
+                "source" => Ok(JsVal::Str(JsStr::from_utf8(pattern.clone()))),
+                "flags" => Ok(JsVal::Str(JsStr::from_utf8(flags.clone()))),
                 "lastIndex" => Ok(JsVal::Num(*last_index as f64)),
                 _ => Err(FuelAbort),
             },
@@ -1077,7 +1197,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                 if !*owned {
                     return Err(FuelAbort);
                 }
-                let idx = key.parse::<usize>().map_err(|_| FuelAbort)?;
+                let idx = parse_canonical_array_index(&key).ok_or(FuelAbort)?;
                 if idx >= MAX_COLLECTION_LEN {
                     return Err(FuelAbort);
                 }
@@ -1088,10 +1208,10 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                 Ok(())
             }
             HeapObj::Uint8Arr(bytes) => {
-                let idx = key.parse::<usize>().map_err(|_| FuelAbort)?;
+                let idx = parse_canonical_array_index(&key).ok_or(FuelAbort)?;
                 let n = val.to_number().ok_or(FuelAbort)?;
                 if idx < bytes.len() {
-                    bytes[idx] = (n as i64 & 0xff) as u8;
+                    bytes[idx] = js_to_uint8(n);
                 }
                 Ok(())
             }
@@ -1484,7 +1604,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
             Expression::StringLiteral(s) => s
                 .value
                 .as_str()
-                .map(|v| JsVal::Str(v.to_string()))
+                .map(|v| JsVal::Str(JsStr::from_utf8(v.to_string())))
                 .ok_or(FuelAbort),
             Expression::NumericLiteral(n) => Ok(JsVal::Num(n.value)),
             Expression::BooleanLiteral(b) => Ok(JsVal::Bool(b.value)),
@@ -1498,13 +1618,14 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                 Ok(JsVal::Heap(id))
             }
             Expression::TemplateLiteral(t) => {
-                let mut out = String::new();
+                let mut out = JsStr::from_utf8(String::new());
                 for (i, q) in t.quasis.iter().enumerate() {
                     let cooked = q.value.cooked.as_ref().and_then(|c| c.as_str()).ok_or(FuelAbort)?;
-                    out.push_str(cooked);
+                    out = out.concat(&JsStr::from_utf8(cooked.to_string()));
                     if let Some(e) = t.expressions.get(i) {
                         let v = self.eval_expr(e, env_id, yielded)?;
-                        out.push_str(&v.to_js_string().ok_or(FuelAbort)?);
+                        let part = v.to_js_str().ok_or(FuelAbort)?;
+                        out = out.concat(&part);
                     }
                 }
                 Ok(JsVal::Str(out))
@@ -1718,13 +1839,17 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
         match obj {
             JsVal::Str(s) => {
                 if key == "length" {
-                    return Ok(JsVal::Num(s.encode_utf16().count() as f64));
+                    return Ok(JsVal::Num(s.utf16_len() as f64));
                 }
-                if let Ok(idx) = key.parse::<usize>() {
-                    return Ok(s
-                        .chars()
-                        .nth(idx)
-                        .map_or(JsVal::Undefined, |c| JsVal::Str(c.to_string())));
+                if let Some(idx) = parse_canonical_array_index(key) {
+                    let unit = match s {
+                        JsStr::Utf8(st) => st.encode_utf16().nth(idx),
+                        JsStr::Utf16(u) => u.get(idx).copied(),
+                    };
+                    return Ok(unit.map_or(JsVal::Undefined, |u| JsVal::Str(JsStr::from_utf16(&[u]))));
+                }
+                if is_non_canonical_numeric_key(key) {
+                    return Ok(JsVal::Undefined);
                 }
                 Err(FuelAbort)
             }
@@ -1758,7 +1883,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                     JsVal::Str(_) => "string",
                     JsVal::Closure { .. } => "function",
                 };
-                Ok(JsVal::Str(t.to_string()))
+                Ok(JsVal::Str(JsStr::from_utf8(t.to_string())))
             }
             UnaryOperator::Delete => Err(FuelAbort),
         }
@@ -1779,10 +1904,12 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
             BinaryOperator::Inequality => Ok(JsVal::Bool(!loose_eq(&lv, &rv)?)),
             BinaryOperator::Addition => match (&lv, &rv) {
                 (JsVal::Str(a), _) => {
-                    Ok(JsVal::Str(format!("{a}{}", rv.to_js_string().ok_or(FuelAbort)?)))
+                    let b_str = rv.to_js_str().ok_or(FuelAbort)?;
+                    Ok(JsVal::Str(a.concat(&b_str)))
                 }
                 (_, JsVal::Str(b_str)) => {
-                    Ok(JsVal::Str(format!("{}{b_str}", lv.to_js_string().ok_or(FuelAbort)?)))
+                    let a_str = lv.to_js_str().ok_or(FuelAbort)?;
+                    Ok(JsVal::Str(a_str.concat(b_str)))
                 }
                 _ => Ok(JsVal::Num(
                     lv.to_number().ok_or(FuelAbort)? + rv.to_number().ok_or(FuelAbort)?,
@@ -1800,31 +1927,38 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
             BinaryOperator::Remainder => Ok(JsVal::Num(
                 lv.to_number().ok_or(FuelAbort)? % rv.to_number().ok_or(FuelAbort)?,
             )),
-            BinaryOperator::Exponential => Ok(JsVal::Num(
-                lv.to_number()
-                    .ok_or(FuelAbort)?
-                    .powf(rv.to_number().ok_or(FuelAbort)?),
-            )),
+            BinaryOperator::Exponential => Ok(JsVal::Num(js_pow(
+                lv.to_number().ok_or(FuelAbort)?,
+                rv.to_number().ok_or(FuelAbort)?,
+            ))),
             BinaryOperator::LessThan => match (&lv, &rv) {
-                (JsVal::Str(a), JsVal::Str(b_str)) => Ok(JsVal::Bool(a < b_str)),
+                (JsVal::Str(a), JsVal::Str(b_str)) => {
+                    Ok(JsVal::Bool(a.cmp_utf16(b_str) == Ordering::Less))
+                }
                 _ => Ok(JsVal::Bool(
                     lv.to_number().ok_or(FuelAbort)? < rv.to_number().ok_or(FuelAbort)?,
                 )),
             },
             BinaryOperator::LessEqualThan => match (&lv, &rv) {
-                (JsVal::Str(a), JsVal::Str(b_str)) => Ok(JsVal::Bool(a <= b_str)),
+                (JsVal::Str(a), JsVal::Str(b_str)) => {
+                    Ok(JsVal::Bool(a.cmp_utf16(b_str) != Ordering::Greater))
+                }
                 _ => Ok(JsVal::Bool(
                     lv.to_number().ok_or(FuelAbort)? <= rv.to_number().ok_or(FuelAbort)?,
                 )),
             },
             BinaryOperator::GreaterThan => match (&lv, &rv) {
-                (JsVal::Str(a), JsVal::Str(b_str)) => Ok(JsVal::Bool(a > b_str)),
+                (JsVal::Str(a), JsVal::Str(b_str)) => {
+                    Ok(JsVal::Bool(a.cmp_utf16(b_str) == Ordering::Greater))
+                }
                 _ => Ok(JsVal::Bool(
                     lv.to_number().ok_or(FuelAbort)? > rv.to_number().ok_or(FuelAbort)?,
                 )),
             },
             BinaryOperator::GreaterEqualThan => match (&lv, &rv) {
-                (JsVal::Str(a), JsVal::Str(b_str)) => Ok(JsVal::Bool(a >= b_str)),
+                (JsVal::Str(a), JsVal::Str(b_str)) => {
+                    Ok(JsVal::Bool(a.cmp_utf16(b_str) != Ordering::Less))
+                }
                 _ => Ok(JsVal::Bool(
                     lv.to_number().ok_or(FuelAbort)? >= rv.to_number().ok_or(FuelAbort)?,
                 )),
@@ -1875,8 +2009,12 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                         }
                     }
                     HeapObj::Arr { items, .. } => {
-                        if let Ok(idx) = key.parse::<usize>() {
+                        if let Some(idx) = parse_canonical_array_index(&key) {
                             Ok(JsVal::Bool(items.get(idx).is_some_and(Option::is_some)))
+                        } else if key == "length" {
+                            Ok(JsVal::Bool(true))
+                        } else if is_non_canonical_numeric_key(&key) {
+                            Ok(JsVal::Bool(false))
                         } else {
                             Err(FuelAbort)
                         }
@@ -1921,10 +2059,12 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
         let next = match a.operator {
             AssignmentOperator::Addition => match (&cur, &rhs) {
                 (JsVal::Str(s), _) => {
-                    JsVal::Str(format!("{s}{}", rhs.to_js_string().ok_or(FuelAbort)?))
+                    let r = rhs.to_js_str().ok_or(FuelAbort)?;
+                    JsVal::Str(s.concat(&r))
                 }
                 (_, JsVal::Str(s)) => {
-                    JsVal::Str(format!("{}{s}", cur.to_js_string().ok_or(FuelAbort)?))
+                    let l = cur.to_js_str().ok_or(FuelAbort)?;
+                    JsVal::Str(l.concat(s))
                 }
                 _ => JsVal::Num(
                     cur.to_number().ok_or(FuelAbort)? + rhs.to_number().ok_or(FuelAbort)?,
@@ -1942,6 +2082,10 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
             AssignmentOperator::Remainder => {
                 JsVal::Num(cur.to_number().ok_or(FuelAbort)? % rhs.to_number().ok_or(FuelAbort)?)
             }
+            AssignmentOperator::Exponential => JsVal::Num(js_pow(
+                cur.to_number().ok_or(FuelAbort)?,
+                rhs.to_number().ok_or(FuelAbort)?,
+            )),
             AssignmentOperator::BitwiseOR => JsVal::Num(f64::from(
                 js_to_int32(cur.to_number().ok_or(FuelAbort)?)
                     | js_to_int32(rhs.to_number().ok_or(FuelAbort)?),
@@ -2075,15 +2219,14 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
         match name {
             "Uint8Array" => {
                 let bytes = match args.first() {
-                    None => Vec::new(),
+                    None | Some(JsVal::Undefined) => Vec::new(),
                     Some(JsVal::Num(n)) => {
-                        let len = *n as usize;
-                        if !n.is_finite() || *n < 0.0 || len > MAX_COLLECTION_LEN {
+                        if !n.is_finite() || *n < 0.0 || n.trunc() > MAX_COLLECTION_LEN as f64 {
                             return Err(FuelAbort);
                         }
-                        vec![0u8; len]
+                        vec![0u8; n.trunc() as usize]
                     }
-                    Some(iter_val) => {
+                    Some(iter_val @ JsVal::Heap(_)) => {
                         let items = self.drain_iterable(iter_val)?;
                         if items.len() > MAX_COLLECTION_LEN {
                             return Err(FuelAbort);
@@ -2091,22 +2234,23 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                         let mut b = Vec::with_capacity(items.len());
                         for it in items {
                             let n = it.to_number().ok_or(FuelAbort)?;
-                            b.push((n as i64 & 0xff) as u8);
+                            b.push(js_to_uint8(n));
                         }
                         b
                     }
+                    _ => return Err(FuelAbort),
                 };
                 let hid = self.alloc_heap(HeapObj::Uint8Arr(bytes))?;
                 Ok(JsVal::Heap(hid))
             }
             "RegExp" => {
                 let pattern = match args.first() {
-                    Some(JsVal::Str(s)) => s.clone(),
+                    Some(JsVal::Str(s)) => s.as_utf8().ok_or(FuelAbort)?.to_string(),
                     None | Some(JsVal::Undefined) => "(?:)".to_string(),
                     _ => return Err(FuelAbort),
                 };
                 let flags = match args.get(1) {
-                    Some(JsVal::Str(s)) => s.clone(),
+                    Some(JsVal::Str(s)) => s.as_utf8().ok_or(FuelAbort)?.to_string(),
                     None | Some(JsVal::Undefined) => String::new(),
                     _ => return Err(FuelAbort),
                 };
@@ -2202,6 +2346,33 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
             return self.eval_receiver_method(recv, method, args);
         }
 
+        // 2.5 Global primitive conversion calls: Number(x), String(x), Boolean(x)
+        if let Expression::Identifier(id) = callee {
+            let name = id.name.as_str();
+            if matches!(name, "Number" | "String" | "Boolean")
+                && self.lookup(env_id, name).is_none()
+            {
+                if self.shadowed.is_shadowed(name)
+                    || self.fn_table.top_level_declared.contains(name)
+                {
+                    return Err(FuelAbort);
+                }
+                let args = self.eval_args(&call.arguments, env_id, yielded)?;
+                return match name {
+                    "Number" => Ok(JsVal::Num(match args.first() {
+                        None => 0.0,
+                        Some(v) => v.to_number().ok_or(FuelAbort)?,
+                    })),
+                    "String" => Ok(JsVal::Str(match args.first() {
+                        None => JsStr::from_utf8(String::new()),
+                        Some(v) => v.to_js_str().ok_or(FuelAbort)?,
+                    })),
+                    "Boolean" => Ok(JsVal::Bool(args.first().is_some_and(JsVal::is_truthy))),
+                    _ => Err(FuelAbort),
+                };
+            }
+        }
+
         // 3. Direct closure call
         let fn_val = self.eval_expr(callee, env_id, yielded)?;
         let JsVal::Closure {
@@ -2260,8 +2431,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                         let n = js_to_uint32(a.to_number().ok_or(FuelAbort)?) as u16;
                         u16s.push(n);
                     }
-                    let s = String::from_utf16(&u16s).map_err(|_| FuelAbort)?;
-                    Ok(JsVal::Str(s))
+                    Ok(JsVal::Str(JsStr::from_utf16(&u16s)))
                 }
                 "fromCodePoint" => {
                     let mut s = String::with_capacity(args.len());
@@ -2273,7 +2443,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                         let ch = char::from_u32(n as u32).ok_or(FuelAbort)?;
                         s.push(ch);
                     }
-                    Ok(JsVal::Str(s))
+                    Ok(JsVal::Str(JsStr::from_utf8(s)))
                 }
                 _ => Err(FuelAbort),
             },
@@ -2293,7 +2463,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                     let keys: Vec<Option<JsVal<'p, 'a>>> = match &self.heap[hid] {
                         HeapObj::Obj { props, .. } => ordinary_own_props(props)
                             .into_iter()
-                            .map(|(k, _)| Some(JsVal::Str(k)))
+                            .map(|(k, _)| Some(JsVal::Str(JsStr::from_utf8(k))))
                             .collect(),
                         _ => return Err(FuelAbort),
                     };
@@ -2331,7 +2501,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                     let mut out = Vec::with_capacity(pairs.len());
                     for (k, v) in pairs {
                         let pid = self.alloc_heap(HeapObj::Arr {
-                            items: vec![Some(JsVal::Str(k)), Some(v)],
+                            items: vec![Some(JsVal::Str(JsStr::from_utf8(k))), Some(v)],
                             owned: true,
                         })?;
                         out.push(Some(JsVal::Heap(pid)));
@@ -2545,12 +2715,9 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                 let Some(JsVal::Closure { node, env_id }) = args.first().cloned() else {
                     return Err(FuelAbort);
                 };
-                let snapshot = match &self.heap[hid] {
-                    HeapObj::Arr { items, .. } => items.clone(),
-                    _ => return Err(FuelAbort),
-                };
                 let mut out = Vec::new();
-                for (i, slot) in snapshot.into_iter().enumerate() {
+                for i in 0..len {
+                    let slot = self.read_live_array_slot(hid, i)?;
                     if let Some(el) = slot {
                         let keep = self.call_closure(
                             node,
@@ -2572,12 +2739,9 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                 let Some(JsVal::Closure { node, env_id }) = args.first().cloned() else {
                     return Err(FuelAbort);
                 };
-                let snapshot = match &self.heap[hid] {
-                    HeapObj::Arr { items, .. } => items.clone(),
-                    _ => return Err(FuelAbort),
-                };
-                let mut out = Vec::with_capacity(snapshot.len());
-                for (i, slot) in snapshot.into_iter().enumerate() {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    let slot = self.read_live_array_slot(hid, i)?;
                     match slot {
                         Some(el) => {
                             let mapped = self.call_closure(
@@ -2600,28 +2764,27 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                 let Some(JsVal::Closure { node, env_id }) = args.first().cloned() else {
                     return Err(FuelAbort);
                 };
-                let snapshot = match &self.heap[hid] {
-                    HeapObj::Arr { items, .. } => items.clone(),
-                    _ => return Err(FuelAbort),
-                };
-                let (mut acc, start) = if let Some(init) = args.get(1) {
+                let (mut acc, mut k) = if let Some(init) = args.get(1) {
                     (init.clone(), 0usize)
                 } else {
-                    
-                    snapshot
-                        .iter()
-                        .enumerate()
-                        .find_map(|(i, s)| s.clone().map(|v| (v, i + 1)))
-                        .ok_or(FuelAbort)?
+                    let mut found = None;
+                    for i in 0..len {
+                        if let Some(el) = self.read_live_array_slot(hid, i)? {
+                            found = Some((el, i + 1));
+                            break;
+                        }
+                    }
+                    found.ok_or(FuelAbort)?
                 };
-                for (i, slot) in snapshot.into_iter().enumerate().skip(start) {
-                    if let Some(el) = slot {
+                while k < len {
+                    if let Some(el) = self.read_live_array_slot(hid, k)? {
                         acc = self.call_closure(
                             node,
                             env_id,
-                            vec![acc, el, JsVal::Num(i as f64), JsVal::Heap(hid)],
+                            vec![acc, el, JsVal::Num(k as f64), JsVal::Heap(hid)],
                         )?;
                     }
+                    k += 1;
                 }
                 Ok(acc)
             }
@@ -2680,29 +2843,37 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
             }
             "join" => {
                 let sep = match args.first() {
-                    None | Some(JsVal::Undefined) => ",".to_string(),
-                    Some(v) => v.to_js_string().ok_or(FuelAbort)?,
+                    None | Some(JsVal::Undefined) => JsStr::from_utf8(",".to_string()),
+                    Some(v) => v.to_js_str().ok_or(FuelAbort)?,
                 };
                 let HeapObj::Arr { items, .. } = &self.heap[hid] else {
                     return Err(FuelAbort);
                 };
-                let mut parts = Vec::with_capacity(items.len());
-                for slot in items {
+                let mut out = JsStr::from_utf8(String::new());
+                for (i, slot) in items.iter().enumerate() {
+                    if i > 0 {
+                        out = out.concat(&sep);
+                    }
                     match slot {
-                        None | Some(JsVal::Null) | Some(JsVal::Undefined) => {
-                            parts.push(String::new());
+                        None | Some(JsVal::Null) | Some(JsVal::Undefined) => {}
+                        Some(v) => {
+                            let part = v.to_js_str().ok_or(FuelAbort)?;
+                            out = out.concat(&part);
                         }
-                        Some(v) => parts.push(v.to_js_string().ok_or(FuelAbort)?),
                     }
                 }
-                Ok(JsVal::Str(parts.join(&sep)))
+                Ok(JsVal::Str(out))
             }
             "includes" => {
                 let needle = args.first().cloned().unwrap_or(JsVal::Undefined);
+                let n = js_to_integer_or_infinity(args.get(1))?;
                 let HeapObj::Arr { items, .. } = &self.heap[hid] else {
                     return Err(FuelAbort);
                 };
-                let found = items.iter().any(|slot| {
+                let Some(start) = array_forward_from_index(n, items.len()) else {
+                    return Ok(JsVal::Bool(false));
+                };
+                let found = items[start..].iter().any(|slot| {
                     let v = slot.as_ref().unwrap_or(&JsVal::Undefined);
                     same_value_zero(v, &needle)
                 });
@@ -2710,14 +2881,47 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
             }
             "indexOf" => {
                 let needle = args.first().cloned().unwrap_or(JsVal::Undefined);
+                if len == 0 {
+                    return Ok(JsVal::Num(-1.0));
+                }
+                let n = js_to_integer_or_infinity(args.get(1))?;
                 let HeapObj::Arr { items, .. } = &self.heap[hid] else {
                     return Err(FuelAbort);
                 };
-                let pos = items
+                let Some(start) = array_forward_from_index(n, items.len()) else {
+                    return Ok(JsVal::Num(-1.0));
+                };
+                let pos = items[start..]
                     .iter()
                     .enumerate()
-                    .find_map(|(i, slot)| slot.as_ref().is_some_and(|v| v.strict_eq(&needle)).then_some(i as f64))
+                    .find_map(|(offset, slot)| {
+                        slot.as_ref()
+                            .is_some_and(|v| v.strict_eq(&needle))
+                            .then_some((start + offset) as f64)
+                    })
                     .unwrap_or(-1.0);
+                Ok(JsVal::Num(pos))
+            }
+            "lastIndexOf" => {
+                let needle = args.first().cloned().unwrap_or(JsVal::Undefined);
+                if len == 0 {
+                    return Ok(JsVal::Num(-1.0));
+                }
+                let n = if args.len() >= 2 {
+                    js_to_integer_or_infinity(args.get(1))?
+                } else {
+                    (len - 1) as f64
+                };
+                let HeapObj::Arr { items, .. } = &self.heap[hid] else {
+                    return Err(FuelAbort);
+                };
+                let Some(start) = array_backward_from_index(n, items.len()) else {
+                    return Ok(JsVal::Num(-1.0));
+                };
+                let pos = (0..=start)
+                    .rev()
+                    .find(|&i| items[i].as_ref().is_some_and(|v| v.strict_eq(&needle)))
+                    .map_or(-1.0, |i| i as f64);
                 Ok(JsVal::Num(pos))
             }
             "push" => {
@@ -2745,89 +2949,142 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
         }
     }
 
+    fn read_live_array_slot(&self, hid: usize, index: usize) -> EvalResult<Option<JsVal<'p, 'a>>> {
+        match &self.heap[hid] {
+            HeapObj::Arr { items, .. } => Ok(items.get(index).and_then(|s| s.clone())),
+            _ => Err(FuelAbort),
+        }
+    }
+
     fn eval_string_method(
         &mut self,
-        s: &str,
+        s: &JsStr,
         method: &str,
         args: &[JsVal<'p, 'a>],
     ) -> EvalResult<JsVal<'p, 'a>> {
         self.tick(1)?;
         match method {
-            "toLowerCase" => Ok(JsVal::Str(s.to_lowercase())),
-            "toUpperCase" => Ok(JsVal::Str(s.to_uppercase())),
-            "trim" => Ok(JsVal::Str(s.trim().to_string())),
+            "toLowerCase" => {
+                let utf8 = s.as_utf8().ok_or(FuelAbort)?;
+                Ok(JsVal::Str(JsStr::from_utf8(utf8.to_lowercase())))
+            }
+            "toUpperCase" => {
+                let utf8 = s.as_utf8().ok_or(FuelAbort)?;
+                Ok(JsVal::Str(JsStr::from_utf8(utf8.to_uppercase())))
+            }
+            "trim" => Ok(JsVal::Str(trim_js_str(s, true, true))),
+            "trimStart" | "trimLeft" => Ok(JsVal::Str(trim_js_str(s, true, false))),
+            "trimEnd" | "trimRight" => Ok(JsVal::Str(trim_js_str(s, false, true))),
             "slice" => {
-                let chars: Vec<char> = s.chars().collect();
-                let start = js_slice_index(args.first(), chars.len(), 0)?;
-                let end = js_slice_index(args.get(1), chars.len(), chars.len())?;
-                let out: String = if start < end {
-                    chars[start..end].iter().collect()
+                let units = s.utf16_units();
+                let start = js_slice_index(args.first(), units.len(), 0)?;
+                let end = js_slice_index(args.get(1), units.len(), units.len())?;
+                let out = if start < end {
+                    JsStr::from_utf16(&units[start..end])
                 } else {
-                    String::new()
+                    JsStr::from_utf8(String::new())
                 };
                 Ok(JsVal::Str(out))
             }
-            "startsWith" => {
-                let Some(JsVal::Str(prefix)) = args.first() else {
-                    return Err(FuelAbort);
+            "substring" => {
+                let units = s.utf16_units();
+                let len = units.len();
+                let start = clamp_u16_pos(js_to_integer_or_infinity(args.first())?, len);
+                let end = match args.get(1) {
+                    None | Some(JsVal::Undefined) => len,
+                    Some(_) => clamp_u16_pos(js_to_integer_or_infinity(args.get(1))?, len),
                 };
-                Ok(JsVal::Bool(s.starts_with(prefix.as_str())))
+                let (from, to) = if start <= end { (start, end) } else { (end, start) };
+                Ok(JsVal::Str(JsStr::from_utf16(&units[from..to])))
             }
-            "endsWith" => {
-                let Some(JsVal::Str(suffix)) = args.first() else {
-                    return Err(FuelAbort);
-                };
-                Ok(JsVal::Bool(s.ends_with(suffix.as_str())))
-            }
-            "includes" => {
-                let Some(JsVal::Str(sub)) = args.first() else {
-                    return Err(FuelAbort);
-                };
-                Ok(JsVal::Bool(s.contains(sub.as_str())))
-            }
-            "split" => {
-                let Some(JsVal::Str(sep)) = args.first() else {
-                    return Err(FuelAbort);
-                };
-                let parts: Vec<Option<JsVal<'p, 'a>>> = if sep.is_empty() {
-                    s.chars().map(|c| Some(JsVal::Str(c.to_string()))).collect()
-                } else {
-                    s.split(sep.as_str())
-                        .map(|p| Some(JsVal::Str(p.to_string())))
-                        .collect()
-                };
-                if parts.len() > MAX_COLLECTION_LEN {
-                    return Err(FuelAbort);
+            "charAt" => {
+                let units = s.utf16_units();
+                let pos = js_to_integer_or_infinity(args.first())?;
+                if pos < 0.0 || pos >= units.len() as f64 {
+                    return Ok(JsVal::Str(JsStr::from_utf8(String::new())));
                 }
-                let aid = self.alloc_heap(HeapObj::Arr {
-                    items: parts,
-                    owned: true,
-                })?;
-                Ok(JsVal::Heap(aid))
-            }
-            "repeat" => {
-                let Some(JsVal::Num(n)) = args.first() else {
-                    return Err(FuelAbort);
-                };
-                if !n.is_finite() || *n < 0.0 || (*n as usize) * s.len() > MAX_COMPTIME_OUTPUT_CHARS
-                {
-                    return Err(FuelAbort);
-                }
-                Ok(JsVal::Str(s.repeat(*n as usize)))
+                let idx = pos as usize;
+                Ok(JsVal::Str(JsStr::from_utf16(&units[idx..=idx])))
             }
             "charCodeAt" => {
-                let idx = match args.first() {
-                    None | Some(JsVal::Undefined) => 0usize,
-                    Some(v) => v.to_number().ok_or(FuelAbort)? as usize,
-                };
-                let code = s
-                    .encode_utf16()
-                    .nth(idx)
-                    .map_or(f64::NAN, f64::from);
-                Ok(JsVal::Num(code))
+                let units = s.utf16_units();
+                let pos = js_to_integer_or_infinity(args.first())?;
+                if pos < 0.0 || !pos.is_finite() || pos >= units.len() as f64 {
+                    return Ok(JsVal::Num(f64::NAN));
+                }
+                Ok(JsVal::Num(f64::from(units[pos as usize])))
+            }
+            "startsWith" | "endsWith" | "includes" | "indexOf" | "lastIndexOf" => {
+                eval_string_search_method(s, method, args)
+            }
+            "split" => self.eval_string_split(s, args),
+            "repeat" => {
+                let count = js_to_integer_or_infinity(args.first())?;
+                if count < 0.0 || count.is_infinite() {
+                    return Err(FuelAbort);
+                }
+                if count == 0.0 || s.is_empty() {
+                    return Ok(JsVal::Str(JsStr::from_utf8(String::new())));
+                }
+                if count > MAX_COMPTIME_OUTPUT_CHARS as f64 {
+                    return Err(FuelAbort);
+                }
+                let n = count as usize;
+                let units = s.utf16_units();
+                if n.saturating_mul(units.len()) > MAX_COMPTIME_OUTPUT_CHARS {
+                    return Err(FuelAbort);
+                }
+                let mut repeated = Vec::with_capacity(n * units.len());
+                for _ in 0..n {
+                    repeated.extend_from_slice(&units);
+                }
+                Ok(JsVal::Str(JsStr::from_utf16(&repeated)))
             }
             _ => Err(FuelAbort),
         }
+    }
+
+    fn eval_string_split(
+        &mut self,
+        s: &JsStr,
+        args: &[JsVal<'p, 'a>],
+    ) -> EvalResult<JsVal<'p, 'a>> {
+        let limit = match args.get(1) {
+            None | Some(JsVal::Undefined) => u32::MAX as usize,
+            Some(v) => js_to_uint32(v.to_number().ok_or(FuelAbort)?) as usize,
+        };
+        let sep_val = args.first();
+        if matches!(sep_val, Some(JsVal::Heap(_) | JsVal::Closure { .. })) {
+            return Err(FuelAbort);
+        }
+        let parts: Vec<Option<JsVal<'p, 'a>>> = match sep_val {
+            None | Some(JsVal::Undefined) => {
+                if limit == 0 {
+                    Vec::new()
+                } else {
+                    vec![Some(JsVal::Str(s.clone()))]
+                }
+            }
+            Some(v) => {
+                let sep = v.to_js_str().ok_or(FuelAbort)?;
+                if limit == 0 {
+                    Vec::new()
+                } else {
+                    split_utf16(&s.utf16_units(), &sep.utf16_units(), limit)?
+                        .into_iter()
+                        .map(|p| Some(JsVal::Str(p)))
+                        .collect()
+                }
+            }
+        };
+        if parts.len() > MAX_COLLECTION_LEN {
+            return Err(FuelAbort);
+        }
+        let aid = self.alloc_heap(HeapObj::Arr {
+            items: parts,
+            owned: true,
+        })?;
+        Ok(JsVal::Heap(aid))
     }
 
     /// Serialize an evaluated `JsVal` to a JS literal expression.
@@ -2852,7 +3109,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
             JsVal::Null => Ok("null".to_string()),
             JsVal::Bool(b) => Ok(if *b { "true" } else { "false" }.to_string()),
             JsVal::Num(n) => Ok(format_js_number_literal(*n)),
-            JsVal::Str(s) => serde_json::to_string(s).map_err(|_| FuelAbort),
+            JsVal::Str(s) => s.serialize_js(),
             JsVal::Closure { .. } => Err(FuelAbort),
             JsVal::Heap(hid) => {
                 // D7-6: Reject shared DAG aliases & cycles so reference identity is never broken!
@@ -2961,11 +3218,10 @@ fn ordinary_own_props<'p, 'a>(props: &[(String, JsVal<'p, 'a>)]) -> Vec<(String,
     let mut indices: Vec<(u32, String, JsVal<'p, 'a>)> = Vec::new();
     let mut strings: Vec<(String, JsVal<'p, 'a>)> = Vec::new();
     for (k, v) in props {
-        if let Ok(idx) = k.parse::<u32>()
-            && idx < u32::MAX && idx.to_string() == *k {
-                indices.push((idx, k.clone(), v.clone()));
-                continue;
-            }
+        if let Some(idx) = parse_canonical_array_index(k) {
+            indices.push((idx as u32, k.clone(), v.clone()));
+            continue;
+        }
         strings.push((k.clone(), v.clone()));
     }
     indices.sort_by_key(|(i, _, _)| *i);
@@ -2975,6 +3231,328 @@ fn ordinary_own_props<'p, 'a>(props: &[(String, JsVal<'p, 'a>)]) -> Vec<(String,
     }
     out.extend(strings);
     out
+}
+
+fn parse_canonical_array_index(key: &str) -> Option<usize> {
+    if key == "0" {
+        return Some(0);
+    }
+    let bytes = key.as_bytes();
+    if bytes.is_empty()
+        || !matches!(bytes[0], b'1'..=b'9')
+        || !bytes.iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let idx = key.parse::<u32>().ok()?;
+    (idx < u32::MAX).then_some(idx as usize)
+}
+
+fn is_non_canonical_numeric_key(key: &str) -> bool {
+    matches!(key, "Infinity" | "-Infinity" | "NaN")
+        || key
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-'))
+}
+
+fn is_ecma_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'..='\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    )
+}
+
+fn trim_js_str(s: &JsStr, start: bool, end: bool) -> JsStr {
+    match s {
+        JsStr::Utf8(st) => {
+            let sliced = match (start, end) {
+                (true, true) => st.trim_matches(is_ecma_whitespace),
+                (true, false) => st.trim_start_matches(is_ecma_whitespace),
+                (false, true) => st.trim_end_matches(is_ecma_whitespace),
+                (false, false) => st.as_str(),
+            };
+            JsStr::from_utf8(sliced.to_string())
+        }
+        JsStr::Utf16(units) => {
+            let is_ws = |u: u16| char::from_u32(u32::from(u)).is_some_and(is_ecma_whitespace);
+            let mut lo = 0;
+            let mut hi = units.len();
+            if start {
+                while lo < hi && is_ws(units[lo]) {
+                    lo += 1;
+                }
+            }
+            if end {
+                while hi > lo && is_ws(units[hi - 1]) {
+                    hi -= 1;
+                }
+            }
+            JsStr::from_utf16(&units[lo..hi])
+        }
+    }
+}
+
+fn is_valid_ecma_decimal_literal(t: &str) -> bool {
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    if bytes.get(i).is_some_and(|&b| b == b'+' || b == b'-') {
+        i += 1;
+    }
+    let int_start = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    let has_int_digits = i > int_start;
+    let mut has_frac_digits = false;
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let frac_start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        has_frac_digits = i > frac_start;
+    }
+    if !has_int_digits && !has_frac_digits {
+        return false;
+    }
+    if bytes.get(i).is_some_and(|&b| b == b'e' || b == b'E') {
+        i += 1;
+        if bytes.get(i).is_some_and(|&b| b == b'+' || b == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == bytes.len()
+}
+
+fn parse_ecma_radix_int(digits: &str, radix_bits: u32) -> f64 {
+    if digits.is_empty() {
+        return f64::NAN;
+    }
+    let radix = 1u32 << radix_bits;
+    for b in digits.bytes() {
+        let valid = match radix {
+            2 => matches!(b, b'0' | b'1'),
+            8 => matches!(b, b'0'..=b'7'),
+            16 => b.is_ascii_hexdigit(),
+            _ => false,
+        };
+        if !valid {
+            return f64::NAN;
+        }
+    }
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    if trimmed.len() * (radix_bits as usize) <= 128
+        && let Ok(v) = u128::from_str_radix(trimmed, radix)
+    {
+        return v as f64;
+    }
+    if (trimmed.len() - 1) * (radix_bits as usize) >= 1024 {
+        return f64::INFINITY;
+    }
+    parse_large_radix_pow2(trimmed, radix_bits)
+}
+
+fn parse_large_radix_pow2(trimmed: &str, radix_bits: u32) -> f64 {
+    let mut total_bits: usize = 0;
+    let mut top: u64 = 0;
+    let mut top_bits: u32 = 0;
+    let mut round_bit = false;
+    let mut sticky = false;
+    for b in trimmed.bytes() {
+        let d = match b {
+            b'0'..=b'9' => u32::from(b - b'0'),
+            b'a'..=b'f' => u32::from(b - b'a' + 10),
+            b'A'..=b'F' => u32::from(b - b'A' + 10),
+            _ => return f64::NAN,
+        };
+        for shift in (0..radix_bits).rev() {
+            let bit = (d >> shift) & 1;
+            if total_bits == 0 && bit == 0 {
+                continue;
+            }
+            total_bits += 1;
+            if top_bits < 53 {
+                top = (top << 1) | u64::from(bit);
+                top_bits += 1;
+            } else if top_bits == 53 {
+                round_bit = bit != 0;
+                top_bits += 1;
+            } else if bit != 0 {
+                sticky = true;
+            }
+        }
+    }
+    if total_bits > 1024 {
+        return f64::INFINITY;
+    }
+    let mut mantissa = top;
+    if round_bit && (sticky || (mantissa & 1) != 0) {
+        mantissa += 1;
+    }
+    let exp = (total_bits as i32) - 53;
+    (mantissa as f64) * 2.0_f64.powi(exp)
+}
+
+fn ecma_string_to_number(s: &str) -> f64 {
+    let t = s.trim_matches(is_ecma_whitespace);
+    if t.is_empty() {
+        return 0.0;
+    }
+    match t {
+        "Infinity" | "+Infinity" => return f64::INFINITY,
+        "-Infinity" => return f64::NEG_INFINITY,
+        _ => {}
+    }
+    if let Some(rest) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return parse_ecma_radix_int(rest, 4);
+    }
+    if let Some(rest) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
+        return parse_ecma_radix_int(rest, 1);
+    }
+    if let Some(rest) = t.strip_prefix("0o").or_else(|| t.strip_prefix("0O")) {
+        return parse_ecma_radix_int(rest, 3);
+    }
+    if !is_valid_ecma_decimal_literal(t) {
+        return f64::NAN;
+    }
+    t.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+fn eval_string_search_method<'p, 'a>(
+    s: &JsStr,
+    method: &str,
+    args: &[JsVal<'p, 'a>],
+) -> EvalResult<JsVal<'p, 'a>> {
+    let search_arg = args.first().unwrap_or(&JsVal::Undefined);
+    let search_str = search_arg.to_js_str().ok_or(FuelAbort)?;
+    let hay = s.utf16_units();
+    let needle = search_str.utf16_units();
+    let len = hay.len();
+    let nlen = needle.len();
+    match method {
+        "startsWith" => {
+            let start = clamp_u16_pos(js_to_integer_or_infinity(args.get(1))?, len);
+            let matched = nlen + start <= len && hay[start..start + nlen] == needle[..];
+            Ok(JsVal::Bool(matched))
+        }
+        "endsWith" => {
+            let end = match args.get(1) {
+                None | Some(JsVal::Undefined) => len,
+                Some(_) => clamp_u16_pos(js_to_integer_or_infinity(args.get(1))?, len),
+            };
+            let matched = nlen <= end && hay[end - nlen..end] == needle[..];
+            Ok(JsVal::Bool(matched))
+        }
+        "includes" => {
+            let start = clamp_u16_pos(js_to_integer_or_infinity(args.get(1))?, len);
+            let found = if nlen == 0 {
+                true
+            } else {
+                hay[start..].windows(nlen).any(|w| w == needle.as_slice())
+            };
+            Ok(JsVal::Bool(found))
+        }
+        "indexOf" => {
+            let start = clamp_u16_pos(js_to_integer_or_infinity(args.get(1))?, len);
+            if nlen == 0 {
+                return Ok(JsVal::Num(start as f64));
+            }
+            let pos = hay[start..]
+                .windows(nlen)
+                .position(|w| w == needle.as_slice())
+                .map_or(-1.0, |offset| (start + offset) as f64);
+            Ok(JsVal::Num(pos))
+        }
+        "lastIndexOf" => {
+            let num_pos = match args.get(1) {
+                None | Some(JsVal::Undefined) => f64::NAN,
+                Some(v) => v.to_number().ok_or(FuelAbort)?,
+            };
+            let start = if num_pos.is_nan() {
+                len
+            } else {
+                let int_pos = if num_pos.is_infinite() {
+                    num_pos
+                } else {
+                    num_pos.trunc()
+                };
+                clamp_u16_pos(int_pos, len)
+            };
+            if nlen == 0 {
+                return Ok(JsVal::Num(start as f64));
+            }
+            if nlen > len {
+                return Ok(JsVal::Num(-1.0));
+            }
+            let max_k = start.min(len - nlen);
+            let pos = (0..=max_k)
+                .rev()
+                .find(|&k| hay[k..k + nlen] == needle[..])
+                .map_or(-1.0, |k| k as f64);
+            Ok(JsVal::Num(pos))
+        }
+        _ => Err(FuelAbort),
+    }
+}
+
+fn split_utf16(haystack: &[u16], sep: &[u16], limit: usize) -> EvalResult<Vec<JsStr>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    if sep.is_empty() {
+        let count = limit.min(haystack.len());
+        if count > MAX_COLLECTION_LEN {
+            return Err(FuelAbort);
+        }
+        return Ok(haystack[..count]
+            .iter()
+            .map(|&u| JsStr::from_utf16(&[u]))
+            .collect());
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i + sep.len() <= haystack.len() {
+        if &haystack[i..i + sep.len()] == sep {
+            if parts.len() >= MAX_COLLECTION_LEN {
+                return Err(FuelAbort);
+            }
+            parts.push(JsStr::from_utf16(&haystack[start..i]));
+            if parts.len() >= limit {
+                return Ok(parts);
+            }
+            i += sep.len();
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if parts.len() >= MAX_COLLECTION_LEN {
+        return Err(FuelAbort);
+    }
+    parts.push(JsStr::from_utf16(&haystack[start..]));
+    Ok(parts)
 }
 
 fn is_object_proto_key(key: &str) -> bool {
@@ -3000,31 +3578,121 @@ fn same_value_zero(a: &JsVal<'_, '_>, b: &JsVal<'_, '_>) -> bool {
 
 fn loose_eq(a: &JsVal<'_, '_>, b: &JsVal<'_, '_>) -> EvalResult<bool> {
     match (a, b) {
-        (JsVal::Null, JsVal::Undefined) | (JsVal::Undefined, JsVal::Null) => Ok(true),
+        (JsVal::Undefined, JsVal::Undefined)
+        | (JsVal::Null, JsVal::Null)
+        | (JsVal::Null, JsVal::Undefined)
+        | (JsVal::Undefined, JsVal::Null) => Ok(true),
         (JsVal::Num(x), JsVal::Num(y)) => Ok(x == y),
         (JsVal::Str(x), JsVal::Str(y)) => Ok(x == y),
         (JsVal::Bool(x), JsVal::Bool(y)) => Ok(x == y),
-        (JsVal::Null, JsVal::Null) | (JsVal::Undefined, JsVal::Undefined) => Ok(true),
-        (JsVal::Num(x), JsVal::Str(_)) | (JsVal::Num(x), JsVal::Bool(_)) => {
-            Ok(*x == b.to_number().ok_or(FuelAbort)?)
+        (JsVal::Null | JsVal::Undefined, _) | (_, JsVal::Null | JsVal::Undefined) => Ok(false),
+        (JsVal::Heap(_) | JsVal::Closure { .. }, _)
+        | (_, JsVal::Heap(_) | JsVal::Closure { .. }) => Err(FuelAbort),
+        (JsVal::Bool(_), _) => {
+            let x = a.to_number().ok_or(FuelAbort)?;
+            loose_eq(&JsVal::Num(x), b)
         }
-        (JsVal::Str(_), JsVal::Num(y)) | (JsVal::Bool(_), JsVal::Num(y)) => {
-            Ok(a.to_number().ok_or(FuelAbort)? == *y)
+        (_, JsVal::Bool(_)) => {
+            let y = b.to_number().ok_or(FuelAbort)?;
+            loose_eq(a, &JsVal::Num(y))
         }
-        (JsVal::Heap(_), _) | (_, JsVal::Heap(_)) => Err(FuelAbort),
-        _ => Ok(false),
+        (JsVal::Num(x), JsVal::Str(_)) => Ok(*x == b.to_number().ok_or(FuelAbort)?),
+        (JsVal::Str(_), JsVal::Num(y)) => Ok(a.to_number().ok_or(FuelAbort)? == *y),
     }
-}
-
-fn js_to_int32(n: f64) -> i32 {
-    if !n.is_finite() || n == 0.0 {
-        return 0;
-    }
-    ((n.trunc() as i64) & 0xFFFF_FFFF) as i32
 }
 
 fn js_to_uint32(n: f64) -> u32 {
-    js_to_int32(n) as u32
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    let r = n.trunc() % 4_294_967_296.0;
+    let non_neg = if r < 0.0 { r + 4_294_967_296.0 } else { r };
+    non_neg as u32
+}
+
+fn js_to_int32(n: f64) -> i32 {
+    js_to_uint32(n) as i32
+}
+
+fn js_to_uint8(n: f64) -> u8 {
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    let r = n.trunc() % 256.0;
+    let non_neg = if r < 0.0 { r + 256.0 } else { r };
+    non_neg as u8
+}
+
+fn js_pow(base: f64, exp: f64) -> f64 {
+    if exp.is_nan() {
+        return f64::NAN;
+    }
+    if exp == 0.0 {
+        return 1.0;
+    }
+    if base.is_nan() {
+        return f64::NAN;
+    }
+    if base.abs() == 1.0 && exp.is_infinite() {
+        return f64::NAN;
+    }
+    base.powf(exp)
+}
+
+fn js_to_integer_or_infinity(arg: Option<&JsVal<'_, '_>>) -> EvalResult<f64> {
+    let Some(v) = arg else {
+        return Ok(0.0);
+    };
+    if matches!(v, JsVal::Undefined) {
+        return Ok(0.0);
+    }
+    let n = v.to_number().ok_or(FuelAbort)?;
+    if n.is_nan() || n == 0.0 {
+        return Ok(0.0);
+    }
+    if n.is_infinite() {
+        return Ok(n);
+    }
+    let t = n.trunc();
+    Ok(if t == 0.0 { 0.0 } else { t })
+}
+
+fn clamp_u16_pos(pos: f64, len: usize) -> usize {
+    if pos <= 0.0 {
+        0
+    } else if pos >= len as f64 {
+        len
+    } else {
+        pos as usize
+    }
+}
+
+fn array_forward_from_index(n: f64, len: usize) -> Option<usize> {
+    if n == f64::INFINITY {
+        return None;
+    }
+    if n == f64::NEG_INFINITY {
+        return Some(0);
+    }
+    let len_f = len as f64;
+    if n >= 0.0 {
+        (n < len_f).then_some(n as usize)
+    } else {
+        Some((len_f + n).max(0.0) as usize)
+    }
+}
+
+fn array_backward_from_index(n: f64, len: usize) -> Option<usize> {
+    if len == 0 || n == f64::NEG_INFINITY {
+        return None;
+    }
+    let len_f = len as f64;
+    if n >= 0.0 {
+        Some(n.min((len - 1) as f64) as usize)
+    } else {
+        let k = len_f + n;
+        (k >= 0.0).then_some(k as usize)
+    }
 }
 
 fn js_slice_index(arg: Option<&JsVal<'_, '_>>, len: usize, default: usize) -> EvalResult<usize> {
@@ -3034,22 +3702,19 @@ fn js_slice_index(arg: Option<&JsVal<'_, '_>>, len: usize, default: usize) -> Ev
     if matches!(v, JsVal::Undefined) {
         return Ok(default);
     }
-    let n = v.to_number().ok_or(FuelAbort)?;
-    if n.is_nan() {
-        return Ok(0);
-    }
-    let len_i = len as isize;
-    let idx = if n.is_infinite() {
-        if n > 0.0 { len_i } else { 0 }
-    } else {
-        let t = n.trunc() as isize;
-        if t < 0 {
-            (len_i + t).max(0)
+    let n = js_to_integer_or_infinity(Some(v))?;
+    let len_f = len as f64;
+    if n < 0.0 {
+        if n == f64::NEG_INFINITY || n <= -len_f {
+            Ok(0)
         } else {
-            t.min(len_i)
+            Ok((len_f + n) as usize)
         }
-    };
-    Ok(idx as usize)
+    } else if n >= len_f {
+        Ok(len)
+    } else {
+        Ok(n as usize)
+    }
 }
 
 fn eval_math_method<'p, 'a>(method: &str, args: &[JsVal<'p, 'a>]) -> EvalResult<JsVal<'p, 'a>> {
@@ -3086,7 +3751,7 @@ fn eval_math_method<'p, 'a>(method: &str, args: &[JsVal<'p, 'a>]) -> EvalResult<
         "pow" => {
             let a = nums.first().copied().unwrap_or(f64::NAN);
             let b = nums.get(1).copied().unwrap_or(f64::NAN);
-            a.powf(b)
+            js_pow(a, b)
         }
         "max" => {
             if nums.is_empty() {
