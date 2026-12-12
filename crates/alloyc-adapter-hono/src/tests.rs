@@ -37,11 +37,11 @@ fn run_adapter_for_target(user_code: &str, target: &TargetProfile) -> (String, A
             target,
         };
         let norm_edits = adapter.pre_normalize(&ctx);
-        if norm_edits.is_empty() {
-            full
-        } else {
-            apply_text_edits(&full, &norm_edits)
-        }
+        assert!(
+            norm_edits.is_empty(),
+            "HonoAdapter::pre_normalize must return empty to avoid full-bundle re-parse"
+        );
+        full
     };
 
     // Pass 2: transform
