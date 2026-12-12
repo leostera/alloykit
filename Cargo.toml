@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/alloyc-air",
+    "crates/alloyc-mir",
+    "crates/alloyc-target-workerd",
+    "crates/alloyc-adapter",
+    "crates/alloyc-adapter-hono",
+    "crates/alloyc-adapter-zod",
+    "crates/alloyc-opt",
+    "crates/alloyc-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

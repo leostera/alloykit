@@ -1,0 +1,10 @@
+[package]
+name = "alloyc-mir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Mid-level IR for alloyc: byte-offset edit engine, const lattice, and O(V+E) statement reachability graph."
+
+[dependencies]
+rustc-hash = "2"
+serde_json = "1"

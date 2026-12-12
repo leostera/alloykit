@@ -1,0 +1,28 @@
+[package]
+name = "alloyc-opt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core optimization passes & post-bundle pipeline for alloyc (reachability erasure, const-fold/dead-branch, Oxc minifier)."
+
+[dependencies]
+alloyc-adapter = { path = "../alloyc-adapter" }
+alloyc-air = { path = "../alloyc-air" }
+alloyc-mir = { path = "../alloyc-mir" }
+flate2 = "1"
+oxc_allocator = "0.162"
+oxc_ast = "0.162"
+oxc_ast_visit = "0.162"
+oxc_codegen = "0.162"
+oxc_minifier = "0.162"
+oxc_parser = "0.162"
+oxc_span = "0.162"
+oxc_syntax = "0.162"
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+alloyc-adapter-hono = { path = "../alloyc-adapter-hono" }
+alloyc-adapter-zod = { path = "../alloyc-adapter-zod" }
+alloyc-target-workerd = { path = "../alloyc-target-workerd" }
