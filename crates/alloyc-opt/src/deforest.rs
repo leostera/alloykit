@@ -876,7 +876,11 @@ fn emit_array_pipeline(
     // Terminal-specific preamble
     match &pipe.terminal {
         ArrayTerminal::ToArray if use_prealloc => {
-            body.push_str(&format!("const {n}={a}.length,{out}=new Array({n});"));
+            // Cap `new Array(n)` prealloc at 65536 (V8 `kInitialMaxFastElementArray`) so
+            // huge arrays never drop into dictionary mode up front.
+            body.push_str(&format!(
+                "const {n}={a}.length,{out}={n}<=65536?new Array({n}):[];"
+            ));
         }
         ArrayTerminal::ToArray => body.push_str(&format!("const {out}=[];")),
         ArrayTerminal::SliceTake(lim) => {
@@ -1072,7 +1076,10 @@ fn emit_array_pipeline(
     }
     body.push('}');
 
-    // Terminal return
+    // Terminal return (preserve exact sparse trailing-hole length when n > 65536 fell back to `[]`).
+    if use_prealloc {
+        body.push_str(&format!("if({n}>65536&&{out}.length!=={n}){out}.length={n};"));
+    }
     match &pipe.terminal {
         ArrayTerminal::ToArray
         | ArrayTerminal::SliceTake(_)

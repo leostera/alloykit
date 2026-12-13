@@ -1,3 +1,4 @@
+pub mod arg_promote;
 pub mod buffer_reclaim;
 pub mod const_fold;
 pub mod contify;
@@ -10,8 +11,10 @@ pub mod erase;
 pub mod error;
 pub mod esm_sweep;
 pub mod fn_merge;
+pub mod for_of;
 pub mod fuel_eval;
 pub mod inline;
+pub mod ipsccp;
 pub mod licm;
 pub mod minify;
 pub mod pipeline;

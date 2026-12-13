@@ -1,3 +1,4 @@
+use crate::arg_promote::run_arg_promote_pass;
 use crate::buffer_reclaim::run_buffer_reclaim_pass;
 use crate::const_fold::run_const_fold_pass;
 use crate::contify::run_contify_pass_for_target;
@@ -10,8 +11,10 @@ use crate::erase::{compute_dead_library_erase_with_chain, ErasureMarkers};
 use crate::error::CompileError;
 use crate::esm_sweep::{compute_dead_export_edits, compute_dead_import_edits};
 use crate::fn_merge::run_fn_merge_pass_for_target;
+use crate::for_of::run_for_of_pass;
 use crate::fuel_eval::run_fuel_eval_pass;
 use crate::inline::run_inline_pass_for_target;
+use crate::ipsccp::run_ipsccp_pass;
 use crate::licm::run_licm_pass_for_target;
 use crate::minify::{minify_js_with_parsed_chain, minify_program_with_chain, MinifyOptions};
 use crate::sccp::run_sccp_pass;
@@ -292,11 +295,36 @@ fn finish_from_parsed<'a>(
         }
     }
     if first_dirty.is_none() {
+        let mut batch_edits: Vec<TextEdit> = Vec::new();
         let df0 = run_deforest_pass_for_target(&program, code, &options.target);
         if !df0.edits.is_empty() {
             const_fold_sites += df0.compiled_sites;
-            chain.record_pass(code, &df0.edits);
-            first_dirty = Some((5, apply_text_edits(code, &df0.edits)));
+            merge_non_overlapping_edits(&mut batch_edits, df0.edits);
+        }
+        let fo0 = run_for_of_pass(&program, code);
+        if !fo0.edits.is_empty() {
+            const_fold_sites += fo0.lowered_loops;
+            merge_non_overlapping_edits(&mut batch_edits, fo0.edits);
+        }
+        if !batch_edits.is_empty() {
+            chain.record_pass(code, &batch_edits);
+            first_dirty = Some((5, apply_text_edits(code, &batch_edits)));
+        }
+    }
+    if first_dirty.is_none() {
+        let ip0 = run_ipsccp_pass(&program, code);
+        if !ip0.edits.is_empty() {
+            const_fold_sites += ip0.propagated_params + ip0.folded_returns;
+            chain.record_pass(code, &ip0.edits);
+            first_dirty = Some((6, apply_text_edits(code, &ip0.edits)));
+        }
+    }
+    if first_dirty.is_none() {
+        let ap0 = run_arg_promote_pass(&program, code);
+        if !ap0.edits.is_empty() {
+            const_fold_sites += ap0.promoted_params;
+            chain.record_pass(code, &ap0.edits);
+            first_dirty = Some((7, apply_text_edits(code, &ap0.edits)));
         }
     }
     if first_dirty.is_none() {
@@ -304,7 +332,7 @@ fn finish_from_parsed<'a>(
         if !sp0.edits.is_empty() {
             const_fold_sites += sp0.specialized_clones;
             chain.record_pass(code, &sp0.edits);
-            first_dirty = Some((6, apply_text_edits(code, &sp0.edits)));
+            first_dirty = Some((9, apply_text_edits(code, &sp0.edits)));
         }
     }
     if first_dirty.is_none() {
@@ -312,7 +340,7 @@ fn finish_from_parsed<'a>(
         if !inl0.edits.is_empty() {
             const_fold_sites += inl0.compiled_sites;
             chain.record_pass(code, &inl0.edits);
-            first_dirty = Some((7, apply_text_edits(code, &inl0.edits)));
+            first_dirty = Some((10, apply_text_edits(code, &inl0.edits)));
         }
     }
     if first_dirty.is_none() {
@@ -320,7 +348,7 @@ fn finish_from_parsed<'a>(
         if !ct0.edits.is_empty() {
             const_fold_sites += ct0.eliminated_closures;
             chain.record_pass(code, &ct0.edits);
-            first_dirty = Some((8, apply_text_edits(code, &ct0.edits)));
+            first_dirty = Some((11, apply_text_edits(code, &ct0.edits)));
         }
     }
     if first_dirty.is_none() {
@@ -339,7 +367,7 @@ fn finish_from_parsed<'a>(
         }
         if !batch_edits.is_empty() {
             chain.record_pass(code, &batch_edits);
-            first_dirty = Some((9, apply_text_edits(code, &batch_edits)));
+            first_dirty = Some((12, apply_text_edits(code, &batch_edits)));
         }
     }
     if first_dirty.is_none() {
@@ -347,7 +375,7 @@ fn finish_from_parsed<'a>(
         if !br0.edits.is_empty() {
             const_fold_sites += br0.auto_free_sites + br0.pre_await_drop_sites;
             chain.record_pass(code, &br0.edits);
-            first_dirty = Some((10, apply_text_edits(code, &br0.edits)));
+            first_dirty = Some((13, apply_text_edits(code, &br0.edits)));
         }
     }
     if first_dirty.is_none() {
@@ -355,7 +383,7 @@ fn finish_from_parsed<'a>(
         if !lc0.edits.is_empty() {
             const_fold_sites += lc0.hoisted_sites;
             chain.record_pass(code, &lc0.edits);
-            first_dirty = Some((11, apply_text_edits(code, &lc0.edits)));
+            first_dirty = Some((14, apply_text_edits(code, &lc0.edits)));
         }
     }
     if first_dirty.is_none() {
@@ -363,7 +391,7 @@ fn finish_from_parsed<'a>(
         if !dt0.edits.is_empty() {
             const_fold_sites += dt0.lowered_sites;
             chain.record_pass(code, &dt0.edits);
-            first_dirty = Some((12, apply_text_edits(code, &dt0.edits)));
+            first_dirty = Some((15, apply_text_edits(code, &dt0.edits)));
         }
     }
     if first_dirty.is_none() {
@@ -386,7 +414,7 @@ fn finish_from_parsed<'a>(
         }
         if !batch_edits.is_empty() {
             chain.record_pass(code, &batch_edits);
-            first_dirty = Some((13, apply_text_edits(code, &batch_edits)));
+            first_dirty = Some((16, apply_text_edits(code, &batch_edits)));
         }
     }
     if first_dirty.is_none() {
@@ -394,7 +422,7 @@ fn finish_from_parsed<'a>(
         if !fm0.edits.is_empty() {
             const_fold_sites += fm0.merged_functions;
             chain.record_pass(code, &fm0.edits);
-            first_dirty = Some((14, apply_text_edits(code, &fm0.edits)));
+            first_dirty = Some((17, apply_text_edits(code, &fm0.edits)));
         }
     }
 
@@ -433,30 +461,33 @@ fn finish_from_parsed<'a>(
         });
     };
 
-    // Remaining stages (`1..14`), reusing a single parsed AST across every consecutive
+    // Remaining stages (`1..17`), reusing a single parsed AST across every consecutive
     // no-op stage AND batching non-overlapping edits across independent passes (Odin-style
     // re-parse elimination) before handing the final AST straight into `minify_program_with_chain`!
     // Stages:
     //   1: const_fold (after fuel_eval pass 0)
     //   2: fuel_eval (fixpoint pass 2)
     //   3: const_fold (fixpoint pass 2) + devirt + uncurry
-    //   4: deforest (array pipelines + mapMulti flatMap + V8 .join() + Object.entries + Math.max/min)
-    //   5: specialize (Zig-style mixed static/dynamic partial specialization)
-    //   6: inline (target-aware small-fn inlining)
-    //   7: contify (MoonBit-style local non-escaping closure elimination)
-    //   8: sroa + trmc (must run before buffer_reclaim so scalarized bindings never get dangling void 0 drops)
-    //   9: buffer_reclaim (TargetProfile-gated ArrayBuffer transfer(0) + pre_await_drop)
-    //  10: licm (stateless TextEncoder/RegExp/Intl/Set/Map + PureScript closed HOF callback hoisting)
-    //  11: dispatch (Gleam if-chain + switch target-tuned lookup tables)
-    //  12: batched local fold: sccp (with Erlang beam_ssa_type + bs_match) + egraph + LLVM EarlyCSE
-    //  13: fn_merge (generalized alpha-normalized + constant-parameterized function merging)
-    //  14: done -> minify
-    while stage < 14 {
+    //   4: deforest + for_of (array pipelines, Object.entries, Math.max/min, proven local for-of -> indexed for)
+    //   5: ipsccp (LLVM interprocedural constant arg + pure constant return propagation)
+    //   6: arg_promote (LLVM ArgumentPromotion / Flambda object & tuple arg unboxing)
+    //   7: const_fold (prune dead branches unlocked by ipsccp BEFORE specialize & inline check callee budgets!)
+    //   8: specialize (Zig-style mixed static/dynamic partial specialization)
+    //   9: inline (target-aware small-fn inlining)
+    //  10: contify (MoonBit-style local non-escaping closure elimination)
+    //  11: sroa + trmc (must run before buffer_reclaim so scalarized bindings never get dangling void 0 drops)
+    //  12: buffer_reclaim (TargetProfile-gated ArrayBuffer transfer(0) + pre_await_drop)
+    //  13: licm (stateless TextEncoder/RegExp/Intl/Set/Map + PureScript closed HOF callback hoisting)
+    //  14: dispatch (Gleam if-chain + switch target-tuned lookup tables)
+    //  15: batched local fold: sccp (with Erlang beam_ssa_type + bs_match) + egraph + LLVM EarlyCSE
+    //  16: fn_merge (generalized alpha-normalized + constant-parameterized function merging)
+    //  17: done -> minify
+    while stage < 17 {
         let iter_alloc = Allocator::default();
         let parsed = Parser::new(&iter_alloc, &cur_code, SourceType::mjs()).parse();
         let mut next_code: Option<String> = None;
 
-        while stage < 14 {
+        while stage < 17 {
             let edits = match stage {
                 1 => {
                     let cf = run_const_fold_pass(&parsed.program, &cur_code);
@@ -485,30 +516,53 @@ fn finish_from_parsed<'a>(
                     batch
                 }
                 4 => {
+                    let mut batch = Vec::new();
                     let df = run_deforest_pass_for_target(&parsed.program, &cur_code, &options.target);
                     const_fold_sites += df.compiled_sites;
+                    merge_non_overlapping_edits(&mut batch, df.edits);
+                    let fo = run_for_of_pass(&parsed.program, &cur_code);
+                    const_fold_sites += fo.lowered_loops;
+                    merge_non_overlapping_edits(&mut batch, fo.edits);
                     stage = 5;
-                    df.edits
+                    batch
                 }
                 5 => {
-                    let sp = run_specialize_pass_for_target(&parsed.program, &cur_code, &options.target);
-                    const_fold_sites += sp.specialized_clones;
+                    let ip = run_ipsccp_pass(&parsed.program, &cur_code);
+                    const_fold_sites += ip.propagated_params + ip.folded_returns;
                     stage = 6;
-                    sp.edits
+                    ip.edits
                 }
                 6 => {
-                    let inl = run_inline_pass_for_target(&parsed.program, &cur_code, &options.target);
-                    const_fold_sites += inl.compiled_sites;
+                    let ap = run_arg_promote_pass(&parsed.program, &cur_code);
+                    const_fold_sites += ap.promoted_params;
                     stage = 7;
-                    inl.edits
+                    ap.edits
                 }
                 7 => {
-                    let ct = run_contify_pass_for_target(&parsed.program, &cur_code, &options.target);
-                    const_fold_sites += ct.eliminated_closures;
+                    let cf = run_const_fold_pass(&parsed.program, &cur_code);
+                    const_fold_sites += cf.compiled_sites;
                     stage = 8;
-                    ct.edits
+                    cf.edits
                 }
                 8 => {
+                    let sp = run_specialize_pass_for_target(&parsed.program, &cur_code, &options.target);
+                    const_fold_sites += sp.specialized_clones;
+                    stage = 9;
+                    sp.edits
+                }
+                9 => {
+                    let inl = run_inline_pass_for_target(&parsed.program, &cur_code, &options.target);
+                    const_fold_sites += inl.compiled_sites;
+                    stage = 10;
+                    inl.edits
+                }
+                10 => {
+                    let ct = run_contify_pass_for_target(&parsed.program, &cur_code, &options.target);
+                    const_fold_sites += ct.eliminated_closures;
+                    stage = 11;
+                    ct.edits
+                }
+                11 => {
                     let mut batch = Vec::new();
                     let sr = run_sroa_pass(&parsed.program, &cur_code);
                     const_fold_sites += sr.scalarized_sites;
@@ -516,28 +570,28 @@ fn finish_from_parsed<'a>(
                     let tc = run_trmc_pass(&parsed.program, &cur_code);
                     const_fold_sites += tc.compiled_sites;
                     merge_non_overlapping_edits(&mut batch, tc.edits);
-                    stage = 9;
+                    stage = 12;
                     batch
                 }
-                9 => {
+                12 => {
                     let br = run_buffer_reclaim_pass(&parsed.program, &cur_code, &options.target);
                     const_fold_sites += br.auto_free_sites + br.pre_await_drop_sites;
-                    stage = 10;
+                    stage = 13;
                     br.edits
                 }
-                10 => {
+                13 => {
                     let lc = run_licm_pass_for_target(&parsed.program, &cur_code, &options.target);
                     const_fold_sites += lc.hoisted_sites;
-                    stage = 11;
+                    stage = 14;
                     lc.edits
                 }
-                11 => {
+                14 => {
                     let dt = run_dispatch_pass(&parsed.program, &cur_code, &options.target);
                     const_fold_sites += dt.lowered_sites;
-                    stage = 12;
+                    stage = 15;
                     dt.edits
                 }
-                12 => {
+                15 => {
                     let mut batch = Vec::new();
                     let sc = run_sccp_pass(&parsed.program, &cur_code);
                     const_fold_sites += sc.compiled_sites;
@@ -548,17 +602,17 @@ fn finish_from_parsed<'a>(
                     let cs = run_cse_pass(&parsed.program, &cur_code);
                     const_fold_sites += cs.eliminated_sites;
                     merge_non_overlapping_edits(&mut batch, cs.edits);
-                    stage = 13;
+                    stage = 16;
                     batch
                 }
-                13 => {
+                16 => {
                     let fm = run_fn_merge_pass_for_target(&parsed.program, &cur_code, &options.target);
                     const_fold_sites += fm.merged_functions;
-                    stage = 14;
+                    stage = 17;
                     fm.edits
                 }
                 _ => {
-                    stage = 14;
+                    stage = 17;
                     Vec::new()
                 }
             };
