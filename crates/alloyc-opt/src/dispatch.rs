@@ -110,16 +110,9 @@ pub fn run_dispatch_pass(
         };
     }
 
-    // Insert hoisted dispatch tables after directives & top-level `import` declarations.
-    let mut insert_at = program
-        .directives
-        .last()
-        .map_or(0usize, |d| d.span.end as usize);
-    for stmt in &program.body {
-        if let Statement::ImportDeclaration(imp) = stmt {
-            insert_at = insert_at.max(imp.span.end as usize);
-        }
-    }
+    // Insert hoisted dispatch tables after leading directives & imports, never past
+    // top-level executable statements (prevents mid-file `import` TDZ crashes).
+    let insert_at = alloyc_mir::compute_hoist_insert_pos(program);
 
     let mut decl_block = String::from("\n");
     for decl in &visitor.hoisted_decls {

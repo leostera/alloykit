@@ -99,16 +99,9 @@ pub fn run_licm_pass_for_target(
     }
 
     if !visitor.hoisted_decls.is_empty() {
-        // Insert hoisted declarations AFTER directives & top-level `import` declarations!
-        let mut insert_at = program
-            .directives
-            .last()
-            .map_or(0usize, |d| d.span.end as usize);
-        for stmt in &program.body {
-            if let Statement::ImportDeclaration(imp) = stmt {
-                insert_at = insert_at.max(imp.span.end as usize);
-            }
-        }
+        // Insert hoisted declarations after leading directives & imports, never past
+        // top-level executable statements (prevents mid-file `import` TDZ crashes).
+        let insert_at = alloyc_mir::compute_hoist_insert_pos(program);
 
         let mut decl_block = String::from("\n");
         for (var_name, expr_src) in &visitor.hoisted_decls {

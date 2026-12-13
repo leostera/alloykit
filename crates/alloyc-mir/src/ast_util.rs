@@ -6,27 +6,25 @@ use rustc_hash::FxHashSet;
 
 /// Compute the safe byte offset for inserting module-scoped hoisted declarations:
 /// immediately after all directive prologues (`"use strict"`, `"use client"`, etc.)
-/// and all static top-level `import` declarations.
+/// and all *leading* static `import` declarations — stopping at the first non-import
+/// executable statement so mid-file `import` declarations (e.g. from bundled external
+/// modules) never push hoisted `const` declarations past top-level initializers into TDZ.
 pub fn compute_hoist_insert_pos(program: &Program<'_>) -> usize {
     let mut pos = 0usize;
     for dir in &program.directives {
         pos = pos.max(dir.span.end as usize);
     }
-    let mut in_prologue = true;
     for stmt in &program.body {
         match stmt {
             Statement::ImportDeclaration(imp) => {
                 pos = pos.max(imp.span.end as usize);
             }
             Statement::ExpressionStatement(es)
-                if in_prologue
-                    && matches!(unwrap_parens(&es.expression), Expression::StringLiteral(_)) =>
+                if matches!(unwrap_parens(&es.expression), Expression::StringLiteral(_)) =>
             {
                 pos = pos.max(es.span.end as usize);
             }
-            _ => {
-                in_prologue = false;
-            }
+            _ => break,
         }
     }
     pos
