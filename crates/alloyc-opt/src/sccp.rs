@@ -33,10 +33,15 @@ pub struct SccpOutput {
 
 /// Run flow-sensitive region-based SCCP over all function bodies in `program`.
 pub fn run_sccp_pass(program: &Program<'_>, source: &str) -> SccpOutput {
-    let array_shadowed = top_level_declares_ident(program, "Array");
+    let mut shadowed_globals = FxHashSet::default();
+    for g in ["Array", "Number", "String", "Boolean", "Math", "Object"] {
+        if top_level_declares_ident(program, g) {
+            shadowed_globals.insert(g);
+        }
+    }
     let mut visitor = SccpProgramVisitor {
         source,
-        array_shadowed,
+        shadowed_globals,
         edits: Vec::new(),
         occupied: Vec::new(),
         compiled_sites: 0,
@@ -301,7 +306,7 @@ impl RegionState {
 
 struct SccpProgramVisitor<'s> {
     source: &'s str,
-    array_shadowed: bool,
+    shadowed_globals: FxHashSet<&'static str>,
     edits: Vec<TextEdit>,
     occupied: Vec<ByteSpan>,
     compiled_sites: usize,
@@ -338,7 +343,7 @@ impl<'a> SccpProgramVisitor<'_> {
 
         let mut analyzer = FnSccpAnalyzer {
             source: self.source,
-            array_shadowed: self.array_shadowed,
+            shadowed_globals: &self.shadowed_globals,
             blocked_vars: &ho.closure_written_vars,
             hoisted_vars: &ho.hoisted_var_decls,
             edits: &mut self.edits,
@@ -370,7 +375,7 @@ impl<'a> Visit<'a> for SccpProgramVisitor<'_> {
 
 struct FnSccpAnalyzer<'s, 'b> {
     source: &'s str,
-    array_shadowed: bool,
+    shadowed_globals: &'b FxHashSet<&'static str>,
     blocked_vars: &'b FxHashSet<String>,
     hoisted_vars: &'b FxHashSet<String>,
     edits: &'b mut Vec<TextEdit>,
@@ -379,6 +384,12 @@ struct FnSccpAnalyzer<'s, 'b> {
 }
 
 impl<'a> FnSccpAnalyzer<'_, '_> {
+    fn global_unshadowed(&self, name: &str, state: &RegionState) -> bool {
+        !self.shadowed_globals.contains(name)
+            && !state.env.contains_key(name)
+            && !self.blocked_vars.contains(name)
+            && !self.hoisted_vars.contains(name)
+    }
     fn is_trackable(&self, name: &str) -> bool {
         !self.blocked_vars.contains(name)
             && !self.hoisted_vars.contains(name)
@@ -711,7 +722,7 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
             },
             Expression::CallExpression(call) if truthy => {
                 // `Array.isArray(x)` refines `x` -> `DenseVal::Array` (when `Array` is not shadowed).
-                if !self.array_shadowed
+                if self.global_unshadowed("Array", state)
                     && !call.optional
                     && call.arguments.len() == 1
                     && let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
@@ -920,17 +931,14 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
             }
             Expression::CallExpression(call) => {
                 // Fold redundant `Array.isArray(x)` -> `true` when `x` is proven `DenseVal::Array`!
-                if !self.array_shadowed
-                    && !call.optional
+                if !call.optional
                     && call.arguments.len() == 1
                     && let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
                     && !me.optional
                     && let Expression::Identifier(obj) = unwrap_parens(&me.object)
                     && obj.name.as_str() == "Array"
                     && me.property.name.as_str() == "isArray"
-                    && !state.env.contains_key("Array")
-                    && !self.blocked_vars.contains("Array")
-                    && !self.hoisted_vars.contains("Array")
+                    && self.global_unshadowed("Array", state)
                     && let Some(arg) = call.arguments[0].as_expression()
                     && let Expression::Identifier(id) = unwrap_parens(arg)
                     && matches!(state.env.get(id.name.as_str()), Some(DenseVal::Array))
@@ -944,6 +952,44 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                         self.eval_and_rewrite_expr(e, state, false);
                     } else if let oxc_ast::ast::Argument::SpreadElement(sp) = arg {
                         self.eval_and_rewrite_expr(&sp.argument, state, false);
+                    }
+                }
+                // Recognize pure non-nullish standard builtins when unshadowed.
+                if !call.optional {
+                    match unwrap_parens(&call.callee) {
+                        Expression::Identifier(id) => match id.name.as_str() {
+                            "Number" if self.global_unshadowed("Number", state) => {
+                                return DenseVal::TypeOf("number");
+                            }
+                            "String" if self.global_unshadowed("String", state) => {
+                                return DenseVal::TypeOf("string");
+                            }
+                            "Boolean" if self.global_unshadowed("Boolean", state) => {
+                                return DenseVal::TypeOf("boolean");
+                            }
+                            _ => {}
+                        },
+                        Expression::StaticMemberExpression(me) if !me.optional => {
+                            if let Expression::Identifier(obj) = unwrap_parens(&me.object) {
+                                match (obj.name.as_str(), me.property.name.as_str()) {
+                                    ("Math", _) if self.global_unshadowed("Math", state) => {
+                                        return DenseVal::TypeOf("number");
+                                    }
+                                    ("Array", "isArray")
+                                        if self.global_unshadowed("Array", state) =>
+                                    {
+                                        return DenseVal::TypeOf("boolean");
+                                    }
+                                    ("Object", "keys" | "values" | "entries")
+                                        if self.global_unshadowed("Object", state) =>
+                                    {
+                                        return DenseVal::Array;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 DenseVal::Top
@@ -1017,7 +1063,7 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                         }
                     }
                 }
-                DenseVal::TypeOf("object")
+                DenseVal::NonNullObj
             }
             Expression::TemplateLiteral(tpl) => {
                 for e in &tpl.expressions {
@@ -1225,7 +1271,8 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 {
                     DenseVal::TypeOf("string")
                 }
-                _ => DenseVal::Top,
+                // ECMA-262 §13.15.3: `+` returns String, Number, or BigInt (or throws) — never null/undefined.
+                _ => DenseVal::NonNull,
             },
             BinaryOperator::Subtraction => match (&lv, &rv) {
                 (DenseVal::Const(SccpPrim::Num(a)), DenseVal::Const(SccpPrim::Num(b))) => {
@@ -1237,7 +1284,7 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                     }
                     DenseVal::Const(res)
                 }
-                _ => DenseVal::Top,
+                _ => DenseVal::NonNull,
             },
             BinaryOperator::Multiplication => match (&lv, &rv) {
                 (DenseVal::Const(SccpPrim::Num(a)), DenseVal::Const(SccpPrim::Num(b))) => {
@@ -1249,7 +1296,7 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                     }
                     DenseVal::Const(res)
                 }
-                _ => DenseVal::Top,
+                _ => DenseVal::NonNull,
             },
             BinaryOperator::Division => match (&lv, &rv) {
                 (DenseVal::Const(SccpPrim::Num(a)), DenseVal::Const(SccpPrim::Num(b))) => {
@@ -1261,15 +1308,22 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                     }
                     DenseVal::Const(res)
                 }
-                _ => DenseVal::Top,
+                _ => DenseVal::NonNull,
             },
+            BinaryOperator::Remainder
+            | BinaryOperator::Exponential
+            | BinaryOperator::BitwiseOR
+            | BinaryOperator::BitwiseAnd
+            | BinaryOperator::BitwiseXOR
+            | BinaryOperator::ShiftLeft
+            | BinaryOperator::ShiftRight
+            | BinaryOperator::ShiftRightZeroFill => DenseVal::NonNull,
             BinaryOperator::LessThan
             | BinaryOperator::LessEqualThan
             | BinaryOperator::GreaterThan
             | BinaryOperator::GreaterEqualThan
             | BinaryOperator::In
             | BinaryOperator::Instanceof => DenseVal::TypeOf("boolean"),
-            _ => DenseVal::Top,
         }
     }
 
@@ -1336,23 +1390,36 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                     }
                     return rv;
                 }
-                if matches!(
-                    lv,
-                    DenseVal::Const(SccpPrim::Str(_) | SccpPrim::Num(_) | SccpPrim::Bool(_))
-                        | DenseVal::TypeOf("string" | "number" | "boolean" | "function")
-                ) {
+                if lv.is_non_null() {
+                    // Dead RHS! Preserve LHS evaluation (including any side effects / throws),
+                    // or fold to literal if Const + pure.
                     if is_pure_local_expr(&log.left, &state.env)
                         && let DenseVal::Const(ref p) = lv
                         && let Some(lit) = p.to_js_literal()
                     {
                         self.emit_edit(log.span.start, log.span.end, lit);
+                    } else {
+                        let lsrc = &self.source
+                            [log.left.span().start as usize..log.left.span().end as usize];
+                        self.emit_edit(log.span.start, log.span.end, format!("({lsrc})"));
                     }
                     return lv;
                 }
                 let mut rhs_state = state.clone();
                 let rv = self.eval_and_rewrite_expr(&log.right, &mut rhs_state, false);
                 *state = state.join(&rhs_state);
-                lv.join(&rv)
+                // When `rv.is_non_null()`, `lhs ?? rhs` can NEVER evaluate to null or undefined!
+                if rv.is_non_null() {
+                    let non_null_lv = match lv {
+                        DenseVal::Top | DenseVal::TypeOf("object") => DenseVal::NonNull,
+                        DenseVal::Const(SccpPrim::Null | SccpPrim::Undef)
+                        | DenseVal::TypeOf("undefined") => return rv,
+                        other => other,
+                    };
+                    non_null_lv.join(&rv)
+                } else {
+                    lv.join(&rv)
+                }
             }
         }
     }

@@ -89,6 +89,12 @@ pub struct TargetProfile {
     pub enable_prefix_charcode_trie: bool,
     pub ctx_scalarize_allow_undef_pad: bool,
     pub mono_shape_max_pad_fields: usize,
+    /// Max constant string Set/Map size to inline into `===`/ternary chains (V8: 2, JSC: 4).
+    pub small_string_set_inline_max: usize,
+    /// Max constant number Set size to inline into `===` chains (universal: 8).
+    pub small_number_set_inline_max: usize,
+    /// Hoist non-escaping read-only pure-const array literals to module RODATA (JSC win; V8 neutral).
+    pub prefer_rodata_array_hoist: bool,
 }
 
 pub const CLOUDFLARE_WORKERD_V8: TargetProfile = TargetProfile {
@@ -114,6 +120,9 @@ pub const CLOUDFLARE_WORKERD_V8: TargetProfile = TargetProfile {
     enable_prefix_charcode_trie: true,
     ctx_scalarize_allow_undef_pad: true,
     mono_shape_max_pad_fields: 3,
+    small_string_set_inline_max: 2,
+    small_number_set_inline_max: 8,
+    prefer_rodata_array_hoist: false,
 };
 
 pub const GOOGLE_CHROMIUM_V8: TargetProfile = TargetProfile {
@@ -139,6 +148,9 @@ pub const GOOGLE_CHROMIUM_V8: TargetProfile = TargetProfile {
     enable_prefix_charcode_trie: true,
     ctx_scalarize_allow_undef_pad: true,
     mono_shape_max_pad_fields: 3,
+    small_string_set_inline_max: 2,
+    small_number_set_inline_max: 8,
+    prefer_rodata_array_hoist: false,
 };
 
 pub const NODEJS_NODE_V8: TargetProfile = TargetProfile {
@@ -164,6 +176,9 @@ pub const NODEJS_NODE_V8: TargetProfile = TargetProfile {
     enable_prefix_charcode_trie: true,
     ctx_scalarize_allow_undef_pad: true,
     mono_shape_max_pad_fields: 3,
+    small_string_set_inline_max: 2,
+    small_number_set_inline_max: 8,
+    prefer_rodata_array_hoist: false,
 };
 
 pub const OVEN_BUN_JSC: TargetProfile = TargetProfile {
@@ -189,6 +204,9 @@ pub const OVEN_BUN_JSC: TargetProfile = TargetProfile {
     enable_prefix_charcode_trie: false,
     ctx_scalarize_allow_undef_pad: false,
     mono_shape_max_pad_fields: 0,
+    small_string_set_inline_max: 4,
+    small_number_set_inline_max: 8,
+    prefer_rodata_array_hoist: true,
 };
 
 pub const APPLE_WEBKIT_JSC: TargetProfile = TargetProfile {
@@ -214,6 +232,9 @@ pub const APPLE_WEBKIT_JSC: TargetProfile = TargetProfile {
     enable_prefix_charcode_trie: false,
     ctx_scalarize_allow_undef_pad: false,
     mono_shape_max_pad_fields: 0,
+    small_string_set_inline_max: 4,
+    small_number_set_inline_max: 8,
+    prefer_rodata_array_hoist: true,
 };
 
 pub const MOZILLA_FIREFOX_SPIDERMONKEY: TargetProfile = TargetProfile {
@@ -239,6 +260,9 @@ pub const MOZILLA_FIREFOX_SPIDERMONKEY: TargetProfile = TargetProfile {
     enable_prefix_charcode_trie: false,
     ctx_scalarize_allow_undef_pad: false,
     mono_shape_max_pad_fields: 0,
+    small_string_set_inline_max: 2,
+    small_number_set_inline_max: 8,
+    prefer_rodata_array_hoist: false,
 };
 
 pub const ORACLE_GRAALJS: TargetProfile = TargetProfile {
@@ -264,6 +288,9 @@ pub const ORACLE_GRAALJS: TargetProfile = TargetProfile {
     enable_prefix_charcode_trie: false,
     ctx_scalarize_allow_undef_pad: false,
     mono_shape_max_pad_fields: 0,
+    small_string_set_inline_max: 2,
+    small_number_set_inline_max: 8,
+    prefer_rodata_array_hoist: false,
 };
 
 pub const GENERIC_ES_ANY: TargetProfile = TargetProfile {
@@ -289,6 +316,9 @@ pub const GENERIC_ES_ANY: TargetProfile = TargetProfile {
     enable_prefix_charcode_trie: false,
     ctx_scalarize_allow_undef_pad: false,
     mono_shape_max_pad_fields: 0,
+    small_string_set_inline_max: 2,
+    small_number_set_inline_max: 8,
+    prefer_rodata_array_hoist: false,
 };
 
 impl TargetProfile {
