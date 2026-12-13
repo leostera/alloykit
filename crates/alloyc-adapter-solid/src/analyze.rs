@@ -118,7 +118,11 @@ pub fn has_solid_signal(source: &str) -> bool {
         || (source.contains("mergeProps") && source.contains("Proxy"))
         || (source.contains("splitProps") && source.contains("Proxy"))
         || (source.contains("createSignal") && source.contains("createMemo"))
-        || (source.contains("innerHTML") && source.contains("cloneNode"))
+        || (source.contains("innerHTML")
+            && source.contains("cloneNode")
+            && (source.contains("createElement(\"template\")")
+                || source.contains("createElement('template')")
+                || source.contains("createElement(`template`)")))
         || (source.contains("classList.toggle") && source.contains("createRenderEffect"))
         || (source.contains("style.cssText")
             && source.contains("setProperty")
@@ -3488,9 +3492,18 @@ pub fn analyze_solid_module(
     let (template_names, template_dedups) =
         collect_templates_and_dedup(ctx, bindings, &exported_names, &mut fallbacks);
 
-    // Step 2: Collect and classify local function components.
-    let local_components =
-        collect_local_components(ctx, bindings, &template_names, &exported_names);
+    // Step 2: Collect and classify local function components (only when `createComponent`
+    // or a Solid namespace exists; avoids O(F * N) escape analysis when unused).
+    let has_create_component = !bindings.namespaces.is_empty()
+        || bindings
+            .local_to_primitive
+            .values()
+            .any(|p| matches!(p, SolidPrimitive::CreateComponent));
+    let local_components = if has_create_component {
+        collect_local_components(ctx, bindings, &template_names, &exported_names)
+    } else {
+        FxHashMap::default()
+    };
 
     // Step 3: Walk all user statements top-down to optimize SolidJS call sites.
     let mut analyzer = SolidSiteAnalyzer {

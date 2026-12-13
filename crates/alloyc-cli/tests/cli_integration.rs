@@ -979,3 +979,171 @@ export function GET(req) {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cross_chunk_react_rollup_and_rolldown_cjs_chains() {
+    let root = unique_temp_dir("alloyc-cross-chunk-react");
+    let dist_in = root.join("dist");
+    let dist_out = root.join("dist-opt");
+    fs::create_dir_all(dist_in.join("assets")).expect("assets dir");
+
+    // 1. Vite 5 / Rollup CJS export assignment chain (Excalidraw pattern):
+    //    F5.Fragment = vJ; F5.jsx = xP; F5.jsxs = xP; _P.exports = F5;
+    //    var X4 = _P.exports; const g = X4.jsx, R = X4.jsxs; export { g as j, R as s };
+    let rollup_vendor = r#"
+var _P = { exports: {} }, F5 = {};
+var EJ = Symbol.for("react.transitional.element"), vJ = Symbol.for("react.fragment");
+function xP(e, t, n) {
+  var s = null;
+  if (n !== void 0) s = "" + n;
+  if (t.key !== void 0) s = "" + t.key;
+  var p = t;
+  if ("key" in t) { p = {}; for (var i in t) if (i !== "key") p[i] = t[i]; }
+  var ref = p.ref;
+  return { $$typeof: EJ, type: e, key: s, ref: ref !== void 0 ? ref : null, props: p };
+}
+F5.Fragment = vJ;
+F5.jsx = xP;
+F5.jsxs = xP;
+_P.exports = F5;
+var X4 = _P.exports;
+const ae = X4.Fragment, g = X4.jsx, R = X4.jsxs;
+export { g as j, R as s, ae as f };
+"#;
+    let rollup_page = r#"
+import { j as L, s as S } from "./rollup-vendor.mjs";
+export function RollupCard(props) {
+  return S("section", {
+    className: "card",
+    children: [
+      L("span", { className: "badge", children: "Static" }),
+      L("h2", { children: props.title }),
+    ],
+  });
+}
+"#;
+
+    // 2. Vite 7 / Rolldown CJS lazy thunk + multi-declarator consumer (shadcn-admin pattern):
+    let rolldown_vendor = r#"
+var o = (e, t) => () => (t || (e((t = { exports: {} }).exports, t), e = null), t.exports);
+var f = o((e => {
+  var t = Symbol.for(`react.transitional.element`);
+  function n(e, n, r) {
+    var i = null;
+    if (r !== void 0) i = `` + r;
+    if (n.key !== void 0) i = `` + n.key;
+    var a = n;
+    if (`key` in n) { a = {}; for (var k in n) if (k !== `key`) a[k] = n[k]; }
+    var ref = a.ref;
+    return { $$typeof: t, type: e, key: i, ref: ref === void 0 ? null : ref, props: a };
+  }
+  e.Fragment = Symbol.for(`react.fragment`), e.jsx = n, e.jsxs = n;
+}));
+var p = o(((e, t) => { t.exports = f(); }));
+export { p as t };
+"#;
+    let rolldown_page = r#"
+import { t } from "./rolldown-vendor.mjs";
+var a = t(), Badge = ({ text }) => a.jsxs("div", {
+  className: "badge",
+  children: [
+    a.jsx("i", { className: "dot" }),
+    text,
+  ],
+});
+export { Badge };
+"#;
+
+    fs::write(dist_in.join("assets/rollup-vendor.mjs"), rollup_vendor).expect("write rv");
+    fs::write(dist_in.join("assets/rollup-page.mjs"), rollup_page).expect("write rp");
+    fs::write(dist_in.join("assets/rolldown-vendor.mjs"), rolldown_vendor).expect("write dv");
+    fs::write(dist_in.join("assets/rolldown-page.mjs"), rolldown_page).expect("write dp");
+
+    let out = Command::new(alloyc_bin())
+        .args([
+            dist_in.to_str().expect("in"),
+            "-o",
+            dist_out.to_str().expect("out"),
+            "--target",
+            "google-chromium-v8",
+            "--json",
+        ])
+        .output()
+        .expect("run alloyc dir on cross-chunk react");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: serde_json::Value =
+        serde_json::from_slice(&out.stderr).expect("valid JSON dir report");
+    let chunks = report["chunks"].as_array().expect("chunks");
+    let sites_for = |suffix: &str| -> u64 {
+        chunks
+            .iter()
+            .find(|c| c["file"].as_str().is_some_and(|f| f.ends_with(suffix)))
+            .and_then(|c| c["stats"]["adapter_sites"].as_u64())
+            .unwrap_or(0)
+    };
+    assert!(
+        sites_for("rollup-page.mjs") >= 2,
+        "rollup consumer chunk must compile static VNode + fast-path JSX: {report}"
+    );
+    assert!(
+        sites_for("rolldown-page.mjs") >= 2,
+        "rolldown consumer chunk must compile static VNode + fast-path JSX: {report}"
+    );
+
+    // Verify zero runtime probe (React 19 version propagated across chunks via CrossChunkGraph!)
+    let rp_out = fs::read_to_string(dist_out.join("assets/rollup-page.mjs")).unwrap();
+    let dp_out = fs::read_to_string(dist_out.join("assets/rolldown-page.mjs")).unwrap();
+    assert!(
+        rp_out.contains("react.transitional.element"),
+        "rollup consumer must use React 19 symbol directly:\n{rp_out}"
+    );
+    assert!(
+        dp_out.contains("react.transitional.element"),
+        "rolldown consumer must use React 19 symbol directly:\n{dp_out}"
+    );
+
+    // Verify 100% runtime equivalence in Node.js (including static VNode reference equality!)
+    let verify_script = format!(
+        r#"
+import {{ RollupCard as BaseRollup }} from {in_rp};
+import {{ RollupCard as OptRollup }} from {out_rp};
+import {{ Badge as BaseBadge }} from {in_dp};
+import {{ Badge as OptBadge }} from {out_dp};
+import assert from "node:assert/strict";
+
+const r1 = BaseRollup({{ title: "Hello" }});
+const r2 = OptRollup({{ title: "Hello" }});
+const r3 = OptRollup({{ title: "World" }});
+assert.deepStrictEqual(r2, r1);
+assert.strictEqual(r2.props.children[0], r3.props.children[0], "static span VNode must be hoisted & referentially identical");
+
+const b1 = BaseBadge({{ text: "New" }});
+const b2 = OptBadge({{ text: "New" }});
+const b3 = OptBadge({{ text: "Old" }});
+assert.deepStrictEqual(b2, b1);
+assert.strictEqual(b2.props.children[0], b3.props.children[0], "static dot VNode must be hoisted & referentially identical");
+console.log("OK");
+"#,
+        in_rp = serde_json::to_string(&dist_in.join("assets/rollup-page.mjs")).unwrap(),
+        out_rp = serde_json::to_string(&dist_out.join("assets/rollup-page.mjs")).unwrap(),
+        in_dp = serde_json::to_string(&dist_in.join("assets/rolldown-page.mjs")).unwrap(),
+        out_dp = serde_json::to_string(&dist_out.join("assets/rolldown-page.mjs")).unwrap(),
+    );
+    let node_out = Command::new("node")
+        .args(["--input-type=module", "-e", &verify_script])
+        .output()
+        .expect("run node verification");
+    assert!(
+        node_out.status.success(),
+        "node parity failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&node_out.stdout),
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

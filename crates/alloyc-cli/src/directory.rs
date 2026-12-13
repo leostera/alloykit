@@ -282,12 +282,20 @@ fn build_cross_chunk_graph(chunks: &[LoadedChunk], config: DirCompileConfig) -> 
             if config.enable_adapters {
                 let schema = SchemaAdapter;
                 let hono = HonoAdapter;
+                let nextjs = NextjsAdapter;
                 let trpc = TrpcAdapter;
                 let drizzle = DrizzleAdapter;
                 let xstate = XStateAdapter;
                 let effect = EffectAdapter;
-                let adapters: [&dyn BundleAdapter; 6] =
-                    [&schema, &hono, &trpc, &drizzle, &xstate, &effect];
+                let react = ReactAdapter;
+                let solid = SolidAdapter;
+                let svelte = SvelteAdapter;
+                let angular = AngularAdapter;
+                let vue = VueAdapter;
+                let adapters: [&dyn BundleAdapter; 12] = [
+                    &schema, &hono, &nextjs, &trpc, &drizzle, &xstate, &effect, &react, &solid,
+                    &svelte, &angular, &vue,
+                ];
                 let ctx = AdapterContext {
                     source: code,
                     program: &parsed.program,

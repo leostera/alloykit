@@ -12,13 +12,13 @@ pub mod analyze;
 pub mod codegen;
 pub mod ir;
 
-use crate::analyze::analyze_react_module;
+use crate::analyze::{analyze_react_module, detect_react_module, CjsModuleKind, ReactBindingKind};
 use crate::codegen::{
     emit_fast_path_prefix, emit_fast_path_suffix, emit_react_runtime, emit_ssr_helper_fn,
     emit_ssr_root,
 };
-use crate::ir::{ReactRuntimeFeature, ReactRuntimeRefs};
-use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter};
+use crate::ir::{ReactRuntimeFeature, ReactRuntimeRefs, ReactVersion};
+use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter, DiscoveredSymbol, ExportOrigin};
 use alloyc_mir::{pick_safe_prefix, TextEdit};
 use rustc_hash::FxHashSet;
 use std::collections::BTreeSet;
@@ -48,6 +48,81 @@ pub struct ReactAdapter;
 impl BundleAdapter for ReactAdapter {
     fn name(&self) -> &'static str {
         "react"
+    }
+
+    fn discover_exports(&self, ctx: &AdapterContext<'_>) -> Vec<DiscoveredSymbol> {
+        let has_prov = ctx.provenance.is_some_and(|p| {
+            p.has_any_package(|pkg| {
+                pkg == "react"
+                    || pkg == "react-dom"
+                    || pkg.starts_with("react/")
+                    || pkg.starts_with("react-dom/")
+            })
+        });
+        if !has_prov && !source_might_contain_react(ctx.source) {
+            return Vec::new();
+        }
+        let info = detect_react_module(ctx);
+        if !info.has_any_react_or_cjs() {
+            return Vec::new();
+        }
+        let version_hint = match info.version {
+            ReactVersion::React19 => Some("react@19".to_string()),
+            ReactVersion::React18 => Some("react@18".to_string()),
+            ReactVersion::Unknown => None,
+        };
+        let mut out = Vec::new();
+        for (local, kind) in info.bindings {
+            let origin = match kind {
+                ReactBindingKind::Jsx => Some(("react/jsx-runtime", Some("jsx"), false)),
+                ReactBindingKind::Jsxs => Some(("react/jsx-runtime", Some("jsxs"), false)),
+                ReactBindingKind::JsxDev => Some(("react/jsx-dev-runtime", Some("jsxDEV"), false)),
+                ReactBindingKind::CreateElement => Some(("react", Some("createElement"), false)),
+                ReactBindingKind::Fragment => Some(("react", Some("Fragment"), false)),
+                ReactBindingKind::RenderToString => {
+                    Some(("react-dom", Some("renderToString"), false))
+                }
+                ReactBindingKind::RenderToStaticMarkup => {
+                    Some(("react-dom", Some("renderToStaticMarkup"), false))
+                }
+                ReactBindingKind::ReactNamespace => Some(("react", None, true)),
+                ReactBindingKind::JsxRuntimeNamespace => Some(("react/jsx-runtime", None, true)),
+                ReactBindingKind::JsxDevRuntimeNamespace => {
+                    Some(("react/jsx-dev-runtime", None, true))
+                }
+                ReactBindingKind::ReactDomServerNamespace => Some(("react-dom", None, true)),
+                ReactBindingKind::UnsupportedReactSpecial => None,
+            };
+            if let Some((pkg, orig, is_ns)) = origin {
+                out.push(DiscoveredSymbol {
+                    local_name: local,
+                    origin: ExportOrigin {
+                        package: pkg.to_string(),
+                        original_name: orig.map(str::to_string),
+                        source_path: version_hint.clone(),
+                        is_namespace: is_ns,
+                    },
+                });
+            }
+        }
+        for (local, cjs_kind) in info.cjs_modules {
+            let (pkg, orig) = match cjs_kind {
+                CjsModuleKind::React => ("react", "__cjs_react"),
+                CjsModuleKind::JsxRuntime => ("react/jsx-runtime", "__cjs_jsx_runtime"),
+                CjsModuleKind::JsxDevRuntime => ("react/jsx-dev-runtime", "__cjs_jsx_dev_runtime"),
+                CjsModuleKind::ReactDomServer => ("react-dom", "__cjs_react_dom_server"),
+            };
+            out.push(DiscoveredSymbol {
+                local_name: local,
+                origin: ExportOrigin {
+                    package: pkg.to_string(),
+                    original_name: Some(orig.to_string()),
+                    source_path: version_hint.clone(),
+                    is_namespace: false,
+                },
+            });
+        }
+        out
     }
 
     fn transform(&self, ctx: &AdapterContext<'_>) -> AdapterResult {
@@ -91,6 +166,12 @@ impl BundleAdapter for ReactAdapter {
         }
 
         for vnode in &analysis.hoisted_vnodes {
+            if vnode.needs_post_react_init && vnode.span.start < analysis.info.react_init_end_offset
+            {
+                // Avoid TDZ if a raw VNode appears inside the same multi-declarator init block
+                // before `react_init_end_offset`.
+                continue;
+            }
             if vnode.uses_el_sym {
                 used_runtime.insert(ReactRuntimeFeature::ElementSymbol);
             }

@@ -8,16 +8,18 @@ use crate::ir::{
     PropHtmlMapping, ReactError, ReactRuntimeRefs, ReactVersion, SsrAttrIr, SsrCallSite,
     SsrHelperFnIr, SsrMode, SsrNodeIr, StaticAttrVal, StyleEntryIr, StyleValueIr,
 };
-use alloyc_adapter::{AdapterContext, Diagnostic};
+use alloyc_adapter::{AdapterContext, Diagnostic, ExportOrigin};
 use alloyc_mir::{
-    analyze_binding_in_stmts, apply_text_edits, get_static_string, is_pure_constant_literal,
-    push_binding_names, push_stmt_decl_names, unwrap_parens, EscapeOptions, ScopeStack, TextEdit,
+    apply_text_edits, compute_hoist_insert_pos, get_static_string, is_pure_constant_literal,
+    push_binding_names, push_stmt_decl_names, unwrap_parens, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, BindingPattern, CallExpression, ClassElement, Declaration,
+    Argument, ArrowFunctionBody, AssignmentOperator, AssignmentTarget, BindingPattern,
+    CallExpression, ClassElement, ComputedMemberExpression, Declaration,
     ExportDefaultDeclarationKind, Expression, ForStatementInit, ForStatementLeft, Function,
     FunctionBody, ImportDeclarationSpecifier, ObjectExpression, ObjectPropertyKind, PropertyKey,
-    Statement, UnaryOperator, VariableDeclarationKind, VariableDeclarator,
+    Statement, StaticMemberExpression, UnaryOperator, UpdateExpression, VariableDeclarationKind,
+    VariableDeclarator,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::{GetSpan, Span};
@@ -41,7 +43,7 @@ pub enum ReactBindingKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CjsModuleKind {
+pub(crate) enum CjsModuleKind {
     React,
     JsxRuntime,
     JsxDevRuntime,
@@ -53,6 +55,7 @@ enum CjsModuleKind {
 pub struct ReactModuleInfo {
     pub version: ReactVersion,
     pub bindings: FxHashMap<String, ReactBindingKind>,
+    pub(crate) cjs_modules: FxHashMap<String, CjsModuleKind>,
     pub react_dom_server_import_spans: Vec<ByteSpan>,
     pub library_stmt_spans: Vec<ByteSpan>,
     pub has_react_dom_client: bool,
@@ -64,6 +67,10 @@ pub struct ReactModuleInfo {
 impl ReactModuleInfo {
     pub fn has_any_react(&self) -> bool {
         !self.bindings.is_empty()
+    }
+
+    pub fn has_any_react_or_cjs(&self) -> bool {
+        !self.bindings.is_empty() || !self.cjs_modules.is_empty()
     }
 
     pub fn has_ssr_bindings(&self) -> bool {
@@ -105,7 +112,6 @@ pub fn analyze_react_module(ctx: &AdapterContext<'_>, refs: &ReactRuntimeRefs) -
         };
     }
 
-    let components = collect_top_level_components(ctx, &info);
     let mut diagnostics = Vec::new();
     let mut ssr_sites = Vec::new();
     let mut ssr_helpers = Vec::new();
@@ -113,6 +119,7 @@ pub fn analyze_react_module(ctx: &AdapterContext<'_>, refs: &ReactRuntimeRefs) -
     let mut has_uncompiled_ssr = false;
 
     if info.has_ssr_bindings() {
+        let components = collect_top_level_components(ctx, &info);
         let mut const_jsx_inits = FxHashMap::default();
         collect_const_jsx_inits_in_stmts(&ctx.program.body, &mut const_jsx_inits);
         let mut ssr_walk = SsrProgramWalker {
@@ -267,24 +274,40 @@ pub fn detect_react_module(ctx: &AdapterContext<'_>) -> ReactModuleInfo {
         ReactVersion::Unknown
     };
 
+    info.after_imports_offset = compute_hoist_insert_pos(ctx.program);
+
     let has_react_runtime_markers = scanner.res.has_react_19
         || scanner.res.has_react_18
         || ctx.source.contains("react-dom/server")
         || ctx.source.contains("react-dom-server")
         || ctx.source.contains("react/jsx-runtime");
 
-    let mut cjs_modules: FxHashMap<String, CjsModuleKind> = FxHashMap::default();
+    let mut cjs = CjsDetectState::default();
+
+    // Seed React bindings, CJS thunks, and React major version from CrossChunkGraph provenance
+    // (critical for multi-chunk Vite/Rollup/Rolldown builds where consumer chunks import
+    // minified `jsx`/`jsxs`/`React` or CJS thunks from a shared vendor/entry chunk).
+    if let Some(prov) = ctx.provenance {
+        seed_from_cross_chunk_imports(prov.cross_chunk_imports(), &mut cjs.modules, &mut info);
+    }
 
     for stmt in &ctx.program.body {
         let stmt_span = span_to_byte(stmt.span());
         if let Statement::ImportDeclaration(imp) = stmt {
-            info.after_imports_offset = stmt_span.end;
             collect_esm_import(imp, stmt_span, &mut info);
             continue;
         }
 
         // Track provenance-identified library statements so we never rewrite React internals.
-        if let Some(prov) = ctx.provenance {
+        // For multi-declarator `var` statements (common in minified Rollup/Rolldown chunks),
+        // track provenance per declarator so user components in the same `var` are not skipped.
+        let is_multi_var = matches!(
+            stmt,
+            Statement::VariableDeclaration(vd) if vd.declarations.len() > 1
+        );
+        if !is_multi_var
+            && let Some(prov) = ctx.provenance
+        {
             let pkg = prov.pkg_at(stmt_span.start);
             if pkg == "react" || pkg == "react-dom" {
                 info.library_stmt_spans.push(stmt_span);
@@ -304,25 +327,296 @@ pub fn detect_react_module(ctx: &AdapterContext<'_>) -> ReactModuleInfo {
             }
             Statement::VariableDeclaration(vd) => {
                 for decl in &vd.declarations {
+                    let item_span = if is_multi_var {
+                        span_to_byte(decl.span())
+                    } else {
+                        stmt_span
+                    };
+                    if is_multi_var
+                        && let Some(prov) = ctx.provenance
+                    {
+                        let pkg = prov.pkg_at(item_span.start);
+                        if pkg == "react" || pkg == "react-dom" {
+                            info.library_stmt_spans.push(item_span);
+                        }
+                    }
                     detect_top_level_var(
                         ctx,
                         decl,
-                        stmt_span,
+                        (item_span, stmt_span),
                         &scanner.res,
                         has_react_runtime_markers,
-                        &mut cjs_modules,
+                        &mut cjs,
                         &mut info,
                     );
                 }
+            }
+            Statement::ExpressionStatement(es) => {
+                detect_rollup_cjs_export_expr(
+                    &es.expression,
+                    stmt_span,
+                    has_react_runtime_markers,
+                    &mut cjs,
+                    &mut info,
+                );
             }
             _ => {}
         }
     }
 
+    info.cjs_modules = cjs.modules;
     if info.version == ReactVersion::Unknown {
         info.jsx_probe_callee = pick_jsx_probe_callee(&info);
     }
     info
+}
+
+#[derive(Default)]
+struct CjsDetectState {
+    modules: FxHashMap<String, CjsModuleKind>,
+    export_objs: FxHashMap<String, ReactBindingKind>,
+    module_holders: FxHashMap<String, ReactBindingKind>,
+}
+
+fn seed_from_cross_chunk_imports(
+    cc: &alloyc_adapter::ChunkImportProvenance,
+    cjs_modules: &mut FxHashMap<String, CjsModuleKind>,
+    info: &mut ReactModuleInfo,
+) {
+    for (local, origin) in &cc.symbols {
+        apply_cross_chunk_origin(local, origin, cjs_modules, info);
+    }
+    for (local_ns, ns_origin) in &cc.namespaces {
+        match ns_origin.sole_package.as_deref() {
+            Some("react/jsx-runtime") => {
+                info.bindings
+                    .insert(local_ns.clone(), ReactBindingKind::JsxRuntimeNamespace);
+            }
+            Some("react/jsx-dev-runtime") => {
+                info.bindings
+                    .insert(local_ns.clone(), ReactBindingKind::JsxDevRuntimeNamespace);
+            }
+            Some("react") => {
+                info.bindings
+                    .insert(local_ns.clone(), ReactBindingKind::ReactNamespace);
+            }
+            Some("react-dom")
+                if ns_origin.members.values().any(|m| {
+                    matches!(
+                        m.original_name.as_deref(),
+                        Some("renderToString" | "renderToStaticMarkup")
+                    )
+                }) =>
+            {
+                info.bindings
+                    .insert(local_ns.clone(), ReactBindingKind::ReactDomServerNamespace);
+            }
+            _ => {}
+        }
+        for member in ns_origin.members.values() {
+            apply_version_hint(member, info);
+        }
+    }
+}
+
+fn apply_version_hint(origin: &ExportOrigin, info: &mut ReactModuleInfo) {
+    match origin.source_path.as_deref() {
+        Some("react@19") => {
+            info.version = ReactVersion::React19;
+        }
+        Some("react@18") if info.version == ReactVersion::Unknown => {
+            info.version = ReactVersion::React18;
+        }
+        _ => {}
+    }
+}
+
+fn apply_cross_chunk_origin(
+    local: &str,
+    origin: &ExportOrigin,
+    cjs_modules: &mut FxHashMap<String, CjsModuleKind>,
+    info: &mut ReactModuleInfo,
+) {
+    let pkg = origin.package.as_str();
+    if !matches!(
+        pkg,
+        "react" | "react/jsx-runtime" | "react/jsx-dev-runtime" | "react-dom"
+    ) {
+        return;
+    }
+    apply_version_hint(origin, info);
+
+    if let Some(orig) = origin.original_name.as_deref() {
+        match orig {
+            "__cjs_react" => {
+                cjs_modules.insert(local.to_string(), CjsModuleKind::React);
+                return;
+            }
+            "__cjs_jsx_runtime" => {
+                cjs_modules.insert(local.to_string(), CjsModuleKind::JsxRuntime);
+                return;
+            }
+            "__cjs_jsx_dev_runtime" => {
+                cjs_modules.insert(local.to_string(), CjsModuleKind::JsxDevRuntime);
+                return;
+            }
+            "__cjs_react_dom_server" => {
+                cjs_modules.insert(local.to_string(), CjsModuleKind::ReactDomServer);
+                return;
+            }
+            "jsx" | "jsxProd" => {
+                info.bindings
+                    .insert(local.to_string(), ReactBindingKind::Jsx);
+                return;
+            }
+            "jsxs" => {
+                info.bindings
+                    .insert(local.to_string(), ReactBindingKind::Jsxs);
+                return;
+            }
+            "jsxDEV" | "jsxDEVImpl" | "jsxWithValidation" => {
+                info.bindings
+                    .insert(local.to_string(), ReactBindingKind::JsxDev);
+                return;
+            }
+            "createElement" | "createElementWithValidation" => {
+                info.bindings
+                    .insert(local.to_string(), ReactBindingKind::CreateElement);
+                return;
+            }
+            "Fragment" | "REACT_FRAGMENT_TYPE" => {
+                info.bindings
+                    .insert(local.to_string(), ReactBindingKind::Fragment);
+                return;
+            }
+            "renderToString" => {
+                info.bindings
+                    .insert(local.to_string(), ReactBindingKind::RenderToString);
+                return;
+            }
+            "renderToStaticMarkup" => {
+                info.bindings
+                    .insert(local.to_string(), ReactBindingKind::RenderToStaticMarkup);
+                return;
+            }
+            "createRoot" | "hydrateRoot" | "createPortal" | "flushSync" => {
+                info.has_react_dom_client = true;
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    if origin.is_namespace {
+        let ns_kind = match pkg {
+            "react/jsx-runtime" => Some(ReactBindingKind::JsxRuntimeNamespace),
+            "react/jsx-dev-runtime" => Some(ReactBindingKind::JsxDevRuntimeNamespace),
+            "react" => Some(ReactBindingKind::ReactNamespace),
+            "react-dom" => Some(ReactBindingKind::ReactDomServerNamespace),
+            _ => None,
+        };
+        if let Some(k) = ns_kind {
+            info.bindings.insert(local.to_string(), k);
+        }
+    }
+}
+
+/// Detect Rollup/Vite CJS export assignment chains such as:
+/// `F5.Fragment = vJ; F5.jsx = xP; F5.jsxs = xP; _P.exports = F5;`
+/// (including comma-chained `SequenceExpression`s).
+fn detect_rollup_cjs_export_expr(
+    expr: &Expression<'_>,
+    stmt_span: ByteSpan,
+    has_react_markers: bool,
+    cjs: &mut CjsDetectState,
+    info: &mut ReactModuleInfo,
+) {
+    match unwrap_parens(expr) {
+        Expression::SequenceExpression(seq) => {
+            for item in &seq.expressions {
+                detect_rollup_cjs_export_expr(item, stmt_span, has_react_markers, cjs, info);
+            }
+        }
+        Expression::AssignmentExpression(assign)
+            if assign.operator == AssignmentOperator::Assign =>
+        {
+            let AssignmentTarget::StaticMemberExpression(mem) = &assign.left else {
+                return;
+            };
+            let Expression::Identifier(obj_id) = unwrap_parens(&mem.object) else {
+                return;
+            };
+            let obj_name = obj_id.name.as_str();
+            let prop_name = mem.property.name.as_str();
+            let rhs = unwrap_parens(&assign.right);
+
+            if prop_name == "exports" {
+                if let Expression::Identifier(rhs_id) = rhs
+                    && let Some(&ns_kind) = cjs
+                        .export_objs
+                        .get(rhs_id.name.as_str())
+                        .or_else(|| info.bindings.get(rhs_id.name.as_str()))
+                    && matches!(
+                        ns_kind,
+                        ReactBindingKind::ReactNamespace
+                            | ReactBindingKind::JsxRuntimeNamespace
+                            | ReactBindingKind::JsxDevRuntimeNamespace
+                            | ReactBindingKind::ReactDomServerNamespace
+                    )
+                {
+                    cjs.module_holders.insert(obj_name.to_string(), ns_kind);
+                    info.library_stmt_spans.push(stmt_span);
+                    info.react_init_end_offset = info.react_init_end_offset.max(stmt_span.end);
+                }
+                return;
+            }
+
+            let rhs_kind = match rhs {
+                Expression::Identifier(id) => info.bindings.get(id.name.as_str()).copied(),
+                _ => None,
+            };
+
+            let inferred_ns = match prop_name {
+                "jsx" | "jsxs"
+                    if matches!(rhs_kind, Some(ReactBindingKind::Jsx | ReactBindingKind::Jsxs))
+                        || has_react_markers =>
+                {
+                    Some(ReactBindingKind::JsxRuntimeNamespace)
+                }
+                "jsxDEV"
+                    if matches!(rhs_kind, Some(ReactBindingKind::JsxDev)) || has_react_markers =>
+                {
+                    Some(ReactBindingKind::JsxDevRuntimeNamespace)
+                }
+                "createElement"
+                    if matches!(rhs_kind, Some(ReactBindingKind::CreateElement))
+                        || has_react_markers =>
+                {
+                    Some(ReactBindingKind::ReactNamespace)
+                }
+                "renderToString" | "renderToStaticMarkup"
+                    if matches!(
+                        rhs_kind,
+                        Some(
+                            ReactBindingKind::RenderToString
+                                | ReactBindingKind::RenderToStaticMarkup
+                        )
+                    ) || has_react_markers =>
+                {
+                    Some(ReactBindingKind::ReactDomServerNamespace)
+                }
+                _ => None,
+            };
+
+            if let Some(ns_kind) = inferred_ns {
+                cjs.export_objs.insert(obj_name.to_string(), ns_kind);
+                info.bindings.insert(obj_name.to_string(), ns_kind);
+                info.library_stmt_spans.push(stmt_span);
+                info.react_init_end_offset = info.react_init_end_offset.max(stmt_span.end);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_esm_import(
@@ -569,12 +863,13 @@ fn classify_provenance_symbol(
 fn detect_top_level_var(
     ctx: &AdapterContext<'_>,
     decl: &VariableDeclarator<'_>,
-    stmt_span: ByteSpan,
+    spans: (ByteSpan, ByteSpan),
     scan: &SymbolScanResult,
     has_react_markers: bool,
-    cjs_modules: &mut FxHashMap<String, CjsModuleKind>,
+    cjs: &mut CjsDetectState,
     info: &mut ReactModuleInfo,
 ) {
+    let (item_span, stmt_span) = spans;
     let Some(init) = &decl.init else {
         return;
     };
@@ -598,7 +893,7 @@ fn detect_top_level_var(
     if scan.fragment_vars.contains(name) {
         info.bindings
             .insert(name.to_string(), ReactBindingKind::Fragment);
-        info.library_stmt_spans.push(stmt_span);
+        info.library_stmt_spans.push(item_span);
         info.react_init_end_offset = info.react_init_end_offset.max(stmt_span.end);
         return;
     }
@@ -608,25 +903,33 @@ fn detect_top_level_var(
         && let Some(kind) = classify_provenance_symbol(pkg, orig, info)
     {
         info.bindings.insert(name.to_string(), kind);
-        info.library_stmt_spans.push(stmt_span);
+        info.library_stmt_spans.push(item_span);
         info.react_init_end_offset = info.react_init_end_offset.max(stmt_span.end);
         return;
     }
 
-    // CJS module wrapper: `var require_jsx_runtime = __commonJS({ ... })`
+    // CJS module wrapper: `var require_jsx_runtime = __commonJS({ ... })` or Rolldown `o((e=>{...}))`
     if let Some(cjs_kind) =
-        detect_cjs_wrapper_kind(ctx, init_u, &scan.element_type_vars, cjs_modules)
+        detect_cjs_wrapper_kind(ctx, init_u, &scan.element_type_vars, &cjs.modules)
     {
-        cjs_modules.insert(name.to_string(), cjs_kind);
-        info.library_stmt_spans.push(stmt_span);
+        cjs.modules.insert(name.to_string(), cjs_kind);
+        info.library_stmt_spans.push(item_span);
         info.react_init_end_offset = info.react_init_end_offset.max(stmt_span.end);
         return;
     }
 
     // Namespace materialization: `var import_jsx = __toESM(require_jsx())` or `var x = require_jsx()`
-    if let Some(ns_kind) = resolve_cjs_ns_init(init_u, cjs_modules) {
+    if let Some(ns_kind) = resolve_cjs_ns_init(init_u, &cjs.modules) {
         info.bindings.insert(name.to_string(), ns_kind);
-        info.library_stmt_spans.push(stmt_span);
+        info.library_stmt_spans.push(item_span);
+        info.react_init_end_offset = info.react_init_end_offset.max(stmt_span.end);
+        return;
+    }
+
+    // Rollup CJS module exports read: `var X4 = _P.exports` or `var T = __toESM(TP.exports)`
+    if let Some(ns_kind) = resolve_cjs_exports_read(init_u, &cjs.module_holders) {
+        info.bindings.insert(name.to_string(), ns_kind);
+        info.library_stmt_spans.push(item_span);
         info.react_init_end_offset = info.react_init_end_offset.max(stmt_span.end);
         return;
     }
@@ -636,7 +939,7 @@ fn detect_top_level_var(
         && let Some(kind) = fingerprint_jsx_function(fe, &scan.element_type_vars)
     {
         info.bindings.insert(name.to_string(), kind);
-        info.library_stmt_spans.push(stmt_span);
+        info.library_stmt_spans.push(item_span);
         info.react_init_end_offset = info.react_init_end_offset.max(stmt_span.end);
         return;
     }
@@ -644,7 +947,7 @@ fn detect_top_level_var(
         && let Some(kind) = fingerprint_jsx_arrow(ae, &scan.element_type_vars)
     {
         info.bindings.insert(name.to_string(), kind);
-        info.library_stmt_spans.push(stmt_span);
+        info.library_stmt_spans.push(item_span);
         info.react_init_end_offset = info.react_init_end_offset.max(stmt_span.end);
         return;
     }
@@ -660,15 +963,34 @@ fn detect_top_level_var(
         if name == "renderToString" {
             info.bindings
                 .insert(name.to_string(), ReactBindingKind::RenderToString);
-            info.library_stmt_spans.push(stmt_span);
+            info.library_stmt_spans.push(item_span);
             info.react_init_end_offset = info.react_init_end_offset.max(stmt_span.end);
         } else if name == "renderToStaticMarkup" {
             info.bindings
                 .insert(name.to_string(), ReactBindingKind::RenderToStaticMarkup);
-            info.library_stmt_spans.push(stmt_span);
+            info.library_stmt_spans.push(item_span);
             info.react_init_end_offset = info.react_init_end_offset.max(stmt_span.end);
         }
     }
+}
+
+fn resolve_cjs_exports_read(
+    expr: &Expression<'_>,
+    cjs_module_holders: &FxHashMap<String, ReactBindingKind>,
+) -> Option<ReactBindingKind> {
+    if let Expression::StaticMemberExpression(mem) = expr
+        && mem.property.name.as_str() == "exports"
+        && let Expression::Identifier(obj) = unwrap_parens(&mem.object)
+        && let Some(&kind) = cjs_module_holders.get(obj.name.as_str())
+    {
+        return Some(kind);
+    }
+    if let Expression::CallExpression(call) = expr
+        && let Some(first_arg) = call.arguments.first().and_then(Argument::as_expression)
+    {
+        return resolve_cjs_exports_read(unwrap_parens(first_arg), cjs_module_holders);
+    }
+    None
 }
 
 fn bind_destructured_namespace(
@@ -729,6 +1051,26 @@ fn resolve_binding_alias(
     }
 }
 
+fn has_prop_assign(slice: &str, prop: &str) -> bool {
+    let needle = format!(".{prop}");
+    let bytes = slice.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = slice[start..].find(&needle) {
+        let mut idx = start + rel + needle.len();
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx < bytes.len()
+            && bytes[idx] == b'='
+            && bytes.get(idx + 1).copied() != Some(b'=')
+        {
+            return true;
+        }
+        start += rel + needle.len();
+    }
+    false
+}
+
 fn detect_cjs_wrapper_kind(
     ctx: &AdapterContext<'_>,
     init: &Expression<'_>,
@@ -744,20 +1086,21 @@ fn detect_cjs_wrapper_kind(
         || slice.contains("react-jsx-runtime")
         || slice.contains("react-jsx-dev-runtime");
 
-    if (slice.contains("exports.jsxDEV") || slice.contains(".jsxDEV=")) && has_react_el {
+    if (slice.contains("exports.jsxDEV") || has_prop_assign(slice, "jsxDEV")) && has_react_el {
         return Some(CjsModuleKind::JsxDevRuntime);
     }
     if (slice.contains("exports.jsx")
         || slice.contains("exports.jsxs")
-        || slice.contains(".jsx=")
-        || slice.contains(".jsxs="))
+        || has_prop_assign(slice, "jsx")
+        || has_prop_assign(slice, "jsxs"))
         && has_react_el
     {
         return Some(CjsModuleKind::JsxRuntime);
     }
     if (slice.contains("exports.renderToString")
         || slice.contains("exports.renderToStaticMarkup")
-        || (slice.contains(".renderToString=") && slice.contains(".renderToStaticMarkup=")))
+        || (has_prop_assign(slice, "renderToString")
+            && has_prop_assign(slice, "renderToStaticMarkup")))
         && (slice.contains("react-dom")
             || slice.contains("<!-- -->")
             || slice.contains("renderToReadableStream")
@@ -766,17 +1109,17 @@ fn detect_cjs_wrapper_kind(
     {
         return Some(CjsModuleKind::ReactDomServer);
     }
-    if (slice.contains("exports.createElement") || slice.contains(".createElement=")) && has_react_el
+    if (slice.contains("exports.createElement") || has_prop_assign(slice, "createElement"))
+        && has_react_el
     {
         return Some(CjsModuleKind::React);
     }
-    // Esbuild CJS entry-point wrappers delegate `module.exports = require_react_..._production()`
-    // (or minified `jo.exports=qo()`).
-    if slice.contains("module.exports") || slice.contains(".exports=") {
+    // Esbuild / Rolldown CJS entry-point wrappers delegate
+    // `module.exports = require_react_..._production()` (or minified `t.exports=f()`).
+    if slice.contains("module.exports") || has_prop_assign(slice, "exports") {
         let mut matched: Option<CjsModuleKind> = None;
         for (fn_name, &kind) in cjs_modules {
-            let pat = format!("{fn_name}(");
-            if slice.contains(&pat) {
+            if contains_ident_call(slice, fn_name) {
                 // Prefer the most specific runtime if multiple wrappers appear (e.g. server > jsx > react).
                 matched = match (matched, kind) {
                     (None, k) => Some(k),
@@ -795,6 +1138,27 @@ fn detect_cjs_wrapper_kind(
         }
     }
     None
+}
+
+fn contains_ident_call(haystack: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let pat = format!("{ident}(");
+    let bytes = haystack.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(&pat) {
+        let pos = start + rel;
+        let prev_is_ident = pos > 0 && {
+            let b = bytes[pos - 1];
+            b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'.'
+        };
+        if !prev_is_ident {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
 }
 
 fn resolve_cjs_ns_init(
@@ -3395,14 +3759,14 @@ impl<'a> JsxOptVisitor<'a, '_> {
     }
 
     fn scan_block_mutations(&mut self, stmts: &[Statement<'a>]) {
-        // Bound O(N^2) escape scanning on giant bundled runtime bodies (e.g. react-dom-server).
+        // Bound scanning on giant bundled runtime bodies (e.g. react-dom-server).
         if stmts.len() > 256 {
             return;
         }
-        // Collect local 0-arg JSX factories (`const makeStatic = () => jsx(...)`) so we can
-        // block hoisting when any call result (`const el1 = makeStatic(); el1.props.id = ...`)
-        // is mutated or has `.props` inspected!
+        // Collect local 0-arg JSX factories (`const makeStatic = () => jsx(...)`) and all
+        // candidate JSX / object-literal bindings in this block in a single O(S) pass.
         let mut local_jsx_factories: FxHashMap<&str, ByteSpan> = FxHashMap::default();
+        let mut targets: FxHashMap<&str, Vec<(u32, ByteSpan)>> = FxHashMap::default();
         let mut has_jsx_or_factory = false;
         for stmt in stmts {
             let Statement::VariableDeclaration(vd) = stmt else {
@@ -3459,29 +3823,98 @@ impl<'a> JsxOptVisitor<'a, '_> {
                     Expression::ObjectExpression(_) => Some(span_to_byte(init_u.span())),
                     _ => None,
                 };
-                let Some(target_span) = target_span else {
-                    continue;
-                };
-                if stmts.len() > 256 {
-                    self.mutated_spans.insert(target_span);
-                    continue;
-                }
-                let report = analyze_binding_in_stmts(
-                    id.name.as_str(),
-                    stmts,
-                    EscapeOptions {
-                        ignore_before: decl.span.end,
-                        forbid_closure_capture: false,
-                    },
-                );
-                if report.mutated
-                    || !report.member_writes.is_empty()
-                    || !report.member_reads.is_empty()
-                    || !report.method_calls.is_empty()
-                {
-                    self.mutated_spans.insert(target_span);
+                if let Some(target_span) = target_span {
+                    targets
+                        .entry(id.name.as_str())
+                        .or_default()
+                        .push((decl.span.end, target_span));
                 }
             }
+        }
+        if targets.is_empty() {
+            return;
+        }
+
+        // Single linear O(N) pass over `stmts` to mark any target identifier that is mutated,
+        // read via member access (`el.props`), or has a method called on it after declaration.
+        struct BlockTargetScanner<'t, 'm> {
+            targets: &'t FxHashMap<&'t str, Vec<(u32, ByteSpan)>>,
+            mutated: &'m mut FxHashSet<ByteSpan>,
+        }
+        impl BlockTargetScanner<'_, '_> {
+            #[inline]
+            fn mark(&mut self, name: &str, pos: u32) {
+                if let Some(entries) = self.targets.get(name) {
+                    for &(decl_end, sp) in entries {
+                        if pos >= decl_end {
+                            self.mutated.insert(sp);
+                        }
+                    }
+                }
+            }
+            fn mark_assign_target(&mut self, t: &AssignmentTarget<'_>, pos: u32) {
+                match t {
+                    AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                        self.mark(id.name.as_str(), pos);
+                    }
+                    AssignmentTarget::StaticMemberExpression(m) => {
+                        if let Expression::Identifier(obj) = unwrap_parens(&m.object) {
+                            self.mark(obj.name.as_str(), pos);
+                        }
+                    }
+                    AssignmentTarget::ComputedMemberExpression(m) => {
+                        if let Expression::Identifier(obj) = unwrap_parens(&m.object) {
+                            self.mark(obj.name.as_str(), pos);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        impl<'a> Visit<'a> for BlockTargetScanner<'_, '_> {
+            fn visit_assignment_expression(&mut self, expr: &oxc_ast::ast::AssignmentExpression<'a>) {
+                self.mark_assign_target(&expr.left, expr.span.start);
+                walk::walk_assignment_expression(self, expr);
+            }
+            fn visit_update_expression(&mut self, expr: &UpdateExpression<'a>) {
+                match &expr.argument {
+                    oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+                        self.mark(id.name.as_str(), expr.span.start);
+                    }
+                    oxc_ast::ast::SimpleAssignmentTarget::StaticMemberExpression(m) => {
+                        if let Expression::Identifier(obj) = unwrap_parens(&m.object) {
+                            self.mark(obj.name.as_str(), expr.span.start);
+                        }
+                    }
+                    oxc_ast::ast::SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+                        if let Expression::Identifier(obj) = unwrap_parens(&m.object) {
+                            self.mark(obj.name.as_str(), expr.span.start);
+                        }
+                    }
+                    _ => {}
+                }
+                walk::walk_update_expression(self, expr);
+            }
+            fn visit_static_member_expression(&mut self, expr: &StaticMemberExpression<'a>) {
+                if let Expression::Identifier(obj) = unwrap_parens(&expr.object) {
+                    self.mark(obj.name.as_str(), expr.span.start);
+                }
+                walk::walk_static_member_expression(self, expr);
+            }
+            fn visit_computed_member_expression(&mut self, expr: &ComputedMemberExpression<'a>) {
+                if let Expression::Identifier(obj) = unwrap_parens(&expr.object) {
+                    self.mark(obj.name.as_str(), expr.span.start);
+                }
+                walk::walk_computed_member_expression(self, expr);
+            }
+        }
+
+        let mut scanner = BlockTargetScanner {
+            targets: &targets,
+            mutated: &mut self.mutated_spans,
+        };
+        for stmt in stmts {
+            scanner.visit_statement(stmt);
         }
     }
 
