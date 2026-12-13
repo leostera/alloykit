@@ -224,6 +224,20 @@ describe("Formal Audit #13 soundness regression suite (R13-1..R13-17 + 9 TS bugs
     );
   });
 
+  test("lambda-hoist TDZ (7315db7c): hoisted __ak_lcN callbacks must NOT hit ReferenceError when called from top-level init", async () => {
+    const src = `
+      function createParser(...parsers) {
+        return parsers.sort((a, b) => a[0] - b[0]).map((p) => p[1]);
+      }
+      export const defaultParser = createParser([2, "b"], [1, "a"]);
+      export function run() {
+        return defaultParser;
+      }
+    `;
+    await runDiff("R13-lc-tdz-min", src, (m) => m.run(), { minify: true });
+    await runDiff("R13-lc-tdz-unmin", src, (m) => m.run(), { minify: false });
+  });
+
   testPerFileOnly("TS bundle-time plugins (Audit #13 Part 2 — all 9 TS bugs): fuel-eval 2nd args, Effect schema-v4 + CPS arrow arguments, ArkType instanceof type.errors", async () => {
     const dir = await mkdtemp(join(tmpdir(), "ak-audit13-ts-plugins-"));
     tempDirs.push(dir);
