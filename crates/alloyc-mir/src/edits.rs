@@ -51,7 +51,7 @@ impl ByteSpan {
 
     /// Slice `source` at this span, clamping defensively to bounds.
     #[inline]
-    pub fn slice<'a>(self, source: &'a str) -> &'a str {
+    pub fn slice(self, source: &str) -> &str {
         source.get(self.start..self.end).unwrap_or("")
     }
 }

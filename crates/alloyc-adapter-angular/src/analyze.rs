@@ -1557,8 +1557,55 @@ fn find_explicit_dev_mode_enable(program: &oxc_ast::ast::Program<'_>) -> Option<
     f.found
 }
 
+/// Detect if the module explicitly disables `ngDevMode = false` (or `globalThis.ngDevMode = false`).
+fn has_explicit_dev_mode_disable(program: &oxc_ast::ast::Program<'_>) -> bool {
+    struct DevModeDisableFinder {
+        found: bool,
+    }
+
+    impl<'a> Visit<'a> for DevModeDisableFinder {
+        fn visit_variable_declarator(&mut self, decl: &oxc_ast::ast::VariableDeclarator<'a>) {
+            if !self.found
+                && let BindingPattern::BindingIdentifier(id) = &decl.id
+                && id.name.as_str() == "ngDevMode"
+                && let Some(init) = &decl.init
+                && is_falsy_const_expr(init)
+            {
+                self.found = true;
+            }
+            walk::walk_variable_declarator(self, decl);
+        }
+
+        fn visit_assignment_expression(&mut self, assign: &oxc_ast::ast::AssignmentExpression<'a>) {
+            if !self.found {
+                let is_dev_target = match &assign.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                        id.name.as_str() == "ngDevMode"
+                    }
+                    AssignmentTarget::StaticMemberExpression(me) => {
+                        me.property.name.as_str() == "ngDevMode"
+                    }
+                    _ => false,
+                };
+                if is_dev_target && is_falsy_const_expr(&assign.right) {
+                    self.found = true;
+                }
+            }
+            walk::walk_assignment_expression(self, assign);
+        }
+    }
+
+    let mut f = DevModeDisableFinder { found: false };
+    f.visit_program(program);
+    f.found
+}
+
 fn is_truthy_const_expr(expr: &Expression<'_>) -> bool {
     eval_const_prim(expr, None, None).is_some_and(|v| js_to_bool(&v))
+}
+
+fn is_falsy_const_expr(expr: &Expression<'_>) -> bool {
+    eval_const_prim(expr, None, None).is_some_and(|v| !js_to_bool(&v))
 }
 
 /// Match `typeof ngDevMode === "undefined" || ngDevMode`, `typeof ngDevMode > "u" || ngDevMode`,
@@ -1714,7 +1761,14 @@ fn analyze_dead_metadata_and_dev_mode(
     ir: &mut AngularModuleIr,
 ) {
     let explicit_dev_enable = find_explicit_dev_mode_enable(ctx.program);
-    let allow_generic_dev_mode = explicit_dev_enable.is_none();
+    // In JS/Angular, `typeof ngDevMode === "undefined" || ngDevMode` evaluates to
+    // `true` unless `ngDevMode` is explicitly defined as falsy (`false` / `0`).
+    // Only strip generic `ngDevMode`-guarded runtime assertions (like
+    // `assertInInjectionContext`) when `ngDevMode` is proven falsy in the module;
+    // compiler-only debug metadata (`ɵsetClassMetadata` / `ɵsetClassDebugInfo`) is
+    // still stripped unconditionally.
+    let allow_generic_dev_mode =
+        explicit_dev_enable.is_none() && has_explicit_dev_mode_disable(ctx.program);
     if let Some(sp) = explicit_dev_enable {
         ir.fallbacks
             .push(AngularFallbackError::DevModeExplicitlyEnabled { span: Some(sp) });

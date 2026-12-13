@@ -2977,8 +2977,6 @@ impl<'a, 'b> VueProgramAnalyzer<'a, 'b> {
                         resolve_callee(&c.callee, self.symbols, &self.scope),
                         ResolvedCallee::Matched(
                             VueSymbolKind::CreateElementVNode
-                                | VueSymbolKind::CreateVNode
-                                | VueSymbolKind::H
                                 | VueSymbolKind::CreateTextVNode
                                 | VueSymbolKind::CreateCommentVNode
                         )
@@ -3664,13 +3662,19 @@ impl<'a> Visit<'a> for VueProgramAnalyzer<'a, '_> {
             ResolvedCallee::Matched(
                 kind @ (VueSymbolKind::CreateElementBlock
                 | VueSymbolKind::CreateBlock
-                | VueSymbolKind::CreateElementVNode
-                | VueSymbolKind::CreateVNode
-                | VueSymbolKind::H),
+                | VueSymbolKind::CreateElementVNode),
             ) => {
                 self.uncompiled_core_refs += 1;
                 self.check_vnode_fallback_diagnostics(call);
                 self.try_hoist_static_children_array(call, kind);
+            }
+            ResolvedCallee::Matched(VueSymbolKind::CreateVNode | VueSymbolKind::H) => {
+                // Imperative `h(...)` / `createVNode(...)` calls construct explicit
+                // runtime VNodes whose `vnode.type`, `vnode.children`, and per-child
+                // hydration mismatch recovery are observable; never fuse them into
+                // `createStaticVNode` or hoist them as shared mutable singletons.
+                self.uncompiled_core_refs += 1;
+                self.check_vnode_fallback_diagnostics(call);
             }
             ResolvedCallee::Matched(
                 VueSymbolKind::WithDirectives | VueSymbolKind::ResolveDirective,

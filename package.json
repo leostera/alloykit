@@ -26,6 +26,8 @@
     "setup:external": "git submodule update --init --recommend-shallow && (cd tests/external/effetch && pnpm install --frozen-lockfile) && (cd tests/external/effect-local && pnpm install --frozen-lockfile) && (cd tests/external/effect-machine && pnpm install --frozen-lockfile)",
     "test:external": "bun scripts/external-oracle.ts",
     "test:external:rust": "bun scripts/external-oracle.ts",
+    "test:external:frontend": "bun scripts/external-frontend-oracle.ts",
+    "test:external:all": "bun scripts/external-oracle.ts && bun scripts/external-frontend-oracle.ts",
     "paper": "cd paper && tectonic capability-guided-effect-lowering.tex",
     "bench:multi": "bun bench/multi-runtime.ts",
     "publish:all": "bun scripts/publish-all.ts",

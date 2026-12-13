@@ -4,16 +4,19 @@ use alloyc_mir::{apply_text_edits, pick_safe_prefix, TextEdit};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     ArrowFunctionBody, BinaryOperator, BindingPattern, Expression, ForStatementInit,
-    ForStatementLeft, ObjectProperty, Program, Statement, VariableDeclarationKind,
+    ForStatementLeft, ImportDeclarationSpecifier, ObjectProperty, Program, Statement,
+    VariableDeclarationKind,
 };
 use oxc_ast::builder::AstBuilder;
 use oxc_ast_visit::{walk, Visit};
 use oxc_codegen::{Codegen, CodegenOptions, CommentOptions, LegalComment};
 use oxc_minifier::{CompressOptions, MangleOptions, Minifier, MinifierOptions};
 use oxc_parser::Parser;
+use oxc_semantic::Scoping;
 use oxc_sourcemap::OwnedSourceMap;
 use oxc_span::{GetSpan, SourceType};
-use rustc_hash::FxHashMap;
+use oxc_syntax::label::LabelId;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::PathBuf;
 
 /// Output of the Oxc minifier / codegen stage.
@@ -168,8 +171,11 @@ fn finish_minify_program<'a>(
             compress: Some(CompressOptions::smallest()),
             ..MinifierOptions::default()
         };
-        let sc = Minifier::new(min_opts).minify(allocator, &mut program).scoping;
+        let mut sc = Minifier::new(min_opts).minify(allocator, &mut program).scoping;
         split_for_init_with_in(allocator, &mut program);
+        if let Some(scoping) = sc.as_mut() {
+            avoid_label_import_collisions(&program, scoping);
+        }
         Some(sc)
     } else {
         None
@@ -1053,5 +1059,109 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
                 shorthand: false,
             });
         }
+    }
+}
+
+/// Rename any mangled label in `scoping` whose name collides with a top-level
+/// `import` local binding.
+///
+/// While JS puts labels and lexical bindings in separate namespaces, Vite's SSR
+/// module runner (`ssrTransform` across Vite 5–8) rewrites every identifier matching
+/// an imported binding — including `e:` in `e:for(...)` — turning valid minified JS
+/// into `__vite_ssr_import_0__.foo:for(...)` (`SyntaxError: Unexpected token ':'`).
+/// Avoiding label/import name collisions costs 0 bytes on non-colliding modules and
+/// keeps minified output 100% compatible with both V8/JSC and Vite/Vitest SSR.
+fn avoid_label_import_collisions(program: &Program<'_>, scoping: &mut Scoping) {
+    let labels_len = scoping.labels_len();
+    if labels_len == 0 {
+        return;
+    }
+
+    let mut import_names: FxHashSet<String> = FxHashSet::default();
+    for stmt in &program.body {
+        let Statement::ImportDeclaration(imp) = stmt else {
+            continue;
+        };
+        let Some(specs) = &imp.specifiers else {
+            continue;
+        };
+        for spec in specs {
+            let local = match spec {
+                ImportDeclarationSpecifier::ImportSpecifier(s) => &s.local,
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => &s.local,
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => &s.local,
+            };
+            let printed = local
+                .symbol_id
+                .get()
+                .map(|id| scoping.symbol_name(id).to_string())
+                .unwrap_or_else(|| local.name.as_str().to_string());
+            import_names.insert(printed);
+        }
+    }
+    if import_names.is_empty() {
+        return;
+    }
+
+    let mut used_labels: FxHashSet<String> = FxHashSet::default();
+    let mut colliding: Vec<LabelId> = Vec::new();
+    for idx in 0..labels_len {
+        let label_id = LabelId::from_usize(idx);
+        let name = scoping.label_name(label_id).to_string();
+        if import_names.contains(&name) {
+            colliding.push(label_id);
+        }
+        used_labels.insert(name);
+    }
+    if colliding.is_empty() {
+        return;
+    }
+
+    let mut next_id = 0usize;
+    for label_id in colliding {
+        let fresh = loop {
+            let candidate = format!("_l{next_id}");
+            next_id += 1;
+            if !import_names.contains(&candidate) && !used_labels.contains(&candidate) {
+                used_labels.insert(candidate.clone());
+                break candidate;
+            }
+        };
+        scoping.set_label_name(label_id, fresh.as_str().into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avoids_label_collision_with_mangled_import() {
+        let src = r#"
+import { attr, clsx } from "./attrs.js";
+export function render(items) {
+  let out = "";
+  outer: for (let i = 0; i < items.length; i++) {
+    for (let j = 0; j < items[i].length; j++) {
+      if (items[i][j] === "skip") continue outer;
+      out += attr(clsx(items[i][j]));
+    }
+  }
+  return out;
+}
+"#;
+        let out = minify_js(src, true).expect("minify should succeed");
+        // Verify the emitted label does not share a name with any mangled import binding.
+        let import_end = out.find("export").expect("export present");
+        let import_part = &out[..import_end];
+        let body_part = &out[import_end..];
+        assert!(
+            !body_part.contains("e:for") || !import_part.contains("as e"),
+            "label must not collide with mangled import `e`: {out}"
+        );
+        assert!(
+            body_part.contains("continue _l0") || !body_part.contains(":for"),
+            "expected renamed label and matching continue: {out}"
+        );
     }
 }

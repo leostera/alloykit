@@ -298,6 +298,7 @@ export class SecondComp {
 fn preserves_else_branch_of_ng_dev_mode_and_respects_explicit_dev_mode_enable() {
     let prod_src = r#"
 import * as i0 from "@angular/core";
+var ngDevMode = false;
 export function init() {
   if (typeof ngDevMode === "undefined" || ngDevMode) {
     console.warn("dev only");
@@ -313,6 +314,27 @@ export class C {
     assert!(prod_res.compiled_sites >= 1);
     assert!(!prod_out.contains("dev only"), "{prod_out}");
     assert!(prod_out.contains("prod-fast-path"), "{prod_out}");
+
+    // When `ngDevMode` is NOT defined as falsy, `typeof ngDevMode === "undefined" || ngDevMode`
+    // evaluates to `true` at runtime — generic runtime guards like `assertInInjectionContext`
+    // must be preserved, while compiler-only debug metadata (`ɵsetClassMetadata`) is still stripped.
+    let undef_src = r#"
+import * as i0 from "@angular/core";
+export function injectQuery() {
+  if (typeof ngDevMode === "undefined" || ngDevMode) {
+    i0.assertInInjectionContext(injectQuery);
+  }
+}
+(() => {
+  (typeof ngDevMode === "undefined" || ngDevMode) && i0.ɵsetClassMetadata(C, [], null, null);
+})();
+export class C {
+  static ɵcmp = i0.ɵɵdefineComponent({ type: C, decls: 0, vars: 0, template: function(rf) {} });
+}
+"#;
+    let (undef_out, _) = transform_only(undef_src, None);
+    assert!(undef_out.contains("assertInInjectionContext"), "{undef_out}");
+    assert!(!undef_out.contains("ɵsetClassMetadata"), "{undef_out}");
 
     let dev_src = r#"
 import * as i0 from "@angular/core";
