@@ -217,8 +217,206 @@ fn canonical_valibot_fn(name: &str) -> Option<&'static str> {
     }
 }
 
+fn canonical_valibot_kind_type(kind: &str, ty: &str) -> Option<&'static str> {
+    match (kind, ty) {
+        ("schema", "string") => Some("string"),
+        ("schema", "number") => Some("number"),
+        ("schema", "boolean") => Some("boolean"),
+        ("schema", "null") => Some("null_"),
+        ("schema", "undefined") => Some("undefined_"),
+        ("schema", "never") => Some("never"),
+        ("schema", "any") => Some("any"),
+        ("schema", "unknown") => Some("unknown"),
+        ("schema", "date") => Some("date"),
+        ("schema", "literal") => Some("literal"),
+        ("schema", "picklist") => Some("picklist"),
+        ("schema", "enum") => Some("enum_"),
+        ("schema", "array") => Some("array"),
+        ("schema", "tuple") => Some("tuple"),
+        ("schema", "tuple_with_rest") => Some("tupleWithRest"),
+        ("schema", "object") => Some("object"),
+        ("schema", "strict_object") => Some("strictObject"),
+        ("schema", "loose_object") => Some("looseObject"),
+        ("schema", "object_with_rest") => Some("objectWithRest"),
+        ("schema", "record") => Some("record"),
+        ("schema", "union") => Some("union"),
+        ("schema", "variant") => Some("variant"),
+        ("schema", "intersect") => Some("intersect"),
+        ("schema", "optional") => Some("optional"),
+        ("schema", "exact_optional") => Some("exactOptional"),
+        ("schema", "nullable") => Some("nullable"),
+        ("schema", "nullish") => Some("nullish"),
+        ("schema", "non_optional") => Some("nonOptional"),
+        ("schema", "fallback") => Some("fallback"),
+        ("schema", "lazy") => Some("lazy"),
+        ("schema", "custom") => Some("custom"),
+        ("validation", "min_length") => Some("minLength"),
+        ("validation", "max_length") => Some("maxLength"),
+        ("validation", "length") => Some("length"),
+        ("validation", "non_empty") => Some("nonEmpty"),
+        ("validation", "email") => Some("email"),
+        ("validation", "url") => Some("url"),
+        ("validation", "uuid") => Some("uuid"),
+        ("validation", "regex") => Some("regex"),
+        ("validation", "starts_with") => Some("startsWith"),
+        ("validation", "ends_with") => Some("endsWith"),
+        ("validation", "includes") => Some("includes"),
+        ("validation", "integer") => Some("integer"),
+        ("validation", "finite") => Some("finite"),
+        ("validation", "min_value") => Some("minValue"),
+        ("validation", "max_value") => Some("maxValue"),
+        ("validation", "gt_value") => Some("gtValue"),
+        ("validation", "lt_value") => Some("ltValue"),
+        ("validation", "multiple_of") => Some("multipleOf"),
+        ("validation", "check") => Some("check"),
+        ("transformation", "trim") => Some("trim"),
+        ("transformation", "to_lower_case") => Some("toLowerCase"),
+        ("transformation", "to_upper_case") => Some("toUpperCase"),
+        ("transformation", "to_number") => Some("toNumber"),
+        ("transformation", "to_string") => Some("toString"),
+        ("transformation", "to_boolean") => Some("toBoolean"),
+        ("transformation", "readonly") => Some("readonly"),
+        ("transformation", "brand") => Some("brand"),
+        ("transformation", "flavor") => Some("flavor"),
+        ("transformation", "transform") => Some("transform"),
+        _ => None,
+    }
+}
+
+fn is_falsy_bool_expr(expr: &Expression<'_>) -> bool {
+    match unwrap_parens(expr) {
+        Expression::BooleanLiteral(b) => !b.value,
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
+            matches!(unwrap_parens(&u.argument), Expression::NumericLiteral(n) if n.value != 0.0)
+        }
+        _ => false,
+    }
+}
+
+fn is_truthy_bool_expr(expr: &Expression<'_>) -> bool {
+    match unwrap_parens(expr) {
+        Expression::BooleanLiteral(b) => b.value,
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
+            matches!(unwrap_parens(&u.argument), Expression::NumericLiteral(n) if n.value == 0.0)
+        }
+        _ => false,
+    }
+}
+
+/// Structurally fingerprint a (possibly minified) Valibot v1 factory function from its returned
+/// object literal `{ kind: "schema"|"validation"|"transformation", type: "...", "~run"(...) }`
+/// or `pipe`'s `{ ...items[0], pipe: ..., "~run"(...) }`.
+fn fingerprint_valibot_return_obj(ret_expr: &Expression<'_>) -> Option<&'static str> {
+    let u = unwrap_parens(ret_expr);
+    let obj = match u {
+        Expression::ObjectExpression(o) => o,
+        // Valibot 1.2+ wraps schema/pipe return objects in `_standardSchema({ ... })` (minified `Xt({ ... })`).
+        Expression::CallExpression(call) if call.arguments.len() == 1 => {
+            if let Some(Expression::ObjectExpression(o)) =
+                call.arguments[0].as_expression().map(unwrap_parens)
+            {
+                o
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    let mut kind: Option<String> = None;
+    let mut ty: Option<String> = None;
+    let mut has_tilde_run = false;
+    let mut has_reference = false;
+    let mut has_pipe = false;
+    let mut has_spread = false;
+    let mut is_async = false;
+
+    for prop in &obj.properties {
+        match prop {
+            ObjectPropertyKind::SpreadProperty(_) => {
+                has_spread = true;
+            }
+            ObjectPropertyKind::MethodProperty(mp) => {
+                if prop_key_name(&mp.key).as_deref() == Some("~run") {
+                    has_tilde_run = true;
+                }
+            }
+            ObjectPropertyKind::ObjectProperty(op) => {
+                let Some(k) = prop_key_name(&op.key) else {
+                    continue;
+                };
+                match k.as_str() {
+                    "kind" => kind = eval_str(&op.value),
+                    "type" => ty = eval_str(&op.value),
+                    "~run" => has_tilde_run = true,
+                    "reference" => has_reference = true,
+                    "pipe" => has_pipe = true,
+                    "async" => {
+                        if is_truthy_bool_expr(&op.value) {
+                            is_async = true;
+                        } else if !is_falsy_bool_expr(&op.value) {
+                            // Dynamic `async` is allowed on wrappers like `optional`/`object`? No,
+                            // Valibot sync wrappers always set `async: false` (`!1`); async variants set `true` (`!0`).
+                            is_async = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if is_async {
+        return None;
+    }
+
+    // `pipe(root, ...items)` returns `{ ...root, pipe: [...], "~run"(...) }`
+    if has_spread && has_pipe && has_tilde_run && kind.is_none() {
+        return Some("pipe");
+    }
+
+    let (Some(k), Some(t)) = (kind.as_deref(), ty.as_deref()) else {
+        return None;
+    };
+    if !has_tilde_run && !has_reference {
+        return None;
+    }
+    canonical_valibot_kind_type(k, t)
+}
+
+fn fingerprint_valibot_fn_body(stmts: &[Statement<'_>]) -> Option<&'static str> {
+    for stmt in stmts.iter().rev() {
+        if let Statement::ReturnStatement(ret) = stmt
+            && let Some(arg) = &ret.argument
+            && let Some(canon) = fingerprint_valibot_return_obj(arg)
+        {
+            return Some(canon);
+        }
+    }
+    None
+}
+
+fn fingerprint_valibot_init_expr(expr: &Expression<'_>) -> Option<&'static str> {
+    match unwrap_parens(expr) {
+        Expression::FunctionExpression(f) if !f.r#async && !f.generator => {
+            let body = f.body.as_ref()?;
+            fingerprint_valibot_fn_body(&body.statements)
+        }
+        Expression::ArrowFunctionExpression(a) if !a.r#async => {
+            if let Some(body_expr) = a.body.as_expression() {
+                return fingerprint_valibot_return_obj(body_expr);
+            }
+            if let ArrowFunctionBody::FunctionBody(fb) = &a.body {
+                return fingerprint_valibot_fn_body(&fb.statements);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Detect verified Valibot namespace objects (`v`, `valibot_exports`, etc.) and direct tree-shaken
-/// Valibot factory functions so static Valibot schemas bypass QuickJS completely!
+/// Valibot factory functions (including minified 1-2 char names!) so static Valibot schemas bypass
+/// QuickJS completely!
 pub struct StaticValibotEnv {
     pub namespaces: FxHashSet<String>,
     pub direct_fns: FxHashMap<String, &'static str>,
@@ -270,12 +468,13 @@ impl StaticValibotEnv {
 
         for stmt in &program.body {
             match stmt {
-                // 1. Direct function declarations inside valibot package (or structurally recognized without provenance).
-                //    Check canonical Valibot name FIRST (O(1) match) before touching provenance or scanning text!
+                // 1. Direct function declarations inside valibot package (or structurally recognized without provenance,
+                //    including minified 1-2 char names like `function Ft(e){return{kind:"schema",type:"string",...}}`).
                 Statement::FunctionDeclaration(f) => {
                     if let Some(id) = &f.id {
                         let raw = id.name.as_str();
                         let stripped = raw.trim_end_matches(|c: char| c.is_ascii_digit());
+                        let mut matched = None;
                         if let Some(canon) =
                             canonical_valibot_fn(raw).or_else(|| canonical_valibot_fn(stripped))
                         {
@@ -294,8 +493,29 @@ impl StaticValibotEnv {
                                             || text.contains("\"metadata\"")))
                             };
                             if is_valibot_fn_body {
-                                direct_fns.insert(raw.to_string(), canon);
+                                matched = Some(canon);
                             }
+                        }
+                        if matched.is_none()
+                            && has_tilde_run
+                            && !f.r#async
+                            && !f.generator
+                            && let Some(body) = &f.body
+                        {
+                            matched = fingerprint_valibot_fn_body(&body.statements);
+                        }
+                        if let Some(canon) = matched {
+                            direct_fns.insert(raw.to_string(), canon);
+                        }
+                    }
+                }
+                // 1b. Minified/bundled `var Ft = e => ({ kind: "schema", type: "string", ... })`
+                Statement::VariableDeclaration(vd) if has_tilde_run => {
+                    for d in &vd.declarations {
+                        if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init)
+                            && let Some(canon) = fingerprint_valibot_init_expr(init)
+                        {
+                            direct_fns.insert(id.name.as_str().to_string(), canon);
                         }
                     }
                 }
@@ -360,24 +580,28 @@ impl StaticValibotEnv {
             }
         }
 
-        // Propagate simple namespace aliases (`var v = valibot_exports;`)
-        if !namespaces.is_empty() {
+        // Propagate simple namespace and direct-function aliases (`var v = valibot_exports; var s = Ft;`)
+        if !namespaces.is_empty() || !direct_fns.is_empty() {
             for _ in 0..3 {
-                let prev = namespaces.len();
+                let prev = namespaces.len() + direct_fns.len();
                 for stmt in &program.body {
                     if let Statement::VariableDeclaration(vd) = stmt {
                         for d in &vd.declarations {
                             if let (BindingPattern::BindingIdentifier(lhs), Some(init)) =
                                 (&d.id, &d.init)
                                 && let Expression::Identifier(rhs) = unwrap_parens(init)
-                                && namespaces.contains(rhs.name.as_str())
                             {
-                                namespaces.insert(lhs.name.as_str().to_string());
+                                if namespaces.contains(rhs.name.as_str()) {
+                                    namespaces.insert(lhs.name.as_str().to_string());
+                                }
+                                if let Some(&canon) = direct_fns.get(rhs.name.as_str()) {
+                                    direct_fns.insert(lhs.name.as_str().to_string(), canon);
+                                }
                             }
                         }
                     }
                 }
-                if namespaces.len() == prev {
+                if namespaces.len() + direct_fns.len() == prev {
                     break;
                 }
             }

@@ -1,27 +1,43 @@
 use crate::ir::{MultipleOfMode, ObjectFieldIr, ObjectMode, SchemaIr, StringStep};
 use alloyc_mir::unwrap_parens;
 use oxc_ast::ast::{
-    ArrowFunctionBody, BindingPattern, CallExpression, Expression, ObjectPropertyKind, Program,
-    PropertyKey, Statement, UnaryOperator,
+    ArrowFunctionBody, BinaryOperator, BindingPattern, CallExpression, Expression,
+    ObjectPropertyKind, Program, PropertyKey, Statement, UnaryOperator,
 };
 use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-
-
-fn eval_num(expr: &Expression<'_>) -> Option<f64> {
+fn eval_num_inner(expr: &Expression<'_>, const_numbers: Option<&FxHashMap<String, f64>>) -> Option<f64> {
     match unwrap_parens(expr) {
         Expression::NumericLiteral(n) => Some(n.value),
+        Expression::Identifier(id) => const_numbers.and_then(|m| m.get(id.name.as_str()).copied()),
         Expression::UnaryExpression(u) => {
-            let v = eval_num(&u.argument)?;
+            let v = eval_num_inner(&u.argument, const_numbers)?;
             match u.operator {
                 UnaryOperator::UnaryNegation => Some(-v),
                 UnaryOperator::UnaryPlus => Some(v),
                 _ => None,
             }
         }
+        Expression::BinaryExpression(b) => {
+            let l = eval_num_inner(&b.left, const_numbers)?;
+            let r = eval_num_inner(&b.right, const_numbers)?;
+            let res = match b.operator {
+                BinaryOperator::Addition => l + r,
+                BinaryOperator::Subtraction => l - r,
+                BinaryOperator::Multiplication => l * r,
+                BinaryOperator::Division if r != 0.0 => l / r,
+                BinaryOperator::Exponential => l.powf(r),
+                _ => return None,
+            };
+            if res.is_finite() { Some(res) } else { None }
+        }
         _ => None,
     }
+}
+
+fn eval_num_with_env(expr: &Expression<'_>, env: &StaticZodEnv) -> Option<f64> {
+    eval_num_inner(expr, Some(&env.const_numbers))
 }
 
 fn eval_str(expr: &Expression<'_>) -> Option<String> {
@@ -37,7 +53,20 @@ fn eval_str(expr: &Expression<'_>) -> Option<String> {
     }
 }
 
-fn eval_literal(expr: &Expression<'_>) -> Option<serde_json::Value> {
+fn eval_str_with_env(expr: &Expression<'_>, env: &StaticZodEnv) -> Option<String> {
+    if let Some(s) = eval_str(expr) {
+        return Some(s);
+    }
+    if let Expression::Identifier(id) = unwrap_parens(expr) {
+        return env.const_strings.get(id.name.as_str()).cloned();
+    }
+    None
+}
+
+fn eval_literal_with_env(
+    expr: &Expression<'_>,
+    env: Option<&StaticZodEnv>,
+) -> Option<serde_json::Value> {
     match unwrap_parens(expr) {
         Expression::StringLiteral(s) => s
             .value
@@ -49,6 +78,16 @@ fn eval_literal(expr: &Expression<'_>) -> Option<serde_json::Value> {
             .and_then(|q| q.value.cooked.as_ref())
             .and_then(|c| c.as_str())
             .map(|v| serde_json::Value::String(v.to_string())),
+        Expression::Identifier(id) => {
+            let env = env?;
+            if let Some(s) = env.const_strings.get(id.name.as_str()) {
+                return Some(serde_json::Value::String(s.clone()));
+            }
+            if let Some(&n) = env.const_numbers.get(id.name.as_str()) {
+                return serde_json::Number::from_f64(n).map(serde_json::Value::Number);
+            }
+            None
+        }
         Expression::NumericLiteral(n) => {
             serde_json::Number::from_f64(n.value).map(serde_json::Value::Number)
         }
@@ -58,13 +97,91 @@ fn eval_literal(expr: &Expression<'_>) -> Option<serde_json::Value> {
             }
             None
         }
-        Expression::UnaryExpression(_) => eval_num(expr)
-            .and_then(serde_json::Number::from_f64)
-            .map(serde_json::Value::Number),
+        Expression::UnaryExpression(_) | Expression::BinaryExpression(_) => {
+            eval_num_inner(expr, env.map(|e| &e.const_numbers))
+                .and_then(serde_json::Number::from_f64)
+                .map(serde_json::Value::Number)
+        }
         Expression::BooleanLiteral(b) => Some(serde_json::Value::Bool(b.value)),
         Expression::NullLiteral(_) => Some(serde_json::Value::Null),
         _ => None,
     }
+}
+
+fn eval_json_const_with_env(
+    expr: &Expression<'_>,
+    env: &StaticZodEnv,
+) -> Option<serde_json::Value> {
+    let u = unwrap_parens(expr);
+    if let Some(v) = eval_literal_with_env(u, Some(env)) {
+        return Some(v);
+    }
+    match u {
+        Expression::ArrayExpression(arr) => {
+            let mut out = Vec::with_capacity(arr.elements.len());
+            for el in &arr.elements {
+                out.push(eval_json_const_with_env(el.as_expression()?, env)?);
+            }
+            Some(serde_json::Value::Array(out))
+        }
+        Expression::ObjectExpression(obj) => {
+            let mut map = serde_json::Map::with_capacity(obj.properties.len());
+            for p in &obj.properties {
+                let ObjectPropertyKind::ObjectProperty(op) = p else {
+                    return None;
+                };
+                let k = prop_key_name(&op.key)?;
+                map.insert(k, eval_json_const_with_env(&op.value, env)?);
+            }
+            Some(serde_json::Value::Object(map))
+        }
+        Expression::CallExpression(call)
+            if call.arguments.len() == 1
+                && matches!(
+                    unwrap_parens(&call.callee),
+                    Expression::StaticMemberExpression(me)
+                        if me.property.name.as_str() == "freeze"
+                        && matches!(unwrap_parens(&me.object), Expression::Identifier(id) if id.name.as_str() == "Object")
+                ) =>
+        {
+            eval_json_const_with_env(call.arguments[0].as_expression()?, env)
+        }
+        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+            let body = extract_thunk_body(u)?;
+            eval_json_const_with_env(body, env)
+        }
+        _ => None,
+    }
+}
+
+fn eval_bool(expr: &Expression<'_>) -> Option<bool> {
+    match unwrap_parens(expr) {
+        Expression::BooleanLiteral(b) => Some(b.value),
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
+            if let Expression::NumericLiteral(n) = unwrap_parens(&u.argument) {
+                return Some(n.value == 0.0);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn eval_key_mask(expr: &Expression<'_>) -> Option<FxHashSet<String>> {
+    let Expression::ObjectExpression(obj) = unwrap_parens(expr) else {
+        return None;
+    };
+    let mut keys = FxHashSet::default();
+    for p in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(op) = p else {
+            return None;
+        };
+        let k = prop_key_name(&op.key)?;
+        if eval_bool(&op.value)? {
+            keys.insert(k);
+        }
+    }
+    Some(keys)
 }
 
 fn prop_key_name(key: &PropertyKey<'_>) -> Option<String> {
@@ -234,6 +351,13 @@ pub struct StaticZodEnv {
     pub const_regexes: FxHashMap<String, (String, String)>,
     /// Immutable top-level string array / string-enum object bindings (`const REGIONS = ["us", "eu"];`).
     pub const_string_arrays: FxHashMap<String, Vec<String>>,
+    /// Immutable top-level numeric bindings (`const MAX_LEN = 256;`).
+    pub const_numbers: FxHashMap<String, f64>,
+    /// Immutable top-level string bindings (`const PREFIX = "ak_";`).
+    pub const_strings: FxHashMap<String, String>,
+    /// Verified compile wrapper functions (`z.compile`, `@alloykit/schema`'s `compile`) whose
+    /// first argument is a schema with identical semantics when composed into other schemas.
+    pub compile_fns: FxHashSet<String>,
     pub version: ZodMajorVersion,
 }
 
@@ -305,6 +429,9 @@ impl StaticZodEnv {
                 namespace_members,
                 const_regexes: FxHashMap::default(),
                 const_string_arrays: FxHashMap::default(),
+                const_numbers: FxHashMap::default(),
+                const_strings: FxHashMap::default(),
+                compile_fns: FxHashSet::default(),
                 version: ZodMajorVersion::Unknown,
             };
         }
@@ -513,10 +640,12 @@ impl StaticZodEnv {
             _ => ZodMajorVersion::Unknown,
         };
 
-        // Collect immutable single-decl top-level RegExp and string-array constants for
-        // `.regex(CONST_RE, msg?)` and `z.enum(CONST_ARR)` static extraction.
+        // Collect immutable single-decl top-level RegExp, string-array, numeric, and string constants
+        // for `.regex(CONST_RE, msg?)`, `z.enum(CONST_ARR)`, `.max(MAX_LEN)`, `z.literal(TAG)`, etc.
         let mut const_regexes: FxHashMap<String, (String, String)> = FxHashMap::default();
         let mut const_string_arrays: FxHashMap<String, Vec<String>> = FxHashMap::default();
+        let mut const_numbers: FxHashMap<String, f64> = FxHashMap::default();
+        let mut const_strings: FxHashMap<String, String> = FxHashMap::default();
         if !namespaces.is_empty() || !direct_factories.is_empty() || !namespace_members.is_empty() {
             let mut decl_counts: FxHashMap<&str, usize> = FxHashMap::default();
             for stmt in &program.body {
@@ -556,6 +685,10 @@ impl StaticZodEnv {
                         const_regexes.insert(name.to_string(), re);
                     } else if let Some(arr) = eval_string_array_expr(init) {
                         const_string_arrays.insert(name.to_string(), arr);
+                    } else if let Some(n) = eval_num_inner(init, Some(&const_numbers)) {
+                        const_numbers.insert(name.to_string(), n);
+                    } else if let Some(s) = eval_str(init) {
+                        const_strings.insert(name.to_string(), s);
                     }
                 }
             }
@@ -567,8 +700,16 @@ impl StaticZodEnv {
             namespace_members,
             const_regexes,
             const_string_arrays,
+            const_numbers,
+            const_strings,
+            compile_fns: FxHashSet::default(),
             version,
         }
+    }
+
+    pub fn with_compile_fns(mut self, compile_fns: FxHashSet<String>) -> Self {
+        self.compile_fns = compile_fns;
+        self
     }
 
     pub fn is_empty(&self) -> bool {
@@ -734,10 +875,16 @@ fn try_extract_zod_inner(
         return None;
     };
 
-    // Case 1: Direct factory call `z_string(...)` / `object(...)`
+    // Case 1: Direct factory call `z_string(...)` / `object(...)` or `compile(S, opts?)`
     if let Expression::Identifier(fn_id) = unwrap_parens(&call.callee) {
         if let Some(&ctor) = env.direct_factories.get(fn_id.name.as_str()) {
             return extract_zod_ctor(binding_name, ctor, call, env, resolved, rec);
+        }
+        if env.compile_fns.contains(fn_id.name.as_str())
+            && (1..=2).contains(&call.arguments.len())
+        {
+            let inner = call.arguments[0].as_expression()?;
+            return try_extract_zod_inner(binding_name, inner, env, resolved, rec);
         }
         return None;
     }
@@ -879,14 +1026,35 @@ fn extract_zod_ctor(
             min_ms: None,
             max_ms: None,
         }),
-        "null" if call.arguments.is_empty() => Some(SchemaIr::Null),
-        "undefined" if call.arguments.is_empty() => Some(SchemaIr::Undefined),
-        "never" if call.arguments.is_empty() => Some(SchemaIr::Never),
+        "null" if call.arguments.len() <= 1 && opt_msg_ok(0) => Some(SchemaIr::Null),
+        "undefined" if call.arguments.len() <= 1 && opt_msg_ok(0) => Some(SchemaIr::Undefined),
+        "never" if call.arguments.len() <= 1 && opt_msg_ok(0) => Some(SchemaIr::Never),
         "any" | "unknown" if call.arguments.is_empty() => Some(SchemaIr::Any),
-        "literal" if call.arguments.len() == 1 => {
-            let arg = call.arguments[0].as_expression()?;
+        "compile" if (1..=2).contains(&call.arguments.len()) => {
+            let inner = call.arguments[0].as_expression()?;
+            try_extract_zod_inner(binding_name, inner, env, resolved, rec)
+        }
+        "literal" if (1..=2).contains(&call.arguments.len()) && opt_msg_ok(1) => {
+            let arg = unwrap_parens(call.arguments[0].as_expression()?);
+            if let Expression::ArrayExpression(arr) = arg {
+                if arr.elements.is_empty() {
+                    return None;
+                }
+                let mut options = Vec::with_capacity(arr.elements.len());
+                for el in &arr.elements {
+                    let v = eval_literal_with_env(el.as_expression()?, Some(env))?;
+                    options.push(SchemaIr::Literal { value: v });
+                }
+                if options.len() == 1 {
+                    return options.into_iter().next();
+                }
+                return Some(SchemaIr::Union {
+                    options,
+                    discriminator: None,
+                });
+            }
             Some(SchemaIr::Literal {
-                value: eval_literal(arg)?,
+                value: eval_literal_with_env(arg, Some(env))?,
             })
         }
         "enum" if (1..=2).contains(&call.arguments.len()) => {
@@ -940,7 +1108,7 @@ fn extract_zod_ctor(
                 Some(body)
             }
         }
-        "array" if call.arguments.len() == 1 => {
+        "array" if (1..=2).contains(&call.arguments.len()) && opt_msg_ok(1) => {
             let el = try_extract_zod_inner(None, call.arguments[0].as_expression()?, env, resolved, rec)?;
             Some(SchemaIr::Array {
                 element: Box::new(el),
@@ -949,7 +1117,7 @@ fn extract_zod_ctor(
                 exact_len: None,
             })
         }
-        "tuple" if call.arguments.len() == 1 => {
+        "tuple" if (1..=2).contains(&call.arguments.len()) && opt_msg_ok(1) => {
             let Expression::ArrayExpression(arr) = unwrap_parens(call.arguments[0].as_expression()?)
             else {
                 return None;
@@ -960,21 +1128,15 @@ fn extract_zod_ctor(
             }
             Some(SchemaIr::Tuple { items, rest: None })
         }
-        "object" | "strictObject" | "looseObject" if call.arguments.len() == 1 => {
-            let Expression::ObjectExpression(obj) =
-                unwrap_parens(call.arguments[0].as_expression()?)
-            else {
-                return None;
-            };
-            let mut fields = Vec::with_capacity(obj.properties.len());
-            for p in &obj.properties {
-                let ObjectPropertyKind::ObjectProperty(op) = p else {
-                    return None;
-                };
-                let key = prop_key_name(&op.key)?;
-                let schema = try_extract_zod_inner(None, &op.value, env, resolved, rec)?;
-                fields.push(ObjectFieldIr { key, schema });
-            }
+        "object" | "strictObject" | "looseObject"
+            if (1..=2).contains(&call.arguments.len()) && opt_msg_ok(1) =>
+        {
+            let fields = extract_object_shape_fields(
+                call.arguments[0].as_expression()?,
+                env,
+                resolved,
+                rec,
+            )?;
             let mode = match ctor {
                 "strictObject" => ObjectMode::Strict,
                 "looseObject" => ObjectMode::Passthrough,
@@ -988,7 +1150,7 @@ fn extract_zod_ctor(
                 preserve_descriptors: false,
             })
         }
-        "union" if call.arguments.len() == 1 => {
+        "union" if (1..=2).contains(&call.arguments.len()) && opt_msg_ok(1) => {
             let Expression::ArrayExpression(arr) = unwrap_parens(call.arguments[0].as_expression()?)
             else {
                 return None;
@@ -1005,8 +1167,8 @@ fn extract_zod_ctor(
                 discriminator: None,
             })
         }
-        "discriminatedUnion" if call.arguments.len() == 2 => {
-            let disc = eval_str(call.arguments[0].as_expression()?)?;
+        "discriminatedUnion" if (2..=3).contains(&call.arguments.len()) && opt_msg_ok(2) => {
+            let disc = eval_str_with_env(call.arguments[0].as_expression()?, env)?;
             let Expression::ArrayExpression(arr) = unwrap_parens(call.arguments[1].as_expression()?)
             else {
                 return None;
@@ -1032,10 +1194,13 @@ fn extract_zod_ctor(
                 allow_peer_keys: true,
             })
         }
-        "record" if call.arguments.len() == 1 || call.arguments.len() == 2 => {
+        "record" if (1..=3).contains(&call.arguments.len()) => {
             let (key_schema, val_arg) = if call.arguments.len() == 1 {
                 (None, call.arguments[0].as_expression()?)
             } else {
+                if call.arguments.len() == 3 && !opt_msg_ok(2) {
+                    return None;
+                }
                 let key_ir = try_extract_zod_inner(
                     None,
                     call.arguments[0].as_expression()?,
@@ -1116,28 +1281,227 @@ fn apply_zod_modifier(
         "readonly" if call.arguments.is_empty() => Some(SchemaIr::Readonly {
             inner: Box::new(base),
         }),
-        "brand" | "describe" | "meta" => Some(base),
+        "brand" | "describe" | "meta" | "compile" => Some(base),
         "default" if call.arguments.len() == 1 => {
-            let default_value = eval_literal(call.arguments[0].as_expression()?)?;
+            let default_value = eval_json_const_with_env(call.arguments[0].as_expression()?, env)?;
             Some(SchemaIr::Default {
                 inner: Box::new(base),
                 default_value,
             })
         }
         "prefault" if call.arguments.len() == 1 => {
-            let default_value = eval_literal(call.arguments[0].as_expression()?)?;
+            let default_value = eval_json_const_with_env(call.arguments[0].as_expression()?, env)?;
             Some(SchemaIr::Prefault {
                 inner: Box::new(base),
                 default_value,
             })
         }
         "catch" if call.arguments.len() == 1 => {
-            let fallback_value = eval_literal(call.arguments[0].as_expression()?)?;
+            let fallback_value = eval_json_const_with_env(call.arguments[0].as_expression()?, env)?;
             Some(SchemaIr::Catch {
                 inner: Box::new(base),
                 fallback_value,
             })
         }
+        "strip" if call.arguments.is_empty() => match base {
+            SchemaIr::Object { fields, .. } => Some(SchemaIr::Object {
+                fields,
+                strict: false,
+                mode: ObjectMode::Strip,
+                catchall: None,
+                preserve_descriptors: false,
+            }),
+            _ => None,
+        },
+        "extend" if call.arguments.len() == 1 => match base {
+            SchemaIr::Object {
+                mut fields,
+                strict,
+                mode,
+                catchall,
+                preserve_descriptors,
+            } => {
+                let arg = call.arguments[0].as_expression()?;
+                let extra = if let Some(f) =
+                    extract_object_shape_fields(arg, env, resolved, rec)
+                {
+                    f
+                } else if let Some(SchemaIr::Object { fields: f, .. }) =
+                    try_extract_zod_inner(None, arg, env, resolved, rec)
+                {
+                    f
+                } else {
+                    return None;
+                };
+                merge_object_fields(&mut fields, extra);
+                Some(SchemaIr::Object {
+                    fields,
+                    strict,
+                    mode,
+                    catchall,
+                    preserve_descriptors,
+                })
+            }
+            _ => None,
+        },
+        "merge" if call.arguments.len() == 1 => match base {
+            SchemaIr::Object { mut fields, .. } => {
+                let SchemaIr::Object {
+                    fields: extra,
+                    strict,
+                    mode,
+                    catchall,
+                    preserve_descriptors,
+                } = try_extract_zod_inner(
+                    None,
+                    call.arguments[0].as_expression()?,
+                    env,
+                    resolved,
+                    rec,
+                )?
+                else {
+                    return None;
+                };
+                merge_object_fields(&mut fields, extra);
+                Some(SchemaIr::Object {
+                    fields,
+                    strict,
+                    mode,
+                    catchall,
+                    preserve_descriptors,
+                })
+            }
+            _ => None,
+        },
+        "pick" if call.arguments.len() == 1 => match base {
+            SchemaIr::Object {
+                fields,
+                strict,
+                mode,
+                catchall,
+                preserve_descriptors,
+            } => {
+                let mask = eval_key_mask(call.arguments[0].as_expression()?)?;
+                let fields = fields
+                    .into_iter()
+                    .filter(|f| mask.contains(&f.key))
+                    .collect();
+                Some(SchemaIr::Object {
+                    fields,
+                    strict,
+                    mode,
+                    catchall,
+                    preserve_descriptors,
+                })
+            }
+            _ => None,
+        },
+        "omit" if call.arguments.len() == 1 => match base {
+            SchemaIr::Object {
+                fields,
+                strict,
+                mode,
+                catchall,
+                preserve_descriptors,
+            } => {
+                let mask = eval_key_mask(call.arguments[0].as_expression()?)?;
+                let fields = fields
+                    .into_iter()
+                    .filter(|f| !mask.contains(&f.key))
+                    .collect();
+                Some(SchemaIr::Object {
+                    fields,
+                    strict,
+                    mode,
+                    catchall,
+                    preserve_descriptors,
+                })
+            }
+            _ => None,
+        },
+        "partial" if call.arguments.len() <= 1 => match base {
+            SchemaIr::Object {
+                fields,
+                strict,
+                mode,
+                catchall,
+                preserve_descriptors,
+            } => {
+                let mask = if call.arguments.len() == 1 {
+                    Some(eval_key_mask(call.arguments[0].as_expression()?)?)
+                } else {
+                    None
+                };
+                let fields = fields
+                    .into_iter()
+                    .map(|f| {
+                        let wrap = mask.as_ref().is_none_or(|m| m.contains(&f.key));
+                        if wrap && !matches!(f.schema, SchemaIr::Optional { .. }) {
+                            ObjectFieldIr {
+                                key: f.key,
+                                schema: SchemaIr::Optional {
+                                    inner: Box::new(f.schema),
+                                },
+                            }
+                        } else {
+                            f
+                        }
+                    })
+                    .collect();
+                Some(SchemaIr::Object {
+                    fields,
+                    strict,
+                    mode,
+                    catchall,
+                    preserve_descriptors,
+                })
+            }
+            _ => None,
+        },
+        "required" if call.arguments.len() <= 1 => match base {
+            SchemaIr::Object {
+                fields,
+                strict,
+                mode,
+                catchall,
+                preserve_descriptors,
+            } => {
+                let mask = if call.arguments.len() == 1 {
+                    Some(eval_key_mask(call.arguments[0].as_expression()?)?)
+                } else {
+                    None
+                };
+                let fields = fields
+                    .into_iter()
+                    .map(|f| {
+                        let unwrap = mask.as_ref().is_none_or(|m| m.contains(&f.key));
+                        if unwrap {
+                            match f.schema {
+                                SchemaIr::Optional { inner }
+                                | SchemaIr::ExactOptional { inner } => ObjectFieldIr {
+                                    key: f.key,
+                                    schema: *inner,
+                                },
+                                other => ObjectFieldIr {
+                                    key: f.key,
+                                    schema: other,
+                                },
+                            }
+                        } else {
+                            f
+                        }
+                    })
+                    .collect();
+                Some(SchemaIr::Object {
+                    fields,
+                    strict,
+                    mode,
+                    catchall,
+                    preserve_descriptors,
+                })
+            }
+            _ => None,
+        },
         "and" if call.arguments.len() == 1 => {
             let right = try_extract_zod_inner(None, call.arguments[0].as_expression()?, env, resolved, rec)?;
             Some(SchemaIr::Intersection {
@@ -1217,7 +1581,7 @@ fn apply_zod_modifier(
             {
                 return None;
             }
-            let v = eval_num(call.arguments[0].as_expression()?)?;
+            let v = eval_num_with_env(call.arguments[0].as_expression()?, env)?;
             match base {
                 SchemaIr::String { mut steps, coerce, .. } if method == "min" => {
                     if v < 0.0 || v.fract() != 0.0 {
@@ -1287,7 +1651,7 @@ fn apply_zod_modifier(
             {
                 return None;
             }
-            let v = eval_num(call.arguments[0].as_expression()?)?;
+            let v = eval_num_with_env(call.arguments[0].as_expression()?, env)?;
             match base {
                 SchemaIr::String { mut steps, coerce, .. } if method == "max" => {
                     if v < 0.0 || v.fract() != 0.0 {
@@ -1357,7 +1721,7 @@ fn apply_zod_modifier(
             {
                 return None;
             }
-            let v = eval_num(call.arguments[0].as_expression()?)?;
+            let v = eval_num_with_env(call.arguments[0].as_expression()?, env)?;
             match base {
                 SchemaIr::Number {
                     coerce,
@@ -1397,7 +1761,7 @@ fn apply_zod_modifier(
             {
                 return None;
             }
-            let v = eval_num(call.arguments[0].as_expression()?)?;
+            let v = eval_num_with_env(call.arguments[0].as_expression()?, env)?;
             match base {
                 SchemaIr::Number {
                     coerce,
@@ -1503,7 +1867,7 @@ fn apply_zod_modifier(
             {
                 return None;
             }
-            let v = eval_num(call.arguments[0].as_expression()?)?;
+            let v = eval_num_with_env(call.arguments[0].as_expression()?, env)?;
             if v <= 0.0 || !v.is_finite() {
                 return None;
             }
@@ -1545,7 +1909,7 @@ fn apply_zod_modifier(
             {
                 return None;
             }
-            let v = eval_num(call.arguments[0].as_expression()?)?;
+            let v = eval_num_with_env(call.arguments[0].as_expression()?, env)?;
             if v < 0.0 || v.fract() != 0.0 {
                 return None;
             }
@@ -1604,7 +1968,7 @@ fn apply_zod_modifier(
             {
                 return None;
             }
-            let arg = eval_str(call.arguments[0].as_expression()?)?;
+            let arg = eval_str_with_env(call.arguments[0].as_expression()?, env)?;
             match base {
                 SchemaIr::String { mut steps, coerce, .. } => {
                     steps.push(match method {
@@ -1708,6 +2072,56 @@ fn apply_zod_modifier(
     }
 }
 
+fn merge_object_fields(target: &mut Vec<ObjectFieldIr>, extra: Vec<ObjectFieldIr>) {
+    for field in extra {
+        if let Some(existing) = target.iter_mut().find(|f| f.key == field.key) {
+            existing.schema = field.schema;
+        } else {
+            target.push(field);
+        }
+    }
+}
+
+fn extract_object_shape_fields(
+    expr: &Expression<'_>,
+    env: &StaticZodEnv,
+    resolved: &FxHashMap<String, SchemaIr>,
+    rec: &mut RecExtractState,
+) -> Option<Vec<ObjectFieldIr>> {
+    let Expression::ObjectExpression(obj) = unwrap_parens(expr) else {
+        return None;
+    };
+    let mut fields = Vec::with_capacity(obj.properties.len());
+    for p in &obj.properties {
+        match p {
+            ObjectPropertyKind::ObjectProperty(op) => {
+                let key = prop_key_name(&op.key)?;
+                let schema = try_extract_zod_inner(None, &op.value, env, resolved, rec)?;
+                merge_object_fields(&mut fields, vec![ObjectFieldIr { key, schema }]);
+            }
+            ObjectPropertyKind::SpreadProperty(sp) => {
+                // Support `{ ...BaseSchema.shape, extra: z.string() }` when `BaseSchema` is a resolved object schema.
+                let Expression::StaticMemberExpression(me) = unwrap_parens(&sp.argument) else {
+                    return None;
+                };
+                if me.property.name.as_str() != "shape" {
+                    return None;
+                }
+                let SchemaIr::Object {
+                    fields: spread_fields,
+                    ..
+                } = try_extract_zod_inner(None, &me.object, env, resolved, rec)?
+                else {
+                    return None;
+                };
+                merge_object_fields(&mut fields, spread_fields);
+            }
+            ObjectPropertyKind::MethodProperty(_) => return None,
+        }
+    }
+    Some(fields)
+}
+
 /// Match Zod v4 class constructor calls: `const ps = $constructor("ZodString", (inst, def) => ...)`.
 fn extract_zod_class_ctor_name(init: &Expression<'_>) -> Option<&'static str> {
     let Expression::CallExpression(call) = unwrap_parens(init) else {
@@ -1734,15 +2148,22 @@ fn extract_zod_class_ctor_name(init: &Expression<'_>) -> Option<&'static str> {
         "ZodNumberFormat" => Some("ZodNumberFormat"),
         "ZodBoolean" => Some("ZodBoolean"),
         "ZodNull" => Some("ZodNull"),
+        "ZodUndefined" => Some("ZodUndefined"),
+        "ZodAny" => Some("ZodAny"),
+        "ZodUnknown" => Some("ZodUnknown"),
         "ZodArray" => Some("ZodArray"),
         "ZodObject" => Some("ZodObject"),
         "ZodEnum" => Some("ZodEnum"),
         "ZodUnion" => Some("ZodUnion"),
+        "ZodDiscriminatedUnion" => Some("ZodDiscriminatedUnion"),
+        "ZodIntersection" => Some("ZodIntersection"),
         "ZodLiteral" => Some("ZodLiteral"),
         "ZodOptional" => Some("ZodOptional"),
+        "ZodExactOptional" => Some("ZodExactOptional"),
         "ZodNullable" => Some("ZodNullable"),
         "ZodTuple" => Some("ZodTuple"),
         "ZodRecord" => Some("ZodRecord"),
+        "ZodLazy" => Some("ZodLazy"),
         "ZodNever" => Some("ZodNever"),
         _ => None,
     }
@@ -1868,21 +2289,42 @@ fn detect_direct_zod_factory(
                 let sp = func.span();
                 let fn_text = &source[sp.start as usize..sp.end as usize];
                 return match cls_name {
-                    // Only map plain `object` when there is no `catchall` (so `strictObject`/`looseObject` stay exact!)
-                    "ZodObject" if !fn_text.contains("catchall") => Some("object"),
+                    "ZodObject" => {
+                        if !fn_text.contains("catchall") {
+                            Some("object")
+                        } else if fn_text.contains("never") {
+                            Some("strictObject")
+                        } else if fn_text.contains("unknown") {
+                            Some("looseObject")
+                        } else {
+                            None
+                        }
+                    }
                     "ZodEnum" if fn_text.contains("entries") => Some("enum"),
                     "ZodUnion"
                         if fn_text.contains("options") && !fn_text.contains("discriminator") =>
                     {
                         Some("union")
                     }
+                    "ZodDiscriminatedUnion" if fn_text.contains("discriminator") => {
+                        Some("discriminatedUnion")
+                    }
+                    "ZodIntersection" if fn_text.contains("left") && fn_text.contains("right") => {
+                        Some("intersection")
+                    }
                     "ZodLiteral" if fn_text.contains("literal") => Some("literal"),
                     "ZodOptional" if fn_text.contains("innerType") => Some("optional"),
+                    "ZodExactOptional" if fn_text.contains("innerType") => Some("exactOptional"),
                     "ZodNullable" if fn_text.contains("innerType") => Some("nullable"),
                     "ZodTuple" if fn_text.contains("items") => Some("tuple"),
                     "ZodRecord" if fn_text.contains("valueType") => Some("record"),
+                    "ZodLazy" if fn_text.contains("getter") => Some("lazy"),
                     "ZodBoolean" if fn_text.contains("boolean") => Some("boolean"),
                     "ZodNull" if fn_text.contains("null") => Some("null"),
+                    "ZodUndefined" if fn_text.contains("undefined") => Some("undefined"),
+                    "ZodAny" if fn_text.contains("any") => Some("any"),
+                    "ZodUnknown" if fn_text.contains("unknown") => Some("unknown"),
+                    "ZodNever" if fn_text.contains("never") => Some("never"),
                     "ZodArray" if fn_text.contains("element") => Some("array"),
                     _ => None,
                 };

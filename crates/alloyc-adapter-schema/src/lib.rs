@@ -1396,8 +1396,13 @@ fn classify_valibot_runner(stmt_text: &str) -> Option<&'static str> {
     if !stmt_text.contains("~run") || !stmt_text.contains(".issues") {
         return None;
     }
-    // Exclude Valibot schema factories (`object`, `strictObject`, `pipe`, etc.)
-    if stmt_text.contains("kind:") || stmt_text.contains("_standardSchema") {
+    // Exclude Valibot schema factories & `pipe` (`object`, `strictObject`, `pipe`, etc.)
+    if stmt_text.contains("kind:")
+        || stmt_text.contains("_standardSchema")
+        || stmt_text.contains("pipe:")
+        || stmt_text.contains("\"~run\"(")
+        || stmt_text.contains("'~run'(")
+    {
         return None;
     }
     let is_async = stmt_text.contains("async ") || stmt_text.contains("await ");
@@ -1416,18 +1421,114 @@ fn classify_valibot_runner(stmt_text: &str) -> Option<&'static str> {
     }
 }
 
-fn is_fn_decl_or_fn_var(stmt: &Statement<'_>) -> bool {
-    match stmt {
-        Statement::FunctionDeclaration(_) => true,
-        Statement::VariableDeclaration(vd) => vd.declarations.iter().any(|d| {
-            d.init.as_ref().is_some_and(|init| {
-                matches!(
-                    unwrap_parens(init),
-                    Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
-                )
-            })
-        }),
-        _ => false,
+fn is_fn_init_expr(expr: &Expression<'_>) -> bool {
+    matches!(
+        unwrap_parens(expr),
+        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+    )
+}
+
+/// Extract single-assignment top-level bindings inside esbuild/Rolldown `__esm(() => { S = expr; })`
+/// lazy-init thunks so `StaticZodEnv` and `StaticValibotEnv` can resolve split-module schemas.
+fn collect_esm_thunk_assignments<'a>(
+    program: &'a Program<'a>,
+    out: &mut FxHashMap<&'a str, &'a Expression<'a>>,
+) {
+    let mut uninit_top_vars: FxHashSet<&'a str> = FxHashSet::default();
+    let mut assign_counts: FxHashMap<&'a str, usize> = FxHashMap::default();
+    let mut assign_exprs: FxHashMap<&'a str, &'a Expression<'a>> = FxHashMap::default();
+
+    for stmt in &program.body {
+        if let Statement::VariableDeclaration(vd) = stmt {
+            for d in &vd.declarations {
+                if d.init.is_none()
+                    && let BindingPattern::BindingIdentifier(id) = &d.id
+                {
+                    uninit_top_vars.insert(id.name.as_str());
+                }
+            }
+        }
+    }
+    if uninit_top_vars.is_empty() {
+        return;
+    }
+
+    let mut scan_stmts = |stmts: &'a [Statement<'a>]| {
+        for s in stmts {
+            let Statement::ExpressionStatement(es) = s else {
+                continue;
+            };
+            fn visit_assign<'a>(
+                e: &'a Expression<'a>,
+                uninit: &FxHashSet<&'a str>,
+                counts: &mut FxHashMap<&'a str, usize>,
+                exprs: &mut FxHashMap<&'a str, &'a Expression<'a>>,
+            ) {
+                match unwrap_parens(e) {
+                    Expression::SequenceExpression(seq) => {
+                        for item in &seq.expressions {
+                            visit_assign(item, uninit, counts, exprs);
+                        }
+                    }
+                    Expression::AssignmentExpression(a)
+                        if a.operator == oxc_ast::ast::AssignmentOperator::Assign =>
+                    {
+                        if let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(id) =
+                            &a.left
+                            && uninit.contains(id.name.as_str())
+                        {
+                            *counts.entry(id.name.as_str()).or_default() += 1;
+                            exprs.insert(id.name.as_str(), &a.right);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            visit_assign(&es.expression, &uninit_top_vars, &mut assign_counts, &mut assign_exprs);
+        }
+    };
+
+    for stmt in &program.body {
+        let Statement::VariableDeclaration(vd) = stmt else {
+            continue;
+        };
+        for d in &vd.declarations {
+            let Some(init) = &d.init else {
+                continue;
+            };
+            let Expression::CallExpression(call) = unwrap_parens(init) else {
+                continue;
+            };
+            if call.arguments.len() != 1 {
+                continue;
+            }
+            let Some(arg0) = call.arguments[0].as_expression().map(unwrap_parens) else {
+                continue;
+            };
+            match arg0 {
+                Expression::ArrowFunctionExpression(arrow)
+                    if arrow.params.items.is_empty() && !arrow.r#async =>
+                {
+                    if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(fb) = &arrow.body {
+                        scan_stmts(&fb.statements);
+                    }
+                }
+                Expression::FunctionExpression(f)
+                    if f.params.items.is_empty() && !f.r#async && !f.generator =>
+                {
+                    if let Some(fb) = &f.body {
+                        scan_stmts(&fb.statements);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for (name, expr) in assign_exprs {
+        if assign_counts.get(name).copied().unwrap_or(0) == 1 {
+            out.entry(name).or_insert(expr);
+        }
     }
 }
 
@@ -1497,6 +1598,7 @@ impl BundleAdapter for SchemaAdapter {
             || ctx.source.contains(".safeParseAsync(")
             || ctx.source.contains(".parseAsync(")
             || ctx.source.contains(".compile(")
+            || ctx.source.contains("compile() fallback requires a Zod")
             || ctx.source.contains("toJSONSchema")
             || ctx.source.contains("jsonSchema")
             || ctx.source.contains("compileJson")
@@ -1587,47 +1689,44 @@ impl BundleAdapter for SchemaAdapter {
             }
         }
 
-        // First pass: detect hono/validator + @hono/*-validator + hono-openapi + valibot runners + Zod/AlloyKit helpers
-        for stmt in &ctx.program.body {
-            let s_span = stmt.span();
-            let s_text = &ctx.source[s_span.start as usize..s_span.end as usize];
+        // First pass: detect hono/validator + @hono/*-validator + hono-openapi + valibot runners + Zod/AlloyKit helpers.
+        // Inspect per-declarator for multi-declarator `var a=...,b=...;` statements emitted by esbuild `--minify`!
+        let mut inspect_decl_unit = |names: Vec<String>, span_start: usize, s_text: &str| {
             let pkg = ctx
                 .provenance
                 .filter(|p| p.has_sourcemap())
-                .map(|p| p.pkg_at(s_span.start as usize));
+                .map(|p| p.pkg_at(span_start));
 
             // Structural fingerprint of hono/validator: contains ".addValidatedData(" and "instanceof Response"
             if has_add_validated_data
                 && s_text.contains(".addValidatedData(")
                 && s_text.contains("instanceof Response")
             {
-                collect_top_level_decl_names(stmt, &mut hono_validator_fns);
+                hono_validator_fns.extend(names.iter().cloned());
             }
             // Structural fingerprint of Valibot runner functions (`parse`, `safeParse`, `is`, `parseAsync`, `safeParseAsync`)
             if has_tilde_run
                 && let Some(method) = classify_valibot_runner(s_text)
             {
-                let mut names = FxHashSet::default();
-                collect_top_level_decl_names(stmt, &mut names);
-                for n in names {
-                    valibot_call_fns.insert(n, method);
+                for n in &names {
+                    valibot_call_fns.insert(n.clone(), method);
                 }
             }
             // Structural fingerprints of @alloykit/schema runtime macro helpers
             if has_ak_compile_marker
                 && s_text.contains("compile() fallback requires a Zod, Valibot, ArkType, Yup, or Standard Schema v1 object")
             {
-                collect_top_level_decl_names(stmt, &mut alloykit_compile_fns);
+                alloykit_compile_fns.extend(names.iter().cloned());
             }
             if has_create_json_parser && s_text.len() < 400 && s_text.contains("createJsonParser(") {
-                collect_top_level_decl_names(stmt, &mut alloykit_compile_json_fns);
+                alloykit_compile_json_fns.extend(names.iter().cloned());
             }
             if has_json_stringify
                 && s_text.contains("JSON.stringify(")
                 && (s_text.contains("compileStringify")
                     || (!alloykit_compile_fns.is_empty() && s_text.len() < 120))
             {
-                collect_top_level_decl_names(stmt, &mut alloykit_compile_stringify_fns);
+                alloykit_compile_stringify_fns.extend(names.iter().cloned());
             }
             if let Some(p) = pkg {
                 if matches!(
@@ -1635,30 +1734,62 @@ impl BundleAdapter for SchemaAdapter {
                     "@hono/zod-validator" | "@hono/standard-validator" | "@hono/valibot-validator"
                 ) || (!has_openapi_spec_gen && p == "hono-openapi")
                 {
-                    collect_top_level_decl_names(stmt, &mut hono_wrapper_fns);
+                    hono_wrapper_fns.extend(names.iter().cloned());
                 }
                 if p == "zod" {
                     if has_new_function && s_text.contains("new Function") {
-                        collect_top_level_decl_names(stmt, &mut zod_compile_fns);
+                        zod_compile_fns.extend(names.iter().cloned());
                     }
-                    if s_text.contains("compile") || s_text.contains("ZodObject") || s_text.contains("__export") || s_text.contains("toJSONSchema") {
-                        collect_top_level_decl_names(stmt, &mut zod_namespaces);
+                    if s_text.contains("compile")
+                        || s_text.contains("ZodObject")
+                        || s_text.contains("__export")
+                        || s_text.contains("toJSONSchema")
+                    {
+                        zod_namespaces.extend(names.iter().cloned());
                     }
                 }
             } else {
                 // Without provenance: exact Zod compile/namespace markers (R10-10a: never arbitrary userObj.compile!)
                 if has_new_function
                     && s_text.contains("new Function")
-                    && (s_text.contains("_zod") || s_text.contains("ZodError") || s_text.contains("safeParse"))
+                    && (s_text.contains("_zod")
+                        || s_text.contains("ZodError")
+                        || s_text.contains("safeParse"))
                 {
-                    collect_top_level_decl_names(stmt, &mut zod_compile_fns);
+                    zod_compile_fns.extend(names.iter().cloned());
                 }
                 if has_compile_or_json_schema
                     && (s_text.contains("compile") || s_text.contains("toJSONSchema"))
-                    && (s_text.contains("new Function") || s_text.contains("ZodObject") || s_text.contains("$Zod"))
+                    && (s_text.contains("new Function")
+                        || s_text.contains("ZodObject")
+                        || s_text.contains("$Zod"))
                 {
-                    collect_top_level_decl_names(stmt, &mut zod_namespaces);
+                    zod_namespaces.extend(names.iter().cloned());
                 }
+            }
+        };
+
+        for stmt in &ctx.program.body {
+            if let Statement::VariableDeclaration(vd) = stmt
+                && vd.declarations.len() > 1
+            {
+                for d in &vd.declarations {
+                    let mut names = Vec::new();
+                    collect_binding_names_owned(&d.id, &mut names);
+                    let d_span = d.span();
+                    let d_text = &ctx.source[d_span.start as usize..d_span.end as usize];
+                    inspect_decl_unit(names, d_span.start as usize, d_text);
+                }
+            } else {
+                let s_span = stmt.span();
+                let s_text = &ctx.source[s_span.start as usize..s_span.end as usize];
+                let mut names_set = FxHashSet::default();
+                collect_top_level_decl_names(stmt, &mut names_set);
+                inspect_decl_unit(
+                    names_set.into_iter().collect(),
+                    s_span.start as usize,
+                    s_text,
+                );
             }
         }
 
@@ -1686,32 +1817,70 @@ impl BundleAdapter for SchemaAdapter {
 
         // Structural fingerprint of @hono/*-validator and hono-openapi wrapper functions
         // (1-hop from hono/validator -> sValidator/zValidator/vValidator, and 2-hop -> hono-openapi's validator,
-        // plus minified esbuild aliases like `var zo = nv;`!)
+        // inspecting per-declarator so esbuild `--minify` multi-var declarations stay isolated!)
         if !hono_validator_fns.is_empty() {
             for stmt in &ctx.program.body {
-                let mut finder = ContainsAnyIdent {
-                    targets: &hono_validator_fns,
-                    found: false,
-                };
-                finder.visit_statement(stmt);
-                if finder.found {
-                    collect_top_level_decl_names(stmt, &mut hono_wrapper_fns);
+                if let Statement::VariableDeclaration(vd) = stmt
+                    && vd.declarations.len() > 1
+                {
+                    for d in &vd.declarations {
+                        let Some(init) = &d.init else { continue };
+                        let mut finder = ContainsAnyIdent {
+                            targets: &hono_validator_fns,
+                            found: false,
+                        };
+                        finder.visit_expression(init);
+                        if finder.found {
+                            let mut names = Vec::new();
+                            collect_binding_names_owned(&d.id, &mut names);
+                            hono_wrapper_fns.extend(names);
+                        }
+                    }
+                } else {
+                    let mut finder = ContainsAnyIdent {
+                        targets: &hono_validator_fns,
+                        found: false,
+                    };
+                    finder.visit_statement(stmt);
+                    if finder.found {
+                        collect_top_level_decl_names(stmt, &mut hono_wrapper_fns);
+                    }
                 }
             }
             // 2-hop: hono-openapi's `validator(target, schema, hook?)` wraps `sValidator` (unless runtime generateSpecs is active)
             if !has_openapi_spec_gen && !hono_wrapper_fns.is_empty() {
                 let hop1 = hono_wrapper_fns.clone();
                 for stmt in &ctx.program.body {
-                    if !is_fn_decl_or_fn_var(stmt) {
-                        continue;
-                    }
-                    let mut finder = ContainsAnyIdent {
-                        targets: &hop1,
-                        found: false,
-                    };
-                    finder.visit_statement(stmt);
-                    if finder.found {
-                        collect_top_level_decl_names(stmt, &mut hono_wrapper_fns);
+                    match stmt {
+                        Statement::FunctionDeclaration(_) => {
+                            let mut finder = ContainsAnyIdent {
+                                targets: &hop1,
+                                found: false,
+                            };
+                            finder.visit_statement(stmt);
+                            if finder.found {
+                                collect_top_level_decl_names(stmt, &mut hono_wrapper_fns);
+                            }
+                        }
+                        Statement::VariableDeclaration(vd) => {
+                            for d in &vd.declarations {
+                                let Some(init) = &d.init else { continue };
+                                if !is_fn_init_expr(init) {
+                                    continue;
+                                }
+                                let mut finder = ContainsAnyIdent {
+                                    targets: &hop1,
+                                    found: false,
+                                };
+                                finder.visit_expression(init);
+                                if finder.found {
+                                    let mut names = Vec::new();
+                                    collect_binding_names_owned(&d.id, &mut names);
+                                    hono_wrapper_fns.extend(names);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1752,12 +1921,15 @@ impl BundleAdapter for SchemaAdapter {
         // Detect verified Zod namespaces & direct factories BEFORE scanning call sites
         // so esbuild namespace objects (`external_exports.toJSONSchema(...)`, `external_exports.compile(...)`)
         // are recognized reliably.
+        let mut all_compile_fns = zod_compile_fns.clone();
+        all_compile_fns.extend(alloykit_compile_fns.iter().cloned());
         let static_env = static_zod::StaticZodEnv::detect(
             ctx.program,
             ctx.source,
             &zod_namespaces,
             ctx.provenance,
-        );
+        )
+        .with_compile_fns(all_compile_fns);
         zod_namespaces.extend(static_env.namespaces.iter().cloned());
         let static_valibot_env =
             static_valibot::StaticValibotEnv::detect(ctx.program, ctx.source, ctx.provenance);
@@ -1868,39 +2040,68 @@ impl BundleAdapter for SchemaAdapter {
 
         // 3a. Pure-Rust static Zod & Valibot AST fast-paths: resolve straightforward schemas
         //     directly from the Oxc AST with ZERO QuickJS startup!
-        //     Only unresolved targets fall back to the QuickJS sandbox.
+        //     Run the fixpoint over ALL top-level schema bindings (including transitive helper
+        //     schemas and esbuild/Rolldown `__esm` single-assignment bindings) so composed schemas
+        //     like `const Base = z.string(); const Req = z.object({ id: Base }); compile(Req)`
+        //     resolve 100% statically without touching QuickJS.
         let mut inspected_map: FxHashMap<String, InspectedSchema> = FxHashMap::default();
         if !static_env.is_empty() || !static_valibot_env.is_empty() {
-            // Collect initializer AST expressions by var name
+            let root_var_set: FxHashSet<&str> = root_vars.iter().map(String::as_str).collect();
+            // Collect initializer AST expressions by var name (preserving source order for fast convergence)
             let mut decl_exprs: FxHashMap<&str, &Expression<'_>> = FxHashMap::default();
+            let mut decl_order: Vec<&str> = Vec::new();
             for stmt in &ctx.program.body {
-                if let Statement::VariableDeclaration(vd) = stmt {
+                let vd = match stmt {
+                    Statement::VariableDeclaration(vd) => Some(vd.as_ref()),
+                    Statement::ExportDeclaration(exp) => match &exp.declaration {
+                        oxc_ast::ast::Declaration::VariableDeclaration(vd) => Some(vd.as_ref()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(vd) = vd {
                     for d in &vd.declarations {
                         if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init)
                         {
-                            decl_exprs.insert(id.name.as_str(), init);
+                            let name = id.name.as_str();
+                            if decl_exprs.insert(name, init).is_none() {
+                                decl_order.push(name);
+                            }
                         }
                     }
                 }
             }
+            let prev_decl_len = decl_exprs.len();
+            collect_esm_thunk_assignments(ctx.program, &mut decl_exprs);
+            if decl_exprs.len() > prev_decl_len {
+                let mut extra: Vec<&str> = decl_exprs
+                    .keys()
+                    .copied()
+                    .filter(|k| !decl_order.contains(k))
+                    .collect();
+                extra.sort_unstable();
+                decl_order.extend(extra);
+            }
 
             if !static_env.is_empty() {
-                // Fixpoint extract root_vars (handles `const A = z.string(); const B = z.object({ a: A })`)
+                // Fixpoint extract across ALL top-level declarations so transitive helper schemas
+                // (`const Id = z.string(); const User = z.object({ id: Id }); compile(User)`)
+                // converge cleanly without QuickJS.
                 let mut resolved_ir: FxHashMap<String, SchemaIr> = FxHashMap::default();
-                for _ in 0..8 {
+                for _ in 0..10 {
                     let prev = resolved_ir.len();
-                    for v in &root_vars {
+                    for &v in &decl_order {
                         if resolved_ir.contains_key(v) {
                             continue;
                         }
-                        if let Some(&init_expr) = decl_exprs.get(v.as_str())
+                        if let Some(&init_expr) = decl_exprs.get(v)
                             && let Some(ir) = static_zod::try_extract_zod_expr_for_binding(
-                                Some(v.as_str()),
+                                Some(v),
                                 init_expr,
                                 &static_env,
                                 &resolved_ir,
                             ) {
-                                resolved_ir.insert(v.clone(), ir);
+                                resolved_ir.insert(v.to_string(), ir);
                             }
                     }
                     if resolved_ir.len() == prev {
@@ -1908,13 +2109,15 @@ impl BundleAdapter for SchemaAdapter {
                     }
                 }
                 for (v, ir) in &resolved_ir {
-                    inspected_map.insert(
-                        v.clone(),
-                        InspectedSchema {
-                            vendor: "zod".to_string(),
-                            ir: ir.clone(),
-                        },
-                    );
+                    if root_var_set.contains(v.as_str()) {
+                        inspected_map.insert(
+                            v.clone(),
+                            InspectedSchema {
+                                vendor: "zod".to_string(),
+                                ir: ir.clone(),
+                            },
+                        );
+                    }
                 }
 
                 // Extract inline / compile-arg expressions in-place during a single AST walk
@@ -1963,21 +2166,21 @@ impl BundleAdapter for SchemaAdapter {
 
             if !static_valibot_env.is_empty() {
                 let mut resolved_val_ir: FxHashMap<String, SchemaIr> = FxHashMap::default();
-                for _ in 0..8 {
+                for _ in 0..10 {
                     let prev = resolved_val_ir.len();
-                    for v in &root_vars {
+                    for &v in &decl_order {
                         if inspected_map.contains_key(v) || resolved_val_ir.contains_key(v) {
                             continue;
                         }
-                        if let Some(&init_expr) = decl_exprs.get(v.as_str())
+                        if let Some(&init_expr) = decl_exprs.get(v)
                             && let Some(ir) = static_valibot::try_extract_valibot_expr_for_binding(
-                                Some(v.as_str()),
+                                Some(v),
                                 init_expr,
                                 ctx.source,
                                 &static_valibot_env,
                                 &resolved_val_ir,
                             ) {
-                                resolved_val_ir.insert(v.clone(), ir);
+                                resolved_val_ir.insert(v.to_string(), ir);
                             }
                     }
                     if resolved_val_ir.len() == prev {
@@ -1985,13 +2188,15 @@ impl BundleAdapter for SchemaAdapter {
                     }
                 }
                 for (v, ir) in &resolved_val_ir {
-                    inspected_map.insert(
-                        v.clone(),
-                        InspectedSchema {
-                            vendor: "valibot".to_string(),
-                            ir: ir.clone(),
-                        },
-                    );
+                    if root_var_set.contains(v.as_str()) {
+                        inspected_map.insert(
+                            v.clone(),
+                            InspectedSchema {
+                                vendor: "valibot".to_string(),
+                                ir: ir.clone(),
+                            },
+                        );
+                    }
                 }
 
                 let mut span_to_tmp: FxHashMap<(usize, usize), String> = FxHashMap::default();
@@ -3244,7 +3449,9 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
                         }
                     }
                 }
-            } else if self.alloykit_compile_fns.contains(fn_name) && call.arguments.len() == 1 {
+            } else if self.alloykit_compile_fns.contains(fn_name)
+                && (1..=2).contains(&call.arguments.len())
+            {
                 if let Some(arg0) = call.arguments[0].as_expression() {
                     let mut rc = RefCollector {
                         refs: FxHashSet::default(),
@@ -3696,61 +3903,232 @@ fn collect_binding_names_borrowed<'a>(pat: &BindingPattern<'a>, out: &mut Vec<&'
     }
 }
 
+fn collect_binding_names_owned(pat: &BindingPattern<'_>, out: &mut Vec<String>) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => out.push(id.name.as_str().to_string()),
+        BindingPattern::ObjectPattern(obj) => {
+            for p in &obj.properties {
+                collect_binding_names_owned(&p.value, out);
+            }
+            if let Some(r) = &obj.rest {
+                collect_binding_names_owned(&r.argument, out);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for el in &arr.elements {
+                if let Some(bp) = el.as_binding_pattern() {
+                    collect_binding_names_owned(bp, out);
+                }
+            }
+            if let Some(r) = &arr.rest {
+                collect_binding_names_owned(&r.argument, out);
+            }
+        }
+        BindingPattern::AssignmentPattern(a) => collect_binding_names_owned(&a.left, out),
+    }
+}
+
+/// Extract root identifier targets actually mutated by a top-level expression statement
+/// (assignments `x = ...` / `x.p = ...`, `__export(x, ...)`, `Object.assign(x, ...)`,
+/// `Object.defineProperty(x, ...)`, or 0-arg `__esm` init calls `init_x()`).
+fn collect_expr_mutation_targets<'a>(expr: &'a Expression<'a>, out: &mut FxHashSet<&'a str>) {
+    fn root_ident_of_expr<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
+        let mut cur = unwrap_parens(e);
+        loop {
+            match cur {
+                Expression::Identifier(id) => return Some(id.name.as_str()),
+                Expression::StaticMemberExpression(m) => cur = unwrap_parens(&m.object),
+                Expression::ComputedMemberExpression(m) => cur = unwrap_parens(&m.object),
+                _ => return None,
+            }
+        }
+    }
+    match unwrap_parens(expr) {
+        Expression::SequenceExpression(seq) => {
+            for item in &seq.expressions {
+                collect_expr_mutation_targets(item, out);
+            }
+        }
+        Expression::AssignmentExpression(a) => {
+            match &a.left {
+                oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                    out.insert(id.name.as_str());
+                }
+                oxc_ast::ast::AssignmentTarget::StaticMemberExpression(m) => {
+                    if let Some(r) = root_ident_of_expr(&m.object) {
+                        out.insert(r);
+                    }
+                }
+                oxc_ast::ast::AssignmentTarget::ComputedMemberExpression(m) => {
+                    if let Some(r) = root_ident_of_expr(&m.object) {
+                        out.insert(r);
+                    }
+                }
+                _ => {}
+            }
+            collect_expr_mutation_targets(&a.right, out);
+        }
+        Expression::CallExpression(call) => {
+            if call.arguments.is_empty()
+                && let Expression::Identifier(id) = unwrap_parens(&call.callee)
+            {
+                out.insert(id.name.as_str());
+                return;
+            }
+            if let Some(first_arg) = call.arguments.first().and_then(|a| a.as_expression()) {
+                let mutates_arg0 = match unwrap_parens(&call.callee) {
+                    Expression::Identifier(_) => true,
+                    Expression::StaticMemberExpression(m) => {
+                        matches!(
+                            m.property.name.as_str(),
+                            "assign" | "defineProperty" | "defineProperties" | "setPrototypeOf"
+                        )
+                    }
+                    _ => false,
+                };
+                if mutates_arg0 && let Some(r) = root_ident_of_expr(first_arg) {
+                    out.insert(r);
+                }
+            }
+        }
+        Expression::LogicalExpression(l) => {
+            collect_expr_mutation_targets(&l.left, out);
+            collect_expr_mutation_targets(&l.right, out);
+        }
+        Expression::ConditionalExpression(c) => {
+            collect_expr_mutation_targets(&c.consequent, out);
+            collect_expr_mutation_targets(&c.alternate, out);
+        }
+        _ => {}
+    }
+}
+
+struct SliceUnit<'a> {
+    span_start: usize,
+    span_end: usize,
+    var_prefix: Option<&'static str>,
+    names: Vec<&'a str>,
+    refs: FxHashSet<&'a str>,
+    touches_external_import: bool,
+}
+
 struct SlicePlan {
     included: Vec<usize>,
     slice_bytes: usize,
     uses_external_import: bool,
 }
 
-/// Reusable pure-Rust transitive dependency index over a parsed bundle's top-level statements.
-/// Built once per module and queried per schema root or combined batch, with external-import
-/// taint tracking so roots depending on `cloudflare:*` / `node:*` imports are pre-filtered.
+/// Reusable pure-Rust transitive dependency index over a parsed bundle's top-level units.
+/// Splits multi-declarator `var a = ..., b = ...` statements into per-declarator units so
+/// unrelated sibling bindings touching `cloudflare:*` / `node:*` never taint Zod schema roots.
 struct BundleSliceIndex<'a> {
-    program: &'a Program<'a>,
     source: &'a str,
+    units: Vec<SliceUnit<'a>>,
     defs: FxHashMap<&'a str, usize>,
-    stmt_names: Vec<Vec<&'a str>>,
-    stmt_refs: Vec<FxHashSet<&'a str>>,
     mutators_by_name: FxHashMap<&'a str, Vec<usize>>,
     external_imports: FxHashSet<&'a str>,
 }
 
 impl<'a> BundleSliceIndex<'a> {
     fn build(program: &'a Program<'a>, source: &'a str) -> Self {
-        let stmt_count = program.body.len();
-        let mut defs: FxHashMap<&'a str, usize> = FxHashMap::default();
-        let mut stmt_names: Vec<Vec<&'a str>> = Vec::with_capacity(stmt_count);
-        let mut stmt_refs: Vec<FxHashSet<&'a str>> = Vec::with_capacity(stmt_count);
-        let mut mutators_by_name: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
         let mut external_imports: FxHashSet<&'a str> = FxHashSet::default();
+        for stmt in &program.body {
+            if let Statement::ImportDeclaration(imp) = stmt
+                && let Some(specs) = &imp.specifiers
+            {
+                for sp in specs {
+                    match sp {
+                        oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                            external_imports.insert(s.local.name.as_str());
+                        }
+                        oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                            external_imports.insert(d.local.name.as_str());
+                        }
+                        oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(n) => {
+                            external_imports.insert(n.local.name.as_str());
+                        }
+                    }
+                }
+            }
+        }
 
-        for (idx, stmt) in program.body.iter().enumerate() {
-            let mut names = Vec::new();
-            match stmt {
-                Statement::ImportDeclaration(imp) => {
-                    if let Some(specs) = &imp.specifiers {
-                        for sp in specs {
-                            match sp {
-                                oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(s) => {
-                                    external_imports.insert(s.local.name.as_str());
+        let mut units: Vec<SliceUnit<'a>> = Vec::with_capacity(program.body.len());
+        let mut defs: FxHashMap<&'a str, usize> = FxHashMap::default();
+        let mut mutators_by_name: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
+
+        for stmt in &program.body {
+            if matches!(stmt, Statement::ImportDeclaration(_)) {
+                continue;
+            }
+            if let Statement::VariableDeclaration(vd) = stmt
+                && vd.declarations.len() > 1
+            {
+                let prefix = match vd.kind {
+                    oxc_ast::ast::VariableDeclarationKind::Var => "var ",
+                    oxc_ast::ast::VariableDeclarationKind::Let => "let ",
+                    oxc_ast::ast::VariableDeclarationKind::Const => "const ",
+                    _ => "var ",
+                };
+                for d in &vd.declarations {
+                    let mut names = Vec::new();
+                    collect_binding_names_borrowed(&d.id, &mut names);
+                    let mut rc = BorrowedRefCollector {
+                        refs: FxHashSet::default(),
+                    };
+                    rc.visit_variable_declarator(d);
+                    let touches_external_import =
+                        rc.refs.iter().any(|r| external_imports.contains(r));
+                    let unit_idx = units.len();
+                    for &n in &names {
+                        defs.insert(n, unit_idx);
+                    }
+                    // If this declarator is an `__esm` thunk initializing an outer var, link it as a mutator!
+                    if let Some(init) = &d.init
+                        && let Expression::CallExpression(call) = unwrap_parens(init)
+                        && call.arguments.len() == 1
+                        && let Some(arg0) = call.arguments[0].as_expression().map(unwrap_parens)
+                    {
+                        let body_stmts = match arg0 {
+                            Expression::ArrowFunctionExpression(a) => match &a.body {
+                                oxc_ast::ast::ArrowFunctionBody::FunctionBody(fb) => {
+                                    Some(fb.statements.as_slice())
                                 }
-                                oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(
-                                    d,
-                                ) => {
-                                    external_imports.insert(d.local.name.as_str());
+                                _ => None,
+                            },
+                            Expression::FunctionExpression(f) => {
+                                f.body.as_ref().map(|fb| fb.statements.as_slice())
+                            }
+                            _ => None,
+                        };
+                        if let Some(stmts) = body_stmts {
+                            let mut targets = FxHashSet::default();
+                            for s in stmts {
+                                if let Statement::ExpressionStatement(es) = s {
+                                    collect_expr_mutation_targets(&es.expression, &mut targets);
                                 }
-                                oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(
-                                    n,
-                                ) => {
-                                    external_imports.insert(n.local.name.as_str());
+                            }
+                            for t in targets {
+                                if !names.contains(&t) {
+                                    mutators_by_name.entry(t).or_default().push(unit_idx);
                                 }
                             }
                         }
                     }
-                    stmt_names.push(names);
-                    stmt_refs.push(FxHashSet::default());
-                    continue;
+                    let sp = d.span();
+                    units.push(SliceUnit {
+                        span_start: sp.start as usize,
+                        span_end: sp.end as usize,
+                        var_prefix: Some(prefix),
+                        names,
+                        refs: rc.refs,
+                        touches_external_import,
+                    });
                 }
+                continue;
+            }
+
+            let mut names = Vec::new();
+            match stmt {
                 Statement::VariableDeclaration(vd) => {
                     for d in &vd.declarations {
                         collect_binding_names_borrowed(&d.id, &mut names);
@@ -3772,36 +4150,49 @@ impl<'a> BundleSliceIndex<'a> {
                 refs: FxHashSet::default(),
             };
             rc.visit_statement(stmt);
+            let touches_external_import = rc.refs.iter().any(|r| external_imports.contains(r));
+            let unit_idx = units.len();
 
             if let Statement::ExpressionStatement(es) = stmt
                 && !looks_like_route_reg(&es.expression)
             {
-                for &r in &rc.refs {
-                    mutators_by_name.entry(r).or_default().push(idx);
+                let mut targets = FxHashSet::default();
+                collect_expr_mutation_targets(&es.expression, &mut targets);
+                for t in targets {
+                    // Never pull in an external-import-tainted `globalThis` polyfill for Zod schemas!
+                    if t == "globalThis" && touches_external_import {
+                        continue;
+                    }
+                    mutators_by_name.entry(t).or_default().push(unit_idx);
                 }
             }
 
             for &n in &names {
-                defs.insert(n, idx);
+                defs.insert(n, unit_idx);
             }
-            stmt_names.push(names);
-            stmt_refs.push(rc.refs);
+            let sp = stmt.span();
+            units.push(SliceUnit {
+                span_start: sp.start as usize,
+                span_end: sp.end as usize,
+                var_prefix: None,
+                names,
+                refs: rc.refs,
+                touches_external_import,
+            });
         }
 
         Self {
-            program,
             source,
+            units,
             defs,
-            stmt_names,
-            stmt_refs,
             mutators_by_name,
             external_imports,
         }
     }
 
     fn plan_for_roots(&self, target_vars: &[String], extra_refs: &[String]) -> SlicePlan {
-        let stmt_count = self.program.body.len();
-        let mut included = vec![false; stmt_count];
+        let unit_count = self.units.len();
+        let mut included = vec![false; unit_count];
         let mut visited_names: FxHashSet<&'a str> = FxHashSet::default();
         let mut queue = Vec::new();
         let mut uses_external_import = extra_refs
@@ -3822,7 +4213,11 @@ impl<'a> BundleSliceIndex<'a> {
         }
 
         while let Some(cur_idx) = queue.pop() {
-            for &dn in &self.stmt_names[cur_idx] {
+            let unit = &self.units[cur_idx];
+            if unit.touches_external_import {
+                uses_external_import = true;
+            }
+            for &dn in &unit.names {
                 if let Some(muts) = self.mutators_by_name.get(dn) {
                     for &mi in muts {
                         if !included[mi] {
@@ -3832,18 +4227,17 @@ impl<'a> BundleSliceIndex<'a> {
                     }
                 }
             }
-            let refs = &self.stmt_refs[cur_idx];
-            if refs.contains("globalThis")
+            if unit.refs.contains("globalThis")
                 && let Some(gmuts) = self.mutators_by_name.get("globalThis")
             {
                 for &mi in gmuts {
-                    if !included[mi] {
+                    if !included[mi] && !self.units[mi].touches_external_import {
                         included[mi] = true;
                         queue.push(mi);
                     }
                 }
             }
-            for &r in refs {
+            for &r in &unit.refs {
                 if self.external_imports.contains(r) {
                     uses_external_import = true;
                 }
@@ -3861,8 +4255,9 @@ impl<'a> BundleSliceIndex<'a> {
         let mut slice_bytes = 0usize;
         for (idx, is_inc) in included.into_iter().enumerate() {
             if is_inc {
-                let s = self.program.body[idx].span();
-                slice_bytes += (s.end - s.start) as usize + 2;
+                let u = &self.units[idx];
+                let prefix_len = u.var_prefix.map_or(0, str::len);
+                slice_bytes += (u.span_end - u.span_start) + prefix_len + 2;
                 indices.push(idx);
             }
         }
@@ -3876,8 +4271,11 @@ impl<'a> BundleSliceIndex<'a> {
     fn render(&self, indices: &[usize]) -> String {
         let mut out = String::new();
         for &idx in indices {
-            let s = self.program.body[idx].span();
-            let text = self.source[s.start as usize..s.end as usize]
+            let u = &self.units[idx];
+            if let Some(prefix) = u.var_prefix {
+                out.push_str(prefix);
+            }
+            let text = self.source[u.span_start..u.span_end]
                 .trim_start_matches("export default ")
                 .trim_start_matches("export ");
             out.push_str(text);
@@ -5193,6 +5591,136 @@ export function runThrow(x) { return S_throw["~standard"].validate(x); }
             transformed.contains("const S_ext = makeExternalSchema();")
                 && transformed.contains("const S_throw = makeThrowingSchema();"),
             "S_ext and S_throw must stay untouched:\n{transformed}"
+        );
+    }
+
+    #[test]
+    fn static_zod_resolves_transitive_helpers_combinators_spread_and_compile_unwrap() {
+        let src = r#"
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { Buffer } from "node:buffer";
+globalThis.Buffer = Buffer;
+function compile(schema, opts) {
+  if (!schema || !schema._zod) throw new Error("compile() fallback requires a Zod, Valibot, ArkType, Yup, or Standard Schema v1 object");
+  return schema;
+}
+const MAX_NAME = 64;
+const TAG_PREFIX = "ak_";
+const z = {
+  _zod: true,
+  ZodObject: true,
+  string: () => ({}),
+  number: () => ({}),
+  boolean: () => ({}),
+  array: () => ({}),
+  object: () => ({}),
+  strictObject: () => ({}),
+  literal: () => ({}),
+  compile,
+};
+let EsmMeta;
+var init_meta = __esm(() => {
+  EsmMeta = z.object({ version: z.literal(["v1", "v2"]), createdAt: z.number().int() });
+});
+init_meta();
+const BaseId = z.string().min(1).max(MAX_NAME).startsWith(TAG_PREFIX);
+const CompiledId = compile(BaseId, { strict: true });
+const BaseEntity = z.object({ id: CompiledId, name: z.string(), secret: z.string() });
+const PublicEntity = BaseEntity.omit({ secret: true }).extend({
+  tags: z.array(z.string()).default([]),
+});
+const PatchEntity = PublicEntity.partial().extend({ ...EsmMeta.shape });
+export const CompiledPatch = compile(PatchEntity, { strict: true });
+export class MyWorker extends WorkerEntrypoint {}
+"#;
+        let res = run_adapter(src);
+        assert!(
+            res.compiled_sites >= 1,
+            "CompiledPatch (composed via transitive helpers, __esm, .omit/.extend/.partial/spread, and compile unwrap) must compile statically without QuickJS; diags={:?}",
+            res.diagnostics
+        );
+        assert!(
+            res.diagnostics
+                .iter()
+                .all(|d| d.code != "schema.quickjs.skipped_unevaluable"),
+            "must NOT fall back to QuickJS or report external-import skip; diags={:?}",
+            res.diagnostics
+        );
+        let transformed = alloyc_mir::apply_text_edits(src, &res.edits);
+        assert!(
+            !transformed.contains("compile(PatchEntity"),
+            "CompiledPatch should be replaced by AOT parser:\n{transformed}"
+        );
+    }
+
+    #[test]
+    fn bundle_slice_index_splits_multi_var_and_isolates_globalthis_external_imports() {
+        let src = r#"
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { Buffer } from "node:buffer";
+globalThis.Buffer = Buffer;
+function _standardSchema(s) {
+  if (globalThis.__ak_noop) {}
+  s["~standard"] = { version: 1, vendor: "valibot", validate: (v) => s["~run"]({ value: v }, {}) };
+  return s;
+}
+function string() {
+  return _standardSchema({ kind: "schema", type: "string", async: false, "~run"(d) { return d; } });
+}
+function object(entries) {
+  return _standardSchema({ kind: "schema", type: "object", async: false, entries, "~run"(d) { return d; } });
+}
+function makeCustomSchema() { return object({ id: string() }); }
+var WorkerCls = class extends WorkerEntrypoint {}, CustomSchema = makeCustomSchema();
+export function check(x) { return CustomSchema["~standard"].validate(x); }
+"#;
+        let res = run_adapter(src);
+        assert!(
+            res.compiled_sites >= 1,
+            "CustomSchema inside merged multi-var with WorkerEntrypoint + globalThis.Buffer polyfill must slice cleanly and compile; diags={:?}",
+            res.diagnostics
+        );
+        assert!(
+            res.diagnostics
+                .iter()
+                .all(|d| d.code != "schema.quickjs.skipped_unevaluable"),
+            "merged multi-var + globalThis polyfill must NOT taint CustomSchema; diags={:?}",
+            res.diagnostics
+        );
+    }
+
+    #[test]
+    fn minified_valibot_structural_fingerprinting_and_multi_var_detection() {
+        // Simulates real esbuild `--minify` output on Valibot 1.6 + Hono validator with 1-2 char names & zero sourcemaps!
+        let src = r#"
+function Xt(e){return e["~standard"]={version:1,vendor:"valibot",validate:t=>e["~run"]({value:t},{})},e}
+function Ft(e){return Xt({kind:"schema",type:"string",reference:Ft,expects:"string",async:!1,message:e,"~run"(t){return typeof t.value=="string"?t.typed=!0:t.issues=[{message:"str"}],t}})}
+function Mt(e){return{kind:"validation",type:"min_length",reference:Mt,async:!1,requirement:e,"~run"(t){return t.typed&&t.value.length<this.requirement&&(t.issues=[{message:"min"}]),t}}}
+function Ot(e){return Xt({kind:"schema",type:"strict_object",reference:Ot,expects:"Object",async:!1,entries:e,"~run"(t){return t}})}
+function Pt(...e){return Xt({...e[0],pipe:e,"~run"(t,n){for(let r of e)t=r["~run"](t,n);return t}})}
+var unused=1,sp=(e,t)=>{let r=e["~run"]({value:t},{});return{typed:r.typed,success:!r.issues,output:r.value,issues:r.issues}},hv=(e,t)=>async(n,r)=>{let i=await t(n.req,n);if(i instanceof Response)return i;n.req.addValidatedData(e,i);await r()},vv=(e,t)=>hv(e,(n,r)=>sp(t,n)),S=Ot({name:Pt(Ft(),Mt(3))});
+export const mw=vv("json",S);
+export function check(x){return sp(S,x);}
+"#;
+        let res = run_adapter(src);
+        assert!(
+            res.compiled_sites >= 1,
+            "minified Valibot 1.6 (mangled names + multi-var sp/hv/vv/S) must compile statically; diags={:?}",
+            res.diagnostics
+        );
+        assert!(
+            res.diagnostics
+                .iter()
+                .all(|d| d.kind != DiagnosticKind::Fallback),
+            "expected zero fallbacks on minified Valibot bundle; diags={:?}",
+            res.diagnostics
+        );
+        let transformed = alloyc_mir::apply_text_edits(src, &res.edits);
+        assert!(
+            transformed.contains("__ak_z")
+                && !transformed.contains("sp(S,x)")
+                && transformed.contains("S.safeParse(x)"),
+            "expected AOT Valibot parser and rewritten sp(S,x):\n{transformed}"
         );
     }
 }
