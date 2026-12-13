@@ -1599,6 +1599,7 @@ impl BundleAdapter for SchemaAdapter {
             || ctx.source.contains(".parseAsync(")
             || ctx.source.contains(".compile(")
             || ctx.source.contains("compile() fallback requires a Zod")
+            || ctx.source.contains("fallbackRun")
             || ctx.source.contains("toJSONSchema")
             || ctx.source.contains("jsonSchema")
             || ctx.source.contains("compileJson")
@@ -1644,6 +1645,8 @@ impl BundleAdapter for SchemaAdapter {
         let has_create_json_parser = ctx.source.contains("createJsonParser(");
         let has_json_stringify = ctx.source.contains("JSON.stringify(");
         let has_new_function = ctx.source.contains("new Function");
+        let has_zod_compile_wrapper =
+            ctx.source.contains("__originalRun") && ctx.source.contains("fallbackRun");
         let has_compile_or_json_schema =
             ctx.source.contains("compile") || ctx.source.contains("toJSONSchema");
 
@@ -1737,7 +1740,11 @@ impl BundleAdapter for SchemaAdapter {
                     hono_wrapper_fns.extend(names.iter().cloned());
                 }
                 if p == "zod" {
-                    if has_new_function && s_text.contains("new Function") {
+                    if (has_new_function && s_text.contains("new Function"))
+                        || (has_zod_compile_wrapper
+                            && s_text.contains("__originalRun")
+                            && s_text.contains("fallbackRun"))
+                    {
                         zod_compile_fns.extend(names.iter().cloned());
                     }
                     if s_text.contains("compile")
@@ -1750,11 +1757,14 @@ impl BundleAdapter for SchemaAdapter {
                 }
             } else {
                 // Without provenance: exact Zod compile/namespace markers (R10-10a: never arbitrary userObj.compile!)
-                if has_new_function
+                if (has_new_function
                     && s_text.contains("new Function")
                     && (s_text.contains("_zod")
                         || s_text.contains("ZodError")
-                        || s_text.contains("safeParse"))
+                        || s_text.contains("safeParse")))
+                    || (has_zod_compile_wrapper
+                        && s_text.contains("__originalRun")
+                        && s_text.contains("fallbackRun"))
                 {
                     zod_compile_fns.extend(names.iter().cloned());
                 }
@@ -1790,6 +1800,72 @@ impl BundleAdapter for SchemaAdapter {
                     s_span.start as usize,
                     s_text,
                 );
+            }
+        }
+
+        // Propagate 1-hop Zod compile wrappers (Zod v4.5+ `compile(schema, opts)` delegates
+        // to internal `compileFn(schema)` containing `new Function`) and top-level aliases (`var c = compile;`).
+        if !zod_compile_fns.is_empty() {
+            let base_compile_fns = zod_compile_fns.clone();
+            for stmt in &ctx.program.body {
+                match stmt {
+                    Statement::FunctionDeclaration(_) => {
+                        let sp = stmt.span();
+                        let txt = &ctx.source[sp.start as usize..sp.end as usize];
+                        if txt.contains("_zod.run") || txt.contains("fallbackRun") {
+                            let mut finder = ContainsAnyIdent {
+                                targets: &base_compile_fns,
+                                found: false,
+                            };
+                            finder.visit_statement(stmt);
+                            if finder.found {
+                                collect_top_level_decl_names(stmt, &mut zod_compile_fns);
+                            }
+                        }
+                    }
+                    Statement::VariableDeclaration(vd) => {
+                        for d in &vd.declarations {
+                            let Some(init) = &d.init else { continue };
+                            if !is_fn_init_expr(init) {
+                                continue;
+                            }
+                            let sp = d.span();
+                            let txt = &ctx.source[sp.start as usize..sp.end as usize];
+                            if txt.contains("_zod.run") || txt.contains("fallbackRun") {
+                                let mut finder = ContainsAnyIdent {
+                                    targets: &base_compile_fns,
+                                    found: false,
+                                };
+                                finder.visit_expression(init);
+                                if finder.found {
+                                    let mut names = Vec::new();
+                                    collect_binding_names_owned(&d.id, &mut names);
+                                    zod_compile_fns.extend(names);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for _ in 0..3 {
+                let prev = zod_compile_fns.len();
+                for stmt in &ctx.program.body {
+                    if let Statement::VariableDeclaration(vd) = stmt {
+                        for d in &vd.declarations {
+                            if let (BindingPattern::BindingIdentifier(lhs), Some(init)) =
+                                (&d.id, &d.init)
+                                && let Expression::Identifier(rhs) = unwrap_parens(init)
+                                && zod_compile_fns.contains(rhs.name.as_str())
+                            {
+                                zod_compile_fns.insert(lhs.name.as_str().to_string());
+                            }
+                        }
+                    }
+                }
+                if zod_compile_fns.len() == prev {
+                    break;
+                }
             }
         }
 
@@ -5721,6 +5797,67 @@ export function check(x){return sp(S,x);}
                 && !transformed.contains("sp(S,x)")
                 && transformed.contains("S.safeParse(x)"),
             "expected AOT Valibot parser and rewritten sp(S,x):\n{transformed}"
+        );
+    }
+
+    #[test]
+    fn zod_454_compile_wrapper_delegating_to_compile_fn() {
+        // Exact upstream Zod v4.5.4 Rolldown-bundled shape where `new Function` lives inside
+        // internal `compileFn(schema)` while public `compile(schema, options)` delegates to it.
+        let src = r#"
+import { WorkerEntrypoint } from "cloudflare:workers";
+function $constructor(tag, init) {
+  function Cls(def) { this._zod = { def }; init(this, def); }
+  return Cls;
+}
+const ZodString = $constructor("ZodString", (inst, def) => {});
+const ZodObject = $constructor("ZodObject", (inst, def) => {});
+function _string(Cls, p) { return new Cls({ type: "string", ...p }); }
+function z_string(p) { return _string(ZodString, p); }
+function z_object(shape) { return new ZodObject({ type: "object", shape: shape ?? {} }); }
+function compileFn(schema) {
+  const src = "return (v) => v;";
+  return new Function("_zod", src)(schema._zod);
+}
+function compile(schema, options) {
+  try {
+    const parser = compileFn(schema);
+    const clone$1 = { ...schema, _zod: { ...schema._zod, bag: {} } };
+    const liveRun = schema._zod.run;
+    const originalRun = liveRun.__originalRun ?? liveRun;
+    const wrapped = (payload, ctx) => parser(payload, ctx);
+    wrapped.__originalRun = originalRun;
+    clone$1._zod.bag.fallbackRun = originalRun;
+    clone$1._zod.run = wrapped;
+    return clone$1;
+  } catch (err) {
+    if (options?.strict) throw err;
+    return schema;
+  }
+}
+const BaseId = z_string().min(1).max(64);
+const CompiledId = compile(BaseId, { strict: true });
+const ItemSchema = z_object({ id: CompiledId, name: z_string() });
+export const CompiledItem = compile(ItemSchema, { strict: true });
+export class Worker extends WorkerEntrypoint {}
+"#;
+        let res = run_adapter(src);
+        assert!(
+            res.compiled_sites >= 2,
+            "both CompiledId and CompiledItem using Zod v4.5.4 compile() wrapper must compile statically; diags={:?}",
+            res.diagnostics
+        );
+        assert!(
+            res.diagnostics
+                .iter()
+                .all(|d| d.code != "schema.quickjs.skipped_unevaluable"),
+            "must NOT fall back to QuickJS when Zod v4.5.4 compile() is detected; diags={:?}",
+            res.diagnostics
+        );
+        let transformed = alloyc_mir::apply_text_edits(src, &res.edits);
+        assert!(
+            !transformed.contains("compile(BaseId") && !transformed.contains("compile(ItemSchema"),
+            "both compile(...) sites should be replaced by AOT parsers:\n{transformed}"
         );
     }
 }
