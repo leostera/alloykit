@@ -11,6 +11,7 @@ Framework-agnostic **Mid-level Intermediate Representation (MIR)** primitives sh
 - `js_emit`: Shared JS/HTML emission helpers (`is_valid_js_ident`, `emit_js_string`, `emit_prop_key`, `escape_html_with_apos`, `is_html_void_element`, `is_html_raw_text_element`) and deduped module-level `HoistPool`.
 - `purity`: Shared closed-pure-function verifier (`verify_closed_pure_fn`, `is_closed_pure_fn_expr`, `is_pure_constant_literal`, `PURE_GLOBALS`).
 - `escape`: Shared lexical escape & access analyzer (`analyze_binding_in_stmts`) for SROA, function-level hoisting, and adapter analyses.
+- `free_vars`: Higher-order closure free-variable write & hoisted-declaration analysis (`analyze_higher_order_vars`, `collect_written_vars_in_expr`, `collect_written_vars_in_stmt`, `collect_written_vars_in_target`, `has_hoisted_decl_in_stmt`) for flow-sensitive mutable-`let` SCCP.
 
 ## Boundaries (Enforced by `semguard`)
 - 100% framework-agnostic (zero Hono/Zod/Valibot/tRPC/XState awareness).

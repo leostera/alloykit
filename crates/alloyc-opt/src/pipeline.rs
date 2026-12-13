@@ -1,14 +1,17 @@
 use crate::buffer_reclaim::run_buffer_reclaim_pass;
 use crate::const_fold::run_const_fold_pass;
-use crate::deforest::run_deforest_pass;
+use crate::deforest::run_deforest_pass_for_target;
 use crate::dispatch::run_dispatch_pass;
+use crate::egraph::run_egraph_pass;
 use crate::erase::{compute_dead_library_erase_with_chain, ErasureMarkers};
 use crate::error::CompileError;
 use crate::esm_sweep::{compute_dead_export_edits, compute_dead_import_edits};
+use crate::fn_merge::run_fn_merge_pass;
 use crate::fuel_eval::run_fuel_eval_pass;
 use crate::inline::run_inline_pass_for_target;
 use crate::licm::run_licm_pass_for_target;
 use crate::minify::{minify_js_with_parsed_chain, minify_program_with_chain, MinifyOptions};
+use crate::sccp::run_sccp_pass;
 use crate::sourcemap::{ChainedSourceContext, EditOffsetChain};
 use crate::sroa::run_sroa_pass;
 use crate::trmc::run_trmc_pass;
@@ -267,7 +270,7 @@ fn finish_from_parsed<'a>(
         }
     }
     if first_dirty.is_none() {
-        let df0 = run_deforest_pass(&program, code);
+        let df0 = run_deforest_pass_for_target(&program, code, &options.target);
         if !df0.edits.is_empty() {
             const_fold_sites += df0.compiled_sites;
             chain.record_pass(code, &df0.edits);
@@ -322,6 +325,30 @@ fn finish_from_parsed<'a>(
             first_dirty = Some((11, apply_text_edits(code, &br0.edits)));
         }
     }
+    if first_dirty.is_none() {
+        let sc0 = run_sccp_pass(&program, code);
+        if !sc0.edits.is_empty() {
+            const_fold_sites += sc0.compiled_sites;
+            chain.record_pass(code, &sc0.edits);
+            first_dirty = Some((12, apply_text_edits(code, &sc0.edits)));
+        }
+    }
+    if first_dirty.is_none() {
+        let eg0 = run_egraph_pass(&program, code);
+        if !eg0.edits.is_empty() {
+            const_fold_sites += eg0.rewritten_sites;
+            chain.record_pass(code, &eg0.edits);
+            first_dirty = Some((13, apply_text_edits(code, &eg0.edits)));
+        }
+    }
+    if first_dirty.is_none() {
+        let fm0 = run_fn_merge_pass(&program, code);
+        if !fm0.edits.is_empty() {
+            const_fold_sites += fm0.merged_functions;
+            chain.record_pass(code, &fm0.edits);
+            first_dirty = Some((14, apply_text_edits(code, &fm0.edits)));
+        }
+    }
 
     let Some((mut stage, mut cur_code)) = first_dirty else {
         // ZERO optimizer edits — reuse `(allocator, program)` directly into minify!
@@ -358,26 +385,29 @@ fn finish_from_parsed<'a>(
         });
     };
 
-    // Remaining stages (`1..11`), reusing a single parsed AST across every consecutive
+    // Remaining stages (`1..14`), reusing a single parsed AST across every consecutive
     // no-op stage and handing the last parsed AST straight into `minify_program_with_chain`!
     // Stages:
     //   1: const_fold (after fuel_eval pass 0)
     //   2: fuel_eval (fixpoint pass 2)
     //   3: const_fold (fixpoint pass 2)
-    //   4: deforest
+    //   4: deforest (array pipelines + mapMulti flatMap + .join() + Object.entries + Math.max/min)
     //   5: inline
     //   6: sroa (scalar replacement of non-escaping local objects & tuples)
     //   7: trmc
     //   8: licm (stateless TextEncoder/RegExp/Intl/Set/Map & Web/JSG hoisting)
     //   9: dispatch (target-profile-tuned string switch lookup tables)
     //  10: buffer_reclaim
-    //  11: done -> minify
-    while stage < 11 {
+    //  11: sccp (JSIR-style flow-sensitive Region-SSA + higher-order free-var SCCP)
+    //  12: egraph (EqSat-AI abstract e-graph + Eclear local-dead pruning)
+    //  13: fn_merge (generalized alpha-normalized + constant-parameterized function merging)
+    //  14: done -> minify
+    while stage < 14 {
         let iter_alloc = Allocator::default();
         let parsed = Parser::new(&iter_alloc, &cur_code, SourceType::mjs()).parse();
         let mut next_code: Option<String> = None;
 
-        while stage < 11 {
+        while stage < 14 {
             let edits = match stage {
                 1 => {
                     let cf = run_const_fold_pass(&parsed.program, &cur_code);
@@ -398,7 +428,7 @@ fn finish_from_parsed<'a>(
                     cf.edits
                 }
                 4 => {
-                    let df = run_deforest_pass(&parsed.program, &cur_code);
+                    let df = run_deforest_pass_for_target(&parsed.program, &cur_code, &options.target);
                     const_fold_sites += df.compiled_sites;
                     stage = 5;
                     df.edits
@@ -439,8 +469,26 @@ fn finish_from_parsed<'a>(
                     stage = 11;
                     br.edits
                 }
+                11 => {
+                    let sc = run_sccp_pass(&parsed.program, &cur_code);
+                    const_fold_sites += sc.compiled_sites;
+                    stage = 12;
+                    sc.edits
+                }
+                12 => {
+                    let eg = run_egraph_pass(&parsed.program, &cur_code);
+                    const_fold_sites += eg.rewritten_sites;
+                    stage = 13;
+                    eg.edits
+                }
+                13 => {
+                    let fm = run_fn_merge_pass(&parsed.program, &cur_code);
+                    const_fold_sites += fm.merged_functions;
+                    stage = 14;
+                    fm.edits
+                }
                 _ => {
-                    stage = 11;
+                    stage = 14;
                     Vec::new()
                 }
             };

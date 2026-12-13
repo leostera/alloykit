@@ -2,6 +2,7 @@ pub mod ast_util;
 pub mod const_lattice;
 pub mod edits;
 pub mod escape;
+pub mod free_vars;
 pub mod graph;
 pub mod js_emit;
 pub mod purity;
@@ -17,6 +18,10 @@ pub use edits::{apply_text_edits, overlaps_any_span, pick_safe_prefix, ByteSpan,
 pub use escape::{
     analyze_binding_in_stmts, AccessKey, EscapeOptions, EscapeReport, MemberAccess,
     MethodCallAccess,
+};
+pub use free_vars::{
+    analyze_higher_order_vars, collect_written_vars_in_expr, collect_written_vars_in_stmt,
+    collect_written_vars_in_target, has_hoisted_decl_in_stmt, HigherOrderVarSummary,
 };
 pub use graph::{ReachabilityGraph, StmtNode};
 pub use js_emit::{

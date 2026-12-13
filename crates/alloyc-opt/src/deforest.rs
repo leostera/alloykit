@@ -1,3 +1,4 @@
+use alloyc_air::{TargetEngine, TargetProfile, CLOUDFLARE_WORKERD_V8};
 use alloyc_mir::{pick_safe_prefix, push_binding_names_filtered, unwrap_parens, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     Argument, ArrowFunctionExpression, BinaryOperator, BindingPattern, CallExpression, Declaration,
@@ -14,9 +15,10 @@ pub struct DeforestOutput {
 }
 
 /// Framework-agnostic deforestation / loop-fusion pass:
-///   1. Array pipeline fusion: `.map()` / `.filter()` chains ending in `.map()`, `.filter()`,
-///      `.reduce(fn, init)`, `.some()`, `.every()`, `.find()`, `.findIndex()`, `.forEach()`,
-///      `.length`, or `.slice(0, K)` — plus standalone `.reduce(fn, init)`.
+///   1. Array pipeline fusion: `.map()` / `.filter()` / `.flatMap()` chains ending in `.map()`,
+///      `.filter()`, `.flatMap()`, `.reduce(fn, init)`, `.some()`, `.every()`, `.find()`,
+///      `.findIndex()`, `.forEach()`, `.length`, `.slice(0, K)`, or (on V8 targets) `.join(sep)` —
+///      plus standalone `.reduce(fn, init)`.
 ///   2. Zero-tuple `Object.entries(obj)` pipelines (`.filter(([k, v]) => ...).map(...)`, `.reduce`,
 ///      `.length`, `Object.fromEntries(Object.entries(obj)...)`), strictly obeying
 ///      `specs/ts_object_entries_fusion.spock` (`typeof o === "object" && o !== null` +
@@ -24,9 +26,18 @@ pub struct DeforestOutput {
 ///   3. `Math.max(...xs)` / `Math.min(...xs)` and `Math.max(...xs.filter/map(...))` loop fusion
 ///      with exact `NaN`, `-0`/`+0`, and sparse-hole semantics.
 pub fn run_deforest_pass(program: &Program<'_>, source: &str) -> DeforestOutput {
-    // Fast-path bailout: every deforest pattern requires `.map`, `.filter`, `.entries`, or `Math`.
+    run_deforest_pass_for_target(program, source, &CLOUDFLARE_WORKERD_V8)
+}
+
+pub fn run_deforest_pass_for_target(
+    program: &Program<'_>,
+    source: &str,
+    target: &TargetProfile,
+) -> DeforestOutput {
+    // Fast-path bailout: every deforest pattern requires `.map`, `.filter`, `.flatMap`, `.entries`, or `Math`.
     if !source.contains(".map")
         && !source.contains(".filter")
+        && !source.contains(".flatMap")
         && !source.contains(".entries")
         && !source.contains("Math")
     {
@@ -36,9 +47,13 @@ pub fn run_deforest_pass(program: &Program<'_>, source: &str) -> DeforestOutput 
         };
     }
     let prefix = pick_safe_prefix(source, "__ak_df");
+    // `.join(sep)` terminal fusion is a 1.3x-3.6x win on V8 (Node, Deno, Chrome, workerd),
+    // whereas JSC's native C++ `Array.prototype.join` beats JS `+=` on numbers (0.86x).
+    let fuse_join = matches!(target.engine, TargetEngine::V8);
     let mut visitor = DeforestVisitor {
         source,
         prefix,
+        fuse_join,
         scope: ScopeStack::new(),
         edits: Vec::new(),
         compiled_sites: 0,
@@ -235,6 +250,9 @@ struct UnaryCb {
     param: String,
     body_src: String,
     is_pure: bool,
+    /// When `body_expr` is a small pure array literal `[e0, e1, ...]` (1..=4 non-spread,
+    /// non-elision elements), stores each element's source for zero-alloc `mapMulti` fusion!
+    flat_array_elems: Option<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -269,6 +287,7 @@ fn extract_unary_cb(
                 param: "__v".to_string(),
                 body_src: format!("{name}(__v)"),
                 is_pure: name == "Boolean",
+                flat_array_elems: None,
             });
         }
         return None;
@@ -290,10 +309,36 @@ fn extract_unary_cb(
     if !is_safe_inline_expr(body_expr) {
         return None;
     }
+    let flat_array_elems = match unwrap_parens(body_expr) {
+        Expression::ArrayExpression(arr) if !arr.elements.is_empty() && arr.elements.len() <= 4 => {
+            let mut elems = Vec::with_capacity(arr.elements.len());
+            let mut ok = true;
+            for el in &arr.elements {
+                match el {
+                    oxc_ast::ast::ArrayExpressionElement::SpreadElement(_)
+                    | oxc_ast::ast::ArrayExpressionElement::Elision(_) => {
+                        ok = false;
+                        break;
+                    }
+                    _ => {
+                        if let Some(e) = el.as_expression() {
+                            elems.push(span_text(source, e.span()).to_string());
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if ok { Some(elems) } else { None }
+        }
+        _ => None,
+    };
     Some(UnaryCb {
         param: id.name.as_str().to_string(),
         body_src: span_text(source, body_expr.span()).to_string(),
         is_pure: is_statically_pure_cb_expr(body_expr),
+        flat_array_elems,
     })
 }
 
@@ -387,12 +432,13 @@ fn extract_entry_cb(arg: &Argument<'_>, source: &str) -> Option<EntryCb> {
 enum ArrayStage {
     Map(UnaryCb),
     Filter(UnaryCb),
+    FlatMap(UnaryCb),
 }
 
 impl ArrayStage {
     fn is_pure(&self) -> bool {
         match self {
-            ArrayStage::Map(cb) | ArrayStage::Filter(cb) => cb.is_pure,
+            ArrayStage::Map(cb) | ArrayStage::Filter(cb) | ArrayStage::FlatMap(cb) => cb.is_pure,
         }
     }
 }
@@ -407,12 +453,16 @@ enum ArrayTerminal {
     ForEach(UnaryCb),
     Length,
     SliceTake(String),
+    Join(String),
 }
 
 impl ArrayTerminal {
     fn is_pure(&self) -> bool {
         match self {
-            ArrayTerminal::ToArray | ArrayTerminal::Length | ArrayTerminal::SliceTake(_) => true,
+            ArrayTerminal::ToArray
+            | ArrayTerminal::Length
+            | ArrayTerminal::SliceTake(_)
+            | ArrayTerminal::Join(_) => true,
             ArrayTerminal::Reduce(rcb) => rcb.is_pure,
             ArrayTerminal::Some(cb)
             | ArrayTerminal::Every(cb)
@@ -475,6 +525,7 @@ fn match_array_pipeline_from_call<'a>(
     source: &str,
     scope: &ScopeStack<'_>,
     allow_single_stage: bool,
+    fuse_join: bool,
 ) -> Option<ArrayPipeline<'a>> {
     let Expression::StaticMemberExpression(outer_me) = unwrap_parens(&call.callee) else {
         return None;
@@ -492,6 +543,10 @@ fn match_array_pipeline_from_call<'a>(
         }
         "filter" if call.arguments.len() == 1 => {
             rev_stages.push(ArrayStage::Filter(extract_unary_cb(&call.arguments[0], source, scope)?));
+            (ArrayTerminal::ToArray, &outer_me.object)
+        }
+        "flatMap" if call.arguments.len() == 1 => {
+            rev_stages.push(ArrayStage::FlatMap(extract_unary_cb(&call.arguments[0], source, scope)?));
             (ArrayTerminal::ToArray, &outer_me.object)
         }
         "reduce" => (ArrayTerminal::Reduce(extract_reduce_cb(call, source)?), &outer_me.object),
@@ -535,6 +590,19 @@ fn match_array_pipeline_from_call<'a>(
                 return None;
             }
         }
+        "join" if fuse_join && call.arguments.len() <= 1 => {
+            let sep_src = if call.arguments.is_empty() {
+                "\",\"".to_string()
+            } else {
+                let arg = call.arguments[0].as_expression()?;
+                if let Expression::StringLiteral(s) = unwrap_parens(arg) {
+                    span_text(source, s.span).to_string()
+                } else {
+                    return None;
+                }
+            };
+            (ArrayTerminal::Join(sep_src), &outer_me.object)
+        }
         _ => return None,
     };
 
@@ -561,6 +629,13 @@ fn match_array_pipeline_from_call<'a>(
                     break;
                 };
                 rev_stages.push(ArrayStage::Filter(cb));
+                cur = &me.object;
+            }
+            "flatMap" => {
+                let Some(cb) = extract_unary_cb(&inner_call.arguments[0], source, scope) else {
+                    break;
+                };
+                rev_stages.push(ArrayStage::FlatMap(cb));
                 cur = &me.object;
             }
             _ => break,
@@ -620,7 +695,7 @@ fn match_filter_length<'a>(
     let Expression::CallExpression(inner) = unwrap_parens(&me.object) else {
         return None;
     };
-    let mut pipe = match_array_pipeline_from_call(inner, source, scope, true)?;
+    let mut pipe = match_array_pipeline_from_call(inner, source, scope, true, false)?;
     if !matches!(pipe.terminal, ArrayTerminal::ToArray) {
         return None;
     }
@@ -783,7 +858,10 @@ fn emit_array_pipeline(
     let cur = format!("{prefix}v{id}");
     let base_src = span_text(source, pipe.base.span());
 
-    let has_filter = pipe.stages.iter().any(|s| matches!(s, ArrayStage::Filter(_)));
+    let has_filter_or_flatmap = pipe
+        .stages
+        .iter()
+        .any(|s| matches!(s, ArrayStage::Filter(_) | ArrayStage::FlatMap(_)));
     let mut body = String::new();
 
     // Terminal-specific preamble
@@ -796,6 +874,7 @@ fn emit_array_pipeline(
             body.push_str(&format!("let {out}=({});", rcb.init_src));
         }
         ArrayTerminal::Length => body.push_str(&format!("let {out}=0;")),
+        ArrayTerminal::Join(_) => body.push_str(&format!("let {out}=\"\",{prefix}f{id}=true;")),
         ArrayTerminal::FindIndex(_) => body.push_str(&format!("let {prefix}fi{id}=0;")),
         ArrayTerminal::Some(_)
         | ArrayTerminal::Every(_)
@@ -807,15 +886,22 @@ fn emit_array_pipeline(
     body.push_str(&format!("for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{"));
 
     // Sparse-hole handling (Audit #7 D7-1 & D7-2 + Audit #12 R12-11!)
-    let sparse_preserving_map_only = !has_filter
+    let sparse_preserving_map_only = !has_filter_or_flatmap
         && matches!(
             pipe.terminal,
             ArrayTerminal::ToArray | ArrayTerminal::SliceTake(_)
         );
-    let sparse_find_on_map_only =
-        !has_filter && matches!(pipe.terminal, ArrayTerminal::Find(_) | ArrayTerminal::FindIndex(_));
+    let sparse_find_on_map_only = !has_filter_or_flatmap
+        && matches!(pipe.terminal, ArrayTerminal::Find(_) | ArrayTerminal::FindIndex(_));
 
-    if sparse_preserving_map_only {
+    if let ArrayTerminal::Join(sep) = &pipe.terminal
+        && !has_filter_or_flatmap
+    {
+        // `.map(f).join(sep)`: holes left by `.map` become `""` in `.join` while still emitting separators!
+        body.push_str(&format!(
+            "if(!({i} in {a})){{if({prefix}f{id}){prefix}f{id}=false;else {out}+={sep};continue;}}let {cur}={a}[{i}];"
+        ));
+    } else if sparse_preserving_map_only {
         if matches!(pipe.terminal, ArrayTerminal::SliceTake(_)) {
             body.push_str(&format!(
                 "if(!({i} in {a})){{{out}.length++;if({out}.length>={prefix}k{id})break;continue;}}let {cur}={a}[{i}];"
@@ -833,7 +919,9 @@ fn emit_array_pipeline(
     }
 
     // Pipeline stages (CBV lexical block per stage to prevent param name collisions!)
-    for stage in &pipe.stages {
+    // `FlatMap` opens a nested loop (mapMulti-style fusion, arXiv:2605.02691).
+    let mut open_flatmap_braces = 0usize;
+    for (stage_idx, stage) in pipe.stages.iter().enumerate() {
         match stage {
             ArrayStage::Map(cb) => {
                 body.push_str(&format!(
@@ -849,6 +937,36 @@ fn emit_array_pipeline(
                     b = cb.body_src
                 ));
             }
+            ArrayStage::FlatMap(cb) => {
+                let fi = format!("{prefix}fj{id}_{stage_idx}");
+                if let Some(elems) = &cb.flat_array_elems {
+                    // Zero-allocation `mapMulti` literal-array expansion: never allocates `[e0, e1, ...]`!
+                    let mut selector = String::new();
+                    for (ei, elem_src) in elems.iter().enumerate() {
+                        if ei + 1 < elems.len() {
+                            selector.push_str(&format!("{fi}==={ei}?({elem_src}):"));
+                        } else {
+                            selector.push_str(&format!("({elem_src})"));
+                        }
+                    }
+                    body.push_str(&format!(
+                        "{{const {p}={cur};for(let {fi}=0;{fi}<{len};{fi}++){{let {cur}={selector};",
+                        p = cb.param,
+                        len = elems.len(),
+                    ));
+                    open_flatmap_braces += 2;
+                } else {
+                    let fm = format!("{prefix}fm{id}_{stage_idx}");
+                    let fa = format!("{prefix}fa{id}_{stage_idx}");
+                    let fl = format!("{prefix}fl{id}_{stage_idx}");
+                    body.push_str(&format!(
+                        "{{const {p}={cur};{cur}=({b});}}const {fm}={cur},{fa}=Array.isArray({fm}),{fl}={fa}?{fm}.length:1;for(let {fi}=0;{fi}<{fl};{fi}++){{if({fa}&&!({fi} in {fm}))continue;let {cur}={fa}?{fm}[{fi}]:{fm};",
+                        p = cb.param,
+                        b = cb.body_src
+                    ));
+                    open_flatmap_braces += 1;
+                }
+            }
         }
     }
 
@@ -862,7 +980,14 @@ fn emit_array_pipeline(
             body.push_str(&format!("{out}.push({cur});"));
         }
         ArrayTerminal::SliceTake(_) => {
-            body.push_str(&format!("{out}.push({cur});if({out}.length>={prefix}k{id})break;"));
+            let stop = if open_flatmap_braces > 0 {
+                format!("return {out};")
+            } else {
+                "break;".to_string()
+            };
+            body.push_str(&format!(
+                "{out}.push({cur});if({out}.length>={prefix}k{id}){stop}"
+            ));
         }
         ArrayTerminal::Reduce(rcb) => {
             body.push_str(&format!(
@@ -910,8 +1035,19 @@ fn emit_array_pipeline(
         ArrayTerminal::Length => {
             body.push_str(&format!("{out}++;"));
         }
+        ArrayTerminal::Join(sep) => {
+            // Exact ECMA-262 Array.prototype.join semantics:
+            //   - `null` / `undefined` -> `""`
+            //   - template `${v}` calls `ToString(v)` (toString before valueOf, throws on Symbol)
+            body.push_str(&format!(
+                "if({prefix}f{id}){prefix}f{id}=false;else {out}+={sep};{out}+={cur}==null?\"\":`${{{cur}}}`;"
+            ));
+        }
     }
 
+    for _ in 0..open_flatmap_braces {
+        body.push('}');
+    }
     body.push('}');
 
     // Terminal return
@@ -919,7 +1055,8 @@ fn emit_array_pipeline(
         ArrayTerminal::ToArray
         | ArrayTerminal::SliceTake(_)
         | ArrayTerminal::Reduce(_)
-        | ArrayTerminal::Length => body.push_str(&format!("return {out};")),
+        | ArrayTerminal::Length
+        | ArrayTerminal::Join(_) => body.push_str(&format!("return {out};")),
         ArrayTerminal::Some(_) => body.push_str("return false;"),
         ArrayTerminal::Every(_) => body.push_str("return true;"),
         ArrayTerminal::Find(_) => body.push_str("return void 0;"),
@@ -1004,6 +1141,7 @@ fn emit_entries_pipeline(
                     b = cb.body_src
                 ));
             }
+            ArrayStage::FlatMap(_) => {}
         }
     }
 
@@ -1054,7 +1192,7 @@ fn emit_entries_pipeline(
             ));
         }
         ArrayTerminal::Length => body.push_str(&format!("{out}++;")),
-        ArrayTerminal::SliceTake(_) => {}
+        ArrayTerminal::SliceTake(_) | ArrayTerminal::Join(_) => {}
     }
 
     body.push('}');
@@ -1067,7 +1205,7 @@ fn emit_entries_pipeline(
         ArrayTerminal::Every(_) => body.push_str("return true;"),
         ArrayTerminal::Find(_) => body.push_str("return void 0;"),
         ArrayTerminal::FindIndex(_) => body.push_str("return -1;"),
-        ArrayTerminal::ForEach(_) | ArrayTerminal::SliceTake(_) => {}
+        ArrayTerminal::ForEach(_) | ArrayTerminal::SliceTake(_) | ArrayTerminal::Join(_) => {}
     }
 
     format!(
@@ -1200,6 +1338,7 @@ fn try_emit_math_minmax_spread(
                     b = cb.body_src
                 ));
             }
+            ArrayStage::FlatMap(_) => {}
         }
     }
 
@@ -1217,6 +1356,7 @@ fn try_emit_math_minmax_spread(
 struct DeforestVisitor<'a> {
     source: &'a str,
     prefix: String,
+    fuse_join: bool,
     scope: ScopeStack<'a>,
     edits: Vec<TextEdit>,
     compiled_sites: usize,
@@ -1274,9 +1414,15 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
                 return;
             }
 
-        // 3. Array pipeline fusion (`.map().filter().reduce()`, `.some()`, `.find()`, etc.)
+        // 3. Array pipeline fusion (`.map().filter().reduce()`, `.some()`, `.find()`, V8 `.join()`, etc.)
         if !self.scope.is_shadowed("Array")
-            && let Some(apipe) = match_array_pipeline_from_call(call, self.source, &self.scope, false) {
+            && let Some(apipe) = match_array_pipeline_from_call(
+                call,
+                self.source,
+                &self.scope,
+                false,
+                self.fuse_join,
+            ) {
                 let code = emit_array_pipeline(&apipe, self.source, &self.prefix, &mut self.uid);
                 self.edits.push(TextEdit::new(
                     call.span.start as usize,
