@@ -2059,15 +2059,30 @@ impl BundleAdapter for SchemaAdapter {
         }
 
         // 3b. QuickJS sandbox fallback ONLY for targets not resolved statically above!
-        let mut fallback_roots: Vec<String> = Vec::new();
-        let mut fallback_extras: Vec<(String, String)> = Vec::new();
-        let mut fallback_targets: Vec<String> = Vec::new();
+        // Isolate per-root slices, pre-filter roots that pull in external runtime imports
+        // (e.g. `cloudflare:workers`, `node:*`) or exceed slice byte caps, wrap each extra
+        // expression in its own `try/catch`, and fall back per-item under a strict file budget
+        // so one un-evaluable schema NEVER kills sibling schemas or stalls compile time.
+        struct FallbackItem {
+            target: String,
+            roots: Vec<String>,
+            all_refs: Vec<String>,
+            extra_expr: Option<String>,
+            is_json_schema: bool,
+        }
+
+        let mut fallback_items: Vec<FallbackItem> = Vec::new();
         let mut fallback_reasons: FxHashMap<String, FallbackSchema> = FxHashMap::default();
 
         for v in &root_vars {
             if !inspected_map.contains_key(v) {
-                fallback_roots.push(v.clone());
-                fallback_targets.push(v.clone());
+                fallback_items.push(FallbackItem {
+                    target: v.clone(),
+                    roots: vec![v.clone()],
+                    all_refs: vec![v.clone()],
+                    extra_expr: None,
+                    is_json_schema: false,
+                });
             }
         }
         for (i, (tmp, expr_src)) in extra_eval_vars.iter().enumerate() {
@@ -2081,56 +2096,199 @@ impl BundleAdapter for SchemaAdapter {
                 } else {
                     &scanner.valibot_inline_sites[i - compile_end].refs
                 };
-                for r in refs {
-                    if decl_inits.contains_key(r) {
-                        fallback_roots.push(r.clone());
-                    }
-                }
-                fallback_extras.push((tmp.clone(), expr_src.clone()));
-                fallback_targets.push(tmp.clone());
+                let roots: Vec<String> = refs
+                    .iter()
+                    .filter(|r| decl_inits.contains_key(*r))
+                    .cloned()
+                    .collect();
+                fallback_items.push(FallbackItem {
+                    target: tmp.clone(),
+                    roots,
+                    all_refs: refs.to_vec(),
+                    extra_expr: Some(expr_src.clone()),
+                    is_json_schema: false,
+                });
             }
         }
 
-        let mut json_schema_evals: Vec<(String, String)> = Vec::new();
         for (i, site) in scanner.json_schema_sites.iter().enumerate() {
-            for r in &site.refs {
-                if decl_inits.contains_key(r) {
-                    fallback_roots.push(r.clone());
-                }
-            }
+            let roots: Vec<String> = site
+                .refs
+                .iter()
+                .filter(|r| decl_inits.contains_key(*r))
+                .cloned()
+                .collect();
             let tmp = format!("__ak_js_{i}");
-            json_schema_evals.push((tmp, ctx.source[site.call_start..site.call_end].to_string()));
+            fallback_items.push(FallbackItem {
+                target: tmp,
+                roots,
+                all_refs: site.refs.clone(),
+                extra_expr: Some(ctx.source[site.call_start..site.call_end].to_string()),
+                is_json_schema: true,
+            });
         }
 
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let mut folded_json_schemas: FxHashMap<String, String> = FxHashMap::default();
-        if !fallback_targets.is_empty() || !json_schema_evals.is_empty() {
-            fallback_roots.sort();
-            fallback_roots.dedup();
-            let slice_js = slice_in_bundle_vars(ctx.program, ctx.source, &fallback_roots);
-            let mut full_slice = slice_js;
-            for (tmp, expr_src) in &fallback_extras {
-                full_slice.push_str(&format!("const {tmp} = ({expr_src});\n"));
+        if !fallback_items.is_empty() {
+            const MAX_QJS_ITEM_SLICE_BYTES: usize = 1_000_000;
+            const MAX_QJS_BATCH_SLICE_BYTES: usize = 1_400_000;
+            const QJS_TOTAL_FILE_BUDGET_NS: u64 = 1_500_000_000;
+
+            let slice_index = BundleSliceIndex::build(ctx.program, ctx.source);
+            let mut eligible: Vec<(&FallbackItem, SlicePlan)> = Vec::new();
+            let mut skipped_external = 0usize;
+            let mut skipped_oversized = 0usize;
+
+            for item in &fallback_items {
+                let plan = slice_index.plan_for_roots(&item.roots, &item.all_refs);
+                if plan.uses_external_import {
+                    skipped_external += 1;
+                    continue;
+                }
+                if plan.slice_bytes > MAX_QJS_ITEM_SLICE_BYTES {
+                    skipped_oversized += 1;
+                    continue;
+                }
+                eligible.push((item, plan));
             }
-            match eval_schemas_in_quickjs(&full_slice, &fallback_targets, &json_schema_evals) {
-                Ok(qjs_res) => {
-                    for (k, v) in qjs_res.compiled {
-                        inspected_map.entry(k).or_insert(v);
+
+            if skipped_external > 0 || skipped_oversized > 0 {
+                diagnostics.push(Diagnostic::warning(
+                    "schema",
+                    "schema.quickjs.skipped_unevaluable",
+                    format!(
+                        "Skipped QuickJS fallback for {skipped_external} external-import and {skipped_oversized} oversized schema root(s)"
+                    ),
+                    None,
+                ));
+            }
+
+            if !eligible.is_empty() {
+                let file_deadline = monotonic_nanos().saturating_add(QJS_TOTAL_FILE_BUDGET_NS);
+
+                // Compute union of eligible slices for a single fast batch attempt.
+                let mut combined_roots: Vec<String> = Vec::new();
+                let mut combined_refs: Vec<String> = Vec::new();
+                for (item, _) in &eligible {
+                    combined_roots.extend(item.roots.iter().cloned());
+                    combined_refs.extend(item.all_refs.iter().cloned());
+                }
+                combined_roots.sort();
+                combined_roots.dedup();
+                let batch_plan = slice_index.plan_for_roots(&combined_roots, &combined_refs);
+
+                let mut batch_succeeded = false;
+                if batch_plan.slice_bytes <= MAX_QJS_BATCH_SLICE_BYTES {
+                    let mut full_slice = slice_index.render(&batch_plan.included);
+                    let mut batch_targets: Vec<String> = Vec::new();
+                    let mut batch_json_evals: Vec<(String, String)> = Vec::new();
+                    for (item, _) in &eligible {
+                        if item.is_json_schema {
+                            if let Some(expr) = &item.extra_expr {
+                                batch_json_evals.push((item.target.clone(), expr.clone()));
+                            }
+                        } else {
+                            if let Some(expr) = &item.extra_expr {
+                                // Isolate each extra expression so one throwing schema never
+                                // aborts the rest of the batch.
+                                full_slice.push_str(&format!(
+                                    "var {}; try {{ {} = ({expr}); }} catch (_) {{}}\n",
+                                    item.target, item.target
+                                ));
+                            }
+                            batch_targets.push(item.target.clone());
+                        }
                     }
-                    for (k, fb) in qjs_res.fallbacks {
-                        fallback_reasons.entry(k).or_insert(fb);
-                    }
-                    for (k, js) in qjs_res.json_schemas {
-                        folded_json_schemas.insert(k, js);
+
+                    let batch_timeout = QJS_EVAL_TIMEOUT_NS.min(
+                        file_deadline.saturating_sub(monotonic_nanos()).max(1),
+                    );
+                    if let Ok(qjs_res) = eval_schemas_in_quickjs_with_timeout(
+                        &full_slice,
+                        &batch_targets,
+                        &batch_json_evals,
+                        batch_timeout,
+                    ) {
+                        for (k, v) in qjs_res.compiled {
+                            inspected_map.entry(k).or_insert(v);
+                        }
+                        for (k, fb) in qjs_res.fallbacks {
+                            fallback_reasons.entry(k).or_insert(fb);
+                        }
+                        for (k, js) in qjs_res.json_schemas {
+                            folded_json_schemas.insert(k, js);
+                        }
+                        batch_succeeded = true;
                     }
                 }
-                Err(err) => {
-                    diagnostics.push(Diagnostic::warning(
-                        "schema",
-                        "schema.quickjs.eval_error",
-                        err.to_string(),
-                        None,
-                    ));
+
+                // If the combined batch failed (e.g. a shared top-level decl threw) or exceeded
+                // the batch byte cap, isolate per item within the remaining file wall-clock budget.
+                if !batch_succeeded {
+                    let mut last_err: Option<String> = None;
+                    for (item, plan) in &eligible {
+                        let now = monotonic_nanos();
+                        if now >= file_deadline {
+                            diagnostics.push(Diagnostic::warning(
+                                "schema",
+                                "schema.quickjs.budget_exceeded",
+                                "QuickJS per-file evaluation budget reached; remaining schemas kept at runtime",
+                                None,
+                            ));
+                            break;
+                        }
+                        let mut item_slice = slice_index.render(&plan.included);
+                        let mut item_targets: Vec<String> = Vec::new();
+                        let mut item_json_evals: Vec<(String, String)> = Vec::new();
+                        if item.is_json_schema {
+                            if let Some(expr) = &item.extra_expr {
+                                item_json_evals.push((item.target.clone(), expr.clone()));
+                            }
+                        } else {
+                            if let Some(expr) = &item.extra_expr {
+                                item_slice.push_str(&format!(
+                                    "var {}; try {{ {} = ({expr}); }} catch (_) {{}}\n",
+                                    item.target, item.target
+                                ));
+                            }
+                            item_targets.push(item.target.clone());
+                        }
+                        let per_item_timeout = QJS_PER_ITEM_TIMEOUT_NS
+                            .min(file_deadline.saturating_sub(now).max(1));
+                        match eval_schemas_in_quickjs_with_timeout(
+                            &item_slice,
+                            &item_targets,
+                            &item_json_evals,
+                            per_item_timeout,
+                        ) {
+                            Ok(qjs_res) => {
+                                for (k, v) in qjs_res.compiled {
+                                    inspected_map.entry(k).or_insert(v);
+                                }
+                                for (k, fb) in qjs_res.fallbacks {
+                                    fallback_reasons.entry(k).or_insert(fb);
+                                }
+                                for (k, js) in qjs_res.json_schemas {
+                                    folded_json_schemas.insert(k, js);
+                                }
+                            }
+                            Err(err) => {
+                                last_err = Some(err.to_string());
+                            }
+                        }
+                    }
+                    if let Some(err_msg) = last_err
+                        && inspected_map.is_empty()
+                        && folded_json_schemas.is_empty()
+                    {
+                        diagnostics.push(Diagnostic::warning(
+                            "schema",
+                            "schema.quickjs.eval_error",
+                            err_msg,
+                            None,
+                        ));
+                    }
                 }
             }
         }
@@ -3538,85 +3696,146 @@ fn collect_binding_names_borrowed<'a>(pat: &BindingPattern<'a>, out: &mut Vec<&'
     }
 }
 
-/// Pure-Rust zero-copy transitive slicer over Oxc AST (with `globalThis` initialization dependency tracking!).
-fn slice_in_bundle_vars<'a>(
+struct SlicePlan {
+    included: Vec<usize>,
+    slice_bytes: usize,
+    uses_external_import: bool,
+}
+
+/// Reusable pure-Rust transitive dependency index over a parsed bundle's top-level statements.
+/// Built once per module and queried per schema root or combined batch, with external-import
+/// taint tracking so roots depending on `cloudflare:*` / `node:*` imports are pre-filtered.
+struct BundleSliceIndex<'a> {
     program: &'a Program<'a>,
     source: &'a str,
-    target_vars: &[String],
-) -> String {
-    let stmt_count = program.body.len();
-    let mut defs: FxHashMap<&'a str, usize> = FxHashMap::default();
-    let mut stmt_names: Vec<Vec<&'a str>> = Vec::with_capacity(stmt_count);
-    let mut stmt_refs: Vec<FxHashSet<&'a str>> = Vec::with_capacity(stmt_count);
-    let mut mutators_by_name: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
+    defs: FxHashMap<&'a str, usize>,
+    stmt_names: Vec<Vec<&'a str>>,
+    stmt_refs: Vec<FxHashSet<&'a str>>,
+    mutators_by_name: FxHashMap<&'a str, Vec<usize>>,
+    external_imports: FxHashSet<&'a str>,
+}
 
-    for (idx, stmt) in program.body.iter().enumerate() {
-        let mut names = Vec::new();
-        match stmt {
-            Statement::VariableDeclaration(vd) => {
-                for d in &vd.declarations {
-                    collect_binding_names_borrowed(&d.id, &mut names);
-                }
-            }
-            Statement::FunctionDeclaration(f) => {
-                if let Some(id) = &f.id {
-                    names.push(id.name.as_str());
-                }
-            }
-            Statement::ClassDeclaration(c) => {
-                if let Some(id) = &c.id {
-                    names.push(id.name.as_str());
-                }
-            }
-            _ => {}
-        }
-        let mut rc = BorrowedRefCollector {
-            refs: FxHashSet::default(),
-        };
-        rc.visit_statement(stmt);
+impl<'a> BundleSliceIndex<'a> {
+    fn build(program: &'a Program<'a>, source: &'a str) -> Self {
+        let stmt_count = program.body.len();
+        let mut defs: FxHashMap<&'a str, usize> = FxHashMap::default();
+        let mut stmt_names: Vec<Vec<&'a str>> = Vec::with_capacity(stmt_count);
+        let mut stmt_refs: Vec<FxHashSet<&'a str>> = Vec::with_capacity(stmt_count);
+        let mut mutators_by_name: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
+        let mut external_imports: FxHashSet<&'a str> = FxHashSet::default();
 
-        if let Statement::ExpressionStatement(es) = stmt
-            && !looks_like_route_reg(&es.expression) {
+        for (idx, stmt) in program.body.iter().enumerate() {
+            let mut names = Vec::new();
+            match stmt {
+                Statement::ImportDeclaration(imp) => {
+                    if let Some(specs) = &imp.specifiers {
+                        for sp in specs {
+                            match sp {
+                                oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                                    external_imports.insert(s.local.name.as_str());
+                                }
+                                oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(
+                                    d,
+                                ) => {
+                                    external_imports.insert(d.local.name.as_str());
+                                }
+                                oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(
+                                    n,
+                                ) => {
+                                    external_imports.insert(n.local.name.as_str());
+                                }
+                            }
+                        }
+                    }
+                    stmt_names.push(names);
+                    stmt_refs.push(FxHashSet::default());
+                    continue;
+                }
+                Statement::VariableDeclaration(vd) => {
+                    for d in &vd.declarations {
+                        collect_binding_names_borrowed(&d.id, &mut names);
+                    }
+                }
+                Statement::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        names.push(id.name.as_str());
+                    }
+                }
+                Statement::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        names.push(id.name.as_str());
+                    }
+                }
+                _ => {}
+            }
+            let mut rc = BorrowedRefCollector {
+                refs: FxHashSet::default(),
+            };
+            rc.visit_statement(stmt);
+
+            if let Statement::ExpressionStatement(es) = stmt
+                && !looks_like_route_reg(&es.expression)
+            {
                 for &r in &rc.refs {
                     mutators_by_name.entry(r).or_default().push(idx);
                 }
             }
 
-        for &n in &names {
-            defs.insert(n, idx);
-        }
-        stmt_names.push(names);
-        stmt_refs.push(rc.refs);
-    }
-
-    let mut included = vec![false; stmt_count];
-    let mut visited_names: FxHashSet<&'a str> = FxHashSet::default();
-    let mut queue = Vec::new();
-
-    for tv in target_vars {
-        if let Some((&k, &idx)) = defs.get_key_value(tv.as_str()) {
-            if !included[idx] {
-                included[idx] = true;
-                queue.push(idx);
+            for &n in &names {
+                defs.insert(n, idx);
             }
-            visited_names.insert(k);
+            stmt_names.push(names);
+            stmt_refs.push(rc.refs);
+        }
+
+        Self {
+            program,
+            source,
+            defs,
+            stmt_names,
+            stmt_refs,
+            mutators_by_name,
+            external_imports,
         }
     }
 
-    while let Some(cur_idx) = queue.pop() {
-        for &dn in &stmt_names[cur_idx] {
-            if let Some(muts) = mutators_by_name.get(dn) {
-                for &mi in muts {
-                    if !included[mi] {
-                        included[mi] = true;
-                        queue.push(mi);
+    fn plan_for_roots(&self, target_vars: &[String], extra_refs: &[String]) -> SlicePlan {
+        let stmt_count = self.program.body.len();
+        let mut included = vec![false; stmt_count];
+        let mut visited_names: FxHashSet<&'a str> = FxHashSet::default();
+        let mut queue = Vec::new();
+        let mut uses_external_import = extra_refs
+            .iter()
+            .any(|r| self.external_imports.contains(r.as_str()));
+
+        for tv in target_vars {
+            if self.external_imports.contains(tv.as_str()) {
+                uses_external_import = true;
+            }
+            if let Some((&k, &idx)) = self.defs.get_key_value(tv.as_str()) {
+                if !included[idx] {
+                    included[idx] = true;
+                    queue.push(idx);
+                }
+                visited_names.insert(k);
+            }
+        }
+
+        while let Some(cur_idx) = queue.pop() {
+            for &dn in &self.stmt_names[cur_idx] {
+                if let Some(muts) = self.mutators_by_name.get(dn) {
+                    for &mi in muts {
+                        if !included[mi] {
+                            included[mi] = true;
+                            queue.push(mi);
+                        }
                     }
                 }
             }
-        }
-        let refs = &stmt_refs[cur_idx];
-        if refs.contains("globalThis")
-            && let Some(gmuts) = mutators_by_name.get("globalThis") {
+            let refs = &self.stmt_refs[cur_idx];
+            if refs.contains("globalThis")
+                && let Some(gmuts) = self.mutators_by_name.get("globalThis")
+            {
                 for &mi in gmuts {
                     if !included[mi] {
                         included[mi] = true;
@@ -3624,32 +3843,51 @@ fn slice_in_bundle_vars<'a>(
                     }
                 }
             }
-        for &r in refs {
-            if visited_names.insert(r)
-                && let Some(&d_idx) = defs.get(r)
-                    && !included[d_idx] {
-                        included[d_idx] = true;
-                        queue.push(d_idx);
-                    }
+            for &r in refs {
+                if self.external_imports.contains(r) {
+                    uses_external_import = true;
+                }
+                if visited_names.insert(r)
+                    && let Some(&d_idx) = self.defs.get(r)
+                    && !included[d_idx]
+                {
+                    included[d_idx] = true;
+                    queue.push(d_idx);
+                }
+            }
+        }
+
+        let mut indices = Vec::new();
+        let mut slice_bytes = 0usize;
+        for (idx, is_inc) in included.into_iter().enumerate() {
+            if is_inc {
+                let s = self.program.body[idx].span();
+                slice_bytes += (s.end - s.start) as usize + 2;
+                indices.push(idx);
+            }
+        }
+        SlicePlan {
+            included: indices,
+            slice_bytes,
+            uses_external_import,
         }
     }
 
-    let mut out = String::new();
-    for (idx, is_inc) in included.into_iter().enumerate() {
-        if !is_inc {
-            continue;
+    fn render(&self, indices: &[usize]) -> String {
+        let mut out = String::new();
+        for &idx in indices {
+            let s = self.program.body[idx].span();
+            let text = self.source[s.start as usize..s.end as usize]
+                .trim_start_matches("export default ")
+                .trim_start_matches("export ");
+            out.push_str(text);
+            if !text.ends_with(';') && !text.ends_with('}') {
+                out.push(';');
+            }
+            out.push('\n');
         }
-        let s = program.body[idx].span();
-        let text = source[s.start as usize..s.end as usize]
-            .trim_start_matches("export default ")
-            .trim_start_matches("export ");
-        out.push_str(text);
-        if !text.ends_with(';') && !text.ends_with('}') {
-            out.push(';');
-        }
-        out.push('\n');
+        out
     }
-    out
 }
 
 fn monotonic_nanos() -> u64 {
@@ -3660,6 +3898,7 @@ fn monotonic_nanos() -> u64 {
 
 const QJS_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const QJS_EVAL_TIMEOUT_NS: u64 = 1_500_000_000;
+const QJS_PER_ITEM_TIMEOUT_NS: u64 = 250_000_000;
 
 /// Thread-local pooled QuickJS runtime + context with `SCHEMA_INSPECTOR_JS` pre-evaluated
 /// once per thread and automatic `globalThis` key isolation between invocations.
@@ -3705,8 +3944,8 @@ impl PooledQuickJs {
         })
     }
 
-    fn eval_script(&mut self, script: &str) -> Result<String, SchemaEvalError> {
-        let limit = monotonic_nanos().saturating_add(QJS_EVAL_TIMEOUT_NS);
+    fn eval_script(&mut self, script: &str, timeout_ns: u64) -> Result<String, SchemaEvalError> {
+        let limit = monotonic_nanos().saturating_add(timeout_ns);
         self.deadline_ns.store(limit, Ordering::Relaxed);
         let result = self
             .ctx
@@ -3727,12 +3966,27 @@ thread_local! {
 }
 
 /// Execute the sliced bundle JS inside a pooled sandboxed QuickJS runtime (64 MB RAM cap,
-/// 1500 ms CPU cap, pre-evaluated inspector, isolated `globalThis`) and extract canonical
+/// bounded CPU timeout, pre-evaluated inspector, isolated `globalThis`) and extract canonical
 /// `SchemaIr` + vendor (or structured fallback reason) + static JSON Schemas.
+#[cfg(test)]
 fn eval_schemas_in_quickjs(
     slice_js: &str,
     target_vars: &[String],
     json_schema_evals: &[(String, String)],
+) -> Result<QuickJsInspection, SchemaEvalError> {
+    eval_schemas_in_quickjs_with_timeout(
+        slice_js,
+        target_vars,
+        json_schema_evals,
+        QJS_EVAL_TIMEOUT_NS,
+    )
+}
+
+fn eval_schemas_in_quickjs_with_timeout(
+    slice_js: &str,
+    target_vars: &[String],
+    json_schema_evals: &[(String, String)],
+    timeout_ns: u64,
 ) -> Result<QuickJsInspection, SchemaEvalError> {
     let mut entries: Vec<String> = target_vars
         .iter()
@@ -3761,7 +4015,7 @@ fn eval_schemas_in_quickjs(
         if slot.is_none() {
             *slot = Some(PooledQuickJs::new()?);
         }
-        let res = slot.as_mut().unwrap().eval_script(&script);
+        let res = slot.as_mut().unwrap().eval_script(&script, timeout_ns);
         if res.is_err() {
             // Drop potentially poisoned runtime (timeout/OOM/corrupted state) so next call starts fresh.
             *slot = None;
@@ -4814,6 +5068,131 @@ export function parse(v) {
                 "val": [true, true, false, false, false, false],
                 "zod": [true, true, true, false, false, true, true],
             })
+        );
+    }
+
+    #[test]
+    fn static_zod_handles_const_regex_msg_identity_transform_and_const_enum() {
+        use oxc_allocator::Allocator;
+        use oxc_parser::Parser;
+        use oxc_span::SourceType;
+
+        let src = r#"
+import { z } from "zod";
+const SAFE_ID = /^[a-z0-9-]+$/;
+const SAFE_RE_CTOR = new RegExp("^[a-z]+$", "i");
+const REGIONS = ["us", "eu"];
+const ROLES = Object.freeze(["admin", "member"]);
+const STATUS_OBJ = { OK: "ok", ERR: "err" };
+const A = z.string().min(2, "too short").max(20, { message: "too long" }).regex(SAFE_ID, "invalid id");
+const B = z.string().min(2).transform((v) => v);
+const B2 = z.string().transform(function(x) { return x; });
+const B_NON_ID = z.string().transform((v) => v.trim());
+const C = z.enum(REGIONS);
+const C2 = z.enum(ROLES, "bad role");
+const C3 = z.enum(STATUS_OBJ);
+const D = z.string().regex(SAFE_RE_CTOR);
+"#;
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, src, SourceType::mjs()).parse();
+        let mut ns = FxHashSet::default();
+        ns.insert("z".to_string());
+        let env = static_zod::StaticZodEnv::detect(&parsed.program, src, &ns, None);
+        assert_eq!(
+            env.const_regexes.get("SAFE_ID"),
+            Some(&("^[a-z0-9-]+$".to_string(), String::new()))
+        );
+        assert_eq!(
+            env.const_regexes.get("SAFE_RE_CTOR"),
+            Some(&("^[a-z]+$".to_string(), "i".to_string()))
+        );
+        assert_eq!(
+            env.const_string_arrays.get("REGIONS"),
+            Some(&vec!["us".to_string(), "eu".to_string()])
+        );
+        assert_eq!(
+            env.const_string_arrays.get("ROLES"),
+            Some(&vec!["admin".to_string(), "member".to_string()])
+        );
+        assert_eq!(
+            env.const_string_arrays.get("STATUS_OBJ"),
+            Some(&vec!["ok".to_string(), "err".to_string()])
+        );
+
+        let resolved = FxHashMap::default();
+        let mut extracted: FxHashMap<String, SchemaIr> = FxHashMap::default();
+        for stmt in &parsed.program.body {
+            if let oxc_ast::ast::Statement::VariableDeclaration(vd) = stmt {
+                for d in &vd.declarations {
+                    if let (oxc_ast::ast::BindingPattern::BindingIdentifier(id), Some(init)) =
+                        (&d.id, &d.init)
+                        && let Some(ir) = static_zod::try_extract_zod_expr(init, &env, &resolved)
+                    {
+                        extracted.insert(id.name.to_string(), ir);
+                    }
+                }
+            }
+        }
+
+        assert!(extracted.contains_key("A"), "2-arg .min/.max/.regex(CONST_RE, msg) must extract statically");
+        assert!(extracted.contains_key("B"), "arrow identity .transform(v => v) must extract statically");
+        assert!(extracted.contains_key("B2"), "fn identity .transform(function(x){{return x;}}) must extract statically");
+        assert!(!extracted.contains_key("B_NON_ID"), "non-identity .transform(v => v.trim()) must NOT extract as identity");
+        assert!(extracted.contains_key("C"), "z.enum(CONST_ARR) must extract statically");
+        assert!(extracted.contains_key("C2"), "z.enum(Object.freeze([...]), msg) must extract statically");
+        assert!(extracted.contains_key("C3"), "z.enum(CONST_OBJ) must extract statically");
+        assert!(extracted.contains_key("D"), ".regex(new RegExp(...)) const binding must extract statically");
+    }
+
+    #[test]
+    fn quickjs_fallback_isolates_external_imports_and_failing_roots() {
+        // Simulates a bundle where:
+        // - S_ext depends on an external `cloudflare:workers` import (must be skipped without poisoning)
+        // - S_throw throws inside QuickJS (must NOT kill S_good!)
+        // - S_good is a clean Valibot schema that requires QuickJS fallback (custom non-static helper)
+        let src = r#"
+import { env } from "cloudflare:workers";
+function _standardSchema(s) {
+  s["~standard"] = { version: 1, vendor: "valibot", validate: (v) => s["~run"]({ value: v }, {}) };
+  return s;
+}
+function string() {
+  return _standardSchema({ kind: "schema", type: "string", async: false, "~run"(d) { return d; } });
+}
+function object(entries) {
+  return _standardSchema({ kind: "schema", type: "object", async: false, entries, "~run"(d) { return d; } });
+}
+function makeGoodSchema() {
+  return object({ ok: string() });
+}
+function makeExternalSchema() {
+  return env ? object({ ext: string() }) : object({ ext: string() });
+}
+function makeThrowingSchema() {
+  throw new Error("cannot eval in quickjs");
+}
+const S_good = makeGoodSchema();
+const S_ext = makeExternalSchema();
+const S_throw = makeThrowingSchema();
+export function runGood(x) { return S_good["~standard"].validate(x); }
+export function runExt(x) { return S_ext["~standard"].validate(x); }
+export function runThrow(x) { return S_throw["~standard"].validate(x); }
+"#;
+        let res = run_adapter(src);
+        assert!(
+            res.compiled_sites >= 1,
+            "S_good must still compile even when S_ext (external import) and S_throw (QuickJS error) are in the same bundle; diags={:?}",
+            res.diagnostics
+        );
+        let transformed = alloyc_mir::apply_text_edits(src, &res.edits);
+        assert!(
+            transformed.contains("const S_good = (() =>") && transformed.contains("__ak_z"),
+            "S_good should be AOT compiled:\n{transformed}"
+        );
+        assert!(
+            transformed.contains("const S_ext = makeExternalSchema();")
+                && transformed.contains("const S_throw = makeThrowingSchema();"),
+            "S_ext and S_throw must stay untouched:\n{transformed}"
         );
     }
 }

@@ -76,6 +76,142 @@ fn prop_key_name(key: &PropertyKey<'_>) -> Option<String> {
     }
 }
 
+fn is_static_zod_msg_arg(expr: &Expression<'_>) -> bool {
+    let u = unwrap_parens(expr);
+    if eval_str(u).is_some() {
+        return true;
+    }
+    if let Expression::ObjectExpression(obj) = u {
+        if obj.properties.is_empty() {
+            return true;
+        }
+        return obj.properties.iter().all(|p| {
+            let ObjectPropertyKind::ObjectProperty(prop) = p else {
+                return false;
+            };
+            let Some(k) = prop_key_name(&prop.key) else {
+                return false;
+            };
+            matches!(k.as_str(), "message" | "error") && eval_str(&prop.value).is_some()
+        });
+    }
+    false
+}
+
+fn eval_regex_expr(expr: &Expression<'_>) -> Option<(String, String)> {
+    match unwrap_parens(expr) {
+        Expression::RegExpLiteral(re) => Some((
+            re.regex.pattern.text.as_str().to_string(),
+            re.regex.flags.to_string(),
+        )),
+        Expression::NewExpression(ne) => {
+            let Expression::Identifier(id) = unwrap_parens(&ne.callee) else {
+                return None;
+            };
+            if id.name.as_str() != "RegExp" || !(1..=2).contains(&ne.arguments.len()) {
+                return None;
+            }
+            let pat = eval_str(ne.arguments[0].as_expression()?)?;
+            let flags = if ne.arguments.len() == 2 {
+                eval_str(ne.arguments[1].as_expression()?)?
+            } else {
+                String::new()
+            };
+            Some((pat, flags))
+        }
+        _ => None,
+    }
+}
+
+fn eval_string_array_expr(expr: &Expression<'_>) -> Option<Vec<String>> {
+    let u = unwrap_parens(expr);
+    let inner = if let Expression::CallExpression(call) = u
+        && call.arguments.len() == 1
+        && let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
+        && me.property.name.as_str() == "freeze"
+        && let Expression::Identifier(obj) = unwrap_parens(&me.object)
+        && obj.name.as_str() == "Object"
+    {
+        unwrap_parens(call.arguments[0].as_expression()?)
+    } else {
+        u
+    };
+    match inner {
+        Expression::ArrayExpression(arr) => {
+            let mut values = Vec::with_capacity(arr.elements.len());
+            for el in &arr.elements {
+                values.push(eval_str(el.as_expression()?)?);
+            }
+            Some(values)
+        }
+        Expression::ObjectExpression(obj) if !obj.properties.is_empty() => {
+            let mut values = Vec::with_capacity(obj.properties.len());
+            for p in &obj.properties {
+                let ObjectPropertyKind::ObjectProperty(prop) = p else {
+                    return None;
+                };
+                values.push(eval_str(&prop.value)?);
+            }
+            Some(values)
+        }
+        _ => None,
+    }
+}
+
+/// Detect pure identity transform callbacks: `(v) => v` or `function(v) { return v; }`
+/// (the standard TypeScript branded-type pattern in Zod v4: `z.string().transform((v) => v)`).
+fn is_identity_transform_fn(expr: &Expression<'_>) -> bool {
+    match unwrap_parens(expr) {
+        Expression::ArrowFunctionExpression(arrow)
+            if !arrow.r#async
+                && arrow.params.rest.is_none()
+                && arrow.params.items.len() == 1 =>
+        {
+            let BindingPattern::BindingIdentifier(param) = &arrow.params.items[0].pattern else {
+                return false;
+            };
+            let ret_expr = if let Some(e) = arrow.body.as_expression() {
+                Some(e)
+            } else if let ArrowFunctionBody::FunctionBody(fb) = &arrow.body
+                && fb.statements.len() == 1
+                && let Statement::ReturnStatement(ret) = &fb.statements[0]
+            {
+                ret.argument.as_ref()
+            } else {
+                None
+            };
+            matches!(
+                ret_expr.map(unwrap_parens),
+                Some(Expression::Identifier(id)) if id.name.as_str() == param.name.as_str()
+            )
+        }
+        Expression::FunctionExpression(f)
+            if !f.r#async
+                && !f.generator
+                && f.params.rest.is_none()
+                && f.params.items.len() == 1 =>
+        {
+            let BindingPattern::BindingIdentifier(param) = &f.params.items[0].pattern else {
+                return false;
+            };
+            let Some(body) = &f.body else {
+                return false;
+            };
+            if body.statements.len() != 1 {
+                return false;
+            }
+            let Statement::ReturnStatement(ret) = &body.statements[0] else {
+                return false;
+            };
+            matches!(
+                ret.argument.as_ref().map(unwrap_parens),
+                Some(Expression::Identifier(id)) if id.name.as_str() == param.name.as_str()
+            )
+        }
+        _ => false,
+    }
+}
+
 /// Detected Zod major version in the bundle (used for Zod v4 vs v3 semantic differences
 /// like exhaustive enum-keyed `z.record` and `multipleOf` floating-point remainder).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +230,10 @@ pub struct StaticZodEnv {
     /// Cross-chunk namespace member mapping: `(ns_ident, exported_prop_name) -> canonical_ctor`
     /// (handles minified `import * as v from "./vendor.js"; v.y({ id: v.b() })`).
     pub namespace_members: FxHashMap<(String, String), &'static str>,
+    /// Immutable top-level `RegExp` bindings (`const SAFE_ID = /^[a-z0-9-]+$/;` or `new RegExp(...)`).
+    pub const_regexes: FxHashMap<String, (String, String)>,
+    /// Immutable top-level string array / string-enum object bindings (`const REGIONS = ["us", "eu"];`).
+    pub const_string_arrays: FxHashMap<String, Vec<String>>,
     pub version: ZodMajorVersion,
 }
 
@@ -163,6 +303,8 @@ impl StaticZodEnv {
                 namespaces,
                 direct_factories,
                 namespace_members,
+                const_regexes: FxHashMap::default(),
+                const_string_arrays: FxHashMap::default(),
                 version: ZodMajorVersion::Unknown,
             };
         }
@@ -371,10 +513,60 @@ impl StaticZodEnv {
             _ => ZodMajorVersion::Unknown,
         };
 
+        // Collect immutable single-decl top-level RegExp and string-array constants for
+        // `.regex(CONST_RE, msg?)` and `z.enum(CONST_ARR)` static extraction.
+        let mut const_regexes: FxHashMap<String, (String, String)> = FxHashMap::default();
+        let mut const_string_arrays: FxHashMap<String, Vec<String>> = FxHashMap::default();
+        if !namespaces.is_empty() || !direct_factories.is_empty() || !namespace_members.is_empty() {
+            let mut decl_counts: FxHashMap<&str, usize> = FxHashMap::default();
+            for stmt in &program.body {
+                if let Statement::VariableDeclaration(vd) = stmt {
+                    for d in &vd.declarations {
+                        if let BindingPattern::BindingIdentifier(id) = &d.id {
+                            *decl_counts.entry(id.name.as_str()).or_default() += 1;
+                        }
+                    }
+                }
+            }
+            let mut written: FxHashSet<String> = FxHashSet::default();
+            for stmt in &program.body {
+                alloyc_mir::collect_written_vars_in_stmt(stmt, &mut written);
+            }
+            for stmt in &program.body {
+                let Statement::VariableDeclaration(vd) = stmt else {
+                    continue;
+                };
+                if !matches!(
+                    vd.kind,
+                    oxc_ast::ast::VariableDeclarationKind::Const
+                        | oxc_ast::ast::VariableDeclarationKind::Var
+                ) {
+                    continue;
+                }
+                for d in &vd.declarations {
+                    let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init)
+                    else {
+                        continue;
+                    };
+                    let name = id.name.as_str();
+                    if decl_counts.get(name).copied().unwrap_or(0) != 1 || written.contains(name) {
+                        continue;
+                    }
+                    if let Some(re) = eval_regex_expr(init) {
+                        const_regexes.insert(name.to_string(), re);
+                    } else if let Some(arr) = eval_string_array_expr(init) {
+                        const_string_arrays.insert(name.to_string(), arr);
+                    }
+                }
+            }
+        }
+
         Self {
             namespaces,
             direct_factories,
             namespace_members,
+            const_regexes,
+            const_string_arrays,
             version,
         }
     }
@@ -614,31 +806,39 @@ fn extract_zod_ctor(
     resolved: &FxHashMap<String, SchemaIr>,
     rec: &mut RecExtractState,
 ) -> Option<SchemaIr> {
+    let opt_msg_ok = |idx: usize| {
+        call.arguments.len() <= idx
+            || call
+                .arguments
+                .get(idx)
+                .and_then(|a| a.as_expression())
+                .is_some_and(is_static_zod_msg_arg)
+    };
     match ctor {
-        "string" if call.arguments.is_empty() => Some(SchemaIr::plain_string()),
-        "email" if call.arguments.is_empty() => {
+        "string" if call.arguments.len() <= 1 && opt_msg_ok(0) => Some(SchemaIr::plain_string()),
+        "email" if call.arguments.len() <= 1 && opt_msg_ok(0) => {
             let mut s = SchemaIr::plain_string();
             if let SchemaIr::String { ref mut steps, .. } = s {
                 steps.push(StringStep::Email);
             }
             Some(s)
         }
-        "url" if call.arguments.is_empty() => {
+        "url" if call.arguments.len() <= 1 && opt_msg_ok(0) => {
             let mut s = SchemaIr::plain_string();
             if let SchemaIr::String { ref mut steps, .. } = s {
                 steps.push(StringStep::Url);
             }
             Some(s)
         }
-        "uuid" if call.arguments.is_empty() => {
+        "uuid" if call.arguments.len() <= 1 && opt_msg_ok(0) => {
             let mut s = SchemaIr::plain_string();
             if let SchemaIr::String { ref mut steps, .. } = s {
                 steps.push(StringStep::Uuid);
             }
             Some(s)
         }
-        "number" if call.arguments.is_empty() => Some(SchemaIr::plain_number()),
-        "int" if call.arguments.is_empty() => Some(SchemaIr::Number {
+        "number" if call.arguments.len() <= 1 && opt_msg_ok(0) => Some(SchemaIr::plain_number()),
+        "int" if call.arguments.len() <= 1 && opt_msg_ok(0) => Some(SchemaIr::Number {
             coerce: false,
             int: true,
             finite: true,
@@ -649,7 +849,7 @@ fn extract_zod_ctor(
             multiple_of: None,
             multiple_of_mode: MultipleOfMode::ZodV4,
         }),
-        "int32" if call.arguments.is_empty() => Some(SchemaIr::Number {
+        "int32" if call.arguments.len() <= 1 && opt_msg_ok(0) => Some(SchemaIr::Number {
             coerce: false,
             int: true,
             finite: true,
@@ -660,7 +860,7 @@ fn extract_zod_ctor(
             multiple_of: None,
             multiple_of_mode: MultipleOfMode::ZodV4,
         }),
-        "uint32" if call.arguments.is_empty() => Some(SchemaIr::Number {
+        "uint32" if call.arguments.len() <= 1 && opt_msg_ok(0) => Some(SchemaIr::Number {
             coerce: false,
             int: true,
             finite: true,
@@ -671,8 +871,10 @@ fn extract_zod_ctor(
             multiple_of: None,
             multiple_of_mode: MultipleOfMode::ZodV4,
         }),
-        "boolean" if call.arguments.is_empty() => Some(SchemaIr::Boolean { coerce: false }),
-        "date" if call.arguments.is_empty() => Some(SchemaIr::Date {
+        "boolean" if call.arguments.len() <= 1 && opt_msg_ok(0) => {
+            Some(SchemaIr::Boolean { coerce: false })
+        }
+        "date" if call.arguments.len() <= 1 && opt_msg_ok(0) => Some(SchemaIr::Date {
             coerce: false,
             min_ms: None,
             max_ms: None,
@@ -687,15 +889,24 @@ fn extract_zod_ctor(
                 value: eval_literal(arg)?,
             })
         }
-        "enum" if call.arguments.len() == 1 => {
-            let Expression::ArrayExpression(arr) = unwrap_parens(call.arguments[0].as_expression()?)
-            else {
+        "enum" if (1..=2).contains(&call.arguments.len()) => {
+            if call.arguments.len() == 2
+                && !call.arguments[1]
+                    .as_expression()
+                    .is_some_and(is_static_zod_msg_arg)
+            {
+                return None;
+            }
+            let arg0 = unwrap_parens(call.arguments[0].as_expression()?);
+            let values = if let Some(vals) = eval_string_array_expr(arg0) {
+                vals
+            } else if let Expression::Identifier(id) = arg0
+                && let Some(vals) = env.const_string_arrays.get(id.name.as_str())
+            {
+                vals.clone()
+            } else {
                 return None;
             };
-            let mut values = Vec::with_capacity(arr.elements.len());
-            for el in &arr.elements {
-                values.push(eval_str(el.as_expression()?)?);
-            }
             Some(SchemaIr::Enum { values })
         }
         "lazy" if call.arguments.len() == 1 => {
@@ -998,7 +1209,14 @@ fn apply_zod_modifier(
             }
             _ => None,
         },
-        "min" | "gte" if call.arguments.len() == 1 => {
+        "min" | "gte" if (1..=2).contains(&call.arguments.len()) => {
+            if call.arguments.len() == 2
+                && !call.arguments[1]
+                    .as_expression()
+                    .is_some_and(is_static_zod_msg_arg)
+            {
+                return None;
+            }
             let v = eval_num(call.arguments[0].as_expression()?)?;
             match base {
                 SchemaIr::String { mut steps, coerce, .. } if method == "min" => {
@@ -1061,7 +1279,14 @@ fn apply_zod_modifier(
                 _ => None,
             }
         }
-        "max" | "lte" if call.arguments.len() == 1 => {
+        "max" | "lte" if (1..=2).contains(&call.arguments.len()) => {
+            if call.arguments.len() == 2
+                && !call.arguments[1]
+                    .as_expression()
+                    .is_some_and(is_static_zod_msg_arg)
+            {
+                return None;
+            }
             let v = eval_num(call.arguments[0].as_expression()?)?;
             match base {
                 SchemaIr::String { mut steps, coerce, .. } if method == "max" => {
@@ -1124,7 +1349,14 @@ fn apply_zod_modifier(
                 _ => None,
             }
         }
-        "gt" if call.arguments.len() == 1 => {
+        "gt" if (1..=2).contains(&call.arguments.len()) => {
+            if call.arguments.len() == 2
+                && !call.arguments[1]
+                    .as_expression()
+                    .is_some_and(is_static_zod_msg_arg)
+            {
+                return None;
+            }
             let v = eval_num(call.arguments[0].as_expression()?)?;
             match base {
                 SchemaIr::Number {
@@ -1157,7 +1389,14 @@ fn apply_zod_modifier(
                 _ => None,
             }
         }
-        "lt" if call.arguments.len() == 1 => {
+        "lt" if (1..=2).contains(&call.arguments.len()) => {
+            if call.arguments.len() == 2
+                && !call.arguments[1]
+                    .as_expression()
+                    .is_some_and(is_static_zod_msg_arg)
+            {
+                return None;
+            }
             let v = eval_num(call.arguments[0].as_expression()?)?;
             match base {
                 SchemaIr::Number {
@@ -1191,8 +1430,15 @@ fn apply_zod_modifier(
             }
         }
         "positive" | "nonnegative" | "negative" | "nonpositive" | "finite" | "int"
-            if call.arguments.is_empty() =>
+            if call.arguments.len() <= 1 =>
         {
+            if call.arguments.len() == 1
+                && !call.arguments[0]
+                    .as_expression()
+                    .is_some_and(is_static_zod_msg_arg)
+            {
+                return None;
+            }
             match base {
                 SchemaIr::Number {
                     coerce,
@@ -1249,7 +1495,14 @@ fn apply_zod_modifier(
                 _ => None,
             }
         }
-        "multipleOf" if call.arguments.len() == 1 => {
+        "multipleOf" if (1..=2).contains(&call.arguments.len()) => {
+            if call.arguments.len() == 2
+                && !call.arguments[1]
+                    .as_expression()
+                    .is_some_and(is_static_zod_msg_arg)
+            {
+                return None;
+            }
             let v = eval_num(call.arguments[0].as_expression()?)?;
             if v <= 0.0 || !v.is_finite() {
                 return None;
@@ -1284,7 +1537,14 @@ fn apply_zod_modifier(
                 _ => None,
             }
         }
-        "length" if call.arguments.len() == 1 => {
+        "length" if (1..=2).contains(&call.arguments.len()) => {
+            if call.arguments.len() == 2
+                && !call.arguments[1]
+                    .as_expression()
+                    .is_some_and(is_static_zod_msg_arg)
+            {
+                return None;
+            }
             let v = eval_num(call.arguments[0].as_expression()?)?;
             if v < 0.0 || v.fract() != 0.0 {
                 return None;
@@ -1309,25 +1569,41 @@ fn apply_zod_modifier(
                 _ => None,
             }
         }
-        "nonempty" if call.arguments.is_empty() => match base {
-            SchemaIr::String { mut steps, coerce, .. } => {
-                steps.push(StringStep::Min { n: 1 });
-                let mut s = SchemaIr::plain_string();
-                if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
-                    *st = steps;
-                    *c = coerce;
-                }
-                Some(s)
+        "nonempty" if call.arguments.len() <= 1 => {
+            if call.arguments.len() == 1
+                && !call.arguments[0]
+                    .as_expression()
+                    .is_some_and(is_static_zod_msg_arg)
+            {
+                return None;
             }
-            SchemaIr::Array { element, min, max, exact_len } => Some(SchemaIr::Array {
-                element,
-                min: Some(min.map_or(1, |m| m.max(1))),
-                max,
-                exact_len,
-            }),
-            _ => None,
-        },
-        "startsWith" | "endsWith" | "includes" if call.arguments.len() == 1 => {
+            match base {
+                SchemaIr::String { mut steps, coerce, .. } => {
+                    steps.push(StringStep::Min { n: 1 });
+                    let mut s = SchemaIr::plain_string();
+                    if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
+                        *st = steps;
+                        *c = coerce;
+                    }
+                    Some(s)
+                }
+                SchemaIr::Array { element, min, max, exact_len } => Some(SchemaIr::Array {
+                    element,
+                    min: Some(min.map_or(1, |m| m.max(1))),
+                    max,
+                    exact_len,
+                }),
+                _ => None,
+            }
+        }
+        "startsWith" | "endsWith" | "includes" if (1..=2).contains(&call.arguments.len()) => {
+            if call.arguments.len() == 2
+                && !call.arguments[1]
+                    .as_expression()
+                    .is_some_and(is_static_zod_msg_arg)
+            {
+                return None;
+            }
             let arg = eval_str(call.arguments[0].as_expression()?)?;
             match base {
                 SchemaIr::String { mut steps, coerce, .. } => {
@@ -1346,15 +1622,35 @@ fn apply_zod_modifier(
                 _ => None,
             }
         }
-        "email" | "url" | "uuid" | "trim" | "toLowerCase" | "toUpperCase"
-            if call.arguments.is_empty() =>
-        {
+        "email" | "url" | "uuid" if call.arguments.len() <= 1 => {
+            if call.arguments.len() == 1
+                && !call.arguments[0]
+                    .as_expression()
+                    .is_some_and(is_static_zod_msg_arg)
+            {
+                return None;
+            }
             match base {
                 SchemaIr::String { mut steps, coerce, .. } => {
                     steps.push(match method {
                         "email" => StringStep::Email,
                         "url" => StringStep::Url,
-                        "uuid" => StringStep::Uuid,
+                        _ => StringStep::Uuid,
+                    });
+                    let mut s = SchemaIr::plain_string();
+                    if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
+                        *st = steps;
+                        *c = coerce;
+                    }
+                    Some(s)
+                }
+                _ => None,
+            }
+        }
+        "trim" | "toLowerCase" | "toUpperCase" if call.arguments.is_empty() => {
+            match base {
+                SchemaIr::String { mut steps, coerce, .. } => {
+                    steps.push(match method {
                         "trim" => StringStep::Trim,
                         "toLowerCase" => StringStep::ToLower,
                         _ => StringStep::ToUpper,
@@ -1369,26 +1665,45 @@ fn apply_zod_modifier(
                 _ => None,
             }
         }
-        "regex" if call.arguments.len() == 1 => match base {
-            SchemaIr::String { mut steps, coerce, .. } => {
-                if let Expression::RegExpLiteral(re) =
-                    unwrap_parens(call.arguments[0].as_expression()?)
-                {
-                    steps.push(StringStep::Regex {
-                        pattern: re.regex.pattern.text.as_str().to_string(),
-                        flags: re.regex.flags.to_string(),
-                    });
+        "regex" if (1..=2).contains(&call.arguments.len()) => {
+            if call.arguments.len() == 2
+                && !call.arguments[1]
+                    .as_expression()
+                    .is_some_and(is_static_zod_msg_arg)
+            {
+                return None;
+            }
+            match base {
+                SchemaIr::String { mut steps, coerce, .. } => {
+                    let arg0 = unwrap_parens(call.arguments[0].as_expression()?);
+                    let (pattern, flags) = if let Some(re) = eval_regex_expr(arg0) {
+                        re
+                    } else if let Expression::Identifier(id) = arg0
+                        && let Some(re) = env.const_regexes.get(id.name.as_str())
+                    {
+                        re.clone()
+                    } else {
+                        return None;
+                    };
+                    steps.push(StringStep::Regex { pattern, flags });
                     let mut s = SchemaIr::plain_string();
                     if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
                         *st = steps;
                         *c = coerce;
                     }
-                    return Some(s);
+                    Some(s)
                 }
+                _ => None,
+            }
+        }
+        "transform" if call.arguments.len() == 1 => {
+            let fn_arg = call.arguments[0].as_expression()?;
+            if is_identity_transform_fn(fn_arg) {
+                Some(base)
+            } else {
                 None
             }
-            _ => None,
-        },
+        }
         _ => None,
     }
 }

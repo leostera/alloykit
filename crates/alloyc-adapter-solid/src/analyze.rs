@@ -107,19 +107,22 @@ pub fn has_solid_signal(source: &str) -> bool {
         || source.contains("_$escape")
         || source.contains("_$classList")
         || source.contains("_$style")
-        || source.contains("createComponent")
         || source.contains("resolveSSRNode")
         || source.contains("sharedConfig")
         || source.contains("data-hk")
         || source.contains("ssrAttribute")
         || source.contains("ssrElement")
-        || source.contains("mergeProps")
-        || source.contains("splitProps")
-        || source.contains("createSignal")
-        || source.contains("createMemo")
+        || source.contains("propTraps")
+        || source.contains("ssrHydrationKey")
+        || (source.contains("createComponent") && source.contains("untrack"))
+        || (source.contains("mergeProps") && source.contains("Proxy"))
+        || (source.contains("splitProps") && source.contains("Proxy"))
+        || (source.contains("createSignal") && source.contains("createMemo"))
         || (source.contains("innerHTML") && source.contains("cloneNode"))
-        || source.contains("classList.toggle")
-        || (source.contains("style.cssText") && source.contains("setProperty"))
+        || (source.contains("classList.toggle") && source.contains("createRenderEffect"))
+        || (source.contains("style.cssText")
+            && source.contains("setProperty")
+            && source.contains("createRenderEffect"))
 }
 
 #[inline]
@@ -660,19 +663,22 @@ fn fingerprint_primary_solid_fn(
         return Some(SolidPrimitive::MergeProps);
     }
 
-    // 11. `splitProps(props, ...keys)`
+    // 11. `splitProps(props, ...keys)` — require Solid's Proxy/descriptor trap signature (or
+    //     explicit `solid-js` provenance) so unrelated helper functions using `Set` + `keys`/`other`
+    //     in non-Solid server bundles never false-positive as Solid `splitProps`.
     if (has_rest || param_count >= 2)
-        && (body.contains("Proxy") || body.contains("Set"))
-        && (body.contains("blocked")
-            || body.contains("other")
-            || (body.contains("keys") && body.contains("Set"))
+        && ((from_solid_prov && name == "splitProps")
+            || (body.contains("Proxy")
+                && (body.contains("blocked")
+                    || body.contains("propTraps")
+                    || body.contains("getOwnPropertyDescriptor")
+                    || (has_rest && param_count == 1 && body.contains("new Set("))
+                    || name == "splitProps"))
             || (has_rest
                 && param_count == 1
                 && body.contains("new Set(")
-                && (body.contains("Proxy")
-                    || body.contains("Object.defineProperty")
-                    || body.contains("getOwnPropertyDescriptor")))
-            || name == "splitProps")
+                && body.contains("Object.defineProperty")
+                && body.contains("getOwnPropertyDescriptor")))
     {
         return Some(SolidPrimitive::SplitProps);
     }

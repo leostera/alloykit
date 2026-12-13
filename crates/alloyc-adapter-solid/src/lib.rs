@@ -565,4 +565,35 @@ export const html = renderToString(() =>
             "unexpected SSR output:\n{out}"
         );
     }
+
+    #[test]
+    fn no_false_positive_split_props_on_non_solid_server_bundle() {
+        let src = r#"
+function splitProps(obj, keys) {
+  const s = new Set(keys);
+  const picked = {};
+  const other = {};
+  for (const k of Object.keys(obj)) {
+    if (s.has(k)) picked[k] = obj[k];
+    else other[k] = obj[k];
+  }
+  return [picked, other];
+}
+function createComponent(tag, opts) {
+  return { tag, opts };
+}
+export function handle(req) {
+  const [a, b] = splitProps(req, ["id"]);
+  return createComponent("div", { a, b });
+}
+"#;
+        let (_out, res) = run_adapter(src);
+        assert_eq!(res.compiled_sites, 0);
+        assert!(res.edits.is_empty());
+        assert!(
+            res.diagnostics.is_empty(),
+            "non-Solid server bundle must emit ZERO Solid diagnostics, got: {:?}",
+            res.diagnostics
+        );
+    }
 }
