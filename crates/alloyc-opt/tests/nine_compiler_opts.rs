@@ -1,5 +1,6 @@
 use alloyc_air::{
-    ObjectEntriesLoop, StringDispatchMode, CLOUDFLARE_WORKERD_V8, NODEJS_NODE_V8, OVEN_BUN_JSC,
+    ObjectEntriesLoop, OptimizePreset, StringDispatchMode, CLOUDFLARE_WORKERD_V8, NODEJS_NODE_V8,
+    OVEN_BUN_JSC,
 };
 use alloyc_mir::apply_text_edits;
 use alloyc_opt::{
@@ -349,5 +350,84 @@ export function run(op, x, y) {
         run_node_mjs(&format!("{src}\n{driver}")),
         run_node_mjs(&format!("{v8_code}\n{driver}"))
     );
+}
+
+#[test]
+fn optimize_preset_size_balanced_speed_differentiate_output() {
+    let src = r#"
+function formatTag(prefix, x) {
+  if (prefix === "fast") {
+    return "FAST:" + String(x) + ":" + String(x * 2);
+  }
+  return prefix + ":" + String(x);
+}
+export function h1(a, b) {
+  const sum = a + b;
+  return { kind: "alpha", total: sum * 3 + 1, label: "tag-alpha" };
+}
+export function h2(a, b) {
+  const sum = a + b;
+  return { kind: "beta", total: sum * 3 + 1, label: "tag-beta" };
+}
+export function h3(a, b) {
+  const sum = a + b;
+  return { kind: "gamma", total: sum * 3 + 1, label: "tag-gamma" };
+}
+export function h4(a, b) {
+  const sum = a + b;
+  return { kind: "delta", total: sum * 3 + 1, label: "tag-delta" };
+}
+export function runFast(n, dyn) {
+  return formatTag("fast", n) + "|" + formatTag("other", n) + "|" + formatTag(dyn, n);
+}
+"#;
+    let compile_with = |preset: OptimizePreset| {
+        compile_bundle(
+            src,
+            &[],
+            &CompileOptions {
+                file_path: "preset.mjs",
+                source_map_json: None,
+                target: CLOUDFLARE_WORKERD_V8.with_optimize(preset),
+                enable_adapters: false,
+                enable_const_fold: true,
+                minify: true,
+                compute_gzip_stats: false,
+            },
+        )
+        .expect("compile should succeed")
+    };
+
+    let size_res = compile_with(OptimizePreset::Size);
+    let bal_res = compile_with(OptimizePreset::Balanced);
+    let speed_res = compile_with(OptimizePreset::Speed);
+
+    assert!(
+        size_res.code.len() < speed_res.code.len(),
+        "--optimize size ({}) must be strictly smaller than --optimize speed ({}):\nsize:\n{}\nspeed:\n{}",
+        size_res.code.len(),
+        speed_res.code.len(),
+        size_res.code,
+        speed_res.code
+    );
+    assert_ne!(
+        size_res.code, bal_res.code,
+        "--optimize size and balanced must differ when specialize/fn_merge thresholds apply"
+    );
+    assert_ne!(
+        bal_res.code, speed_res.code,
+        "--optimize balanced and speed must differ when fn_merge/inline thresholds apply"
+    );
+
+    let driver = r#"console.log(JSON.stringify([h1(2,3), h2(2,3), h3(2,3), h4(2,3), runFast(7, "dyn")]));"#;
+    let expected = run_node_mjs(&format!("{src}\n{driver}"));
+    for (label, res) in [("size", &size_res), ("balanced", &bal_res), ("speed", &speed_res)] {
+        assert_eq!(
+            run_node_mjs(&format!("{}\n{driver}", res.code)),
+            expected,
+            "runtime mismatch under --optimize {label}:\n{}",
+            res.code
+        );
+    }
 }
 

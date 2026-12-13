@@ -34,11 +34,41 @@ pub enum ObjectEntriesLoop {
     KeysIndexed,
 }
 
+/// High-level optimization preset controlling size vs throughput trade-offs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OptimizePreset {
+    #[default]
+    Balanced,
+    Size,
+    Speed,
+}
+
+impl OptimizePreset {
+    pub fn parse(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "balanced" | "default" => Some(Self::Balanced),
+            "size" | "small" | "min" | "os" | "oz" => Some(Self::Size),
+            "speed" | "fast" | "perf" | "o3" => Some(Self::Speed),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::Size => "size",
+            Self::Speed => "speed",
+        }
+    }
+}
+
 /// Target profile mirroring `@alloykit/core`'s AIR Target Triples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct TargetProfile {
     pub triple: &'static str,
     pub engine: TargetEngine,
+    pub optimize: OptimizePreset,
     pub string_dispatch_mode: StringDispatchMode,
     pub string_dispatch_threshold: usize,
     pub auto_free_min_bytes: usize,
@@ -64,6 +94,7 @@ pub struct TargetProfile {
 pub const CLOUDFLARE_WORKERD_V8: TargetProfile = TargetProfile {
     triple: "cloudflare-workerd-v8",
     engine: TargetEngine::V8,
+    optimize: OptimizePreset::Balanced,
     string_dispatch_mode: StringDispatchMode::MapIntSwitch,
     string_dispatch_threshold: 12,
     auto_free_min_bytes: 4096,
@@ -88,6 +119,7 @@ pub const CLOUDFLARE_WORKERD_V8: TargetProfile = TargetProfile {
 pub const GOOGLE_CHROMIUM_V8: TargetProfile = TargetProfile {
     triple: "google-chromium-v8",
     engine: TargetEngine::V8,
+    optimize: OptimizePreset::Balanced,
     string_dispatch_mode: StringDispatchMode::MapIntSwitch,
     string_dispatch_threshold: 12,
     auto_free_min_bytes: 4096,
@@ -112,6 +144,7 @@ pub const GOOGLE_CHROMIUM_V8: TargetProfile = TargetProfile {
 pub const NODEJS_NODE_V8: TargetProfile = TargetProfile {
     triple: "nodejs-node-v8",
     engine: TargetEngine::V8,
+    optimize: OptimizePreset::Balanced,
     string_dispatch_mode: StringDispatchMode::MapIntSwitch,
     string_dispatch_threshold: 12,
     auto_free_min_bytes: 4096,
@@ -136,6 +169,7 @@ pub const NODEJS_NODE_V8: TargetProfile = TargetProfile {
 pub const OVEN_BUN_JSC: TargetProfile = TargetProfile {
     triple: "oven-bun-jsc",
     engine: TargetEngine::Jsc,
+    optimize: OptimizePreset::Balanced,
     string_dispatch_mode: StringDispatchMode::Native,
     string_dispatch_threshold: 16,
     auto_free_min_bytes: 8192,
@@ -160,6 +194,7 @@ pub const OVEN_BUN_JSC: TargetProfile = TargetProfile {
 pub const APPLE_WEBKIT_JSC: TargetProfile = TargetProfile {
     triple: "apple-webkit-jsc",
     engine: TargetEngine::Jsc,
+    optimize: OptimizePreset::Balanced,
     string_dispatch_mode: StringDispatchMode::Native,
     string_dispatch_threshold: 16,
     auto_free_min_bytes: 8192,
@@ -184,6 +219,7 @@ pub const APPLE_WEBKIT_JSC: TargetProfile = TargetProfile {
 pub const MOZILLA_FIREFOX_SPIDERMONKEY: TargetProfile = TargetProfile {
     triple: "mozilla-firefox-spidermonkey",
     engine: TargetEngine::SpiderMonkey,
+    optimize: OptimizePreset::Balanced,
     string_dispatch_mode: StringDispatchMode::MapIntSwitch,
     string_dispatch_threshold: 12,
     auto_free_min_bytes: 8192,
@@ -208,6 +244,7 @@ pub const MOZILLA_FIREFOX_SPIDERMONKEY: TargetProfile = TargetProfile {
 pub const ORACLE_GRAALJS: TargetProfile = TargetProfile {
     triple: "oracle-graaljs",
     engine: TargetEngine::GraalJs,
+    optimize: OptimizePreset::Balanced,
     string_dispatch_mode: StringDispatchMode::MapIntSwitch,
     string_dispatch_threshold: 12,
     auto_free_min_bytes: 8192,
@@ -232,6 +269,7 @@ pub const ORACLE_GRAALJS: TargetProfile = TargetProfile {
 pub const GENERIC_ES_ANY: TargetProfile = TargetProfile {
     triple: "generic-es-any",
     engine: TargetEngine::Any,
+    optimize: OptimizePreset::Balanced,
     string_dispatch_mode: StringDispatchMode::Native,
     string_dispatch_threshold: 16,
     auto_free_min_bytes: 4096,
@@ -252,6 +290,29 @@ pub const GENERIC_ES_ANY: TargetProfile = TargetProfile {
     ctx_scalarize_allow_undef_pad: false,
     mono_shape_max_pad_fields: 0,
 };
+
+impl TargetProfile {
+    /// Return a copy of this target profile calibrated for the requested optimization preset.
+    pub const fn with_optimize(mut self, preset: OptimizePreset) -> Self {
+        self.optimize = preset;
+        match preset {
+            OptimizePreset::Balanced => {}
+            OptimizePreset::Size => {
+                // Avoid emitting hoisted Map/switch boilerplate for small string switches.
+                if self.string_dispatch_threshold < 20 {
+                    self.string_dispatch_threshold = 20;
+                }
+            }
+            OptimizePreset::Speed => {
+                // Allow slightly earlier jump-table lowering on V8/JSC for hot dispatch.
+                if self.string_dispatch_threshold > 8 {
+                    self.string_dispatch_threshold = 8;
+                }
+            }
+        }
+        self
+    }
+}
 
 /// Resolve any canonical `<vendor>-<runtime>-<engine>` AIR target triple or short alias.
 pub fn resolve_target_profile(input: &str) -> Option<TargetProfile> {

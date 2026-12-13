@@ -14,7 +14,7 @@ use alloyc_adapter_svelte::SvelteAdapter;
 use alloyc_adapter_trpc::TrpcAdapter;
 use alloyc_adapter_vue::VueAdapter;
 use alloyc_adapter_xstate::XStateAdapter;
-use alloyc_air::target::{resolve_target_profile, GENERIC_ES_ANY};
+use alloyc_air::target::{resolve_target_profile, OptimizePreset, GENERIC_ES_ANY};
 use alloyc_opt::{compile_bundle, CompileOptions};
 use clap::Parser;
 use diagnostics_fmt::{
@@ -73,7 +73,7 @@ struct Cli {
 
     /// Optimization preset (speed | balanced | size)
     #[arg(long = "optimize", default_value = "balanced")]
-    _optimize: String,
+    optimize: String,
 
     /// JS output syntax target (compatibility flag)
     #[arg(long = "es-target", default_value = "es2022")]
@@ -169,7 +169,10 @@ fn run_single_file(cli: &Cli, input_path: &Path, out_path: Option<&Path>) -> Res
         }
     };
 
-    let target = resolve_target_profile(&cli.target).unwrap_or(GENERIC_ES_ANY);
+    let opt_preset = OptimizePreset::parse(&cli.optimize).unwrap_or(OptimizePreset::Balanced);
+    let target = resolve_target_profile(&cli.target)
+        .unwrap_or(GENERIC_ES_ANY)
+        .with_optimize(opt_preset);
     let schema = SchemaAdapter;
     let hono = HonoAdapter;
     let nextjs = NextjsAdapter;
@@ -239,7 +242,10 @@ fn run_directory(cli: &Cli) -> Result<(), CliError> {
         }
     }
 
-    let target = resolve_target_profile(&cli.target).unwrap_or(GENERIC_ES_ANY);
+    let opt_preset = OptimizePreset::parse(&cli.optimize).unwrap_or(OptimizePreset::Balanced);
+    let target = resolve_target_profile(&cli.target)
+        .unwrap_or(GENERIC_ES_ANY)
+        .with_optimize(opt_preset);
     let out_dir = cli.out.as_deref().unwrap_or(&cli.input);
     let report = compile_directory(
         &cli.input,

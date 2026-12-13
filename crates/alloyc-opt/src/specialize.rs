@@ -22,6 +22,7 @@
 //! never bloats, and 100% sound (non-exported, non-recursive, no `this`/`arguments`/`super`,
 //! no param reassignment, no `eval`/`with`, no shadowing).
 
+use alloyc_air::{OptimizePreset, TargetProfile, CLOUDFLARE_WORKERD_V8};
 use alloyc_mir::{
     overlaps_any_span, pick_safe_prefix, push_binding_names, unwrap_parens, ByteSpan, ScopeStack,
     TextEdit,
@@ -47,6 +48,29 @@ pub struct SpecializeOutput {
 
 /// Run Zig-style mixed static/dynamic partial specialization over private functions.
 pub fn run_specialize_pass(program: &Program<'_>, source: &str) -> SpecializeOutput {
+    run_specialize_pass_for_target(program, source, &CLOUDFLARE_WORKERD_V8)
+}
+
+/// Target-aware partial specialization pass respecting `target.optimize`:
+/// - `OptimizePreset::Size`: skips cloning to avoid code-size growth.
+/// - `OptimizePreset::Balanced`: default calibrated budgets (`480` bytes, max `6` clones).
+/// - `OptimizePreset::Speed`: wider budgets (`960` bytes, max `16` clones).
+pub fn run_specialize_pass_for_target(
+    program: &Program<'_>,
+    source: &str,
+    target: &TargetProfile,
+) -> SpecializeOutput {
+    let (max_body_bytes, max_clones) = match target.optimize {
+        OptimizePreset::Size => {
+            return SpecializeOutput {
+                edits: Vec::new(),
+                specialized_clones: 0,
+                rewritten_calls: 0,
+            };
+        }
+        OptimizePreset::Balanced => (MAX_FN_BODY_BYTES, MAX_CLONES_PER_MODULE),
+        OptimizePreset::Speed => (MAX_FN_BODY_BYTES * 2, 16),
+    };
     if !source.contains("function ") {
         return SpecializeOutput {
             edits: Vec::new(),
@@ -97,7 +121,7 @@ pub fn run_specialize_pass(program: &Program<'_>, source: &str) -> SpecializeOut
             if exported.contains(name) || cands.contains_key(name) {
                 continue;
             }
-            if let Some(cand) = analyze_spec_candidate(name, f, source) {
+            if let Some(cand) = analyze_spec_candidate(name, f, source, max_body_bytes) {
                 cands.insert(name.to_string(), cand);
             }
         }
@@ -161,7 +185,7 @@ pub fn run_specialize_pass(program: &Program<'_>, source: &str) -> SpecializeOut
         let helper_name = if let Some((existing, _, _)) = clone_map.get(&key) {
             existing.clone()
         } else {
-            if helper_order.len() >= MAX_CLONES_PER_MODULE {
+            if helper_order.len() >= max_clones {
                 continue;
             }
             let hname = format!("{prefix}{}", helper_order.len());
@@ -237,14 +261,19 @@ struct SpecFnCand {
     body_inner_src: String,
 }
 
-fn analyze_spec_candidate(name: &str, f: &Function<'_>, source: &str) -> Option<SpecFnCand> {
+fn analyze_spec_candidate(
+    name: &str,
+    f: &Function<'_>,
+    source: &str,
+    max_body_bytes: usize,
+) -> Option<SpecFnCand> {
     if f.params.rest.is_some() || f.params.items.len() < 2 || f.params.items.len() > MAX_PARAMS {
         return None;
     }
     let body = f.body.as_ref()?;
     let bspan = body.span;
     let blen = (bspan.end - bspan.start) as usize;
-    if !(20..=MAX_FN_BODY_BYTES).contains(&blen) {
+    if !(20..=max_body_bytes).contains(&blen) {
         return None;
     }
     let raw_body = &source[bspan.start as usize..bspan.end as usize];

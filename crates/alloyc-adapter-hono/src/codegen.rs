@@ -519,7 +519,7 @@ pub fn emit_hono_fetch_with_hoist(
         )
     };
     body.push_str(&format!(
-        "const __ak_m = __ak_req.method;\nconst __ak_isHead = __ak_m === \"HEAD\";\nconst __ak_em = __ak_isHead ? \"GET\" : __ak_m;\n{path_init}const __ak_hs = [];\n{}",
+        "const __ak_m = __ak_req.method;\nconst __ak_isHead = __ak_m === \"HEAD\";\nconst __ak_em = __ak_isHead ? \"GET\" : __ak_m;\n{path_init}let __ak_hs = [];\n{}",
         if app.track_route_meta { "const __ak_mr = [];\n" } else { "" }
     ));
 
@@ -574,12 +574,28 @@ pub fn emit_hono_fetch_with_hoist(
 
     let make_push_stmts = |ri: usize, params_expr: &str| -> String {
         let (handler_refs, meta_var) = &route_push_fn_data[ri];
-        let mut s = String::new();
-        for h_ref in handler_refs {
-            s.push_str(&format!("__ak_hs.push({h_ref}, {params_expr});"));
-            if let Some(rd_var) = meta_var {
-                s.push_str(&format!("__ak_mr.push({rd_var});"));
+        if handler_refs.is_empty() {
+            return String::new();
+        }
+        let mut hs_args = String::new();
+        for (i, h_ref) in handler_refs.iter().enumerate() {
+            if i > 0 {
+                hs_args.push(',');
             }
+            hs_args.push_str(h_ref);
+            hs_args.push(',');
+            hs_args.push_str(params_expr);
+        }
+        let mut s = format!("__ak_hs.push({hs_args});");
+        if let Some(rd_var) = meta_var {
+            let mut mr_args = String::new();
+            for i in 0..handler_refs.len() {
+                if i > 0 {
+                    mr_args.push(',');
+                }
+                mr_args.push_str(rd_var);
+            }
+            s.push_str(&format!("__ak_mr.push({mr_args});"));
         }
         s
     };
@@ -654,6 +670,16 @@ pub fn emit_hono_fetch_with_hoist(
         }
     };
 
+    // Track whether any `ALL` / `HEAD` route exists and total routes per method so isolated
+    // static route arms can reuse a single registration-time hoisted readonly `__ak_hs` array
+    // with zero per-request `.push()` or array allocation.
+    let has_any_all = app.routes.iter().any(|r| r.method == HttpMethod::All);
+    let has_any_head = app.routes.iter().any(|r| r.method == HttpMethod::Head);
+    let mut method_total_routes: FxHashMap<HttpMethod, usize> = FxHashMap::default();
+    for r in &app.routes {
+        *method_total_routes.entry(r.method).or_insert(0) += 1;
+    }
+
     // Stride-2 __ak_hs: [handler0, params0, handler1, params1, ...] (R10-12a: isolated per-route params!)
     // Group contiguous non-ALL/non-HEAD runs by HTTP method (`if / else if` or `switch (__ak_em)`)
     // and dispatch contiguous static runs inside each method via `emit_hoisted_string_dispatch_for_profile`.
@@ -697,23 +723,67 @@ pub fn emit_hono_fetch_with_hoist(
                     {
                         mi += 1;
                     }
-                    // Merge duplicate static paths within this contiguous sub-run in registration order.
+                    let static_slice = &m_indices[s_start..mi];
+                    // Every route for `method` is exclusively inside this static dispatch table
+                    // and no `ALL` (or `HEAD` for `GET`) route can overlap `__ak_hs`.
+                    let isolated_static_run = !has_any_all
+                        && !(method == HttpMethod::Get && has_any_head)
+                        && method_total_routes.get(&method).copied().unwrap_or(0)
+                            == static_slice.len();
+
+                    // Merge duplicate static paths within this contiguous sub-run in registration
+                    // order and coalesce all handler / metadata pushes into a single call per arm.
+                    struct StaticArmAcc {
+                        hs_args: Vec<String>,
+                        mr_args: Vec<String>,
+                        same_span: Option<Option<(usize, usize)>>,
+                    }
                     let mut arm_order: Vec<String> = Vec::new();
-                    let mut arm_bodies: FxHashMap<String, String> = FxHashMap::default();
-                    for &s_ri in &m_indices[s_start..mi] {
+                    let mut arm_accs: FxHashMap<String, StaticArmAcc> = FxHashMap::default();
+                    for &s_ri in static_slice {
                         let key = app.routes[s_ri].path.raw.clone();
-                        let push_stmts = make_push_stmts(s_ri, &ep_ref);
-                        if let Some(existing) = arm_bodies.get_mut(&key) {
-                            existing.push_str(&push_stmts);
-                        } else {
-                            arm_order.push(key.clone());
-                            arm_bodies.insert(key, push_stmts);
+                        let (handler_refs, meta_var) = &route_push_fn_data[s_ri];
+                        let span = app.routes[s_ri].eval_span;
+                        let entry = arm_accs.entry(key.clone()).or_insert_with(|| {
+                            arm_order.push(key);
+                            StaticArmAcc {
+                                hs_args: Vec::new(),
+                                mr_args: Vec::new(),
+                                same_span: Some(span),
+                            }
+                        });
+                        if entry.same_span != Some(span) {
+                            entry.same_span = None;
+                        }
+                        for h_ref in handler_refs {
+                            entry.hs_args.push(h_ref.clone());
+                            entry.hs_args.push(ep_ref.clone());
+                            if let Some(rd_var) = meta_var {
+                                entry.mr_args.push(rd_var.clone());
+                            }
                         }
                     }
                     let arms: Vec<StringDispatchArm> = arm_order
                         .into_iter()
                         .map(|key| {
-                            let body_js = arm_bodies.remove(&key).unwrap_or_default();
+                            let acc = arm_accs.remove(&key).unwrap();
+                            let mut body_js = String::new();
+                            if !acc.hs_args.is_empty() {
+                                let joined = acc.hs_args.join(",");
+                                if isolated_static_run
+                                    && let Some(Some(eval_span)) = acc.same_span
+                                    && let Some(sink) = hoist_sink.as_deref_mut()
+                                {
+                                    let arr_ref =
+                                        sink.hoist(Some(eval_span), format!("[{joined}]"));
+                                    body_js.push_str(&format!("__ak_hs={arr_ref};"));
+                                } else {
+                                    body_js.push_str(&format!("__ak_hs.push({joined});"));
+                                }
+                            }
+                            if !acc.mr_args.is_empty() {
+                                body_js.push_str(&format!("__ak_mr.push({});", acc.mr_args.join(",")));
+                            }
                             StringDispatchArm { key, body_js }
                         })
                         .collect();

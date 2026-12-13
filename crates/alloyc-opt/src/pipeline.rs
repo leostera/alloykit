@@ -9,14 +9,14 @@ use crate::egraph::run_egraph_pass;
 use crate::erase::{compute_dead_library_erase_with_chain, ErasureMarkers};
 use crate::error::CompileError;
 use crate::esm_sweep::{compute_dead_export_edits, compute_dead_import_edits};
-use crate::fn_merge::run_fn_merge_pass;
+use crate::fn_merge::run_fn_merge_pass_for_target;
 use crate::fuel_eval::run_fuel_eval_pass;
 use crate::inline::run_inline_pass_for_target;
 use crate::licm::run_licm_pass_for_target;
 use crate::minify::{minify_js_with_parsed_chain, minify_program_with_chain, MinifyOptions};
 use crate::sccp::run_sccp_pass;
 use crate::sourcemap::{ChainedSourceContext, EditOffsetChain};
-use crate::specialize::run_specialize_pass;
+use crate::specialize::run_specialize_pass_for_target;
 use crate::sroa::run_sroa_pass;
 use crate::trmc::run_trmc_pass;
 use crate::uncurry::run_uncurry_pass_for_target;
@@ -300,7 +300,7 @@ fn finish_from_parsed<'a>(
         }
     }
     if first_dirty.is_none() {
-        let sp0 = run_specialize_pass(&program, code);
+        let sp0 = run_specialize_pass_for_target(&program, code, &options.target);
         if !sp0.edits.is_empty() {
             const_fold_sites += sp0.specialized_clones;
             chain.record_pass(code, &sp0.edits);
@@ -386,7 +386,7 @@ fn finish_from_parsed<'a>(
         }
     }
     if first_dirty.is_none() {
-        let fm0 = run_fn_merge_pass(&program, code);
+        let fm0 = run_fn_merge_pass_for_target(&program, code, &options.target);
         if !fm0.edits.is_empty() {
             const_fold_sites += fm0.merged_functions;
             chain.record_pass(code, &fm0.edits);
@@ -486,7 +486,7 @@ fn finish_from_parsed<'a>(
                     df.edits
                 }
                 5 => {
-                    let sp = run_specialize_pass(&parsed.program, &cur_code);
+                    let sp = run_specialize_pass_for_target(&parsed.program, &cur_code, &options.target);
                     const_fold_sites += sp.specialized_clones;
                     stage = 6;
                     sp.edits
@@ -544,7 +544,7 @@ fn finish_from_parsed<'a>(
                     batch
                 }
                 12 => {
-                    let fm = run_fn_merge_pass(&parsed.program, &cur_code);
+                    let fm = run_fn_merge_pass_for_target(&parsed.program, &cur_code, &options.target);
                     const_fold_sites += fm.merged_functions;
                     stage = 13;
                     fm.edits

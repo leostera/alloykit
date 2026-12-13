@@ -15,6 +15,7 @@
 //!   functions are excluded)
 //! - exact hoisting order (helpers are inserted as `function` declarations at module top).
 
+use alloyc_air::{OptimizePreset, TargetProfile, CLOUDFLARE_WORKERD_V8};
 use alloyc_mir::{
     compute_hoist_insert_pos, overlaps_any_span, pick_safe_prefix, push_binding_names, ByteSpan,
     ScopeStack, TextEdit,
@@ -44,9 +45,33 @@ pub struct FnMergeOutput {
 /// Run generalized exact + constant-parameterized function merging across top-level
 /// functions in `program`.
 pub fn run_fn_merge_pass(program: &Program<'_>, source: &str) -> FnMergeOutput {
+    run_fn_merge_pass_for_target(program, source, &CLOUDFLARE_WORKERD_V8)
+}
+
+/// Target-aware function merging pass respecting `target.optimize`:
+/// - `OptimizePreset::Speed`: skips outlining to avoid extra wrapper call indirection.
+/// - `OptimizePreset::Balanced`: default conservative thresholds (`64B` body, `<=4` slots, `24B` min savings).
+/// - `OptimizePreset::Size`: aggressive outlining (`36B` body, `<=6` slots, `8B` min savings).
+pub fn run_fn_merge_pass_for_target(
+    program: &Program<'_>,
+    source: &str,
+    target: &TargetProfile,
+) -> FnMergeOutput {
+    let (min_body_bytes, max_param_slots, min_net_saved_bytes) = match target.optimize {
+        OptimizePreset::Speed => {
+            return FnMergeOutput {
+                edits: Vec::new(),
+                merged_functions: 0,
+                helper_count: 0,
+                estimated_bytes_saved: 0,
+            };
+        }
+        OptimizePreset::Balanced => (MIN_BODY_BYTES, MAX_PARAM_SLOTS, MIN_NET_SAVED_BYTES),
+        OptimizePreset::Size => (36, 6, 8),
+    };
     let mut candidates: Vec<MergeCandidate> = Vec::new();
     for stmt in &program.body {
-        collect_top_level_candidates(stmt, source, &mut candidates);
+        collect_top_level_candidates(stmt, source, min_body_bytes, &mut candidates);
     }
     if candidates.len() < 2 {
         return FnMergeOutput {
@@ -96,7 +121,7 @@ pub fn run_fn_merge_pass(program: &Program<'_>, source: &str) -> FnMergeOutput {
                 diff_slots.push(slot);
             }
         }
-        if diff_slots.len() > MAX_PARAM_SLOTS {
+        if diff_slots.len() > max_param_slots {
             continue;
         }
 
@@ -155,7 +180,7 @@ pub fn run_fn_merge_pass(program: &Program<'_>, source: &str) -> FnMergeOutput {
         }
 
         let total_new_bytes = helper_decl.len() + 1 + total_wrap_bytes;
-        if total_orig_bytes <= total_new_bytes + MIN_NET_SAVED_BYTES {
+        if total_orig_bytes <= total_new_bytes + min_net_saved_bytes {
             continue;
         }
 
@@ -227,27 +252,28 @@ struct MergeCandidate {
 fn collect_top_level_candidates<'a>(
     stmt: &Statement<'a>,
     source: &str,
+    min_body_bytes: usize,
     out: &mut Vec<MergeCandidate>,
 ) {
     match stmt {
         Statement::FunctionDeclaration(f) => {
             let own_name = f.id.as_ref().map(|id| id.name.as_str());
-            if let Some(c) = analyze_function(f, own_name, source) {
+            if let Some(c) = analyze_function(f, own_name, source, min_body_bytes) {
                 out.push(c);
             }
         }
         Statement::VariableDeclaration(vd) => {
-            collect_var_decl_candidates(vd, source, out);
+            collect_var_decl_candidates(vd, source, min_body_bytes, out);
         }
         Statement::ExportDeclaration(ed) => match &ed.declaration {
             Declaration::FunctionDeclaration(f) => {
                 let own_name = f.id.as_ref().map(|id| id.name.as_str());
-                if let Some(c) = analyze_function(f, own_name, source) {
+                if let Some(c) = analyze_function(f, own_name, source, min_body_bytes) {
                     out.push(c);
                 }
             }
             Declaration::VariableDeclaration(vd) => {
-                collect_var_decl_candidates(vd, source, out);
+                collect_var_decl_candidates(vd, source, min_body_bytes, out);
             }
             _ => {}
         },
@@ -258,6 +284,7 @@ fn collect_top_level_candidates<'a>(
 fn collect_var_decl_candidates<'a>(
     vd: &VariableDeclaration<'a>,
     source: &str,
+    min_body_bytes: usize,
     out: &mut Vec<MergeCandidate>,
 ) {
     for decl in &vd.declarations {
@@ -269,12 +296,12 @@ fn collect_var_decl_candidates<'a>(
         match init {
             Expression::FunctionExpression(f) => {
                 let fn_name = f.id.as_ref().map(|id| id.name.as_str()).or(own_name);
-                if let Some(c) = analyze_function(f, fn_name, source) {
+                if let Some(c) = analyze_function(f, fn_name, source, min_body_bytes) {
                     out.push(c);
                 }
             }
             Expression::ArrowFunctionExpression(af) => {
-                if let Some(c) = analyze_arrow(af, own_name, source) {
+                if let Some(c) = analyze_arrow(af, own_name, source, min_body_bytes) {
                     out.push(c);
                 }
             }
@@ -302,6 +329,7 @@ fn analyze_function<'a>(
     func: &Function<'a>,
     own_name: Option<&str>,
     source: &str,
+    min_body_bytes: usize,
 ) -> Option<MergeCandidate> {
     if func.generator {
         return None;
@@ -312,7 +340,7 @@ fn analyze_function<'a>(
         start: body.span.start as usize,
         end: body.span.end as usize,
     };
-    if body_span.end - body_span.start < MIN_BODY_BYTES {
+    if body_span.end - body_span.start < min_body_bytes {
         return None;
     }
     build_candidate(
@@ -330,6 +358,7 @@ fn analyze_arrow<'a>(
     af: &ArrowFunctionExpression<'a>,
     own_name: Option<&str>,
     source: &str,
+    min_body_bytes: usize,
 ) -> Option<MergeCandidate> {
     let param_names = extract_simple_params(&af.params)?;
     if let Some(expr) = af.body.as_expression() {
@@ -337,7 +366,7 @@ fn analyze_arrow<'a>(
             start: expr.span().start as usize,
             end: expr.span().end as usize,
         };
-        if body_span.end - body_span.start < MIN_BODY_BYTES {
+        if body_span.end - body_span.start < min_body_bytes {
             return None;
         }
         build_candidate(
@@ -354,7 +383,7 @@ fn analyze_arrow<'a>(
             start: fb.span.start as usize,
             end: fb.span.end as usize,
         };
-        if body_span.end - body_span.start < MIN_BODY_BYTES {
+        if body_span.end - body_span.start < min_body_bytes {
             return None;
         }
         build_candidate(

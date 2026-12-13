@@ -11,7 +11,7 @@ use alloyc_adapter_svelte::SvelteAdapter;
 use alloyc_adapter_trpc::TrpcAdapter;
 use alloyc_adapter_vue::VueAdapter;
 use alloyc_adapter_xstate::XStateAdapter;
-use alloyc_air::target::{resolve_target_profile, GENERIC_ES_ANY};
+use alloyc_air::target::{resolve_target_profile, OptimizePreset, GENERIC_ES_ANY};
 use alloyc_opt::{compile_bundle, CompileOptions, CompileStats, CompileTimings};
 use napi::Result;
 use napi_derive::napi;
@@ -22,6 +22,7 @@ pub struct NapiCompileOptions {
     pub file_path: Option<String>,
     pub source_map_json: Option<String>,
     pub target: Option<String>,
+    pub optimize: Option<String>,
     pub enable_adapters: Option<bool>,
     pub enable_const_fold: Option<bool>,
     pub minify: Option<bool>,
@@ -163,7 +164,14 @@ pub fn compile_bundle_sync(
     let opts = options.unwrap_or_default();
     let file_path = opts.file_path.as_deref().unwrap_or("bundle.mjs");
     let target_name = opts.target.as_deref().unwrap_or("cloudflare-workerd-v8");
-    let target = resolve_target_profile(target_name).unwrap_or(GENERIC_ES_ANY);
+    let opt_preset = opts
+        .optimize
+        .as_deref()
+        .and_then(OptimizePreset::parse)
+        .unwrap_or(OptimizePreset::Balanced);
+    let target = resolve_target_profile(target_name)
+        .unwrap_or(GENERIC_ES_ANY)
+        .with_optimize(opt_preset);
 
     let schema = SchemaAdapter;
     let hono = HonoAdapter;

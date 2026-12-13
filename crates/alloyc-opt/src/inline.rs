@@ -1,4 +1,4 @@
-use alloyc_air::{TargetProfile, CLOUDFLARE_WORKERD_V8};
+use alloyc_air::{OptimizePreset, TargetProfile, CLOUDFLARE_WORKERD_V8};
 use alloyc_mir::{pick_safe_prefix, push_binding_names, push_binding_names_filtered, push_stmt_decl_names as push_stmt_decls, push_stmt_decl_names_filtered as push_stmt_decls_filtered, unwrap_parens, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentTarget, AssignmentTargetMaybeDefault,
@@ -11,9 +11,12 @@ use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 const MAX_SINGLE_INLINE_CHARS: usize = 180;
+const MAX_SPEED_SINGLE_INLINE_CHARS: usize = 320;
 const MAX_MULTI_INLINE_CHARS: usize = 64;
 const MAX_MULTI_TOTAL_CHARS: usize = 280;
-// Browser targets prioritize wire/parse size on cold UI chunks: keep single-use
+const MAX_SPEED_MULTI_INLINE_CHARS: usize = 128;
+const MAX_SPEED_MULTI_TOTAL_CHARS: usize = 560;
+// Browser & `--optimize size` targets prioritize wire/parse size: keep single-use
 // inlining (which DCEs the callee) and restrict multi-call inlining to tiny expressions.
 const MAX_BROWSER_MULTI_INLINE_CHARS: usize = 24;
 const MAX_BROWSER_MULTI_TOTAL_CHARS: usize = 96;
@@ -78,15 +81,32 @@ pub fn run_inline_pass_for_target(
 
     let is_browser_target =
         matches!(target.triple, "google-chromium-v8" | "apple-webkit-jsc");
-    let max_multi = if is_browser_target {
-        MAX_BROWSER_MULTI_INLINE_CHARS
-    } else {
-        MAX_MULTI_INLINE_CHARS
-    };
-    let max_multi_total = if is_browser_target {
-        MAX_BROWSER_MULTI_TOTAL_CHARS
-    } else {
-        MAX_MULTI_TOTAL_CHARS
+    let (max_single, max_multi, max_multi_total) = match target.optimize {
+        OptimizePreset::Size => (
+            MAX_SINGLE_INLINE_CHARS,
+            MAX_BROWSER_MULTI_INLINE_CHARS,
+            MAX_BROWSER_MULTI_TOTAL_CHARS,
+        ),
+        OptimizePreset::Speed => (
+            MAX_SPEED_SINGLE_INLINE_CHARS,
+            MAX_SPEED_MULTI_INLINE_CHARS,
+            MAX_SPEED_MULTI_TOTAL_CHARS,
+        ),
+        OptimizePreset::Balanced => {
+            if is_browser_target {
+                (
+                    MAX_SINGLE_INLINE_CHARS,
+                    MAX_BROWSER_MULTI_INLINE_CHARS,
+                    MAX_BROWSER_MULTI_TOTAL_CHARS,
+                )
+            } else {
+                (
+                    MAX_SINGLE_INLINE_CHARS,
+                    MAX_MULTI_INLINE_CHARS,
+                    MAX_MULTI_TOTAL_CHARS,
+                )
+            }
+        }
     };
 
     let mut allowed: FxHashSet<String> = FxHashSet::default();
@@ -97,7 +117,7 @@ pub fn run_inline_pass_for_target(
         }
         let body_len = cand.body_src.len();
         let fits = if count == 1 {
-            body_len <= MAX_SINGLE_INLINE_CHARS
+            body_len <= max_single
         } else {
             body_len <= max_multi && body_len * count <= max_multi_total
         };

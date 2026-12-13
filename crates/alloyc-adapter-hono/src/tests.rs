@@ -496,3 +496,65 @@ fn middleware_factories_hoist_once_at_registration_and_methods_group_into_switch
     );
 }
 
+#[test]
+fn coalesced_middleware_push_and_isolated_static_hoisted_hs() {
+    // Case A: global `*` middleware + 5-handler static route + matchedRoutes tracking.
+    // Must coalesce the 5 route handlers into ONE `__ak_hs.push(...)` and ONE `__ak_mr.push(...)`
+    // (NOT 10 separate `.push()` calls).
+    let src_global = r#"
+import { Hono } from "hono";
+import { matchedRoutes } from "hono/route";
+const app = new Hono();
+const mw1 = async (c, next) => { await next(); };
+const mw2 = async (c, next) => { await next(); };
+const mw3 = async (c, next) => { await next(); };
+const mw4 = async (c, next) => { await next(); };
+app.use("*", mw1);
+app.get("/multi", mw1, mw2, mw3, mw4, (c) => c.json({ p: c.req.routePath }));
+export default app;
+"#;
+    let (out_a, res_a) = run_adapter_for_target(src_global, &CLOUDFLARE_WORKERD_V8);
+    assert!(res_a.compiled_sites >= 1);
+    let fetch_pos_a = out_a.find("function __ak_rh_fetch_0(").unwrap();
+    let fetch_end_a = out_a[fetch_pos_a..].find("\nfunction ").unwrap_or(out_a.len() - fetch_pos_a);
+    let fetch_a = &out_a[fetch_pos_a..fetch_pos_a + fetch_end_a];
+    // 1 push for `*` + 1 coalesced push for `/multi` = 2 total `__ak_hs.push(` (was 6!).
+    assert_eq!(
+        fetch_a.matches("__ak_hs.push(").count(),
+        2,
+        "expected 2 coalesced __ak_hs.push calls (1 global + 1 for 5-handler route):\n{fetch_a}"
+    );
+    assert_eq!(
+        fetch_a.matches("__ak_mr.push(").count(),
+        2,
+        "expected 2 coalesced __ak_mr.push calls (1 global + 1 for 5-handler route):\n{fetch_a}"
+    );
+
+    // Case B: isolated static routes with multi-middleware (NO global `*` or regex routes).
+    // Must hoist the readonly `__ak_hs` array once at registration and emit ZERO `.push(`.
+    let src_isolated = r#"
+import { Hono } from "hono";
+const app = new Hono();
+const mw1 = async (c, next) => { await next(); };
+const mw2 = async (c, next) => { await next(); };
+const mw3 = async (c, next) => { await next(); };
+app.get("/a", mw1, mw2, mw3, (c) => c.text("a"));
+app.get("/b", mw1, mw2, (c) => c.text("b"));
+export default app;
+"#;
+    let (out_b, res_b) = run_adapter_for_target(src_isolated, &CLOUDFLARE_WORKERD_V8);
+    assert!(res_b.compiled_sites >= 1);
+    let fetch_pos_b = out_b.find("function __ak_rh_fetch_0(").unwrap();
+    let fetch_end_b = out_b[fetch_pos_b..].find("\nfunction ").unwrap_or(out_b.len() - fetch_pos_b);
+    let fetch_b = &out_b[fetch_pos_b..fetch_pos_b + fetch_end_b];
+    assert_eq!(
+        fetch_b.matches("__ak_hs.push(").count(),
+        0,
+        "isolated static routes must reuse hoisted readonly hs arrays with ZERO .push():\n{fetch_b}"
+    );
+    assert!(
+        fetch_b.contains("__ak_hs="),
+        "isolated static routes must assign hoisted __ak_hs array:\n{fetch_b}"
+    );
+}
+
