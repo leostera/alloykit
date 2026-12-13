@@ -1167,9 +1167,9 @@ pub fn compile_bundle_with_hints(
                         &cur_code,
                         &ad_state.erased_packages,
                         &markers,
-                        None,
+                        provenance.as_ref(),
                         0,
-                        None,
+                        Some(&chain),
                     );
                     if out.edits.is_empty() {
                         let erase_ms = round_ms(t_erase.elapsed());
@@ -1258,13 +1258,9 @@ pub fn compile_bundle_with_hints(
             init_markers: &ad_state.erasure_init_markers,
             decl_markers: &ad_state.erasure_decl_markers,
         };
-        // When no adapter rewrote code inside this chunk (e.g. Pass 3 producer erasure after
-        // dead-export removal), pass original SourceMap V3 provenance mapped via EditOffsetChain!
-        let erase_prov = if ad_state.adapter_sites == 0 {
-            provenance.as_ref()
-        } else {
-            None
-        };
+        // Map verbatim post-adapter byte offsets back to original SourceMap V3 provenance
+        // via EditOffsetChain (`map_verbatim_to_original` returns `None` for synthesized edits).
+        let erase_prov = provenance.as_ref();
         let erase_chain = if erase_prov.is_some() {
             Some(&chain)
         } else {

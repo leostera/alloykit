@@ -6,7 +6,8 @@ mod static_zod;
 
 use crate::codegen::{
     emit_alloykit_compiled_parser, emit_arktype_parser, emit_json_parser, emit_json_schema_expr,
-    emit_stringify, emit_valibot_parser, emit_yup_parser, emit_zod_parser,
+    emit_stringify, emit_valibot_parser, emit_valibot_parser_shared, emit_yup_parser,
+    emit_zod_parser, emit_zod_parser_shared, VALIBOT_SHARED_HELPERS, ZOD_SHARED_HELPERS,
 };
 use crate::ir::SchemaIr;
 use alloyc_adapter::{
@@ -1388,6 +1389,9 @@ struct InlineTarget {
     tmp: String,
     start: usize,
     end: usize,
+    arg_start: usize,
+    arg_end: usize,
+    pure_opts: bool,
     kind: CompileSiteKind,
 }
 
@@ -1396,6 +1400,7 @@ struct CompileSite {
     call_end: usize,
     arg_start: usize,
     arg_end: usize,
+    pure_opts: bool,
     refs: Vec<String>,
     kind: CompileSiteKind,
 }
@@ -2122,6 +2127,9 @@ impl BundleAdapter for SchemaAdapter {
                 tmp,
                 start: *start,
                 end: *end,
+                arg_start: *start,
+                arg_end: *end,
+                pure_opts: true,
                 kind: CompileSiteKind::InlineValidator,
             });
         }
@@ -2138,6 +2146,9 @@ impl BundleAdapter for SchemaAdapter {
                 tmp,
                 start: site.call_start,
                 end: site.call_end,
+                arg_start: site.arg_start,
+                arg_end: site.arg_end,
+                pure_opts: site.pure_opts,
                 kind: site.kind,
             });
         }
@@ -2818,7 +2829,66 @@ impl BundleAdapter for SchemaAdapter {
             }
         }
 
-        // 5. Emit monomorphic parsers for every safe compiled schema var, inline zValidator schema, and compile() site
+        // 5. Emit monomorphic parsers for every safe compiled schema var, inline zValidator schema, and compile() site.
+        // Pre-count Valibot & Zod parsers to decide whether to hoist shared module-level helpers
+        // (`__ak_vpath` + `__ak_vfiss` for Valibot, `__ak_zerr` for Zod) once per bundle (>= 2 schemas).
+        let mut valibot_emit_count = 0usize;
+        let mut zod_emit_count = 0usize;
+        for var_name in &root_vars {
+            if !safe_root_vars.contains(var_name) || compile_decl_vars.contains(var_name) {
+                continue;
+            }
+            if let Some(insp) = inspected_map.get(var_name) {
+                if insp.vendor == "valibot" {
+                    valibot_emit_count += 1;
+                } else if insp.vendor == "zod" {
+                    zod_emit_count += 1;
+                }
+            }
+        }
+        for (idx, target) in inline_targets.iter().enumerate() {
+            let Some(insp) = inspected_map.get(&target.tmp) else {
+                continue;
+            };
+            let is_escaped_zod = target.kind == CompileSiteKind::ZodCompile
+                && (unsafe_inline_targets.contains(&idx)
+                    || inline_target_owner[idx]
+                        .as_ref()
+                        .is_some_and(|vn| !safe_root_vars.contains(vn)));
+            if is_escaped_zod {
+                continue;
+            }
+            if unsafe_inline_targets.contains(&idx) {
+                continue;
+            }
+            match target.kind {
+                CompileSiteKind::ZodCompile => zod_emit_count += 1,
+                CompileSiteKind::InlineValidator => {
+                    if insp.vendor == "valibot" {
+                        valibot_emit_count += 1;
+                    } else if insp.vendor == "zod" {
+                        zod_emit_count += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (i, _) in scanner.valibot_inline_sites.iter().enumerate() {
+            let tmp = format!("__ak_vi_{i}");
+            if inspected_map
+                .get(&tmp)
+                .is_some_and(|insp| insp.vendor == "valibot")
+            {
+                valibot_emit_count += 1;
+            }
+        }
+        let use_shared_valibot = valibot_emit_count >= 2
+            && !ctx.source.contains("__ak_vpath")
+            && !ctx.source.contains("__ak_vfiss");
+        let use_shared_zod = zod_emit_count >= 2 && !ctx.source.contains("__ak_zerr");
+        let mut used_shared_valibot = false;
+        let mut used_shared_zod = false;
+
         let mut edits = Vec::new();
         let mut compiled_sites = 0usize;
         let mut compiled_vendors: FxHashSet<String> = FxHashSet::default();
@@ -2837,7 +2907,12 @@ impl BundleAdapter for SchemaAdapter {
             let parser_expr = match insp.vendor.as_str() {
                 "valibot" => {
                     compiled_vendors.insert("valibot".to_string());
-                    emit_valibot_parser(&insp.ir, &prefix)
+                    if use_shared_valibot {
+                        used_shared_valibot = true;
+                        emit_valibot_parser_shared(&insp.ir, &prefix)
+                    } else {
+                        emit_valibot_parser(&insp.ir, &prefix)
+                    }
                 }
                 "arktype" => {
                     compiled_vendors.insert("arktype".to_string());
@@ -2849,7 +2924,12 @@ impl BundleAdapter for SchemaAdapter {
                 }
                 _ => {
                     compiled_vendors.insert("zod".to_string());
-                    emit_zod_parser(&insp.ir, &prefix)
+                    if use_shared_zod {
+                        used_shared_zod = true;
+                        emit_zod_parser_shared(&insp.ir, &prefix)
+                    } else {
+                        emit_zod_parser(&insp.ir, &prefix)
+                    }
                 }
             };
             edits.push(TextEdit::new(init_start, init_end, parser_expr));
@@ -2862,20 +2942,47 @@ impl BundleAdapter for SchemaAdapter {
             compiled_sites += 1;
         }
 
+        // Escaped Zod v4 `compile(S, opts?)` owners eligible for direct `.parse`/`.safeParse`
+        // call-site AOT rewriting while `S` stays a raw uncompiled Zod schema for `.extend()`.
+        let mut unwrapped_zod_owners: FxHashMap<String, (usize, &InspectedSchema)> =
+            FxHashMap::default();
+
         for (idx, target) in inline_targets.iter().enumerate() {
             let Some(insp) = inspected_map.get(&target.tmp) else {
                 continue;
             };
-            if unsafe_inline_targets.contains(&idx) {
+            let is_unsafe_direct = unsafe_inline_targets.contains(&idx);
+            let is_escaped_owner = target.kind == CompileSiteKind::ZodCompile
+                && inline_target_owner[idx]
+                    .as_ref()
+                    .is_some_and(|vn| !safe_root_vars.contains(vn));
+            if is_unsafe_direct || is_escaped_owner {
                 fallback_vendors.insert(insp.vendor.clone());
-                continue;
-            }
-            // If this Zod compile(...) is the initializer/assignment of an escaped var, skip replacing it!
-            if target.kind == CompileSiteKind::ZodCompile
-                && let Some(vn) = &inline_target_owner[idx]
-                && !safe_root_vars.contains(vn)
-            {
-                fallback_vendors.insert(insp.vendor.clone());
+                // For escaped Zod v4 `compile(S, pureOpts?)`, strip ONLY the `compile(..., opts?)`
+                // wrapper so the schema stays a genuine Zod schema (`.extend()`, `.pick()`, etc.
+                // work natively) with ZERO runtime `new Function()` JIT overhead!
+                if target.kind == CompileSiteKind::ZodCompile
+                    && target.pure_opts
+                    && target.arg_start > target.start
+                    && target.arg_end > target.arg_start
+                    && target.end > target.arg_end
+                {
+                    edits.push(TextEdit::new(target.start, target.arg_start, "("));
+                    edits.push(TextEdit::new(target.arg_end, target.end, ")"));
+                    diagnostics.push(Diagnostic::compiled(
+                        "schema",
+                        "schema.zod.compile_unwrapped",
+                        "Unwrapped escaped Zod compile() wrapper to raw schema",
+                        Some((target.start, target.end)),
+                    ));
+                    compiled_sites += 1;
+                    if is_escaped_owner
+                        && let Some(vn) = &inline_target_owner[idx]
+                        && !ctx.source.contains(&format!("__ak_zu{idx}"))
+                    {
+                        unwrapped_zod_owners.insert(vn.clone(), (idx, insp));
+                    }
+                }
                 continue;
             }
             let prefix = format!("__ak_zi{idx}");
@@ -2895,12 +3002,22 @@ impl BundleAdapter for SchemaAdapter {
                 CompileSiteKind::ZodCompile => {
                     compiled_vendors.insert("zod".to_string());
                     // Zod v4 z.compile(S) returns a schema object ({ parse, safeParse, ... })!
-                    emit_zod_parser(&insp.ir, &prefix)
+                    if use_shared_zod {
+                        used_shared_zod = true;
+                        emit_zod_parser_shared(&insp.ir, &prefix)
+                    } else {
+                        emit_zod_parser(&insp.ir, &prefix)
+                    }
                 }
                 CompileSiteKind::InlineValidator => match insp.vendor.as_str() {
                     "valibot" => {
                         compiled_vendors.insert("valibot".to_string());
-                        emit_valibot_parser(&insp.ir, &prefix)
+                        if use_shared_valibot {
+                            used_shared_valibot = true;
+                            emit_valibot_parser_shared(&insp.ir, &prefix)
+                        } else {
+                            emit_valibot_parser(&insp.ir, &prefix)
+                        }
                     }
                     "arktype" => {
                         compiled_vendors.insert("arktype".to_string());
@@ -2912,7 +3029,12 @@ impl BundleAdapter for SchemaAdapter {
                     }
                     _ => {
                         compiled_vendors.insert("zod".to_string());
-                        emit_zod_parser(&insp.ir, &prefix)
+                        if use_shared_zod {
+                            used_shared_zod = true;
+                            emit_zod_parser_shared(&insp.ir, &prefix)
+                        } else {
+                            emit_zod_parser(&insp.ir, &prefix)
+                        }
                     }
                 },
             };
@@ -2924,6 +3046,55 @@ impl BundleAdapter for SchemaAdapter {
                 Some((target.start, target.end)),
             ));
             compiled_sites += 1;
+        }
+
+        // Rewrite safe direct `.parse` / `.safeParse` / `.parseAsync` / `.safeParseAsync` calls
+        // on unwrapped escaped Zod v4 `compile()` bindings to a hoisted AOT validator while
+        // keeping the binding itself as a raw Zod schema for `.extend()` / `.pick()` / etc.
+        let mut hoisted_decls = String::new();
+        if !unwrapped_zod_owners.is_empty() {
+            let mut uw_vis = UnwrappedZodCallCollector {
+                tracked: unwrapped_zod_owners.keys().cloned().collect(),
+                scope: ScopeStack::new(),
+                write_counts: FxHashMap::default(),
+                call_sites: FxHashMap::default(),
+            };
+            uw_vis.visit_program(ctx.program);
+            let mut ordered: Vec<(&String, &(usize, &InspectedSchema))> =
+                unwrapped_zod_owners.iter().collect();
+            ordered.sort_by_key(|(_, (idx, _))| *idx);
+            for (vn, &(idx, insp)) in ordered {
+                if uw_vis.write_counts.get(vn).copied().unwrap_or(0) != 1 {
+                    continue;
+                }
+                let Some(sites) = uw_vis.call_sites.get(vn) else {
+                    continue;
+                };
+                if sites.is_empty() {
+                    continue;
+                }
+                let helper_name = format!("__ak_zu{idx}");
+                let parser_expr = if use_shared_zod {
+                    used_shared_zod = true;
+                    emit_zod_parser_shared(&insp.ir, &helper_name)
+                } else {
+                    emit_zod_parser(&insp.ir, &helper_name)
+                };
+                hoisted_decls.push_str(&format!("\nconst {helper_name} = {parser_expr};\n"));
+                for &(obj_start, obj_end) in sites {
+                    edits.push(TextEdit::new(obj_start, obj_end, helper_name.clone()));
+                }
+                diagnostics.push(Diagnostic::compiled(
+                    "schema",
+                    "schema.zod.escaped_call_compiled",
+                    format!(
+                        "Compiled {} direct parse call(s) on escaped Zod schema `{vn}` AOT",
+                        sites.len()
+                    ),
+                    sites.first().copied(),
+                ));
+                compiled_sites += sites.len();
+            }
         }
 
         for (i, site) in scanner.json_schema_sites.iter().enumerate() {
@@ -2964,7 +3135,6 @@ impl BundleAdapter for SchemaAdapter {
         }
 
         // Hoist & rewrite inline 2-arg Valibot calls `v.parse(v.object(...), x)` / `parse(object(...), x)`
-        let mut hoisted_decls = String::new();
         for (i, site) in scanner.valibot_inline_sites.iter().enumerate() {
             let tmp = format!("__ak_vi_{i}");
             let Some(insp) = inspected_map.get(&tmp) else {
@@ -2974,7 +3144,12 @@ impl BundleAdapter for SchemaAdapter {
                 continue;
             }
             compiled_vendors.insert("valibot".to_string());
-            let parser_expr = emit_valibot_parser(&insp.ir, &tmp);
+            let parser_expr = if use_shared_valibot {
+                used_shared_valibot = true;
+                emit_valibot_parser_shared(&insp.ir, &tmp)
+            } else {
+                emit_valibot_parser(&insp.ir, &tmp)
+            };
             hoisted_decls.push_str(&format!("\nconst {tmp} = {parser_expr};\n"));
             let val_src = &ctx.source[site.val_start..site.val_end];
             edits.push(TextEdit::new(
@@ -2990,9 +3165,17 @@ impl BundleAdapter for SchemaAdapter {
             ));
             compiled_sites += 1;
         }
-        if !hoisted_decls.is_empty() {
+        let mut preamble = String::new();
+        if used_shared_valibot {
+            preamble.push_str(VALIBOT_SHARED_HELPERS);
+        }
+        if used_shared_zod {
+            preamble.push_str(ZOD_SHARED_HELPERS);
+        }
+        preamble.push_str(&hoisted_decls);
+        if !preamble.is_empty() {
             let hoist_pos = compute_hoist_insert_pos(ctx.program);
-            edits.push(TextEdit::new(hoist_pos, hoist_pos, hoisted_decls));
+            edits.push(TextEdit::new(hoist_pos, hoist_pos, preamble));
         }
 
         // Filter any overlapping edits (e.g. an inline expr inside a replaced top-level var)
@@ -3534,6 +3717,7 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
                                 call_end: cs.end as usize,
                                 arg_start: aspan.start as usize,
                                 arg_end: aspan.end as usize,
+                                pure_opts: is_pure_zod_compile_opts_arg(call.arguments.get(1)),
                                 refs: rc.refs.into_iter().collect(),
                                 kind: CompileSiteKind::ZodCompile,
                             });
@@ -3644,6 +3828,7 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
                         call_end: cs.end as usize,
                         arg_start: aspan.start as usize,
                         arg_end: aspan.end as usize,
+                        pure_opts: true,
                         refs: rc.refs.into_iter().collect(),
                         kind: CompileSiteKind::AlloykitCompile,
                     });
@@ -3661,6 +3846,7 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
                         call_end: cs.end as usize,
                         arg_start: aspan.start as usize,
                         arg_end: aspan.end as usize,
+                        pure_opts: true,
                         refs: rc.refs.into_iter().collect(),
                         kind: CompileSiteKind::AlloykitCompileJson,
                     });
@@ -3680,6 +3866,7 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
                         call_end: cs.end as usize,
                         arg_start: aspan.start as usize,
                         arg_end: aspan.end as usize,
+                        pure_opts: true,
                         refs: rc.refs.into_iter().collect(),
                         kind: CompileSiteKind::AlloykitCompileStringify,
                     });
@@ -3700,6 +3887,7 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
                         call_end: cs.end as usize,
                         arg_start: aspan.start as usize,
                         arg_end: aspan.end as usize,
+                        pure_opts: is_pure_zod_compile_opts_arg(call.arguments.get(1)),
                         refs: rc.refs.into_iter().collect(),
                         kind: CompileSiteKind::ZodCompile,
                     });
@@ -3712,6 +3900,219 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
             }
         }
 
+        walk::walk_call_expression(self, call);
+    }
+}
+
+fn is_pure_zod_compile_opts_arg(arg: Option<&oxc_ast::ast::Argument<'_>>) -> bool {
+    let Some(arg) = arg else {
+        return true;
+    };
+    arg.as_expression().is_some_and(is_pure_zod_opts_expr)
+}
+
+fn is_pure_zod_opts_expr(expr: &Expression<'_>) -> bool {
+    match unwrap_parens(expr) {
+        Expression::BooleanLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::NullLiteral(_) => true,
+        Expression::Identifier(id) => id.name.as_str() == "undefined",
+        Expression::UnaryExpression(u) => matches!(
+            u.operator,
+            oxc_syntax::operator::UnaryOperator::Void
+                | oxc_syntax::operator::UnaryOperator::LogicalNot
+        ) && matches!(
+            unwrap_parens(&u.argument),
+            Expression::NumericLiteral(_) | Expression::BooleanLiteral(_)
+        ),
+        Expression::ObjectExpression(obj) => obj.properties.iter().all(|prop| match prop {
+            oxc_ast::ast::ObjectPropertyKind::ObjectProperty(p) => {
+                !p.key.is_expression() && is_pure_zod_opts_expr(&p.value)
+            }
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+struct UnwrappedZodCallCollector<'a> {
+    tracked: FxHashSet<String>,
+    scope: ScopeStack<'a>,
+    write_counts: FxHashMap<String, usize>,
+    call_sites: FxHashMap<String, Vec<(usize, usize)>>,
+}
+
+impl<'a> Visit<'a> for UnwrappedZodCallCollector<'a> {
+    fn visit_program(&mut self, program: &Program<'a>) {
+        for stmt in &program.body {
+            let vd = match stmt {
+                Statement::VariableDeclaration(decl) => Some(decl.as_ref()),
+                Statement::ExportDeclaration(exp) => match &exp.declaration {
+                    oxc_ast::ast::Declaration::VariableDeclaration(decl) => Some(decl.as_ref()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(vd) = vd {
+                for d in &vd.declarations {
+                    if let BindingPattern::BindingIdentifier(id) = &d.id
+                        && d.init.is_some()
+                        && self.tracked.contains(id.name.as_str())
+                    {
+                        *self
+                            .write_counts
+                            .entry(id.name.as_str().to_string())
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        walk::walk_program(self, program);
+    }
+
+    fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
+        let mark = self.scope.mark();
+        let tracked = &self.tracked;
+        for stmt in &block.body {
+            push_stmt_decl_names_filtered(stmt, &mut self.scope, &|n| tracked.contains(n));
+        }
+        walk::walk_block_statement(self, block);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_function(&mut self, func: &oxc_ast::ast::Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+        let mark = self.scope.mark();
+        let tracked = &self.tracked;
+        if let Some(id) = &func.id
+            && tracked.contains(id.name.as_str())
+        {
+            self.scope.push(id.name.as_str());
+        }
+        for p in &func.params.items {
+            push_binding_names_filtered(&p.pattern, &mut self.scope, &|n| tracked.contains(n));
+        }
+        if let Some(rest) = &func.params.rest {
+            push_binding_names_filtered(&rest.rest.argument, &mut self.scope, &|n| {
+                tracked.contains(n)
+            });
+        }
+        walk::walk_function(self, func, flags);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_arrow_function_expression(&mut self, func: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
+        let mark = self.scope.mark();
+        let tracked = &self.tracked;
+        for p in &func.params.items {
+            push_binding_names_filtered(&p.pattern, &mut self.scope, &|n| tracked.contains(n));
+        }
+        if let Some(rest) = &func.params.rest {
+            push_binding_names_filtered(&rest.rest.argument, &mut self.scope, &|n| {
+                tracked.contains(n)
+            });
+        }
+        walk::walk_arrow_function_expression(self, func);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        let tracked = &self.tracked;
+        if let Some(param) = &clause.param {
+            push_binding_names_filtered(&param.pattern, &mut self.scope, &|n| tracked.contains(n));
+        }
+        walk::walk_catch_clause(self, clause);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
+        let mark = self.scope.mark();
+        let tracked = &self.tracked;
+        if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
+            for d in &vd.declarations {
+                push_binding_names_filtered(&d.id, &mut self.scope, &|n| tracked.contains(n));
+            }
+        }
+        walk::walk_for_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
+        let mark = self.scope.mark();
+        let tracked = &self.tracked;
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names_filtered(&d.id, &mut self.scope, &|n| tracked.contains(n));
+            }
+        }
+        walk::walk_for_in_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
+        let mark = self.scope.mark();
+        let tracked = &self.tracked;
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names_filtered(&d.id, &mut self.scope, &|n| tracked.contains(n));
+            }
+        }
+        walk::walk_for_of_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_assignment_expression(&mut self, expr: &oxc_ast::ast::AssignmentExpression<'a>) {
+        if let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(id) = &expr.left
+            && self.tracked.contains(id.name.as_str())
+            && !self.scope.is_shadowed(id.name.as_str())
+        {
+            let inc = if expr.operator == oxc_ast::ast::AssignmentOperator::Assign {
+                1
+            } else {
+                2
+            };
+            *self
+                .write_counts
+                .entry(id.name.as_str().to_string())
+                .or_insert(0) += inc;
+        }
+        walk::walk_assignment_expression(self, expr);
+    }
+
+    fn visit_update_expression(&mut self, expr: &oxc_ast::ast::UpdateExpression<'a>) {
+        if let oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) =
+            &expr.argument
+            && self.tracked.contains(id.name.as_str())
+            && !self.scope.is_shadowed(id.name.as_str())
+        {
+            *self
+                .write_counts
+                .entry(id.name.as_str().to_string())
+                .or_insert(0) += 2;
+        }
+        walk::walk_update_expression(self, expr);
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if !call.optional
+            && call.arguments.len() == 1
+            && let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
+            && !me.optional
+            && matches!(
+                me.property.name.as_str(),
+                "parse" | "safeParse" | "parseAsync" | "safeParseAsync"
+            )
+            && let Expression::Identifier(id) = unwrap_parens(&me.object)
+            && self.tracked.contains(id.name.as_str())
+            && !self.scope.is_shadowed(id.name.as_str())
+        {
+            let sp = id.span();
+            self.call_sites
+                .entry(id.name.as_str().to_string())
+                .or_default()
+                .push((sp.start as usize, sp.end as usize));
+        }
         walk::walk_call_expression(self, call);
     }
 }
@@ -6138,6 +6539,7 @@ function compile(schema, options) {
 export const ExportedBase = compile(z_object({ id: z_string(), version: z_number() }), { strict: true });
 const MidExtended = compile(ExportedBase.extend({ kind: z_literal("v1") }), { strict: true });
 export const UncompiledOuter = MidExtended.extend({ extra: z_string() }).refine((x) => Boolean(x));
+export function checkBase(x) { return ExportedBase.safeParse(x); }
 
 // Case 2: `__esm` assigned Base used by uncompiled `.extend()`
 let EsmBase;
@@ -6147,23 +6549,36 @@ var init_esm = __esm(() => {
 init_esm();
 export const EsmChild = EsmBase.extend({ b: z_number() }).refine((x) => x.b > 0);
 
-// Case 3: Clean `compile(...)` only used with `.parse()` — MUST still compile AOT!
+// Case 3: Side-effectful compile() options must NOT be unwrapped!
+function getOpts() { return { strict: true }; }
+export const ImpureOptsBase = compile(z_object({ p: z_string() }), getOpts());
+export const ImpureOptsChild = ImpureOptsBase.extend({ q: z_number() }).refine((x) => x.q > 0);
+
+// Case 4: Clean `compile(...)` only used with `.parse()` — MUST still compile AOT!
 export const SafeOnly = compile(z_object({ ok: z_string() }), { strict: true });
 export function run(x) { return SafeOnly.parse(x); }
 "#;
         let res = run_adapter(src);
         let transformed = alloyc_mir::apply_text_edits(src, &res.edits);
         assert!(
-            transformed.contains("export const ExportedBase = compile("),
-            "ExportedBase must stay a real Zod schema because MidExtended transitively escaped:\n{transformed}"
+            transformed.contains("export const ExportedBase = (z_object({ id: z_string(), version: z_number() }));"),
+            "ExportedBase must unwrap compile(..., {{ strict: true }}) to raw Zod schema so MidExtended.extend() works without runtime new Function:\n{transformed}"
         );
         assert!(
-            transformed.contains("const MidExtended = compile(ExportedBase.extend("),
-            "MidExtended must stay a real Zod schema because UncompiledOuter calls MidExtended.extend():\n{transformed}"
+            transformed.contains("const MidExtended = (ExportedBase.extend({ kind: z_literal(\"v1\") }));"),
+            "MidExtended must unwrap compile() to raw Zod schema so UncompiledOuter.extend() works:\n{transformed}"
         );
         assert!(
-            transformed.contains("EsmBase = compile("),
-            "EsmBase must stay a real Zod schema because EsmChild calls EsmBase.extend():\n{transformed}"
+            transformed.contains("EsmBase = (z_object({ a: z_string() }));"),
+            "EsmBase must unwrap compile() to raw Zod schema so EsmChild.extend() works:\n{transformed}"
+        );
+        assert!(
+            transformed.contains("export const ImpureOptsBase = compile(z_object({ p: z_string() }), getOpts());"),
+            "Impure compile() options must NEVER be unwrapped:\n{transformed}"
+        );
+        assert!(
+            transformed.contains("const __ak_zu") && transformed.contains(".safeParse(x);") && !transformed.contains("ExportedBase.safeParse(x)"),
+            "Direct ExportedBase.safeParse(x) call must be rewritten to hoisted AOT helper while ExportedBase stays a raw Zod schema:\n{transformed}"
         );
         assert!(
             !transformed.contains("SafeOnly = compile(") && transformed.contains("__ak_zi"),
@@ -6171,7 +6586,66 @@ export function run(x) { return SafeOnly.parse(x); }
         );
         assert!(
             !res.erased_packages.contains("zod"),
-            "zod must NOT be erased when runtime compile() schemas survive"
+            "zod must NOT be erased when runtime escaped schemas survive"
+        );
+    }
+
+    #[test]
+    fn multi_schema_valibot_and_zod_hoist_shared_helpers_once() {
+        let valibot_src = r#"
+function _std(o) { return { ...o, "~standard": { version: 1, vendor: "valibot", validate(v) { return o["~run"]({ value: v }); } } }; }
+function string(m) { return _std({ kind: "schema", type: "string", async: false, message: m, "~run"(d) { return d; } }); }
+function number(m) { return _std({ kind: "schema", type: "number", async: false, message: m, "~run"(d) { return d; } }); }
+function object(entries) { return _std({ kind: "schema", type: "object", async: false, entries, "~run"(d) { return d; } }); }
+function safeParse(schema, input) {
+  const dataset = schema["~run"]({ value: input }, {});
+  return { typed: dataset.typed, success: !dataset.issues, output: dataset.value, issues: dataset.issues };
+}
+const S1 = object({ a: string() });
+const S2 = object({ b: number() });
+export const f1 = (x) => safeParse(S1, x);
+export const f2 = (x) => safeParse(S2, x);
+"#;
+        let v_res = run_adapter(valibot_src);
+        let v_out = alloyc_mir::apply_text_edits(valibot_src, &v_res.edits);
+        assert_eq!(
+            v_out.matches("function __ak_vpath(").count(),
+            1,
+            "Valibot __ak_vpath must be hoisted exactly once:\n{v_out}"
+        );
+        assert_eq!(
+            v_out.matches("function __ak_vfiss(").count(),
+            1,
+            "Valibot __ak_vfiss must be hoisted exactly once:\n{v_out}"
+        );
+        assert!(
+            !v_out.contains("function _mkVPath(") && !v_out.contains("function _finVIss("),
+            "Per-schema _mkVPath/_finVIss duplicates must be eliminated:\n{v_out}"
+        );
+
+        let zod_src = r#"
+function $constructor(tag, init) { function Cls(def) { this._zod = { def }; init(this, def); } return Cls; }
+const ZodString = $constructor("ZodString", () => {});
+const ZodNumber = $constructor("ZodNumber", () => {});
+const ZodObject = $constructor("ZodObject", () => {});
+function z_string() { return new ZodString({ type: "string" }); }
+function z_number() { return new ZodNumber({ type: "number" }); }
+function z_object(shape) { return new ZodObject({ type: "object", shape }); }
+const Z1 = z_object({ a: z_string() });
+const Z2 = z_object({ b: z_number() });
+export const g1 = (x) => Z1.safeParse(x);
+export const g2 = (x) => Z2.safeParse(x);
+"#;
+        let z_res = run_adapter(zod_src);
+        let z_out = alloyc_mir::apply_text_edits(zod_src, &z_res.edits);
+        assert_eq!(
+            z_out.matches("function __ak_zerr(").count(),
+            1,
+            "Zod __ak_zerr must be hoisted exactly once:\n{z_out}"
+        );
+        assert!(
+            !z_out.contains("function _mkErr("),
+            "Per-schema _mkErr duplicates must be eliminated:\n{z_out}"
         );
     }
 

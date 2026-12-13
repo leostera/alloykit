@@ -158,8 +158,10 @@ async function buildBundle(source: string, compile: boolean): Promise<string> {
   try {
     const res = await esbuild.build({
       entryPoints: [entry],
+      outfile: join(dir, "app.mjs"),
       bundle: true,
       minify: true,
+      sourcemap: "external",
       format: "esm",
       platform: "neutral",
       mainFields: ["module", "main"],
@@ -171,7 +173,7 @@ async function buildBundle(source: string, compile: boolean): Promise<string> {
           }
         : {}),
     });
-    const outFile = res.outputFiles?.[0];
+    const outFile = res.outputFiles?.find((f) => f.path.endsWith(".mjs"));
     if (!outFile) throw new Error("esbuild produced no output");
     return outFile.text;
   } finally {

@@ -62,30 +62,46 @@ struct EmitCtx<'a> {
     uuid_re_var: &'a str,
 }
 
+/// Shared Valibot issue/path helpers hoisted once per bundle when >= 2 Valibot schemas compile AOT.
+pub const VALIBOT_SHARED_HELPERS: &str = "\nfunction __ak_vpath(p){if(!p||!p.length)return undefined;return p.map(k=>({type:typeof k===\"number\"?\"array\":\"object\",origin:\"value\",key:k}))}\nfunction __ak_vfiss(v,a,m,p){if(!a||!a.length)return[{kind:\"validation\",type:\"custom\",input:v,expected:\"valid\",received:typeof v,message:m,path:__ak_vpath(p)}];for(let i=0;i<a.length;i++){a[i].input=v;a[i].received=typeof v;a[i].path=__ak_vpath(a[i].path)}return a}\n";
+
+/// Shared Zod error constructor hoisted once per bundle when >= 2 Zod schemas compile AOT.
+pub const ZOD_SHARED_HELPERS: &str = "\nfunction __ak_zerr(m,p){const iss=[{code:\"custom\",path:p||[],message:m}];const e=new Error(JSON.stringify(iss));e.name=\"ZodError\";e.issues=iss;return e}\n";
+
 /// Emit a zero-eval, monomorphic, V8/JSC-optimized Zod-compatible parser object expression
 /// supporting `.parse`, `.safeParse`, `.parseAsync`, `.safeParseAsync`, `.is`, and Standard Schema v1 (`~standard`).
 pub fn emit_zod_parser(ir: &SchemaIr, prefix: &str) -> String {
-    emit_parser_core(ir, prefix, "zod", false)
+    emit_parser_core(ir, prefix, "zod", false, false)
+}
+
+/// Emit a Zod-compatible parser calling the module-hoisted `__ak_zerr` helper (`ZOD_SHARED_HELPERS`).
+pub fn emit_zod_parser_shared(ir: &SchemaIr, prefix: &str) -> String {
+    emit_parser_core(ir, prefix, "zod", false, true)
 }
 
 /// Emit a zero-eval compiled validator function for `z.compile(S, opts?)` declaration sites.
 pub fn emit_zod_compile_fn(ir: &SchemaIr, prefix: &str) -> String {
-    emit_parser_core(ir, prefix, "zod", true)
+    emit_parser_core(ir, prefix, "zod", true, false)
 }
 
 /// Emit a zero-eval Valibot-compatible parser object (with structured `PathItem[]` issues!).
 pub fn emit_valibot_parser(ir: &SchemaIr, prefix: &str) -> String {
-    emit_parser_core(ir, prefix, "valibot", false)
+    emit_parser_core(ir, prefix, "valibot", false, false)
+}
+
+/// Emit a Valibot-compatible parser calling the module-hoisted `__ak_vfiss` helper (`VALIBOT_SHARED_HELPERS`).
+pub fn emit_valibot_parser_shared(ir: &SchemaIr, prefix: &str) -> String {
+    emit_parser_core(ir, prefix, "valibot", false, true)
 }
 
 /// Emit a zero-eval ArkType v2-compatible callable schema function (`T(v)`, `.assert(v)`, `.allows(v)`, `~standard`).
 pub fn emit_arktype_parser(ir: &SchemaIr, prefix: &str) -> String {
-    emit_parser_core(ir, prefix, "arktype", false)
+    emit_parser_core(ir, prefix, "arktype", false, false)
 }
 
 /// Emit a zero-eval Yup v1-compatible validator object (`validateSync`, `isValidSync`, `validate`, `isValid`, `cast`, `~standard`).
 pub fn emit_yup_parser(ir: &SchemaIr, prefix: &str) -> String {
-    emit_parser_core(ir, prefix, "yup", false)
+    emit_parser_core(ir, prefix, "yup", false, false)
 }
 
 /// Emit a zero-eval `@alloykit/schema` `CompiledParser` object for `compile(schema)` sites
@@ -97,13 +113,13 @@ pub fn emit_alloykit_compiled_parser(ir: &SchemaIr, prefix: &str, vendor: &str) 
         "yup" => "alloykit-yup",
         _ => "alloykit-zod",
     };
-    emit_parser_core(ir, prefix, tag, false)
+    emit_parser_core(ir, prefix, tag, false, false)
 }
 
 /// Emit a zero-eval `@alloykit/schema` `compileJson(schema)` parser function
 /// (`(json: string) => { ok: true, value } | { ok: false, path, message }`).
 pub fn emit_json_parser(ir: &SchemaIr, prefix: &str) -> String {
-    emit_parser_core(ir, prefix, "alloykit-json", false)
+    emit_parser_core(ir, prefix, "alloykit-json", false, false)
 }
 
 /// Emit a zero-eval schema-specialized JSON stringifier for `compileStringify(schema)`.
@@ -202,7 +218,13 @@ fn emit_stringify_node(
     fn_name
 }
 
-fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: bool) -> String {
+fn emit_parser_core(
+    ir: &SchemaIr,
+    prefix: &str,
+    vendor: &str,
+    return_fn_only: bool,
+    shared_helpers: bool,
+) -> String {
     let mut st = EmitState::default();
     let err_sym = format!("{prefix}_ERR");
     let err_msg = format!("{prefix}_msg");
@@ -340,30 +362,45 @@ fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: b
             "return{{\n  validateSync:_vs,\n  isValidSync(v){{return {root_fn}(v)!=={err_sym}}},\n  validate(v){{try{{return Promise.resolve(_vs(v))}}catch(e){{return Promise.reject(e)}}}},\n  isValid(v){{return Promise.resolve({root_fn}(v)!=={err_sym})}},\n  cast(v){{return {cast_fn}(v)}},\n  \"~standard\":{{version:1,vendor:\"yup\",validate(v){{const r={root_fn}(v);return r==={err_sym}?{{issues:[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}:{{value:r}}}}}}\n}};\n}})()"
         ));
     } else if vendor == "valibot" {
-        out.push_str(
-            "function _mkVPath(p){if(!p||!p.length)return undefined;return p.map(k=>({type:typeof k===\"number\"?\"array\":\"object\",origin:\"value\",key:k}))}\n",
-        );
+        let fin_call = if shared_helpers {
+            format!("__ak_vfiss(v,{err_issues},{err_msg},{err_path})")
+        } else {
+            out.push_str(
+                "function _mkVPath(p){if(!p||!p.length)return undefined;return p.map(k=>({type:typeof k===\"number\"?\"array\":\"object\",origin:\"value\",key:k}))}\n",
+            );
+            out.push_str(&format!(
+                "function _finVIss(v){{const a={err_issues};if(!a||!a.length)return[{{kind:\"validation\",type:\"custom\",input:v,expected:\"valid\",received:typeof v,message:{err_msg},path:_mkVPath({err_path})}}];for(let i=0;i<a.length;i++){{a[i].input=v;a[i].received=typeof v;a[i].path=_mkVPath(a[i].path)}}return a}}\n"
+            ));
+            "_finVIss(v)".to_string()
+        };
+        let fin_run_call = if shared_helpers {
+            format!("__ak_vfiss(d.value,{err_issues},{err_msg},{err_path})")
+        } else {
+            "_finVIss(d.value)".to_string()
+        };
         out.push_str(&format!(
-            "function _finVIss(v){{const a={err_issues};if(!a||!a.length)return[{{kind:\"validation\",type:\"custom\",input:v,expected:\"valid\",received:typeof v,message:{err_msg},path:_mkVPath({err_path})}}];for(let i=0;i<a.length;i++){{a[i].input=v;a[i].received=typeof v;a[i].path=_mkVPath(a[i].path)}}return a}}\n"
-        ));
-        out.push_str(&format!(
-            "function _sp(v){{{err_issues}=null;const r={root_fn}(v);if(r==={err_sym})return{{typed:false,success:false,output:v,issues:_finVIss(v)}};return{{typed:true,success:true,output:r,issues:undefined}}}}\n"
+            "function _sp(v){{{err_issues}=null;const r={root_fn}(v);if(r==={err_sym})return{{typed:false,success:false,output:v,issues:{fin_call}}};return{{typed:true,success:true,output:r,issues:undefined}}}}\n"
         ));
         out.push_str(&format!(
             "function _p(v){{{err_issues}=null;const r={root_fn}(v);if(r==={err_sym})throw new Error({err_msg});return r}}\n"
         ));
         out.push_str(&format!(
-            "return{{\n  parse:_p,\n  safeParse:_sp,\n  parseAsync(v){{try{{return Promise.resolve(_p(v))}}catch(e){{return Promise.reject(e)}}}},\n  safeParseAsync(v){{return Promise.resolve(_sp(v))}},\n  is(v){{{err_issues}=null;return {root_fn}(v)!=={err_sym}}},\n  \"~run\"(d){{{err_issues}=null;const r={root_fn}(d.value);if(r==={err_sym}){{d.typed=false;d.issues=_finVIss(d.value);return d}}d.typed=true;d.value=r;return d}},\n  \"~standard\":{{version:1,vendor:\"valibot\",validate(v){{{err_issues}=null;const r={root_fn}(v);if(r==={err_sym}){{const a={err_issues};return{{issues:(a&&a.length)?a.map(x=>({{message:x.message,path:(x.path&&x.path.length)?x.path:undefined}})):[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}}}return{{value:r}}}}}}\n}};\n}})()"
+            "return{{\n  parse:_p,\n  safeParse:_sp,\n  parseAsync(v){{try{{return Promise.resolve(_p(v))}}catch(e){{return Promise.reject(e)}}}},\n  safeParseAsync(v){{return Promise.resolve(_sp(v))}},\n  is(v){{{err_issues}=null;return {root_fn}(v)!=={err_sym}}},\n  \"~run\"(d){{{err_issues}=null;const r={root_fn}(d.value);if(r==={err_sym}){{d.typed=false;d.issues={fin_run_call};return d}}d.typed=true;d.value=r;return d}},\n  \"~standard\":{{version:1,vendor:\"valibot\",validate(v){{{err_issues}=null;const r={root_fn}(v);if(r==={err_sym}){{const a={err_issues};return{{issues:(a&&a.length)?a.map(x=>({{message:x.message,path:(x.path&&x.path.length)?x.path:undefined}})):[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}}}return{{value:r}}}}}}\n}};\n}})()"
         ));
     } else {
+        let mk_err_call = if shared_helpers {
+            format!("__ak_zerr({err_msg},{err_path})")
+        } else {
+            out.push_str(&format!(
+                "function _mkErr(){{const iss=[{{code:\"custom\",path:{err_path}||[],message:{err_msg}}}];const e=new Error(JSON.stringify(iss));e.name=\"ZodError\";e.issues=iss;return e}}\n"
+            ));
+            "_mkErr()".to_string()
+        };
         out.push_str(&format!(
-            "function _mkErr(){{const iss=[{{code:\"custom\",path:{err_path}||[],message:{err_msg}}}];const e=new Error(JSON.stringify(iss));e.name=\"ZodError\";e.issues=iss;return e}}\n"
+            "function _p(v){{const r={root_fn}(v);if(r==={err_sym})throw {mk_err_call};return r}}\n"
         ));
         out.push_str(&format!(
-            "function _p(v){{const r={root_fn}(v);if(r==={err_sym})throw _mkErr();return r}}\n"
-        ));
-        out.push_str(&format!(
-            "function _sp(v){{const r={root_fn}(v);return r==={err_sym}?{{success:false,error:_mkErr()}}:{{success:true,data:r}}}}\n"
+            "function _sp(v){{const r={root_fn}(v);return r==={err_sym}?{{success:false,error:{mk_err_call}}}:{{success:true,data:r}}}}\n"
         ));
         out.push_str(&format!(
             "return{{\n  parse:_p,\n  safeParse:_sp,\n  parseAsync(v){{try{{return Promise.resolve(_p(v))}}catch(e){{return Promise.reject(e)}}}},\n  safeParseAsync(v){{return Promise.resolve(_sp(v))}},\n  is(v){{return {root_fn}(v)!=={err_sym}}},\n  \"~standard\":{{version:1,vendor:\"zod\",validate(v){{const r={root_fn}(v);return r==={err_sym}?{{issues:[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}:{{value:r}}}}}}\n}};\n}})()"

@@ -101,6 +101,29 @@ impl EditOffsetPass {
             seg.old_start.min(self.old_len)
         }
     }
+
+    /// Map a byte offset in the post-edit text back to the pre-edit text ONLY when the byte
+    /// came from an unmodified (`verbatim`) region. Returns `None` for bytes inside synthesized
+    /// or rewritten edit replacements (e.g. injected adapter helpers at offset 0).
+    pub fn map_verbatim_to_prev(&self, new_offset: usize) -> Option<usize> {
+        if self.segments.is_empty() {
+            return (new_offset <= self.old_len).then_some(new_offset);
+        }
+        let idx = match self
+            .segments
+            .binary_search_by_key(&new_offset, |s| s.new_start)
+        {
+            Ok(i) => i,
+            Err(0) => return None,
+            Err(i) => i - 1,
+        };
+        let seg = self.segments[idx];
+        if seg.verbatim && new_offset < seg.new_end {
+            Some(seg.old_start + (new_offset - seg.new_start))
+        } else {
+            None
+        }
+    }
 }
 
 /// Multi-pass reverse byte-offset chain (`final pre-minify text -> original input bundle`).
@@ -130,6 +153,15 @@ impl EditOffsetChain {
             offset = pass.map_to_prev(offset);
         }
         offset
+    }
+
+    /// Map a byte offset in the current edited buffer back to the original bundle ONLY when
+    /// every pass preserved that byte verbatim. Returns `None` for synthesized/rewritten code.
+    pub fn map_verbatim_to_original(&self, mut offset: usize) -> Option<usize> {
+        for pass in self.passes.iter().rev() {
+            offset = pass.map_verbatim_to_prev(offset)?;
+        }
+        Some(offset)
     }
 }
 

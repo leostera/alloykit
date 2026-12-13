@@ -654,6 +654,281 @@ fn extract_ns_init_target_ast<'a>(
     is_namespace_guard_target(text)
 }
 
+/// Extract root identifier `X` from top-level property/prototype assignment `X.prop = ...`
+/// or `X.prototype.prop = ...` or `X.prototype = ...`.
+fn extract_prop_assign_root<'a>(stmt: &'a Statement<'a>) -> Option<&'a str> {
+    let Statement::ExpressionStatement(es) = stmt else {
+        return None;
+    };
+    let Expression::AssignmentExpression(ae) = &es.expression else {
+        return None;
+    };
+    if ae.operator != oxc_ast::ast::AssignmentOperator::Assign {
+        return None;
+    }
+    extract_member_assign_root(&ae.left)
+}
+
+fn extract_member_assign_root<'a>(target: &'a oxc_ast::ast::AssignmentTarget<'a>) -> Option<&'a str> {
+    let mut obj = match target {
+        oxc_ast::ast::AssignmentTarget::StaticMemberExpression(me) => &me.object,
+        oxc_ast::ast::AssignmentTarget::ComputedMemberExpression(me) => &me.object,
+        _ => return None,
+    };
+    loop {
+        match obj {
+            Expression::Identifier(id) => return Some(id.name.as_str()),
+            Expression::StaticMemberExpression(me) => obj = &me.object,
+            Expression::ComputedMemberExpression(me) => obj = &me.object,
+            _ => return None,
+        }
+    }
+}
+
+/// Match `X = Symbol.<wellKnown>` where `X` is a simple identifier.
+fn extract_symbol_assign_target<'a>(stmt: &'a Statement<'a>) -> Option<&'a str> {
+    let Statement::ExpressionStatement(es) = stmt else {
+        return None;
+    };
+    let Expression::AssignmentExpression(ae) = &es.expression else {
+        return None;
+    };
+    if ae.operator != oxc_ast::ast::AssignmentOperator::Assign {
+        return None;
+    }
+    let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(lhs) = &ae.left else {
+        return None;
+    };
+    let Expression::StaticMemberExpression(rhs) = &ae.right else {
+        return None;
+    };
+    let Expression::Identifier(sym) = &rhs.object else {
+        return None;
+    };
+    (sym.name.as_str() == "Symbol").then_some(lhs.name.as_str())
+}
+
+/// Match `X.prototype = Y.prototype` or `X.prototype.<prop> = <pure-expr>` where `X` is an ident.
+fn extract_proto_assign_target<'a>(stmt: &'a Statement<'a>) -> Option<&'a str> {
+    let Statement::ExpressionStatement(es) = stmt else {
+        return None;
+    };
+    let Expression::AssignmentExpression(ae) = &es.expression else {
+        return None;
+    };
+    if ae.operator != oxc_ast::ast::AssignmentOperator::Assign {
+        return None;
+    }
+    let is_proto_rhs_pure = match &ae.right {
+        Expression::StaticMemberExpression(me) => {
+            matches!(&me.object, Expression::Identifier(_)) && me.property.name.as_str() == "prototype"
+        }
+        other => is_pure_initializer_expr(other),
+    };
+    if !is_proto_rhs_pure {
+        return None;
+    }
+    match &ae.left {
+        oxc_ast::ast::AssignmentTarget::StaticMemberExpression(me) => {
+            if me.property.name.as_str() == "prototype"
+                && let Expression::Identifier(id) = &me.object
+            {
+                return Some(id.name.as_str());
+            }
+            if let Expression::StaticMemberExpression(inner) = &me.object
+                && inner.property.name.as_str() == "prototype"
+                && let Expression::Identifier(id) = &inner.object
+            {
+                return Some(id.name.as_str());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Match `for (const/let/var k of ["a", "b"]) X.prototype[...] = <rhs>;` (common minified class
+/// prototype method attachment pattern in Yup / schema libraries).
+fn extract_proto_loop_target<'a>(stmt: &'a Statement<'a>) -> Option<&'a str> {
+    let Statement::ForOfStatement(fo) = stmt else {
+        return None;
+    };
+    let Expression::ArrayExpression(arr) = &fo.right else {
+        return None;
+    };
+    if !arr.elements.iter().all(|el| {
+        el.as_expression()
+            .is_some_and(|e| matches!(e, Expression::StringLiteral(_)))
+    }) {
+        return None;
+    }
+    let body_stmt = match &fo.body {
+        Statement::BlockStatement(bs) if bs.body.len() == 1 => &bs.body[0],
+        other => other,
+    };
+    let Statement::ExpressionStatement(es) = body_stmt else {
+        return None;
+    };
+    let Expression::AssignmentExpression(ae) = &es.expression else {
+        return None;
+    };
+    if ae.operator != oxc_ast::ast::AssignmentOperator::Assign {
+        return None;
+    }
+    let oxc_ast::ast::AssignmentTarget::ComputedMemberExpression(me) = &ae.left else {
+        return None;
+    };
+    let Expression::StaticMemberExpression(proto_me) = &me.object else {
+        return None;
+    };
+    if proto_me.property.name.as_str() != "prototype" {
+        return None;
+    }
+    let Expression::Identifier(id) = &proto_me.object else {
+        return None;
+    };
+    Some(id.name.as_str())
+}
+
+/// Check if an expression in a `<user>` top-level `VariableDeclaration` is pure except for calls
+/// rooted exclusively in erased-package bindings (e.g. `const Base = z.object({ a: z.string() })`).
+/// R10-1 sound: rejects any call to a `<user>` function, any mutation (`=`, `++`, `delete`),
+/// any `await`/`yield`, or any global side effect!
+fn is_erased_pkg_constructor_expr<'a>(
+    expr: &'a Expression<'a>,
+    erased_bindings: &FxHashSet<&'a str>,
+    seen_erased_call: &mut bool,
+) -> bool {
+    match expr {
+        Expression::NumericLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::FunctionExpression(_)
+        | Expression::Identifier(_) => true,
+        Expression::TemplateLiteral(t) => t
+            .expressions
+            .iter()
+            .all(|e| is_erased_pkg_constructor_expr(e, erased_bindings, seen_erased_call)),
+        Expression::ParenthesizedExpression(p) => {
+            is_erased_pkg_constructor_expr(&p.expression, erased_bindings, seen_erased_call)
+        }
+        Expression::UnaryExpression(u) => {
+            u.operator != oxc_ast::ast::UnaryOperator::Delete
+                && is_erased_pkg_constructor_expr(&u.argument, erased_bindings, seen_erased_call)
+        }
+        Expression::BinaryExpression(b) => {
+            is_erased_pkg_constructor_expr(&b.left, erased_bindings, seen_erased_call)
+                && is_erased_pkg_constructor_expr(&b.right, erased_bindings, seen_erased_call)
+        }
+        Expression::LogicalExpression(l) => {
+            is_erased_pkg_constructor_expr(&l.left, erased_bindings, seen_erased_call)
+                && is_erased_pkg_constructor_expr(&l.right, erased_bindings, seen_erased_call)
+        }
+        Expression::ConditionalExpression(c) => {
+            is_erased_pkg_constructor_expr(&c.test, erased_bindings, seen_erased_call)
+                && is_erased_pkg_constructor_expr(&c.consequent, erased_bindings, seen_erased_call)
+                && is_erased_pkg_constructor_expr(&c.alternate, erased_bindings, seen_erased_call)
+        }
+        Expression::ArrayExpression(arr) => arr.elements.iter().all(|el| match el {
+            oxc_ast::ast::ArrayExpressionElement::SpreadElement(s) => {
+                is_erased_pkg_constructor_expr(&s.argument, erased_bindings, seen_erased_call)
+            }
+            oxc_ast::ast::ArrayExpressionElement::Elision(_) => true,
+            _ => el
+                .as_expression()
+                .is_some_and(|e| is_erased_pkg_constructor_expr(e, erased_bindings, seen_erased_call)),
+        }),
+        Expression::ObjectExpression(obj) => obj.properties.iter().all(|prop| match prop {
+            ObjectPropertyKind::ObjectProperty(p) => {
+                let key_ok = match &p.key {
+                    oxc_ast::ast::PropertyKey::StaticIdentifier(_)
+                    | oxc_ast::ast::PropertyKey::StringLiteral(_)
+                    | oxc_ast::ast::PropertyKey::NumericLiteral(_) => true,
+                    _ => p.key.as_expression().is_some_and(|ke| {
+                        is_erased_pkg_constructor_expr(ke, erased_bindings, seen_erased_call)
+                    }),
+                };
+                key_ok && is_erased_pkg_constructor_expr(&p.value, erased_bindings, seen_erased_call)
+            }
+            ObjectPropertyKind::MethodProperty(m) => !m.key.is_expression(),
+            ObjectPropertyKind::SpreadProperty(s) => {
+                is_erased_pkg_constructor_expr(&s.argument, erased_bindings, seen_erased_call)
+            }
+        }),
+        Expression::StaticMemberExpression(me) => {
+            is_erased_pkg_constructor_expr(&me.object, erased_bindings, seen_erased_call)
+        }
+        Expression::ComputedMemberExpression(me) => {
+            is_erased_pkg_constructor_expr(&me.object, erased_bindings, seen_erased_call)
+                && is_erased_pkg_constructor_expr(&me.expression, erased_bindings, seen_erased_call)
+        }
+        Expression::CallExpression(call) => {
+            let callee_is_erased = is_callee_rooted_in_erased(&call.callee, erased_bindings);
+            if !callee_is_erased {
+                return false;
+            }
+            *seen_erased_call = true;
+            is_erased_pkg_constructor_expr(&call.callee, erased_bindings, seen_erased_call)
+                && call.arguments.iter().all(|a| match a {
+                    oxc_ast::ast::Argument::SpreadElement(s) => {
+                        is_erased_pkg_constructor_expr(&s.argument, erased_bindings, seen_erased_call)
+                    }
+                    _ => a.as_expression().is_some_and(|e| {
+                        is_erased_pkg_constructor_expr(e, erased_bindings, seen_erased_call)
+                    }),
+                })
+        }
+        Expression::NewExpression(ne) => {
+            let pure_builtin = matches!(&ne.callee, Expression::Identifier(id) if matches!(
+                id.name.as_str(),
+                "RegExp" | "Set" | "Map" | "WeakMap" | "WeakSet"
+            ));
+            let erased_ctor = is_callee_rooted_in_erased(&ne.callee, erased_bindings);
+            if !pure_builtin && !erased_ctor {
+                return false;
+            }
+            if erased_ctor {
+                *seen_erased_call = true;
+            }
+            ne.arguments.iter().all(|a| {
+                a.as_expression().is_some_and(|e| {
+                    is_erased_pkg_constructor_expr(e, erased_bindings, seen_erased_call)
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+fn is_callee_rooted_in_erased<'a>(
+    callee: &'a Expression<'a>,
+    erased_bindings: &FxHashSet<&'a str>,
+) -> bool {
+    match callee {
+        Expression::Identifier(id) => erased_bindings.contains(id.name.as_str()),
+        Expression::ParenthesizedExpression(p) => {
+            is_callee_rooted_in_erased(&p.expression, erased_bindings)
+        }
+        Expression::StaticMemberExpression(me) => {
+            is_callee_rooted_in_erased(&me.object, erased_bindings)
+        }
+        Expression::ComputedMemberExpression(me) => {
+            is_callee_rooted_in_erased(&me.object, erased_bindings)
+        }
+        Expression::CallExpression(inner) => {
+            is_callee_rooted_in_erased(&inner.callee, erased_bindings)
+        }
+        Expression::NewExpression(inner) => {
+            is_callee_rooted_in_erased(&inner.callee, erased_bindings)
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug)]
 pub struct EraseOutput {
     pub edits: Vec<TextEdit>,
@@ -816,11 +1091,13 @@ pub fn compute_dead_library_erase_with_chain<'a>(
         };
     }
     let provenance = provenance.filter(|p| p.has_sourcemap());
-    let map_orig = |pos: usize| -> usize {
-        offset_chain.map_or_else(
-            || pos.saturating_sub(prefix_shift),
-            |c| c.map_to_original(pos),
-        )
+    let pkg_at_pos = |pos: usize| -> Option<&str> {
+        let prov = provenance?;
+        let orig = match offset_chain {
+            Some(c) => c.map_verbatim_to_original(pos)?,
+            None => pos.saturating_sub(prefix_shift),
+        };
+        Some(prov.pkg_at(orig))
     };
 
     let n = program.body.len();
@@ -855,6 +1132,14 @@ pub fn compute_dead_library_erase_with_chain<'a>(
                 let text = &source[sp.start as usize..sp.end as usize];
                 if let Some(ns) = extract_ns_init_target_ast(stmt, text, &export_helpers) {
                     export_ns_targets.insert(ns);
+                } else if provenance.is_none()
+                    && is_known_lib_init(text, markers)
+                    && let Some(root) = extract_prop_assign_root(stmt)
+                {
+                    // When a known erased-library init mutates `m.prototype.__isYupSchema__ = !0`,
+                    // seed `m` as a library target so minified subclasses (`class H extends m`)
+                    // and their `fn.prototype = H.prototype` attachments resolve transitively.
+                    export_ns_targets.insert(root);
                 }
             }
             _ => {}
@@ -865,7 +1150,98 @@ pub fn compute_dead_library_erase_with_chain<'a>(
         stmt_decls.push(ds);
     }
 
+    // With provenance, precompute top-level bindings belonging to erased packages (and
+    // transitively `<user>` schema/table-constructor bindings like `const Base = z.object(...)`
+    // or `const users = sqliteTable(...)` that only call into erased-package bindings with zero
+    // user side effects). Also seed verbatim declarations matching strict adapter-declared
+    // `markers.decl_markers` so packages with broken upstream sourcemaps (e.g. `drizzle-orm`
+    // remapping `drizzle-orm/*.js` -> `node_modules/src/*.ts`) still erase cleanly!
+    let mut erased_pkg_bindings: FxHashSet<&'a str> = FxHashSet::default();
     let mut lazy_refs = LazyStmtRefs::new(&program.body, &defs_by_name);
+    if provenance.is_some() {
+        for (idx, stmt) in program.body.iter().enumerate() {
+            let sp = stmt.span();
+            let start = sp.start as usize;
+            let end = sp.end as usize;
+            let Some(pkg) = pkg_at_pos(start) else {
+                continue;
+            };
+            let matched_pkg = erased_pkgs.contains(pkg);
+            let matched_strict_marker = !matched_pkg
+                && (!markers.decl_markers.is_empty() || !markers.init_markers.is_empty())
+                && {
+                    let txt = &source[start..end];
+                    markers.decl_markers.iter().any(|m| txt.contains(m))
+                        || markers.init_markers.iter().any(|m| txt.contains(m))
+                };
+            if matched_pkg || matched_strict_marker {
+                for &name in &stmt_decls[idx] {
+                    erased_pkg_bindings.insert(name);
+                }
+            }
+        }
+        // Bounded fixpoint (<= 6 rounds) to catch:
+        // (a) chained `<user>` constructor bindings (`const Base = z.object(...); const Mid = Base.extend(...);`)
+        // (b) non-`<user>` package declarations referencing an already-identified erased-package binding
+        //     (handles broken upstream sourcemaps like `drizzle-orm` -> `node_modules/src/*.ts`).
+        for _ in 0..6 {
+            let mut added = false;
+            for (idx, stmt) in program.body.iter().enumerate() {
+                if stmt_decls[idx].is_empty()
+                    || stmt_decls[idx]
+                        .iter()
+                        .all(|n| erased_pkg_bindings.contains(n))
+                {
+                    continue;
+                }
+                let start = stmt.span().start as usize;
+                let Some(pkg) = pkg_at_pos(start) else {
+                    continue;
+                };
+                let is_erased_derived = if let Statement::VariableDeclaration(vd) = stmt {
+                    let mut saw_call = false;
+                    let all_erased_ctor = vd.declarations.iter().all(|d| {
+                        d.init.as_ref().is_none_or(|e| {
+                            is_erased_pkg_constructor_expr(e, &erased_pkg_bindings, &mut saw_call)
+                        })
+                    });
+                    if all_erased_ctor && saw_call {
+                        true
+                    } else if pkg != "<user>" && pkg != "<unmapped>" {
+                        lazy_refs
+                            .get_or_compute(idx)
+                            .iter()
+                            .any(|r| erased_pkg_bindings.contains(r))
+                    } else {
+                        false
+                    }
+                } else if matches!(
+                    stmt,
+                    Statement::ClassDeclaration(_) | Statement::FunctionDeclaration(_)
+                ) && pkg != "<user>"
+                    && pkg != "<unmapped>"
+                {
+                    lazy_refs
+                        .get_or_compute(idx)
+                        .iter()
+                        .any(|r| erased_pkg_bindings.contains(r))
+                } else {
+                    false
+                };
+                if is_erased_derived {
+                    for &name in &stmt_decls[idx] {
+                        if erased_pkg_bindings.insert(name) {
+                            added = true;
+                        }
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+    }
+
     let mut lib_memo = if provenance.is_none() {
         vec![0u8; n]
     } else {
@@ -911,9 +1287,14 @@ pub fn compute_dead_library_erase_with_chain<'a>(
                 }
                 // R10-1: Side-effecting user top-level VariableDeclaration MUST remain a root!
                 if !is_pure_decl {
-                    if let Some(prov) = provenance {
-                        let orig_pos = map_orig(start);
-                        if !erased_pkgs.contains(prov.pkg_at(orig_pos)) {
+                    if provenance.is_some() {
+                        let is_erased = pkg_at_pos(start)
+                            .is_some_and(|p| erased_pkgs.contains(p))
+                            || (!stmt_decls[idx].is_empty()
+                                && stmt_decls[idx]
+                                    .iter()
+                                    .all(|n| erased_pkg_bindings.contains(n)));
+                        if !is_erased {
                             is_root = true;
                         }
                     } else if !is_transitively_lib_decl(
@@ -939,9 +1320,14 @@ pub fn compute_dead_library_erase_with_chain<'a>(
                 is_decl_stmt[idx] = true;
                 // R10-3: Unused class with static field side effect / static block MUST remain a root!
                 if !is_pure_decl {
-                    if let Some(prov) = provenance {
-                        let orig_pos = map_orig(start);
-                        if !erased_pkgs.contains(prov.pkg_at(orig_pos)) {
+                    if provenance.is_some() {
+                        let is_erased = pkg_at_pos(start)
+                            .is_some_and(|p| erased_pkgs.contains(p))
+                            || (!stmt_decls[idx].is_empty()
+                                && stmt_decls[idx]
+                                    .iter()
+                                    .all(|n| erased_pkg_bindings.contains(n)));
+                        if !is_erased {
                             is_root = true;
                         }
                     } else if !is_transitively_lib_decl(
@@ -987,31 +1373,89 @@ pub fn compute_dead_library_erase_with_chain<'a>(
                     init_callee.is_some_and(|c| erased_esm_inits.contains(c));
                 if is_non_erased_esm_call {
                     is_root = true;
-                } else if let Some(prov) = provenance {
-                    let orig_pos = map_orig(start);
-                    let pkg = prov.pkg_at(orig_pos);
-                    // R10-2: With provenance, ONLY statements belonging to an erased package are non-root!
-                    if !erased_pkgs.contains(pkg) {
+                } else if provenance.is_some() {
+                    // R10-2: With provenance, ONLY statements belonging to an erased package (or
+                    // verbatim statements matching strict adapter-supplied init markers, for
+                    // packages whose upstream sourcemaps escape `node_modules/<pkg>/`) are non-root!
+                    let is_erased = pkg_at_pos(start).is_some_and(|p| {
+                        erased_pkgs.contains(p)
+                            || (p != "<user>" && is_known_lib_init(text, markers))
+                    });
+                    if !is_erased {
                         is_root = true;
                     }
                 } else if !is_ns_init
                     && !is_erased_esm_call
                     && !is_known_lib_init(text, markers)
                 {
-                    is_root = true;
+                    let is_attached_lib_init = if let Some(sym_var) =
+                        extract_symbol_assign_target(stmt)
+                        && defs_by_name.contains_key(sym_var)
+                    {
+                        export_init_for_ns.entry(sym_var).or_default().push(idx);
+                        true
+                    } else if let Some(proto_target) = extract_proto_assign_target(stmt)
+                        && let Some(def_indices) = defs_by_name.get(proto_target)
+                        && def_indices.iter().any(|&di| {
+                            is_transitively_lib_decl(
+                                di,
+                                6,
+                                &program.body,
+                                source,
+                                markers,
+                                &export_ns_targets,
+                                &stmt_decls,
+                                &defs_by_name,
+                                &mut lazy_refs,
+                                &mut lib_memo,
+                            )
+                        })
+                    {
+                        export_init_for_ns.entry(proto_target).or_default().push(idx);
+                        true
+                    } else {
+                        false
+                    };
+                    if !is_attached_lib_init {
+                        is_root = true;
+                    }
                 }
             }
             Statement::ForOfStatement(_)
             | Statement::ForInStatement(_)
             | Statement::WhileStatement(_)
             | Statement::IfStatement(_) => {
-                if let Some(prov) = provenance {
-                    let orig_pos = map_orig(start);
-                    if !erased_pkgs.contains(prov.pkg_at(orig_pos)) {
+                if provenance.is_some() {
+                    if !pkg_at_pos(start).is_some_and(|p| erased_pkgs.contains(p)) {
                         is_root = true;
                     }
                 } else if !is_known_lib_init(&source[start..end], markers) {
-                    is_root = true;
+                    let is_attached_proto_loop = if let Some(proto_target) =
+                        extract_proto_loop_target(stmt)
+                        && let Some(def_indices) = defs_by_name.get(proto_target)
+                        && def_indices.iter().any(|&di| {
+                            is_transitively_lib_decl(
+                                di,
+                                6,
+                                &program.body,
+                                source,
+                                markers,
+                                &export_ns_targets,
+                                &stmt_decls,
+                                &defs_by_name,
+                                &mut lazy_refs,
+                                &mut lib_memo,
+                            )
+                        })
+                    {
+                        export_init_for_ns.entry(proto_target).or_default().push(idx);
+                        true
+                    } else {
+                        false
+                    };
+                    if !is_attached_proto_loop {
+                        is_root = true;
+                    }
                 }
             }
             _ => {
@@ -1020,10 +1464,15 @@ pub fn compute_dead_library_erase_with_chain<'a>(
         }
 
         belongs_to_erased_pkg[idx] = is_pure_decl
-            || provenance.is_none_or(|prov| {
-                let orig_pos = map_orig(start);
-                let pkg = prov.pkg_at(orig_pos);
-                erased_pkgs.contains(pkg) || pkg == "<unmapped>"
+            || provenance.is_none()
+            || (!stmt_decls[idx].is_empty()
+                && stmt_decls[idx]
+                    .iter()
+                    .all(|n| erased_pkg_bindings.contains(n)))
+            || pkg_at_pos(start).is_some_and(|pkg| {
+                erased_pkgs.contains(pkg)
+                    || pkg == "<unmapped>"
+                    || (pkg != "<user>" && is_known_lib_init(&source[start..end], markers))
             });
 
         if is_root {
@@ -1156,8 +1605,9 @@ pub fn compute_dead_library_erase_with_chain<'a>(
                     // R10-1: NEVER drop a dead declarator with a potentially side-effecting initializer,
                     // unless provenance or adapter-declared markers prove it belongs to an erased package!
                     let d_span = vd.declarations[di].span();
-                    let is_erased_lib_decl = if let Some(prov) = provenance {
-                        erased_pkgs.contains(prov.pkg_at(map_orig(d_span.start as usize)))
+                    let is_erased_lib_decl = if provenance.is_some() {
+                        pkg_at_pos(d_span.start as usize)
+                            .is_some_and(|p| erased_pkgs.contains(p))
                     } else {
                         let d_text = &source[d_span.start as usize..d_span.end as usize];
                         looks_like_erased_lib_decl(d_text, markers)
@@ -1224,5 +1674,108 @@ pub fn compute_dead_library_erase_with_chain<'a>(
     EraseOutput {
         edits,
         deleted_statements,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloyc_mir::apply_text_edits;
+    use oxc_allocator::Allocator;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    #[test]
+    fn sourcemap_less_minified_yup_proto_and_symbol_inits_erase_while_user_proto_survives() {
+        let src = r#"
+var Me;
+Me = Symbol.toStringTag;
+var m = class {};
+m.prototype.__isYupSchema__ = !0;
+for (let n of ["equals", "is"]) m.prototype[n] = m.prototype.oneOf;
+var H = class extends m {};
+function me() { return new H(); }
+me.prototype = H.prototype;
+class UserClass {}
+UserClass.prototype.keepMe = 1;
+export const ok = 42;
+"#;
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, src, SourceType::mjs()).parse();
+        let mut erased = FxHashSet::default();
+        erased.insert("yup".to_string());
+        let markers = ErasureMarkers {
+            init_markers: &["__isYupSchema__"],
+            decl_markers: &["__isYupSchema__"],
+        };
+        let out = compute_dead_library_erase(&parsed.program, src, &erased, &markers, None, 0);
+        let result = apply_text_edits(src, &out.edits);
+        assert!(
+            !result.contains("Symbol.toStringTag")
+                && !result.contains("__isYupSchema__")
+                && !result.contains("me.prototype")
+                && !result.contains("for (let n of"),
+            "Dead minified yup prototype/symbol/loop inits must be erased:\n{result}"
+        );
+        assert!(
+            result.contains("UserClass.prototype.keepMe = 1;"),
+            "User class prototype side effect must NEVER be erased:\n{result}"
+        );
+        assert!(result.contains("export const ok = 42;"));
+    }
+
+    #[test]
+    fn offset_chain_preserves_injected_helpers_and_erases_verbatim_lib_for_of() {
+        // Original bundle: line 0..1 from node_modules/arktype/index.js, line 2..3 from src/app.ts
+        let orig = "var defs = {};\nfor (const k of [\"A\"]) { defs[k] = 1; }\nconst Base = defs.make();\nexport const run = (x) => Base(x);\n";
+        let map_json = r#"{
+            "version": 3,
+            "sources": ["node_modules/arktype/index.js", "src/app.ts"],
+            "names": [],
+            "mappings": "AAAA;AACA;ACDA;AACA"
+        }"#;
+        let prov = ProvenanceIndex::from_json_str(orig, map_json).expect("valid sourcemap");
+
+        // Simulate adapter injecting a shared helper at offset 0 and rewriting `defs.make()` -> `((v) => __ak_h(v))`.
+        let make_pos = orig.find("defs.make()").expect("defs.make()");
+        let adapter_edits = vec![
+            TextEdit::new(0, 0, "function __ak_h(v){return v}\n"),
+            TextEdit::new(make_pos, make_pos + "defs.make()".len(), "((v) => __ak_h(v))"),
+        ];
+        let mut chain = EditOffsetChain::new();
+        chain.record_pass(orig, &adapter_edits);
+        let post_adapter = apply_text_edits(orig, &adapter_edits);
+
+        // Verify map_verbatim_to_original returns None inside offset-0 injected helper and Some inside verbatim lib code.
+        assert_eq!(chain.map_verbatim_to_original(0), None);
+        let for_pos = post_adapter.find("for (const k").expect("for-of");
+        assert!(chain.map_verbatim_to_original(for_pos).is_some());
+
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, &post_adapter, SourceType::mjs()).parse();
+        let mut erased = FxHashSet::default();
+        erased.insert("arktype".to_string());
+        let markers = ErasureMarkers {
+            init_markers: &[],
+            decl_markers: &[],
+        };
+        let out = compute_dead_library_erase_with_chain(
+            &parsed.program,
+            &post_adapter,
+            &erased,
+            &markers,
+            Some(&prov),
+            0,
+            Some(&chain),
+        );
+        let final_code = apply_text_edits(&post_adapter, &out.edits);
+        assert!(
+            !final_code.contains("for (const k") && !final_code.contains("var defs"),
+            "Verbatim arktype top-level for-of must be erased via EditOffsetChain provenance:\n{final_code}"
+        );
+        assert!(
+            final_code.contains("function __ak_h(v)"),
+            "Synthesized offset-0 helper must NOT be misclassified as erased library code:\n{final_code}"
+        );
     }
 }
