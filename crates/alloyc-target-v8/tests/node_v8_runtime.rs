@@ -193,6 +193,22 @@ fn v8_runtime_string_dispatch_semantics_and_proto_pollution_safety() {
                 key: "k7".to_string(),
                 body_js: "return 'k7';".to_string(),
             },
+            StringDispatchArm {
+                key: "k8".to_string(),
+                body_js: "return 'k8';".to_string(),
+            },
+            StringDispatchArm {
+                key: "k9".to_string(),
+                body_js: "return 'k9';".to_string(),
+            },
+            StringDispatchArm {
+                key: "k10".to_string(),
+                body_js: "return 'k10';".to_string(),
+            },
+            StringDispatchArm {
+                key: "k11".to_string(),
+                body_js: "return 'k11';".to_string(),
+            },
         ],
         default_js: Some("return 'miss';".to_string()),
     };
@@ -212,7 +228,7 @@ fn v8_runtime_string_dispatch_semantics_and_proto_pollution_safety() {
            ctor:runLarge('constructor'),\
            k7:runLarge('k7'),\
            miss:runLarge('other'),\
-           nullProto:Object.getPrototypeOf(_tbl)===null\
+           isMap:_tbl instanceof Map\
          }}));",
         large_stmt = hoisted.dispatch_stmt
     );
@@ -220,7 +236,7 @@ fn v8_runtime_string_dispatch_semantics_and_proto_pollution_safety() {
     let out = run_node_v8(&script, false);
     assert_eq!(
         out,
-        "{\"rSmall\":30,\"calls\":1,\"proto\":\"proto-arm\",\"toStr\":\"to-string-arm\",\"ctor\":\"miss\",\"k7\":\"k7\",\"miss\":\"miss\",\"nullProto\":true}"
+        "{\"rSmall\":30,\"calls\":1,\"proto\":\"proto-arm\",\"toStr\":\"to-string-arm\",\"ctor\":\"miss\",\"k7\":\"k7\",\"miss\":\"miss\",\"isMap\":true}"
     );
 }
 

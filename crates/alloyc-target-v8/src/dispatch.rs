@@ -94,7 +94,27 @@ pub(crate) fn emit_v8_hoisted_dispatch(
         };
     }
 
+    if matches!(mode, StringDispatchMode::Native) {
+        let mut dispatch_stmt = format!("switch({}){{", table.scrutinee_js);
+        for arm in &unique_arms {
+            dispatch_stmt.push_str(&format!(
+                "case {}:{{{}}}break;",
+                js_string_literal(&arm.key),
+                arm.body_js
+            ));
+        }
+        if let Some(def) = &table.default_js {
+            dispatch_stmt.push_str(&format!("default:{{{def}}}"));
+        }
+        dispatch_stmt.push('}');
+        return EmittedDispatch {
+            hoisted_decl: None,
+            dispatch_stmt,
+        };
+    }
+
     let (hoisted_decl, switch_head) = match mode {
+        StringDispatchMode::Native => unreachable!(),
         StringDispatchMode::NullProtoIntSwitch => {
             let entries: Vec<String> = unique_arms
                 .iter()

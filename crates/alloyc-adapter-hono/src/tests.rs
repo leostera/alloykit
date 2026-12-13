@@ -449,8 +449,8 @@ fn m2_hoisted_string_dispatch_uses_target_profile_null_proto_on_workerd_and_map_
     let (workerd_out, workerd_res) = run_adapter_for_target(&routes, &CLOUDFLARE_WORKERD_V8);
     assert_eq!(workerd_res.compiled_sites, 1);
     assert!(workerd_res.erased_packages.contains("hono"));
-    assert!(workerd_out.contains("Object.assign(Object.create(null),{"));
-    assert!(workerd_out.contains("switch(__ak_rh_fetch_0_st0[__ak_p]){"));
+    assert!(workerd_out.contains("new Map(["));
+    assert!(workerd_out.contains("switch(__ak_rh_fetch_0_st0.get(__ak_p)){"));
     let w_fetch = workerd_out.find("function __ak_rh_fetch_0(").unwrap();
     let w_tbl = workerd_out.find("const __ak_rh_fetch_0_st0=").unwrap();
     assert!(w_tbl < w_fetch, "jump table must be hoisted before fetch");
@@ -458,11 +458,8 @@ fn m2_hoisted_string_dispatch_uses_target_profile_null_proto_on_workerd_and_map_
     let (bun_out, bun_res) = run_adapter_for_target(&routes, &OVEN_BUN_JSC);
     assert_eq!(bun_res.compiled_sites, 1);
     assert!(bun_res.erased_packages.contains("hono"));
-    assert!(bun_out.contains("new Map(["));
-    assert!(bun_out.contains("switch(__ak_rh_fetch_0_st0.get(__ak_p)){"));
-    let b_fetch = bun_out.find("function __ak_rh_fetch_0(").unwrap();
-    let b_tbl = bun_out.find("const __ak_rh_fetch_0_st0=").unwrap();
-    assert!(b_tbl < b_fetch, "Map jump table must be hoisted before fetch");
+    assert!(bun_out.contains("switch(__ak_p){"));
+    assert!(!bun_out.contains("new Map(["), "JSC uses native C++ op_switch_string");
 }
 
 #[test]

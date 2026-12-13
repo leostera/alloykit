@@ -1,5 +1,5 @@
 use alloyc_mir::apply_text_edits;
-use alloyc_opt::deforest::run_deforest_pass;
+use alloyc_opt::deforest::{run_deforest_pass, run_deforest_pass_for_target};
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
 use oxc_span::SourceType;
@@ -63,8 +63,17 @@ export function sumEntries(obj) {
         "must guard null & non-object per ts_object_entries_fusion.spock:\n{out}"
     );
     assert!(
-        out.contains("Object.prototype.hasOwnProperty.call("),
-        "must use safe Object.prototype.hasOwnProperty.call for null-proto & polluted proto:\n{out}"
+        out.contains("Object.keys("),
+        "V8 target must use Object.keys indexed loop (own enumerable keys, 1.1x-2.0x faster on V8):\n{out}"
+    );
+    // JSC target uses `for..in` + `Object.prototype.hasOwnProperty.call` (14x-17.5x faster on JSC).
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, src, SourceType::mjs()).parse();
+    let jsc_df = run_deforest_pass_for_target(&parsed.program, src, &alloyc_air::OVEN_BUN_JSC);
+    let jsc_out = apply_text_edits(src, &jsc_df.edits);
+    assert!(
+        jsc_out.contains("Object.prototype.hasOwnProperty.call("),
+        "JSC target must use safe Object.prototype.hasOwnProperty.call:\n{jsc_out}"
     );
 }
 

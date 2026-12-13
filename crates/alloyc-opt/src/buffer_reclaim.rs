@@ -385,6 +385,7 @@ fn is_safe_callback_arg(expr: &Expression<'_>, max_params: usize) -> bool {
 struct BufferCandidate {
     name: String,
     is_array_buffer: bool,
+    is_dynamic_size: bool,
 }
 
 fn detect_fresh_buffer_decl(
@@ -417,23 +418,41 @@ fn detect_fresh_buffer_decl(
         return None;
     }
     let arg = ne.arguments[0].as_expression()?;
-    // Audit #8 A8-2: Must be a statically known numeric byte size >= min_bytes (never `cfg.length`!)
-    let count = eval_static_uint(arg)?;
-
-    let (is_array_buffer, byte_len) = if ctor == "ArrayBuffer" {
-        (true, count)
+    let is_array_buffer = if ctor == "ArrayBuffer" {
+        true
     } else {
-        let elem_sz = typed_array_elem_bytes(ctor)?;
-        (false, count.checked_mul(elem_sz)?)
+        typed_array_elem_bytes(ctor)?;
+        false
     };
 
-    if byte_len < min_bytes {
+    // Audit #8 A8-2: Either a statically known numeric byte size >= min_bytes, OR a
+    // syntactically guaranteed numeric arithmetic expression (never an ArrayBuffer/object/cfg.length!),
+    // guarded at runtime by `byteLength >= min_bytes` (Grain dynamic buffer reclamation).
+    if let Some(count) = eval_static_uint(arg) {
+        let byte_len = if is_array_buffer {
+            count
+        } else {
+            count.checked_mul(typed_array_elem_bytes(ctor)?)?
+        };
+        if byte_len < min_bytes {
+            return None;
+        }
+        return Some(BufferCandidate {
+            name: id.name.as_str().to_string(),
+            is_array_buffer,
+            is_dynamic_size: false,
+        });
+    }
+
+    let empty_nums = FxHashSet::default();
+    if !is_guaranteed_numeric_expr(arg, &empty_nums) {
         return None;
     }
 
     Some(BufferCandidate {
         name: id.name.as_str().to_string(),
         is_array_buffer,
+        is_dynamic_size: true,
     })
 }
 
@@ -1112,9 +1131,22 @@ impl<'a> BufferReclaimVisitor<'a> {
             let id = self.uid;
             self.uid += 1;
             let ab_var = format!("{}ab{id}", self.prefix);
+            let min_b = self.target.auto_free_min_bytes;
             let cleanup = if cand.is_array_buffer {
+                if cand.is_dynamic_size {
+                    format!(
+                        "if({n}.byteLength>={min_b}&&!{n}.detached&&typeof {n}.transfer===\"function\"){n}.transfer(0);",
+                        n = cand.name
+                    )
+                } else {
+                    format!(
+                        "if(!{n}.detached&&typeof {n}.transfer===\"function\"){n}.transfer(0);",
+                        n = cand.name
+                    )
+                }
+            } else if cand.is_dynamic_size {
                 format!(
-                    "if(!{n}.detached&&typeof {n}.transfer===\"function\"){n}.transfer(0);",
+                    "const {ab_var}={n}.buffer;if({ab_var}.byteLength>={min_b}&&!{ab_var}.detached&&typeof {ab_var}.transfer===\"function\"){ab_var}.transfer(0);",
                     n = cand.name
                 )
             } else {

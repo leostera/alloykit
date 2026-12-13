@@ -126,9 +126,9 @@ fn emitted_complete_worker_passes_workerd_constraints() {
     let target = WorkerdTarget::default();
     let table = StringDispatchTable {
         scrutinee_js: "p".into(),
-        arms: (0..10)
+        arms: (0..12)
             .map(|i| StringDispatchArm {
-                key: if i == 9 {
+                key: if i == 11 {
                     "__proto__".into()
                 } else {
                     format!("/r{i}")

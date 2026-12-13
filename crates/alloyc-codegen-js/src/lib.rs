@@ -247,7 +247,27 @@ pub fn emit_hoisted_string_dispatch_for_profile(
         };
     }
 
+    if matches!(profile.string_dispatch_mode, StringDispatchMode::Native) {
+        let mut stmt = format!("switch({}){{", table.scrutinee_js);
+        for arm in &dedup_arms {
+            stmt.push_str(&format!(
+                "case {}:{{{}}}break;",
+                js_string_literal(&arm.key),
+                arm.body_js
+            ));
+        }
+        if let Some(def) = &table.default_js {
+            stmt.push_str(&format!("default:{{{def}}}"));
+        }
+        stmt.push('}');
+        return EmittedDispatch {
+            hoisted_decl: None,
+            dispatch_stmt: stmt,
+        };
+    }
+
     let (hoisted, switch_head) = match profile.string_dispatch_mode {
+        StringDispatchMode::Native => unreachable!(),
         StringDispatchMode::NullProtoIntSwitch => {
             let entries: Vec<String> = dedup_arms
                 .iter()
@@ -570,13 +590,13 @@ mod tests {
         let wd = emit_hoisted_string_dispatch_for_profile(&table, "t", &CLOUDFLARE_WORKERD_V8);
         assert!(wd
             .hoisted_decl
-            .expect("workerd hoists at >=8")
-            .contains("Object.create(null)"));
-        let bun = emit_hoisted_string_dispatch_for_profile(&table, "t", &OVEN_BUN_JSC);
-        assert!(bun
-            .hoisted_decl
-            .expect("bun hoists at >=16")
+            .expect("workerd hoists at >=12")
             .contains("new Map("));
+        let bun = emit_hoisted_string_dispatch_for_profile(&table, "t", &OVEN_BUN_JSC);
+        assert!(
+            bun.hoisted_decl.is_none() && bun.dispatch_stmt.starts_with("switch(p){"),
+            "JSC uses native C++ op_switch_string without Map overhead"
+        );
     }
 
     #[test]

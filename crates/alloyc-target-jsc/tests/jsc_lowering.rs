@@ -65,7 +65,7 @@ fn default_jsc_target_matches_apple_webkit_profile() {
     assert_eq!(profile, APPLE_WEBKIT_JSC);
     assert_eq!(profile.triple, "apple-webkit-jsc");
     assert_eq!(profile.engine, TargetEngine::Jsc);
-    assert_eq!(profile.string_dispatch_mode, StringDispatchMode::MapIntSwitch);
+    assert_eq!(profile.string_dispatch_mode, StringDispatchMode::Native);
     assert_eq!(profile.string_dispatch_threshold, DEFAULT_MAP_DISPATCH_THRESHOLD);
     assert_eq!(profile.auto_free_min_bytes, 8192);
     assert!(!profile.omit_transfer_feature_check);

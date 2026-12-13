@@ -254,10 +254,10 @@ mod tests {
         assert!(node.profile().omit_transfer_feature_check);
         assert!(node.tuning.pre_await_drop);
         assert_eq!(node.tuning.auto_free_min_bytes, 4096);
-        assert_eq!(node.tuning.string_dispatch_threshold, 8);
+        assert_eq!(node.tuning.string_dispatch_threshold, 12);
         assert_eq!(node.profile().array_hole_check, ArrayHoleCheck::In);
-        assert_eq!(node.profile().object_entries_loop, ObjectEntriesLoop::ForIn);
-        assert!(!node.profile().prefer_new_array_collect);
+        assert_eq!(node.profile().object_entries_loop, ObjectEntriesLoop::KeysIndexed);
+        assert!(node.profile().prefer_new_array_collect);
 
         let chrome = V8Target::chromium();
         assert_eq!(chrome.profile(), GOOGLE_CHROMIUM_V8);
@@ -310,7 +310,7 @@ mod tests {
         );
         assert!(small_out.dispatch_stmt.ends_with("else{return -1;}"));
 
-        let mut large_arms = make_arms(8);
+        let mut large_arms = make_arms(12);
         large_arms[0].key = "__proto__".to_string();
         large_arms.push(StringDispatchArm {
             key: "__proto__".to_string(),
@@ -325,14 +325,14 @@ mod tests {
         let decl = large_out
             .hoisted_decl
             .as_deref()
-            .expect("table should be hoisted at >= 8 arms");
-        assert!(decl.contains("Object.assign(Object.create(null)"));
-        assert!(decl.contains("[\"__proto__\"]:0"));
+            .expect("table should be hoisted at >= 12 arms");
+        assert!(decl.contains("new Map(["));
+        assert!(decl.contains("[\"__proto__\",0]"));
         assert!(
             !large_out.dispatch_stmt.contains("return 999;"),
             "duplicate key must keep first arm"
         );
-        assert!(large_out.dispatch_stmt.starts_with("switch(_rt[p]){case 0:"));
+        assert!(large_out.dispatch_stmt.starts_with("switch(_rt.get(p)){case 0:"));
         assert_eq!(
             codegen.emit_string_dispatch(&large, "_rt"),
             large_out.into_inline_js()
@@ -500,8 +500,7 @@ mod tests {
             body_js: "acc+=v;".to_string(),
             uid: 0,
         });
-        assert!(loop_js.contains("for(const __ak_ok0 in __ak_oe0)"));
-        assert!(loop_js.contains("Object.prototype.hasOwnProperty.call"));
+        assert!(loop_js.contains("Object.keys(__ak_oe0)"));
     }
 
     #[test]

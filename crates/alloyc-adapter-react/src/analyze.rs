@@ -1083,6 +1083,10 @@ fn collect_top_level_components<'a>(
     ctx: &AdapterContext<'a>,
     info: &ReactModuleInfo,
 ) -> FxHashMap<String, ComponentKind<'a>> {
+    let mut written_top_vars: FxHashSet<String> = FxHashSet::default();
+    for s in &ctx.program.body {
+        alloyc_mir::collect_written_vars_in_stmt(s, &mut written_top_vars);
+    }
     let mut map = FxHashMap::default();
     for stmt in &ctx.program.body {
         let stmt_span = span_to_byte(stmt.span());
@@ -1108,7 +1112,7 @@ fn collect_top_level_components<'a>(
                 }
             }
             Statement::VariableDeclaration(vd) => {
-                collect_var_components(vd, ctx, info, &mut map);
+                collect_var_components(vd, &written_top_vars, info, &mut map);
             }
             Statement::ExportDeclaration(exp) => match &exp.declaration {
                 Declaration::FunctionDeclaration(f) => {
@@ -1129,7 +1133,7 @@ fn collect_top_level_components<'a>(
                     }
                 }
                 Declaration::VariableDeclaration(vd) => {
-                    collect_var_components(vd, ctx, info, &mut map);
+                    collect_var_components(vd, &written_top_vars, info, &mut map);
                 }
                 _ => {}
             },
@@ -1208,7 +1212,7 @@ fn check_comp_closed_with_peers(
 
 fn collect_var_components<'a>(
     vd: &'a oxc_ast::ast::VariableDeclaration<'a>,
-    ctx: &AdapterContext<'a>,
+    written_top_vars: &FxHashSet<String>,
     info: &ReactModuleInfo,
     map: &mut FxHashMap<String, ComponentKind<'a>>,
 ) {
@@ -1219,18 +1223,8 @@ fn collect_var_components<'a>(
         let Some(init) = &decl.init else {
             continue;
         };
-        if vd.kind != VariableDeclarationKind::Const {
-            let report = analyze_binding_in_stmts(
-                id.name.as_str(),
-                &ctx.program.body,
-                EscapeOptions {
-                    ignore_before: decl.span.end,
-                    forbid_closure_capture: false,
-                },
-            );
-            if report.mutated {
-                continue;
-            }
+        if vd.kind != VariableDeclarationKind::Const && written_top_vars.contains(id.name.as_str()) {
+            continue;
         }
         let init_u = unwrap_parens(init);
         match init_u {
@@ -3468,6 +3462,10 @@ impl<'a> JsxOptVisitor<'a, '_> {
                 let Some(target_span) = target_span else {
                     continue;
                 };
+                if stmts.len() > 256 {
+                    self.mutated_spans.insert(target_span);
+                    continue;
+                }
                 let report = analyze_binding_in_stmts(
                     id.name.as_str(),
                     stmts,

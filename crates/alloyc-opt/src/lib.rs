@@ -1,6 +1,9 @@
 pub mod buffer_reclaim;
 pub mod const_fold;
+pub mod contify;
+pub mod cse;
 pub mod deforest;
+pub mod devirt;
 pub mod dispatch;
 pub mod egraph;
 pub mod erase;
@@ -14,8 +17,10 @@ pub mod minify;
 pub mod pipeline;
 pub mod sccp;
 pub mod sourcemap;
+pub mod specialize;
 pub mod sroa;
 pub mod trmc;
+pub mod uncurry;
 
 pub use error::{CompileError, CompileStage};
 pub use minify::{minify_js, minify_js_with_chain, minify_js_with_map, MinifyOptions, MinifyOutput};

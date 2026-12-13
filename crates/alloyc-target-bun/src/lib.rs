@@ -165,7 +165,7 @@ mod tests {
         assert_eq!(profile, OVEN_BUN_JSC);
         assert_eq!(profile.triple, "oven-bun-jsc");
         assert_eq!(profile.engine, TargetEngine::Jsc);
-        assert_eq!(profile.string_dispatch_mode, StringDispatchMode::MapIntSwitch);
+        assert_eq!(profile.string_dispatch_mode, StringDispatchMode::Native);
         assert_eq!(profile.string_dispatch_threshold, 16);
         assert_eq!(profile.auto_free_min_bytes, 8192);
         assert!(profile.omit_transfer_feature_check);

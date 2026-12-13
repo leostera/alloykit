@@ -507,12 +507,12 @@ export const createCaller = t.createCallerFactory(appRouter);
 
         let (v8_out, v8_res) = run_adapter(&src, &CLOUDFLARE_WORKERD_V8);
         assert_eq!(v8_res.compiled_sites, 1);
-        assert!(v8_out.contains("Object.assign(Object.create(null)"));
+        assert!(v8_out.contains("new Map(["));
         assert!(v8_out.contains("__ak_trpc_makeCaller"));
 
         let (bun_out, bun_res) = run_adapter(&src, &OVEN_BUN_JSC);
         assert_eq!(bun_res.compiled_sites, 1);
-        assert!(bun_out.contains("new Map(["));
+        assert!(bun_out.contains("switch (") && !bun_out.contains("new Map(["));
     }
 
     #[test]

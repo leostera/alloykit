@@ -197,8 +197,8 @@ mod tests {
         let p = target.profile();
         assert_eq!(p.triple, "cloudflare-workerd-v8");
         assert_eq!(p.engine, TargetEngine::V8);
-        assert_eq!(p.string_dispatch_mode, StringDispatchMode::NullProtoIntSwitch);
-        assert_eq!(p.string_dispatch_threshold, 8);
+        assert_eq!(p.string_dispatch_mode, StringDispatchMode::MapIntSwitch);
+        assert_eq!(p.string_dispatch_threshold, 12);
         assert_eq!(p.auto_free_min_bytes, 4096);
         assert!(p.omit_transfer_feature_check);
         assert!(p.pre_await_drop);
@@ -206,7 +206,7 @@ mod tests {
         assert!(p.prefer_native_web_fast_paths);
         assert!(p.disallow_dynamic_codegen);
         assert_eq!(p.inline_bytecode_budget, 100);
-        assert!(!p.prefer_new_array_collect);
+        assert!(p.prefer_new_array_collect);
     }
 
     #[test]
@@ -489,7 +489,7 @@ mod tests {
     #[test]
     fn string_dispatch_at_threshold_uses_hoisted_null_proto_and_escapes_proto_key() {
         let target = WorkerdTarget::default();
-        let mut arms: Vec<StringDispatchArm> = (0..7)
+        let mut arms: Vec<StringDispatchArm> = (0..11)
             .map(|i| StringDispatchArm {
                 key: format!("/r/{i}"),
                 body_js: format!("return {i};"),
@@ -497,7 +497,7 @@ mod tests {
             .collect();
         arms.push(StringDispatchArm {
             key: "__proto__".into(),
-            body_js: "return 7;".into(),
+            body_js: "return 11;".into(),
         });
         let emitted = target.emit_hoisted_string_dispatch(
             &StringDispatchTable {
@@ -507,14 +507,14 @@ mod tests {
             },
             "__rt0",
         );
-        let hoisted = emitted.hoisted_decl.expect("expected hoisted null-proto table");
-        assert!(hoisted.starts_with("const __rt0=Object.assign(Object.create(null),{"));
+        let hoisted = emitted.hoisted_decl.expect("expected hoisted Map table");
+        assert!(hoisted.starts_with("const __rt0=new Map(["));
         assert!(
-            hoisted.contains(r#"["__proto__"]:7"#),
-            "__proto__ key must use computed property syntax: {hoisted}"
+            hoisted.contains(r#"["__proto__",11]"#),
+            "__proto__ key must be safely stored in Map: {hoisted}"
         );
-        assert!(emitted.dispatch_stmt.starts_with("switch(__rt0[path]){"));
-        assert!(emitted.dispatch_stmt.contains("case 7:{return 7;}break;"));
+        assert!(emitted.dispatch_stmt.starts_with("switch(__rt0.get(path)){"));
+        assert!(emitted.dispatch_stmt.contains("case 11:{return 11;}break;"));
         assert!(emitted.dispatch_stmt.contains("default:{return -1;}"));
     }
 
@@ -627,7 +627,7 @@ mod tests {
             body_js: "sum+=v;".into(),
             uid: 0,
         });
-        assert!(oe.contains("for(const __ak_ok0 in __ak_oe0)"));
+        assert!(oe.contains("Object.keys(__ak_oe0)"));
     }
 
     #[test]

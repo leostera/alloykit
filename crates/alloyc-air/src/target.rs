@@ -13,6 +13,7 @@ pub enum TargetEngine {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StringDispatchMode {
+    Native,
     NullProtoIntSwitch,
     MapIntSwitch,
 }
@@ -50,13 +51,21 @@ pub struct TargetProfile {
     pub array_hole_check: ArrayHoleCheck,
     pub object_entries_loop: ObjectEntriesLoop,
     pub prefer_new_array_collect: bool,
+    /// LLVM-style TargetTransformInfo (TTI) engine-calibrated optimization knobs:
+    pub fuse_join: bool,
+    pub contify_non_recursive_closures: bool,
+    pub uncurry_small_direct: bool,
+    pub prefer_bitop_floor: bool,
+    pub enable_prefix_charcode_trie: bool,
+    pub ctx_scalarize_allow_undef_pad: bool,
+    pub mono_shape_max_pad_fields: usize,
 }
 
 pub const CLOUDFLARE_WORKERD_V8: TargetProfile = TargetProfile {
     triple: "cloudflare-workerd-v8",
     engine: TargetEngine::V8,
-    string_dispatch_mode: StringDispatchMode::NullProtoIntSwitch,
-    string_dispatch_threshold: 8,
+    string_dispatch_mode: StringDispatchMode::MapIntSwitch,
+    string_dispatch_threshold: 12,
     auto_free_min_bytes: 4096,
     omit_transfer_feature_check: true,
     pre_await_drop: true,
@@ -65,15 +74,22 @@ pub const CLOUDFLARE_WORKERD_V8: TargetProfile = TargetProfile {
     disallow_dynamic_codegen: true,
     inline_bytecode_budget: 100,
     array_hole_check: ArrayHoleCheck::In,
-    object_entries_loop: ObjectEntriesLoop::ForIn,
-    prefer_new_array_collect: false,
+    object_entries_loop: ObjectEntriesLoop::KeysIndexed,
+    prefer_new_array_collect: true,
+    fuse_join: true,
+    contify_non_recursive_closures: false,
+    uncurry_small_direct: false,
+    prefer_bitop_floor: false,
+    enable_prefix_charcode_trie: true,
+    ctx_scalarize_allow_undef_pad: true,
+    mono_shape_max_pad_fields: 3,
 };
 
 pub const GOOGLE_CHROMIUM_V8: TargetProfile = TargetProfile {
     triple: "google-chromium-v8",
     engine: TargetEngine::V8,
-    string_dispatch_mode: StringDispatchMode::NullProtoIntSwitch,
-    string_dispatch_threshold: 8,
+    string_dispatch_mode: StringDispatchMode::MapIntSwitch,
+    string_dispatch_threshold: 12,
     auto_free_min_bytes: 4096,
     omit_transfer_feature_check: false,
     pre_await_drop: true,
@@ -82,15 +98,22 @@ pub const GOOGLE_CHROMIUM_V8: TargetProfile = TargetProfile {
     disallow_dynamic_codegen: false,
     inline_bytecode_budget: 100,
     array_hole_check: ArrayHoleCheck::In,
-    object_entries_loop: ObjectEntriesLoop::ForIn,
-    prefer_new_array_collect: false,
+    object_entries_loop: ObjectEntriesLoop::KeysIndexed,
+    prefer_new_array_collect: true,
+    fuse_join: true,
+    contify_non_recursive_closures: false,
+    uncurry_small_direct: false,
+    prefer_bitop_floor: false,
+    enable_prefix_charcode_trie: true,
+    ctx_scalarize_allow_undef_pad: true,
+    mono_shape_max_pad_fields: 3,
 };
 
 pub const NODEJS_NODE_V8: TargetProfile = TargetProfile {
     triple: "nodejs-node-v8",
     engine: TargetEngine::V8,
-    string_dispatch_mode: StringDispatchMode::NullProtoIntSwitch,
-    string_dispatch_threshold: 8,
+    string_dispatch_mode: StringDispatchMode::MapIntSwitch,
+    string_dispatch_threshold: 12,
     auto_free_min_bytes: 4096,
     omit_transfer_feature_check: false,
     pre_await_drop: true,
@@ -99,14 +122,21 @@ pub const NODEJS_NODE_V8: TargetProfile = TargetProfile {
     disallow_dynamic_codegen: false,
     inline_bytecode_budget: 100,
     array_hole_check: ArrayHoleCheck::In,
-    object_entries_loop: ObjectEntriesLoop::ForIn,
-    prefer_new_array_collect: false,
+    object_entries_loop: ObjectEntriesLoop::KeysIndexed,
+    prefer_new_array_collect: true,
+    fuse_join: true,
+    contify_non_recursive_closures: false,
+    uncurry_small_direct: false,
+    prefer_bitop_floor: false,
+    enable_prefix_charcode_trie: true,
+    ctx_scalarize_allow_undef_pad: true,
+    mono_shape_max_pad_fields: 3,
 };
 
 pub const OVEN_BUN_JSC: TargetProfile = TargetProfile {
     triple: "oven-bun-jsc",
     engine: TargetEngine::Jsc,
-    string_dispatch_mode: StringDispatchMode::MapIntSwitch,
+    string_dispatch_mode: StringDispatchMode::Native,
     string_dispatch_threshold: 16,
     auto_free_min_bytes: 8192,
     omit_transfer_feature_check: true,
@@ -118,12 +148,19 @@ pub const OVEN_BUN_JSC: TargetProfile = TargetProfile {
     array_hole_check: ArrayHoleCheck::In,
     object_entries_loop: ObjectEntriesLoop::ForIn,
     prefer_new_array_collect: true,
+    fuse_join: false,
+    contify_non_recursive_closures: true,
+    uncurry_small_direct: true,
+    prefer_bitop_floor: true,
+    enable_prefix_charcode_trie: false,
+    ctx_scalarize_allow_undef_pad: false,
+    mono_shape_max_pad_fields: 0,
 };
 
 pub const APPLE_WEBKIT_JSC: TargetProfile = TargetProfile {
     triple: "apple-webkit-jsc",
     engine: TargetEngine::Jsc,
-    string_dispatch_mode: StringDispatchMode::MapIntSwitch,
+    string_dispatch_mode: StringDispatchMode::Native,
     string_dispatch_threshold: 16,
     auto_free_min_bytes: 8192,
     omit_transfer_feature_check: false,
@@ -135,6 +172,13 @@ pub const APPLE_WEBKIT_JSC: TargetProfile = TargetProfile {
     array_hole_check: ArrayHoleCheck::In,
     object_entries_loop: ObjectEntriesLoop::ForIn,
     prefer_new_array_collect: true,
+    fuse_join: false,
+    contify_non_recursive_closures: true,
+    uncurry_small_direct: true,
+    prefer_bitop_floor: true,
+    enable_prefix_charcode_trie: false,
+    ctx_scalarize_allow_undef_pad: false,
+    mono_shape_max_pad_fields: 0,
 };
 
 pub const MOZILLA_FIREFOX_SPIDERMONKEY: TargetProfile = TargetProfile {
@@ -151,14 +195,21 @@ pub const MOZILLA_FIREFOX_SPIDERMONKEY: TargetProfile = TargetProfile {
     inline_bytecode_budget: 140,
     array_hole_check: ArrayHoleCheck::HasOwn,
     object_entries_loop: ObjectEntriesLoop::KeysIndexed,
-    prefer_new_array_collect: false,
+    prefer_new_array_collect: true,
+    fuse_join: false,
+    contify_non_recursive_closures: false,
+    uncurry_small_direct: false,
+    prefer_bitop_floor: false,
+    enable_prefix_charcode_trie: false,
+    ctx_scalarize_allow_undef_pad: false,
+    mono_shape_max_pad_fields: 0,
 };
 
 pub const ORACLE_GRAALJS: TargetProfile = TargetProfile {
     triple: "oracle-graaljs",
     engine: TargetEngine::GraalJs,
-    string_dispatch_mode: StringDispatchMode::NullProtoIntSwitch,
-    string_dispatch_threshold: 8,
+    string_dispatch_mode: StringDispatchMode::MapIntSwitch,
+    string_dispatch_threshold: 12,
     auto_free_min_bytes: 8192,
     omit_transfer_feature_check: false,
     pre_await_drop: false,
@@ -168,14 +219,21 @@ pub const ORACLE_GRAALJS: TargetProfile = TargetProfile {
     inline_bytecode_budget: 140,
     array_hole_check: ArrayHoleCheck::In,
     object_entries_loop: ObjectEntriesLoop::ForIn,
-    prefer_new_array_collect: false,
+    prefer_new_array_collect: true,
+    fuse_join: false,
+    contify_non_recursive_closures: false,
+    uncurry_small_direct: false,
+    prefer_bitop_floor: false,
+    enable_prefix_charcode_trie: false,
+    ctx_scalarize_allow_undef_pad: false,
+    mono_shape_max_pad_fields: 0,
 };
 
 pub const GENERIC_ES_ANY: TargetProfile = TargetProfile {
     triple: "generic-es-any",
     engine: TargetEngine::Any,
-    string_dispatch_mode: StringDispatchMode::NullProtoIntSwitch,
-    string_dispatch_threshold: 8,
+    string_dispatch_mode: StringDispatchMode::Native,
+    string_dispatch_threshold: 16,
     auto_free_min_bytes: 4096,
     omit_transfer_feature_check: false,
     pre_await_drop: false,
@@ -185,7 +243,14 @@ pub const GENERIC_ES_ANY: TargetProfile = TargetProfile {
     inline_bytecode_budget: 100,
     array_hole_check: ArrayHoleCheck::In,
     object_entries_loop: ObjectEntriesLoop::ForIn,
-    prefer_new_array_collect: false,
+    prefer_new_array_collect: true,
+    fuse_join: false,
+    contify_non_recursive_closures: false,
+    uncurry_small_direct: false,
+    prefer_bitop_floor: false,
+    enable_prefix_charcode_trie: false,
+    ctx_scalarize_allow_undef_pad: false,
+    mono_shape_max_pad_fields: 0,
 };
 
 /// Resolve any canonical `<vendor>-<runtime>-<engine>` AIR target triple or short alias.

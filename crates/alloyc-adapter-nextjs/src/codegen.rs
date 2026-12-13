@@ -527,7 +527,8 @@ pub fn emit_matcher_predicate(
                 );
                 checks.push(format!("{tbl_var}[p]===1"));
             }
-            alloyc_air::StringDispatchMode::MapIntSwitch => {
+            alloyc_air::StringDispatchMode::Native
+            | alloyc_air::StringDispatchMode::MapIntSwitch => {
                 let entries: Vec<String> = exacts.iter().map(|e| js_string_literal(e)).collect();
                 hoisted = format!("const {tbl_var}=new Set([{}]);", entries.join(","));
                 checks.push(format!("{tbl_var}.has(p)"));

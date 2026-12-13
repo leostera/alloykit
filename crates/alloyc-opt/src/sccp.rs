@@ -33,8 +33,10 @@ pub struct SccpOutput {
 
 /// Run flow-sensitive region-based SCCP over all function bodies in `program`.
 pub fn run_sccp_pass(program: &Program<'_>, source: &str) -> SccpOutput {
+    let array_shadowed = top_level_declares_ident(program, "Array");
     let mut visitor = SccpProgramVisitor {
         source,
+        array_shadowed,
         edits: Vec::new(),
         occupied: Vec::new(),
         compiled_sites: 0,
@@ -44,6 +46,41 @@ pub fn run_sccp_pass(program: &Program<'_>, source: &str) -> SccpOutput {
         edits: visitor.edits,
         compiled_sites: visitor.compiled_sites,
     }
+}
+
+fn top_level_declares_ident(program: &Program<'_>, name: &str) -> bool {
+    for stmt in &program.body {
+        match stmt {
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    if let BindingPattern::BindingIdentifier(id) = &d.id
+                        && id.name.as_str() == name
+                    {
+                        return true;
+                    }
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if f.id.as_ref().is_some_and(|id| id.name.as_str() == name) {
+                    return true;
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                if c.id.as_ref().is_some_and(|id| id.name.as_str() == name) {
+                    return true;
+                }
+            }
+            Statement::ImportDeclaration(imp) => {
+                if let Some(specs) = &imp.specifiers
+                    && specs.iter().any(|s| s.local().name.as_str() == name)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -151,31 +188,52 @@ impl SccpPrim {
 enum DenseVal {
     Const(SccpPrim),
     TypeOf(&'static str),
+    /// Proven JS Array (from array literal or `Array.isArray(x)` guard):
+    /// `typeof === "object"`, truthy, non-null, `Array.isArray === true`.
+    Array,
+    /// Proven non-null object (from object literal):
+    /// `typeof === "object"`, truthy, non-null.
+    NonNullObj,
+    /// Proven neither `null` nor `undefined` (from `x != null` / `x !== null && x !== undefined`).
+    NonNull,
     Top,
 }
 
 impl DenseVal {
+    fn is_non_null(&self) -> bool {
+        match self {
+            DenseVal::Const(SccpPrim::Null | SccpPrim::Undef) => false,
+            DenseVal::Const(_) => true,
+            DenseVal::TypeOf(t) => !matches!(*t, "undefined" | "object"),
+            DenseVal::Array | DenseVal::NonNullObj | DenseVal::NonNull => true,
+            DenseVal::Top => false,
+        }
+    }
+
     fn join(&self, other: &DenseVal) -> DenseVal {
+        if self == other {
+            return self.clone();
+        }
         match (self, other) {
             (DenseVal::Const(a), DenseVal::Const(b)) => {
                 if a.same_value(b) {
                     DenseVal::Const(a.clone())
                 } else if a.js_typeof() == b.js_typeof() {
                     DenseVal::TypeOf(a.js_typeof())
+                } else if self.is_non_null() && other.is_non_null() {
+                    DenseVal::NonNull
                 } else {
                     DenseVal::Top
                 }
             }
-            (DenseVal::Const(a), DenseVal::TypeOf(t))
-            | (DenseVal::TypeOf(t), DenseVal::Const(a)) => {
-                if a.js_typeof() == *t {
-                    DenseVal::TypeOf(t)
-                } else {
-                    DenseVal::Top
-                }
+            (DenseVal::Array, DenseVal::NonNullObj) | (DenseVal::NonNullObj, DenseVal::Array) => {
+                DenseVal::NonNullObj
             }
-            (DenseVal::TypeOf(a), DenseVal::TypeOf(b)) if a == b => DenseVal::TypeOf(a),
-            _ => DenseVal::Top,
+            (a, b) => match (a.known_typeof(), b.known_typeof()) {
+                (Some(ta), Some(tb)) if ta == tb => DenseVal::TypeOf(ta),
+                _ if a.is_non_null() && b.is_non_null() => DenseVal::NonNull,
+                _ => DenseVal::Top,
+            },
         }
     }
 
@@ -183,7 +241,8 @@ impl DenseVal {
         match self {
             DenseVal::Const(c) => Some(c.js_typeof()),
             DenseVal::TypeOf(t) => Some(*t),
-            DenseVal::Top => None,
+            DenseVal::Array | DenseVal::NonNullObj => Some("object"),
+            DenseVal::NonNull | DenseVal::Top => None,
         }
     }
 
@@ -191,7 +250,7 @@ impl DenseVal {
         match self {
             DenseVal::Const(c) => Some(c.is_truthy()),
             DenseVal::TypeOf("undefined") => Some(false),
-            DenseVal::TypeOf("function") => Some(true),
+            DenseVal::TypeOf("function") | DenseVal::Array | DenseVal::NonNullObj => Some(true),
             _ => None,
         }
     }
@@ -242,6 +301,7 @@ impl RegionState {
 
 struct SccpProgramVisitor<'s> {
     source: &'s str,
+    array_shadowed: bool,
     edits: Vec<TextEdit>,
     occupied: Vec<ByteSpan>,
     compiled_sites: usize,
@@ -278,6 +338,7 @@ impl<'a> SccpProgramVisitor<'_> {
 
         let mut analyzer = FnSccpAnalyzer {
             source: self.source,
+            array_shadowed: self.array_shadowed,
             blocked_vars: &ho.closure_written_vars,
             hoisted_vars: &ho.hoisted_var_decls,
             edits: &mut self.edits,
@@ -309,6 +370,7 @@ impl<'a> Visit<'a> for SccpProgramVisitor<'_> {
 
 struct FnSccpAnalyzer<'s, 'b> {
     source: &'s str,
+    array_shadowed: bool,
     blocked_vars: &'b FxHashSet<String>,
     hoisted_vars: &'b FxHashSet<String>,
     edits: &'b mut Vec<TextEdit>,
@@ -647,7 +709,44 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 }
                 _ => {}
             },
+            Expression::CallExpression(call) if truthy => {
+                // `Array.isArray(x)` refines `x` -> `DenseVal::Array` (when `Array` is not shadowed).
+                if !self.array_shadowed
+                    && !call.optional
+                    && call.arguments.len() == 1
+                    && let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
+                    && !me.optional
+                    && let Expression::Identifier(obj) = unwrap_parens(&me.object)
+                    && obj.name.as_str() == "Array"
+                    && me.property.name.as_str() == "isArray"
+                    && !state.env.contains_key("Array")
+                    && let Some(arg) = call.arguments[0].as_expression()
+                    && let Expression::Identifier(id) = unwrap_parens(arg)
+                    && state.env.contains_key(id.name.as_str())
+                {
+                    state.env.insert(id.name.to_string(), DenseVal::Array);
+                }
+            }
             Expression::BinaryExpression(bin) => {
+                // Loose nullish check `x != null` / `x == null` refines `NonNull`!
+                if matches!(bin.operator, BinaryOperator::Inequality | BinaryOperator::Equality) {
+                    let is_neq = matches!(bin.operator, BinaryOperator::Inequality);
+                    let holds_non_null = if truthy { is_neq } else { !is_neq };
+                    if holds_non_null {
+                        let target = match (unwrap_parens(&bin.left), unwrap_parens(&bin.right)) {
+                            (Expression::Identifier(id), Expression::NullLiteral(_))
+                            | (Expression::NullLiteral(_), Expression::Identifier(id)) => Some(id.name.as_str()),
+                            _ => None,
+                        };
+                        if let Some(name) = target
+                            && let Some(cur) = state.env.get(name)
+                            && matches!(cur, DenseVal::Top)
+                        {
+                            state.env.insert(name.to_string(), DenseVal::NonNull);
+                        }
+                    }
+                    return;
+                }
                 let is_eq = match bin.operator {
                     BinaryOperator::StrictEquality => Some(true),
                     BinaryOperator::StrictInequality => Some(false),
@@ -820,6 +919,25 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 last
             }
             Expression::CallExpression(call) => {
+                // Fold redundant `Array.isArray(x)` -> `true` when `x` is proven `DenseVal::Array`!
+                if !self.array_shadowed
+                    && !call.optional
+                    && call.arguments.len() == 1
+                    && let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
+                    && !me.optional
+                    && let Expression::Identifier(obj) = unwrap_parens(&me.object)
+                    && obj.name.as_str() == "Array"
+                    && me.property.name.as_str() == "isArray"
+                    && !state.env.contains_key("Array")
+                    && !self.blocked_vars.contains("Array")
+                    && !self.hoisted_vars.contains("Array")
+                    && let Some(arg) = call.arguments[0].as_expression()
+                    && let Expression::Identifier(id) = unwrap_parens(arg)
+                    && matches!(state.env.get(id.name.as_str()), Some(DenseVal::Array))
+                {
+                    self.emit_edit(call.span.start, call.span.end, "true".to_string());
+                    return DenseVal::Const(SccpPrim::Bool(true));
+                }
                 self.eval_and_rewrite_expr(&call.callee, state, false);
                 for arg in &call.arguments {
                     if let Some(e) = arg.as_expression() {
@@ -864,7 +982,7 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                         }
                     }
                 }
-                DenseVal::TypeOf("object")
+                DenseVal::Array
             }
             Expression::ObjectExpression(obj) => {
                 for prop in &obj.properties {
@@ -1011,8 +1129,33 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
         match bin.operator {
             BinaryOperator::StrictEquality | BinaryOperator::StrictInequality => {
                 let is_eq = matches!(bin.operator, BinaryOperator::StrictEquality);
+                // Erlang `bs_match`-style string prefix cursor fusion on proven strings:
+                //   `s.slice(0, K) === "lit"` / `s.substring(0, K) === "lit"` (K == lit.utf16_len) -> `s.startsWith("lit")`
+                //   `s.indexOf("lit") === 0` -> `s.startsWith("lit")`
+                if let Some(rewritten) =
+                    try_rewrite_str_prefix_check(&bin.left, &bin.right, is_eq, &state.env, self.source)
+                        .or_else(|| {
+                            try_rewrite_str_prefix_check(
+                                &bin.right,
+                                &bin.left,
+                                is_eq,
+                                &state.env,
+                                self.source,
+                            )
+                        })
+                {
+                    self.emit_edit(bin.span.start, bin.span.end, rewritten);
+                    return DenseVal::TypeOf("boolean");
+                }
                 let result = match (&lv, &rv) {
                     (DenseVal::Const(a), DenseVal::Const(b)) => Some(a.strict_eq(b)),
+                    // Proven non-null cannot strictly equal `null` or `undefined`!
+                    (a, DenseVal::Const(SccpPrim::Null | SccpPrim::Undef))
+                    | (DenseVal::Const(SccpPrim::Null | SccpPrim::Undef), a)
+                        if a.is_non_null() =>
+                    {
+                        Some(false)
+                    }
                     // Disjoint proven `typeof` guarantees `a === b` is `false`!
                     (a, b) => match (a.known_typeof(), b.known_typeof()) {
                         (Some(ta), Some(tb)) if ta != tb => Some(false),
@@ -1021,6 +1164,27 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 };
                 if let Some(eq) = result {
                     let out = if is_eq { eq } else { !eq };
+                    if pure_pair {
+                        self.emit_edit(
+                            bin.span.start,
+                            bin.span.end,
+                            if out { "true" } else { "false" }.to_string(),
+                        );
+                    }
+                    return DenseVal::Const(SccpPrim::Bool(out));
+                }
+                DenseVal::TypeOf("boolean")
+            }
+            BinaryOperator::Equality | BinaryOperator::Inequality => {
+                let is_eq = matches!(bin.operator, BinaryOperator::Equality);
+                let non_null_vs_nullish = matches!(
+                    (&lv, &rv),
+                    (a, DenseVal::Const(SccpPrim::Null | SccpPrim::Undef))
+                    | (DenseVal::Const(SccpPrim::Null | SccpPrim::Undef), a)
+                        if a.is_non_null()
+                );
+                if non_null_vs_nullish {
+                    let out = !is_eq;
                     if pure_pair {
                         self.emit_edit(
                             bin.span.start,
@@ -1103,8 +1267,6 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
             | BinaryOperator::LessEqualThan
             | BinaryOperator::GreaterThan
             | BinaryOperator::GreaterEqualThan
-            | BinaryOperator::Equality
-            | BinaryOperator::Inequality
             | BinaryOperator::In
             | BinaryOperator::Instanceof => DenseVal::TypeOf("boolean"),
             _ => DenseVal::Top,
@@ -1253,6 +1415,109 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 DenseVal::Top
             }
         }
+    }
+}
+
+fn try_rewrite_str_prefix_check(
+    call_side: &Expression<'_>,
+    lit_side: &Expression<'_>,
+    is_eq: bool,
+    env: &FxHashMap<String, DenseVal>,
+    source: &str,
+) -> Option<String> {
+    let Expression::CallExpression(call) = unwrap_parens(call_side) else {
+        return None;
+    };
+    if call.optional {
+        return None;
+    }
+    let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) else {
+        return None;
+    };
+    if me.optional {
+        return None;
+    }
+    let Expression::Identifier(recv) = unwrap_parens(&me.object) else {
+        return None;
+    };
+    // Soundness guard: receiver MUST be proven `string` (never an Array or custom object!).
+    if env.get(recv.name.as_str()).and_then(DenseVal::known_typeof) != Some("string") {
+        return None;
+    }
+    let method = me.property.name.as_str();
+    let recv_name = recv.name.as_str();
+    match method {
+        "charAt" if call.arguments.len() == 1 => {
+            let a0 = call.arguments[0].as_expression()?;
+            let Expression::NumericLiteral(idx_n) = unwrap_parens(a0) else {
+                return None;
+            };
+            if idx_n.value.fract() != 0.0 || idx_n.value < 0.0 {
+                return None;
+            }
+            let Expression::StringLiteral(lit) = unwrap_parens(lit_side) else {
+                return None;
+            };
+            let lit_val = lit.value.as_str()?;
+            let mut utf16 = lit_val.encode_utf16();
+            let cu = match (utf16.next(), utf16.next()) {
+                (Some(cu), None) => cu,
+                _ => return None,
+            };
+            let op = if is_eq { "===" } else { "!==" };
+            Some(format!("{recv_name}.charCodeAt({}){op}{cu}", idx_n.value as usize))
+        }
+        "slice" | "substring" if call.arguments.len() == 2 => {
+            let a0 = call.arguments[0].as_expression()?;
+            let a1 = call.arguments[1].as_expression()?;
+            let Expression::NumericLiteral(start_n) = unwrap_parens(a0) else {
+                return None;
+            };
+            let Expression::NumericLiteral(end_n) = unwrap_parens(a1) else {
+                return None;
+            };
+            if start_n.value != 0.0 || end_n.value.fract() != 0.0 || end_n.value < 0.0 {
+                return None;
+            }
+            let Expression::StringLiteral(lit) = unwrap_parens(lit_side) else {
+                return None;
+            };
+            let lit_val = lit.value.as_str()?;
+            if lit_val.encode_utf16().count() != end_n.value as usize {
+                return None;
+            }
+            if end_n.value == 1.0
+                && let Some(cu) = lit_val.encode_utf16().next()
+            {
+                let op = if is_eq { "===" } else { "!==" };
+                return Some(format!("{recv_name}.charCodeAt(0){op}{cu}"));
+            }
+            let lit_src = &source[lit.span.start as usize..lit.span.end as usize];
+            if is_eq {
+                Some(format!("{recv_name}.startsWith({lit_src})"))
+            } else {
+                Some(format!("!{recv_name}.startsWith({lit_src})"))
+            }
+        }
+        "indexOf" if call.arguments.len() == 1 => {
+            let Expression::NumericLiteral(n) = unwrap_parens(lit_side) else {
+                return None;
+            };
+            if n.value != 0.0 {
+                return None;
+            }
+            let arg = call.arguments[0].as_expression()?;
+            let Expression::StringLiteral(lit) = unwrap_parens(arg) else {
+                return None;
+            };
+            let lit_src = &source[lit.span.start as usize..lit.span.end as usize];
+            if is_eq {
+                Some(format!("{recv_name}.startsWith({lit_src})"))
+            } else {
+                Some(format!("!{recv_name}.startsWith({lit_src})"))
+            }
+        }
+        _ => None,
     }
 }
 

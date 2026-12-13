@@ -60,7 +60,8 @@ pub fn run_licm_pass_for_target(
         || source.contains("RegExp")
         || source.contains("Intl")
         || source.contains("Set")
-        || source.contains("Map");
+        || source.contains("Map")
+        || source.contains("=>");
     let has_web_trigger = enable_web_jsg
         && (source.contains("TextDecoder")
             || source.contains("Response")
@@ -736,6 +737,59 @@ fn is_stateless_decode_call(call: &CallExpression<'_>) -> bool {
     })
 }
 
+/// Returns true iff `arrow` has an expression body with simple params and ZERO free
+/// identifier references (not even globals) and ZERO `this`/`super`/`arguments`/`new.target`.
+/// Guaranteeing zero free identifiers makes hoisting to module scope 100% immune to
+/// local/global shadowing and TDZ hazards.
+fn is_strictly_param_closed_arrow(arrow: &ArrowFunctionExpression<'_>) -> bool {
+    if arrow.r#async || arrow.params.rest.is_some() {
+        return false;
+    }
+    let Some(body_expr) = arrow.body.as_expression() else {
+        return false;
+    };
+    let mut params = FxHashSet::default();
+    for p in &arrow.params.items {
+        let BindingPattern::BindingIdentifier(id) = &p.pattern else {
+            return false;
+        };
+        params.insert(id.name.as_str());
+    }
+    struct ParamOnlyCheck<'a> {
+        params: FxHashSet<&'a str>,
+        ok: bool,
+    }
+    impl<'a> Visit<'a> for ParamOnlyCheck<'a> {
+        fn visit_this_expression(&mut self, _: &oxc_ast::ast::ThisExpression) {
+            self.ok = false;
+        }
+        fn visit_super(&mut self, _: &oxc_ast::ast::Super) {
+            self.ok = false;
+        }
+        fn visit_expression(&mut self, expr: &Expression<'a>) {
+            if matches!(expr, Expression::NewTarget(_) | Expression::ImportMeta(_)) {
+                self.ok = false;
+                return;
+            }
+            walk::walk_expression(self, expr);
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {
+            self.ok = false;
+        }
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {
+            self.ok = false;
+        }
+        fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
+            if !self.params.contains(id.name.as_str()) {
+                self.ok = false;
+            }
+        }
+    }
+    let mut check = ParamOnlyCheck { params, ok: true };
+    check.visit_expression(body_expr);
+    check.ok
+}
+
 fn static_prop_key_name<'a>(key: &'a PropertyKey<'a>) -> Option<&'a str> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
@@ -1188,29 +1242,62 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
         if self.depth > 0 && !call.optional
             && let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
                 && !me.optional
-                    && let Expression::NewExpression(ne) = unwrap_parens(&me.object)
-                        && self.is_hoistable_stateless_receiver(
-                            call,
-                            ne,
-                            me.property.name.as_str(),
-                        ) {
-                            let sp = ne.span;
-                            let expr_src = self.source[sp.start as usize..sp.end as usize]
-                                .trim()
-                                .to_string();
-                            let var_name = self.intern_hoisted(expr_src);
-                            self.edits.push(TextEdit::new(
-                                me.object.span().start as usize,
-                                me.object.span().end as usize,
-                                var_name,
-                            ));
-                            self.hoisted_sites += 1;
-                            // Still walk call arguments for nested hoistable expressions
-                            for arg in &call.arguments {
-                                self.visit_argument(arg);
-                            }
-                            return;
-                        }
+        {
+            if let Expression::NewExpression(ne) = unwrap_parens(&me.object)
+                && self.is_hoistable_stateless_receiver(call, ne, me.property.name.as_str())
+            {
+                let sp = ne.span;
+                let expr_src = self.source[sp.start as usize..sp.end as usize]
+                    .trim()
+                    .to_string();
+                let var_name = self.intern_hoisted(expr_src);
+                self.edits.push(TextEdit::new(
+                    me.object.span().start as usize,
+                    me.object.span().end as usize,
+                    var_name,
+                ));
+                self.hoisted_sites += 1;
+                // Still walk call arguments for nested hoistable expressions
+                for arg in &call.arguments {
+                    self.visit_argument(arg);
+                }
+                return;
+            }
+            // PureScript-inspired pure let-floating: hoist strictly param-closed inline arrow
+            // callbacks (zero free identifiers at all — 100% immune to outer/global shadowing!)
+            // passed to standard HOFs (`.sort`, `.map`, `.filter`, `.reduce`, `.some`, `.every`,
+            // `.find`, `.findIndex`, `.flatMap`) where callback identity is never observable.
+            let method = me.property.name.as_str();
+            if matches!(
+                method,
+                "sort" | "map" | "filter" | "reduce" | "some" | "every" | "find" | "findIndex" | "flatMap"
+            ) && !call.arguments.is_empty()
+                && let Some(arg0) = call.arguments[0].as_expression()
+                && let Expression::ArrowFunctionExpression(arrow) = unwrap_parens(arg0)
+                && !arrow.r#async
+                && (arrow.span.end - arrow.span.start) >= 12
+                && (arrow.span.end - arrow.span.start) <= 128
+                && is_strictly_param_closed_arrow(arrow)
+            {
+                let sp = arg0.span();
+                let expr_src = self.source[sp.start as usize..sp.end as usize]
+                    .trim()
+                    .to_string();
+                let var_name = self.intern_hoisted(expr_src);
+                self.edits.push(TextEdit::new(
+                    sp.start as usize,
+                    sp.end as usize,
+                    var_name,
+                ));
+                self.hoisted_sites += 1;
+                // Walk receiver and remaining arguments (skip arg0 which was just replaced).
+                self.visit_expression(&me.object);
+                for arg in &call.arguments[1..] {
+                    self.visit_argument(arg);
+                }
+                return;
+            }
+        }
         walk::walk_call_expression(self, call);
     }
 

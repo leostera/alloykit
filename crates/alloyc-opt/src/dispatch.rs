@@ -1,6 +1,10 @@
 use alloyc_air::{StringDispatchMode, TargetProfile};
-use alloyc_mir::{get_static_string, pick_safe_prefix, TextEdit};
-use oxc_ast::ast::{Declaration, Expression, Program, Statement, SwitchStatement};
+use alloyc_mir::{
+    get_static_string, overlaps_any_span, pick_safe_prefix, unwrap_parens, ByteSpan, TextEdit,
+};
+use oxc_ast::ast::{
+    BinaryOperator, Declaration, Expression, IfStatement, Program, Statement, SwitchStatement,
+};
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
 use rustc_hash::FxHashSet;
@@ -38,7 +42,7 @@ pub fn run_dispatch_pass(
     source: &str,
     target: &TargetProfile,
 ) -> DispatchOutput {
-    if !source.contains("switch") {
+    if !source.contains("switch") && !source.contains("else") {
         return DispatchOutput {
             edits: Vec::new(),
             lowered_sites: 0,
@@ -47,6 +51,16 @@ pub fn run_dispatch_pass(
 
     let top_decls = collect_top_level_decls(program);
     match target.string_dispatch_mode {
+        StringDispatchMode::Native => {
+            // JSC's native C++ `op_switch_string` beats lookup tables up to 48+ arms!
+            // Still allow Gleam `if/else if` -> native `switch` lowering when `else` exists.
+            if !source.contains("else") {
+                return DispatchOutput {
+                    edits: Vec::new(),
+                    lowered_sites: 0,
+                };
+            }
+        }
         StringDispatchMode::NullProtoIntSwitch if top_decls.contains("Object") => {
             return DispatchOutput {
                 edits: Vec::new(),
@@ -84,6 +98,7 @@ pub fn run_dispatch_pass(
         next_id: 0,
         hoisted_decls: Vec::new(),
         edits: Vec::new(),
+        occupied: Vec::new(),
         lowered_sites: 0,
     };
     visitor.visit_program(program);
@@ -209,12 +224,23 @@ struct DispatchVisitor<'a> {
     next_id: usize,
     hoisted_decls: Vec<String>,
     edits: Vec<TextEdit>,
+    occupied: Vec<ByteSpan>,
     lowered_sites: usize,
 }
 
 impl<'a> DispatchVisitor<'a> {
     fn try_lower_switch(&mut self, sw: &SwitchStatement<'a>, in_stmt_list: bool) {
-        if self.fn_depth == 0 || sw.cases.len() < self.min_arms {
+        if self.fn_depth == 0
+            || matches!(self.target.string_dispatch_mode, StringDispatchMode::Native)
+            || sw.cases.len() < self.min_arms
+        {
+            return;
+        }
+        let sw_span = ByteSpan {
+            start: sw.span.start as usize,
+            end: sw.span.end as usize,
+        };
+        if overlaps_any_span(&self.occupied, sw_span) {
             return;
         }
 
@@ -249,6 +275,7 @@ impl<'a> DispatchVisitor<'a> {
         let table_var = format!("{}{id}", self.table_prefix);
 
         match self.target.string_dispatch_mode {
+            StringDispatchMode::Native => return,
             StringDispatchMode::NullProtoIntSwitch => {
                 // Prepending `let __ak_dkN = <disc>;` requires statement-list position (not bare
                 // `if (c) switch (...)` or `lbl: switch (...)`).
@@ -309,17 +336,251 @@ impl<'a> DispatchVisitor<'a> {
                 .push(TextEdit::new(test_start, test_end, format!(" {arm_id}")));
         }
 
+        self.occupied.push(sw_span);
         self.next_id += 1;
         self.lowered_sites += 1;
     }
 
-    fn process_stmt_list(&mut self, stmts: &[Statement<'a>]) {
+    /// Gleam-inspired decision-tree lowering for chained discriminated-union `if/else if`
+    /// chains on a single pure discriminant (`x === "a"`):
+    /// lowers `>= min_arms` distinct string-equality arms into an O(1) hoisted lookup table
+    /// + integer `switch` (preserving `else` as `default:`, and bailing if any arm contains
+    ///   an unlabeled `break` that would target an enclosing loop!).
+    fn try_lower_if_chain<'b>(&mut self, ifs: &'b IfStatement<'a>, in_stmt_list: bool) {
+        if self.fn_depth == 0 || !in_stmt_list {
+            return;
+        }
+        let if_span = ByteSpan {
+            start: ifs.span.start as usize,
+            end: ifs.span.end as usize,
+        };
+        if overlaps_any_span(&self.occupied, if_span) {
+            return;
+        }
+        let mut disc_src: Option<&'a str> = None;
+        let mut arms: Vec<(String, &'b Statement<'a>)> = Vec::new();
+        let mut seen: FxHashSet<String> = FxHashSet::default();
+        let mut fallback: Option<&'b Statement<'a>> = None;
+
+        let mut cur: Option<&'b IfStatement<'a>> = Some(ifs);
+        while let Some(node) = cur {
+            let Some((d_src, lit)) = match_pure_disc_str_eq(&node.test, self.source) else {
+                return;
+            };
+            if let Some(expected) = disc_src {
+                if expected != d_src {
+                    return;
+                }
+            } else {
+                disc_src = Some(d_src);
+            }
+            if !seen.insert(lit.clone()) {
+                return;
+            }
+            if stmt_has_unlabeled_break(&node.consequent) {
+                return;
+            }
+            arms.push((lit, &node.consequent));
+            match &node.alternate {
+                Some(Statement::IfStatement(next_if)) => cur = Some(next_if),
+                Some(other) => {
+                    if stmt_has_unlabeled_break(other) {
+                        return;
+                    }
+                    fallback = Some(other);
+                    cur = None;
+                }
+                None => cur = None,
+            }
+        }
+
+        // On `Native` targets (JSC), lower `if (x === "a") ... else if ...` directly into a
+        // native `switch (x)` so JSC's C++ `op_switch_string` jump table fires (zero Map overhead!).
+        let min_if_arms = if matches!(self.target.string_dispatch_mode, StringDispatchMode::Native) {
+            4
+        } else {
+            self.min_arms
+        };
+        if arms.len() < min_if_arms {
+            return;
+        }
+        let Some(disc) = disc_src else { return };
+
+        let id = self.next_id;
+        let table_var = format!("{}{id}", self.table_prefix);
+        let mut out = String::new();
+
+        match self.target.string_dispatch_mode {
+            StringDispatchMode::Native => {
+                out.push_str(&format!("switch({disc}){{"));
+                for (key, cons) in &arms {
+                    let quoted = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
+                    let cspan = cons.span();
+                    let csrc = &self.source[cspan.start as usize..cspan.end as usize];
+                    out.push_str(&format!("case {quoted}:{{{csrc}}}break;"));
+                }
+                if let Some(fb) = fallback {
+                    let fspan = fb.span();
+                    let fsrc = &self.source[fspan.start as usize..fspan.end as usize];
+                    out.push_str(&format!("default:{{{fsrc}}}"));
+                }
+                out.push('}');
+                self.occupied.push(if_span);
+                self.edits.push(TextEdit::new(
+                    ifs.span.start as usize,
+                    ifs.span.end as usize,
+                    out,
+                ));
+                self.next_id += 1;
+                self.lowered_sites += 1;
+                return;
+            }
+            StringDispatchMode::NullProtoIntSwitch => {
+                let key_var = format!("{}{id}", self.key_prefix);
+                let mut props = Vec::with_capacity(arms.len());
+                for (arm_id, (key, _)) in arms.iter().enumerate() {
+                    let quoted = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
+                    if key == "__proto__" {
+                        props.push(format!("[{quoted}]:{arm_id}"));
+                    } else {
+                        props.push(format!("{quoted}:{arm_id}"));
+                    }
+                }
+                self.hoisted_decls.push(format!(
+                    "const {table_var}=/* @__PURE__ */Object.assign(Object.create(null),{{{}}});",
+                    props.join(",")
+                ));
+                out.push_str(&format!(
+                    "let {key_var}=({disc});switch(typeof {key_var}===\"string\"?{table_var}[{key_var}]:-1){{"
+                ));
+            }
+            StringDispatchMode::MapIntSwitch => {
+                let mut pairs = Vec::with_capacity(arms.len());
+                for (arm_id, (key, _)) in arms.iter().enumerate() {
+                    let quoted = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
+                    pairs.push(format!("[{quoted},{arm_id}]"));
+                }
+                self.hoisted_decls.push(format!(
+                    "const {table_var}=/* @__PURE__ */new Map([{}]);",
+                    pairs.join(",")
+                ));
+                out.push_str(&format!("switch({table_var}.get({disc})){{"));
+            }
+        }
+
+        for (arm_id, (_, cons)) in arms.iter().enumerate() {
+            let cspan = cons.span();
+            let csrc = &self.source[cspan.start as usize..cspan.end as usize];
+            out.push_str(&format!("case {arm_id}:{{{csrc}}}break;"));
+        }
+        if let Some(fb) = fallback {
+            let fspan = fb.span();
+            let fsrc = &self.source[fspan.start as usize..fspan.end as usize];
+            out.push_str(&format!("default:{{{fsrc}}}"));
+        }
+        out.push('}');
+
+        self.occupied.push(if_span);
+        self.edits.push(TextEdit::new(
+            ifs.span.start as usize,
+            ifs.span.end as usize,
+            out,
+        ));
+        self.next_id += 1;
+        self.lowered_sites += 1;
+    }
+
+    fn process_stmt_list_refs(&mut self, stmts: &[Statement<'a>]) {
         for stmt in stmts {
-            if let Statement::SwitchStatement(sw) = stmt {
-                self.try_lower_switch(sw, true);
+            match stmt {
+                Statement::SwitchStatement(sw) => {
+                    self.try_lower_switch(sw, true);
+                }
+                Statement::IfStatement(ifs) => {
+                    self.try_lower_if_chain(ifs, true);
+                }
+                _ => {}
             }
         }
     }
+}
+
+/// Match `disc === "str"` or `"str" === disc` where `disc` is a side-effect-free identifier
+/// or single static property read (`x` or `x.tag`).
+fn match_pure_disc_str_eq<'a>(expr: &Expression<'a>, source: &'a str) -> Option<(&'a str, String)> {
+    let Expression::BinaryExpression(b) = unwrap_parens(expr) else {
+        return None;
+    };
+    if !matches!(b.operator, BinaryOperator::StrictEquality) {
+        return None;
+    }
+    let (disc_expr, lit) = if let Some(s) = get_static_string(&b.right) {
+        (&b.left, s)
+    } else {
+        let s = get_static_string(&b.left)?;
+        (&b.right, s)
+    };
+    if !is_pure_simple_disc(disc_expr) {
+        return None;
+    }
+    let sp = disc_expr.span();
+    Some((&source[sp.start as usize..sp.end as usize], lit))
+}
+
+fn is_pure_simple_disc(expr: &Expression<'_>) -> bool {
+    matches!(unwrap_parens(expr), Expression::Identifier(_))
+}
+
+#[derive(Default)]
+struct UnlabeledBreakFinder {
+    found: bool,
+    break_target_depth: usize,
+}
+
+impl<'a> Visit<'a> for UnlabeledBreakFinder {
+    fn visit_function(&mut self, _: &oxc_ast::ast::Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+    fn visit_arrow_function_expression(&mut self, _: &oxc_ast::ast::ArrowFunctionExpression<'a>) {}
+    fn visit_while_statement(&mut self, s: &oxc_ast::ast::WhileStatement<'a>) {
+        self.break_target_depth += 1;
+        walk::walk_while_statement(self, s);
+        self.break_target_depth -= 1;
+    }
+    fn visit_do_while_statement(&mut self, s: &oxc_ast::ast::DoWhileStatement<'a>) {
+        self.break_target_depth += 1;
+        walk::walk_do_while_statement(self, s);
+        self.break_target_depth -= 1;
+    }
+    fn visit_for_statement(&mut self, s: &oxc_ast::ast::ForStatement<'a>) {
+        self.break_target_depth += 1;
+        walk::walk_for_statement(self, s);
+        self.break_target_depth -= 1;
+    }
+    fn visit_for_in_statement(&mut self, s: &oxc_ast::ast::ForInStatement<'a>) {
+        self.break_target_depth += 1;
+        walk::walk_for_in_statement(self, s);
+        self.break_target_depth -= 1;
+    }
+    fn visit_for_of_statement(&mut self, s: &oxc_ast::ast::ForOfStatement<'a>) {
+        self.break_target_depth += 1;
+        walk::walk_for_of_statement(self, s);
+        self.break_target_depth -= 1;
+    }
+    fn visit_switch_statement(&mut self, s: &SwitchStatement<'a>) {
+        self.break_target_depth += 1;
+        walk::walk_switch_statement(self, s);
+        self.break_target_depth -= 1;
+    }
+    fn visit_break_statement(&mut self, s: &oxc_ast::ast::BreakStatement<'a>) {
+        if self.break_target_depth == 0 && s.label.is_none() {
+            self.found = true;
+        }
+    }
+}
+
+fn stmt_has_unlabeled_break(stmt: &Statement<'_>) -> bool {
+    let mut finder = UnlabeledBreakFinder::default();
+    finder.visit_statement(stmt);
+    finder.found
 }
 
 impl<'a> Visit<'a> for DispatchVisitor<'a> {
@@ -343,17 +604,18 @@ impl<'a> Visit<'a> for DispatchVisitor<'a> {
     }
 
     fn visit_function_body(&mut self, body: &oxc_ast::ast::FunctionBody<'a>) {
-        self.process_stmt_list(&body.statements);
+        // Note: Visit takes `&FunctionBody<'a>` (not `&'a`), so collect spans via slice borrow.
+        self.process_stmt_list_refs(&body.statements);
         walk::walk_function_body(self, body);
     }
 
     fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
-        self.process_stmt_list(&block.body);
+        self.process_stmt_list_refs(&block.body);
         walk::walk_block_statement(self, block);
     }
 
     fn visit_switch_case(&mut self, case: &oxc_ast::ast::SwitchCase<'a>) {
-        self.process_stmt_list(&case.consequent);
+        self.process_stmt_list_refs(&case.consequent);
         walk::walk_switch_case(self, case);
     }
 }

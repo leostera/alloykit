@@ -1,4 +1,4 @@
-use alloyc_air::{TargetEngine, TargetProfile, CLOUDFLARE_WORKERD_V8};
+use alloyc_air::{ObjectEntriesLoop, TargetProfile, CLOUDFLARE_WORKERD_V8};
 use alloyc_mir::{pick_safe_prefix, push_binding_names_filtered, unwrap_parens, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     Argument, ArrowFunctionExpression, BinaryOperator, BindingPattern, CallExpression, Declaration,
@@ -47,13 +47,19 @@ pub fn run_deforest_pass_for_target(
         };
     }
     let prefix = pick_safe_prefix(source, "__ak_df");
-    // `.join(sep)` terminal fusion is a 1.3x-3.6x win on V8 (Node, Deno, Chrome, workerd),
-    // whereas JSC's native C++ `Array.prototype.join` beats JS `+=` on numbers (0.86x).
-    let fuse_join = matches!(target.engine, TargetEngine::V8);
+    // TTI-calibrated flags (measured across V8, workerd, and JSC):
+    // - `fuse_join`: 1.26x-3.66x win on V8, 0.86x regression on JSC.
+    // - `prefer_new_array_collect`: 1.61x-8.80x win on V8 and 1.30x-3.07x win on JSC for
+    //   known-length map-only pipelines (`new Array(n)` + `o[i]=v` instead of `[]` + `.push(v)`).
+    let fuse_join = target.fuse_join;
+    let prealloc_map = target.prefer_new_array_collect;
+    let entries_loop = target.object_entries_loop;
     let mut visitor = DeforestVisitor {
         source,
         prefix,
         fuse_join,
+        prealloc_map,
+        entries_loop,
         scope: ScopeStack::new(),
         edits: Vec::new(),
         compiled_sites: 0,
@@ -847,6 +853,7 @@ fn emit_array_pipeline(
     pipe: &ArrayPipeline<'_>,
     source: &str,
     prefix: &str,
+    prealloc_map: bool,
     uid: &mut usize,
 ) -> String {
     let id = *uid;
@@ -862,10 +869,15 @@ fn emit_array_pipeline(
         .stages
         .iter()
         .any(|s| matches!(s, ArrayStage::Filter(_) | ArrayStage::FlatMap(_)));
+    let use_prealloc =
+        prealloc_map && !has_filter_or_flatmap && matches!(pipe.terminal, ArrayTerminal::ToArray);
     let mut body = String::new();
 
     // Terminal-specific preamble
     match &pipe.terminal {
+        ArrayTerminal::ToArray if use_prealloc => {
+            body.push_str(&format!("const {n}={a}.length,{out}=new Array({n});"));
+        }
         ArrayTerminal::ToArray => body.push_str(&format!("const {out}=[];")),
         ArrayTerminal::SliceTake(lim) => {
             body.push_str(&format!("const {out}=[],{prefix}k{id}=({lim});if({prefix}k{id}<=0)return {out};"));
@@ -883,7 +895,11 @@ fn emit_array_pipeline(
     }
 
     // Loop header
-    body.push_str(&format!("for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{"));
+    if use_prealloc {
+        body.push_str(&format!("for(let {i}=0;{i}<{n};{i}++){{"));
+    } else {
+        body.push_str(&format!("for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{"));
+    }
 
     // Sparse-hole handling (Audit #7 D7-1 & D7-2 + Audit #12 R12-11!)
     let sparse_preserving_map_only = !has_filter_or_flatmap
@@ -894,7 +910,10 @@ fn emit_array_pipeline(
     let sparse_find_on_map_only = !has_filter_or_flatmap
         && matches!(pipe.terminal, ArrayTerminal::Find(_) | ArrayTerminal::FindIndex(_));
 
-    if let ArrayTerminal::Join(sep) = &pipe.terminal
+    if use_prealloc {
+        // `new Array(n)` starts sparse, so skipping holes preserves exact sparse indices!
+        body.push_str(&format!("if(!({i} in {a}))continue;let {cur}={a}[{i}];"));
+    } else if let ArrayTerminal::Join(sep) = &pipe.terminal
         && !has_filter_or_flatmap
     {
         // `.map(f).join(sep)`: holes left by `.map` become `""` in `.join` while still emitting separators!
@@ -976,6 +995,9 @@ fn emit_array_pipeline(
 
     // Terminal body
     match &pipe.terminal {
+        ArrayTerminal::ToArray if use_prealloc => {
+            body.push_str(&format!("{out}[{i}]={cur};"));
+        }
         ArrayTerminal::ToArray => {
             body.push_str(&format!("{out}.push({cur});"));
         }
@@ -1074,6 +1096,7 @@ fn emit_entries_pipeline(
     pipe: &EntriesPipeline<'_>,
     source: &str,
     prefix: &str,
+    entries_loop: ObjectEntriesLoop,
     uid: &mut usize,
 ) -> String {
     let id = *uid;
@@ -1094,9 +1117,21 @@ fn emit_entries_pipeline(
         _ => {}
     }
 
-    body.push_str(&format!(
-        "for(const {k} in {o}){{if(!Object.prototype.hasOwnProperty.call({o},{k}))continue;const {v}={o}[{k}];"
-    ));
+    match entries_loop {
+        ObjectEntriesLoop::KeysIndexed => {
+            let ks = format!("{prefix}ks{id}");
+            let ki = format!("{prefix}ki{id}");
+            let kn = format!("{prefix}kn{id}");
+            body.push_str(&format!(
+                "const {ks}=Object.keys({o});for(let {ki}=0,{kn}={ks}.length;{ki}<{kn};{ki}++){{const {k}={ks}[{ki}],{v}={o}[{k}];"
+            ));
+        }
+        ObjectEntriesLoop::ForIn => {
+            body.push_str(&format!(
+                "for(const {k} in {o}){{if(!Object.prototype.hasOwnProperty.call({o},{k}))continue;const {v}={o}[{k}];"
+            ));
+        }
+    }
 
     // Entry-level filters (zero tuple allocation!)
     for fcb in &pipe.entry_filters {
@@ -1357,6 +1392,8 @@ struct DeforestVisitor<'a> {
     source: &'a str,
     prefix: String,
     fuse_join: bool,
+    prealloc_map: bool,
+    entries_loop: ObjectEntriesLoop,
     scope: ScopeStack<'a>,
     edits: Vec<TextEdit>,
     compiled_sites: usize,
@@ -1375,7 +1412,7 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
     fn visit_static_member_expression(&mut self, me: &oxc_ast::ast::StaticMemberExpression<'a>) {
         if !self.scope.is_shadowed("Array")
             && let Some(pipe) = match_filter_length(me, self.source, &self.scope) {
-                let code = emit_array_pipeline(&pipe, self.source, &self.prefix, &mut self.uid);
+                let code = emit_array_pipeline(&pipe, self.source, &self.prefix, self.prealloc_map, &mut self.uid);
                 self.edits.push(TextEdit::new(
                     me.span.start as usize,
                     me.span.end as usize,
@@ -1404,7 +1441,13 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
         // 2. Zero-tuple `Object.entries(obj).filter/map(...)` fusion
         if !self.scope.is_shadowed("Object")
             && let Some(epipe) = match_entries_pipeline_from_call(call, self.source, &self.scope) {
-                let code = emit_entries_pipeline(&epipe, self.source, &self.prefix, &mut self.uid);
+                let code = emit_entries_pipeline(
+                    &epipe,
+                    self.source,
+                    &self.prefix,
+                    self.entries_loop,
+                    &mut self.uid,
+                );
                 self.edits.push(TextEdit::new(
                     call.span.start as usize,
                     call.span.end as usize,
@@ -1423,7 +1466,7 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
                 false,
                 self.fuse_join,
             ) {
-                let code = emit_array_pipeline(&apipe, self.source, &self.prefix, &mut self.uid);
+                let code = emit_array_pipeline(&apipe, self.source, &self.prefix, self.prealloc_map, &mut self.uid);
                 self.edits.push(TextEdit::new(
                     call.span.start as usize,
                     call.span.end as usize,

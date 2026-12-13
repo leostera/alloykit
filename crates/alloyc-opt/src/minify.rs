@@ -591,6 +591,8 @@ fn guard_tdz_hazards(source: &str, program: &Program<'_>) -> Option<(String, Vec
     for hazard in scan.hazards {
         let repl = if hazard.shorthand {
             format!("{}: {helper}({})", hazard.name, hazard.name)
+        } else if hazard.in_new_callee {
+            format!("({helper}({}))", hazard.name)
         } else {
             format!("{helper}({})", hazard.name)
         };
@@ -605,6 +607,7 @@ struct TdzHazard {
     end: usize,
     name: String,
     shorthand: bool,
+    in_new_callee: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1022,6 +1025,7 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
                         end: prop.span.end as usize,
                         name: id.name.as_str().to_string(),
                         shorthand: true,
+                        in_new_callee: false,
                     });
                     return;
                 }
@@ -1050,6 +1054,28 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
         }
     }
 
+    fn visit_new_expression(&mut self, it: &oxc_ast::ast::NewExpression<'a>) {
+        // In `new Cls(args)`, replacing `Cls` with `helper(Cls)` without parentheses produces
+        // `new helper(Cls)(args)` which JS parses as `(new helper(Cls))(args)` — calling the
+        // class constructor WITHOUT `new`! Parenthesize `new (helper(Cls))(args)` instead.
+        if let Expression::Identifier(id) = &it.callee
+            && self.is_tdz_hazard(id.name.as_str(), id.span.start)
+        {
+            self.hazards.push(TdzHazard {
+                start: id.span.start as usize,
+                end: id.span.end as usize,
+                name: id.name.as_str().to_string(),
+                shorthand: false,
+                in_new_callee: true,
+            });
+            for arg in &it.arguments {
+                self.visit_argument(arg);
+            }
+            return;
+        }
+        walk::walk_new_expression(self, it);
+    }
+
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
         if self.is_tdz_hazard(it.name.as_str(), it.span.start) {
             self.hazards.push(TdzHazard {
@@ -1057,6 +1083,7 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
                 end: it.span.end as usize,
                 name: it.name.as_str().to_string(),
                 shorthand: false,
+                in_new_callee: false,
             });
         }
     }

@@ -227,12 +227,14 @@ pub fn emit_trpc_dispatch(
     let v_method = format!("{safe_prefix}_method");
 
     let mut hoisted_stage_decls: Vec<String> = Vec::new();
-    let use_int_table = ir.procedures.len() >= target.string_dispatch_threshold;
+    let use_int_table = !matches!(target.string_dispatch_mode, StringDispatchMode::Native)
+        && ir.procedures.len() >= target.string_dispatch_threshold;
 
     let switch_expr = if use_int_table {
         let tbl_var = format!("{fn_name}_pt");
         hoisted_stage_decls.push(format!("var {tbl_var};"));
         match target.string_dispatch_mode {
+            StringDispatchMode::Native => v_path.clone(),
             StringDispatchMode::MapIntSwitch => {
                 let pairs: Vec<String> = ir
                     .procedures

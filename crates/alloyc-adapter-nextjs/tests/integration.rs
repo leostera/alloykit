@@ -166,7 +166,7 @@ export function middleware(req) {{
 
     let (wd_out, wd_res) = transform_only(&src, &CLOUDFLARE_WORKERD_V8, None);
     assert!(wd_res.erased_packages.contains("next/server"));
-    assert!(wd_out.contains("Object.assign(Object.create(null)"));
+    assert!(wd_out.contains("new Map(["));
     assert!(!wd_out.contains("req.nextUrl"));
     assert!(wd_res
         .diagnostics
@@ -175,7 +175,7 @@ export function middleware(req) {{
 
     let (bun_out, bun_res) = transform_only(&src, &OVEN_BUN_JSC, None);
     assert!(bun_res.erased_packages.contains("next/server"));
-    assert!(bun_out.contains("new Map(["));
+    assert!(bun_out.contains("switch(") && !bun_out.contains("new Map(["));
     assert!(!bun_out.contains("req.nextUrl"));
 }
 

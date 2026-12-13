@@ -240,11 +240,11 @@ export const createCaller = t.createCallerFactory(r);
         entries.join(", ")
     );
     let (v8_out, _) = transform_only(&src, &CLOUDFLARE_WORKERD_V8);
-    assert!(v8_out.contains("[\"__proto__\"]: 2"));
-    assert!(v8_out.contains("Object.create(null)"));
+    assert!(v8_out.contains("[\"__proto__\", 2]"));
+    assert!(v8_out.contains("new Map(["));
 
     let (bun_out, _) = transform_only(&src, &OVEN_BUN_JSC);
-    assert!(bun_out.contains("[\"__proto__\", 2]"));
+    assert!(bun_out.contains(r#"case "__proto__":"#));
 }
 
 #[test]

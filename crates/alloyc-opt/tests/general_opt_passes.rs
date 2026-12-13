@@ -155,12 +155,11 @@ export function getCalls() { return calls; }
 
     let (v8_out, v8_sites) = parse_and_dispatch(src, &CLOUDFLARE_WORKERD_V8);
     assert_eq!(v8_sites, 1);
-    assert!(v8_out.contains("Object.create(null)"), "V8 should emit null-proto table:\n{v8_out}");
-    assert!(v8_out.contains(r#"["__proto__"]:"#), "must escape __proto__ key:\n{v8_out}");
+    assert!(v8_out.contains("new Map(["), "V8 should emit MapIntSwitch table at >=12 arms:\n{v8_out}");
+    assert!(v8_out.contains(r#"["__proto__",14]"#), "must safely handle __proto__ key:\n{v8_out}");
 
     let (jsc_out, jsc_sites) = parse_and_dispatch(src, &OVEN_BUN_JSC);
-    assert_eq!(jsc_sites, 1);
-    assert!(jsc_out.contains("new Map(["), "JSC should emit Map table:\n{jsc_out}");
+    assert_eq!(jsc_sites, 0, "JSC keeps native op_switch_string without Map overhead");
 
     let driver = r#"
 const inputs = ["alpha", "beta", "gamma", "__proto__", "123", 123, null, undefined, { toString() { return "gamma"; } }, "toString", "missing"];
@@ -174,11 +173,11 @@ console.log(JSON.stringify({ res, calls: getCalls() }));
 
 #[test]
 fn dispatch_handles_minified_no_space_case_literals() {
-    let src = r#"export function f(k){switch(k){case`a`:return 1;case"b":return 2;case"c":return 3;case"d":return 4;case"e":return 5;case"f":return 6;case"g":return 7;case"h":return 8;default:return 0}}"#;
+    let src = r#"export function f(k){switch(k){case`a`:return 1;case"b":return 2;case"c":return 3;case"d":return 4;case"e":return 5;case"f":return 6;case"g":return 7;case"h":return 8;case"i":return 9;case"j":return 10;case"k":return 11;case"l":return 12;default:return 0}}"#;
     let (out, sites) = parse_and_dispatch(src, &CLOUDFLARE_WORKERD_V8);
     assert_eq!(sites, 1);
     assert!(!out.contains("case0:"), "must keep space between case and int:\n{out}");
-    let driver = r#"console.log(JSON.stringify(["a","b","h","z"].map(f)));"#;
+    let driver = r#"console.log(JSON.stringify(["a","b","l","z"].map(f)));"#;
     assert_eq!(
         run_node_mjs(&format!("{src}\n{driver}")),
         run_node_mjs(&format!("{out}\n{driver}"))
