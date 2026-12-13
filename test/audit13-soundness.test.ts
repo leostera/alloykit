@@ -224,14 +224,18 @@ describe("Formal Audit #13 soundness regression suite (R13-1..R13-17 + 9 TS bugs
     );
   });
 
-  test("lambda-hoist TDZ (7315db7c): hoisted __ak_lcN callbacks must NOT hit ReferenceError when called from top-level init", async () => {
+  test("lambda-hoist TDZ (7315db7c): hoisted __ak_lcN callbacks must NOT hit ReferenceError when mid-file import precedes hoisting point", async () => {
     const src = `
-      function createParser(...parsers) {
-        return parsers.sort((a, b) => a[0] - b[0]).map((p) => p[1]);
+      import { join } from "node:path";
+      export function createParser(...parsers) {
+        const a = parsers.sort((a, b) => a[0] - b[0]).map((p) => p[1]);
+        const b = parsers.sort((a, b) => a[0] - b[0]).map((p) => p[1]);
+        return [a, b, join("a", "b")];
       }
       export const defaultParser = createParser([2, "b"], [1, "a"]);
+      import { basename } from "node:path";
       export function run() {
-        return defaultParser;
+        return { defaultParser, base: basename("/a/b") };
       }
     `;
     await runDiff("R13-lc-tdz-min", src, (m) => m.run(), { minify: true });
