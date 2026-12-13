@@ -8,7 +8,7 @@ use alloyc_opt::{
     contify::run_contify_pass_for_target,
     cse::run_cse_pass,
     deforest::run_deforest_pass_for_target,
-    devirt::run_devirt_pass,
+    devirt::{run_devirt_pass, run_devirt_pass_for_target},
     dispatch::run_dispatch_pass,
     licm::run_licm_pass,
     sccp::run_sccp_pass,
@@ -303,3 +303,51 @@ console.log(JSON.stringify([checksum(32, 32), checksum(4, 4), doubled([1, 2, 3])
         run_node_mjs(&format!("{df_code}\n{driver}"))
     );
 }
+
+#[test]
+fn bundled_var_devirt_and_uncurry_respect_tti_gating() {
+    // esbuild lowers top-level `const` bindings to `var` in ESM bundles.
+    let src = r#"
+function add(a, b) { return a + b; }
+function mul(a, b) { return a * b; }
+var OPS = { add: add, mul: mul };
+var curried = (k) => (x) => x * k + 1;
+export function run(op, x, y) {
+  return OPS.add(x, y) + OPS[op](x, y) + curried(3)(x);
+}
+"#;
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, src, SourceType::mjs()).parse();
+
+    // JSC (`StringDispatchMode::Native`): consolidates BOTH static OPS.add AND dynamic OPS[op].
+    let dv_jsc = run_devirt_pass_for_target(&parsed.program, src, &OVEN_BUN_JSC);
+    assert_eq!(dv_jsc.devirtualized_calls, 2);
+    let jsc_code = apply_text_edits(src, &dv_jsc.edits);
+    assert_parses(&jsc_code);
+    assert!(jsc_code.contains("switch(__k)"), "JSC must emit switch dispatcher:\n{jsc_code}");
+
+    // V8 (`StringDispatchMode::MapIntSwitch`): consolidates static OPS.add, keeps dynamic OPS[op].
+    let dv_v8 = run_devirt_pass_for_target(&parsed.program, src, &CLOUDFLARE_WORKERD_V8);
+    assert_eq!(dv_v8.devirtualized_calls, 1);
+    let v8_code = apply_text_edits(src, &dv_v8.edits);
+    assert_parses(&v8_code);
+    assert!(!v8_code.contains("switch(__k)"), "V8 must NOT emit linear string switch for M[k]:\n{v8_code}");
+    assert!(v8_code.contains("add(x, y)"), "V8 must still devirtualize static M.add:\n{v8_code}");
+
+    // Uncurry on bundled `var`: JSC uncurries small curried helper; V8 keeps it untouched.
+    let uc_jsc = run_uncurry_pass_for_target(&parsed.program, src, &OVEN_BUN_JSC);
+    assert_eq!(uc_jsc.uncurried_functions, 1);
+    let uc_v8 = run_uncurry_pass_for_target(&parsed.program, src, &CLOUDFLARE_WORKERD_V8);
+    assert_eq!(uc_v8.uncurried_functions, 0);
+
+    let driver = r#"console.log(JSON.stringify([run("add", 4, 5), run("mul", 4, 5)]));"#;
+    assert_eq!(
+        run_node_mjs(&format!("{src}\n{driver}")),
+        run_node_mjs(&format!("{jsc_code}\n{driver}"))
+    );
+    assert_eq!(
+        run_node_mjs(&format!("{src}\n{driver}")),
+        run_node_mjs(&format!("{v8_code}\n{driver}"))
+    );
+}
+

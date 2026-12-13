@@ -1,0 +1,280 @@
+{
+  "benchmark": "AlloyKit Generic JS/TS Optimizer (2026 arXiv + 9-Compiler Passes + 4-Engine TTI)",
+  "timestamp": "2026-12-13T05:52:26.050Z",
+  "machine": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpu": "Apple M4 Pro"
+  },
+  "parityVerified": true,
+  "zeroEval": true,
+  "bundle": {
+    "baselineMinBytes": 2334,
+    "baselineGzBytes": 1037,
+    "workerdMinBytes": 3118,
+    "workerdGzBytes": 1323,
+    "bunMinBytes": 3164,
+    "bunGzBytes": 1281,
+    "workerdFoldSites": 30,
+    "bunFoldSites": 38
+  },
+  "opsMeta": [
+    {
+      "id": "flatMapPipeline",
+      "label": ".flatMap().filter().reduce()",
+      "pass": "deforest (arXiv 2026)"
+    },
+    {
+      "id": "joinPipeline",
+      "label": ".filter().map().join(',')",
+      "pass": "deforest (TTI V8-gated)"
+    },
+    {
+      "id": "mapPrealloc",
+      "label": ".map().map() prealloc",
+      "pass": "deforest (TTI new Array(n))"
+    },
+    {
+      "id": "entriesClean",
+      "label": "Object.entries().filter().map().reduce()",
+      "pass": "deforest (TTI KeysIndexed/ForIn)"
+    },
+    {
+      "id": "handlerMapDispatch",
+      "label": "Dynamic handler map M[op](a, b)",
+      "pass": "devirt (Elixir Consolidate)"
+    },
+    {
+      "id": "ifChainDispatch",
+      "label": "16-arm if/else-if string chain",
+      "pass": "dispatch (Gleam + TTI)"
+    },
+    {
+      "id": "strPrefixScan",
+      "label": "charAt/slice/indexOf prefix scan",
+      "pass": "sccp (Erlang bs_match)"
+    },
+    {
+      "id": "boolIntEgraph",
+      "label": "Boolean/int32 e-graph simplification",
+      "pass": "egraph + Eclear (arXiv 2026)"
+    },
+    {
+      "id": "sccpMutableConfig",
+      "label": "Mutable-let SCCP + dead branches",
+      "pass": "sccp (Region-SSA)"
+    },
+    {
+      "id": "specializeHotMode",
+      "label": "Mixed static/dynamic specialization",
+      "pass": "specialize (Zig)"
+    },
+    {
+      "id": "contifyAndUncurry",
+      "label": "Local closure + curried helper",
+      "pass": "contify+uncurry (TTI JSC-gated)"
+    },
+    {
+      "id": "hoistedHofAndCse",
+      "label": "HOF arrow hoist + EarlyCSE",
+      "pass": "licm + cse (PureScript+LLVM)"
+    }
+  ],
+  "runtimes": {
+    "workerd": {
+      "version": "workerd 2026-10-06",
+      "ops": {
+        "flatMapPipeline": {
+          "nativeNs": 2714.8,
+          "compiledNs": 105.2,
+          "speedup": 25.79
+        },
+        "joinPipeline": {
+          "nativeNs": 1870,
+          "compiledNs": 479.5,
+          "speedup": 3.9
+        },
+        "mapPrealloc": {
+          "nativeNs": 686.5,
+          "compiledNs": 74.9,
+          "speedup": 9.16
+        },
+        "entriesClean": {
+          "nativeNs": 3412.8,
+          "compiledNs": 622.6,
+          "speedup": 5.48
+        },
+        "handlerMapDispatch": {
+          "nativeNs": 202.8,
+          "compiledNs": 203,
+          "speedup": 1
+        },
+        "ifChainDispatch": {
+          "nativeNs": 339.6,
+          "compiledNs": 105.4,
+          "speedup": 3.22
+        },
+        "strPrefixScan": {
+          "nativeNs": 290.2,
+          "compiledNs": 91.3,
+          "speedup": 3.18
+        },
+        "boolIntEgraph": {
+          "nativeNs": 80.4,
+          "compiledNs": 37.5,
+          "speedup": 2.14
+        },
+        "sccpMutableConfig": {
+          "nativeNs": 24.8,
+          "compiledNs": 25.2,
+          "speedup": 0.98
+        },
+        "specializeHotMode": {
+          "nativeNs": 84.8,
+          "compiledNs": 84.3,
+          "speedup": 1.01
+        },
+        "contifyAndUncurry": {
+          "nativeNs": 55.6,
+          "compiledNs": 54.2,
+          "speedup": 1.02
+        },
+        "hoistedHofAndCse": {
+          "nativeNs": 240.6,
+          "compiledNs": 236,
+          "speedup": 1.02
+        }
+      }
+    },
+    "node": {
+      "version": "Node v26.14.0",
+      "ops": {
+        "flatMapPipeline": {
+          "nativeNs": 3241.5,
+          "compiledNs": 131,
+          "speedup": 24.74
+        },
+        "joinPipeline": {
+          "nativeNs": 733.4,
+          "compiledNs": 593,
+          "speedup": 1.24
+        },
+        "mapPrealloc": {
+          "nativeNs": 166.4,
+          "compiledNs": 95.8,
+          "speedup": 1.74
+        },
+        "entriesClean": {
+          "nativeNs": 3224.8,
+          "compiledNs": 698.3,
+          "speedup": 4.62
+        },
+        "handlerMapDispatch": {
+          "nativeNs": 199.3,
+          "compiledNs": 205.2,
+          "speedup": 0.97
+        },
+        "ifChainDispatch": {
+          "nativeNs": 320.8,
+          "compiledNs": 115.1,
+          "speedup": 2.79
+        },
+        "strPrefixScan": {
+          "nativeNs": 307.3,
+          "compiledNs": 117,
+          "speedup": 2.63
+        },
+        "boolIntEgraph": {
+          "nativeNs": 107.2,
+          "compiledNs": 40.4,
+          "speedup": 2.65
+        },
+        "sccpMutableConfig": {
+          "nativeNs": 23.8,
+          "compiledNs": 23.6,
+          "speedup": 1.01
+        },
+        "specializeHotMode": {
+          "nativeNs": 91.1,
+          "compiledNs": 86.6,
+          "speedup": 1.05
+        },
+        "contifyAndUncurry": {
+          "nativeNs": 74.5,
+          "compiledNs": 64.1,
+          "speedup": 1.16
+        },
+        "hoistedHofAndCse": {
+          "nativeNs": 519.2,
+          "compiledNs": 422.3,
+          "speedup": 1.23
+        }
+      }
+    },
+    "bun": {
+      "version": "Bun 1.4.5",
+      "ops": {
+        "flatMapPipeline": {
+          "nativeNs": 1091.5,
+          "compiledNs": 102.2,
+          "speedup": 10.68
+        },
+        "joinPipeline": {
+          "nativeNs": 490.2,
+          "compiledNs": 400,
+          "speedup": 1.23
+        },
+        "mapPrealloc": {
+          "nativeNs": 353.6,
+          "compiledNs": 92.7,
+          "speedup": 3.81
+        },
+        "entriesClean": {
+          "nativeNs": 1049,
+          "compiledNs": 67.4,
+          "speedup": 15.56
+        },
+        "handlerMapDispatch": {
+          "nativeNs": 84.7,
+          "compiledNs": 57.4,
+          "speedup": 1.48
+        },
+        "ifChainDispatch": {
+          "nativeNs": 54.7,
+          "compiledNs": 49,
+          "speedup": 1.12
+        },
+        "strPrefixScan": {
+          "nativeNs": 214.1,
+          "compiledNs": 38.7,
+          "speedup": 5.53
+        },
+        "boolIntEgraph": {
+          "nativeNs": 110.9,
+          "compiledNs": 54.3,
+          "speedup": 2.04
+        },
+        "sccpMutableConfig": {
+          "nativeNs": 40.7,
+          "compiledNs": 32.1,
+          "speedup": 1.27
+        },
+        "specializeHotMode": {
+          "nativeNs": 105.8,
+          "compiledNs": 88,
+          "speedup": 1.2
+        },
+        "contifyAndUncurry": {
+          "nativeNs": 310.9,
+          "compiledNs": 64.5,
+          "speedup": 4.82
+        },
+        "hoistedHofAndCse": {
+          "nativeNs": 407.3,
+          "compiledNs": 483.5,
+          "speedup": 0.84
+        }
+      }
+    }
+  }
+}

@@ -251,8 +251,8 @@ fn live_workerd_test_verifies_emitted_primitives_and_edge_cases() {
     });
     let json_static = target.emit_pre_serialized_json_response(r#"{"static":true}"#, Some("201"));
 
-    // 10-arm table with duplicate key (first-match wins!) and __proto__/constructor/toString
-    let mut arms: Vec<StringDispatchArm> = (0..7)
+    // 14-arm table (>= threshold 12) with duplicate key (first-match wins!) and __proto__/constructor
+    let mut arms: Vec<StringDispatchArm> = (0..11)
         .map(|i| StringDispatchArm {
             key: format!("/r/{i}"),
             body_js: format!("return {i};"),

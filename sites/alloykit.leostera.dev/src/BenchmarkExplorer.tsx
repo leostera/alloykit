@@ -47,13 +47,13 @@ export const BENCH_RUNTIME_OPTIONS: readonly RuntimeOption[] = [
     id: "node",
     label: "Node v26",
     icon: "node",
-    libraries: ["effect"],
+    libraries: ["ts", "effect"],
   },
   {
     id: "bun",
     label: "Bun 1.4.5",
     icon: "bun",
-    libraries: ["effect"],
+    libraries: ["ts", "effect"],
   },
 ];
 
@@ -72,8 +72,8 @@ function resolveBenchmarkKey(
   rt: BenchRuntimeChoice,
   lib: BenchLibraryChoice,
 ): RuntimeId {
-  if (rt === "node") return "node";
-  if (rt === "bun") return "bun";
+  if (rt === "node") return lib === "ts" ? "tsNode" : "node";
+  if (rt === "bun") return lib === "ts" ? "tsBun" : "bun";
   if (lib === "effect") return "workerd";
   return lib;
 }

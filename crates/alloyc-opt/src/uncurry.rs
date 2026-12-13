@@ -84,21 +84,73 @@ pub fn run_uncurry_pass_for_target(
         }
     }
 
-    // Collect top-level non-exported curried candidates.
+    // Track top-level declaration counts so duplicate `var` bindings are rejected.
+    fn count_binding_names(
+        pat: &BindingPattern<'_>,
+        counts: &mut rustc_hash::FxHashMap<String, usize>,
+    ) {
+        match pat {
+            BindingPattern::BindingIdentifier(id) => {
+                *counts.entry(id.name.to_string()).or_default() += 1;
+            }
+            BindingPattern::ObjectPattern(obj) => {
+                for prop in &obj.properties {
+                    count_binding_names(&prop.value, counts);
+                }
+                if let Some(rest) = &obj.rest {
+                    count_binding_names(&rest.argument, counts);
+                }
+            }
+            BindingPattern::ArrayPattern(arr) => {
+                for elem in &arr.elements {
+                    if let Some(bp) = elem.as_binding_pattern() {
+                        count_binding_names(bp, counts);
+                    }
+                }
+                if let Some(rest) = &arr.rest {
+                    count_binding_names(&rest.argument, counts);
+                }
+            }
+            BindingPattern::AssignmentPattern(assign) => count_binding_names(&assign.left, counts),
+        }
+    }
+    let mut top_decl_counts: rustc_hash::FxHashMap<String, usize> = Default::default();
+    for stmt in &program.body {
+        match stmt {
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    *top_decl_counts.entry(id.name.to_string()).or_default() += 1;
+                }
+            }
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    count_binding_names(&d.id, &mut top_decl_counts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Collect top-level non-exported curried candidates (`const`, never-reassigned `var`, or `function`).
     let mut cands: Vec<CurriedCand> = Vec::new();
     let mut top_names: FxHashSet<String> = FxHashSet::default();
     for stmt in &program.body {
         match stmt {
             Statement::VariableDeclaration(vd)
-                if matches!(vd.kind, VariableDeclarationKind::Const)
-                    && vd.declarations.len() == 1 =>
+                if matches!(
+                    vd.kind,
+                    VariableDeclarationKind::Const | VariableDeclarationKind::Var
+                ) && vd.declarations.len() == 1 =>
             {
                 let d = &vd.declarations[0];
                 let BindingPattern::BindingIdentifier(id) = &d.id else {
                     continue;
                 };
                 let name = id.name.as_str();
-                if !top_names.insert(name.to_string()) || exported.contains(name) {
+                if !top_names.insert(name.to_string())
+                    || exported.contains(name)
+                    || top_decl_counts.get(name).copied().unwrap_or(0) != 1
+                {
                     continue;
                 }
                 let Some(init) = &d.init else { continue };
@@ -114,7 +166,10 @@ pub fn run_uncurry_pass_for_target(
                 }
                 let Some(id) = &f.id else { continue };
                 let name = id.name.as_str();
-                if !top_names.insert(name.to_string()) || exported.contains(name) {
+                if !top_names.insert(name.to_string())
+                    || exported.contains(name)
+                    || top_decl_counts.get(name).copied().unwrap_or(0) != 1
+                {
                     continue;
                 }
                 if let Some(cand) = extract_curried_fn_decl(name, f, source)

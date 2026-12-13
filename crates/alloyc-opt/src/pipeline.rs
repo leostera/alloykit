@@ -3,7 +3,7 @@ use crate::const_fold::run_const_fold_pass;
 use crate::contify::run_contify_pass_for_target;
 use crate::cse::run_cse_pass;
 use crate::deforest::run_deforest_pass_for_target;
-use crate::devirt::run_devirt_pass;
+use crate::devirt::run_devirt_pass_for_target;
 use crate::dispatch::run_dispatch_pass;
 use crate::egraph::run_egraph_pass;
 use crate::erase::{compute_dead_library_erase_with_chain, ErasureMarkers};
@@ -276,7 +276,7 @@ fn finish_from_parsed<'a>(
     }
     if first_dirty.is_none() {
         let mut batch_edits: Vec<TextEdit> = Vec::new();
-        let dv0 = run_devirt_pass(&program, code);
+        let dv0 = run_devirt_pass_for_target(&program, code, &options.target);
         if !dv0.edits.is_empty() {
             const_fold_sites += dv0.devirtualized_calls;
             merge_non_overlapping_edits(&mut batch_edits, dv0.edits);
@@ -470,7 +470,7 @@ fn finish_from_parsed<'a>(
                     let cf = run_const_fold_pass(&parsed.program, &cur_code);
                     const_fold_sites += cf.compiled_sites;
                     merge_non_overlapping_edits(&mut batch, cf.edits);
-                    let dv = run_devirt_pass(&parsed.program, &cur_code);
+                    let dv = run_devirt_pass_for_target(&parsed.program, &cur_code, &options.target);
                     const_fold_sites += dv.devirtualized_calls;
                     merge_non_overlapping_edits(&mut batch, dv.edits);
                     let uc = run_uncurry_pass_for_target(&parsed.program, &cur_code, &options.target);

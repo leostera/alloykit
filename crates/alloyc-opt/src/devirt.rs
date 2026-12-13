@@ -14,6 +14,7 @@
 //! Consolidates `codec.encode(x)` directly into `encodeUtf8(x)`, eliminating dynamic
 //! property lookup and unlocking downstream `inline`, `specialize`, and `erase` passes!
 
+use alloyc_air::{StringDispatchMode, TargetProfile, OVEN_BUN_JSC};
 use alloyc_mir::{
     compute_hoist_insert_pos, emit_js_string, overlaps_any_span, pick_safe_prefix,
     push_binding_names, unwrap_parens, ByteSpan, ScopeStack, TextEdit,
@@ -35,7 +36,20 @@ pub struct DevirtOutput {
 
 /// Consolidate closed-world static dispatch-table calls into direct function calls.
 pub fn run_devirt_pass(program: &Program<'_>, source: &str) -> DevirtOutput {
-    if !source.contains('{') || !source.contains('.') {
+    run_devirt_pass_for_target(program, source, &OVEN_BUN_JSC)
+}
+
+/// Target-aware closed-world devirtualization:
+/// - Static `M.foo(...args) -> foo(...args)` is a universal win across all JS engines.
+/// - Dynamic `M[key](...args) -> switch(key)` (`Protocol.Consolidate`) wins 1.58x on JSC
+///   (`op_switch_string` is O(1)), but regresses 0.63x-0.76x on V8 non-interned strings vs
+///   V8's O(1) hidden-class property lookup, so it is gated on `StringDispatchMode::Native`.
+pub fn run_devirt_pass_for_target(
+    program: &Program<'_>,
+    source: &str,
+    target: &TargetProfile,
+) -> DevirtOutput {
+    if !source.contains('{') || (!source.contains('.') && !source.contains('[')) {
         return DevirtOutput {
             edits: Vec::new(),
             devirtualized_calls: 0,
@@ -49,6 +63,50 @@ pub fn run_devirt_pass(program: &Program<'_>, source: &str) -> DevirtOutput {
             edits: Vec::new(),
             devirtualized_calls: 0,
         };
+    }
+
+    // Track top-level declaration counts so duplicate `var` bindings are never treated as closed.
+    fn count_binding_names(pat: &BindingPattern<'_>, counts: &mut FxHashMap<String, usize>) {
+        match pat {
+            BindingPattern::BindingIdentifier(id) => {
+                *counts.entry(id.name.to_string()).or_default() += 1;
+            }
+            BindingPattern::ObjectPattern(obj) => {
+                for prop in &obj.properties {
+                    count_binding_names(&prop.value, counts);
+                }
+                if let Some(rest) = &obj.rest {
+                    count_binding_names(&rest.argument, counts);
+                }
+            }
+            BindingPattern::ArrayPattern(arr) => {
+                for elem in &arr.elements {
+                    if let Some(bp) = elem.as_binding_pattern() {
+                        count_binding_names(bp, counts);
+                    }
+                }
+                if let Some(rest) = &arr.rest {
+                    count_binding_names(&rest.argument, counts);
+                }
+            }
+            BindingPattern::AssignmentPattern(assign) => count_binding_names(&assign.left, counts),
+        }
+    }
+    let mut top_decl_counts: FxHashMap<String, usize> = FxHashMap::default();
+    for stmt in &program.body {
+        match stmt {
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    *top_decl_counts.entry(id.name.to_string()).or_default() += 1;
+                }
+            }
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    count_binding_names(&d.id, &mut top_decl_counts);
+                }
+            }
+            _ => {}
+        }
     }
 
     // Collect exported names and immutable top-level function bindings that don't use `this`.
@@ -71,6 +129,7 @@ pub fn run_devirt_pass(program: &Program<'_>, source: &str) -> DevirtOutput {
             }
             Statement::FunctionDeclaration(f) => {
                 if let Some(id) = &f.id
+                    && top_decl_counts.get(id.name.as_str()).copied().unwrap_or(0) == 1
                     && let Some(body) = &f.body
                     && !fn_uses_this_or_super(body)
                 {
@@ -78,10 +137,14 @@ pub fn run_devirt_pass(program: &Program<'_>, source: &str) -> DevirtOutput {
                 }
             }
             Statement::VariableDeclaration(vd)
-                if matches!(vd.kind, VariableDeclarationKind::Const) =>
+                if matches!(
+                    vd.kind,
+                    VariableDeclarationKind::Const | VariableDeclarationKind::Var
+                ) =>
             {
                 for d in &vd.declarations {
                     if let BindingPattern::BindingIdentifier(id) = &d.id
+                        && top_decl_counts.get(id.name.as_str()).copied().unwrap_or(0) == 1
                         && let Some(init) = &d.init
                         && matches!(unwrap_parens(init), Expression::ArrowFunctionExpression(_))
                     {
@@ -94,12 +157,17 @@ pub fn run_devirt_pass(program: &Program<'_>, source: &str) -> DevirtOutput {
         }
     }
 
-    // Collect non-exported `const table = { m1: fn1, ... }` candidates (preserve key order!).
+    // Collect non-exported `const`/`var table = { m1: fn1, ... }` candidates (preserve key order!).
+    // Bundlers like esbuild lower top-level `const` bindings to `var`; `DevirtAnalyzer` verifies
+    // that no binding or table is ever reassigned or escaped across the module.
     let mut tables: FxHashMap<String, Vec<(String, String)>> = FxHashMap::default();
     let mut table_maps: FxHashMap<String, FxHashMap<String, String>> = FxHashMap::default();
     for stmt in &program.body {
         if let Statement::VariableDeclaration(vd) = stmt
-            && matches!(vd.kind, VariableDeclarationKind::Const)
+            && matches!(
+                vd.kind,
+                VariableDeclarationKind::Const | VariableDeclarationKind::Var
+            )
             && vd.declarations.len() == 1
         {
             let d = &vd.declarations[0];
@@ -107,7 +175,10 @@ pub fn run_devirt_pass(program: &Program<'_>, source: &str) -> DevirtOutput {
                 continue;
             };
             let tname = id.name.as_str();
-            if exported.contains(tname) || tables.contains_key(tname) {
+            if exported.contains(tname)
+                || tables.contains_key(tname)
+                || top_decl_counts.get(tname).copied().unwrap_or(0) != 1
+            {
                 continue;
             }
             let Some(init) = &d.init else { continue };
@@ -141,7 +212,10 @@ pub fn run_devirt_pass(program: &Program<'_>, source: &str) -> DevirtOutput {
     };
     for stmt in &program.body {
         if let Statement::VariableDeclaration(vd) = stmt
-            && matches!(vd.kind, VariableDeclarationKind::Const)
+            && matches!(
+                vd.kind,
+                VariableDeclarationKind::Const | VariableDeclarationKind::Var
+            )
             && vd.declarations.len() == 1
             && let BindingPattern::BindingIdentifier(id) = &vd.declarations[0].id
             && tables.contains_key(id.name.as_str())
@@ -172,12 +246,17 @@ pub fn run_devirt_pass(program: &Program<'_>, source: &str) -> DevirtOutput {
     }
 
     // Elixir `Protocol.Consolidate`: consolidate dynamic `M[key](a0, a1...)` on closed
-    // static handler maps (2..=24 entries) into a hoisted monomorphic `switch(key)` dispatcher!
+    // static handler maps (2..=24 entries) into a hoisted monomorphic `switch(key)` dispatcher
+    // ONLY on engines with native O(1) string switches (`StringDispatchMode::Native`, i.e., JSC).
+    let allow_dynamic_switch = matches!(target.string_dispatch_mode, StringDispatchMode::Native);
     let prefix = pick_safe_prefix(source, "__ak_pd");
     let mut helper_map: FxHashMap<(String, usize), (String, String)> = FxHashMap::default();
     let mut helper_order: Vec<(String, usize)> = Vec::new();
 
     for dcall in analyzer.dynamic_calls {
+        if !allow_dynamic_switch {
+            break;
+        }
         if analyzer.escaped_tables.contains(&dcall.tname) {
             continue;
         }

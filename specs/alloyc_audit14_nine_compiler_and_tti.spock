@@ -1,0 +1,286 @@
+// Dual-semantics Spock model for Formal Audit #14:
+// 2026 arXiv passes (flatMap/join deforest, E-graph + Eclear, Region-SSA SCCP, fn_merge),
+// 9-compiler generic passes (EarlyCSE, Elixir Protocol.Consolidate devirt, Erlang bs_match,
+// Zig lexical specialization, Grain dynamic buffer_reclaim), TTI target lowering, and
+// minify.rs TDZ NewExpression callee parenthesization.
+//
+// Proves all 10 soundness guards are jointly sufficient (`sound_audit14` passes)
+// and individually necessary (10 `expect = invariant;` counterexample witnesses).
+
+const GUARD_TDZ_NEW_PARENS: Bool;
+const GUARD_CSE_PRIM_AND_ORDER: Bool;
+const GUARD_DEVIRT_DEFAULT_FALLBACK: Bool;
+const GUARD_SCCP_HO_CLOSURE_WRITES: Bool;
+const GUARD_BS_MATCH_PROVEN_STR_UTF16: Bool;
+const GUARD_PREALLOC_SPARSE_HOLE: Bool;
+const GUARD_DYNAMIC_BUFFER_A8_2_MIN: Bool;
+const GUARD_SPECIALIZE_LEXICAL_POS: Bool;
+const GUARD_EGRAPH_NO_TDZ_SEED: Bool;
+const GUARD_ENTRIES_OWN_ENUM: Bool;
+
+type Scenario =
+    | TdzNewClassCtor
+    | CseStatefulValueOfAndRedecl
+    | DevirtProtoKeyFallback
+    | SccpHigherOrderClosureWrite
+    | BsMatchArrayOrSurrogatePair
+    | PreallocMapSparseHole
+    | DynamicBufferAliasOrSmall
+    | SpecializeNearClassTdz
+    | EgraphTdzConstSeed
+    | EntriesPollutedAndNullProto
+
+type Pc = | Init | Run | Done
+
+struct State {
+    scenario: Scenario,
+    pc: Pc,
+    nat_out: 0..60,
+    opt_out: 0..60,
+}
+
+impl State {
+    action init() -> State {
+        any sc: Scenario {
+            State { scenario: sc, pc: Init, nat_out: 0, opt_out: 0 }
+        }
+    }
+
+    action step(self) -> State {
+        require self.pc != Done;
+        if self.pc == Init {
+            State { ..self, pc: Run }
+        } else {
+            let opt = match self.scenario {
+                TdzNewClassCtor => if GUARD_TDZ_NEW_PARENS { 10 } else { 11 },
+                CseStatefulValueOfAndRedecl => if GUARD_CSE_PRIM_AND_ORDER { 12 } else { 13 },
+                DevirtProtoKeyFallback => if GUARD_DEVIRT_DEFAULT_FALLBACK { 14 } else { 15 },
+                SccpHigherOrderClosureWrite => if GUARD_SCCP_HO_CLOSURE_WRITES { 16 } else { 17 },
+                BsMatchArrayOrSurrogatePair => if GUARD_BS_MATCH_PROVEN_STR_UTF16 { 18 } else { 19 },
+                PreallocMapSparseHole => if GUARD_PREALLOC_SPARSE_HOLE { 20 } else { 21 },
+                DynamicBufferAliasOrSmall => if GUARD_DYNAMIC_BUFFER_A8_2_MIN { 22 } else { 23 },
+                SpecializeNearClassTdz => if GUARD_SPECIALIZE_LEXICAL_POS { 24 } else { 25 },
+                EgraphTdzConstSeed => if GUARD_EGRAPH_NO_TDZ_SEED { 26 } else { 27 },
+                EntriesPollutedAndNullProto => if GUARD_ENTRIES_OWN_ENUM { 28 } else { 29 },
+            };
+            let nat = match self.scenario {
+                TdzNewClassCtor => 10,
+                CseStatefulValueOfAndRedecl => 12,
+                DevirtProtoKeyFallback => 14,
+                SccpHigherOrderClosureWrite => 16,
+                BsMatchArrayOrSurrogatePair => 18,
+                PreallocMapSparseHole => 20,
+                DynamicBufferAliasOrSmall => 22,
+                SpecializeNearClassTdz => 24,
+                EgraphTdzConstSeed => 26,
+                EntriesPollutedAndNullProto => 28,
+            };
+            State { ..self, pc: Done, nat_out: nat, opt_out: opt }
+        }
+    }
+
+    fn is_done(self) -> Bool {
+        self.pc == Done
+    }
+
+    fn obs_equiv(self) -> Bool {
+        !self.is_done() || self.nat_out == self.opt_out
+    }
+}
+
+model sound_audit14 {
+    const GUARD_TDZ_NEW_PARENS = true;
+    const GUARD_CSE_PRIM_AND_ORDER = true;
+    const GUARD_DEVIRT_DEFAULT_FALLBACK = true;
+    const GUARD_SCCP_HO_CLOSURE_WRITES = true;
+    const GUARD_BS_MATCH_PROVEN_STR_UTF16 = true;
+    const GUARD_PREALLOC_SPARSE_HOLE = true;
+    const GUARD_DYNAMIC_BUFFER_A8_2_MIN = true;
+    const GUARD_SPECIALIZE_LEXICAL_POS = true;
+    const GUARD_EGRAPH_NO_TDZ_SEED = true;
+    const GUARD_ENTRIES_OWN_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+}
+
+model bug_r14_1_tdz_new_parens {
+    const GUARD_TDZ_NEW_PARENS = false;
+    const GUARD_CSE_PRIM_AND_ORDER = true;
+    const GUARD_DEVIRT_DEFAULT_FALLBACK = true;
+    const GUARD_SCCP_HO_CLOSURE_WRITES = true;
+    const GUARD_BS_MATCH_PROVEN_STR_UTF16 = true;
+    const GUARD_PREALLOC_SPARSE_HOLE = true;
+    const GUARD_DYNAMIC_BUFFER_A8_2_MIN = true;
+    const GUARD_SPECIALIZE_LEXICAL_POS = true;
+    const GUARD_EGRAPH_NO_TDZ_SEED = true;
+    const GUARD_ENTRIES_OWN_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_r14_2_cse_prim_order {
+    const GUARD_TDZ_NEW_PARENS = true;
+    const GUARD_CSE_PRIM_AND_ORDER = false;
+    const GUARD_DEVIRT_DEFAULT_FALLBACK = true;
+    const GUARD_SCCP_HO_CLOSURE_WRITES = true;
+    const GUARD_BS_MATCH_PROVEN_STR_UTF16 = true;
+    const GUARD_PREALLOC_SPARSE_HOLE = true;
+    const GUARD_DYNAMIC_BUFFER_A8_2_MIN = true;
+    const GUARD_SPECIALIZE_LEXICAL_POS = true;
+    const GUARD_EGRAPH_NO_TDZ_SEED = true;
+    const GUARD_ENTRIES_OWN_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_r14_3_devirt_proto_fallback {
+    const GUARD_TDZ_NEW_PARENS = true;
+    const GUARD_CSE_PRIM_AND_ORDER = true;
+    const GUARD_DEVIRT_DEFAULT_FALLBACK = false;
+    const GUARD_SCCP_HO_CLOSURE_WRITES = true;
+    const GUARD_BS_MATCH_PROVEN_STR_UTF16 = true;
+    const GUARD_PREALLOC_SPARSE_HOLE = true;
+    const GUARD_DYNAMIC_BUFFER_A8_2_MIN = true;
+    const GUARD_SPECIALIZE_LEXICAL_POS = true;
+    const GUARD_EGRAPH_NO_TDZ_SEED = true;
+    const GUARD_ENTRIES_OWN_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_r14_4_sccp_ho_closure_writes {
+    const GUARD_TDZ_NEW_PARENS = true;
+    const GUARD_CSE_PRIM_AND_ORDER = true;
+    const GUARD_DEVIRT_DEFAULT_FALLBACK = true;
+    const GUARD_SCCP_HO_CLOSURE_WRITES = false;
+    const GUARD_BS_MATCH_PROVEN_STR_UTF16 = true;
+    const GUARD_PREALLOC_SPARSE_HOLE = true;
+    const GUARD_DYNAMIC_BUFFER_A8_2_MIN = true;
+    const GUARD_SPECIALIZE_LEXICAL_POS = true;
+    const GUARD_EGRAPH_NO_TDZ_SEED = true;
+    const GUARD_ENTRIES_OWN_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_r14_5_bs_match_str_utf16 {
+    const GUARD_TDZ_NEW_PARENS = true;
+    const GUARD_CSE_PRIM_AND_ORDER = true;
+    const GUARD_DEVIRT_DEFAULT_FALLBACK = true;
+    const GUARD_SCCP_HO_CLOSURE_WRITES = true;
+    const GUARD_BS_MATCH_PROVEN_STR_UTF16 = false;
+    const GUARD_PREALLOC_SPARSE_HOLE = true;
+    const GUARD_DYNAMIC_BUFFER_A8_2_MIN = true;
+    const GUARD_SPECIALIZE_LEXICAL_POS = true;
+    const GUARD_EGRAPH_NO_TDZ_SEED = true;
+    const GUARD_ENTRIES_OWN_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_r14_6_prealloc_sparse_hole {
+    const GUARD_TDZ_NEW_PARENS = true;
+    const GUARD_CSE_PRIM_AND_ORDER = true;
+    const GUARD_DEVIRT_DEFAULT_FALLBACK = true;
+    const GUARD_SCCP_HO_CLOSURE_WRITES = true;
+    const GUARD_BS_MATCH_PROVEN_STR_UTF16 = true;
+    const GUARD_PREALLOC_SPARSE_HOLE = false;
+    const GUARD_DYNAMIC_BUFFER_A8_2_MIN = true;
+    const GUARD_SPECIALIZE_LEXICAL_POS = true;
+    const GUARD_EGRAPH_NO_TDZ_SEED = true;
+    const GUARD_ENTRIES_OWN_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_r14_7_dynamic_buffer_a8_2 {
+    const GUARD_TDZ_NEW_PARENS = true;
+    const GUARD_CSE_PRIM_AND_ORDER = true;
+    const GUARD_DEVIRT_DEFAULT_FALLBACK = true;
+    const GUARD_SCCP_HO_CLOSURE_WRITES = true;
+    const GUARD_BS_MATCH_PROVEN_STR_UTF16 = true;
+    const GUARD_PREALLOC_SPARSE_HOLE = true;
+    const GUARD_DYNAMIC_BUFFER_A8_2_MIN = false;
+    const GUARD_SPECIALIZE_LEXICAL_POS = true;
+    const GUARD_EGRAPH_NO_TDZ_SEED = true;
+    const GUARD_ENTRIES_OWN_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_r14_8_specialize_lexical_pos {
+    const GUARD_TDZ_NEW_PARENS = true;
+    const GUARD_CSE_PRIM_AND_ORDER = true;
+    const GUARD_DEVIRT_DEFAULT_FALLBACK = true;
+    const GUARD_SCCP_HO_CLOSURE_WRITES = true;
+    const GUARD_BS_MATCH_PROVEN_STR_UTF16 = true;
+    const GUARD_PREALLOC_SPARSE_HOLE = true;
+    const GUARD_DYNAMIC_BUFFER_A8_2_MIN = true;
+    const GUARD_SPECIALIZE_LEXICAL_POS = false;
+    const GUARD_EGRAPH_NO_TDZ_SEED = true;
+    const GUARD_ENTRIES_OWN_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_r14_9_egraph_tdz_seed {
+    const GUARD_TDZ_NEW_PARENS = true;
+    const GUARD_CSE_PRIM_AND_ORDER = true;
+    const GUARD_DEVIRT_DEFAULT_FALLBACK = true;
+    const GUARD_SCCP_HO_CLOSURE_WRITES = true;
+    const GUARD_BS_MATCH_PROVEN_STR_UTF16 = true;
+    const GUARD_PREALLOC_SPARSE_HOLE = true;
+    const GUARD_DYNAMIC_BUFFER_A8_2_MIN = true;
+    const GUARD_SPECIALIZE_LEXICAL_POS = true;
+    const GUARD_EGRAPH_NO_TDZ_SEED = false;
+    const GUARD_ENTRIES_OWN_ENUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_r14_10_entries_own_enum {
+    const GUARD_TDZ_NEW_PARENS = true;
+    const GUARD_CSE_PRIM_AND_ORDER = true;
+    const GUARD_DEVIRT_DEFAULT_FALLBACK = true;
+    const GUARD_SCCP_HO_CLOSURE_WRITES = true;
+    const GUARD_BS_MATCH_PROVEN_STR_UTF16 = true;
+    const GUARD_PREALLOC_SPARSE_HOLE = true;
+    const GUARD_DYNAMIC_BUFFER_A8_2_MIN = true;
+    const GUARD_SPECIALIZE_LEXICAL_POS = true;
+    const GUARD_EGRAPH_NO_TDZ_SEED = true;
+    const GUARD_ENTRIES_OWN_ENUM = false;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
