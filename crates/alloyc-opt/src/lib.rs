@@ -1,5 +1,6 @@
 pub mod arg_promote;
 pub mod buffer_reclaim;
+pub mod collapse_ns;
 pub mod const_fold;
 pub mod contify;
 pub mod cse;
@@ -15,7 +16,10 @@ pub mod for_of;
 pub mod fuel_eval;
 pub mod inline;
 pub mod ipsccp;
+pub mod lambda_lift;
+pub mod let_float;
 pub mod licm;
+pub mod loop_unswitch;
 pub mod minify;
 pub mod object_spread;
 pub mod pipeline;
