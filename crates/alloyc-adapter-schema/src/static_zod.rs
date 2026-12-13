@@ -930,7 +930,7 @@ fn try_extract_zod_inner(
                 }
                 Some(n)
             }
-            "boolean" => Some(SchemaIr::Boolean { coerce: true }),
+            "boolean" => Some(SchemaIr::Boolean { coerce: true, msg: None }),
             "date" => Some(SchemaIr::Date {
                 coerce: true,
                 min_ms: None,
@@ -966,21 +966,21 @@ fn extract_zod_ctor(
         "email" if call.arguments.len() <= 1 && opt_msg_ok(0) => {
             let mut s = SchemaIr::plain_string();
             if let SchemaIr::String { ref mut steps, .. } = s {
-                steps.push(StringStep::Email);
+                steps.push(StringStep::Email { msg: None });
             }
             Some(s)
         }
         "url" if call.arguments.len() <= 1 && opt_msg_ok(0) => {
             let mut s = SchemaIr::plain_string();
             if let SchemaIr::String { ref mut steps, .. } = s {
-                steps.push(StringStep::Url);
+                steps.push(StringStep::Url { msg: None });
             }
             Some(s)
         }
         "uuid" if call.arguments.len() <= 1 && opt_msg_ok(0) => {
             let mut s = SchemaIr::plain_string();
             if let SchemaIr::String { ref mut steps, .. } = s {
-                steps.push(StringStep::Uuid);
+                steps.push(StringStep::Uuid { msg: None });
             }
             Some(s)
         }
@@ -995,6 +995,7 @@ fn extract_zod_ctor(
             max_exclusive: false,
             multiple_of: None,
             multiple_of_mode: MultipleOfMode::ZodV4,
+            msg: None,
         }),
         "int32" if call.arguments.len() <= 1 && opt_msg_ok(0) => Some(SchemaIr::Number {
             coerce: false,
@@ -1006,6 +1007,7 @@ fn extract_zod_ctor(
             max_exclusive: false,
             multiple_of: None,
             multiple_of_mode: MultipleOfMode::ZodV4,
+            msg: None,
         }),
         "uint32" if call.arguments.len() <= 1 && opt_msg_ok(0) => Some(SchemaIr::Number {
             coerce: false,
@@ -1017,9 +1019,10 @@ fn extract_zod_ctor(
             max_exclusive: false,
             multiple_of: None,
             multiple_of_mode: MultipleOfMode::ZodV4,
+            msg: None,
         }),
         "boolean" if call.arguments.len() <= 1 && opt_msg_ok(0) => {
-            Some(SchemaIr::Boolean { coerce: false })
+            Some(SchemaIr::Boolean { coerce: false, msg: None })
         }
         "date" if call.arguments.len() <= 1 && opt_msg_ok(0) => Some(SchemaIr::Date {
             coerce: false,
@@ -1043,7 +1046,7 @@ fn extract_zod_ctor(
                 let mut options = Vec::with_capacity(arr.elements.len());
                 for el in &arr.elements {
                     let v = eval_literal_with_env(el.as_expression()?, Some(env))?;
-                    options.push(SchemaIr::Literal { value: v });
+                    options.push(SchemaIr::Literal { value: v, msg: None });
                 }
                 if options.len() == 1 {
                     return options.into_iter().next();
@@ -1055,6 +1058,7 @@ fn extract_zod_ctor(
             }
             Some(SchemaIr::Literal {
                 value: eval_literal_with_env(arg, Some(env))?,
+                msg: None,
             })
         }
         "enum" if (1..=2).contains(&call.arguments.len()) => {
@@ -1075,7 +1079,7 @@ fn extract_zod_ctor(
             } else {
                 return None;
             };
-            Some(SchemaIr::Enum { values })
+            Some(SchemaIr::Enum { values, msg: None })
         }
         "lazy" if call.arguments.len() == 1 => {
             let body_expr = extract_thunk_body(call.arguments[0].as_expression()?)?;
@@ -1587,7 +1591,7 @@ fn apply_zod_modifier(
                     if v < 0.0 || v.fract() != 0.0 {
                         return None;
                     }
-                    steps.push(StringStep::Min { n: v as usize });
+                    steps.push(StringStep::Min { n: v as usize, msg: None });
                     let mut s = SchemaIr::plain_string();
                     if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
                         *st = steps;
@@ -1605,6 +1609,7 @@ fn apply_zod_modifier(
                     max_exclusive,
                     multiple_of,
                     multiple_of_mode,
+                    msg,
                 } => {
                     if min.is_none_or(|m| v > m) {
                         min = Some(v);
@@ -1620,6 +1625,7 @@ fn apply_zod_modifier(
                         max_exclusive,
                         multiple_of,
                         multiple_of_mode,
+                        msg,
                     })
                 }
                 SchemaIr::Array {
@@ -1657,7 +1663,7 @@ fn apply_zod_modifier(
                     if v < 0.0 || v.fract() != 0.0 {
                         return None;
                     }
-                    steps.push(StringStep::Max { n: v as usize });
+                    steps.push(StringStep::Max { n: v as usize, msg: None });
                     let mut s = SchemaIr::plain_string();
                     if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
                         *st = steps;
@@ -1675,6 +1681,7 @@ fn apply_zod_modifier(
                     mut max_exclusive,
                     multiple_of,
                     multiple_of_mode,
+                    msg,
                 } => {
                     if max.is_none_or(|m| v < m) {
                         max = Some(v);
@@ -1690,6 +1697,7 @@ fn apply_zod_modifier(
                         max_exclusive,
                         multiple_of,
                         multiple_of_mode,
+                        msg,
                     })
                 }
                 SchemaIr::Array {
@@ -1733,6 +1741,7 @@ fn apply_zod_modifier(
                     max_exclusive,
                     multiple_of,
                     multiple_of_mode,
+                    msg,
                 } => {
                     if min.is_none_or(|m| v >= m) {
                         min = Some(v);
@@ -1748,6 +1757,7 @@ fn apply_zod_modifier(
                         max_exclusive,
                         multiple_of,
                         multiple_of_mode,
+                        msg,
                     })
                 }
                 _ => None,
@@ -1773,6 +1783,7 @@ fn apply_zod_modifier(
                     mut max_exclusive,
                     multiple_of,
                     multiple_of_mode,
+                    msg,
                 } => {
                     if max.is_none_or(|m| v <= m) {
                         max = Some(v);
@@ -1788,6 +1799,7 @@ fn apply_zod_modifier(
                         max_exclusive,
                         multiple_of,
                         multiple_of_mode,
+                        msg,
                     })
                 }
                 _ => None,
@@ -1814,6 +1826,7 @@ fn apply_zod_modifier(
                     mut max_exclusive,
                     multiple_of,
                     multiple_of_mode,
+                    msg,
                 } => {
                     match method {
                         "positive" => {
@@ -1854,6 +1867,7 @@ fn apply_zod_modifier(
                         max_exclusive,
                         multiple_of,
                         multiple_of_mode,
+                        msg,
                     })
                 }
                 _ => None,
@@ -1886,6 +1900,7 @@ fn apply_zod_modifier(
                     max,
                     max_exclusive,
                     multiple_of: None,
+                    msg,
                     ..
                 } => Some(SchemaIr::Number {
                     coerce,
@@ -1897,6 +1912,7 @@ fn apply_zod_modifier(
                     max_exclusive,
                     multiple_of: Some(v),
                     multiple_of_mode: mode,
+                    msg,
                 }),
                 _ => None,
             }
@@ -1916,7 +1932,7 @@ fn apply_zod_modifier(
             let n = v as usize;
             match base {
                 SchemaIr::String { mut steps, coerce, .. } => {
-                    steps.push(StringStep::Length { n });
+                    steps.push(StringStep::Length { n, msg: None });
                     let mut s = SchemaIr::plain_string();
                     if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
                         *st = steps;
@@ -1943,7 +1959,7 @@ fn apply_zod_modifier(
             }
             match base {
                 SchemaIr::String { mut steps, coerce, .. } => {
-                    steps.push(StringStep::Min { n: 1 });
+                    steps.push(StringStep::Min { n: 1, msg: None });
                     let mut s = SchemaIr::plain_string();
                     if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
                         *st = steps;
@@ -1972,9 +1988,9 @@ fn apply_zod_modifier(
             match base {
                 SchemaIr::String { mut steps, coerce, .. } => {
                     steps.push(match method {
-                        "startsWith" => StringStep::StartsWith { prefix: arg },
-                        "endsWith" => StringStep::EndsWith { suffix: arg },
-                        _ => StringStep::Includes { needle: arg },
+                        "startsWith" => StringStep::StartsWith { prefix: arg, msg: None },
+                        "endsWith" => StringStep::EndsWith { suffix: arg, msg: None },
+                        _ => StringStep::Includes { needle: arg, msg: None },
                     });
                     let mut s = SchemaIr::plain_string();
                     if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
@@ -1997,9 +2013,9 @@ fn apply_zod_modifier(
             match base {
                 SchemaIr::String { mut steps, coerce, .. } => {
                     steps.push(match method {
-                        "email" => StringStep::Email,
-                        "url" => StringStep::Url,
-                        _ => StringStep::Uuid,
+                        "email" => StringStep::Email { msg: None },
+                        "url" => StringStep::Url { msg: None },
+                        _ => StringStep::Uuid { msg: None },
                     });
                     let mut s = SchemaIr::plain_string();
                     if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
@@ -2049,7 +2065,7 @@ fn apply_zod_modifier(
                     } else {
                         return None;
                     };
-                    steps.push(StringStep::Regex { pattern, flags });
+                    steps.push(StringStep::Regex { pattern, flags, msg: None });
                     let mut s = SchemaIr::plain_string();
                     if let SchemaIr::String { steps: ref mut st, coerce: ref mut c, .. } = s {
                         *st = steps;

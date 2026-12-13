@@ -100,3 +100,45 @@ export async function liveAfterAwait(fetchFn) {
     assert_eq!(free_sites, 0, "Audit #8 A8-1/A8-2 cases must NOT auto-free:\n{code}");
     assert_eq!(drop_sites, 0, "Audit #9 A9-5 & Spock pre-await guards must block all 3 drops:\n{code}");
 }
+
+#[test]
+fn sroa_plus_buffer_reclaim_never_leaves_dangling_void_0_drop() {
+    // Repro from 7315db7c (Bug 1): when an object literal is dead before `await` AND eligible for
+    // SROA, running SROA and buffer_reclaim in the same AST batch dropped `const -> let` while
+    // keeping `obj = void 0;`, throwing `ReferenceError: obj is not defined` in strict-mode ESM!
+    let src = r#"
+export async function run(x, finish) {
+  const obj = { a: Math.max(0, x - 1), b: Math.max(0, x - 2) };
+  const payload = [obj.a, obj.b];
+  await finish(payload);
+  return payload;
+}
+"#;
+    let res = alloyc_opt::compile_bundle(
+        src,
+        &[],
+        &alloyc_opt::CompileOptions {
+            file_path: "bundle.mjs",
+            source_map_json: None,
+            target: CLOUDFLARE_WORKERD_V8,
+            enable_adapters: false,
+            enable_const_fold: true,
+            minify: false,
+            compute_gzip_stats: false,
+        },
+    )
+    .expect("compile_bundle should succeed");
+
+    assert!(
+        !res.code.contains("obj=void 0") && !res.code.contains("obj = void 0"),
+        "SROA-eliminated binding `obj` must NEVER leave a dangling `obj = void 0;`:
+{}",
+        res.code
+    );
+    assert!(
+        res.code.contains("__ak_sr0"),
+        "expected SROA to scalarize `obj` cleanly:
+{}",
+        res.code
+    );
+}

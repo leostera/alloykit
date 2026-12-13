@@ -558,3 +558,30 @@ export default app;
     );
 }
 
+#[test]
+fn route_path_tracks_matched_route_in_middleware_unwind_and_on_error() {
+    // Repro from 7315db7c (Bug 2): c.req.routePath must return the matched route pattern
+    // ("/status" after await next() unwinds, "/items" inside app.onError) instead of "/*".
+    let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+const seen = [];
+app.use(async (c, next) => { await next(); seen.push(c.req.routePath); });
+app.onError((err, c) => c.json({ route: c.req.routePath }, 400));
+app.post("/items", (c) => { throw new Error("boom"); });
+app.post("/status", (c) => c.json({ ok: true }));
+export { seen };
+export default app;
+"#;
+    let (out, res) = run_adapter_for_target(src, &CLOUDFLARE_WORKERD_V8);
+    assert_eq!(res.compiled_sites, 1, "expected Hono app to compile:\n{out}");
+    assert!(
+        out.contains("this._lri=0") && out.contains("this._mr[this._lri]?.path"),
+        "HonoReq.routePath must read last dispatched route index _lri:\n{out}"
+    );
+    assert!(
+        out.contains("function onErr(e){const er=handleErr(e);"),
+        "onError must run while c.req.routeIndex & c.req._p still belong to the throwing route:\n{out}"
+    );
+}
+

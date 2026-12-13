@@ -55,6 +55,9 @@ struct EmitCtx<'a> {
     err_sym: &'a str,
     fail_fn: &'a str,
     err_path: &'a str,
+    err_issues: &'a str,
+    pre_fn: &'a str,
+    collect_all_issues: bool,
     email_re_var: &'a str,
     uuid_re_var: &'a str,
 }
@@ -138,7 +141,7 @@ fn emit_stringify_node(
         }
         SchemaIr::Boolean { .. } => "return v?\"true\":\"false\";".to_string(),
         SchemaIr::Null => "return \"null\";".to_string(),
-        SchemaIr::Literal { value } => {
+        SchemaIr::Literal { value, .. } => {
             let lit = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
             format!("return {};", js_str(&lit))
         }
@@ -200,9 +203,12 @@ fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: b
     let err_sym = format!("{prefix}_ERR");
     let err_msg = format!("{prefix}_msg");
     let err_path = format!("{prefix}_path");
+    let err_issues = format!("{prefix}_iss");
     let fail_fn = format!("{prefix}_fail");
+    let pre_fn = format!("{prefix}_pre");
     let email_re_var = format!("{prefix}_EMAIL_RE");
     let uuid_re_var = format!("{prefix}_UUID_RE");
+    let collect_all_issues = vendor == "valibot";
 
     let ectx = EmitCtx {
         prefix,
@@ -210,6 +216,9 @@ fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: b
         err_sym: &err_sym,
         fail_fn: &fail_fn,
         err_path: &err_path,
+        err_issues: &err_issues,
+        pre_fn: &pre_fn,
+        collect_all_issues,
         email_re_var: &email_re_var,
         uuid_re_var: &uuid_re_var,
     };
@@ -223,12 +232,24 @@ fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: b
 
     let mut out = String::new();
     out.push_str("(() => {\n");
-    out.push_str(&format!(
-        "const {err_sym}=Symbol();let {err_msg}=\"\",{err_path}=null;\n"
-    ));
-    out.push_str(&format!(
-        "function {fail_fn}(m,p){{{err_msg}=m;{err_path}=p||null;return {err_sym}}}\n"
-    ));
+    if collect_all_issues {
+        out.push_str(&format!(
+            "const {err_sym}=Symbol();let {err_msg}=\"\",{err_path}=null,{err_issues}=null;\n"
+        ));
+        out.push_str(&format!(
+            "function {fail_fn}(m,p){{const cp=p?p.slice():[];if(!{err_issues}){{{err_msg}=m;{err_path}=cp.length?cp:null;{err_issues}=[]}}{err_issues}.push({{kind:\"validation\",type:\"custom\",input:undefined,expected:\"valid\",received:\"unknown\",message:m,path:cp}});return {err_sym}}}\n"
+        ));
+        out.push_str(&format!(
+            "function {pre_fn}(i0,k){{if({err_issues}){{for(let j=i0;j<{err_issues}.length;j++){err_issues}[j].path.unshift(k);{err_path}={err_issues}[0].path}}}}\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "const {err_sym}=Symbol();let {err_msg}=\"\",{err_path}=null;\n"
+        ));
+        out.push_str(&format!(
+            "function {fail_fn}(m,p){{{err_msg}=m;{err_path}=p||null;return {err_sym}}}\n"
+        ));
+    }
     if st.uses_email {
         out.push_str(&format!(
             "const {email_re_var}=/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;\n"
@@ -319,13 +340,16 @@ fn emit_parser_core(ir: &SchemaIr, prefix: &str, vendor: &str, return_fn_only: b
             "function _mkVPath(p){if(!p||!p.length)return undefined;return p.map(k=>({type:typeof k===\"number\"?\"array\":\"object\",origin:\"value\",key:k}))}\n",
         );
         out.push_str(&format!(
-            "function _sp(v){{const r={root_fn}(v);if(r==={err_sym})return{{typed:false,success:false,output:v,issues:[{{kind:\"validation\",type:\"custom\",input:v,expected:\"valid\",received:typeof v,message:{err_msg},path:_mkVPath({err_path})}}]}};return{{typed:true,success:true,output:r,issues:undefined}}}}\n"
+            "function _finVIss(v){{const a={err_issues};if(!a||!a.length)return[{{kind:\"validation\",type:\"custom\",input:v,expected:\"valid\",received:typeof v,message:{err_msg},path:_mkVPath({err_path})}}];for(let i=0;i<a.length;i++){{a[i].input=v;a[i].received=typeof v;a[i].path=_mkVPath(a[i].path)}}return a}}\n"
         ));
         out.push_str(&format!(
-            "function _p(v){{const r={root_fn}(v);if(r==={err_sym})throw new Error({err_msg});return r}}\n"
+            "function _sp(v){{{err_issues}=null;const r={root_fn}(v);if(r==={err_sym})return{{typed:false,success:false,output:v,issues:_finVIss(v)}};return{{typed:true,success:true,output:r,issues:undefined}}}}\n"
         ));
         out.push_str(&format!(
-            "return{{\n  parse:_p,\n  safeParse:_sp,\n  parseAsync(v){{try{{return Promise.resolve(_p(v))}}catch(e){{return Promise.reject(e)}}}},\n  safeParseAsync(v){{return Promise.resolve(_sp(v))}},\n  is(v){{return {root_fn}(v)!=={err_sym}}},\n  \"~run\"(d){{const r={root_fn}(d.value);if(r==={err_sym}){{d.typed=false;d.issues=[{{kind:\"validation\",type:\"custom\",input:d.value,expected:\"valid\",received:typeof d.value,message:{err_msg},path:_mkVPath({err_path})}}];return d}}d.typed=true;d.value=r;return d}},\n  \"~standard\":{{version:1,vendor:\"valibot\",validate(v){{const r={root_fn}(v);return r==={err_sym}?{{issues:[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}:{{value:r}}}}}}\n}};\n}})()"
+            "function _p(v){{{err_issues}=null;const r={root_fn}(v);if(r==={err_sym})throw new Error({err_msg});return r}}\n"
+        ));
+        out.push_str(&format!(
+            "return{{\n  parse:_p,\n  safeParse:_sp,\n  parseAsync(v){{try{{return Promise.resolve(_p(v))}}catch(e){{return Promise.reject(e)}}}},\n  safeParseAsync(v){{return Promise.resolve(_sp(v))}},\n  is(v){{{err_issues}=null;return {root_fn}(v)!=={err_sym}}},\n  \"~run\"(d){{{err_issues}=null;const r={root_fn}(d.value);if(r==={err_sym}){{d.typed=false;d.issues=_finVIss(d.value);return d}}d.typed=true;d.value=r;return d}},\n  \"~standard\":{{version:1,vendor:\"valibot\",validate(v){{{err_issues}=null;const r={root_fn}(v);if(r==={err_sym}){{const a={err_issues};return{{issues:(a&&a.length)?a.map(x=>({{message:x.message,path:(x.path&&x.path.length)?x.path:undefined}})):[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}}}return{{value:r}}}}}}\n}};\n}})()"
         ));
     } else {
         out.push_str(&format!(
@@ -358,55 +382,63 @@ fn emit_string_steps(
             StringStep::TrimEnd => b.push_str("v=v.trimEnd();"),
             StringStep::ToLower => b.push_str("v=v.toLowerCase();"),
             StringStep::ToUpper => b.push_str("v=v.toUpperCase();"),
-            StringStep::Min { n } => {
-                b.push_str(&format!("if(v.length<{n})return {fail_fn}(\"Too small\");"));
+            StringStep::Min { n, msg } => {
+                let m = js_str(msg.as_deref().unwrap_or("Too small"));
+                b.push_str(&format!("if(v.length<{n})return {fail_fn}({m});"));
             }
-            StringStep::Max { n } => {
-                b.push_str(&format!("if(v.length>{n})return {fail_fn}(\"Too big\");"));
+            StringStep::Max { n, msg } => {
+                let m = js_str(msg.as_deref().unwrap_or("Too big"));
+                b.push_str(&format!("if(v.length>{n})return {fail_fn}({m});"));
             }
-            StringStep::Length { n } => {
+            StringStep::Length { n, msg } => {
+                let m = js_str(msg.as_deref().unwrap_or("Invalid length"));
+                b.push_str(&format!("if(v.length!=={n})return {fail_fn}({m});"));
+            }
+            StringStep::StartsWith { prefix, msg } => {
+                let m = js_str(msg.as_deref().unwrap_or("Invalid string"));
                 b.push_str(&format!(
-                    "if(v.length!=={n})return {fail_fn}(\"Invalid length\");"
-                ));
-            }
-            StringStep::StartsWith { prefix } => {
-                b.push_str(&format!(
-                    "if(!v.startsWith({}))return {fail_fn}(\"Invalid string\");",
+                    "if(!v.startsWith({}))return {fail_fn}({m});",
                     js_str(prefix)
                 ));
             }
-            StringStep::EndsWith { suffix } => {
+            StringStep::EndsWith { suffix, msg } => {
+                let m = js_str(msg.as_deref().unwrap_or("Invalid string"));
                 b.push_str(&format!(
-                    "if(!v.endsWith({}))return {fail_fn}(\"Invalid string\");",
+                    "if(!v.endsWith({}))return {fail_fn}({m});",
                     js_str(suffix)
                 ));
             }
-            StringStep::Includes { needle } => {
+            StringStep::Includes { needle, msg } => {
+                let m = js_str(msg.as_deref().unwrap_or("Invalid string"));
                 b.push_str(&format!(
-                    "if(!v.includes({}))return {fail_fn}(\"Invalid string\");",
+                    "if(!v.includes({}))return {fail_fn}({m});",
                     js_str(needle)
                 ));
             }
-            StringStep::Email => {
+            StringStep::Email { msg } => {
+                let m = js_str(msg.as_deref().unwrap_or("Invalid email"));
                 st.uses_email = true;
                 b.push_str(&format!(
-                    "if(!{}.test(v))return {fail_fn}(\"Invalid email\");",
+                    "if(!{}.test(v))return {fail_fn}({m});",
                     ectx.email_re_var
                 ));
             }
-            StringStep::Uuid => {
+            StringStep::Uuid { msg } => {
+                let m = js_str(msg.as_deref().unwrap_or("Invalid uuid"));
                 st.uses_uuid = true;
                 b.push_str(&format!(
-                    "if(!{}.test(v))return {fail_fn}(\"Invalid uuid\");",
+                    "if(!{}.test(v))return {fail_fn}({m});",
                     ectx.uuid_re_var
                 ));
             }
-            StringStep::Url => {
+            StringStep::Url { msg } => {
+                let m = js_str(msg.as_deref().unwrap_or("Invalid url"));
                 b.push_str(&format!(
-                    "try{{new URL(v)}}catch(_){{return {fail_fn}(\"Invalid url\")}}"
+                    "try{{new URL(v)}}catch(_){{return {fail_fn}({m})}}"
                 ));
             }
-            StringStep::Regex { pattern, flags } => {
+            StringStep::Regex { pattern, flags, msg } => {
+                let m = js_str(msg.as_deref().unwrap_or("Invalid string"));
                 let ridx = st.regexes.len();
                 let rvar = format!("{}_RE{ridx}", ectx.prefix);
                 let has_stateful_flag = flags.contains('g') || flags.contains('y');
@@ -419,7 +451,7 @@ fn emit_string_steps(
                     b.push_str(&format!("{rvar}.lastIndex=0;"));
                 }
                 b.push_str(&format!(
-                    "if(!{rvar}.test(v))return {fail_fn}(\"Invalid string\");"
+                    "if(!{rvar}.test(v))return {fail_fn}({m});"
                 ));
             }
         }
@@ -432,7 +464,7 @@ fn try_extract_disc_literal<'a>(opt: &'a SchemaIr, disc_key: &str) -> Option<&'a
     };
     for f in fields {
         if f.key == disc_key
-            && let SchemaIr::Literal { value } = &f.schema
+            && let SchemaIr::Literal { value, .. } = &f.schema
         {
             return Some(value);
         }
@@ -563,20 +595,39 @@ fn emit_object_body(spec: ObjectEmitSpec<'_>, ectx: &EmitCtx<'_>, st: &mut EmitS
     let needs_dynamic_out =
         has_optional || has_proto_key || effective_mode == ObjectMode::Passthrough || catchall.is_some();
 
+    let err_issues = ectx.err_issues;
+    let pre_fn = ectx.pre_fn;
+    let collect_all = ectx.collect_all_issues;
+
     if !needs_dynamic_out {
+        if collect_all {
+            b.push_str("let _ok=1;");
+        }
         let mut literal_entries = Vec::with_capacity(fields.len());
         for (fi, f) in fields.iter().enumerate() {
             let f_fn = emit_node_fn(&f.schema, ectx, st);
             let fv = format!("_f{fi}");
             let read = prop_access("v", &f.key);
             let key_js = js_str(&f.key);
-            b.push_str(&format!(
-                "const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}"
-            ));
+            if collect_all {
+                b.push_str(&format!(
+                    "const _i{fi}={err_issues}?{err_issues}.length:0;const {fv}={f_fn}({read});if({fv}==={err_sym}){{_ok=0;{pre_fn}(_i{fi},{key_js})}}"
+                ));
+            } else {
+                b.push_str(&format!(
+                    "const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}"
+                ));
+            }
             literal_entries.push(format!("{}:{fv}", prop_key(&f.key)));
+        }
+        if collect_all {
+            b.push_str(&format!("if(!_ok)return {err_sym};"));
         }
         b.push_str(&format!("return{{{}}};", literal_entries.join(",")));
     } else {
+        if collect_all {
+            b.push_str("let _ok=1;");
+        }
         b.push_str("const _o={};");
         for (fi, f) in fields.iter().enumerate() {
             let f_fn = emit_node_fn(&f.schema, ectx, st);
@@ -591,8 +642,18 @@ fn emit_object_body(spec: ObjectEmitSpec<'_>, ectx: &EmitCtx<'_>, st: &mut EmitS
                 format!("{}={fv}", prop_access("_o", &f.key))
             };
             if is_optional_like(&f.schema) {
+                if collect_all {
+                    b.push_str(&format!(
+                        "if(Object.prototype.hasOwnProperty.call(v,{key_js})){{const _i{fi}={err_issues}?{err_issues}.length:0;const {fv}={f_fn}({read});if({fv}==={err_sym}){{_ok=0;{pre_fn}(_i{fi},{key_js})}}else{{{set_expr}}}}}"
+                    ));
+                } else {
+                    b.push_str(&format!(
+                        "if(Object.prototype.hasOwnProperty.call(v,{key_js})){{const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}{set_expr};}}"
+                    ));
+                }
+            } else if collect_all {
                 b.push_str(&format!(
-                    "if(Object.prototype.hasOwnProperty.call(v,{key_js})){{const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}{set_expr};}}"
+                    "const _i{fi}={err_issues}?{err_issues}.length:0;const {fv}={f_fn}({read});if({fv}==={err_sym}){{_ok=0;{pre_fn}(_i{fi},{key_js})}}else{{{set_expr}}}"
                 ));
             } else {
                 b.push_str(&format!(
@@ -612,14 +673,23 @@ fn emit_object_body(spec: ObjectEmitSpec<'_>, ectx: &EmitCtx<'_>, st: &mut EmitS
             };
             if let Some(ca) = catchall {
                 let ca_fn = emit_node_fn(ca, ectx, st);
-                b.push_str(&format!(
-                    "for(const k of Object.keys(v))if({guard}){{const _ca={ca_fn}(v[k]);if(_ca==={err_sym}){{{err_path}={err_path}?[k,...{err_path}]:[k];return {err_sym}}}_o[k]=_ca}}"
-                ));
+                if collect_all {
+                    b.push_str(&format!(
+                        "for(const k of Object.keys(v))if({guard}){{const _ic={err_issues}?{err_issues}.length:0;const _ca={ca_fn}(v[k]);if(_ca==={err_sym}){{_ok=0;{pre_fn}(_ic,k)}}else _o[k]=_ca}}"
+                    ));
+                } else {
+                    b.push_str(&format!(
+                        "for(const k of Object.keys(v))if({guard}){{const _ca={ca_fn}(v[k]);if(_ca==={err_sym}){{{err_path}={err_path}?[k,...{err_path}]:[k];return {err_sym}}}_o[k]=_ca}}"
+                    ));
+                }
             } else {
                 b.push_str(&format!(
                     "for(const k of Object.keys(v))if({guard})_o[k]=v[k];"
                 ));
             }
+        }
+        if collect_all {
+            b.push_str(&format!("if(!_ok)return {err_sym};"));
         }
         b.push_str("return _o;");
     }
@@ -651,6 +721,7 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
         SchemaIr::String {
             coerce,
             steps,
+            msg,
             min,
             max,
             email,
@@ -661,10 +732,11 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
             to_upper,
             regex,
         } => {
+            let exp_msg = js_str(msg.as_deref().unwrap_or("Expected string"));
             let mut b = if *coerce {
-                format!("if(typeof v!==\"string\"){{try{{v=String(v)}}catch(_){{return {fail_fn}(\"Expected string\")}}}}")
+                format!("if(typeof v!==\"string\"){{try{{v=String(v)}}catch(_){{return {fail_fn}({exp_msg})}}}}")
             } else {
-                format!("if(typeof v!==\"string\")return {fail_fn}(\"Expected string\");")
+                format!("if(typeof v!==\"string\")return {fail_fn}({exp_msg});")
             };
             if !steps.is_empty() {
                 emit_string_steps(steps, ectx, st, &mut b);
@@ -680,24 +752,25 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                     legacy_steps.push(StringStep::ToUpper);
                 }
                 if let Some(m) = min {
-                    legacy_steps.push(StringStep::Min { n: *m });
+                    legacy_steps.push(StringStep::Min { n: *m, msg: None });
                 }
                 if let Some(m) = max {
-                    legacy_steps.push(StringStep::Max { n: *m });
+                    legacy_steps.push(StringStep::Max { n: *m, msg: None });
                 }
                 if *email {
-                    legacy_steps.push(StringStep::Email);
+                    legacy_steps.push(StringStep::Email { msg: None });
                 }
                 if *uuid {
-                    legacy_steps.push(StringStep::Uuid);
+                    legacy_steps.push(StringStep::Uuid { msg: None });
                 }
                 if *url {
-                    legacy_steps.push(StringStep::Url);
+                    legacy_steps.push(StringStep::Url { msg: None });
                 }
                 if let Some(pat) = regex {
                     legacy_steps.push(StringStep::Regex {
                         pattern: pat.clone(),
                         flags: String::new(),
+                        msg: None,
                     });
                 }
                 emit_string_steps(&legacy_steps, ectx, st, &mut b);
@@ -715,18 +788,20 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
             max_exclusive,
             multiple_of,
             multiple_of_mode,
+            msg,
         } => {
+            let exp_msg = js_str(msg.as_deref().unwrap_or("Expected number"));
             let mut b = String::new();
             if *coerce {
-                b.push_str(&format!("if(typeof v!==\"number\"){{try{{v=Number(v)}}catch(_){{return {fail_fn}(\"Expected number\")}}}}"));
+                b.push_str(&format!("if(typeof v!==\"number\"){{try{{v=Number(v)}}catch(_){{return {fail_fn}({exp_msg})}}}}"));
             }
             if *finite {
                 b.push_str(&format!(
-                    "if(typeof v!==\"number\"||!Number.isFinite(v))return {fail_fn}(\"Expected number\");"
+                    "if(typeof v!==\"number\"||!Number.isFinite(v))return {fail_fn}({exp_msg});"
                 ));
             } else {
                 b.push_str(&format!(
-                    "if(typeof v!==\"number\"||Number.isNaN(v))return {fail_fn}(\"Expected number\");"
+                    "if(typeof v!==\"number\"||Number.isNaN(v))return {fail_fn}({exp_msg});"
                 ));
             }
             if *int {
@@ -782,11 +857,12 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
             b.push_str("return v;");
             b
         }
-        SchemaIr::Boolean { coerce } => {
+        SchemaIr::Boolean { coerce, msg } => {
+            let exp_msg = js_str(msg.as_deref().unwrap_or("Expected boolean"));
             if *coerce {
                 "return Boolean(v);".to_string()
             } else {
-                format!("if(typeof v!==\"boolean\")return {fail_fn}(\"Expected boolean\");return v;")
+                format!("if(typeof v!==\"boolean\")return {fail_fn}({exp_msg});return v;")
             }
         }
         SchemaIr::Date {
@@ -823,20 +899,23 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
             format!("if(v!==undefined)return {fail_fn}(\"Expected undefined\");return undefined;")
         }
         SchemaIr::Never => format!("return {fail_fn}(\"Expected never\");"),
-        SchemaIr::Enum { values } => {
+        SchemaIr::Enum { values, msg } => {
             let checks: Vec<String> = values.iter().map(|s| format!("v==={}", js_str(s))).collect();
             if checks.is_empty() {
-                format!("return {fail_fn}(\"Invalid enum\");")
+                let m = js_str(msg.as_deref().unwrap_or("Invalid enum"));
+                format!("return {fail_fn}({m});")
             } else {
+                let m = js_str(msg.as_deref().unwrap_or("Invalid enum value"));
                 format!(
-                    "if(!({}))return {fail_fn}(\"Invalid enum value\");return v;",
+                    "if(!({}))return {fail_fn}({m});return v;",
                     checks.join("||")
                 )
             }
         }
-        SchemaIr::Literal { value } => {
+        SchemaIr::Literal { value, msg } => {
             let lit = serde_json::to_string(value).unwrap_or_else(|_| "undefined".to_string());
-            format!("if(v!=={lit})return {fail_fn}(\"Invalid literal\");return v;")
+            let m = js_str(msg.as_deref().unwrap_or("Invalid literal"));
+            format!("if(v!=={lit})return {fail_fn}({m});return v;")
         }
         SchemaIr::Default {
             inner,
@@ -863,7 +942,14 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
             let inner_fn = emit_node_fn(inner, ectx, st);
             let fb_lit =
                 serde_json::to_string(fallback_value).unwrap_or_else(|_| "undefined".to_string());
-            format!("const _c={inner_fn}(v);if(_c==={err_sym})return {fb_lit};return _c;")
+            if ectx.collect_all_issues {
+                let err_issues = ectx.err_issues;
+                format!(
+                    "const _ci={err_issues}?{err_issues}.length:0;const _c={inner_fn}(v);if(_c==={err_sym}){{if(_ci===0){err_issues}=null;else {err_issues}.length=_ci;return {fb_lit}}}return _c;"
+                )
+            } else {
+                format!("const _c={inner_fn}(v);if(_c==={err_sym})return {fb_lit};return _c;")
+            }
         }
         SchemaIr::Optional { inner } => {
             let inner_fn = emit_node_fn(inner, ectx, st);
@@ -912,9 +998,17 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                     "if(v.length>{m})return {fail_fn}(\"Array too large\");"
                 ));
             }
-            b.push_str(&format!(
-                "const o=new Array(v.length);for(let i=0;i<v.length;i++){{const r={elem_fn}(v[i]);if(r==={err_sym}){{{err_path}={err_path}?[i,...{err_path}]:[i];return {err_sym}}}o[i]=r}}return o;"
-            ));
+            if ectx.collect_all_issues {
+                let err_issues = ectx.err_issues;
+                let pre_fn = ectx.pre_fn;
+                b.push_str(&format!(
+                    "let _ok=1;const o=new Array(v.length);for(let i=0;i<v.length;i++){{const _ia={err_issues}?{err_issues}.length:0;const r={elem_fn}(v[i]);if(r==={err_sym}){{_ok=0;{pre_fn}(_ia,i)}}else o[i]=r}}if(!_ok)return {err_sym};return o;"
+                ));
+            } else {
+                b.push_str(&format!(
+                    "const o=new Array(v.length);for(let i=0;i<v.length;i++){{const r={elem_fn}(v[i]);if(r==={err_sym}){{{err_path}={err_path}?[i,...{err_path}]:[i];return {err_sym}}}o[i]=r}}return o;"
+                ));
+            }
             b
         }
         SchemaIr::Tuple { items, rest } => {
@@ -926,23 +1020,46 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
             let mut b = format!(
                 "if(!Array.isArray(v)||{len_check})return {fail_fn}(\"Expected tuple\");"
             );
+            if ectx.collect_all_issues {
+                b.push_str("let _ok=1;");
+            }
             let mut elems = Vec::with_capacity(items.len());
             for (i, item) in items.iter().enumerate() {
                 let f_fn = emit_node_fn(item, ectx, st);
                 let tv = format!("_t{i}");
-                b.push_str(&format!(
-                    "const {tv}={f_fn}(v[{i}]);if({tv}==={err_sym}){{{err_path}={err_path}?[{i},...{err_path}]:[{i}];return {err_sym}}}"
-                ));
+                if ectx.collect_all_issues {
+                    let err_issues = ectx.err_issues;
+                    let pre_fn = ectx.pre_fn;
+                    b.push_str(&format!(
+                        "const _it{i}={err_issues}?{err_issues}.length:0;const {tv}={f_fn}(v[{i}]);if({tv}==={err_sym}){{_ok=0;{pre_fn}(_it{i},{i})}}"
+                    ));
+                } else {
+                    b.push_str(&format!(
+                        "const {tv}={f_fn}(v[{i}]);if({tv}==={err_sym}){{{err_path}={err_path}?[{i},...{err_path}]:[{i}];return {err_sym}}}"
+                    ));
+                }
                 elems.push(tv);
             }
             if let Some(rest_schema) = rest {
                 let r_fn = emit_node_fn(rest_schema, ectx, st);
                 let fixed_len = items.len();
-                b.push_str(&format!(
-                    "const o=[{}];for(let i={fixed_len};i<v.length;i++){{const r={r_fn}(v[i]);if(r==={err_sym}){{{err_path}={err_path}?[i,...{err_path}]:[i];return {err_sym}}}o.push(r)}}return o;",
-                    elems.join(",")
-                ));
+                if ectx.collect_all_issues {
+                    let err_issues = ectx.err_issues;
+                    let pre_fn = ectx.pre_fn;
+                    b.push_str(&format!(
+                        "const o=[{}];for(let i={fixed_len};i<v.length;i++){{const _ir={err_issues}?{err_issues}.length:0;const r={r_fn}(v[i]);if(r==={err_sym}){{_ok=0;{pre_fn}(_ir,i)}}else o.push(r)}}if(!_ok)return {err_sym};return o;",
+                        elems.join(",")
+                    ));
+                } else {
+                    b.push_str(&format!(
+                        "const o=[{}];for(let i={fixed_len};i<v.length;i++){{const r={r_fn}(v[i]);if(r==={err_sym}){{{err_path}={err_path}?[i,...{err_path}]:[i];return {err_sym}}}o.push(r)}}return o;",
+                        elems.join(",")
+                    ));
+                }
             } else {
+                if ectx.collect_all_issues {
+                    b.push_str(&format!("if(!_ok)return {err_sym};"));
+                }
                 b.push_str(&format!("return[{}];", elems.join(",")));
             }
             b
@@ -972,7 +1089,7 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
         } => {
             let val_fn = emit_node_fn(value, ectx, st);
             if *exhaustive
-                && let Some(SchemaIr::Enum { values }) = key.as_deref()
+                && let Some(SchemaIr::Enum { values, .. }) = key.as_deref()
             {
                 // Audit #13 R13-16: Zod v4 `z.record(z.enum([...]), V)` requires EVERY enum key
                 // to be validated against V and rejects any unrecognized own enumerable key.
@@ -1018,8 +1135,22 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                 let key_fn = emit_node_fn(key_schema, ectx, st);
                 // Audit #13 R13-15: Re-check `kr === "__proto__"` AFTER `key_fn(k)` runs so key
                 // transforms like `z.string().trim()` on `" __proto__ "` cannot pollute `o`'s prototype.
+                if ectx.collect_all_issues {
+                    let err_issues = ectx.err_issues;
+                    let pre_fn = ectx.pre_fn;
+                    format!(
+                        "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");let _ok=1;const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const _ik={err_issues}?{err_issues}.length:0;const kr={key_fn}(k);if(kr==={err_sym}){{_ok=0;{pre_fn}(_ik,k);continue}}if(kr===\"__proto__\")continue;const _iv={err_issues}?{err_issues}.length:0;const r={val_fn}(v[k]);if(r==={err_sym}){{_ok=0;{pre_fn}(_iv,k)}}else o[kr]=r}}if(!_ok)return {err_sym};return o;"
+                    )
+                } else {
+                    format!(
+                        "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const kr={key_fn}(k);if(kr==={err_sym}){{{err_path}=[k];return {err_sym}}}if(kr===\"__proto__\")continue;const r={val_fn}(v[k]);if(r==={err_sym}){{{err_path}={err_path}?[k,...{err_path}]:[k];return {err_sym}}}o[kr]=r}}return o;"
+                    )
+                }
+            } else if ectx.collect_all_issues {
+                let err_issues = ectx.err_issues;
+                let pre_fn = ectx.pre_fn;
                 format!(
-                    "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const kr={key_fn}(k);if(kr==={err_sym}){{{err_path}=[k];return {err_sym}}}if(kr===\"__proto__\")continue;const r={val_fn}(v[k]);if(r==={err_sym}){{{err_path}={err_path}?[k,...{err_path}]:[k];return {err_sym}}}o[kr]=r}}return o;"
+                    "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");let _ok=1;const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const _iv={err_issues}?{err_issues}.length:0;const r={val_fn}(v[k]);if(r==={err_sym}){{_ok=0;{pre_fn}(_iv,k)}}else o[k]=r}}if(!_ok)return {err_sym};return o;"
                 )
             } else {
                 format!(
@@ -1065,11 +1196,24 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                 b
             } else {
                 let mut b = String::new();
-                for (oi, opt) in options.iter().enumerate() {
-                    let o_fn = emit_node_fn(opt, ectx, st);
+                if ectx.collect_all_issues {
+                    let err_issues = ectx.err_issues;
                     b.push_str(&format!(
-                        "const _u{oi}={o_fn}(v);if(_u{oi}!=={err_sym})return _u{oi};"
+                        "const _ui={err_issues}?{err_issues}.length:0;"
                     ));
+                    for (oi, opt) in options.iter().enumerate() {
+                        let o_fn = emit_node_fn(opt, ectx, st);
+                        b.push_str(&format!(
+                            "const _u{oi}={o_fn}(v);if(_u{oi}!=={err_sym}){{if(_ui===0){err_issues}=null;else {err_issues}.length=_ui;return _u{oi}}}if(_ui===0){err_issues}=null;else {err_issues}.length=_ui;"
+                        ));
+                    }
+                } else {
+                    for (oi, opt) in options.iter().enumerate() {
+                        let o_fn = emit_node_fn(opt, ectx, st);
+                        b.push_str(&format!(
+                            "const _u{oi}={o_fn}(v);if(_u{oi}!=={err_sym})return _u{oi};"
+                        ));
+                    }
                 }
                 b.push_str(&format!("return {fail_fn}(\"Invalid union\");"));
                 b
@@ -1179,13 +1323,15 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
         SchemaIr::CustomCheck {
             inner,
             predicate_js,
+            msg,
         } => {
             let inner_fn = emit_node_fn(inner, ectx, st);
             let fidx = st.hoisted_fns.len();
             let fvar = format!("{}_CF{fidx}", ectx.prefix);
             st.hoisted_fns.push((fvar.clone(), predicate_js.clone()));
+            let m = js_str(msg.as_deref().unwrap_or("Invalid value"));
             format!(
-                "const _cv={inner_fn}(v);if(_cv==={err_sym})return {err_sym};if(!{fvar}(_cv))return {fail_fn}(\"Invalid value\");return _cv;"
+                "const _cv={inner_fn}(v);if(_cv==={err_sym})return {err_sym};if(!{fvar}(_cv))return {fail_fn}({m});return _cv;"
             )
         }
         SchemaIr::CustomTransform {

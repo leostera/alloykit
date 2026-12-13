@@ -652,6 +652,20 @@ pub fn try_extract_valibot_expr_for_binding(
     try_extract_valibot_inner(binding_name, expr, source, env, resolved, &mut rec)
 }
 
+/// Extract an optional static string error message argument (`undefined` or string literal).
+/// Returns `None` if an argument is present but NOT a static string (e.g. a dynamic message
+/// callback `(issue) => ...`), causing static extraction to bail out cleanly to native Valibot.
+fn extract_opt_msg(arg: Option<&oxc_ast::ast::Argument<'_>>) -> Option<Option<String>> {
+    let Some(a) = arg else {
+        return Some(None);
+    };
+    let expr = unwrap_parens(a.as_expression()?);
+    if matches!(expr, Expression::Identifier(id) if id.name.as_str() == "undefined") {
+        return Some(None);
+    }
+    eval_str(expr).map(Some)
+}
+
 fn try_extract_valibot_inner(
     binding_name: Option<&str>,
     expr: &Expression<'_>,
@@ -678,30 +692,60 @@ fn try_extract_valibot_inner(
     let name = env.resolve_call_name(&call.callee)?;
 
     match name {
-        "string" if call.arguments.len() <= 1 => Some(SchemaIr::plain_string()),
-        "number" if call.arguments.len() <= 1 => Some(SchemaIr::Number {
-            coerce: false,
-            int: false,
-            finite: false,
-            min: None,
-            min_exclusive: false,
-            max: None,
-            max_exclusive: false,
-            multiple_of: None,
-            multiple_of_mode: MultipleOfMode::ExactMod,
-        }),
-        "boolean" if call.arguments.len() <= 1 => Some(SchemaIr::Boolean { coerce: false }),
-        "null_" if call.arguments.len() <= 1 => Some(SchemaIr::Null),
-        "undefined_" if call.arguments.len() <= 1 => Some(SchemaIr::Undefined),
-        "never" if call.arguments.len() <= 1 => Some(SchemaIr::Never),
+        "string" if call.arguments.len() <= 1 => {
+            let msg = extract_opt_msg(call.arguments.first())?;
+            let mut s = SchemaIr::plain_string();
+            if let SchemaIr::String { msg: ref mut m, .. } = s {
+                *m = msg;
+            }
+            Some(s)
+        }
+        "number" if call.arguments.len() <= 1 => {
+            let msg = extract_opt_msg(call.arguments.first())?;
+            Some(SchemaIr::Number {
+                coerce: false,
+                int: false,
+                finite: false,
+                min: None,
+                min_exclusive: false,
+                max: None,
+                max_exclusive: false,
+                multiple_of: None,
+                multiple_of_mode: MultipleOfMode::ExactMod,
+                msg,
+            })
+        }
+        "boolean" if call.arguments.len() <= 1 => {
+            let msg = extract_opt_msg(call.arguments.first())?;
+            Some(SchemaIr::Boolean { coerce: false, msg })
+        }
+        "null_" if call.arguments.len() <= 1 => {
+            if extract_opt_msg(call.arguments.first())?.is_some() {
+                return None;
+            }
+            Some(SchemaIr::Null)
+        }
+        "undefined_" if call.arguments.len() <= 1 => {
+            if extract_opt_msg(call.arguments.first())?.is_some() {
+                return None;
+            }
+            Some(SchemaIr::Undefined)
+        }
+        "never" if call.arguments.len() <= 1 => {
+            if extract_opt_msg(call.arguments.first())?.is_some() {
+                return None;
+            }
+            Some(SchemaIr::Never)
+        }
         "any" | "unknown" if call.arguments.is_empty() => Some(SchemaIr::Any),
         "literal" if !call.arguments.is_empty() && call.arguments.len() <= 2 => {
             let val = eval_json_const(call.arguments[0].as_expression()?)?;
+            let msg = extract_opt_msg(call.arguments.get(1))?;
             match val {
                 serde_json::Value::String(_)
                 | serde_json::Value::Number(_)
                 | serde_json::Value::Bool(_)
-                | serde_json::Value::Null => Some(SchemaIr::Literal { value: val }),
+                | serde_json::Value::Null => Some(SchemaIr::Literal { value: val, msg }),
                 _ => None,
             }
         }
@@ -710,19 +754,22 @@ fn try_extract_valibot_inner(
             else {
                 return None;
             };
+            let msg = extract_opt_msg(call.arguments.get(1))?;
             let mut values = Vec::with_capacity(arr.elements.len());
             for el in &arr.elements {
                 values.push(eval_str(el.as_expression()?)?);
             }
-            Some(SchemaIr::Enum { values })
+            Some(SchemaIr::Enum { values, msg })
         }
         "custom" if !call.arguments.is_empty() && call.arguments.len() <= 2 => {
             let fn_expr = call.arguments[0].as_expression()?;
+            let msg = extract_opt_msg(call.arguments.get(1))?;
             let sp = fn_expr.span();
             let clean = verify_closed_pure_fn(&source[sp.start as usize..sp.end as usize])?;
             Some(SchemaIr::CustomCheck {
                 inner: Box::new(SchemaIr::Any),
                 predicate_js: clean,
+                msg,
             })
         }
         "optional" if !call.arguments.is_empty() && call.arguments.len() <= 2 => {
@@ -1107,6 +1154,7 @@ fn apply_valibot_pipe_step(
                 max_exclusive: false,
                 multiple_of: None,
                 multiple_of_mode: MultipleOfMode::ExactMod,
+                msg: None,
             }),
         }),
         "toString" => {
@@ -1121,15 +1169,17 @@ fn apply_valibot_pipe_step(
         }
         "toBoolean" => Some(SchemaIr::Pipe {
             input: Box::new(cur),
-            output: Box::new(SchemaIr::Boolean { coerce: true }),
+            output: Box::new(SchemaIr::Boolean { coerce: true, msg: None }),
         }),
         "check" if !call.arguments.is_empty() && call.arguments.len() <= 2 => {
             let fn_expr = call.arguments[0].as_expression()?;
+            let msg = extract_opt_msg(call.arguments.get(1))?;
             let sp = fn_expr.span();
             let clean = verify_closed_pure_fn(&source[sp.start as usize..sp.end as usize])?;
             Some(SchemaIr::CustomCheck {
                 inner: Box::new(cur),
                 predicate_js: clean,
+                msg,
             })
         }
         "transform" if call.arguments.len() == 1 => {
@@ -1162,13 +1212,14 @@ fn apply_valibot_pipe_step(
             if v < 0.0 || v.fract() != 0.0 {
                 return None;
             }
+            let msg = extract_opt_msg(call.arguments.get(1))?;
             let n = v as usize;
             match &mut cur {
                 SchemaIr::String { steps, .. } => {
                     steps.push(match name {
-                        "minLength" => StringStep::Min { n },
-                        "maxLength" => StringStep::Max { n },
-                        _ => StringStep::Length { n },
+                        "minLength" => StringStep::Min { n, msg },
+                        "maxLength" => StringStep::Max { n, msg },
+                        _ => StringStep::Length { n, msg },
                     });
                     Some(cur)
                 }
@@ -1178,6 +1229,9 @@ fn apply_valibot_pipe_step(
                     exact_len,
                     ..
                 } => {
+                    if msg.is_some() {
+                        return None;
+                    }
                     match name {
                         "minLength" => *min = Some(min.map_or(n, |m| m.max(n))),
                         "maxLength" => *max = Some(max.map_or(n, |m| m.min(n))),
@@ -1188,36 +1242,44 @@ fn apply_valibot_pipe_step(
                 _ => None,
             }
         }
-        "nonEmpty" => match &mut cur {
-            SchemaIr::String { steps, .. } => {
-                steps.push(StringStep::Min { n: 1 });
-                Some(cur)
+        "nonEmpty" if call.arguments.len() <= 1 => {
+            let msg = extract_opt_msg(call.arguments.first())?;
+            match &mut cur {
+                SchemaIr::String { steps, .. } => {
+                    steps.push(StringStep::Min { n: 1, msg });
+                    Some(cur)
+                }
+                SchemaIr::Array { min, .. } => {
+                    if msg.is_some() {
+                        return None;
+                    }
+                    *min = Some(min.map_or(1, |m| m.max(1)));
+                    Some(cur)
+                }
+                _ => None,
             }
-            SchemaIr::Array { min, .. } => {
-                *min = Some(min.map_or(1, |m| m.max(1)));
-                Some(cur)
-            }
-            _ => None,
-        },
+        }
         "startsWith" | "endsWith" | "includes" if !call.arguments.is_empty() => {
             let arg = eval_str(call.arguments[0].as_expression()?)?;
+            let msg = extract_opt_msg(call.arguments.get(1))?;
             if let SchemaIr::String { ref mut steps, .. } = cur {
                 steps.push(match name {
-                    "startsWith" => StringStep::StartsWith { prefix: arg },
-                    "endsWith" => StringStep::EndsWith { suffix: arg },
-                    _ => StringStep::Includes { needle: arg },
+                    "startsWith" => StringStep::StartsWith { prefix: arg, msg },
+                    "endsWith" => StringStep::EndsWith { suffix: arg, msg },
+                    _ => StringStep::Includes { needle: arg, msg },
                 });
                 Some(cur)
             } else {
                 None
             }
         }
-        "email" | "url" | "uuid" => {
+        "email" | "url" | "uuid" if call.arguments.len() <= 1 => {
+            let msg = extract_opt_msg(call.arguments.first())?;
             if let SchemaIr::String { ref mut steps, .. } = cur {
                 steps.push(match name {
-                    "email" => StringStep::Email,
-                    "url" => StringStep::Url,
-                    _ => StringStep::Uuid,
+                    "email" => StringStep::Email { msg },
+                    "url" => StringStep::Url { msg },
+                    _ => StringStep::Uuid { msg },
                 });
                 Some(cur)
             } else {
@@ -1225,6 +1287,7 @@ fn apply_valibot_pipe_step(
             }
         }
         "regex" if !call.arguments.is_empty() => {
+            let msg = extract_opt_msg(call.arguments.get(1))?;
             if let SchemaIr::String { ref mut steps, .. } = cur
                 && let Expression::RegExpLiteral(re) =
                     unwrap_parens(call.arguments[0].as_expression()?)
@@ -1232,17 +1295,24 @@ fn apply_valibot_pipe_step(
                 steps.push(StringStep::Regex {
                     pattern: re.regex.pattern.text.as_str().to_string(),
                     flags: re.regex.flags.to_string(),
+                    msg,
                 });
                 return Some(cur);
             }
             None
         }
         "integer" | "finite" | "minValue" | "maxValue" | "gtValue" | "ltValue" | "multipleOf" => {
-            let val = if matches!(name, "integer" | "finite") {
-                None
+            let (val, msg_arg) = if matches!(name, "integer" | "finite") {
+                (None, call.arguments.first())
             } else {
-                Some(eval_num(call.arguments.first()?.as_expression()?)?)
+                (
+                    Some(eval_num(call.arguments.first()?.as_expression()?)?),
+                    call.arguments.get(1),
+                )
             };
+            if extract_opt_msg(msg_arg)?.is_some() {
+                return None;
+            }
             let apply_to_num = |num: &mut SchemaIr| -> bool {
                 let SchemaIr::Number {
                     int,
@@ -1325,6 +1395,7 @@ fn apply_valibot_pipe_step(
                 max_exclusive: false,
                 multiple_of: None,
                 multiple_of_mode: MultipleOfMode::ExactMod,
+                msg: None,
             };
             if apply_to_num(&mut num) {
                 Some(SchemaIr::Pipe {

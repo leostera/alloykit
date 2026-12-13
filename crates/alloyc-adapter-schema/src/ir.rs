@@ -13,19 +13,54 @@ pub enum StringStep {
     TrimEnd,
     ToLower,
     ToUpper,
-    Min { n: usize },
-    Max { n: usize },
-    Length { n: usize },
-    StartsWith { prefix: String },
-    EndsWith { suffix: String },
-    Includes { needle: String },
-    Email,
-    Url,
-    Uuid,
+    Min {
+        n: usize,
+        #[serde(default)]
+        msg: Option<String>,
+    },
+    Max {
+        n: usize,
+        #[serde(default)]
+        msg: Option<String>,
+    },
+    Length {
+        n: usize,
+        #[serde(default)]
+        msg: Option<String>,
+    },
+    StartsWith {
+        prefix: String,
+        #[serde(default)]
+        msg: Option<String>,
+    },
+    EndsWith {
+        suffix: String,
+        #[serde(default)]
+        msg: Option<String>,
+    },
+    Includes {
+        needle: String,
+        #[serde(default)]
+        msg: Option<String>,
+    },
+    Email {
+        #[serde(default)]
+        msg: Option<String>,
+    },
+    Url {
+        #[serde(default)]
+        msg: Option<String>,
+    },
+    Uuid {
+        #[serde(default)]
+        msg: Option<String>,
+    },
     Regex {
         pattern: String,
         #[serde(default)]
         flags: String,
+        #[serde(default)]
+        msg: Option<String>,
     },
 }
 
@@ -67,6 +102,8 @@ pub enum SchemaIr {
         coerce: bool,
         #[serde(default)]
         steps: Vec<StringStep>,
+        #[serde(default)]
+        msg: Option<String>,
         // Legacy flat fields accepted during JSON deserialization for backwards compatibility
         #[serde(default)]
         min: Option<usize>,
@@ -106,10 +143,14 @@ pub enum SchemaIr {
         multiple_of: Option<f64>,
         #[serde(default)]
         multiple_of_mode: MultipleOfMode,
+        #[serde(default)]
+        msg: Option<String>,
     },
     Boolean {
         #[serde(default)]
         coerce: bool,
+        #[serde(default)]
+        msg: Option<String>,
     },
     Date {
         #[serde(default)]
@@ -124,9 +165,13 @@ pub enum SchemaIr {
     Never,
     Enum {
         values: Vec<String>,
+        #[serde(default)]
+        msg: Option<String>,
     },
     Literal {
         value: serde_json::Value,
+        #[serde(default)]
+        msg: Option<String>,
     },
     Default {
         inner: Box<SchemaIr>,
@@ -207,6 +252,8 @@ pub enum SchemaIr {
     CustomCheck {
         inner: Box<SchemaIr>,
         predicate_js: String,
+        #[serde(default)]
+        msg: Option<String>,
     },
     CustomTransform {
         inner: Box<SchemaIr>,
@@ -235,6 +282,7 @@ impl SchemaIr {
         Self::String {
             coerce: false,
             steps: Vec::new(),
+            msg: None,
             min: None,
             max: None,
             email: false,
@@ -258,6 +306,7 @@ impl SchemaIr {
             max_exclusive: false,
             multiple_of: None,
             multiple_of_mode: MultipleOfMode::ZodV4,
+            msg: None,
         }
     }
 
@@ -265,7 +314,7 @@ impl SchemaIr {
     /// Returns `false` if any embedded function captures free variables or uses forbidden constructs.
     pub fn verify_closed_fns(&mut self) -> bool {
         match self {
-            SchemaIr::CustomCheck { inner, predicate_js } => {
+            SchemaIr::CustomCheck { inner, predicate_js, .. } => {
                 if !inner.verify_closed_fns() {
                     return false;
                 }

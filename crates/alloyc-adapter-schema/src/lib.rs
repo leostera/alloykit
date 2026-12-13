@@ -557,26 +557,29 @@ function __ak_apply_valibot_trailing(base, actions, seen, ctx) {
       }
     }
     if (act.kind === "validation" || !act.kind) {
+      const actMsg = act.message === undefined ? null : (typeof act.message === "string" ? act.message : undefined);
+      if (actMsg === undefined) { if (ctx && !ctx.reason) ctx.reason = "dynamic_message"; return null; }
       if (act.type === "check" && typeof act.requirement === "function") {
-        cur = { kind: "custom_check", inner: cur, predicate_js: Function.prototype.toString.call(act.requirement) };
+        cur = { kind: "custom_check", inner: cur, predicate_js: Function.prototype.toString.call(act.requirement), msg: actMsg };
         continue;
       }
       if (cur.kind === "string") {
-        if (act.type === "min_length" && typeof act.requirement === "number") { cur.steps.push({ op: "min", n: act.requirement }); continue; }
-        if (act.type === "max_length" && typeof act.requirement === "number") { cur.steps.push({ op: "max", n: act.requirement }); continue; }
-        if (act.type === "length" && typeof act.requirement === "number") { cur.steps.push({ op: "length", n: act.requirement }); continue; }
-        if (act.type === "non_empty") { cur.steps.push({ op: "min", n: 1 }); continue; }
-        if (act.type === "starts_with" && typeof act.requirement === "string") { cur.steps.push({ op: "starts_with", prefix: act.requirement }); continue; }
-        if (act.type === "ends_with" && typeof act.requirement === "string") { cur.steps.push({ op: "ends_with", suffix: act.requirement }); continue; }
-        if (act.type === "includes" && typeof act.requirement === "string") { cur.steps.push({ op: "includes", needle: act.requirement }); continue; }
-        if (act.type === "email") { cur.steps.push({ op: "email" }); continue; }
-        if (act.type === "url") { cur.steps.push({ op: "url" }); continue; }
-        if (act.type === "uuid") { cur.steps.push({ op: "uuid" }); continue; }
+        if (act.type === "min_length" && typeof act.requirement === "number") { cur.steps.push({ op: "min", n: act.requirement, msg: actMsg }); continue; }
+        if (act.type === "max_length" && typeof act.requirement === "number") { cur.steps.push({ op: "max", n: act.requirement, msg: actMsg }); continue; }
+        if (act.type === "length" && typeof act.requirement === "number") { cur.steps.push({ op: "length", n: act.requirement, msg: actMsg }); continue; }
+        if (act.type === "non_empty") { cur.steps.push({ op: "min", n: 1, msg: actMsg }); continue; }
+        if (act.type === "starts_with" && typeof act.requirement === "string") { cur.steps.push({ op: "starts_with", prefix: act.requirement, msg: actMsg }); continue; }
+        if (act.type === "ends_with" && typeof act.requirement === "string") { cur.steps.push({ op: "ends_with", suffix: act.requirement, msg: actMsg }); continue; }
+        if (act.type === "includes" && typeof act.requirement === "string") { cur.steps.push({ op: "includes", needle: act.requirement, msg: actMsg }); continue; }
+        if (act.type === "email") { cur.steps.push({ op: "email", msg: actMsg }); continue; }
+        if (act.type === "url") { cur.steps.push({ op: "url", msg: actMsg }); continue; }
+        if (act.type === "uuid") { cur.steps.push({ op: "uuid", msg: actMsg }); continue; }
         if (act.requirement instanceof RegExp) {
-          cur.steps.push({ op: "regex", pattern: act.requirement.source, flags: act.requirement.flags || "" });
+          cur.steps.push({ op: "regex", pattern: act.requirement.source, flags: act.requirement.flags || "", msg: actMsg });
           continue;
         }
       }
+      if (actMsg !== null) { if (ctx && !ctx.reason) ctx.reason = "custom_message"; return null; }
       const numTarget = cur.kind === "number" ? cur : (cur.kind === "pipe" && cur.output && cur.output.kind === "number" ? cur.output : null);
       if (act.type === "integer" || act.type === "finite" || act.type === "min_value" || act.type === "max_value" || act.type === "gt_value" || act.type === "lt_value" || act.type === "multiple_of") {
         const nt = numTarget || { kind: "number", coerce: false, int: false, finite: false, min: null, min_exclusive: false, max: null, max_exclusive: false, multiple_of: null, multiple_of_mode: "exact_mod" };
@@ -676,9 +679,21 @@ function __ak_inspect_valibot(s, seen, ctx, skipFallback) {
       if (!body) { setReason("lazy"); return null; }
       return entry.used ? { kind: "rec", id, body } : body;
     }
-    case "string": return { kind: "string", coerce: false, steps: [] };
-    case "number": return { kind: "number", coerce: false, int: false, finite: false, min: null, min_exclusive: false, max: null, max_exclusive: false, multiple_of: null, multiple_of_mode: "exact_mod" };
-    case "boolean": return { kind: "boolean", coerce: false };
+    case "string": {
+      const m = s.message === undefined ? null : (typeof s.message === "string" ? s.message : undefined);
+      if (m === undefined) { setReason("dynamic_message"); return null; }
+      return { kind: "string", coerce: false, steps: [], msg: m };
+    }
+    case "number": {
+      const m = s.message === undefined ? null : (typeof s.message === "string" ? s.message : undefined);
+      if (m === undefined) { setReason("dynamic_message"); return null; }
+      return { kind: "number", coerce: false, int: false, finite: false, min: null, min_exclusive: false, max: null, max_exclusive: false, multiple_of: null, multiple_of_mode: "exact_mod", msg: m };
+    }
+    case "boolean": {
+      const m = s.message === undefined ? null : (typeof s.message === "string" ? s.message : undefined);
+      if (m === undefined) { setReason("dynamic_message"); return null; }
+      return { kind: "boolean", coerce: false, msg: m };
+    }
     case "date": return { kind: "date", coerce: false, min_ms: null, max_ms: null };
     case "null": return { kind: "null" };
     case "undefined": return { kind: "undefined" };
@@ -687,20 +702,28 @@ function __ak_inspect_valibot(s, seen, ctx, skipFallback) {
     case "unknown": return { kind: "any" };
     case "custom": {
       if (typeof s.check !== "function") { setReason("custom"); return null; }
-      return { kind: "custom_check", inner: { kind: "any" }, predicate_js: Function.prototype.toString.call(s.check) };
+      const m = s.message === undefined ? null : (typeof s.message === "string" ? s.message : undefined);
+      if (m === undefined) { setReason("dynamic_message"); return null; }
+      return { kind: "custom_check", inner: { kind: "any" }, predicate_js: Function.prototype.toString.call(s.check), msg: m };
     }
-    case "literal":
+    case "literal": {
+      const m = s.message === undefined ? null : (typeof s.message === "string" ? s.message : undefined);
+      if (m === undefined) { setReason("dynamic_message"); return null; }
       if (typeof s.literal === "string" || typeof s.literal === "number" || typeof s.literal === "boolean" || s.literal === null) {
-        return { kind: "literal", value: s.literal };
+        return { kind: "literal", value: s.literal, msg: m };
       }
       setReason("literal");
       return null;
-    case "picklist":
+    }
+    case "picklist": {
+      const m = s.message === undefined ? null : (typeof s.message === "string" ? s.message : undefined);
+      if (m === undefined) { setReason("dynamic_message"); return null; }
       if (Array.isArray(s.options) && s.options.every(v => typeof v === "string")) {
-        return { kind: "enum", values: s.options };
+        return { kind: "enum", values: s.options, msg: m };
       }
       setReason("picklist");
       return null;
+    }
     case "optional":
     case "exact_optional": {
       const inner = __ak_inspect_valibot(s.wrapped, seen, ctx, false);
@@ -4970,7 +4993,7 @@ export function run(x) { return v.parse(S, x); }
     fn recursive_lazy_compiles_with_real_error_stack_and_unsupported_lazy_never_strips_zod() {
         let mut name_str = SchemaIr::plain_string();
         if let SchemaIr::String { ref mut steps, .. } = name_str {
-            steps.push(crate::ir::StringStep::Min { n: 1 });
+            steps.push(crate::ir::StringStep::Min { n: 1, msg: None });
         }
         let rec_ir = SchemaIr::Rec {
             id: 0,
@@ -5097,6 +5120,7 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
                             key: "kind".to_string(),
                             schema: SchemaIr::Literal {
                                 value: serde_json::json!("click"),
+                                msg: None,
                             },
                         },
                         crate::ir::ObjectFieldIr {
@@ -5115,6 +5139,7 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
                             key: "kind".to_string(),
                             schema: SchemaIr::Literal {
                                 value: serde_json::json!("text"),
+                                msg: None,
                             },
                         },
                         crate::ir::ObjectFieldIr {
@@ -5292,7 +5317,7 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
         if let SchemaIr::String { ref mut steps, .. } = label_str {
             steps.push(crate::ir::StringStep::Trim);
             steps.push(crate::ir::StringStep::ToLower);
-            steps.push(crate::ir::StringStep::Min { n: 1 });
+            steps.push(crate::ir::StringStep::Min { n: 1, msg: None });
         }
         let ir = SchemaIr::Object {
             fields: vec![
@@ -5310,6 +5335,7 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
                             max_exclusive: false,
                             multiple_of: None,
                             multiple_of_mode: crate::ir::MultipleOfMode::ZodV4,
+                            msg: None,
                         }),
                     },
                 },
@@ -5318,7 +5344,7 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
                     schema: SchemaIr::Default {
                         inner: Box::new(SchemaIr::YupCoerce {
                             target: "boolean".to_string(),
-                            inner: Box::new(SchemaIr::Boolean { coerce: false }),
+                            inner: Box::new(SchemaIr::Boolean { coerce: false, msg: None }),
                         }),
                         default_value: serde_json::json!(false),
                     },
@@ -5534,6 +5560,7 @@ export const mw2 = validator2("query", object({ q: string() }));
             multiple_of: None,
             multiple_of_mode: crate::ir::MultipleOfMode::ZodV4,
             coerce: false,
+            msg: None,
         };
         let zod_js = emit_zod_parser(&int_ir, "__ak_z");
         let ark_js = emit_arktype_parser(&int_ir, "__ak_a");
@@ -5608,7 +5635,7 @@ export function parse(v) {
             value: Box::new(SchemaIr::Object {
                 fields: vec![ObjectFieldIr {
                     key: "admin".to_string(),
-                    schema: SchemaIr::Boolean { coerce: false },
+                    schema: SchemaIr::Boolean { coerce: false, msg: None },
                 }],
                 strict: false,
                 mode: ObjectMode::Strip,
@@ -5624,6 +5651,7 @@ export function parse(v) {
         let enum_rec_exhaustive = SchemaIr::Record {
             key: Some(Box::new(SchemaIr::Enum {
                 values: vec!["a".to_string(), "b".to_string()],
+                msg: None,
             })),
             value: Box::new(SchemaIr::plain_number()),
             exhaustive: true,
@@ -5631,6 +5659,7 @@ export function parse(v) {
         let enum_rec_partial = SchemaIr::Record {
             key: Some(Box::new(SchemaIr::Enum {
                 values: vec!["a".to_string(), "b".to_string()],
+                msg: None,
             })),
             value: Box::new(SchemaIr::plain_number()),
             exhaustive: false,
@@ -5650,6 +5679,7 @@ export function parse(v) {
             max_exclusive: false,
             multiple_of: Some(0.1),
             multiple_of_mode: MultipleOfMode::ExactMod,
+            msg: None,
         };
         let zod_mult_ir = SchemaIr::Number {
             coerce: false,
@@ -5661,6 +5691,7 @@ export function parse(v) {
             max_exclusive: false,
             multiple_of: Some(0.1),
             multiple_of_mode: MultipleOfMode::ZodV4,
+            msg: None,
         };
         let val_mult_js = emit_valibot_parser(&val_mult_ir, "__ak_r17v");
         let zod_mult_js = emit_zod_parser(&zod_mult_ir, "__ak_r17z");
@@ -6127,5 +6158,77 @@ export function run(x) { return SafeOnly.parse(x); }
             !res.erased_packages.contains("zod"),
             "zod must NOT be erased when runtime compile() schemas survive"
         );
+    }
+
+    #[test]
+    fn valibot_custom_messages_and_multi_field_object_issues() {
+        // Repro from 7315db7c (Bug 3): Valibot `safeParse` must preserve custom error messages
+        // (e.g. `minLength(1, "custom min msg")`) AND collect all failing object field issues
+        // instead of short-circuiting on the first field.
+        let src = r#"
+function _std(o) { return { ...o, "~standard": { version: 1, vendor: "valibot", validate(v) { return o["~run"]({ value: v }); } } }; }
+function string(m) { return _std({ kind: "schema", type: "string", async: false, message: m, "~run"(d) { return d; } }); }
+function minLength(n, m) { return { kind: "validation", type: "min_length", async: false, requirement: n, message: m, "~run"(d) { return d; } }; }
+function picklist(opts, m) { return _std({ kind: "schema", type: "picklist", async: false, options: opts, message: m, "~run"(d) { return d; } }); }
+function optional(w) { return _std({ kind: "schema", type: "optional", async: false, wrapped: w, "~run"(d) { return d; } }); }
+function object(entries) { return _std({ kind: "schema", type: "object", async: false, entries, "~run"(d) { return d; } }); }
+function pipe(s, ...acts) { return _std({ ...s, pipe: [s, ...acts] }); }
+function safeParse(schema, input) {
+  const dataset = schema["~run"]({ value: input }, {});
+  return { typed: dataset.typed, success: !dataset.issues, output: dataset.value, issues: dataset.issues };
+}
+
+const S = object({
+  a: pipe(string(), minLength(1, "custom min msg")),
+  b: optional(picklist(["x", "y"], "custom picklist msg")),
+});
+export function test1(v) { return safeParse(S, v); }
+"#;
+        let res = run_adapter(src);
+        assert!(res.compiled_sites >= 1, "expected Valibot schema S to compile");
+        let transformed = alloyc_mir::apply_text_edits(src, &res.edits);
+        assert!(
+            transformed.contains("custom min msg") && transformed.contains("custom picklist msg"),
+            "compiled Valibot validator must preserve custom messages:\n{transformed}"
+        );
+
+        let rt = rquickjs::Runtime::new().unwrap();
+        let qctx = rquickjs::Context::full(&rt).unwrap();
+        let out_json: String = qctx.with(|ctx| {
+            let runnable = transformed.replace("export function test1", "function test1");
+            ctx.eval::<String, _>(format!(
+                r#"(() => {{
+                    {runnable}
+                    const ok = test1({{ a: "hi", b: "x" }});
+                    const r1 = test1({{ a: "" }});
+                    const r2 = test1({{ a: "", b: "z" }});
+                    return JSON.stringify({{
+                      okSuccess: ok.success,
+                      okOut: ok.output,
+                      r1Success: r1.success,
+                      r1Len: r1.issues.length,
+                      r1Msg: r1.issues[0].message,
+                      r1Path: r1.issues[0].path.map(p => p.key),
+                      r2Len: r2.issues.length,
+                      r2Msgs: r2.issues.map(i => i.message),
+                      r2Paths: r2.issues.map(i => i.path.map(p => p.key)),
+                    }});
+                }})()"#
+            ))
+            .expect("compiled Valibot JS should evaluate cleanly")
+        });
+        let v: serde_json::Value = serde_json::from_str(&out_json).unwrap();
+        assert_eq!(v["okSuccess"], true);
+        assert_eq!(v["okOut"], serde_json::json!({"a": "hi", "b": "x"}));
+        assert_eq!(v["r1Success"], false);
+        assert_eq!(v["r1Len"], 1);
+        assert_eq!(v["r1Msg"], "custom min msg");
+        assert_eq!(v["r1Path"], serde_json::json!(["a"]));
+        assert_eq!(v["r2Len"], 2);
+        assert_eq!(
+            v["r2Msgs"],
+            serde_json::json!(["custom min msg", "custom picklist msg"])
+        );
+        assert_eq!(v["r2Paths"], serde_json::json!([["a"], ["b"]]));
     }
 }

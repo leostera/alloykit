@@ -307,11 +307,11 @@ fn emit_inline_runtime(
         // Hono v5 fast-path c.text(s) returning bare new Response(s), ordered Set-Cookie, custom notFound.
         parts.push(format!(
             "class {c}_Req{{\
-constructor(r,p,path){{this.raw=r;this._p=p||{{}};this.path=path;this._v=null;this._bcJ=undefined;this._bcT=undefined;this._bcA=undefined;this._bcB=undefined;this._bcF=undefined;this.routeIndex=0;this._mr=[]}}\
+constructor(r,p,path){{this.raw=r;this._p=p||{{}};this.path=path;this._v=null;this._bcJ=undefined;this._bcT=undefined;this._bcA=undefined;this._bcB=undefined;this._bcF=undefined;this.routeIndex=0;this._lri=0;this._mr=[]}}\
 get url(){{return this.raw.url}}\
 get method(){{return this.raw.method}}\
 get matchedRoutes(){{return this._mr}}\
-get routePath(){{return this._mr[this.routeIndex]?.path??\"\"}}\
+get routePath(){{return this._mr[this._lri]?.path??\"\"}}\
 param(k){{return k===undefined?this._p:this._p[k]}}\
 query(k){{const u=this.raw.url,q=u.indexOf(\"?\");if(q===-1)return k===undefined?{{}}:undefined;const sp=new URLSearchParams(u.slice(q+1));return k===undefined?Object.fromEntries(sp.entries()):(sp.has(k)?sp.get(k):undefined)}}\
 queries(k){{const u=this.raw.url,q=u.indexOf(\"?\");if(q===-1)return k===undefined?{{}}:undefined;const sp=new URLSearchParams(u.slice(q+1));if(k!==undefined){{const a=sp.getAll(k);return a.length?a:undefined}}const o={{}};for(const[x,y]of sp.entries())(o[x]||(o[x]=[])).push(y);return o}}\
@@ -368,14 +368,15 @@ const idx=k*2;\
 if(idx>=hs.length){{reachedEnd=true;return c.finalized?{c}_RV:runNf()}}\
 const h=hs[idx],ep=hs[idx+1];\
 const prevIdx=c.req.routeIndex,prevP=c.req._p;\
-c.req.routeIndex=k;c.req._p=ep;\
+c.req.routeIndex=k;c.req._lri=k;c.req._p=ep;\
+function onErr(e){{const er=handleErr(e);if(er!=={c}_RV)return er.finally(()=>{{c.req.routeIndex=prevIdx;c.req._p=prevP}});c.req.routeIndex=prevIdx;c.req._p=prevP;return er}}\
 try{{\
 const r=h(c,()=>step(k+1));\
-if(r&&typeof r.then===\"function\")return r.then(v=>{{c.req.routeIndex=prevIdx;c.req._p=prevP;if(v instanceof Response&&!c.finalized){{c.res=v}}}},e=>{{c.req.routeIndex=prevIdx;c.req._p=prevP;return handleErr(e)}});\
+if(r&&typeof r.then===\"function\")return r.then(v=>{{c.req.routeIndex=prevIdx;c.req._p=prevP;if(v instanceof Response&&!c.finalized){{c.res=v}}}},onErr);\
 c.req.routeIndex=prevIdx;c.req._p=prevP;\
 if(r instanceof Response&&!c.finalized){{c.res=r}}\
 return {c}_RV;\
-}}catch(e){{c.req.routeIndex=prevIdx;c.req._p=prevP;return handleErr(e)}}\
+}}catch(e){{return onErr(e)}}\
 }}\
 function fin(){{if(!c.finalized){{const nr=(!reachedEnd&&hs.length>2)?handleErr(new Error(\"Context is not finalized. Did you forget to return a Response object or `await next()`?\")):runNf();if(nr!=={c}_RV)return nr.then(()=>c.res)}}return c.res}}\
 const p=step(0);\
