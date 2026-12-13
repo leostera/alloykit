@@ -2,22 +2,22 @@
 
 Keep the library. Delete the runtime.
 
-AlloyKit is a bundle-time optimizing compiler for TypeScript. You keep writing normal TypeScript and standard libraries — Hono, Zod, Valibot, ArkType, Yup, Drizzle, XState, tRPC, and Effect — and AlloyKit compiles the static parts into plain, monomorphic JavaScript during your production build.
+AlloyKit is a native Rust post-bundle optimizing compiler (`alloyc`, 23 Cargo crates built on `oxc`) for TypeScript and its ecosystem. You keep writing normal TypeScript and standard libraries — Hono, Zod, Valibot, ArkType, Yup, Effect, Drizzle, XState, tRPC, React, Vue, Svelte, Solid, Angular, and Next.js — and `alloyc` compiles the static parts into plain, monomorphic JavaScript in a single whole-program pass at the end of your production build.
 
-Nothing changes in your application code. Plain TypeScript is optimized by default, specialized adapters compose in a single pass, and anything dynamic falls back to the native library automatically. Output uses zero `eval` or `new Function`, so it runs under strict Cloudflare Workers CSP.
+Nothing changes in your application code. Plain TypeScript is optimized by default with 4-engine TTI calibration (`workerd`, `v8`, `jsc`, `bun`), 12 isolated framework adapters compose in one pass, and anything dynamic falls back cleanly to the native library with structured diagnostics. All output emits zero `eval` or `new Function`, so it runs under strict Cloudflare Workers CSP.
 
-Try it live in the browser at [alloykit.leostera.dev](https://alloykit.leostera.dev).
+Try it live at [alloykit.leostera.dev](https://alloykit.leostera.dev).
 
 ## Setup
 
-Install the plugin for your bundler:
+Install the plugin for your bundler (or use `@alloykit/alloyc` directly):
 
 ```bash
 npm install -D @alloykit/vite
-# or: @alloykit/esbuild, @alloykit/bun
+# or: @alloykit/esbuild, @alloykit/bun, @alloykit/rolldown, @alloykit/wrangler, @alloykit/alloyc
 ```
 
-Add it to your config. AlloyKit runs on production builds by default, so dev and tests keep full native diagnostics.
+Add one line to your config. AlloyKit runs on production builds by default, so dev and tests keep full native diagnostics:
 
 ```ts
 // vite.config.ts
@@ -29,52 +29,83 @@ export default defineConfig({
 });
 ```
 
-Every built-in adapter is enabled by default and can be toggled individually (`{ effect, schema, drizzle, xstate, trpc, hono, ts }`), or extended via `adapters: [myAdapter]`.
+Or invoke the standalone native CLI directly on any bundled JS file or multi-chunk `dist/` directory:
+
+```bash
+npx alloyc dist/worker.js -o dist/worker.opt.js --target cloudflare-workerd-v8 --optimize balanced --explain
+npx alloyc dist/ --target cloudflare-workerd-v8 --diagnostics pretty
+```
+
+Options include `--target` (`cloudflare-workerd-v8`, `nodejs-node-v8`, `oven-bun-jsc`, `apple-safari-jsc`, `google-chromium-v8`, etc.) and `--optimize` (`size` | `balanced` | `speed`).
+
+## Packages
+
+AlloyKit publishes 7 npm packages backed by a single multi-arch native Rust binary + in-process N-API addon:
+
+| Package | Role |
+|---|---|
+| `@alloykit/alloyc` | Standalone native Rust CLI (`alloyc`) and in-process N-API addon (`compileBundleSync`) |
+| `@alloykit/vite` | Drop-in Vite plugin (`@cloudflare/vite-plugin` compatible) with chained Source Map V3 |
+| `@alloykit/esbuild` | Drop-in esbuild post-bundle plugin with chained Source Map V3 |
+| `@alloykit/bun` | Drop-in `Bun.build` plugin powered by in-process N-API `alloyc` |
+| `@alloykit/rolldown` | Drop-in Rolldown plugin with cross-chunk ESM provenance |
+| `@alloykit/wrangler` | Cloudflare Wrangler custom-build wrapper targeting `cloudflare-workerd-v8` |
+| `@alloykit/comptime` | Zero-dependency Zig-style `comptime(() => expr)` compile-time evaluation marker |
 
 ## What it optimizes
 
-Adapters run in one staged pipeline and fuse cleanly across libraries:
+All 12 framework adapters are strictly isolated inside `crates/alloyc-adapter-*` and feed a 14-stage, 100% framework-agnostic optimizer (`alloyc-opt`):
 
-- Plain TypeScript (`@alloykit/ts`, on by default) — `comptime(() => expr)`, array and `Object.entries` pipeline deforestation, local and cross-file immutable `const` folding, TS `enum` erasure, dead-branch elimination, membership unrolling/hoisting, static Web APIs (`JSON`, `URL`, `TextEncoder`, `RegExp`), and budgeted pure function inlining.
-- Hono v4/v5 (`@alloykit/hono`) — method-partitioned first-match routing, O(1) static `switch` dispatch, `Context` scalarization, and middleware onion compilation.
-- Schemas (`@alloykit/schema`) — zero-`eval` AOT validators for Zod v3/v4, Valibot v1, ArkType v2/v3, and Yup v1, including recursive `lazy` schemas, polymorphic validation helpers, and file-wide sub-validator deduplication.
-- Drizzle ORM (`@alloykit/drizzle`) — static SQLite, Cloudflare D1, `bun:sqlite`, and Postgres queries lowered to constant parameterized SQL, cached statements, and monomorphic row hydration.
-- XState v5 (`@alloykit/xstate`) — flat and hierarchical statecharts compiled to flat integer `switch` FSMs with SCXML LCA exit/entry order and FIFO re-entrant queuing.
-- tRPC v11 (`@alloykit/trpc`) — static, nested, and merged routers flattened into O(1) `switch` dispatch for `fetchRequestHandler` and `createCallerFactory`, including `?batch=1` and middleware chains.
-- Effect v4 (`@alloykit/effect`) — two-tier lowering for fiber-free `Effect.gen`/`fn`/`pipe`, diamond-memoized `Layer` DAGs, `ManagedRuntime`, lexical `Effect.scoped`, and fused Effect Schema v4, with automatic fallback for fibers and streams.
+- **Plain TypeScript & 9-compiler generic passes (always on)** — `comptime(() => expr)` fuel evaluation, sparse-safe array/`.flatMap()`/`.join()`/`Object.entries` deforestation, bounded E-graph + `Eclear` pruning, Region-SSA SCCP & `bs_match` string lowering, LLVM EarlyCSE, SROA scalarization, OCaml 5 TRMC, Perceus/Grain `ArrayBuffer` reclamation + pre-await NLL drops, MoonBit contification, PureScript uncurrying, Gleam/V8 `MapIntSwitch` vs. JSC native `switch`, Elixir `Protocol.Consolidate` devirtualization, Zig partial specialization, parameterized `fn_merge` outlining, LICM hoisting, and `oxc_minifier` + ECMA-426 Source Map V3 chaining.
+- **Hono v4/v5** — method-partitioned O(1) static dispatch, coalesced middleware chains, hoisted static `__ak_hs` arrays, `Context` scalarization, `hono/factory` & `hono-openapi` metadata elision, and exact `routePath` / `onError` / `notFound` parity.
+- **Schemas (Zod v3/v4, Valibot v1.6+, ArkType v2/v3, Yup v1, Standard Schema v1)** — zero-`eval` AOT validators with pure-Rust `StaticZodEnv` & `StaticValibotEnv` extraction (including Zod v4.5+ `compile(schema, opts)` wrapper detection + transitive escape pruning, minified Valibot structural fingerprinting, custom messages & multi-field issue collection, `Infinity`/`-Infinity` literals, and bounded QuickJS fallback).
+- **Effect v3/v4** — capability-guided two-tier lowering for fiber-free `Effect.gen`/`fn`/`pipe`, diamond-memoized `Layer` DAGs, `ManagedRuntime`, lexical `Effect.scoped`, and fused Effect Schema v4.
+- **Drizzle ORM** — static SQLite, Cloudflare D1, `bun:sqlite`, and Postgres queries lowered to constant parameterized SQL, cached statements, and monomorphic row hydration.
+- **XState v5** — flat and hierarchical statecharts compiled to flat integer `switch` FSMs with SCXML LCA exit/entry order and FIFO re-entrant queuing.
+- **tRPC v11** — static, nested, and merged routers flattened into O(1) `switch` dispatch for `fetchRequestHandler` and `createCallerFactory`, including `?batch=1` and middleware chains.
+- **Frontend & SSR (React 18/19, Vue 3, Svelte 5, SolidJS, Angular, Next.js)** — cross-chunk ESM provenance, static VNode & props hoisting, monomorphic JSX lowering, zero-VDOM SSR string-concatenation fusion (`renderToString` / `renderToStaticMarkup`), and template deduplication.
 
-## Benchmarks on `workerd` (V8)
+## Benchmarks
 
-Measured directly on Cloudflare `workerd` across bundle size, latency, cold isolate RSS, and startup time:
+All numbers below are loaded from committed reproducible JSONs in [`bench/results/`](bench/results/) with 100% functional parity verified prior to timing and zero `eval` / `new Function`.
 
-| Target | Bundle (gzip) | Hot-path speedup | Isolate RSS | Cold boot |
+### Cloudflare `workerd` (V8) framework & runtime suites
+
+| Target | Bundle (gzip) | Hot-path speedup | Isolate OS RSS | Cold boot |
 |---|---:|---:|---:|---:|
-| Plain TypeScript (`@alloykit/ts`) | zero runtime | up to 125.9× | — | — |
-| Hono + Effect v4 + Schema | 61.8× smaller (2.10 KB) | up to 225.3× | 652.9× smaller | 9.0× faster |
-| Effect v4 Worker | 78.0× smaller (1.57 KB) | up to 225.3× | 359.1× smaller | 31.1× faster |
-| Zod v4 / Valibot / ArkType / Yup | 46%–98.7% smaller | 10.2×–75.7× | 42×–804× smaller | up to 16.8× |
-| Drizzle ORM (SQLite / D1) | 23.0× smaller (0.82 KB) | 21.4×–322.6× | 197.4× smaller | 3.5× faster |
-| XState v5 statecharts | 8.0× smaller (1.94 KB) | 74.1×–373.4× | 42.8× smaller | 2.8× faster |
-| tRPC v11 router | 4.6× smaller (3.48 KB) | 4.3×–10.7× | 8.9× smaller | 18.2× faster |
+| Hono v5 + Zod v4 E2E (`target-workerd.json`) | 93.7% smaller (1.99 KB) | 1.19×–1.38× HTTP | 62.2% smaller V8 heap | — |
+| Hono v5 + Effect v4 + Schema | 59.0× smaller (2.20 KB) | 1.2×–1.5× HTTP | 465.1× smaller (14 KB) | 7.0× faster |
+| Effect v4 Worker | 55.1× smaller (2.27 KB) | 40.2×–204.3× | 87.0× smaller (66 KB) | 82.3× faster |
+| Zod v4 / Valibot v1 / ArkType / Yup | 46.3%–98.7% smaller | 10.2×–75.7× | 42×–804× smaller | up to 16.8× |
+| React 19 SSR (`renderToString` / `Markup`) | 96.5% smaller (2.41 KB) | 5.6×–101× | 67.5× smaller (42 KB) | 40.5× faster |
+| Drizzle ORM (SQLite / D1) | 23.0× smaller (0.82 KB) | 21.4×–322.6× | 197.4× smaller (5 KB) | 3.5× faster |
+| XState v5 statecharts | 8.0× smaller (2.07 KB) | 74.1×–373.4× | 42.8× smaller (19 KB) | 4.0× faster |
+| tRPC v11 router | 4.6× smaller (3.48 KB) | 1.6×–10.7× | 8.9× smaller (65 KB) | 18.2× faster |
 
-Validated on real production Cloudflare Workers with zero regressions:
+### Multi-engine generic optimizer (zero framework adapters)
 
-- Cloudflare Workflows (22 Vite 8 Workers, 2,850+ Norns/`workerd` tests): 2,749 `@alloykit/ts` optimizations, 7 Hono apps compiled AOT (up to 9.5% smaller).
-- KeystoneDB Worker (Hono + Valibot + Durable Objects, 12/12 `workerd` tests): 2.26× faster `POST /put`, 15.5% smaller gzip, 427 ms Vite build.
-- `mcpfs-server` (1.8 MB Worker, 163/163 Vitest tests): 2.85×–9.31× faster Zod v4 parsers with default `alloykit()`.
+Measured across 3 engines with 4-engine TTI calibration ([`bench/results/generic-multi-runtime.json`](bench/results/generic-multi-runtime.json) and [`bench/results/ts-workerd.json`](bench/results/ts-workerd.json)):
 
-## Safety
+| Engine | Target triple | Peak speedup | Highlights |
+|---|---|---:|---|
+| Cloudflare `workerd` (V8) | `cloudflare-workerd-v8` | **25.8×** (generic) / **38.9×** (plain TS) | `.flatMap()` fusion (25.8×), `new Array(n)` prealloc (9.2×), `Object.entries` `KeysIndexed` (5.5×) |
+| Node.js v26 (V8) | `nodejs-node-v8` | **24.7×** | `.flatMap()` fusion (24.7×), `Object.entries` (4.6×), `if`-chain `MapIntSwitch` (2.8×) |
+| Bun 1.4.5 (JSC) | `oven-bun-jsc` | **15.6×** | `Object.entries` `ForIn` (15.6×), `.flatMap()` fusion (10.7×), `bs_match` prefix scan (5.5×) |
 
-Every transformation is checked across three layers:
+## Safety & Verification
 
-- Mechanized Lean 4.36.0 proofs across 11 modules (3,695 LOC, 92 theorems with concrete non-vacuity witnesses and necessity counterexamples, 0 `sorry`, 0 `axiom`).
-- 54 dual-semantics Spock specs (191 models) simulating native vs. compiled execution.
-- 6,970 zero-regression checks across local differential oracles, randomized fuzzers, upstream `hono@5.0.0` (619 tests), upstream `effect@4.2.1` (1,379 tests), and unmodified open-source Effect libraries (2,754 tests).
+Every transformation is verified offline in AlloyKit's repository across four layers (user builds invoke only the prebuilt `@alloykit/alloyc` binary/N-API addon with zero Lean or SMT dependency):
+
+- **Mechanized Lean 4 proofs** — 12 modules under `formal/AlloyKit/` (**196 proved theorems/lemmas**, 0 `sorry`, 0 `axiom`).
+- **Dual-semantics Spock model checking** — 72 executable specs under `specs/` (**304 / 304 passing models** across 14 formal soundness audits).
+- **Architectural invariants** — **0 errors across 154 Semguard Datalog rules** enforcing strict crate purity, zero framework leakage outside `alloyc-adapter-*`, typed errors, and zero `eval` / `new Function`.
+- **Differential, fuzz & upstream suites** — 139 local differential oracle/equivalence/fuzzer tests (3,243 assertions), 170 release contract tests, **17,974 / 17,974** external upstream frontend oracle tests (11 suites across 5 frameworks), **619 / 619** upstream `hono@5.0.0` tests, and **4,133** upstream `effect@4.2.1` + open-source Effect library tests.
 
 ## Read more
 
-- Website & browser playground: [alloykit.leostera.dev](https://alloykit.leostera.dev)
-- Technical report (16 pp.): [`paper/alloykit-technical-report.pdf`](paper/alloykit-technical-report.pdf)
+- Website & benchmark explorer: [alloykit.leostera.dev](https://alloykit.leostera.dev)
+- Technical report: [`paper/alloykit-technical-report.pdf`](paper/alloykit-technical-report.pdf)
 - Companion papers: [`paper/`](paper/)
+- Rust crate architecture: [`crates/README.md`](crates/README.md)
 - Contributing, tests, benchmarks, and formal proofs: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - Citation metadata: [`CITATION.cff`](CITATION.cff)

@@ -225,10 +225,11 @@ export default function App() {
                   </h1>
 
                   <p className="hero-lede">
-                    A native Rust post-bundle compiler (<code>alloyc</code>, 44× faster builds) for
-                    Vite, esbuild, Bun, Rolldown, and Wrangler. Compiles TypeScript, Effect, Zod,
-                    Hono, Drizzle, XState, and tRPC into straight-line JS — up to 154× smaller
-                    bundles and 373× faster execution, with zero code changes.
+                    A native Rust post-bundle compiler (<code>alloyc</code>, 23 Cargo crates, 44×
+                    faster builds) for Vite, esbuild, Bun, Rolldown, and Wrangler. Compiles plain
+                    TypeScript plus 12 libraries (Hono, Zod, Valibot, ArkType, Yup, Effect, Drizzle,
+                    XState, tRPC, React, Vue, Svelte, Solid, Angular, Next.js) into straight-line JS
+                    — up to 154× smaller bundles and 373× faster execution, with zero code changes.
                   </p>
 
                   <div className="install-block">
@@ -325,11 +326,11 @@ export default function App() {
             <section id="how-it-works" className="band" aria-labelledby="how-title">
               <div className="container">
                 <div className="band-head">
-                  <h2 id="how-title">Composable adapters, safe fallback</h2>
+                  <h2 id="how-title">12 isolated adapters, 4-engine TTI, safe fallback</h2>
                   <p>
-                    A unified AlloyKitAdapter pipeline optimizes plain TypeScript by default, lowers
-                    standalone Hono and Effect programs, and lets you plug in custom DSL adapters —
-                    with zero eval.
+                    Native Rust <code>alloyc</code> runs 12 strictly isolated framework adapters and
+                    a 14-stage 9-compiler optimizer calibrated across workerd, V8, and JSC — with
+                    chained Source Maps V3 and zero <code>eval</code>.
                   </p>
                 </div>
 

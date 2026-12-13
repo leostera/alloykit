@@ -3,7 +3,7 @@
 Pure, 100% framework-agnostic **Alloy Intermediate Representation (AIR)** lowering specs and runtime **`TargetProfile`** metadata shared across all adapters, codegen backends, and target crates.
 
 ## Responsibilities
-- Runtime engine & platform target profiles (`TargetProfile`, `CLOUDFLARE_WORKERD_V8`, `NODEJS_NODE_V8`, `GOOGLE_CHROMIUM_V8`, `OVEN_BUN_JSC`, `APPLE_WEBKIT_JSC`, `MOZILLA_FIREFOX_SPIDERMONKEY`, `ORACLE_GRAALJS`, `GENERIC_ES_ANY`, `resolve_target_profile`).
+- Runtime engine & platform target profiles (`TargetProfile`, `CLOUDFLARE_WORKERD_V8`, `NODEJS_NODE_V8`, `GOOGLE_CHROMIUM_V8`, `OVEN_BUN_JSC`, `APPLE_WEBKIT_JSC`, `MOZILLA_FIREFOX_SPIDERMONKEY`, `ORACLE_GRAALJS`, `GENERIC_ES_ANY`, `resolve_target_profile`), 4-engine TTI calibration knobs, and `OptimizePreset` (`Size | Balanced | Speed`).
 - Framework-agnostic lowering specs:
   - `dispatch`: `StringDispatchTable`, `StringDispatchArm`
   - `json`: `JsonResponseSpec`

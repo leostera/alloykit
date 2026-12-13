@@ -262,14 +262,14 @@ describe("alloykit.leostera.dev worker", () => {
     const postHtml = await postRes.text();
     expect(postHtml).toContain("Keep the library. Delete the runtime.");
     expect(postHtml).toContain("@alloykit/comptime");
-    expect(postHtml).toContain("@alloykit/core");
     expect(postHtml).toContain("[@tail_mod_cons]");
     expect(postHtml).toContain("Source Map V3");
     expect(postHtml).toContain("Zero Lean or Spock dependency in your builds");
-    expect(postHtml).toContain("184 proved theorems");
-    expect(postHtml).toContain("271 / 271 passing");
+    expect(postHtml).toContain("196 proved theorems");
+    expect(postHtml).toContain("304 / 304 passing");
     expect(postHtml).toContain("@alloykit/alloyc");
-    expect(postHtml).toContain("17 Cargo crates");
+    expect(postHtml).toContain("23 Cargo crates");
+    expect(postHtml).toContain("17,974 / 17,974 passing");
     expect(postHtml).not.toContain("**");
 
     // Canonical 301 redirects

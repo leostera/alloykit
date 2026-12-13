@@ -8,10 +8,36 @@ import ts from "typescript";
 import * as valibotPkg from "valibot";
 import * as yupPkg from "yup";
 import * as zodPkg from "zod";
-import {
-  collectBindingNames,
-  isValueIdentifierReference,
-} from "@alloykit/core";
+function collectBindingNames(name: ts.BindingName, out: Set<string>): void {
+  if (ts.isIdentifier(name)) {
+    out.add(name.text);
+    return;
+  }
+  for (const el of name.elements) {
+    if (ts.isBindingElement(el)) {
+      collectBindingNames(el.name, out);
+    }
+  }
+}
+
+function isValueIdentifierReference(id: ts.Identifier): boolean {
+  const parent = id.parent;
+  if (!parent) return true;
+  if (ts.isPropertyAccessExpression(parent) && parent.name === id) return false;
+  if (ts.isPropertyAssignment(parent) && parent.name === id) return false;
+  if (ts.isMethodDeclaration(parent) && parent.name === id) return false;
+  if (ts.isPropertyDeclaration(parent) && parent.name === id) return false;
+  if (ts.isBindingElement(parent) && parent.propertyName === id) return false;
+  if (ts.isImportSpecifier(parent) || ts.isImportClause(parent) || ts.isNamespaceImport(parent)) {
+    return false;
+  }
+  if (ts.isTypeReferenceNode(parent) || ts.isTypeQueryNode(parent)) return false;
+  if (ts.isLabeledStatement(parent) && parent.label === id) return false;
+  if ((ts.isBreakStatement(parent) || ts.isContinueStatement(parent)) && parent.label === id) {
+    return false;
+  }
+  return true;
+}
 
 function collectFreeIdentifiers(node: ts.Node, out: Set<string>): void {
   const visit = (n: ts.Node) => {

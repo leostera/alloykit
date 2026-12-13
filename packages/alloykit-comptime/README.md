@@ -1,4 +1,4 @@
-# @alloykit/comptime
+# `@alloykit/comptime`
 
 Zig-style compile-time evaluation for TypeScript.
 
@@ -12,18 +12,18 @@ const LOOKUP = comptime(() =>
 const BUILD_BYTES = comptime(() => new TextEncoder().encode("alloykit-v1"));
 ```
 
-When bundled with `@alloykit/vite`, `@alloykit/esbuild`, or `@alloykit/bun`:
+When bundled with `@alloykit/vite`, `@alloykit/esbuild`, `@alloykit/bun`, `@alloykit/rolldown`, `@alloykit/wrangler`, or `@alloykit/alloyc`:
 
-- Evaluates the thunk once at build time and inlines the serialized value.
+- Evaluates the thunk once at bundle time via `alloyc-opt`'s bounded `fuel_eval` pass and inlines the serialized JS literal.
 - Supports primitives, plain objects, arrays, `Uint8Array`, `Map`, `Set`, `Date`, and `RegExp`.
 - Prunes the `@alloykit/comptime` import and any helper functions used only inside `comptime(...)`.
-- Zero dependencies — in `vite dev` or plain tests without the plugin, `comptime(fn)` simply calls `fn()`.
+- Zero dependencies — in dev mode or plain tests without the plugin, `comptime(fn)` simply calls `fn()`.
 
 ## Setup
 
 ```bash
-pnpm add @alloykit/comptime
-pnpm add -D @alloykit/vite # or @alloykit/esbuild / @alloykit/bun
+npm install @alloykit/comptime
+npm install -D @alloykit/vite # or @alloykit/esbuild, @alloykit/bun, @alloykit/rolldown, @alloykit/wrangler
 ```
 
 ```ts

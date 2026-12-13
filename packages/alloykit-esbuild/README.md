@@ -1,8 +1,6 @@
-# @alloykit/esbuild
+# `@alloykit/esbuild`
 
-Drop-in esbuild plugin for AlloyKit — keep the library, delete the runtime.
-
-Part of [AlloyKit](https://alloykit.leostera.dev) — keep the library, delete the runtime.
+Drop-in esbuild post-bundle plugin for AlloyKit powered by native Rust `alloyc` — keep the library, delete the runtime.
 
 ## Install
 
@@ -19,12 +17,17 @@ import { alloykitEsbuild } from "@alloykit/esbuild";
 await esbuild.build({
   entryPoints: ["src/index.ts"],
   bundle: true,
-  plugins: [alloykitEsbuild()],
+  plugins: [
+    alloykitEsbuild({
+      target: "cloudflare-workerd-v8", // optional
+      optimize: "balanced",            // "size" | "balanced" | "speed"
+    }),
+  ],
 });
 ```
 
 ## Links
 
-- Website & playground: https://alloykit.leostera.dev
+- Website: https://alloykit.leostera.dev
 - Source & docs: https://github.com/leostera/alloykit
 - License: MIT

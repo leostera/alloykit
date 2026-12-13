@@ -17,7 +17,7 @@ Post-bundle **SolidJS** (`solid-js` & `solid-js/web`) AOT adapter (`SolidAdapter
 - **Solid SSR Static Fusion & Dead-Library Erasure:**
   - Evaluates constant `escape(...)`, `ssrAttribute(...)`, `ssrElement(...)`, `ssr([...], ...)` (both full and partial adjacent-chunk fusion), and static `renderToString(() => ...)` at compile time into pre-escaped string literals.
   - Strips dead `solid-js` / `solid-js/web` ESM imports and declares dead-library erasure markers on `AdapterResult` when all Solid call sites compile cleanly with zero surviving user references.
-- **Soundness:** Strictly preserves Solid's reactive tracking boundaries (never unwraps reactive getter props `get x() { ... }`, signal calls, spreads, or reactive thunks) and emits structured `Diagnostic::fallback(...)` on every bail-out.
+- **Soundness:** Guards zero-provenance activation via tightened `has_solid_signal` / `SplitProps` checks (preventing false positives on non-Solid bundles), strictly preserves Solid's reactive tracking boundaries (never unwraps reactive getter props `get x() { ... }`, signal calls, spreads, or reactive thunks), and emits structured `Diagnostic::fallback(...)` on every bail-out.
 
 ## Boundaries (Enforced by `semguard`)
 - All SolidJS IR (`src/ir.rs`), AST analysis (`src/analyze.rs`), and JS lowering (`src/codegen.rs`) live strictly inside `crates/alloyc-adapter-solid/`.

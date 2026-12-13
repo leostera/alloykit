@@ -260,6 +260,7 @@ export default defineConfig({
     rightCode: `# Standalone native Rust CLI (@alloykit/alloyc · 44.1× faster builds)
 npx alloyc dist/worker.js \
   --target cloudflare-workerd-v8 \
+  --optimize balanced \
   --explain --diagnostics pretty
 
 // Rolldown / esbuild / Bun.build — single whole-program pass

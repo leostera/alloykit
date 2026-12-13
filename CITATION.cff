@@ -11,17 +11,24 @@ repository-code: "https://github.com/leostera/alloykit"
 url: "https://alloykit.leostera.dev"
 license: MIT
 version: "0.1.0"
-date-released: "2026-12-10"
+date-released: "2026-12-13"
 keywords:
   - compilers
+  - rust
+  - oxc
   - partial-evaluation
   - staging
+  - deforestation
+  - target-transform-info
   - algebraic-effects
   - effect-ts
   - hono
+  - zod
+  - valibot
   - drizzle
   - xstate
   - trpc
+  - react
   - schema-validation
   - typescript
   - lean4
