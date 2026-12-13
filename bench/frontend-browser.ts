@@ -799,7 +799,12 @@ async function main() {
     throw new Error(`Missing release binary ${ALLOYC_BIN}. Build with: cargo gc build --release -p alloyc-cli -p alloyc-napi`);
   }
 
-  const gitSha = runCmd(["git", "rev-parse", "--short", "HEAD"], REPO_ROOT).stdout.trim();
+  let gitSha = process.env.ALLOYKIT_GIT_SHA ?? "unknown";
+  try {
+    gitSha = runCmd(["git", "rev-parse", "--short", "HEAD"], REPO_ROOT).stdout.trim();
+  } catch {
+    // Allow running inside synced remote workspaces without `.git` (e.g. cloudbuild).
+  }
   const alloycVersion = runCmd([ALLOYC_BIN, "--version"], REPO_ROOT).stdout.trim();
   const chrome = opts.noBrowser ? null : await launchChrome();
 
