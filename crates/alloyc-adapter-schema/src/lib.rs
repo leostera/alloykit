@@ -1981,10 +1981,18 @@ impl BundleAdapter for SchemaAdapter {
         }
 
         for (stmt_idx, stmt) in ctx.program.body.iter().enumerate() {
-            if let Statement::VariableDeclaration(decl) = stmt {
+            let vd = match stmt {
+                Statement::VariableDeclaration(decl) => Some(decl.as_ref()),
+                Statement::ExportDeclaration(exp) => match &exp.declaration {
+                    oxc_ast::ast::Declaration::VariableDeclaration(decl) => Some(decl.as_ref()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(decl) = vd {
                 for d in &decl.declarations {
                     if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
-                        let span = init.span();
+                        let span = unwrap_parens(init).span();
                         decl_inits.insert(
                             id.name.as_str().to_string(),
                             (stmt_idx, span.start as usize, span.end as usize),
@@ -2618,44 +2626,84 @@ impl BundleAdapter for SchemaAdapter {
         }
 
         // 4. Fixed-point escape pruning: never replace a top-level schema binding `S` if an
-        //    uncompiled combinator (e.g. `z.object({ id: S })` on an uncompiled schema with
-        //    custom `.transform(v, ctx)`) still requires `S._zod` metadata!
+        //    uncompiled combinator (e.g. `S.extend(...)`, `z.object({ id: S })`, `S.optional()`)
+        //    still requires `S`'s full runtime schema object!
         let mut safe_root_vars: FxHashSet<String> = root_vars
             .iter()
             .filter(|v| inspected_map.contains_key(*v) && decl_inits.contains_key(*v))
             .cloned()
             .collect();
-        let mut compile_decl_vars: FxHashSet<String> = FxHashSet::default();
-        for target in &inline_targets {
-            if target.kind == CompileSiteKind::ZodCompile && inspected_map.contains_key(&target.tmp)
-            {
-                for (vn, &(_, ds, de)) in &decl_inits {
-                    if ds == target.start && de == target.end {
-                        safe_root_vars.insert(vn.clone());
-                        compile_decl_vars.insert(vn.clone());
-                    }
-                }
-            }
-        }
-        let mut compiled_inline_spans: Vec<(usize, usize)> = inline_targets
+
+        // Map every `compile(...)` call span `(start, end)` to its owning binding (if any),
+        // including top-level `const`/`export const` declarations, `__esm` top-level assignments
+        // (`S = compile(...)`), local `const local = compile(...)` bindings, and chained member
+        // calls (`compile(...).extend(...)`) so NO compiled site can ever break downstream
+        // schema combinator calls.
+        let compile_span_set: FxHashSet<(usize, usize)> = inline_targets
             .iter()
-            .filter(|t| inspected_map.contains_key(&t.tmp))
+            .filter(|t| t.kind == CompileSiteKind::ZodCompile)
             .map(|t| (t.start, t.end))
             .collect();
+        let compile_parents = if compile_span_set.is_empty() {
+            CompileSiteParents::default()
+        } else {
+            collect_compile_site_parents(ctx.program, &compile_span_set)
+        };
+
+        let mut compile_decl_vars: FxHashSet<String> = FxHashSet::default();
+        // Owner variable (if any) for each inline_target index (ZodCompile only: `@alloykit/schema`'s
+        // `compile()` already returns a compiled validator object and is safely passed to Standard Schema consumers).
+        let mut inline_target_owner: Vec<Option<String>> = vec![None; inline_targets.len()];
+        // Inline ZodCompile targets that are unsafe to replace directly (e.g. `compile(...).extend(...)`
+        // or bound to a local non-top-level variable whose references are not tracked).
+        let mut unsafe_inline_targets: FxHashSet<usize> = FxHashSet::default();
+
+        for (idx, target) in inline_targets.iter().enumerate() {
+            if target.kind != CompileSiteKind::ZodCompile
+                || !inspected_map.contains_key(&target.tmp)
+            {
+                continue;
+            }
+            let key = (target.start, target.end);
+            if compile_parents.unsafe_direct_use.contains(&key)
+                || compile_parents.local_bound.contains(&key)
+            {
+                unsafe_inline_targets.insert(idx);
+                continue;
+            }
+            let owner = decl_inits
+                .iter()
+                .find_map(|(vn, &(_, ds, de))| {
+                    (ds == target.start && de == target.end).then(|| vn.clone())
+                })
+                .or_else(|| compile_parents.top_level_assign_owner.get(&key).cloned());
+            if let Some(vn) = owner {
+                safe_root_vars.insert(vn.clone());
+                compile_decl_vars.insert(vn.clone());
+                inline_target_owner[idx] = Some(vn);
+            }
+        }
+
+        let mut static_non_compile_inline_spans: Vec<(usize, usize)> = Vec::new();
         for (i, site) in scanner.json_schema_sites.iter().enumerate() {
             if folded_json_schemas.contains_key(&format!("__ak_js_{i}")) {
-                compiled_inline_spans.push((site.call_start, site.call_end));
+                static_non_compile_inline_spans.push((site.call_start, site.call_end));
             }
         }
         for (i, site) in scanner.valibot_inline_sites.iter().enumerate() {
             if inspected_map.contains_key(&format!("__ak_vi_{i}")) {
-                compiled_inline_spans.push((site.schema_start, site.schema_end));
+                static_non_compile_inline_spans.push((site.schema_start, site.schema_end));
             }
         }
 
         let arktype_vars: FxHashSet<String> = inspected_map
             .iter()
             .filter(|(_, insp)| insp.vendor == "arktype")
+            .map(|(k, _)| k.clone())
+            .collect();
+        let yup_vars: FxHashSet<String> = inspected_map
+            .iter()
+            .filter(|(_, insp)| insp.vendor == "yup")
             .map(|(k, _)| k.clone())
             .collect();
 
@@ -2680,7 +2728,22 @@ impl BundleAdapter for SchemaAdapter {
         }
 
         loop {
-            let mut skip_spans: Vec<(usize, usize)> = compiled_inline_spans.clone();
+            // Recompute `skip_spans` on EVERY iteration so if a compiled binding `Extended`
+            // escapes and is removed from `safe_root_vars`, its `compile(Base.extend(...))`
+            // initializer is NO LONGER skipped on the next iteration — allowing `Base` to
+            // transitively escape and stay a real Zod schema!
+            let mut skip_spans: Vec<(usize, usize)> = static_non_compile_inline_spans.clone();
+            for (idx, t) in inline_targets.iter().enumerate() {
+                if !inspected_map.contains_key(&t.tmp) || unsafe_inline_targets.contains(&idx) {
+                    continue;
+                }
+                if inline_target_owner[idx]
+                    .as_ref()
+                    .is_none_or(|vn| safe_root_vars.contains(vn))
+                {
+                    skip_spans.push((t.start, t.end));
+                }
+            }
             for v in &safe_root_vars {
                 if let Some(&(_, s, e)) = decl_inits.get(v) {
                     skip_spans.push((s, e));
@@ -2690,6 +2753,7 @@ impl BundleAdapter for SchemaAdapter {
                 safe_vars: &safe_root_vars,
                 compile_decl_vars: &compile_decl_vars,
                 arktype_vars: &arktype_vars,
+                yup_vars: &yup_vars,
                 hono_wrapper_fns: &hono_wrapper_fns,
                 has_hono_validator: !hono_validator_fns.is_empty() && !has_openapi_spec_gen,
                 valibot_call_fns: &valibot_call_fns,
@@ -2704,6 +2768,8 @@ impl BundleAdapter for SchemaAdapter {
             for v in esc.escaped {
                 if let Some(insp) = inspected_map.get(&v) {
                     fallback_vendors.insert(insp.vendor.clone());
+                } else if compile_decl_vars.contains(&v) {
+                    fallback_vendors.insert("zod".to_string());
                 }
                 let span = decl_inits.get(&v).map(|&(_, s, e)| (s, e));
                 diagnostics.push(Diagnostic::fallback(
@@ -2764,15 +2830,17 @@ impl BundleAdapter for SchemaAdapter {
             let Some(insp) = inspected_map.get(&target.tmp) else {
                 continue;
             };
-            // If this z.compile(...) is the initializer of an escaped top-level var, skip replacing it!
-            if target.kind == CompileSiteKind::ZodCompile {
-                let is_escaped_decl = decl_inits.iter().any(|(vn, &(_, ds, de))| {
-                    ds == target.start && de == target.end && !safe_root_vars.contains(vn)
-                });
-                if is_escaped_decl {
-                    fallback_vendors.insert("zod".to_string());
-                    continue;
-                }
+            if unsafe_inline_targets.contains(&idx) {
+                fallback_vendors.insert(insp.vendor.clone());
+                continue;
+            }
+            // If this Zod compile(...) is the initializer/assignment of an escaped var, skip replacing it!
+            if target.kind == CompileSiteKind::ZodCompile
+                && let Some(vn) = &inline_target_owner[idx]
+                && !safe_root_vars.contains(vn)
+            {
+                fallback_vendors.insert(insp.vendor.clone());
+                continue;
             }
             let prefix = format!("__ak_zi{idx}");
             let replacement = match target.kind {
@@ -3614,10 +3682,131 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
 
 
 
+#[derive(Default)]
+struct CompileSiteParents {
+    /// `(start, end)` of `compile(...)` assigned to a top-level variable inside an `__esm` thunk
+    /// or top-level statement (`Base = compile(...)`).
+    top_level_assign_owner: FxHashMap<(usize, usize), String>,
+    /// `(start, end)` of `compile(...)` bound to a non-top-level local variable.
+    local_bound: FxHashSet<(usize, usize)>,
+    /// `(start, end)` of `compile(...)` immediately used with a non-parse member access
+    /// (e.g. `compile(...).extend(...)`).
+    unsafe_direct_use: FxHashSet<(usize, usize)>,
+}
+
+fn collect_compile_site_parents(
+    program: &Program<'_>,
+    spans: &FxHashSet<(usize, usize)>,
+) -> CompileSiteParents {
+    let mut top_level_vars: FxHashSet<String> = FxHashSet::default();
+    for stmt in &program.body {
+        let vd = match stmt {
+            Statement::VariableDeclaration(d) => Some(d.as_ref()),
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                oxc_ast::ast::Declaration::VariableDeclaration(d) => Some(d.as_ref()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(vd) = vd {
+            for d in &vd.declarations {
+                if let BindingPattern::BindingIdentifier(id) = &d.id {
+                    top_level_vars.insert(id.name.as_str().to_string());
+                }
+            }
+        }
+    }
+
+    struct ParentCollector<'a> {
+        spans: &'a FxHashSet<(usize, usize)>,
+        top_level_vars: &'a FxHashSet<String>,
+        fn_depth: usize,
+        out: CompileSiteParents,
+    }
+
+    impl<'a> Visit<'a> for ParentCollector<'_> {
+        fn visit_function(
+            &mut self,
+            func: &oxc_ast::ast::Function<'a>,
+            flags: oxc_syntax::scope::ScopeFlags,
+        ) {
+            self.fn_depth += 1;
+            walk::walk_function(self, func, flags);
+            self.fn_depth -= 1;
+        }
+
+        fn visit_arrow_function_expression(
+            &mut self,
+            arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+            self.fn_depth += 1;
+            walk::walk_arrow_function_expression(self, arrow);
+            self.fn_depth -= 1;
+        }
+
+        fn visit_variable_declarator(&mut self, decl: &oxc_ast::ast::VariableDeclarator<'a>) {
+            if self.fn_depth > 0
+                && let Some(init) = &decl.init
+            {
+                let sp = unwrap_parens(init).span();
+                let key = (sp.start as usize, sp.end as usize);
+                if self.spans.contains(&key) {
+                    self.out.local_bound.insert(key);
+                }
+            }
+            walk::walk_variable_declarator(self, decl);
+        }
+
+        fn visit_assignment_expression(&mut self, assign: &oxc_ast::ast::AssignmentExpression<'a>) {
+            let sp = unwrap_parens(&assign.right).span();
+            let key = (sp.start as usize, sp.end as usize);
+            if self.spans.contains(&key) {
+                if let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(id) = &assign.left
+                    && self.top_level_vars.contains(id.name.as_str())
+                {
+                    self.out
+                        .top_level_assign_owner
+                        .insert(key, id.name.as_str().to_string());
+                } else {
+                    self.out.local_bound.insert(key);
+                }
+            }
+            walk::walk_assignment_expression(self, assign);
+        }
+
+        fn visit_static_member_expression(
+            &mut self,
+            me: &oxc_ast::ast::StaticMemberExpression<'a>,
+        ) {
+            let sp = unwrap_parens(&me.object).span();
+            let key = (sp.start as usize, sp.end as usize);
+            if self.spans.contains(&key)
+                && !matches!(
+                    me.property.name.as_str(),
+                    "parse" | "safeParse" | "parseAsync" | "safeParseAsync" | "is"
+                )
+            {
+                self.out.unsafe_direct_use.insert(key);
+            }
+            walk::walk_static_member_expression(self, me);
+        }
+    }
+
+    let mut collector = ParentCollector {
+        spans,
+        top_level_vars: &top_level_vars,
+        fn_depth: 0,
+        out: CompileSiteParents::default(),
+    };
+    collector.visit_program(program);
+    collector.out
+}
+
 struct SchemaEscapeVisitor<'a> {
     safe_vars: &'a FxHashSet<String>,
     compile_decl_vars: &'a FxHashSet<String>,
     arktype_vars: &'a FxHashSet<String>,
+    yup_vars: &'a FxHashSet<String>,
     hono_wrapper_fns: &'a FxHashSet<String>,
     has_hono_validator: bool,
     valibot_call_fns: &'a FxHashMap<String, &'static str>,
@@ -3717,25 +3906,21 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'a> {
     fn visit_static_member_expression(&mut self, me: &oxc_ast::ast::StaticMemberExpression<'a>) {
         if let Expression::Identifier(id) = unwrap_parens(&me.object) {
             let name = id.name.as_str();
-            if self.safe_vars.contains(name)
-                && !self.scope.is_shadowed(name)
-                && matches!(
-                    me.property.name.as_str(),
-                    "parse"
-                        | "safeParse"
-                        | "parseAsync"
-                        | "safeParseAsync"
-                        | "is"
-                        | "assert"
-                        | "allows"
-                        | "validateSync"
-                        | "isValidSync"
-                        | "validate"
-                        | "isValid"
-                        | "cast"
-                )
-            {
-                return;
+            if self.safe_vars.contains(name) && !self.scope.is_shadowed(name) {
+                let prop = me.property.name.as_str();
+                let is_safe_prop = matches!(
+                    prop,
+                    "parse" | "safeParse" | "parseAsync" | "safeParseAsync" | "is"
+                ) || (self.arktype_vars.contains(name)
+                    && matches!(prop, "assert" | "allows"))
+                    || (self.yup_vars.contains(name)
+                        && matches!(
+                            prop,
+                            "validateSync" | "isValidSync" | "validate" | "isValid" | "cast"
+                        ));
+                if is_safe_prop {
+                    return;
+                }
             }
         }
         walk::walk_static_member_expression(self, me);
@@ -5858,6 +6043,89 @@ export class Worker extends WorkerEntrypoint {}
         assert!(
             !transformed.contains("compile(BaseId") && !transformed.contains("compile(ItemSchema"),
             "both compile(...) sites should be replaced by AOT parsers:\n{transformed}"
+        );
+    }
+
+    #[test]
+    fn zod_compile_escape_retains_runtime_schema_when_extended_or_chained() {
+        // Repro from 5cce211a (Round 8): a Zod v4.5.4 `compile(schema, { strict: true })` binding
+        // composed downstream with `.extend()` (directly, transitively via an escaped schema, via
+        // `export const`, or via `__esm` assignment) MUST retain its real Zod runtime schema so
+        // `Base.extend(...)` never throws `TypeError: Base.extend is not a function` at boot,
+        // while independent `SafeOnly` still compiles AOT!
+        let src = r#"
+function $constructor(tag, init) {
+  function Cls(def) { this._zod = { def }; init(this, def); }
+  return Cls;
+}
+const ZodString = $constructor("ZodString", (inst, def) => {});
+const ZodNumber = $constructor("ZodNumber", (inst, def) => {});
+const ZodObject = $constructor("ZodObject", (inst, def) => {});
+const ZodLiteral = $constructor("ZodLiteral", (inst, def) => {});
+function _string(Cls, p) { return new Cls({ type: "string", ...p }); }
+function _number(Cls, p) { return new Cls({ type: "number", ...p }); }
+function z_string(p) { return _string(ZodString, p); }
+function z_number(p) { return _number(ZodNumber, p); }
+function z_object(shape) { return new ZodObject({ type: "object", shape: shape ?? {} }); }
+function z_literal(v) { return new ZodLiteral({ type: "literal", values: [v] }); }
+function compileFn(schema) {
+  return new Function("_zod", "return (v) => v;")(schema._zod);
+}
+function compile(schema, options) {
+  try {
+    const parser = compileFn(schema);
+    const clone$1 = { ...schema, _zod: { ...schema._zod, bag: {} } };
+    const liveRun = schema._zod.run;
+    const originalRun = liveRun.__originalRun ?? liveRun;
+    const wrapped = (payload, ctx) => parser(payload, ctx);
+    wrapped.__originalRun = originalRun;
+    clone$1._zod.bag.fallbackRun = originalRun;
+    clone$1._zod.run = wrapped;
+    return clone$1;
+  } catch (err) {
+    if (options?.strict) throw err;
+    return schema;
+  }
+}
+
+// Case 1: `export const` Base -> Extended -> uncompiled Outer (.refine)
+export const ExportedBase = compile(z_object({ id: z_string(), version: z_number() }), { strict: true });
+const MidExtended = compile(ExportedBase.extend({ kind: z_literal("v1") }), { strict: true });
+export const UncompiledOuter = MidExtended.extend({ extra: z_string() }).refine((x) => Boolean(x));
+
+// Case 2: `__esm` assigned Base used by uncompiled `.extend()`
+let EsmBase;
+var init_esm = __esm(() => {
+  EsmBase = compile(z_object({ a: z_string() }), { strict: true });
+});
+init_esm();
+export const EsmChild = EsmBase.extend({ b: z_number() }).refine((x) => x.b > 0);
+
+// Case 3: Clean `compile(...)` only used with `.parse()` — MUST still compile AOT!
+export const SafeOnly = compile(z_object({ ok: z_string() }), { strict: true });
+export function run(x) { return SafeOnly.parse(x); }
+"#;
+        let res = run_adapter(src);
+        let transformed = alloyc_mir::apply_text_edits(src, &res.edits);
+        assert!(
+            transformed.contains("export const ExportedBase = compile("),
+            "ExportedBase must stay a real Zod schema because MidExtended transitively escaped:\n{transformed}"
+        );
+        assert!(
+            transformed.contains("const MidExtended = compile(ExportedBase.extend("),
+            "MidExtended must stay a real Zod schema because UncompiledOuter calls MidExtended.extend():\n{transformed}"
+        );
+        assert!(
+            transformed.contains("EsmBase = compile("),
+            "EsmBase must stay a real Zod schema because EsmChild calls EsmBase.extend():\n{transformed}"
+        );
+        assert!(
+            !transformed.contains("SafeOnly = compile(") && transformed.contains("__ak_zi"),
+            "SafeOnly has no combinator escapes and MUST still compile AOT:\n{transformed}"
+        );
+        assert!(
+            !res.erased_packages.contains("zod"),
+            "zod must NOT be erased when runtime compile() schemas survive"
         );
     }
 }
