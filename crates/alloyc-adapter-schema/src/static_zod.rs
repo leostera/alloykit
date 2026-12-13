@@ -1,4 +1,4 @@
-use crate::ir::{MultipleOfMode, ObjectFieldIr, ObjectMode, SchemaIr, StringStep};
+use crate::ir::{MultipleOfMode, ObjectFieldIr, ObjectMode, SchemaIr, SpecialLiteral, StringStep};
 use alloyc_mir::unwrap_parens;
 use oxc_ast::ast::{
     ArrowFunctionBody, BinaryOperator, BindingPattern, CallExpression, Expression,
@@ -61,6 +61,31 @@ fn eval_str_with_env(expr: &Expression<'_>, env: &StaticZodEnv) -> Option<String
         return env.const_strings.get(id.name.as_str()).cloned();
     }
     None
+}
+
+fn eval_special_literal(expr: &Expression<'_>) -> Option<SpecialLiteral> {
+    match unwrap_parens(expr) {
+        Expression::Identifier(id) if id.name.as_str() == "Infinity" => Some(SpecialLiteral::PosInf),
+        Expression::UnaryExpression(u) => match u.operator {
+            oxc_ast::ast::UnaryOperator::UnaryNegation => match eval_special_literal(&u.argument) {
+                Some(SpecialLiteral::PosInf) => Some(SpecialLiteral::NegInf),
+                Some(SpecialLiteral::NegInf) => Some(SpecialLiteral::PosInf),
+                None => None,
+            },
+            oxc_ast::ast::UnaryOperator::UnaryPlus => eval_special_literal(&u.argument),
+            _ => None,
+        },
+        Expression::StaticMemberExpression(me)
+            if matches!(unwrap_parens(&me.object), Expression::Identifier(id) if id.name.as_str() == "Number") =>
+        {
+            match me.property.name.as_str() {
+                "POSITIVE_INFINITY" => Some(SpecialLiteral::PosInf),
+                "NEGATIVE_INFINITY" => Some(SpecialLiteral::NegInf),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn eval_literal_with_env(
@@ -1039,14 +1064,27 @@ fn extract_zod_ctor(
         }
         "literal" if (1..=2).contains(&call.arguments.len()) && opt_msg_ok(1) => {
             let arg = unwrap_parens(call.arguments[0].as_expression()?);
+            let extract_one = |e: &Expression<'_>| -> Option<SchemaIr> {
+                if let Some(sp) = eval_special_literal(e) {
+                    return Some(SchemaIr::Literal {
+                        value: serde_json::Value::Null,
+                        special: Some(sp),
+                        msg: None,
+                    });
+                }
+                Some(SchemaIr::Literal {
+                    value: eval_literal_with_env(e, Some(env))?,
+                    special: None,
+                    msg: None,
+                })
+            };
             if let Expression::ArrayExpression(arr) = arg {
                 if arr.elements.is_empty() {
                     return None;
                 }
                 let mut options = Vec::with_capacity(arr.elements.len());
                 for el in &arr.elements {
-                    let v = eval_literal_with_env(el.as_expression()?, Some(env))?;
-                    options.push(SchemaIr::Literal { value: v, msg: None });
+                    options.push(extract_one(el.as_expression()?)?);
                 }
                 if options.len() == 1 {
                     return options.into_iter().next();
@@ -1056,10 +1094,7 @@ fn extract_zod_ctor(
                     discriminator: None,
                 });
             }
-            Some(SchemaIr::Literal {
-                value: eval_literal_with_env(arg, Some(env))?,
-                msg: None,
-            })
+            extract_one(arg)
         }
         "enum" if (1..=2).contains(&call.arguments.len()) => {
             if call.arguments.len() == 2

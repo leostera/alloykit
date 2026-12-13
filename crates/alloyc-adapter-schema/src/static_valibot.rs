@@ -1,6 +1,6 @@
 use crate::closed_fn::verify_closed_pure_fn;
 use alloyc_mir::unwrap_parens;
-use crate::ir::{MultipleOfMode, ObjectFieldIr, ObjectMode, SchemaIr, StringStep};
+use crate::ir::{MultipleOfMode, ObjectFieldIr, ObjectMode, SchemaIr, SpecialLiteral, StringStep};
 use oxc_ast::ast::{
     ArrowFunctionBody, BindingPattern, Expression, ObjectPropertyKind, Program, PropertyKey,
     Statement, UnaryOperator,
@@ -652,6 +652,32 @@ pub fn try_extract_valibot_expr_for_binding(
     try_extract_valibot_inner(binding_name, expr, source, env, resolved, &mut rec)
 }
 
+/// Match `Infinity`, `-Infinity`, `Number.POSITIVE_INFINITY`, or `Number.NEGATIVE_INFINITY`.
+fn eval_special_literal(expr: &Expression<'_>) -> Option<SpecialLiteral> {
+    match unwrap_parens(expr) {
+        Expression::Identifier(id) if id.name.as_str() == "Infinity" => Some(SpecialLiteral::PosInf),
+        Expression::UnaryExpression(u) => match u.operator {
+            oxc_ast::ast::UnaryOperator::UnaryNegation => match eval_special_literal(&u.argument) {
+                Some(SpecialLiteral::PosInf) => Some(SpecialLiteral::NegInf),
+                Some(SpecialLiteral::NegInf) => Some(SpecialLiteral::PosInf),
+                None => None,
+            },
+            oxc_ast::ast::UnaryOperator::UnaryPlus => eval_special_literal(&u.argument),
+            _ => None,
+        },
+        Expression::StaticMemberExpression(me)
+            if matches!(unwrap_parens(&me.object), Expression::Identifier(id) if id.name.as_str() == "Number") =>
+        {
+            match me.property.name.as_str() {
+                "POSITIVE_INFINITY" => Some(SpecialLiteral::PosInf),
+                "NEGATIVE_INFINITY" => Some(SpecialLiteral::NegInf),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Extract an optional static string error message argument (`undefined` or string literal).
 /// Returns `None` if an argument is present but NOT a static string (e.g. a dynamic message
 /// callback `(issue) => ...`), causing static extraction to bail out cleanly to native Valibot.
@@ -739,13 +765,25 @@ fn try_extract_valibot_inner(
         }
         "any" | "unknown" if call.arguments.is_empty() => Some(SchemaIr::Any),
         "literal" if !call.arguments.is_empty() && call.arguments.len() <= 2 => {
-            let val = eval_json_const(call.arguments[0].as_expression()?)?;
+            let arg0 = call.arguments[0].as_expression()?;
             let msg = extract_opt_msg(call.arguments.get(1))?;
+            if let Some(sp) = eval_special_literal(arg0) {
+                return Some(SchemaIr::Literal {
+                    value: serde_json::Value::Null,
+                    special: Some(sp),
+                    msg,
+                });
+            }
+            let val = eval_json_const(arg0)?;
             match val {
                 serde_json::Value::String(_)
                 | serde_json::Value::Number(_)
                 | serde_json::Value::Bool(_)
-                | serde_json::Value::Null => Some(SchemaIr::Literal { value: val, msg }),
+                | serde_json::Value::Null => Some(SchemaIr::Literal {
+                    value: val,
+                    special: None,
+                    msg,
+                }),
                 _ => None,
             }
         }

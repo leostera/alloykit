@@ -1,4 +1,4 @@
-use crate::ir::{MultipleOfMode, ObjectMode, SchemaIr, StringStep};
+use crate::ir::{MultipleOfMode, ObjectMode, SchemaIr, SpecialLiteral, StringStep};
 use alloyc_mir::is_valid_js_ident;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -141,8 +141,12 @@ fn emit_stringify_node(
         }
         SchemaIr::Boolean { .. } => "return v?\"true\":\"false\";".to_string(),
         SchemaIr::Null => "return \"null\";".to_string(),
-        SchemaIr::Literal { value, .. } => {
-            let lit = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
+        SchemaIr::Literal { value, special, .. } => {
+            let lit = if special.is_some() {
+                "null".to_string()
+            } else {
+                serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
+            };
             format!("return {};", js_str(&lit))
         }
         SchemaIr::Nullable { inner } => {
@@ -464,7 +468,11 @@ fn try_extract_disc_literal<'a>(opt: &'a SchemaIr, disc_key: &str) -> Option<&'a
     };
     for f in fields {
         if f.key == disc_key
-            && let SchemaIr::Literal { value, .. } = &f.schema
+            && let SchemaIr::Literal {
+                value,
+                special: None,
+                ..
+            } = &f.schema
         {
             return Some(value);
         }
@@ -912,8 +920,12 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                 )
             }
         }
-        SchemaIr::Literal { value, msg } => {
-            let lit = serde_json::to_string(value).unwrap_or_else(|_| "undefined".to_string());
+        SchemaIr::Literal { value, special, msg } => {
+            let lit = match special {
+                Some(SpecialLiteral::PosInf) => "Infinity".to_string(),
+                Some(SpecialLiteral::NegInf) => "-Infinity".to_string(),
+                None => serde_json::to_string(value).unwrap_or_else(|_| "undefined".to_string()),
+            };
             let m = js_str(msg.as_deref().unwrap_or("Invalid literal"));
             format!("if(v!=={lit})return {fail_fn}({m});return v;")
         }

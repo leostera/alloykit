@@ -73,6 +73,19 @@ function __ak_classify_str_tx(fn) {
   return null;
 }
 
+function __ak_make_literal(val, msg) {
+  if (typeof val === "number") {
+    if (val === Infinity) return { kind: "literal", value: null, special: "Infinity", msg: msg ?? null };
+    if (val === -Infinity) return { kind: "literal", value: null, special: "-Infinity", msg: msg ?? null };
+    if (Number.isNaN(val)) return null;
+    return { kind: "literal", value: val, msg: msg ?? null };
+  }
+  if (typeof val === "string" || typeof val === "boolean" || val === null) {
+    return { kind: "literal", value: val, msg: msg ?? null };
+  }
+  return null;
+}
+
 function __ak_is_json_const(v) {
   if (v === null || typeof v === "string" || typeof v === "boolean") return true;
   if (typeof v === "number") return Number.isFinite(v);
@@ -306,16 +319,15 @@ function __ak_inspect_zod(s, seen, ctx) {
       if (def.values.every(v => typeof v === "string")) return { kind: "enum", values: def.values };
       const opts = [];
       for (const v of def.values) {
-        if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null) {
-          opts.push({ kind: "literal", value: v });
-        } else { setReason("literal"); return null; }
+        const lit = __ak_make_literal(v, null);
+        if (lit) { opts.push(lit); }
+        else { setReason("literal"); return null; }
       }
       return { kind: "union", options: opts, discriminator: null };
     }
     const val = "value" in def ? def.value : (Array.isArray(def.values) && def.values.length === 1 ? def.values[0] : undefined);
-    if (typeof val === "string" || typeof val === "number" || typeof val === "boolean" || val === null) {
-      return { kind: "literal", value: val };
-    }
+    const lit = __ak_make_literal(val, null);
+    if (lit) return lit;
     setReason("literal");
     return null;
   }
@@ -709,9 +721,8 @@ function __ak_inspect_valibot(s, seen, ctx, skipFallback) {
     case "literal": {
       const m = s.message === undefined ? null : (typeof s.message === "string" ? s.message : undefined);
       if (m === undefined) { setReason("dynamic_message"); return null; }
-      if (typeof s.literal === "string" || typeof s.literal === "number" || typeof s.literal === "boolean" || s.literal === null) {
-        return { kind: "literal", value: s.literal, msg: m };
-      }
+      const lit = __ak_make_literal(s.literal, m);
+      if (lit) return lit;
       setReason("literal");
       return null;
     }
@@ -888,9 +899,8 @@ function __ak_inspect_arktype(s, seen, ctx) {
       case "unit": {
         const u = inner.unit;
         if (u === undefined) return { kind: "undefined" };
-        if (u === null || typeof u === "string" || typeof u === "number" || typeof u === "boolean") {
-          return { kind: "literal", value: u };
-        }
+        const lit = __ak_make_literal(u, null);
+        if (lit) return lit;
         setReason("ark_unit");
         return null;
       }
@@ -1281,16 +1291,19 @@ function __ak_inspect_yup(s, ctx, parentStrict) {
   if (wl) {
     if (wl.every(v => typeof v === "string") && s.type === "string") {
       ir = { kind: "pipe", input: ir, output: { kind: "enum", values: wl } };
-    } else if (wl.every(v => v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean")) {
-      ir = { kind: "pipe", input: ir, output: { kind: "union", options: wl.map(v => ({ kind: "literal", value: v })), discriminator: null } };
     } else {
-      setReason("yup_whitelist");
-      return null;
+      const opts = wl.map(v => __ak_make_literal(v, null));
+      if (opts.every(Boolean)) {
+        ir = { kind: "pipe", input: ir, output: { kind: "union", options: opts, discriminator: null } };
+      } else {
+        setReason("yup_whitelist");
+        return null;
+      }
     }
   }
   const bl = s._blacklist && s._blacklist.size > 0 ? Array.from(s._blacklist) : null;
   if (bl) {
-    if (!bl.every(v => v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean")) {
+    if (!bl.every(v => v === null || typeof v === "string" || (typeof v === "number" && Number.isFinite(v)) || typeof v === "boolean")) {
       setReason("yup_blacklist");
       return null;
     }
@@ -5120,6 +5133,7 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
                             key: "kind".to_string(),
                             schema: SchemaIr::Literal {
                                 value: serde_json::json!("click"),
+                                special: None,
                                 msg: None,
                             },
                         },
@@ -5139,6 +5153,7 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
                             key: "kind".to_string(),
                             schema: SchemaIr::Literal {
                                 value: serde_json::json!("text"),
+                                special: None,
                                 msg: None,
                             },
                         },
@@ -6230,5 +6245,75 @@ export function test1(v) { return safeParse(S, v); }
             serde_json::json!(["custom min msg", "custom picklist msg"])
         );
         assert_eq!(v["r2Paths"], serde_json::json!([["a"], ["b"]]));
+    }
+
+    #[test]
+    fn literal_infinity_and_neg_infinity_never_coerce_to_null() {
+        // Repro from 7315db7c (Bug 4): `literal(Infinity)` / `literal(-Infinity)` must emit
+        // `v !== Infinity` / `v !== -Infinity` (NEVER `v !== null` via JSON.stringify(Infinity)!),
+        // and `literal(NaN)` must bail cleanly instead of becoming `v !== null`.
+        let src = r#"
+function _std(o) { return { ...o, "~standard": { version: 1, vendor: "valibot", validate(v) { return o["~run"]({ value: v }); } } }; }
+function number(m) { return _std({ kind: "schema", type: "number", async: false, message: m, "~run"(d) { return d; } }); }
+function finite(m) { return { kind: "validation", type: "finite", async: false, message: m, "~run"(d) { return d; } }; }
+function literal(v, m) { return _std({ kind: "schema", type: "literal", async: false, literal: v, message: m, "~run"(d) { return d; } }); }
+function union(opts) { return _std({ kind: "schema", type: "union", async: false, options: opts, "~run"(d) { return d; } }); }
+function pipe(s, ...acts) { return _std({ ...s, pipe: [s, ...acts] }); }
+function safeParse(schema, input) {
+  const dataset = schema["~run"]({ value: input }, {});
+  return { typed: dataset.typed, success: !dataset.issues, output: dataset.value, issues: dataset.issues };
+}
+
+const StaticInf = union([pipe(number(), finite()), literal(Infinity), literal(-Infinity)]);
+// Dynamic helper forces QuickJS inspection path too:
+const makeInf = () => Infinity;
+const QjsInf = union([pipe(number(), finite()), literal(makeInf())]);
+export function runStatic(v) { return safeParse(StaticInf, v); }
+export function runQjs(v) { return safeParse(QjsInf, v); }
+"#;
+        let res = run_adapter(src);
+        assert!(res.compiled_sites >= 2, "both StaticInf and QjsInf should compile");
+        let transformed = alloyc_mir::apply_text_edits(src, &res.edits);
+        assert!(
+            transformed.contains("v!==Infinity") && transformed.contains("v!==-Infinity"),
+            "compiled literal(Infinity)/literal(-Infinity) must compare against Infinity/-Infinity:\n{transformed}"
+        );
+        assert!(
+            !transformed.contains("v!==null"),
+            "literal(Infinity) must NEVER serialize as v!==null:\n{transformed}"
+        );
+
+        let rt = rquickjs::Runtime::new().unwrap();
+        let qctx = rquickjs::Context::full(&rt).unwrap();
+        let out_json: String = qctx.with(|ctx| {
+            let runnable = transformed
+                .replace("export function runStatic", "function runStatic")
+                .replace("export function runQjs", "function runQjs");
+            ctx.eval::<String, _>(format!(
+                r#"(() => {{
+                    {runnable}
+                    return JSON.stringify({{
+                      sInf: runStatic(Infinity).success,
+                      sNegInf: runStatic(-Infinity).success,
+                      sNum: runStatic(42).success,
+                      sNull: runStatic(null).success,
+                      sNaN: runStatic(NaN).success,
+                      qInf: runQjs(Infinity).success,
+                      qNegInf: runQjs(-Infinity).success,
+                      qNull: runQjs(null).success,
+                    }});
+                }})()"#
+            ))
+            .expect("compiled Infinity validators should evaluate cleanly")
+        });
+        let v: serde_json::Value = serde_json::from_str(&out_json).unwrap();
+        assert_eq!(v["sInf"], true);
+        assert_eq!(v["sNegInf"], true);
+        assert_eq!(v["sNum"], true);
+        assert_eq!(v["sNull"], false);
+        assert_eq!(v["sNaN"], false);
+        assert_eq!(v["qInf"], true);
+        assert_eq!(v["qNegInf"], false);
+        assert_eq!(v["qNull"], false);
     }
 }

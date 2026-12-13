@@ -80,6 +80,16 @@ pub enum ObjectMode {
     ArkDeleteV3,
 }
 
+/// Non-JSON JavaScript special numeric literals (`Infinity`, `-Infinity`) that cannot be
+/// represented natively inside `serde_json::Value` without colliding with `null`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpecialLiteral {
+    #[serde(rename = "Infinity")]
+    PosInf,
+    #[serde(rename = "-Infinity")]
+    NegInf,
+}
+
 /// Floating-point remainder semantics for `Number.multiple_of`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -170,6 +180,8 @@ pub enum SchemaIr {
     },
     Literal {
         value: serde_json::Value,
+        #[serde(default)]
+        special: Option<SpecialLiteral>,
         #[serde(default)]
         msg: Option<String>,
     },
