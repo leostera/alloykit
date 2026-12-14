@@ -10,11 +10,11 @@
  *   5. Cold isolate boot time (ms/isolate across 20 isolates)
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import * as net from "node:net";
 import * as esbuild from "esbuild";
 import { alloykitEsbuild } from "@alloykit/esbuild";
@@ -22,8 +22,45 @@ import { alloykitEsbuild } from "@alloykit/esbuild";
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const UPSTREAM_NM = resolve(REPO_ROOT, ".cache/upstream/schema/node_modules");
 const NODE_PATHS = [UPSTREAM_NM, join(REPO_ROOT, "node_modules")];
-const WORKERD_BIN =
-  "/opt/homebrew/Cellar/wrangler/4.148.0/libexec/lib/node_modules/wrangler/node_modules/@cloudflare/workerd-darwin-arm64/bin/workerd";
+
+function locateWorkerdBin(): string {
+  const envBin = process.env.WORKERD_BIN;
+  if (envBin && existsSync(envBin)) return envBin;
+
+  const which = spawnSync("which", ["workerd"], { encoding: "utf8" });
+  const onPath = which.stdout?.trim();
+  if (which.status === 0 && onPath && existsSync(onPath)) return onPath;
+
+  const platformPkg = `@cloudflare/workerd-${process.platform}-${process.arch}`;
+  const localCandidates = [
+    join(REPO_ROOT, "node_modules/.bin/workerd"),
+    join(REPO_ROOT, "node_modules", platformPkg, "bin/workerd"),
+  ];
+  for (const cand of localCandidates) {
+    if (existsSync(cand)) return cand;
+  }
+
+  for (const cellarRoot of ["/opt/homebrew/Cellar/wrangler", "/usr/local/Cellar/wrangler"]) {
+    if (!existsSync(cellarRoot)) continue;
+    const versions = readdirSync(cellarRoot).sort().reverse();
+    for (const ver of versions) {
+      const cand = join(
+        cellarRoot,
+        ver,
+        "libexec/lib/node_modules/wrangler/node_modules",
+        platformPkg,
+        "bin/workerd",
+      );
+      if (existsSync(cand)) return cand;
+    }
+  }
+
+  throw new Error(
+    "Could not locate workerd binary; install workerd/wrangler or set WORKERD_BIN=/path/to/workerd",
+  );
+}
+
+const WORKERD_BIN = locateWorkerdBin();
 
 interface FrontendBenchCase {
   readonly id: "zod" | "valibot" | "arktype" | "yup";
@@ -199,13 +236,10 @@ import { parseValid, parseInvalid } from "./app.mjs";
 const VALID = ${validObj};
 const INVALID = ${invalidObj};
 
-function benchSync(fn, iters) {
-  for (let i = 0; i < 2000; i++) fn();
-  const t0 = Date.now();
+function runLoop(fn, iters) {
   let acc = 0;
   for (let i = 0; i < iters; i++) acc += fn() ? 1 : 0;
-  const dt = Date.now() - t0;
-  return { nsPerOp: Number(((dt * 1e6) / iters).toFixed(1)), acc };
+  return acc;
 }
 
 export default {
@@ -219,12 +253,12 @@ export default {
         return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) });
       }
     }
-    if (u.pathname === "/bench") {
+    if (u.pathname === "/bench-valid" || u.pathname === "/bench-invalid") {
       try {
-        const iters = 100000;
-        const vRes = benchSync(() => parseValid(VALID), iters);
-        const iRes = benchSync(() => parseInvalid(INVALID), iters);
-        return Response.json({ ok: true, validNs: vRes.nsPerOp, invalidNs: iRes.nsPerOp });
+        const iters = Number(u.searchParams.get("iters") || "100000");
+        const fn = u.pathname === "/bench-valid" ? () => parseValid(VALID) : () => parseInvalid(INVALID);
+        const acc = runLoop(fn, iters);
+        return Response.json({ ok: true, acc, iters });
       } catch (err) {
         return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) });
       }
@@ -256,9 +290,33 @@ const mainWorker :Workerd.Worker = (
   try {
     await waitForHttp(`http://127.0.0.1:${port}/ping`);
     const verifyResp = await fetch(`http://127.0.0.1:${port}/verify`, { signal: AbortSignal.timeout(10000) });
-    const verify: unknown = await verifyResp.json();
-    const benchResp = await fetch(`http://127.0.0.1:${port}/bench`, { signal: AbortSignal.timeout(30000) });
-    const benchRes: unknown = await benchResp.json();
+    const verify = (await verifyResp.json()) as { ok: boolean; valid?: boolean; invalid?: boolean; error?: string };
+    if (!verify.ok || verify.valid !== true || verify.invalid !== false) {
+      return { verify, benchRes: { ok: false, error: `parity check failed: ${JSON.stringify(verify)}` } };
+    }
+    // Time batches externally with high-resolution host performance.now() so workerd's
+    // Spectre-clamped in-isolate Date.now() never flattens synchronous timing loops.
+    const ITERS = 100000;
+    const ROUNDS = 5;
+    const measureEndpoint = async (endpoint: string): Promise<number> => {
+      await fetch(`http://127.0.0.1:${port}${endpoint}?iters=5000`, { signal: AbortSignal.timeout(15000) });
+      const samples: number[] = [];
+      for (let r = 0; r < ROUNDS; r++) {
+        const t0 = performance.now();
+        const resp = await fetch(`http://127.0.0.1:${port}${endpoint}?iters=${ITERS}`, {
+          signal: AbortSignal.timeout(30000),
+        });
+        const body = (await resp.json()) as { ok: boolean; error?: string };
+        const dt = performance.now() - t0;
+        if (!body.ok) throw new Error(body.error ?? "bench failed");
+        samples.push((dt * 1e6) / ITERS);
+      }
+      samples.sort((a, b) => a - b);
+      return Number(samples[Math.floor(samples.length / 2)]!.toFixed(1));
+    };
+    const validNs = await measureEndpoint("/bench-valid");
+    const invalidNs = await measureEndpoint("/bench-invalid");
+    const benchRes = { ok: true, validNs, invalidNs };
     return { verify, benchRes };
   } finally {
     proc.kill("SIGKILL");

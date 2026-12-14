@@ -1,7 +1,7 @@
 {
   "benchmark": "@alloykit/schema (Zod v4, Valibot v1, ArkType v2, Yup v1)",
   "runtime": "Cloudflare workerd (V8)",
-  "timestamp": "2026-12-10T05:25:28.833Z",
+  "timestamp": "2026-12-14T17:58:13.969Z",
   "results": [
     {
       "frontend": "Zod v4",
@@ -9,10 +9,10 @@
       "libraryStripped": true,
       "bundle": {
         "nativeMinKb": 443.67,
-        "compiledMinKb": 2.88,
+        "compiledMinKb": 5.11,
         "nativeGzKb": 92.03,
-        "compiledGzKb": 1.16,
-        "gzReductionPct": 98.7
+        "compiledGzKb": 1.7,
+        "gzReductionPct": 98.2
       },
       "verify": {
         "native": {
@@ -29,21 +29,21 @@
       "latencyNsPerOp": {
         "native": {
           "ok": true,
-          "validNs": 2090,
-          "invalidNs": 4460
+          "validNs": 770.1,
+          "invalidNs": 1731.3
         },
         "compiled": {
           "ok": true,
-          "validNs": 120,
-          "invalidNs": 130
+          "validNs": 45.7,
+          "invalidNs": 64.3
         }
       },
       "isolateFootprint": {
-        "emptyRssKb": 59296,
-        "nativeRssDeltaPerIsoKb": 7248,
-        "compiledRssDeltaPerIsoKb": 21.6,
-        "nativeBootMs": 6.7,
-        "compiledBootMs": 0.4
+        "emptyRssKb": 59312,
+        "nativeRssDeltaPerIsoKb": 7255.2,
+        "compiledRssDeltaPerIsoKb": 3.2,
+        "nativeBootMs": 1.55,
+        "compiledBootMs": 0.25
       }
     },
     {
@@ -52,10 +52,10 @@
       "libraryStripped": true,
       "bundle": {
         "nativeMinKb": 6.68,
-        "compiledMinKb": 3,
+        "compiledMinKb": 4.12,
         "nativeGzKb": 2.18,
-        "compiledGzKb": 1.17,
-        "gzReductionPct": 46.3
+        "compiledGzKb": 1.41,
+        "gzReductionPct": 35.3
       },
       "verify": {
         "native": {
@@ -72,21 +72,21 @@
       "latencyNsPerOp": {
         "native": {
           "ok": true,
-          "validNs": 3000,
-          "invalidNs": 3250
+          "validNs": 723.5,
+          "invalidNs": 816.4
         },
         "compiled": {
           "ok": true,
-          "validNs": 150,
-          "invalidNs": 60
+          "validNs": 50.5,
+          "invalidNs": 70.5
         }
       },
       "isolateFootprint": {
-        "emptyRssKb": 59296,
-        "nativeRssDeltaPerIsoKb": 44,
-        "compiledRssDeltaPerIsoKb": 0.8,
-        "nativeBootMs": 0.5,
-        "compiledBootMs": 0.4
+        "emptyRssKb": 59312,
+        "nativeRssDeltaPerIsoKb": 44.8,
+        "compiledRssDeltaPerIsoKb": 34.4,
+        "nativeBootMs": 0.2,
+        "compiledBootMs": 0.25
       }
     },
     {
@@ -95,10 +95,10 @@
       "libraryStripped": true,
       "bundle": {
         "nativeMinKb": 152.82,
-        "compiledMinKb": 3.47,
+        "compiledMinKb": 5.36,
         "nativeGzKb": 47.33,
-        "compiledGzKb": 1.25,
-        "gzReductionPct": 97.4
+        "compiledGzKb": 1.32,
+        "gzReductionPct": 97.2
       },
       "verify": {
         "native": {
@@ -115,21 +115,21 @@
       "latencyNsPerOp": {
         "native": {
           "ok": true,
-          "validNs": 2650,
-          "invalidNs": 700
+          "validNs": 721.3,
+          "invalidNs": 197.1
         },
         "compiled": {
           "ok": true,
-          "validNs": 260,
-          "invalidNs": 380
+          "validNs": 1819,
+          "invalidNs": 33.6
         }
       },
       "isolateFootprint": {
-        "emptyRssKb": 59296,
-        "nativeRssDeltaPerIsoKb": 9008,
-        "compiledRssDeltaPerIsoKb": 11.2,
-        "nativeBootMs": 0.3,
-        "compiledBootMs": 0.75
+        "emptyRssKb": 59312,
+        "nativeRssDeltaPerIsoKb": 8897.6,
+        "compiledRssDeltaPerIsoKb": 4,
+        "nativeBootMs": 0.2,
+        "compiledBootMs": 0.15
       }
     },
     {
@@ -138,10 +138,10 @@
       "libraryStripped": true,
       "bundle": {
         "nativeMinKb": 41.36,
-        "compiledMinKb": 2.19,
+        "compiledMinKb": 2.67,
         "nativeGzKb": 13.31,
-        "compiledGzKb": 0.9,
-        "gzReductionPct": 93.2
+        "compiledGzKb": 0.99,
+        "gzReductionPct": 92.6
       },
       "verify": {
         "native": {
@@ -158,21 +158,21 @@
       "latencyNsPerOp": {
         "native": {
           "ok": true,
-          "validNs": 13690,
-          "invalidNs": 11350
+          "validNs": 5224.7,
+          "invalidNs": 6676.8
         },
         "compiled": {
           "ok": true,
-          "validNs": 240,
-          "invalidNs": 150
+          "validNs": 28.4,
+          "invalidNs": 24.3
         }
       },
       "isolateFootprint": {
-        "emptyRssKb": 59296,
-        "nativeRssDeltaPerIsoKb": 508.8,
-        "compiledRssDeltaPerIsoKb": 12,
-        "nativeBootMs": 0.8,
-        "compiledBootMs": 0.15
+        "emptyRssKb": 59312,
+        "nativeRssDeltaPerIsoKb": 672,
+        "compiledRssDeltaPerIsoKb": -1.6,
+        "nativeBootMs": 0.55,
+        "compiledBootMs": 0.1
       }
     }
   ]

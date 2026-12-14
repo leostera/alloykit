@@ -747,9 +747,11 @@ fn find_hono_classes(ctx: &AdapterContext<'_>) -> HonoClassDetection {
 }
 
 /// Detect bundled `hono/validator`, `@hono/*-validator`, and `hono-openapi`'s `validator`.
-fn detect_hono_validators(ctx: &AdapterContext<'_>) -> (FxHashSet<String>, Vec<String>) {
+/// Returns a map from local wrapper function name -> `is_standard` (`true` for `@hono/standard-validator`).
+fn detect_hono_validators(ctx: &AdapterContext<'_>) -> (FxHashMap<String, bool>, Vec<String>) {
     let mut hono_validator_fns = FxHashSet::default();
     let mut wrapper_fns = FxHashSet::default();
+    let mut standard_fns = FxHashSet::default();
     let mut pkgs = FxHashSet::default();
 
     if let Some(prov) = ctx.provenance {
@@ -760,6 +762,9 @@ fn detect_hono_validators(ctx: &AdapterContext<'_>) -> (FxHashSet<String>, Vec<S
             ) {
                 pkgs.insert(origin.package.clone());
                 wrapper_fns.insert(local.clone());
+                if origin.package == "@hono/standard-validator" {
+                    standard_fns.insert(local.clone());
+                }
             }
         }
     }
@@ -779,25 +784,44 @@ fn detect_hono_validators(ctx: &AdapterContext<'_>) -> (FxHashSet<String>, Vec<S
             ) {
                 pkgs.insert(p.to_string());
                 collect_stmt_decl_names(stmt, &mut wrapper_fns);
+                if p == "@hono/standard-validator" {
+                    collect_stmt_decl_names(stmt, &mut standard_fns);
+                }
             }
     }
 
     if !hono_validator_fns.is_empty() {
         for stmt in &ctx.program.body {
+            let s_span = stmt.span();
+            let src = &ctx.source[s_span.start as usize..s_span.end as usize];
             let mut rc = RefCollector::default();
             rc.visit_statement(stmt);
             if rc.refs.iter().any(|r| hono_validator_fns.contains(r)) {
                 collect_stmt_decl_names(stmt, &mut wrapper_fns);
+                if src.contains("~standard") {
+                    collect_stmt_decl_names(stmt, &mut standard_fns);
+                }
             }
         }
         propagate_top_level_aliases(ctx.program, &mut wrapper_fns);
+        propagate_top_level_aliases(ctx.program, &mut standard_fns);
     }
 
     wrapper_fns.insert("zValidator".to_string());
     wrapper_fns.insert("sValidator".to_string());
     wrapper_fns.insert("vValidator".to_string());
+    standard_fns.insert("sValidator".to_string());
+    propagate_top_level_aliases(ctx.program, &mut standard_fns);
 
-    (wrapper_fns, pkgs.into_iter().collect())
+    let wrapper_map: FxHashMap<String, bool> = wrapper_fns
+        .into_iter()
+        .map(|name| {
+            let is_std = standard_fns.contains(&name);
+            (name, is_std)
+        })
+        .collect();
+
+    (wrapper_map, pkgs.into_iter().collect())
 }
 
 #[derive(Default)]
@@ -1125,7 +1149,7 @@ fn extract_strict_option(ne: &oxc_ast::ast::NewExpression<'_>) -> Option<bool> {
 fn try_parse_validator(
     expr: &Expression<'_>,
     source: &str,
-    hono_wrapper_fns: &FxHashSet<String>,
+    hono_wrapper_fns: &FxHashMap<String, bool>,
 ) -> Option<ValidatorSpecIr> {
     let Expression::CallExpression(call) = unwrap_parens(expr) else {
         return None;
@@ -1133,9 +1157,7 @@ fn try_parse_validator(
     let Expression::Identifier(callee) = unwrap_parens(&call.callee) else {
         return None;
     };
-    if !hono_wrapper_fns.contains(callee.name.as_str()) {
-        return None;
-    }
+    let &is_standard = hono_wrapper_fns.get(callee.name.as_str())?;
     if call.arguments.len() < 2 || call.arguments.len() > 3 {
         return None;
     }
@@ -1158,6 +1180,7 @@ fn try_parse_validator(
         target,
         schema_expr,
         hook_expr,
+        is_standard,
     })
 }
 
@@ -1269,7 +1292,7 @@ fn compile_handler_arg(
     expr: &Expression<'_>,
     source: &str,
     rt: &HonoRuntimeRefs,
-    hono_wrapper_fns: &FxHashSet<String>,
+    hono_wrapper_fns: &FxHashMap<String, bool>,
     used_runtime: &mut BTreeSet<&'static str>,
     allow_scalarize: bool,
     param_names: &[String],
@@ -1306,7 +1329,7 @@ struct CallApplyEnv<'a> {
     source: &'a str,
     rt: &'a HonoRuntimeRefs,
     hono_classes: &'a FxHashSet<String>,
-    hono_wrapper_fns: &'a FxHashSet<String>,
+    hono_wrapper_fns: &'a FxHashMap<String, bool>,
     factory_info: &'a HonoFactoryInfo,
     factory_vars: &'a FxHashSet<String>,
     handler_arrays: &'a FxHashMap<String, Vec<&'a Expression<'a>>>,
@@ -1874,7 +1897,7 @@ fn unwind_new_hono_chain<'a>(
 fn extract_factory_sub_apps<'a>(
     ctx: &'a AdapterContext<'a>,
     hono_classes: &FxHashSet<String>,
-    hono_wrapper_fns: &FxHashSet<String>,
+    hono_wrapper_fns: &FxHashMap<String, bool>,
     factory_info: &HonoFactoryInfo,
     top_factory_vars: &FxHashSet<String>,
     top_handler_arrays: &FxHashMap<String, Vec<&'a Expression<'a>>>,
@@ -2409,7 +2432,7 @@ fn pass1_collect_scope<'a>(
     source: &'a str,
     rt: &'a HonoRuntimeRefs,
     hono_classes: &FxHashSet<String>,
-    hono_wrapper_fns: &FxHashSet<String>,
+    hono_wrapper_fns: &FxHashMap<String, bool>,
     factory_info: &HonoFactoryInfo,
     outer_factory_vars: &FxHashSet<String>,
     outer_handler_arrays: &FxHashMap<String, Vec<&'a Expression<'a>>>,
@@ -3030,7 +3053,7 @@ struct NestedScopeAnalyzer<'a, 'b> {
     ctx: &'a AdapterContext<'a>,
     rt: &'b HonoRuntimeRefs,
     detected: &'b HonoClassDetection,
-    hono_wrapper_fns: &'b FxHashSet<String>,
+    hono_wrapper_fns: &'b FxHashMap<String, bool>,
     factory_info: &'b HonoFactoryInfo,
     top_factory_vars: &'b FxHashSet<String>,
     top_handler_arrays: &'b FxHashMap<String, Vec<&'a Expression<'a>>>,
@@ -3388,7 +3411,7 @@ fn count_uncompiled_hono_apps(
 fn analyze_hono_apps(
     ctx: &AdapterContext<'_>,
     detected: &HonoClassDetection,
-    hono_wrapper_fns: &FxHashSet<String>,
+    hono_wrapper_fns: &FxHashMap<String, bool>,
     factory_info: &HonoFactoryInfo,
     openapi: &OpenApiInfo,
 ) -> HonoAnalysisResult {

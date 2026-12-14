@@ -390,15 +390,17 @@ return p.then(fin);\
     if used.contains("validate") {
         // R10-14: Sync-first _validate supporting BOTH sync & async ~standard.validate(val) + safeParse!
         parts.push(format!(
-            "function {v}(t,s,hook){{\
+            "function {v}(t,s,hook,std){{\
+function sanData(val){{if(t!==\"header\"||typeof val!==\"object\"||val===null||Array.isArray(val))return val;const o={{}};for(const k in val)if(k!==\"cookie\")o[k]=val[k];return o}}\
 function fin(c,res,val,next){{\
 if(hook){{const hr=hook(Object.assign({{data:val}},res,{{target:t}}),c);if(hr instanceof Response)return hr;if(hr&&typeof hr===\"object\"&&\"response\"in hr)return hr.response;if(hr&&typeof hr.then===\"function\")return hr.then(x=>x instanceof Response?x:(x&&typeof x===\"object\"&&\"response\"in x?x.response:(res.success?(c.req.addValidatedData(t,res.data),next()):c.json(res,400))))}}\
 if(!res.success)return c.json(res,400);\
 c.req.addValidatedData(t,res.data);\
 return next();\
 }}\
-function normStd(r,val){{return r&&r.issues?{{data:val,error:r.issues,success:false}}:{{success:true,data:r?r.value:undefined}}}}\
+function normStd(r,val){{return r&&r.issues?{{data:sanData(val),error:r.issues,success:false}}:{{success:true,data:r?r.value:undefined}}}}\
 function runAndFin(c,val,next){{\
+if(std&&s[\"~standard\"]){{const r=s[\"~standard\"].validate(val);if(r&&typeof r.then===\"function\")return r.then(x=>fin(c,normStd(x,val),val,next));return fin(c,normStd(r,val),val,next)}}\
 if(typeof s.safeParse===\"function\")return fin(c,s.safeParse(val),val,next);\
 if(s[\"~standard\"]){{const r=s[\"~standard\"].validate(val);if(r&&typeof r.then===\"function\")return r.then(x=>fin(c,normStd(x,val),val,next));return fin(c,normStd(r,val),val,next)}}\
 return fin(c,{{success:true,data:val}},val,next);\
@@ -547,10 +549,19 @@ pub fn emit_hono_fetch_with_hoist(
         for h in &route.handlers {
             let raw_expr = if let Some(val) = &h.validator {
                 let target_lit = serde_json::to_string(&val.target).unwrap();
-                if let Some(hk) = &val.hook_expr {
-                    format!("{}({target_lit}, {}, {hk})", rt.validate, val.schema_expr)
-                } else {
-                    format!("{}({target_lit}, {})", rt.validate, val.schema_expr)
+                match (&val.hook_expr, val.is_standard) {
+                    (Some(hk), true) => {
+                        format!("{}({target_lit}, {}, {hk}, 1)", rt.validate, val.schema_expr)
+                    }
+                    (Some(hk), false) => {
+                        format!("{}({target_lit}, {}, {hk})", rt.validate, val.schema_expr)
+                    }
+                    (None, true) => {
+                        format!("{}({target_lit}, {}, 0, 1)", rt.validate, val.schema_expr)
+                    }
+                    (None, false) => {
+                        format!("{}({target_lit}, {})", rt.validate, val.schema_expr)
+                    }
                 }
             } else {
                 h.raw_fn_source.clone()

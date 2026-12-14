@@ -596,6 +596,13 @@ describe("@alloykit/hono differential oracle", () => {
       const hr3 = await hApp.fetch(new Request("http://localhost/find?q=ts"));
       expect(hr3.status).toBe(200);
       expect(await hr3.json()).toEqual({ found: "ts" });
+      const hr4 = await hApp.fetch(new Request("http://localhost/find?q="));
+      expect(hr4.status).toBe(400);
+      const hr4Body = (await hr4.json()) as { success: boolean; data: unknown; error: unknown[] };
+      expect(Object.keys(hr4Body).sort()).toEqual(["data", "error", "success"]);
+      expect(hr4Body.success).toBe(false);
+      expect(Array.isArray(hr4Body.error)).toBe(true);
+      expect(hr4Body.error.length).toBeGreaterThan(0);
 
       // 2) tRPC v11 + Zod v4 (.input + .output) -> BOTH @trpc/server AND zod stripped 100%!
       const trpcSrc = `

@@ -176,6 +176,10 @@ pub struct ValidatorSpecIr {
     pub target: String,
     pub schema_expr: String,
     pub hook_expr: Option<String>,
+    /// True for `@hono/standard-validator` (`sValidator`), which always invokes
+    /// `schema["~standard"].validate(val)` and returns `{ data, error: issues, success: false }`
+    /// even when given a Zod v4 schema that also exposes `.safeParse`.
+    pub is_standard: bool,
 }
 
 /// Lowered route or middleware handler.
