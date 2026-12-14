@@ -11,3 +11,8 @@ import AlloyKit.TrpcRouting
 import AlloyKit.XStateFsm
 import AlloyKit.PostBundleAlloyc
 import AlloyKit.Wave4MemoryAndAdapters
+import AlloyKit.ProductionSoundness
+import AlloyKit.Wave4AndCompilerPasses
+import AlloyKit.RemainingOptAndMir
+import AlloyKit.FrontendAdapters
+import AlloyKit.TargetBackendsAndTti
