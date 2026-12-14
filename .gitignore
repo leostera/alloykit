@@ -15,3 +15,6 @@ formal/.lake/
 paper/*.aux
 paper/*.log
 paper/*.out
+
+# Immutable local benchmark attempts, including failed and partial runs
+/bench/results/runs/

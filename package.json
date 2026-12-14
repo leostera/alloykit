@@ -19,7 +19,7 @@
     "test:oracle:rust:full": "bun scripts/correctness-pipeline.ts --with-upstream",
     "bench:workerd": "bun bench/multi-runtime.ts",
     "bench:stacks": "bun bench/stacks-multi-runtime.ts && bun bench/build-matrix.ts",
-    "bench:real-apps": "bun bench/real-apps.ts && bun bench/build-matrix.ts",
+    "bench:real-apps": "bun bench/real-apps.ts",
     "bench:matrix": "bun bench/build-matrix.ts",
     "bench:correctness": "bun bench/build-correctness.ts",
     "bench:browser": "bun bench/frontend-browser.ts",
@@ -37,6 +37,7 @@
     "publish:all": "bun scripts/publish-all.ts",
     "release:dry-run": "bun scripts/publish-all.ts --dry-run",
     "release": "bun scripts/release.ts",
+    "test:bench": "bun test --timeout 30000 test/bench-*.test.ts",
     "test:release": "bun test ./scripts/release/ ./.github/scripts/"
   },
   "devDependencies": {
