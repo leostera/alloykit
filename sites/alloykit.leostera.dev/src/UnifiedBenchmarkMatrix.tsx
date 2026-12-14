@@ -13,7 +13,12 @@ import rawMatrix from "../../../bench/results/matrix.json";
 import { BrandIcon, type BrandIconId } from "./brandIcons";
 
 const MATRIX = rawMatrix as unknown as BenchmarkMatrix;
-const VALID_RUNTIMES = new Set<MatrixRuntimeId>(MATRIX.runtimes.map((r) => r.id));
+/** Real third-party upstream open-source apps only (no synthetic library microbenchmarks). */
+const APP_SUTS = MATRIX.suts.filter((r) => r.kind === "app");
+const APP_RUNTIMES = MATRIX.runtimes.filter((rt) =>
+  APP_SUTS.some((s) => Boolean(s.runtimes[rt.id])),
+);
+const VALID_RUNTIMES = new Set<MatrixRuntimeId>(APP_RUNTIMES.map((r) => r.id));
 
 function fmtNum(v: number): string {
   if (v >= 100) return Math.round(v).toString();
@@ -56,7 +61,7 @@ function buildReproducePrompt(row: MatrixSut, runtimeLabel: string): string {
 }
 
 function readBenchUrlState(): { runtime: MatrixRuntimeId; sutSlug: string | null } {
-  const fallbackRt: MatrixRuntimeId = MATRIX.runtimes[0]?.id ?? "workerd";
+  const fallbackRt: MatrixRuntimeId = APP_RUNTIMES[0]?.id ?? "workerd";
   if (typeof window === "undefined") return { runtime: fallbackRt, sutSlug: null };
   const params = new URLSearchParams(window.location.search);
   const rtParam = params.get("runtime") as MatrixRuntimeId | null;
@@ -65,7 +70,7 @@ function readBenchUrlState(): { runtime: MatrixRuntimeId; sutSlug: string | null
 
   const match = window.location.pathname.match(/^\/benchmarks\/([^/]+)\/?$/);
   const rawSlug = match?.[1] ? decodeURIComponent(match[1]) : null;
-  const sut = rawSlug ? MATRIX.suts.find((r) => r.slug === rawSlug) : undefined;
+  const sut = rawSlug ? APP_SUTS.find((r) => r.slug === rawSlug) : undefined;
   return {
     runtime:
       sut && !sut.runtimes[runtime]
@@ -362,7 +367,7 @@ export function UnifiedBenchmarkMatrix({
   function selectRuntime(nextRt: MatrixRuntimeId) {
     setRuntime(nextRt);
     if (selectedSlug) {
-      const cur = MATRIX.suts.find((r) => r.slug === selectedSlug);
+      const cur = APP_SUTS.find((r) => r.slug === selectedSlug);
       const keepOpen = Boolean(cur?.runtimes[nextRt]);
       const nextSlug = keepOpen ? selectedSlug : null;
       setSelectedSlug(nextSlug);
@@ -405,19 +410,19 @@ export function UnifiedBenchmarkMatrix({
     }, 2000);
   }
 
-  const rtDef = MATRIX.runtimes.find((r) => r.id === runtime) ?? MATRIX.runtimes[0]!;
+  const rtDef = APP_RUNTIMES.find((r) => r.id === runtime) ?? APP_RUNTIMES[0]!;
   const visibleRows = previewSlugs
     ? previewSlugs
-        .map((slug) => MATRIX.suts.find((row) => row.slug === slug))
+        .map((slug) => APP_SUTS.find((row) => row.slug === slug))
         .filter((row): row is MatrixSut => Boolean(row && row.runtimes[runtime]))
-    : MATRIX.suts.filter((row) => Boolean(row.runtimes[runtime]));
+    : APP_SUTS.filter((row) => Boolean(row.runtimes[runtime]));
 
   return (
     <div className="umatrix-shell">
       {!hideRuntimeTabs && (
         <div className="umatrix-toolbar">
           <div className="umatrix-runtime-seg" role="tablist" aria-label="Benchmark runtime">
-            {MATRIX.runtimes.map((rt) => (
+            {APP_RUNTIMES.map((rt) => (
               <button
                 key={rt.id}
                 type="button"
@@ -459,7 +464,7 @@ export function UnifiedBenchmarkMatrix({
               const m = row.runtimes[runtime]!;
               const t = m.telemetry;
               const isOpen = selectedSlug === row.slug;
-              const otherRuntimes = MATRIX.runtimes.filter(
+              const otherRuntimes = APP_RUNTIMES.filter(
                 (rt) => rt.id !== runtime && Boolean(row.runtimes[rt.id]),
               );
               const shareUrl =

@@ -12,8 +12,8 @@ export function BenchmarksPage({ onOpenPlaygroundExample, onCopy }: BenchmarksPa
     <section className="page-band benchmarks-page-band" aria-labelledby="benchmarks-page-title">
       <div className="container">
         <PageHeader id="benchmarks-page-title" title="Benchmarks">
-          Switch runtimes or click any row to inspect full bundle, throughput, memory, and cold-boot
-          results.
+          10 real upstream open-source apps across Cloudflare workerd, Node.js, Bun, and Chromium.
+          Click any row for latency percentiles, live memory, and reproduction steps.
         </PageHeader>
 
         <UnifiedBenchmarkMatrix

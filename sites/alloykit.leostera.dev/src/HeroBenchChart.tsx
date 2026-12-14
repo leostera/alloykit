@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import rawRealApps from "../../../bench/results/real-apps.json";
-import rawStacksMulti from "../../../bench/results/stacks-multi-runtime.json";
 import { AlloyMark } from "./AlloyMark";
 import { BrandIcon, type BrandIconId } from "./brandIcons";
 import { formatValue, type MetricUnit } from "./benchmarks";
@@ -50,13 +49,8 @@ export const HERO_RUNTIME_OPTIONS: readonly HeroRuntimeOption[] = [
 ];
 
 const REAL_APPS = (rawRealApps as any).apps;
-const STACKS = (rawStacksMulti as any).stacks;
-const MACHINE_CPU = (rawStacksMulti as any).machine?.cpu ?? "Apple Silicon";
-const MACHINE_PLAT = (rawStacksMulti as any).machine?.platform ?? "darwin";
-
-function nsToOpsPerSec(ns: number): number {
-  return ns > 0 ? 1e9 / ns : 0;
-}
+const MACHINE_CPU = (rawRealApps as any).machine?.cpu ?? "Apple Silicon";
+const MACHINE_PLAT = (rawRealApps as any).machine?.platform ?? "darwin";
 
 function niceStep(rawStep: number): number {
   if (rawStep <= 0) return 1;
@@ -143,213 +137,59 @@ function buildRuntimeTabs(runtime: HeroRuntimeId): readonly HeroChartTab[] {
   const rtLabel =
     runtime === "workerd" ? "workerd" : runtime === "node" ? "Node v26" : "Bun 1.4.5";
 
-  const cfApp = REAL_APPS.cloudflareViteReact;
-  const trpcApp = REAL_APPS.trpcCloudflare;
-  const drizzle = STACKS.drizzle;
-  const effect = STACKS.effect;
-  const honoEffect = STACKS.honoEffect;
+  const apps = [
+    { id: "cfapp", label: "CF Vite+React", repo: "cloudflare/templates", data: REAL_APPS.cloudflareViteReact },
+    { id: "honoblog", label: "Hono Blog API", repo: "honojs/examples", data: REAL_APPS.honoBlogApi },
+    { id: "honobasic", label: "Hono Basic", repo: "honojs/examples", data: REAL_APPS.honoBasic },
+    { id: "honojsssr", label: "Hono JSX SSR", repo: "honojs/examples", data: REAL_APPS.honoJsxSsr },
+    { id: "trpcapp", label: "tRPC Worker", repo: "trpc/trpc", data: REAL_APPS.trpcCloudflare },
+  ] as const;
 
-  // 2 real upstream apps + 3 flagship libraries (identical 5 rows across all 4 tabs & 3 runtimes)
-  const bundleRows: readonly LibraryBandRow[] = [
-    {
-      id: "cfapp",
-      kind: "app",
-      library: "CF Vite+React",
-      version: "App · cloudflare",
-      withAlloy: cfApp.bundle.compiledGzKb,
-      withoutAlloy: cfApp.bundle.nativeGzKb,
-      ratio: cfApp.bundle.nativeGzKb / cfApp.bundle.compiledGzKb,
-    },
-    {
-      id: "trpcapp",
-      kind: "app",
-      library: "tRPC Worker",
-      version: "App · trpc/trpc",
-      withAlloy: trpcApp.bundle.compiledGzKb,
-      withoutAlloy: trpcApp.bundle.nativeGzKb,
-      ratio: trpcApp.bundle.nativeGzKb / trpcApp.bundle.compiledGzKb,
-    },
-    {
-      id: "drizzle",
-      kind: "lib",
-      library: "Drizzle ORM",
-      version: "Lib · SQL",
-      withAlloy: drizzle.bundle.compiledGzBytes / 1024,
-      withoutAlloy: drizzle.bundle.nativeGzBytes / 1024,
-      ratio: drizzle.bundle.nativeGzBytes / drizzle.bundle.compiledGzBytes,
-    },
-    {
-      id: "effect",
-      kind: "lib",
-      library: "EffectTS",
-      version: "Lib · v4",
-      withAlloy: effect.bundle.compiledGzBytes / 1024,
-      withoutAlloy: effect.bundle.nativeGzBytes / 1024,
-      ratio: effect.bundle.nativeGzBytes / effect.bundle.compiledGzBytes,
-    },
-    {
-      id: "hono",
-      kind: "lib",
-      library: "Hono + Effect",
-      version: "Lib · v5 + v4",
-      withAlloy: honoEffect.bundle.compiledGzBytes / 1024,
-      withoutAlloy: honoEffect.bundle.nativeGzBytes / 1024,
-      ratio: honoEffect.bundle.nativeGzBytes / honoEffect.bundle.compiledGzBytes,
-    },
-  ];
-
-  const appRt = (app: any) => app[runtime];
-  const stackRt = (s: any) => s[runtime];
-
-  const speedRows: readonly LibraryBandRow[] = [
-    {
-      id: "cfapp",
-      kind: "app",
-      library: "CF Vite+React",
-      version: "App · req/s",
-      withAlloy: appRt(cfApp).nsPerReq.compiledRps,
-      withoutAlloy: appRt(cfApp).nsPerReq.nativeRps,
-      ratio: appRt(cfApp).nsPerReq.speedup,
-    },
-    {
-      id: "trpcapp",
-      kind: "app",
-      library: "tRPC Worker",
-      version: "App · req/s",
-      withAlloy: appRt(trpcApp).nsPerReq.compiledRps,
-      withoutAlloy: appRt(trpcApp).nsPerReq.nativeRps,
-      ratio: appRt(trpcApp).nsPerReq.speedup,
-    },
-    {
-      id: "drizzle",
-      kind: "lib",
-      library: "Drizzle ORM",
-      version: "Lib · queries/s",
-      withAlloy: nsToOpsPerSec(stackRt(drizzle).nsPerOp.compiled),
-      withoutAlloy: nsToOpsPerSec(stackRt(drizzle).nsPerOp.native),
-      ratio: stackRt(drizzle).nsPerOp.speedup,
-    },
-    {
-      id: "effect",
-      kind: "lib",
-      library: "EffectTS",
-      version: "Lib · ops/s",
-      withAlloy: nsToOpsPerSec(stackRt(effect).nsPerOp.compiled),
-      withoutAlloy: nsToOpsPerSec(stackRt(effect).nsPerOp.native),
-      ratio: stackRt(effect).nsPerOp.speedup,
-    },
-    {
-      id: "hono",
-      kind: "lib",
-      library: "Hono + Effect",
-      version: "Lib · req/s",
-      withAlloy: nsToOpsPerSec(stackRt(honoEffect).nsPerOp.compiled),
-      withoutAlloy: nsToOpsPerSec(stackRt(honoEffect).nsPerOp.native),
-      ratio: stackRt(honoEffect).nsPerOp.speedup,
-    },
-  ];
-
-  const memVal = (entry: any, isWorkerd: boolean) =>
-    isWorkerd ? entry.rssDeltaPerIsolateKb : entry.coldHeapDeltaKb;
-  const bootVal = (entry: any, isWorkerd: boolean) =>
-    isWorkerd ? entry.coldBootDeltaPerIsolateMs : entry.coldStartupDeltaMs;
   const isWd = runtime === "workerd";
+  const appRt = (app: any) => app[runtime];
+  const memVal = (entry: any) => (isWd ? entry.rssDeltaPerIsolateKb : entry.coldHeapDeltaKb);
+  const bootVal = (entry: any) => (isWd ? entry.coldBootDeltaPerIsolateMs : entry.coldStartupDeltaMs);
 
-  const memRows: readonly LibraryBandRow[] = [
-    {
-      id: "cfapp",
-      kind: "app",
-      library: "CF Vite+React",
-      version: "App · cloudflare",
-      withAlloy: memVal(appRt(cfApp), isWd).compiled,
-      withoutAlloy: memVal(appRt(cfApp), isWd).native,
-      ratio: memVal(appRt(cfApp), isWd).ratio,
-    },
-    {
-      id: "trpcapp",
-      kind: "app",
-      library: "tRPC Worker",
-      version: "App · trpc/trpc",
-      withAlloy: memVal(appRt(trpcApp), isWd).compiled,
-      withoutAlloy: memVal(appRt(trpcApp), isWd).native,
-      ratio: memVal(appRt(trpcApp), isWd).ratio,
-    },
-    {
-      id: "drizzle",
-      kind: "lib",
-      library: "Drizzle ORM",
-      version: "Lib · SQL",
-      withAlloy: memVal(stackRt(drizzle), isWd).compiled,
-      withoutAlloy: memVal(stackRt(drizzle), isWd).native,
-      ratio: memVal(stackRt(drizzle), isWd).ratio,
-    },
-    {
-      id: "effect",
-      kind: "lib",
-      library: "EffectTS",
-      version: "Lib · v4",
-      withAlloy: memVal(stackRt(effect), isWd).compiled,
-      withoutAlloy: memVal(stackRt(effect), isWd).native,
-      ratio: memVal(stackRt(effect), isWd).ratio,
-    },
-    {
-      id: "hono",
-      kind: "lib",
-      library: "Hono + Effect",
-      version: "Lib · v5 + v4",
-      withAlloy: memVal(stackRt(honoEffect), isWd).compiled,
-      withoutAlloy: memVal(stackRt(honoEffect), isWd).native,
-      ratio: memVal(stackRt(honoEffect), isWd).ratio,
-    },
-  ];
+  // 5 real upstream GitHub Worker apps (identical 5 rows across all 4 tabs & 3 runtimes)
+  const bundleRows: readonly LibraryBandRow[] = apps.map((a) => ({
+    id: a.id,
+    kind: "app",
+    library: a.label,
+    version: a.repo,
+    withAlloy: a.data.bundle.compiledGzKb,
+    withoutAlloy: a.data.bundle.nativeGzKb,
+    ratio: a.data.bundle.nativeGzKb / a.data.bundle.compiledGzKb,
+  }));
 
-  const bootRows: readonly LibraryBandRow[] = [
-    {
-      id: "cfapp",
-      kind: "app",
-      library: "CF Vite+React",
-      version: "App · cloudflare",
-      withAlloy: bootVal(appRt(cfApp), isWd).compiled,
-      withoutAlloy: bootVal(appRt(cfApp), isWd).native,
-      ratio: bootVal(appRt(cfApp), isWd).speedup,
-    },
-    {
-      id: "trpcapp",
-      kind: "app",
-      library: "tRPC Worker",
-      version: "App · trpc/trpc",
-      withAlloy: bootVal(appRt(trpcApp), isWd).compiled,
-      withoutAlloy: bootVal(appRt(trpcApp), isWd).native,
-      ratio: bootVal(appRt(trpcApp), isWd).speedup,
-    },
-    {
-      id: "drizzle",
-      kind: "lib",
-      library: "Drizzle ORM",
-      version: "Lib · SQL",
-      withAlloy: bootVal(stackRt(drizzle), isWd).compiled,
-      withoutAlloy: bootVal(stackRt(drizzle), isWd).native,
-      ratio: bootVal(stackRt(drizzle), isWd).speedup,
-    },
-    {
-      id: "effect",
-      kind: "lib",
-      library: "EffectTS",
-      version: "Lib · v4",
-      withAlloy: bootVal(stackRt(effect), isWd).compiled,
-      withoutAlloy: bootVal(stackRt(effect), isWd).native,
-      ratio: bootVal(stackRt(effect), isWd).speedup,
-    },
-    {
-      id: "hono",
-      kind: "lib",
-      library: "Hono + Effect",
-      version: "Lib · v5 + v4",
-      withAlloy: bootVal(stackRt(honoEffect), isWd).compiled,
-      withoutAlloy: bootVal(stackRt(honoEffect), isWd).native,
-      ratio: bootVal(stackRt(honoEffect), isWd).speedup,
-    },
-  ];
+  const speedRows: readonly LibraryBandRow[] = apps.map((a) => ({
+    id: a.id,
+    kind: "app",
+    library: a.label,
+    version: `${a.repo} · req/s`,
+    withAlloy: appRt(a.data).nsPerReq.compiledRps,
+    withoutAlloy: appRt(a.data).nsPerReq.nativeRps,
+    ratio: appRt(a.data).nsPerReq.speedup,
+  }));
+
+  const memRows: readonly LibraryBandRow[] = apps.map((a) => ({
+    id: a.id,
+    kind: "app",
+    library: a.label,
+    version: a.repo,
+    withAlloy: memVal(appRt(a.data)).compiled,
+    withoutAlloy: memVal(appRt(a.data)).native,
+    ratio: memVal(appRt(a.data)).ratio,
+  }));
+
+  const bootRows: readonly LibraryBandRow[] = apps.map((a) => ({
+    id: a.id,
+    kind: "app",
+    library: a.label,
+    version: a.repo,
+    withAlloy: bootVal(appRt(a.data)).compiled,
+    withoutAlloy: bootVal(appRt(a.data)).native,
+    ratio: bootVal(appRt(a.data)).speedup,
+  }));
 
   return [
     makeTab({
@@ -359,17 +199,17 @@ function buildRuntimeTabs(runtime: HeroRuntimeId): readonly HeroChartTab[] {
       subtitle: `Gzipped KB · ${rtLabel} · lower is better`,
       unit: "kb",
       rows: bundleRows,
-      note: "2 real upstream GitHub apps + 3 libraries · zero eval, CSP-safe.",
+      note: "5 real upstream GitHub Worker apps · zero eval, CSP-safe.",
     }),
     makeTab({
       id: "latency",
       tabLabel: "Speed",
       title: "Throughput",
-      subtitle: `Ops/sec · ${rtLabel} · higher is better`,
+      subtitle: `Requests/sec · ${rtLabel} · higher is better`,
       unit: "ops",
       higherIsBetter: true,
       rows: speedRows,
-      note: `Warmed-up throughput on ${rtLabel} · output parity verified.`,
+      note: `Warmed-up HTTP throughput on ${rtLabel} · output parity verified.`,
     }),
     makeTab({
       id: "memory",

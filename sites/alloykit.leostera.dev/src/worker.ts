@@ -209,13 +209,13 @@ export const llmsTxt = [
   "",
   "> AlloyKit is a post-bundle optimizing compiler for TypeScript and its ecosystem. It compiles",
   "> your already-bundled JavaScript in a single native Rust pass (`alloyc`), making bundles up to",
-  "> 4x smaller bundles (-75%), 2.5x faster execution, 73% less memory, and 2.7x faster cold boot (geomean across 27 apps and frameworks) — with zero code changes.",
+  "> Averaging 52% smaller bundles, 2.2x faster execution, 54% less memory, and 2.8x faster cold boot across 5 real upstream Cloudflare Worker apps — with zero code changes.",
   "",
   "## Pages & Links",
   "",
   "- Home: https://alloykit.leostera.dev/",
   "- Setup & Agent Installation Guide: https://alloykit.leostera.dev/setup.md",
-  "- Benchmarks (27 apps & libraries across 5 runtimes): https://alloykit.leostera.dev/benchmarks",
+  "- Benchmarks (10 real upstream apps across workerd, Node, Bun, and Chromium): https://alloykit.leostera.dev/benchmarks",
   "- Correctness (25,841 passing checks, 0 regressions): https://alloykit.leostera.dev/correctness",
   "- Live Browser Playground (WASM): https://alloykit.leostera.dev/play",
   "- Changelog: https://alloykit.leostera.dev/changelog",
@@ -350,7 +350,7 @@ const PAGE_OG_META: Record<string, PageOgMeta> = {
   "/benchmarks": {
     title: "Benchmarks — AlloyKit",
     description:
-      "Verified bundle, throughput, memory, and cold-boot benchmarks across 27 real apps and libraries on Cloudflare workerd, Node v26, Bun, Apple JSC, and Chromium — with zero code changes.",
+      "Verified bundle, throughput, memory, and cold-boot benchmarks across 10 real upstream open-source apps on Cloudflare workerd, Node v26, Bun, and Chromium — with zero code changes.",
     url: "https://alloykit.leostera.dev/benchmarks",
     image: "https://alloykit.leostera.dev/og-v2/benchmarks.png",
     imageAlt:

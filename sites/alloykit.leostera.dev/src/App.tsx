@@ -28,10 +28,10 @@ const PlaygroundPage = lazy(() => import("./playground/PlaygroundPage"));
 type Route = Exclude<SiteRoute, "changelog">;
 
 const HERO_PHRASES = [
-  "4× smaller.",
-  "run 2.5× faster.",
-  "use 73% less memory.",
-  "boot 2.7× faster.",
+  "52% smaller.",
+  "run 2.2× faster.",
+  "use 54% less memory.",
+  "boot 2.8× faster.",
 ] as const;
 
 function readRoute(): Route {
@@ -199,9 +199,9 @@ export default function App() {
 
                   <p className="hero-lede">
                     AlloyKit is an optimizing TypeScript compiler that runs on your bundled code —
-                    making it <strong>4× smaller</strong>, <strong>2.5× faster</strong>,{" "}
-                    <strong>73% lighter on memory</strong>, and{" "}
-                    <strong>2.7× faster to boot</strong> (geomean across 27 apps &amp; frameworks),
+                    averaging <strong>52% smaller bundles</strong>, <strong>2.2× faster execution</strong>,{" "}
+                    <strong>54% less memory</strong>, and{" "}
+                    <strong>2.8× faster cold boot</strong> across real upstream Cloudflare Worker apps,
                     with <em>zero</em> code changes.
                   </p>
 
@@ -298,7 +298,7 @@ export default function App() {
                     className="band-cta-link"
                     onClick={(e) => handleNavClick(e, "benchmarks")}
                   >
-                    See all 27 benchmarks →
+                    See all 10 real-app benchmarks →
                   </a>
                 </div>
 
