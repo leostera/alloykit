@@ -10,7 +10,7 @@ const TREEMAP_STAGES = [
   { total: "99.5 KB", badge: null, appSize: "5.9 KB", appName: "app.ts" },
   { total: "53.7 KB", badge: "−46%", appSize: "5.9 KB", appName: "app.ts" },
   { total: "19.8 KB", badge: "−80%", appSize: "5.9 KB", appName: "app.ts" },
-  { total: "1.7 KB", badge: "−98.3%", appSize: "1.7 KB", appName: "app.ts (compiled)" },
+  { total: "5.04 KB", badge: "−94.9%", appSize: "5.04 KB", appName: "app.ts (compiled)" },
 ] as const;
 
 /** Step 1: Animated bundle-analyzer treemap that erases frameworks and shrinks down to app.ts */
@@ -302,7 +302,7 @@ const FUSION_LINES: readonly MorphLine[] = [
       <>
         {"  "}
         <span className="sc-kw">if</span> (<span className="sc-kw">typeof</span> b?.sku !=={" "}
-        <span className="sc-str">&quot;string&quot;</span> || !b.qty){" "}
+        <span className="sc-str">&quot;string&quot;</span> || !Number.isFinite(b?.qty)){" "}
         <span className="sc-kw">return</span> bad();
       </>
     ),

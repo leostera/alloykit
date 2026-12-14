@@ -587,6 +587,12 @@ describe("@alloykit/hono differential oracle", () => {
         body: JSON.stringify({ name: "A", age: 12 }),
       }));
       expect(hr2.status).toBe(400);
+      const hr2Body = (await hr2.json()) as { success: boolean; error: { name: string; message: string } };
+      expect(Object.keys(hr2Body).sort()).toEqual(["error", "success"]);
+      expect(hr2Body.success).toBe(false);
+      expect(Object.keys(hr2Body.error).sort()).toEqual(["message", "name"]);
+      expect(hr2Body.error.name).toBe("ZodError");
+      expect(Array.isArray(JSON.parse(hr2Body.error.message))).toBe(true);
       const hr3 = await hApp.fetch(new Request("http://localhost/find?q=ts"));
       expect(hr3.status).toBe(200);
       expect(await hr3.json()).toEqual({ found: "ts" });

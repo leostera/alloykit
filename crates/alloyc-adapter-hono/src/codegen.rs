@@ -391,18 +391,17 @@ return p.then(fin);\
         // R10-14: Sync-first _validate supporting BOTH sync & async ~standard.validate(val) + safeParse!
         parts.push(format!(
             "function {v}(t,s,hook){{\
-function fin(c,res,next){{\
-res.target=t;\
-if(hook){{const hr=hook(res,c);if(hr instanceof Response)return hr;if(hr&&typeof hr.then===\"function\")return hr.then(x=>x instanceof Response?x:(res.success?(c.req.addValidatedData(t,res.data),next()):c.json(res,400)))}}\
+function fin(c,res,val,next){{\
+if(hook){{const hr=hook(Object.assign({{data:val}},res,{{target:t}}),c);if(hr instanceof Response)return hr;if(hr&&typeof hr===\"object\"&&\"response\"in hr)return hr.response;if(hr&&typeof hr.then===\"function\")return hr.then(x=>x instanceof Response?x:(x&&typeof x===\"object\"&&\"response\"in x?x.response:(res.success?(c.req.addValidatedData(t,res.data),next()):c.json(res,400))))}}\
 if(!res.success)return c.json(res,400);\
 c.req.addValidatedData(t,res.data);\
 return next();\
 }}\
 function normStd(r,val){{return r&&r.issues?{{data:val,error:r.issues,success:false}}:{{success:true,data:r?r.value:undefined}}}}\
 function runAndFin(c,val,next){{\
-if(typeof s.safeParse===\"function\")return fin(c,s.safeParse(val),next);\
-if(s[\"~standard\"]){{const r=s[\"~standard\"].validate(val);if(r&&typeof r.then===\"function\")return r.then(x=>fin(c,normStd(x,val),next));return fin(c,normStd(r,val),next)}}\
-return fin(c,{{success:true,data:val}},next);\
+if(typeof s.safeParse===\"function\")return fin(c,s.safeParse(val),val,next);\
+if(s[\"~standard\"]){{const r=s[\"~standard\"].validate(val);if(r&&typeof r.then===\"function\")return r.then(x=>fin(c,normStd(x,val),val,next));return fin(c,normStd(r,val),val,next)}}\
+return fin(c,{{success:true,data:val}},val,next);\
 }}\
 return function(c,next){{\
 if(t===\"query\")return runAndFin(c,c.req.query(),next);\

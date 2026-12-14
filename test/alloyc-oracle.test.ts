@@ -990,7 +990,7 @@ export default {
             const hr = await hook({ ...result, target }, c);
             if (hr instanceof Response) return hr;
           }
-          if (!result.success) return c.json({ success: false, error: result.error, data: value, target }, 400);
+          if (!result.success) return c.json(result, 400);
           return result.data;
         });
       `,
@@ -1101,11 +1101,18 @@ export default {
       expect(or.headers.get("x-mw1")).toBe(nr.headers.get("x-mw1"));
       expect(await or.json()).toEqual(await nr.json());
     }
-    const badRes = await optMod!.default.fetch(new Request("http://localhost/v1/items?tag="));
-    expect(badRes.status).toBe(400);
-    const badBody = (await badRes.json()) as { success: boolean; target: string };
-    expect(badBody.success).toBe(false);
-    expect(badBody.target).toBe("query");
+    const badNat = await natMod!.default.fetch(new Request("http://localhost/v1/items?tag="));
+    const badOpt = await optMod!.default.fetch(new Request("http://localhost/v1/items?tag="));
+    expect(badOpt.status).toBe(badNat.status);
+    expect(badOpt.status).toBe(400);
+    const natBadBody = (await badNat.json()) as { success: boolean; error: { name: string; message: string }; target?: string };
+    const optBadBody = (await badOpt.json()) as { success: boolean; error: { name: string; message: string }; target?: string };
+    expect(Object.keys(optBadBody).sort()).toEqual(Object.keys(natBadBody).sort());
+    expect(optBadBody.success).toBe(false);
+    expect("target" in optBadBody).toBe(false);
+    expect(Object.keys(optBadBody.error).sort()).toEqual(Object.keys(natBadBody.error).sort());
+    expect(optBadBody.error.name).toBe("ZodError");
+    expect(typeof optBadBody.error.message).toBe("string");
   });
 
   test("Partial Hono survival (HTTPException) still erases dead HonoRequest <-> parseBody cycle, shares params object across multi-middleware routes, & fixes Valibot PathItem[]", async () => {
