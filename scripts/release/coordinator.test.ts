@@ -118,7 +118,7 @@ test("CLI requires exact canonical version and explicit matching approval", () =
   expect(options("0.2.0", "--plan").mode).toBe("plan");
   expect(options("0.2.0", "--confirm", "v0.2.0").confirm).toBe("v0.2.0");
   for (const args of [
-    [], ["--version", "0.2.1"], ["--version", "0.02.0"],
+    [], ["--version", "0.2.01"], ["--version", "0.02.0"],
     ["--version", "0.2.0", "--version", "0.3.0"], ["--version", "0.2.0", "--force"],
     ["--version", "0.2.0", "--confirm", "v0.3.0"], ["--version", "0.2.0", "--confirm", "yes"],
     ["--version", "0.2.0", "--status", "--resume"], ["--version", "0.2.0", "--retry-failed"],

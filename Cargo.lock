@@ -25,7 +25,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "alloyc-adapter"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-air",
  "alloyc-mir",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-adapter-angular"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-adapter",
  "alloyc-air",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-adapter-drizzle"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-adapter",
  "alloyc-air",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-adapter-effect"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-adapter",
  "alloyc-air",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-adapter-hono"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-adapter",
  "alloyc-air",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-adapter-nextjs"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-adapter",
  "alloyc-air",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-adapter-react"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-adapter",
  "alloyc-air",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-adapter-schema"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-adapter",
  "alloyc-air",
@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-adapter-solid"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-adapter",
  "alloyc-air",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-adapter-svelte"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-adapter",
  "alloyc-air",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-adapter-trpc"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-adapter",
  "alloyc-air",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-adapter-vue"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-adapter",
  "alloyc-air",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-adapter-xstate"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-adapter",
  "alloyc-air",
@@ -288,14 +288,14 @@ dependencies = [
 
 [[package]]
 name = "alloyc-air"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "alloyc-cli"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-adapter",
  "alloyc-adapter-angular",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-codegen-js"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-air",
  "serde_json",
@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-mir"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-napi"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-adapter",
  "alloyc-adapter-angular",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-opt"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-adapter",
  "alloyc-adapter-hono",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-target-bun"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-air",
  "alloyc-codegen-js",
@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-target-jsc"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-air",
  "alloyc-codegen-js",
@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-target-v8"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-air",
  "alloyc-codegen-js",
@@ -426,7 +426,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-target-workerd"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-air",
  "alloyc-codegen-js",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "alloyc-wasm"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "alloyc-adapter",
  "alloyc-adapter-angular",

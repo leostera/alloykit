@@ -258,8 +258,8 @@ def main():
     parser.add_argument("--go", action="store_true", help="explicitly enable public reads and the local smoke run")
     args = parser.parse_args()
     require(args.go, "wait for GO before invoking with --go")
-    match = re.fullmatch(r"v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.0)", args.tag)
-    require(match is not None, "provide a canonical vMAJOR.MINOR.0 release tag")
+    match = re.fullmatch(r"v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))", args.tag)
+    require(match is not None, "provide a canonical vMAJOR.MINOR.PATCH release tag")
     version = match.group(1)
     require(re.fullmatch(r"[0-9a-f]{40}", args.commit) is not None and args.run_id > 0,
             "provide exact tag commit and run ID")

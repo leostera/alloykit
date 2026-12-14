@@ -13,13 +13,13 @@ export interface Options {
   retryFailed: boolean;
 }
 
-export const HELP = `Usage: bun run release --version MAJOR.MINOR.0 [--plan | --resume | --status]
+export const HELP = `Usage: bun run release --version MAJOR.MINOR.PATCH [--plan | --resume | --status]
 
   --plan                 Read-only version edit preview (fetches main)
   --resume               Resume prepared main, or inspect an immutable existing release
   --retry-failed         With --resume, request retry of the existing failed Release run
   --status               Read-only producer and independent-verifier status
-  --confirm vMAJOR.MINOR.0  Explicit noninteractive preparation/tag approval
+  --confirm vMAJOR.MINOR.PATCH  Explicit noninteractive preparation/tag approval
 
 Default: require clean synchronized actual main; review scoped version edits;
 commit/push versions; wait for CI; confirm and push an annotated immutable tag.

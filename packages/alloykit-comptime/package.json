@@ -1,6 +1,6 @@
 {
   "name": "@alloykit/comptime",
-  "version": "0.1.0",
+  "version": "0.0.2",
   "description": "Zig-style compile-time evaluation for TypeScript, powered by AlloyKit — zero dependencies, falls back gracefully in dev/tests.",
   "type": "module",
   "main": "./dist/index.js",

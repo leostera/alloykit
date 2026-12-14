@@ -95,7 +95,7 @@ export function object(value: unknown, label: string): Record<string, unknown> {
 }
 
 export function parseVersion(value: string): string {
-  requireThat(/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.0$/.test(value), "expected canonical MAJOR.MINOR.0");
+  requireThat(/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value), "expected canonical MAJOR.MINOR.PATCH");
   return value;
 }
 

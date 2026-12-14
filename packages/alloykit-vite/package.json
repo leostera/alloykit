@@ -1,6 +1,6 @@
 {
   "name": "@alloykit/vite",
-  "version": "0.1.0",
+  "version": "0.0.2",
   "description": "Drop-in post-bundle Vite plugin for AlloyKit powered by native Rust alloyc.",
   "type": "module",
   "main": "./dist/index.js",

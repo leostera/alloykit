@@ -93,13 +93,13 @@ const oidc = {
 };
 
 describe("release boundary parsers", () => {
-  for (const valid of ["0.0.0", "0.1.0", "1.0.0", "21.92.0"]) {
+  for (const valid of ["0.0.0", "0.0.2", "0.1.0", "0.1.1", "1.0.0", "21.92.0"]) {
     test("accept " + valid, () => {
       expect(parseVersion(valid)).toBe(valid);
       expect(parseTag("v" + valid)).toEqual({ tag: "v" + valid, version: valid });
     });
   }
-  for (const invalid of ["0.1.1", "01.2.0", "1.02.0", "1.2", "v1.2.0", "1.2.0-rc", "1.2.0\n", "", "1.2.0;echo unsafe"]) {
+  for (const invalid of ["01.2.0", "1.02.0", "1.2.01", "1.2", "v1.2.0", "1.2.0-rc", "1.2.0\n", "", "1.2.0;echo unsafe"]) {
     test("reject " + JSON.stringify(invalid), () => expect(() => parseVersion(invalid)).toThrow());
   }
   test("reject unprefixed tag", () => expect(() => parseTag(version)).toThrow());

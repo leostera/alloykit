@@ -174,7 +174,7 @@ const refusals: Refusal[] = [
   { name: "commit changed", change: (d) => { d.run.head_sha = "c".repeat(40); }, error: /identity changed/ },
   { name: "branch changed", change: (d) => { d.run.head_branch = "v7.9.0"; }, error: /identity changed/ },
   { name: "branch push", change: (d) => { d.run.head_branch = d.context.payload.workflow_run.head_branch = "main"; }, error: /canonical release tag/ },
-  { name: "patch tag", change: (d) => { d.run.head_branch = d.context.payload.workflow_run.head_branch = "v7.8.1"; }, error: /canonical release tag/ },
+  { name: "prerelease tag", change: (d) => { d.run.head_branch = d.context.payload.workflow_run.head_branch = "v7.8.1-rc.1"; }, error: /canonical release tag/ },
   { name: "tag with leading zero", change: (d) => { d.run.head_branch = d.context.payload.workflow_run.head_branch = "v07.8.0"; }, error: /canonical release tag/ },
   { name: "shell injection tag", change: (d) => { d.run.head_branch = d.context.payload.workflow_run.head_branch = "v7.8.0\n$(false)"; }, error: /canonical release tag/ },
   { name: "short commit", change: (d) => { d.run.head_sha = d.context.payload.workflow_run.head_sha = "aaaaaaa"; }, error: /canonical release tag/ },

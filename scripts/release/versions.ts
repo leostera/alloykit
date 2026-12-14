@@ -75,9 +75,14 @@ function parseDate(date: string): string {
 }
 
 function requireForward(current: string, next: string): void {
-  const [major, minor] = current.split(".").map(BigInt);
-  const [nextMajor, nextMinor] = next.split(".").map(BigInt);
-  requireThat(nextMajor! > major! || (nextMajor === major && nextMinor! >= minor!), "release version must not decrease");
+  const [major, minor, patch] = current.split(".").map(BigInt);
+  const [nextMajor, nextMinor, nextPatch] = next.split(".").map(BigInt);
+  requireThat(
+    nextMajor! > major! ||
+      (nextMajor === major && nextMinor! > minor!) ||
+      (nextMajor === major && nextMinor === minor && nextPatch! >= patch!),
+    "release version must not decrease",
+  );
 }
 
 interface Member { name: string; path: string; doc: Record<string, unknown> }
