@@ -126,9 +126,9 @@ fn emitted_complete_worker_passes_workerd_constraints() {
     let target = WorkerdTarget::default();
     let table = StringDispatchTable {
         scrutinee_js: "p".into(),
-        arms: (0..12)
+        arms: (0..16)
             .map(|i| StringDispatchArm {
-                key: if i == 11 {
+                key: if i == 15 {
                     "__proto__".into()
                 } else {
                     format!("/r{i}")
@@ -251,8 +251,8 @@ fn live_workerd_test_verifies_emitted_primitives_and_edge_cases() {
     });
     let json_static = target.emit_pre_serialized_json_response(r#"{"static":true}"#, Some("201"));
 
-    // 14-arm table (>= threshold 12) with duplicate key (first-match wins!) and __proto__/constructor
-    let mut arms: Vec<StringDispatchArm> = (0..11)
+    // 18-arm table (>= threshold 16) with duplicate key (first-match wins!) and __proto__/constructor
+    let mut arms: Vec<StringDispatchArm> = (0..15)
         .map(|i| StringDispatchArm {
             key: format!("/r/{i}"),
             body_js: format!("return {i};"),

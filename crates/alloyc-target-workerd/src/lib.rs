@@ -198,7 +198,7 @@ mod tests {
         assert_eq!(p.triple, "cloudflare-workerd-v8");
         assert_eq!(p.engine, TargetEngine::V8);
         assert_eq!(p.string_dispatch_mode, StringDispatchMode::MapIntSwitch);
-        assert_eq!(p.string_dispatch_threshold, 12);
+        assert_eq!(p.string_dispatch_threshold, 16);
         assert_eq!(p.auto_free_min_bytes, 4096);
         assert!(p.omit_transfer_feature_check);
         assert!(p.pre_await_drop);
@@ -489,7 +489,7 @@ mod tests {
     #[test]
     fn string_dispatch_at_threshold_uses_hoisted_null_proto_and_escapes_proto_key() {
         let target = WorkerdTarget::default();
-        let mut arms: Vec<StringDispatchArm> = (0..11)
+        let mut arms: Vec<StringDispatchArm> = (0..15)
             .map(|i| StringDispatchArm {
                 key: format!("/r/{i}"),
                 body_js: format!("return {i};"),
@@ -497,7 +497,7 @@ mod tests {
             .collect();
         arms.push(StringDispatchArm {
             key: "__proto__".into(),
-            body_js: "return 11;".into(),
+            body_js: "return 15;".into(),
         });
         let emitted = target.emit_hoisted_string_dispatch(
             &StringDispatchTable {
@@ -510,11 +510,11 @@ mod tests {
         let hoisted = emitted.hoisted_decl.expect("expected hoisted Map table");
         assert!(hoisted.starts_with("const __rt0=new Map(["));
         assert!(
-            hoisted.contains(r#"["__proto__",11]"#),
+            hoisted.contains(r#"["__proto__",15]"#),
             "__proto__ key must be safely stored in Map: {hoisted}"
         );
         assert!(emitted.dispatch_stmt.starts_with("switch(__rt0.get(path)){"));
-        assert!(emitted.dispatch_stmt.contains("case 11:{return 11;}break;"));
+        assert!(emitted.dispatch_stmt.contains("case 15:{return 15;}break;"));
         assert!(emitted.dispatch_stmt.contains("default:{return -1;}"));
     }
 
