@@ -425,6 +425,26 @@ impl TargetProfile {
         }
         self
     }
+
+    /// True when opportunistic zero-adapter generic passes must never regress compressed
+    /// output size: always under `OptimizePreset::Size`, never under `OptimizePreset::Speed`,
+    /// and under `OptimizePreset::Balanced` strictly on browser & portable network-delivery
+    /// targets (`google-chromium-v8`, `apple-webkit-jsc`, `mozilla-firefox-spidermonkey`,
+    /// `generic-es-any`), keeping Worker (`cloudflare-workerd-v8`) and CLI/Server
+    /// (`nodejs-node-v8`, `oven-bun-jsc`, `oracle-graaljs`) targets distinct.
+    pub fn enforce_generic_gzip_budget(&self) -> bool {
+        match self.optimize {
+            OptimizePreset::Size => true,
+            OptimizePreset::Speed => false,
+            OptimizePreset::Balanced => matches!(
+                self.triple,
+                "google-chromium-v8"
+                    | "apple-webkit-jsc"
+                    | "mozilla-firefox-spidermonkey"
+                    | "generic-es-any"
+            ),
+        }
+    }
 }
 
 /// Resolve any canonical `<vendor>-<runtime>-<engine>` AIR target triple or short alias.

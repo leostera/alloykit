@@ -518,3 +518,73 @@ fn sourcemap_preserves_mangled_names_and_folded_if_branch_lines() {
         "folded if-branch must preserve line 3 (0-indexed 2) mapping on throw statement:\n{map_json}"
     );
 }
+
+#[test]
+fn browser_and_generic_gzip_cost_guard_prevents_bloat_preserves_maps_and_keeps_worker_cli_distinct() {
+    use alloyc_air::{GOOGLE_CHROMIUM_V8, NODEJS_NODE_V8};
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+
+    fn gz_len(s: &str) -> usize {
+        let mut e = GzEncoder::new(Vec::new(), Compression::default());
+        e.write_all(s.as_bytes()).unwrap();
+        e.finish().unwrap().len()
+    }
+
+    let minified_chunk = "export function p(a,b){return a.filter(x=>x>0).map(x=>x+b).filter(x=>x<99)}";
+    let in_map = serde_json::json!({
+        "version": 3,
+        "sources": ["app.ts"],
+        "sourcesContent": [minified_chunk],
+        "names": ["p"],
+        "mappings": "AAAA"
+    }).to_string();
+
+    let browser_res = compile_bundle(
+        minified_chunk,
+        &[],
+        &CompileOptions {
+            file_path: "app.js",
+            source_map_json: Some(&in_map),
+            target: GOOGLE_CHROMIUM_V8,
+            enable_adapters: true,
+            enable_const_fold: true,
+            minify: true,
+            compute_gzip_stats: true,
+        },
+    )
+    .expect("browser compile should succeed");
+    assert!(
+        gz_len(&browser_res.code) <= gz_len(minified_chunk),
+        "browser target must never regress gzip size ({} > {}):\n{}",
+        gz_len(&browser_res.code),
+        gz_len(minified_chunk),
+        browser_res.code
+    );
+    let b_map = browser_res.source_map.expect("browser fallback must preserve valid source map");
+    let parsed_b_map = oxc_sourcemap::SourceMap::from_json_string(&b_map).expect("valid V3 map");
+    assert_eq!(parsed_b_map.get_source(0), Some("app.ts"));
+
+    for target in [CLOUDFLARE_WORKERD_V8, NODEJS_NODE_V8] {
+        let srv_res = compile_bundle(
+            minified_chunk,
+            &[],
+            &CompileOptions {
+                file_path: "srv.mjs",
+                source_map_json: None,
+                target,
+                enable_adapters: true,
+                enable_const_fold: true,
+                minify: true,
+                compute_gzip_stats: false,
+            },
+        )
+        .expect("server/worker compile should succeed");
+        assert!(
+            srv_res.code.contains("Array.isArray"),
+            "distinct target {} must keep hot-loop deforest active in Balanced mode:\n{}",
+            target.triple,
+            srv_res.code
+        );
+    }
+}

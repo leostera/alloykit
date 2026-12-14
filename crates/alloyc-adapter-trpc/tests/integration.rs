@@ -428,4 +428,12 @@ export default {
         out.contains("_jsonlStream(") && out.contains("transfer-encoding"),
         "must emit native JSONL batch stream producer:\n{out}"
     );
+    assert!(
+        out.contains("Cannot mix procedure types in call:")
+            && out.contains("Invalid connection params shape")
+            && out.contains("Not JSON-parsable query params")
+            && out.contains("split(\";\",1)[0].trim()!==\"application/json\"")
+            && out.contains("new URLSearchParams(ru.slice(qi,ue))"),
+        "must enforce strict Content-Type, mixed-procedure-type rejection, connectionParams validation, and WHATWG URLSearchParams(ru.slice(qi,ue)) before execution:\n{out}"
+    );
 }

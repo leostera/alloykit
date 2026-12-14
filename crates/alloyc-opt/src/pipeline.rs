@@ -244,10 +244,98 @@ fn finish_from_parsed<'a>(
     program: Program<'a>,
     code: &str,
     initial_code: &str,
+    bundle_code: &str,
     chain: &mut EditOffsetChain,
     options: &CompileOptions<'_>,
     parsed_input_map: Option<&OwnedSourceMap>,
+    allow_cost_guard: bool,
 ) -> Result<FinishOutput, CompileError> {
+    let base_chain_empty = chain.is_empty();
+    let base_chain = allow_cost_guard.then(|| chain.clone());
+    let (cand, fe0_fired, ran_generic_edits) = finish_from_parsed_inner(
+        allocator,
+        program,
+        code,
+        initial_code,
+        chain,
+        options,
+        parsed_input_map,
+    )?;
+    let explicit_comptime = fe0_fired && code.contains("@alloykit/comptime");
+    if !allow_cost_guard || explicit_comptime {
+        return Ok(cand);
+    }
+    let mut best_cost = (gzip_size(cand.code.as_bytes()), cand.code.len());
+    let mut best = cand;
+
+    if ran_generic_edits
+        && let Some(ref b_chain) = base_chain
+    {
+        let t_dm = Instant::now();
+        let (dm_code, dm_map) = if options.minify || options.source_map_json.is_some() {
+            let chain_ctx = ChainedSourceContext {
+                original_bundle: initial_code,
+                post_edit_code: code,
+                chain: b_chain,
+            };
+            let min_out = minify_js_with_parsed_chain(
+                code,
+                &MinifyOptions {
+                    file_path: options.file_path,
+                    mangle: options.minify,
+                    input_map_json: options.source_map_json,
+                },
+                parsed_input_map,
+                Some(&chain_ctx),
+            )?;
+            (min_out.code, min_out.source_map)
+        } else {
+            (code.to_string(), None)
+        };
+        let dm_cost = (gzip_size(dm_code.as_bytes()), dm_code.len());
+        if dm_cost < best_cost {
+            best_cost = dm_cost;
+            best = FinishOutput {
+                code: dm_code,
+                source_map: dm_map,
+                const_fold_sites: 0,
+                const_fold_ms: best.const_fold_ms,
+                minify_ms: round_ms(t_dm.elapsed()),
+            };
+        }
+    }
+
+    if options.minify && base_chain_empty {
+        let pt_ref = if options.source_map_json.is_some() {
+            initial_code
+        } else {
+            bundle_code
+        };
+        let pt_cost = (gzip_size(pt_ref.as_bytes()), pt_ref.len());
+        if pt_cost < best_cost {
+            best = FinishOutput {
+                code: pt_ref.to_string(),
+                source_map: options.source_map_json.map(str::to_owned),
+                const_fold_sites: 0,
+                const_fold_ms: best.const_fold_ms,
+                minify_ms: best.minify_ms,
+            };
+        }
+    }
+
+    Ok(best)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_from_parsed_inner<'a>(
+    allocator: &'a Allocator,
+    program: Program<'a>,
+    code: &str,
+    initial_code: &str,
+    chain: &mut EditOffsetChain,
+    options: &CompileOptions<'_>,
+    parsed_input_map: Option<&OwnedSourceMap>,
+) -> Result<(FinishOutput, bool, bool), CompileError> {
     let t_cf = Instant::now();
     if !options.enable_const_fold {
         let const_fold_ms = round_ms(t_cf.elapsed());
@@ -274,13 +362,17 @@ fn finish_from_parsed<'a>(
         } else {
             (code.to_string(), None)
         };
-        return Ok(FinishOutput {
-            code: out_code,
-            source_map: out_map,
-            const_fold_sites: 0,
-            const_fold_ms,
-            minify_ms: round_ms(t_min.elapsed()),
-        });
+        return Ok((
+            FinishOutput {
+                code: out_code,
+                source_map: out_map,
+                const_fold_sites: 0,
+                const_fold_ms,
+                minify_ms: round_ms(t_min.elapsed()),
+            },
+            false,
+            false,
+        ));
     }
 
     // Whole-program optimizer pipeline reusing parsed Oxc ASTs across every consecutive
@@ -302,9 +394,11 @@ fn finish_from_parsed<'a>(
     let mut first_dirty: Option<(usize, Vec<TextEdit>)> = None;
 
     // Pass 0..9 fast path on the borrowed `(allocator, &program, code)`
+    let mut fe0_fired = false;
     {
         let fe0 = run_fuel_eval_pass(&program, code);
         if !fe0.edits.is_empty() {
+            fe0_fired = true;
             const_fold_sites += fe0.compiled_sites;
             first_dirty = Some((1, fe0.edits));
         }
@@ -474,10 +568,15 @@ fn finish_from_parsed<'a>(
             const_fold_sites += sb0.rewritten_loops;
             merge_non_overlapping_edits(&mut batch_edits, sb0.edits);
         }
+        // Amortize the ~520B `__ak_unpin` chunked-copy helper in Balanced mode across >= 8
+        // escaping slice sites so 1-2 slice sites in small bundles never bloat raw/gzip size.
         let su0 = run_string_unpin_pass(&program, code, &options.target);
-        if !su0.edits.is_empty() {
-            const_fold_sites += su0.unpinned_slices + su0.unpinned_subarrays;
-            merge_non_overlapping_edits(&mut batch_edits, su0.edits);
+        let su0_sites = su0.unpinned_slices + su0.unpinned_subarrays;
+        if !su0.edits.is_empty()
+            && (options.target.optimize == OptimizePreset::Speed || su0_sites >= 8)
+            && merge_non_overlapping_edits(&mut batch_edits, su0.edits)
+        {
+            const_fold_sites += su0_sites;
         }
         if !batch_edits.is_empty() {
             first_dirty = Some((18, batch_edits));
@@ -595,13 +694,17 @@ fn finish_from_parsed<'a>(
         } else {
             (code.to_string(), None)
         };
-        return Ok(FinishOutput {
-            code: out_code,
-            source_map: out_map,
-            const_fold_sites: 0,
-            const_fold_ms,
-            minify_ms: round_ms(t_min.elapsed()),
-        });
+        return Ok((
+            FinishOutput {
+                code: out_code,
+                source_map: out_map,
+                const_fold_sites: 0,
+                const_fold_ms,
+                minify_ms: round_ms(t_min.elapsed()),
+            },
+            false,
+            false,
+        ));
     };
     normalize_token_boundary_edits(code, &mut first_edits);
     let mut cur_code = {
@@ -830,8 +933,13 @@ fn finish_from_parsed<'a>(
                         const_fold_sites += sb.rewritten_loops;
                         merge_non_overlapping_edits(&mut batch, sb.edits);
                         let su = run_string_unpin_pass(&parsed.program, &cur_code, &options.target);
-                        const_fold_sites += su.unpinned_slices + su.unpinned_subarrays;
-                        merge_non_overlapping_edits(&mut batch, su.edits);
+                        let su_sites = su.unpinned_slices + su.unpinned_subarrays;
+                        if !su.edits.is_empty()
+                            && (options.target.optimize == OptimizePreset::Speed || su_sites >= 8)
+                            && merge_non_overlapping_edits(&mut batch, su.edits)
+                        {
+                            const_fold_sites += su_sites;
+                        }
                         batch
                     }
                 }
@@ -948,13 +1056,17 @@ fn finish_from_parsed<'a>(
             } else {
                 (cur_code, None)
             };
-            return Ok(FinishOutput {
-                code: out_code,
-                source_map: out_map,
-                const_fold_sites,
-                const_fold_ms,
-                minify_ms: round_ms(t_min.elapsed()),
-            });
+            return Ok((
+                FinishOutput {
+                    code: out_code,
+                    source_map: out_map,
+                    const_fold_sites,
+                    const_fold_ms,
+                    minify_ms: round_ms(t_min.elapsed()),
+                },
+                fe0_fired,
+                true,
+            ));
         }
     }
 
@@ -990,13 +1102,17 @@ fn finish_from_parsed<'a>(
     } else {
         (cur_code, None)
     };
-    Ok(FinishOutput {
-        code: out_code,
-        source_map: out_map,
-        const_fold_sites,
-        const_fold_ms,
-        minify_ms: round_ms(t_min.elapsed()),
-    })
+    Ok((
+        FinishOutput {
+            code: out_code,
+            source_map: out_map,
+            const_fold_sites,
+            const_fold_ms,
+            minify_ms: round_ms(t_min.elapsed()),
+        },
+        fe0_fired,
+        true,
+    ))
 }
 
 /// Atomic edit batcher: merges edits from a subsequent independent pass into `acc` ONLY IF
@@ -1038,9 +1154,11 @@ fn merge_non_overlapping_edits(acc: &mut Vec<TextEdit>, incoming: Vec<TextEdit>)
 fn finish_from_code(
     code: &str,
     initial_code: &str,
+    bundle_code: &str,
     chain: &mut EditOffsetChain,
     options: &CompileOptions<'_>,
     parsed_input_map: Option<&OwnedSourceMap>,
+    allow_cost_guard: bool,
 ) -> Result<FinishOutput, CompileError> {
     if !options.enable_const_fold && !options.minify && options.source_map_json.is_none() {
         return Ok(FinishOutput {
@@ -1064,9 +1182,11 @@ fn finish_from_code(
         parsed.program,
         code,
         initial_code,
+        bundle_code,
         chain,
         options,
         parsed_input_map,
+        allow_cost_guard,
     )
 }
 
@@ -1367,14 +1487,18 @@ pub fn compile_bundle_with_hints(
                     }
                 }
                 if first_edits.is_none() && !has_post_hints {
+                    let allow_cg = options.target.enforce_generic_gzip_budget()
+                        && ad_state.adapter_sites == 0;
                     let finish = finish_from_parsed(
                         &alloc0,
                         parsed0.program,
                         &cur_code,
                         &initial_code,
+                        bundle_code,
                         &mut chain,
                         options,
                         parsed_input_map,
+                        allow_cg,
                     )?;
                     return Ok(build_compile_result(
                         bundle_code,
@@ -1436,14 +1560,18 @@ pub fn compile_bundle_with_hints(
                     && hints.imports.is_none_or(ChunkImportProvenance::is_empty)
                 {
                     if ad_state.erased_packages.is_empty() {
+                        let allow_cg = options.target.enforce_generic_gzip_budget()
+                            && ad_state.adapter_sites == 0;
                         let finish = finish_from_parsed(
                             &alloc_a,
                             parsed_a.program,
                             &cur_code,
                             &initial_code,
+                            bundle_code,
                             &mut chain,
                             options,
                             parsed_input_map,
+                            allow_cg,
                         )?;
                         return Ok(build_compile_result(
                             bundle_code,
@@ -1475,14 +1603,18 @@ pub fn compile_bundle_with_hints(
                     );
                     if out.edits.is_empty() {
                         let erase_ms = round_ms(t_erase.elapsed());
+                        let allow_cg = options.target.enforce_generic_gzip_budget()
+                            && ad_state.adapter_sites == 0;
                         let finish = finish_from_parsed(
                             &alloc_a,
                             parsed_a.program,
                             &cur_code,
                             &initial_code,
+                            bundle_code,
                             &mut chain,
                             options,
                             parsed_input_map,
+                            allow_cg,
                         )?;
                         return Ok(build_compile_result(
                             bundle_code,
@@ -1498,12 +1630,17 @@ pub fn compile_bundle_with_hints(
                     chain.record_pass(&cur_code, &out.edits);
                     let erased_code = apply_text_edits(&cur_code, &out.edits);
                     let erase_ms = round_ms(t_erase.elapsed());
+                    let allow_cg = options.target.enforce_generic_gzip_budget()
+                        && ad_state.adapter_sites == 0
+                        && out.deleted_statements == 0;
                     let finish = finish_from_code(
                         &erased_code,
                         &initial_code,
+                        bundle_code,
                         &mut chain,
                         options,
                         parsed_input_map,
+                        allow_cg,
                     )?;
                     return Ok(build_compile_result(
                         bundle_code,
@@ -1580,14 +1717,18 @@ pub fn compile_bundle_with_hints(
         );
         if out.edits.is_empty() {
             let erase_ms = round_ms(t_erase.elapsed());
+            let allow_cg = options.target.enforce_generic_gzip_budget()
+                && ad_state.adapter_sites == 0;
             let finish = finish_from_parsed(
                 &alloc_e,
                 parsed_e.program,
                 &cur_code,
                 &initial_code,
+                bundle_code,
                 &mut chain,
                 options,
                 parsed_input_map,
+                allow_cg,
             )?;
             return Ok(build_compile_result(
                 bundle_code,
@@ -1603,12 +1744,17 @@ pub fn compile_bundle_with_hints(
         chain.record_pass(&cur_code, &out.edits);
         cur_code = apply_text_edits(&cur_code, &out.edits);
         let erase_ms = round_ms(t_erase.elapsed());
+        let allow_cg = options.target.enforce_generic_gzip_budget()
+            && ad_state.adapter_sites == 0
+            && out.deleted_statements == 0;
         let finish = finish_from_code(
             &cur_code,
             &initial_code,
+            bundle_code,
             &mut chain,
             options,
             parsed_input_map,
+            allow_cg,
         )?;
         return Ok(build_compile_result(
             bundle_code,
@@ -1623,12 +1769,15 @@ pub fn compile_bundle_with_hints(
     }
 
     let erase_ms = round_ms(t_erase.elapsed());
+    let allow_cg = options.target.enforce_generic_gzip_budget() && ad_state.adapter_sites == 0;
     let finish = finish_from_code(
         &cur_code,
         &initial_code,
+        bundle_code,
         &mut chain,
         options,
         parsed_input_map,
+        allow_cg,
     )?;
     Ok(build_compile_result(
         bundle_code,

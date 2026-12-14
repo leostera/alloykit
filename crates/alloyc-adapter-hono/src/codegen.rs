@@ -330,11 +330,11 @@ get res(){{if(!this._res){{const h=new Headers();this._applyH(h);this._h=null;th
 set res(v){{if(this._res&&v&&v!==this._res){{const h=new Headers(v.headers);this._res.headers.forEach((val,k)=>{{const lk=k.toLowerCase();if(lk===\"content-type\")return;if(lk===\"set-cookie\")h.append(k,val);else if(lk===\"vary\"){{const cur=h.get(\"vary\");if(!cur)h.set(\"vary\",val);else if(!cur.includes(val))h.set(\"vary\",val+\", \"+cur)}}else if(!h.has(k))h.set(k,val)}});this._applyH(h);this._h=null;v=new Response(v.body,{{status:v.status,statusText:v.statusText,headers:h}})}}this._res=v;this.finalized=true}}\
 _applyH(h){{if(!this._h)return;for(let i=0;i<this._h.length;i++){{const[k,val,app]=this._h[i];if(val===undefined)h.delete(k);else if(app)h.append(k,val);else if(!h.has(k)||k.toLowerCase()!==\"set-cookie\")h.set(k,val);else h.append(k,val)}}}}\
 get status(){{return s=>{{this._st=s}}}}\
-get header(){{return(k,v,o)=>{{const app=!!(o&&o.append);if(this._res){{try{{if(v===undefined)this._res.headers.delete(k);else if(app)this._res.headers.append(k,v);else this._res.headers.set(k,v)}}catch(_){{const h=new Headers(this._res.headers);if(v===undefined)h.delete(k);else if(app)h.append(k,v);else h.set(k,v);this._res=new Response(this._res.body,{{status:this._res.status,statusText:this._res.statusText,headers:h}})}}return}}if(!this._h)this._h=[];this._h.push([k,v,app])}}}}\
+get header(){{return(k,v,o)=>{{const app=!!(o&&o.append);if(this._res){{if(!(this._res instanceof Response))this._res=new Response(this._res.body,this._res);try{{if(v===undefined)this._res.headers.delete(k);else if(app)this._res.headers.append(k,v);else this._res.headers.set(k,v)}}catch(_){{const h=new Headers(this._res.headers);if(v===undefined)h.delete(k);else if(app)h.append(k,v);else h.set(k,v);this._res=new Response(this._res.body,{{status:this._res.status,statusText:this._res.statusText,headers:h}})}}return}}if(!this._h)this._h=[];this._h.push([k,v,app])}}}}\
 get get(){{return k=>this._var?this._var.get(k):undefined}}\
 get set(){{return(k,v)=>{{if(!this._var)this._var=new Map();this._var.set(k,v)}}}}\
 get var(){{return this._var?Object.fromEntries(this._var.entries()):{{}}}}\
-_mkH(ct,extra){{if(!this._h&&!this._res&&!extra)return ct?{{\"content-type\":ct}}:undefined;const h=this._res?new Headers(this._res.headers):new Headers();this._applyH(h);this._h=null;if(ct)h.set(\"content-type\",ct);if(extra){{const eh=new Headers(extra);eh.forEach((v,k)=>{{if(k.toLowerCase()===\"set-cookie\")h.append(k,v);else h.set(k,v)}})}}return h}}\
+_mkH(ct,extra){{if(!this._h&&!this._res&&!extra)return ct?{{\"content-type\":ct}}:undefined;let h;if(this._res){{h=new Headers(this._res.headers)}}else{{h=new Headers();this._applyH(h);this._h=null}}if(ct)h.set(\"content-type\",ct);if(extra){{const eh=new Headers(extra);eh.forEach((v,k)=>{{if(k.toLowerCase()===\"set-cookie\")h.append(k,v);else h.set(k,v)}})}}return h}}\
 _fin(r){{if(!this.finalized){{this._res=r;this.finalized=true}}return r}}\
 get json(){{return(d,s,h)=>{{{ctx_json_fast}const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(b,{{status:st,headers:this._mkH(\"application/json\",h||(s&&s.headers))}}))}}}}\
 get text(){{return(t,s,h)=>{{if(!this._h&&!this._res&&!this._st&&!s&&!h&&!this.finalized)return this._fin(new Response(t));const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(t,{{status:st,headers:this._mkH(\"text/plain; charset=UTF-8\",h||(s&&s.headers))}}))}}}}\
@@ -356,8 +356,9 @@ get render(){{return(x,...a)=>this._rnd?this._rnd(x,...a):this.html(x)}}}}\
             "function {rc}(c,hs,nf,oe,mr){{\
 if(mr)c.req._mr=mr;\
 let i=-1,reachedEnd=false;\
-function handleErr(rawE){{const e={c}_E(rawE);c.error=e;const er=oe(e,c);if(er&&typeof er.then===\"function\")return er.then(r=>{{if(r instanceof Response){{c._res=r;c.finalized=true}}}});if(er instanceof Response){{c._res=er;c.finalized=true}}return {c}_RV}}\
-function runNf(){{try{{const nfr=nf(c);if(nfr&&typeof nfr.then===\"function\")return nfr.then(r=>{{if(r instanceof Response){{c.res=r}}}},handleErr);if(nfr instanceof Response){{c.res=nfr}}return {c}_RV}}catch(e){{return handleErr(e)}}}}\
+function outerErr(rawE){{const e={c}_E(rawE);c.error=e;return oe(e,c)}}\
+function handleErr(rawE){{try{{const e={c}_E(rawE);c.error=e;const er=oe(e,c);if(er&&typeof er.then===\"function\")return er.then(r=>{{if(r)c.res=r}});if(er)c.res=er;return {c}_RV}}catch(e2){{return Promise.reject(e2)}}}}\
+function runNf(){{try{{const nfr=nf(c);if(nfr&&typeof nfr.then===\"function\")return nfr.then(r=>{{if(r)c.res=r}},handleErr);if(nfr)c.res=nfr;return {c}_RV}}catch(e){{return handleErr(e)}}}}\
 function step(k){{\
 if(k<=i)return Promise.reject(new Error(\"next() called multiple times\"));\
 i=k;\
@@ -369,16 +370,18 @@ c.req.routeIndex=k;c.req._lri=k;c.req._p=ep;\
 function onErr(e){{const er=handleErr(e);if(er!=={c}_RV)return er.finally(()=>{{c.req.routeIndex=prevIdx;c.req._p=prevP}});c.req.routeIndex=prevIdx;c.req._p=prevP;return er}}\
 try{{\
 const r=h(c,()=>step(k+1));\
-if(r&&typeof r.then===\"function\")return r.then(v=>{{c.req.routeIndex=prevIdx;c.req._p=prevP;if(v instanceof Response&&!c.finalized){{c.res=v}}}},onErr);\
+if(r&&typeof r.then===\"function\")return r.then(v=>{{c.req.routeIndex=prevIdx;c.req._p=prevP;if(v&&!c.finalized){{c.res=v}}}},onErr);\
 c.req.routeIndex=prevIdx;c.req._p=prevP;\
-if(r instanceof Response&&!c.finalized){{c.res=r}}\
+if(r&&!c.finalized){{c.res=r}}\
 return {c}_RV;\
 }}catch(e){{return onErr(e)}}\
 }}\
-function fin(){{if(!c.finalized){{const nr=(!reachedEnd&&hs.length>2)?handleErr(new Error(\"Context is not finalized. Did you forget to return a Response object or `await next()`?\")):runNf();if(nr!=={c}_RV)return nr.then(()=>c.res)}}return c.res}}\
+function fin(){{if(!c.finalized){{if(!reachedEnd&&hs.length>2)return outerErr(new Error(\"Context is not finalized. Did you forget to return a Response object or `await next()`?\"));try{{const nr=runNf();if(nr!=={c}_RV)return nr.then(()=>c.res,outerErr)}}catch(e){{return outerErr(e)}}}}return c.res}}\
+try{{\
 const p=step(0);\
 if(p==={c}_RV)return fin();\
-return p.then(fin);\
+return p.then(fin,outerErr);\
+}}catch(e){{return outerErr(e)}}\
 }}",
             rc = rt.run_chain,
             c = rt.ctx_class

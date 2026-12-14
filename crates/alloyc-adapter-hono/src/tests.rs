@@ -866,4 +866,25 @@ fn head_requests_strip_body_on_404_and_500_and_lazy_headers_skip_top_level_alloc
     );
 }
 
+#[test]
+fn non_response_handler_return_isolates_error_headers_like_upstream_hono() {
+    let (out, res) = run_adapter(
+        r#"
+        const app = new Hono();
+        app.use("*", async (c, next) => { await next(); c.res.headers.set("X-Powered-By", "Hono"); });
+        app.use("*", async (c, next) => { await next(); c.header("X-Response-Time", "1ms"); });
+        app.onError((err, c) => c.text("Custom Error Message", 500));
+        app.get("/type-error", () => "return not Response instance");
+        export default app;
+        "#,
+    );
+    assert_eq!(res.compiled_sites, 1, "{out}");
+    assert!(
+        out.contains("if(r&&!c.finalized){c.res=r}")
+            && out.contains("if(!(this._res instanceof Response))this._res=new Response(this._res.body,this._res)")
+            && out.contains("function outerErr(rawE)"),
+        "non-Response handler return must assign c.res and unwind outer middleware via outerErr:\n{out}"
+    );
+}
+
 

@@ -299,6 +299,22 @@ pub fn emit_trpc_dispatch(
     decl_lines.push(format!("      throw {}({v_path});", refs.not_found_error));
     decl_lines.push("  }".to_string());
     decl_lines.push("}".to_string());
+    let type_props: Vec<String> = ir
+        .procedures
+        .iter()
+        .map(|p| {
+            let key = if p.path == "__proto__" {
+                "[\"__proto__\"]".to_string()
+            } else {
+                js_string_literal(&p.path)
+            };
+            format!("{key}: {}", js_string_literal(p.kind.as_str()))
+        })
+        .collect();
+    decl_lines.push(format!(
+        "{fn_name}._t = Object.assign(Object.create(null), {{ {} }});",
+        type_props.join(", ")
+    ));
 
     EmittedTrpcDispatch {
         dispatch_fn_decl: decl_lines.join("\n"),
@@ -604,21 +620,13 @@ if(!h.has(\"vary\"))h.set(\"vary\",\"trpc-accept, accept\");\
 if(allow&&!h.has(\"allow\"))h.set(\"allow\",allow);\
 return new Response(JSON.stringify(body),{{status:st,headers:h}});\
 }}\
-function {prefix}_qp(q,k){{\
-if(q.length===0)return null;\
-const pf=k+\"=\";\
-let s=0;\
-while(s<=q.length){{\
-let e=q.indexOf(\"&\",s);\
-if(e===-1)e=q.length;\
-const seg=q.slice(s,e);\
-if(seg.startsWith(pf)){{\
-const raw=seg.slice(pf.length);\
-return raw.includes(\"%\")||raw.includes(\"+\")?decodeURIComponent(raw.replace(/\\+/g,\" \")):raw;\
-}}\
-s=e+1;\
-}}\
-return null;\
+function {prefix}_parseCp(s,errCls){{\
+let p;\
+try{{p=JSON.parse(s)}}catch(cause){{throw new errCls({{code:\"PARSE_ERROR\",message:\"Not JSON-parsable query params\",cause}})}}\
+if(p===null)return null;\
+if(Object.prototype.toString.call(p)!==\"[object Object]\")throw new errCls({{code:\"PARSE_ERROR\",message:\"Invalid connection params shape\"}});\
+for(const v of Object.values(p))if(typeof v!==\"string\")throw new errCls({{code:\"PARSE_ERROR\",message:\"Invalid connection params shape\"}});\
+return p;\
 }}\
 function {prefix}_getAc(h){{const ta=h.get(\"trpc-accept\");if(ta!==null)return ta;const a=h.get(\"accept\");return a!==null&&a.split(\",\").some(t=>t.trim()===\"application/jsonl\")?\"application/jsonl\":null}}\
 function {prefix}_jsonlStream(items,onErr,fmtErr){{\
@@ -634,12 +642,12 @@ function encode(v,pth,pend){{if(v===undefined)return[[]];const r=encAsync(v,pth,
 return new ReadableStream({{start(c){{ctrl=c;emitLine(ch=>{{const head=Object.create(null);for(let i=0;i<items.length;i++)head[String(i)]=encode(items[i],[i],ch);return head}});maybeClose()}}}});\
 }}\
 class {prefix}_CtxOpts{{\
-constructor(req,ib,rp,ps,m,ac){{this.req=req;this._resHeaders=null;this._info=null;this._ib=ib;this._rp=rp;this._ps=ps;this._m=m;this._ac=ac}}\
+constructor(req,ib,rp,ps,rt,ac,cp){{this.req=req;this._resHeaders=null;this._info=null;this._ib=ib;this._rp=rp;this._ps=ps;this._rt=rt;this._ac=ac;this._cp=cp}}\
 get resHeaders(){{return this._resHeaders??(this._resHeaders=new Headers())}}\
 get info(){{\
 if(!this._info){{\
 const req=this.req;let cu=null;\
-this._info={{isBatchCall:this._ib,calls:this._ps??[this._rp],accept:this._ac,type:this._m===\"GET\"?\"query\":this._m===\"POST\"?\"mutation\":\"unknown\",connectionParams:null,signal:req.signal,get url(){{if(!cu)cu=new URL(req.url);return cu}}}};\
+this._info={{isBatchCall:this._ib,calls:this._ps??[this._rp],accept:this._ac,type:this._rt,connectionParams:this._cp,signal:req.signal,get url(){{if(!cu)cu=new URL(req.url);return cu}}}};\
 }}\
 return this._info;\
 }}\
@@ -651,43 +659,38 @@ return this._info;\
 const req=opts.req,method=req.method.toUpperCase();\
 if(method===\"HEAD\")return new Response(null,{{status:204}});\
 const ru=req.url,hi=ru.indexOf(\"#\"),ue=hi===-1?ru.length:hi,pe=ru.indexOf(\"://\"),ps=pe===-1?0:ru.indexOf(\"/\",pe+3);\
-let pn=\"/\",q=\"\";\
-if(ps!==-1&&ps<ue){{const qi=ru.indexOf(\"?\",ps);if(qi===-1||qi>=ue)pn=ru.slice(ps,ue);else{{pn=ru.slice(ps,qi);q=ru.slice(qi+1,ue)}}}}\
-const rp={prefix}_extPath(pn,opts.endpoint);\
-const ib=q.length>0&&{prefix}_qp(q,\"batch\")===\"1\";\
+let pn=\"/\",q=null;\
+if(ps!==-1&&ps<ue){{const qi=ru.indexOf(\"?\",ps);if(qi===-1||qi>=ue)pn=ru.slice(ps,ue);else{{pn=ru.slice(ps,qi);q=new URLSearchParams(ru.slice(qi,ue))}}}}\
+const rawRp={prefix}_extPath(pn,opts.endpoint);\
 const isDev={prefix}_isDev(isDevMode);\
 const ac={prefix}_getAc(req.headers),isStream=ac===\"application/jsonl\";\
-if(ib&&opts.batching?.enabled===false){{\
-const e=new {err}({{code:\"BAD_REQUEST\",message:\"Batching is not enabled on the server\"}});\
-opts.onError?.({{error:e,type:\"unknown\",path:undefined,input:undefined,ctx:undefined,req}});\
-const f={prefix}_fmtErr(e,undefined,isDev);\
-return {prefix}_jsonRes(f.payload,f.httpStatus,null);\
-}}\
-if(isStream&&!ib){{\
-const e=new {err}({{code:\"BAD_REQUEST\",message:\"Streaming requests must be batched (you can do a batch of 1)\"}});\
-opts.onError?.({{error:e,type:\"unknown\",path:undefined,input:undefined,ctx:undefined,req}});\
-const f={prefix}_fmtErr(e,undefined,isDev);\
-return {prefix}_jsonRes(f.payload,f.httpStatus,null);\
-}}\
+const failInfo=(e)=>{{opts.onError?.({{error:e,type:\"unknown\",path:undefined,input:undefined,ctx:undefined,req}});const f={prefix}_fmtErr(e,undefined,isDev);return {prefix}_jsonRes(f.payload,f.httpStatus,null)}};\
+let rp=rawRp;\
+if(rawRp.includes(\"%\")){{try{{rp=decodeURIComponent(rawRp)}}catch(cause){{return failInfo(new {err}({{code:\"BAD_REQUEST\",message:`Invalid URL-encoding in path \"${{rawRp}}\"`,cause}}))}}}}\
 if(method!==\"GET\"){{\
 const ct=req.headers.get(\"content-type\");\
-if(!ct){{\
-const e=new {err}({{code:\"UNSUPPORTED_MEDIA_TYPE\",message:\"Missing content-type header\"}});\
-opts.onError?.({{error:e,type:\"unknown\",path:undefined,input:undefined,ctx:undefined,req}});\
-const f={prefix}_fmtErr(e,undefined,isDev);\
-return {prefix}_jsonRes(f.payload,f.httpStatus,null);\
+if(!ct)return failInfo(new {err}({{code:\"UNSUPPORTED_MEDIA_TYPE\",message:\"Missing content-type header\"}}));\
+if(ct.toLowerCase().split(\";\",1)[0].trim()!==\"application/json\")return failInfo(new {err}({{code:\"UNSUPPORTED_MEDIA_TYPE\",message:`Unsupported content-type \"${{ct}}`}}));\
 }}\
-if(!ct.toLowerCase().includes(\"application/json\")){{\
-const e=new {err}({{code:\"UNSUPPORTED_MEDIA_TYPE\",message:`Unsupported content-type \"${{ct}}`}});\
-opts.onError?.({{error:e,type:\"unknown\",path:undefined,input:undefined,ctx:undefined,req}});\
-const f={prefix}_fmtErr(e,undefined,isDev);\
-return {prefix}_jsonRes(f.payload,f.httpStatus,null);\
-}}\
-}}\
+const ib=q?.get(\"batch\")===\"1\";\
 const paths=ib?rp.split(\",\"):null;\
+if(ib&&typeof opts.maxBatchSize===\"number\"&&paths.length>opts.maxBatchSize)return failInfo(new {err}({{code:\"BAD_REQUEST\",message:\"Batch call exceeds maximum size\"}}));\
+const pt=dispatch._t,calls=paths??[rp];\
+let reqType=\"unknown\";\
+if(pt){{\
+const ts=[];\
+for(let i=0;i<calls.length;i++){{const t=pt[calls[i]];if(t&&!ts.includes(t))ts.push(t)}}\
+if(ts.length>1)return failInfo(new {err}({{code:\"BAD_REQUEST\",message:`Cannot mix procedure types in call: ${{ts.join(\", \")}}`}}));\
+if(ts.length===1)reqType=ts[0];\
+}}else{{reqType=method===\"GET\"?\"query\":method===\"POST\"?\"mutation\":\"unknown\"}}\
+let connParams=null;\
+if(q){{const cps=q.get(\"connectionParams\");if(cps!==null){{try{{connParams={prefix}_parseCp(cps,{err})}}catch(e){{return failInfo({to}(e))}}}}}}\
+const allowBatch=opts.allowBatching??opts.batching?.enabled??true;\
+if(ib&&allowBatch===false)return failInfo(new {err}({{code:\"BAD_REQUEST\",message:\"Batching is not enabled on the server\"}}));\
+if(isStream&&!ib)return failInfo(new {err}({{code:\"BAD_REQUEST\",message:\"Streaming requests must be batched (you can do a batch of 1)\"}}));\
 let co=null,ctx={{}};\
 if(opts.createContext){{\
-co=new {prefix}_CtxOpts(req,ib,rp,paths,method,ac);\
+co=new {prefix}_CtxOpts(req,ib,rp,paths,reqType,ac,connParams);\
 try{{const mc=opts.createContext(co);ctx={prefix}_isThen(mc)?await mc:mc}}catch(e){{\
 const te={to}(e);\
 opts.onError?.({{error:te,type:\"unknown\",path:undefined,input:undefined,ctx,req}});\
@@ -700,7 +703,7 @@ let pbl=false,pbp=null,pbs=undefined;\
 function loadBody(){{\
 if(pbl)return pbs;\
 if(method===\"GET\"){{\
-try{{const ip={prefix}_qp(q,\"input\");pbs=ip===null||ip.length===0?undefined:JSON.parse(ip);pbl=true;return pbs}}catch(e){{throw new {err}({{code:\"BAD_REQUEST\",message:e instanceof Error?e.message:\"Unable to parse JSON input\",cause:e}})}}\
+try{{const ip=q?.get(\"input\")??null;pbs=ip===null||ip.length===0?undefined:JSON.parse(ip);pbl=true;return pbs}}catch(e){{throw new {err}({{code:\"BAD_REQUEST\",message:e instanceof Error?e.message:\"Unable to parse JSON input\",cause:e}})}}\
 }}\
 if(!pbp){{\
 pbp=req.text().then(t=>{{try{{pbs=t.length===0?undefined:JSON.parse(t);pbl=true;return pbs}}catch(e){{throw new {err}({{code:\"BAD_REQUEST\",message:e instanceof Error?e.message:\"Unable to parse JSON input\",cause:e}})}}}},e=>{{throw new {err}({{code:\"BAD_REQUEST\",message:e instanceof Error?e.message:\"Unable to parse JSON input\",cause:e}})}});\
@@ -723,16 +726,18 @@ const k=String(idx);\
 return Object.hasOwn(c,k)?c[k]:undefined;\
 }};\
 if(isStream){{\
-const defType=method===\"GET\"?\"query\":method===\"POST\"?\"mutation\":\"unknown\";\
+const defType=reqType;\
+const h=rh?new Headers(rh):new Headers();\
+if(pt){{for(let i=0;i<paths.length;i++){{const t=pt[paths[i]];if(t){{const exp=t===\"mutation\"?\"POST\":\"GET\";if(method!==exp&&!h.has(\"allow\"))h.set(\"allow\",exp)}}}}}}\
 const items=paths.map(async(pp,idx)=>{{\
 try{{const data=await dispatch(pp,ctx,mkGci(idx),method);return{{result:Promise.resolve({{data:Promise.resolve(data)}})}}}}catch(e){{\
 const te={to}(e);\
-opts.onError?.({{error:te,type:te._procType??defType,path:pp,input:undefined,ctx,req}});\
+if(te._allow&&!h.has(\"allow\"))h.set(\"allow\",te._allow);\
+opts.onError?.({{error:te,type:te._procType??(pt?.[pp]??defType),path:pp,input:undefined,ctx,req}});\
 return {prefix}_fmtErr(te,pp,isDev).payload;\
 }}\
 }});\
-const strm={prefix}_jsonlStream(items,(e,pth)=>{{const te={to}(e),pp=paths[pth[0]];opts.onError?.({{error:te,type:te._procType??defType,path:pp,input:undefined,ctx,req}})}},(e,pth)=>{{const te={to}(e),pp=paths[pth[0]];return {prefix}_fmtErr(te,pp,isDev).payload.error}});\
-const h=rh?new Headers(rh):new Headers();\
+const strm={prefix}_jsonlStream(items,(e,pth)=>{{const te={to}(e),pp=paths[pth[0]];opts.onError?.({{error:te,type:te._procType??(pt?.[pp]??defType),path:pp,input:undefined,ctx,req}})}},(e,pth)=>{{const te={to}(e),pp=paths[pth[0]];return {prefix}_fmtErr(te,pp,isDev).payload.error}});\
 if(!h.has(\"content-type\"))h.set(\"content-type\",\"application/json\");\
 h.set(\"transfer-encoding\",\"chunked\");\
 if(!h.has(\"vary\"))h.set(\"vary\",\"trpc-accept, accept\");\
