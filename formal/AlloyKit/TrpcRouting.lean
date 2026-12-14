@@ -317,15 +317,20 @@ theorem per_request_factory_reinit_loses_state :
   refine ⟨fun () => 0, fun s () => (s + 1, s + 1), ?_⟩
   decide
 
+/-- Collect top-level `(segment, subtree)` entries defined by a router tree. -/
+def topEntries : RouterTree → List (Segment × RouterTree)
+  | .proc _ => []
+  | .router entries => entries
+  | .merge l r => topEntries l ++ topEntries r
+
 /-- Collect top-level segment keys defined by a router tree (matching
     `collect_top_level_router_keys` in `crates/alloyc-adapter-trpc/src/analyze.rs`). -/
-def topKeys : RouterTree → List Segment
-  | .proc _ => []
-  | .router entries => entries.map Prod.fst
-  | .merge l r => topKeys l ++ topKeys r
+def topKeys (t : RouterTree) : List Segment :=
+  (topEntries t).map Prod.fst
 
-/-- tRPC v11's `t.mergeRouters(r1, r2)` throws on duplicate keys; AlloyKit statically
-    requires disjoint merge keys and bails with `trpc.duplicate_merge_key` otherwise. -/
+/-- Static conservative guard in AlloyKit: true iff every `mergeRouters` node has
+    strictly disjoint top-level keys. The compiler declines ANY key overlap (including
+    same-procedure references) by falling back to native tRPC (`trpc.duplicate_merge_key`). -/
 def mergeDisjoint : RouterTree → Bool
   | .proc _ => true
   | .router entries => mergeDisjointEntries entries
@@ -337,45 +342,151 @@ where
     | [] => true
     | (_, child) :: tl => mergeDisjoint child && mergeDisjointEntries tl
 
-/-- Reference tRPC v11 semantics: returns `none` (throws duplicate key error) when
-    `mergeRouters` has colliding top-level keys, and `some (lookupTree tree p)` otherwise. -/
-def lookupTrpcV11 (tree : RouterTree) (p : Path) : Option (Option ProcId) :=
-  if mergeDisjoint tree then some (lookupTree tree p) else none
+/-- Structural equality on `RouterTree` (decidable boolean comparison for tRPC v11's
+    same-procedure vs different-procedure merge key check). -/
+def routerTreeEq : RouterTree → RouterTree → Bool
+  | .proc a, .proc b => a == b
+  | .router xs, .router ys => entriesEq xs ys
+  | .merge l1 r1, .merge l2 r2 => routerTreeEq l1 l2 && routerTreeEq r1 r2
+  | _, _ => false
+where
+  entriesEq : List (Segment × RouterTree) → List (Segment × RouterTree) → Bool
+    | [], [] => true
+    | (k1, v1) :: t1, (k2, v2) :: t2 => k1 == k2 && routerTreeEq v1 v2 && entriesEq t1 t2
+    | _, _ => false
 
-/-- Compiled flat lookup gated on `mergeDisjoint` (modeling `trpc.duplicate_merge_key` bailout). -/
-def lookupCompiled (tree : RouterTree) (p : Path) : Option (Option ProcId) :=
-  if mergeDisjoint tree then some (lookupFlat p (flattenTree [] tree)) else none
+/-- Reference tRPC v11 (verified on v11.14 and v11.36.9) duplicate-key check:
+    `t.mergeRouters(r1, r2)` throws `Duplicate key` ONLY when two merged routers bind the
+    same key to DIFFERENT values (`!routerTreeEq v1 v2`). When both routers reference the
+    exact same procedure `p` in `{ foo: p }`, tRPC v11 succeeds! -/
+def hasConflictingMergeKey : RouterTree → Bool
+  | .proc _ => false
+  | .router entries => hasConflictEntries entries
+  | .merge l r =>
+    hasConflictingMergeKey l || hasConflictingMergeKey r ||
+    (topEntries l).any (fun (k1, v1) =>
+      (topEntries r).any (fun (k2, v2) => k1 == k2 && !routerTreeEq v1 v2))
+where
+  hasConflictEntries : List (Segment × RouterTree) → Bool
+    | [] => false
+    | (_, child) :: tl => hasConflictingMergeKey child || hasConflictEntries tl
 
-/-- Main Theorem 1b (tRPC v11 disjoint merge soundness): gated on `mergeDisjoint`,
-    compiled flat dispatch is 100% equivalent to tRPC v11 lookup (including throwing/bailing
-    on duplicate `mergeRouters` keys). -/
+/-- Runtime outcome of tRPC v11 router execution (distinct from compiler fallback). -/
+inductive TrpcOutcome where
+  | ok (proc : Option ProcId)
+  | duplicateKey
+  deriving DecidableEq, Repr
+
+/-- Compile-time decision of AlloyKit's tRPC router flattener: either compiles to a flat
+    dispatch lookup or declines compilation with `fallback` (leaving native tRPC intact). -/
+inductive CompileOutcome where
+  | compiled (proc : Option ProcId)
+  | fallback
+  deriving DecidableEq, Repr
+
+/-- Reference tRPC v11 semantics: throws `duplicateKey` iff `hasConflictingMergeKey tree`,
+    otherwise performs normal router lookup (including succeeding when both merged routers
+    reference the exact same procedure `p`). -/
+def lookupTrpcV11 (tree : RouterTree) (p : Path) : TrpcOutcome :=
+  if hasConflictingMergeKey tree then .duplicateKey else .ok (lookupTree tree p)
+
+/-- AlloyKit's static compilation decision: compiles disjoint merges and declines EVERY
+    key overlap with `.fallback`. -/
+def compileTrpc (tree : RouterTree) (p : Path) : CompileOutcome :=
+  if mergeDisjoint tree then .compiled (lookupFlat p (flattenTree [] tree)) else .fallback
+
+/-- End-to-end runtime semantics of AlloyKit output: compiled flat dispatch when accepted,
+    or native tRPC v11 execution when the compiler returns `.fallback`. -/
+def evalWithFallback (tree : RouterTree) (p : Path) : TrpcOutcome :=
+  match compileTrpc tree p with
+  | .compiled proc => .ok proc
+  | .fallback => lookupTrpcV11 tree p
+
+/-- Helper: disjoint top-level keys imply no conflicting merge keys anywhere in the tree. -/
+theorem mergeDisjoint_implies_no_conflict :
+    ∀ t : RouterTree, mergeDisjoint t = true → hasConflictingMergeKey t = false
+  | .proc _, _ => rfl
+  | .router entries, h => by
+      simp only [mergeDisjoint, hasConflictingMergeKey] at h ⊢
+      exact entries_lemma entries h
+  | .merge l r, h => by
+      simp only [mergeDisjoint, Bool.and_eq_true, Bool.not_eq_true'] at h
+      obtain ⟨⟨hl, hr⟩, hdisj⟩ := h
+      have ihL := mergeDisjoint_implies_no_conflict l hl
+      have ihR := mergeDisjoint_implies_no_conflict r hr
+      simp only [hasConflictingMergeKey, ihL, ihR, Bool.false_or]
+      rw [Bool.eq_false_iff]
+      intro hconf
+      rw [List.any_eq_true] at hconf
+      obtain ⟨⟨k1, v1⟩, hmem1, hconf2⟩ := hconf
+      rw [List.any_eq_true] at hconf2
+      obtain ⟨⟨k2, v2⟩, hmem2, heq⟩ := hconf2
+      simp only [Bool.and_eq_true, beq_iff_eq] at heq
+      have hkey1 : k1 ∈ topKeys l := List.mem_map.mpr ⟨(k1, v1), hmem1, rfl⟩
+      have hkey2 : k1 ∈ topKeys r := heq.1 ▸ List.mem_map.mpr ⟨(k2, v2), hmem2, rfl⟩
+      have hcont : (topKeys r).contains k1 = true := List.elem_eq_true_of_mem hkey2
+      have hany : (topKeys l).any (fun k => (topKeys r).contains k) = true :=
+        List.any_eq_true.mpr ⟨k1, hkey1, hcont⟩
+      rw [hany] at hdisj
+      exact Bool.noConfusion hdisj
+where
+  entries_lemma :
+      ∀ es : List (Segment × RouterTree),
+        mergeDisjoint.mergeDisjointEntries es = true →
+        hasConflictingMergeKey.hasConflictEntries es = false
+    | [], _ => rfl
+    | (_, c) :: tl, h => by
+        simp only [mergeDisjoint.mergeDisjointEntries, Bool.and_eq_true] at h
+        simp only [hasConflictingMergeKey.hasConflictEntries,
+          mergeDisjoint_implies_no_conflict c h.1, entries_lemma tl h.2, Bool.or_self]
+
+/-- Main Theorem 1b (tRPC v11 soundness with distinct `Fallback` vs `DuplicateKey`):
+    for EVERY router tree — disjoint, identical-procedure overlap, or conflicting keys —
+    AlloyKit's compiled output (or native fallback) is 100% observationally equivalent to
+    tRPC v11. -/
 theorem flatten_disjoint_merge_equiv (tree : RouterTree) (p : Path) :
-    lookupCompiled tree p = lookupTrpcV11 tree p := by
-  unfold lookupCompiled lookupTrpcV11
-  cases mergeDisjoint tree
+    evalWithFallback tree p = lookupTrpcV11 tree p := by
+  unfold evalWithFallback compileTrpc
+  cases h : mergeDisjoint tree
   · rfl
-  · simp [flatten_router_equiv_tree]
+  · simp [lookupTrpcV11, mergeDisjoint_implies_no_conflict tree h, flatten_router_equiv_tree]
 
-/-- Necessity counterexample (tRPC v11): silently flattening conflicting `mergeRouters`
-    keys as last-writer-wins (`some (some 2)`) diverges from tRPC v11's duplicate-key throw
-    (`none`), proving the `trpc.duplicate_merge_key` bailout is necessary. -/
+/-- Necessity counterexample (conflicting keys): silently flattening `{ 1: p1 }` merged
+    with `{ 1: p2 }` as last-writer-wins (`.ok (some 2)`) diverges from tRPC v11's
+    `.duplicateKey` throw, while AlloyKit declines with `.fallback` and matches tRPC v11. -/
 theorem duplicate_merge_key_requires_bailout :
     let r1 : RouterTree := .router [(1, .proc 1), (2, .proc 10)]
     let r2 : RouterTree := .router [(1, .proc 2), (3, .proc 20)]
     let merged : RouterTree := .merge r1 r2
-    some (lookupFlat [1] (flattenTree [] merged)) ≠ lookupTrpcV11 merged [1] ∧
-    lookupCompiled merged [1] = lookupTrpcV11 merged [1] := by
+    TrpcOutcome.ok (lookupFlat [1] (flattenTree [] merged)) ≠ lookupTrpcV11 merged [1] ∧
+    lookupTrpcV11 merged [1] = .duplicateKey ∧
+    compileTrpc merged [1] = .fallback ∧
+    evalWithFallback merged [1] = lookupTrpcV11 merged [1] := by
   decide
 
-/-- Non-vacuity witness: disjoint `mergeRouters` compiles cleanly and preserves
-    lookup across both merged sub-routers. -/
+/-- Soundness witness (same-procedure overlap): when both routers reference the exact same
+    procedure `p` in `{ 1: p }`, tRPC v11 SUCCEEDS (`.ok (some 1)`), while AlloyKit
+    conservatively declines with `.fallback` (NOT `.duplicateKey`) and runtime fallback
+    still produces `.ok (some 1)`. -/
+theorem identical_procedure_overlap_falls_back_soundly :
+    let r1 : RouterTree := .router [(1, .proc 1), (2, .proc 10)]
+    let r2 : RouterTree := .router [(1, .proc 1), (3, .proc 20)]
+    let merged : RouterTree := .merge r1 r2
+    lookupTrpcV11 merged [1] = .ok (some 1) ∧
+    compileTrpc merged [1] = .fallback ∧
+    evalWithFallback merged [1] = .ok (some 1) := by
+  decide
+
+/-- Non-vacuity witness: disjoint `mergeRouters` compiles cleanly (`.compiled`) and
+    preserves lookup across both merged sub-routers. -/
 example :
     let r1 : RouterTree := .router [(1, .proc 1), (2, .proc 10)]
     let r2 : RouterTree := .router [(3, .proc 20)]
     let merged : RouterTree := .merge r1 r2
     mergeDisjoint merged = true ∧
-    lookupCompiled merged [1] = some (some 1) ∧
-    lookupCompiled merged [3] = some (some 20) := by
+    compileTrpc merged [1] = .compiled (some 1) ∧
+    compileTrpc merged [3] = .compiled (some 20) ∧
+    evalWithFallback merged [1] = lookupTrpcV11 merged [1] := by
   decide
 
 end AlloyKit.TrpcRouting

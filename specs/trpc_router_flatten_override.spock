@@ -1,59 +1,67 @@
 // Soundness of flattening t.mergeRouters(r1, r2) into an O(1) switch(path) table.
 //
 // In @trpc/server v11 (verified on 11.14 and 11.36.9), t.mergeRouters(r1, r2) throws
-// a runtime error when r1 and r2 define colliding top-level keys. Therefore the compiler
-// MUST statically detect colliding merge keys and bail out (`trpc.duplicate_merge_key`)
-// to native tRPC rather than silently compiling a last-writer-wins override table.
+// DuplicateKey ONLY when two merged routers bind the same key to DIFFERENT procedures;
+// when both routers reference the exact same procedure `p` in `{ foo: p }`, v11 succeeds.
+// AlloyKit conservatively declines EVERY overlapping key with `Fallback`
+// (`trpc.duplicate_merge_key`), delegating both SameProcOverlap (succeeds at runtime)
+// and ConflictingOverlap (throws DuplicateKey at runtime) to native tRPC v11.
 //
 // Code: crates/alloyc-adapter-trpc/src/analyze.rs (trpc.duplicate_merge_key),
 //       formal/AlloyKit/TrpcRouting.lean (flatten_disjoint_merge_equiv,
-//       duplicate_merge_key_requires_bailout).
+//       duplicate_merge_key_requires_bailout, identical_procedure_overlap_falls_back_soundly).
 
-const BAIL_ON_DUPLICATE_KEY: Bool;
+const BAIL_ON_OVERLAP: Bool;
 
-type MergeCase = | Disjoint | Colliding
-type Outcome = | Pending | CompiledDisjoint | BailedToNative | SilentOverride
+type MergeCase = | Disjoint | SameProcOverlap | ConflictingOverlap
+type NativeOutcome = | NativeOk | NativeDuplicateKey
+type CompileDecision = | Pending | Compiled | Fallback | SilentOverride
 
 struct State {
     merge_case: MergeCase,
-    outcome: Outcome,
+    native_res: NativeOutcome,
+    compile_dec: CompileDecision,
+    runtime_res: NativeOutcome,
 }
 
 impl State {
     action init() -> State {
         any mc: MergeCase {
+            let nat = if mc == ConflictingOverlap { NativeDuplicateKey } else { NativeOk };
             State {
                 merge_case: mc,
-                outcome: Pending,
+                native_res: nat,
+                compile_dec: Pending,
+                runtime_res: NativeOk,
             }
         }
     }
 
     action compile_merge(self) -> State {
-        require self.outcome == Pending;
-        let next_outcome = if self.merge_case == Disjoint {
-            CompiledDisjoint
-        } else if BAIL_ON_DUPLICATE_KEY {
-            BailedToNative
+        require self.compile_dec == Pending;
+        if self.merge_case == Disjoint {
+            Self { ..self, compile_dec: Compiled, runtime_res: NativeOk }
+        } else if BAIL_ON_OVERLAP {
+            // Conservative Fallback delegates execution to native tRPC v11:
+            // SameProcOverlap -> NativeOk, ConflictingOverlap -> NativeDuplicateKey.
+            Self { ..self, compile_dec: Fallback, runtime_res: self.native_res }
         } else {
-            SilentOverride
-        };
-        Self { ..self, outcome: next_outcome }
+            // Buggy silent last-writer-wins flatten always returns NativeOk, diverging on ConflictingOverlap!
+            Self { ..self, compile_dec: SilentOverride, runtime_res: NativeOk }
+        }
     }
 
     action next(self) -> State {
         self.compile_merge()
     }
 
-    // Native tRPC v11 accepts disjoint merges and throws on colliding keys.
-    // Compiled output must either compile disjoint graphs or bail to native tRPC on collision.
     fn matches_trpc_v11_semantics(self) -> Bool {
-        self.outcome != SilentOverride
+        self.compile_dec == Pending || self.runtime_res == self.native_res
     }
 }
 
 model fixed {
-    const BAIL_ON_DUPLICATE_KEY = true;
+    const BAIL_ON_OVERLAP = true;
     init = State::init;
     next = State::next;
     invariants = [State::matches_trpc_v11_semantics];
@@ -61,7 +69,7 @@ model fixed {
 }
 
 model buggy_silent_override {
-    const BAIL_ON_DUPLICATE_KEY = false;
+    const BAIL_ON_OVERLAP = false;
     init = State::init;
     next = State::next;
     invariants = [State::matches_trpc_v11_semantics];
