@@ -148,9 +148,12 @@ impl BundleAdapter for EffectAdapter {
             };
         }
 
-        // Pass 4: Compute which local compiled helpers are referenced, check full-erasure safety,
-        // then emit local compiled decls & prune dead Effect-only bindings only when 100% safe.
+        // Pass 4: Compute which local compiled helpers are referenced, prune any TaggedError
+        // classes referenced in uncompiled user code (e.g. `export function make() { return new Local({}); }`
+        // where external `Effect.gen` expects native `YieldableError` `[Symbol.iterator]`),
+        // then check full-erasure safety.
         let needed_local_cnames = compute_needed_local_cnames(&decl_state.local_decls, &edits);
+        prune_escaping_tagged_errors(ctx.program, &bundle_map, &edits, &mut decl_state);
 
         let all_effect_user_refs_eliminated = fallback_count == 0
             && !has_surviving_effect_ns_refs(
@@ -286,6 +289,9 @@ impl BundleAdapter for EffectAdapter {
 // ──────────────────────────────────────────────────────────────────────────────
 
 struct CandidateTaggedError {
+    class_name: String,
+    decl_start: usize,
+    decl_end: usize,
     start: usize,
     end: usize,
     tag: String,
@@ -432,6 +438,9 @@ fn register_class_decl<'a>(
     if !is_exported && !user_uses_equal_hash {
         if let Some((tag, super_span)) = match_tagged_error_class(cls, env) {
             state.candidate_tagged_errors.push(CandidateTaggedError {
+                class_name: name.to_string(),
+                decl_start: stmt_span.start as usize,
+                decl_end: stmt_span.end as usize,
                 start: super_span.start as usize,
                 end: super_span.end as usize,
                 tag,
@@ -491,6 +500,9 @@ fn register_top_var_decl<'a>(
             if !is_exported && !user_uses_equal_hash {
                 if let Some((tag, super_span)) = match_tagged_error_class(cls, env) {
                     state.candidate_tagged_errors.push(CandidateTaggedError {
+                        class_name: name.to_string(),
+                        decl_start: decl.span.start as usize,
+                        decl_end: decl.span.end as usize,
                         start: super_span.start as usize,
                         end: super_span.end as usize,
                         tag,
@@ -2059,6 +2071,60 @@ fn push_pat_scope<'a>(pat: &BindingPattern<'a>, scope: &mut alloyc_mir::ScopeSta
         }
         BindingPattern::AssignmentPattern(a) => push_pat_scope(&a.left, scope),
     }
+}
+
+/// Drops any `CandidateTaggedError` whose class identifier is referenced in uncompiled user
+/// code (outside all compiled Effect/Layer/Schema/Match edit spans). Such instances can escape
+/// to external `Effect.gen` callers that require Effect's native `YieldableError` `Symbol.iterator`.
+fn prune_escaping_tagged_errors(
+    program: &oxc_ast::ast::Program<'_>,
+    bundle_map: &EffectBundleMap,
+    edits: &[TextEdit],
+    decl_state: &mut DeclRegistrationState,
+) {
+    if decl_state.candidate_tagged_errors.is_empty() {
+        return;
+    }
+    let mut base_ignored: Vec<(usize, usize)> = edits
+        .iter()
+        .filter(|e| e.start < e.end)
+        .map(|e| (e.start, e.end))
+        .collect();
+    for pe in &decl_state.prunable_top_edits {
+        base_ignored.push((pe.start, pe.end));
+    }
+    for ld in &decl_state.local_decls {
+        if ld.is_single_decl {
+            base_ignored.push((ld.stmt_start, ld.stmt_end));
+        } else {
+            base_ignored.push((ld.declarator_start, ld.declarator_end));
+        }
+    }
+
+    decl_state.candidate_tagged_errors.retain(|te| {
+        let mut ignored = base_ignored.clone();
+        ignored.push((te.decl_start, te.decl_end));
+        let mut names = FxHashSet::default();
+        names.insert(te.class_name.clone());
+        let mut checker = SurvivingRefChecker {
+            ns_names: &names,
+            ignored_spans: &ignored,
+            scope: alloyc_mir::ScopeStack::new(),
+            found: false,
+        };
+        for (idx, stmt) in program.body.iter().enumerate() {
+            if bundle_map.lib_stmts.contains(&idx)
+                || matches!(stmt, Statement::ImportDeclaration(_))
+            {
+                continue;
+            }
+            checker.visit_statement(stmt);
+            if checker.found {
+                return false;
+            }
+        }
+        true
+    });
 }
 
 fn has_surviving_effect_ns_refs(

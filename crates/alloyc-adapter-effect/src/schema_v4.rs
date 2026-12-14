@@ -50,14 +50,21 @@ pub enum SchemaCheck {
     EndsWith(String),
     Includes(String),
     Trimmed,
-    Uuid,
+    /// Optional UUID version (1..=8). None matches RFC versions 1..=8 plus nil/max UUIDs,
+    /// matching effect@4.2.1 getUUIDRegExp.
+    Uuid(Option<u8>),
     Int,
     Finite,
     GreaterThan(f64),
     GreaterThanOrEqualTo(f64),
     LessThan(f64),
     LessThanOrEqualTo(f64),
-    Between { min: f64, max: f64 },
+    Between {
+        min: f64,
+        max: f64,
+        exclusive_min: bool,
+        exclusive_max: bool,
+    },
     MultipleOf(f64),
 }
 
@@ -503,7 +510,7 @@ impl<'a> SchemaParseEnv<'a> {
             return match member {
                 "isNonEmpty" | "isNonEmptyString" => Ok(SchemaCheck::NonEmpty),
                 "isTrimmed" => Ok(SchemaCheck::Trimmed),
-                "isUUID" => Ok(SchemaCheck::Uuid),
+                "isUUID" => Ok(SchemaCheck::Uuid(None)),
                 "isInt" => Ok(SchemaCheck::Int),
                 "isFinite" => Ok(SchemaCheck::Finite),
                 _ => Err(UnsupportedEffect::new(format!(
@@ -541,7 +548,7 @@ fn parse_schema_primitive(member: &str) -> Result<SchemaAst, UnsupportedEffect> 
         "Int" => Ok(SchemaAst::Number(vec![SchemaCheck::Int])),
         "Finite" => Ok(SchemaAst::Number(vec![SchemaCheck::Finite])),
         "NonEmptyString" => Ok(SchemaAst::String(vec![SchemaCheck::NonEmpty])),
-        "UUID" => Ok(SchemaAst::String(vec![SchemaCheck::Uuid])),
+        "UUID" => Ok(SchemaAst::String(vec![SchemaCheck::Uuid(None)])),
         other => Err(UnsupportedEffect::new(format!(
             "Unsupported Effect Schema v4 primitive: Schema.{other}"
         ))),
@@ -564,7 +571,7 @@ fn parse_schema_check_call(
         "isLength" | "length" => Ok(SchemaCheck::Length(eval_num(first_expr()?)?)),
         "isNonEmpty" | "isNonEmptyString" | "nonEmptyString" => Ok(SchemaCheck::NonEmpty),
         "isTrimmed" | "trimmed" => Ok(SchemaCheck::Trimmed),
-        "isUUID" => Ok(SchemaCheck::Uuid),
+        "isUUID" => parse_uuid_check(call),
         "isInt" | "int" => Ok(SchemaCheck::Int),
         "isFinite" | "finite" => Ok(SchemaCheck::Finite),
         "isGreaterThan" | "greaterThan" => Ok(SchemaCheck::GreaterThan(eval_num(first_expr()?)?)),
@@ -609,6 +616,33 @@ fn parse_schema_check_call(
     }
 }
 
+fn parse_uuid_check(
+    call: &oxc_ast::ast::CallExpression<'_>,
+) -> Result<SchemaCheck, UnsupportedEffect> {
+    if call.arguments.is_empty() {
+        return Ok(SchemaCheck::Uuid(None));
+    }
+    if call.arguments.len() > 1 {
+        return Err(UnsupportedEffect::new(
+            "Schema.isUUID with annotations/extra arguments unsupported",
+        ));
+    }
+    let arg = call.arguments[0]
+        .as_expression()
+        .ok_or_else(|| UnsupportedEffect::new("Schema.isUUID spread arg unsupported"))?;
+    let u = unwrap_parens(arg);
+    if matches!(u, Expression::Identifier(id) if id.name.as_str() == "undefined") {
+        return Ok(SchemaCheck::Uuid(None));
+    }
+    let v = eval_num(u)?;
+    if v.is_finite() && v.fract() == 0.0 && (1.0..=8.0).contains(&v) {
+        return Ok(SchemaCheck::Uuid(Some(v as u8)));
+    }
+    Err(UnsupportedEffect::new(
+        "Unsupported Schema.isUUID version argument",
+    ))
+}
+
 fn parse_between_check(
     call: &oxc_ast::ast::CallExpression<'_>,
 ) -> Result<SchemaCheck, UnsupportedEffect> {
@@ -622,6 +656,8 @@ fn parse_between_check(
         return Ok(SchemaCheck::Between {
             min: eval_num(a0)?,
             max: eval_num(a1)?,
+            exclusive_min: false,
+            exclusive_max: false,
         });
     }
     if call.arguments.len() == 1 {
@@ -630,19 +666,52 @@ fn parse_between_check(
         {
             let mut min = None;
             let mut max = None;
+            let mut exclusive_min = false;
+            let mut exclusive_max = false;
             for p in &obj.properties {
-                if let ObjectPropertyKind::ObjectProperty(prop) = p {
-                    if let Some(k) = prop_key_name(&prop.key) {
-                        if k == "minimum" {
-                            min = Some(eval_num(&prop.value)?);
-                        } else if k == "maximum" {
-                            max = Some(eval_num(&prop.value)?);
-                        }
+                let ObjectPropertyKind::ObjectProperty(prop) = p else {
+                    return Err(UnsupportedEffect::new(
+                        "Unsupported Schema.isBetween spread/method option",
+                    ));
+                };
+                let Some(k) = prop_key_name(&prop.key) else {
+                    return Err(UnsupportedEffect::new(
+                        "Unsupported dynamic key in Schema.isBetween",
+                    ));
+                };
+                match k.as_str() {
+                    "minimum" => min = Some(eval_num(&prop.value)?),
+                    "maximum" => max = Some(eval_num(&prop.value)?),
+                    "exclusiveMinimum" => {
+                        let Expression::BooleanLiteral(b) = unwrap_parens(&prop.value) else {
+                            return Err(UnsupportedEffect::new(
+                                "Schema.isBetween exclusiveMinimum must be boolean literal",
+                            ));
+                        };
+                        exclusive_min = b.value;
+                    }
+                    "exclusiveMaximum" => {
+                        let Expression::BooleanLiteral(b) = unwrap_parens(&prop.value) else {
+                            return Err(UnsupportedEffect::new(
+                                "Schema.isBetween exclusiveMaximum must be boolean literal",
+                            ));
+                        };
+                        exclusive_max = b.value;
+                    }
+                    _ => {
+                        return Err(UnsupportedEffect::new(format!(
+                            "Unsupported Schema.isBetween option: {k}"
+                        )));
                     }
                 }
             }
             if let (Some(min), Some(max)) = (min, max) {
-                return Ok(SchemaCheck::Between { min, max });
+                return Ok(SchemaCheck::Between {
+                    min,
+                    max,
+                    exclusive_min,
+                    exclusive_max,
+                });
             }
         }
     }
@@ -654,6 +723,10 @@ fn parse_between_check(
 /// Configuration for emitting a standalone Schema v4 JS validator arrow function.
 pub struct SchemaEmitConfig<'a> {
     pub fail_fn: &'a str,
+    /// Non-throwing failure constructor (`RuntimeKey::SchemaFail`) used inside union branch
+    /// probes so `decodeUnknownSync(Schema.Union([...]))` tries subsequent branches instead of
+    /// throwing on the first mismatch.
+    pub branch_fail_fn: &'a str,
     pub is_fail_fn: &'a str,
     /// True for `Schema.is()` predicates: validate in-place with zero struct/array clone allocations.
     pub validate_only: bool,
@@ -662,6 +735,7 @@ pub struct SchemaEmitConfig<'a> {
 struct EmitCtx<'a> {
     cfg: &'a SchemaEmitConfig<'a>,
     id_counter: usize,
+    in_union_branch: usize,
 }
 
 impl<'a> EmitCtx<'a> {
@@ -673,7 +747,12 @@ impl<'a> EmitCtx<'a> {
 
     fn fail_stmt(&self, path_expr: &str, msg: &str) -> String {
         let msg_lit = serde_json::to_string(msg).unwrap_or_else(|_| "\"invalid\"".to_string());
-        format!("return {}({path_expr}, {msg_lit});", self.cfg.fail_fn)
+        let f = if self.in_union_branch > 0 {
+            self.cfg.branch_fail_fn
+        } else {
+            self.cfg.fail_fn
+        };
+        format!("return {f}({path_expr}, {msg_lit});")
     }
 }
 
@@ -684,7 +763,11 @@ struct ObjectEmitHints<'a> {
 
 /// Compile a parsed Effect v4 `SchemaAst` into a standalone JS arrow function `((_v) => { ... return _v; })`.
 pub fn emit_schema_validator(ast: &SchemaAst, cfg: &SchemaEmitConfig<'_>) -> String {
-    let mut ctx = EmitCtx { cfg, id_counter: 0 };
+    let mut ctx = EmitCtx {
+        cfg,
+        id_counter: 0,
+        in_union_branch: 0,
+    };
     let body = emit_node(&mut ctx, ast, "_v", "\"$\"", None);
     format!("((_v) => {{\n{body}return _v;\n}})")
 }
@@ -744,10 +827,16 @@ fn emit_checks(ctx: &EmitCtx<'_>, v: &str, path_expr: &str, checks: &[SchemaChec
                 "if ({v}.trim() !== {v}) {}\n",
                 ctx.fail_stmt(path_expr, "expected trimmed string")
             ),
-            SchemaCheck::Uuid => format!(
-                "if (!/^[0-9a-fA-F]{{8}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{12}}$/.test({v})) {}\n",
-                ctx.fail_stmt(path_expr, "expected UUID")
-            ),
+            SchemaCheck::Uuid(version) => match version {
+                Some(ver) => format!(
+                    "if (!/^[0-9a-fA-F]{{8}}-[0-9a-fA-F]{{4}}-{ver}[0-9a-fA-F]{{3}}-[89abAB][0-9a-fA-F]{{3}}-[0-9a-fA-F]{{12}}$/.test({v})) {}\n",
+                    ctx.fail_stmt(path_expr, &format!("expected UUID v{ver}"))
+                ),
+                None => format!(
+                    "if (!/^([0-9a-fA-F]{{8}}-[0-9a-fA-F]{{4}}-[1-8][0-9a-fA-F]{{3}}-[89abAB][0-9a-fA-F]{{3}}-[0-9a-fA-F]{{12}}|00000000-0000-0000-0000-000000000000|[fF]{{8}}-[fF]{{4}}-[fF]{{4}}-[fF]{{4}}-[fF]{{12}})$/.test({v})) {}\n",
+                    ctx.fail_stmt(path_expr, "expected UUID")
+                ),
+            },
             SchemaCheck::Int => format!(
                 "if (!Number.isSafeInteger({v})) {}\n",
                 ctx.fail_stmt(path_expr, "expected integer")
@@ -776,19 +865,28 @@ fn emit_checks(ctx: &EmitCtx<'_>, v: &str, path_expr: &str, checks: &[SchemaChec
                 format_js_number(*n),
                 ctx.fail_stmt(path_expr, &format!("expected <= {}", format_js_number(*n)))
             ),
-            SchemaCheck::Between { min, max } => format!(
-                "if (!({v} >= {} && {v} <= {})) {}\n",
-                format_js_number(*min),
-                format_js_number(*max),
-                ctx.fail_stmt(
-                    path_expr,
-                    &format!(
-                        "expected between {} and {}",
-                        format_js_number(*min),
-                        format_js_number(*max)
+            SchemaCheck::Between {
+                min,
+                max,
+                exclusive_min,
+                exclusive_max,
+            } => {
+                let lo_op = if *exclusive_min { ">" } else { ">=" };
+                let hi_op = if *exclusive_max { "<" } else { "<=" };
+                format!(
+                    "if (!({v} {lo_op} {} && {v} {hi_op} {})) {}\n",
+                    format_js_number(*min),
+                    format_js_number(*max),
+                    ctx.fail_stmt(
+                        path_expr,
+                        &format!(
+                            "expected between {} and {}",
+                            format_js_number(*min),
+                            format_js_number(*max)
+                        )
                     )
                 )
-            ),
+            }
             SchemaCheck::MultipleOf(d) => emit_multiple_of_check(ctx, v, path_expr, *d),
         };
         out.push_str(&line);
@@ -896,16 +994,26 @@ fn emit_tuple(
         )
     );
     code.push_str(&emit_checks(ctx, v, path_expr, checks));
+    let mut items = Vec::with_capacity(elements.len());
+    let mut rewrites_any = false;
     for (i, el) in elements.iter().enumerate() {
         let item = ctx.next_var("_t");
-        code.push_str(&format!("let {item} = {v}[{i}];\n"));
-        code.push_str(&emit_node(
+        let elem_code = emit_node(
             ctx,
             el,
             &item,
             &format!("{path_expr} + \"[{i}]\""),
             None,
-        ));
+        );
+        if elem_code.contains(&format!("{item} = ")) {
+            rewrites_any = true;
+        }
+        code.push_str(&format!("let {item} = {v}[{i}];\n"));
+        code.push_str(&elem_code);
+        items.push(item);
+    }
+    if !ctx.cfg.validate_only && rewrites_any {
+        code.push_str(&format!("{v} = [{}];\n", items.join(", ")));
     }
     code
 }
@@ -938,6 +1046,9 @@ fn emit_struct(
     code
 }
 
+/// Matches `effect@4.2.1` `requiresOwnProperty`: `Reflect.ownKeys(Object.prototype)` + `"__proto__"`.
+/// Non-Object.prototype keys use `(key in v)` (allowing inherited properties like `Object.create({ x: 1 })`);
+/// Object.prototype keys require own properties so `{}` fails `Struct({ toString: Unknown })`.
 fn is_object_proto_key(name: &str) -> bool {
     matches!(
         name,
@@ -950,7 +1061,19 @@ fn is_object_proto_key(name: &str) -> bool {
             | "isPrototypeOf"
             | "propertyIsEnumerable"
             | "toLocaleString"
+            | "__defineGetter__"
+            | "__defineSetter__"
+            | "__lookupGetter__"
+            | "__lookupSetter__"
     )
+}
+
+fn emit_has_key_expr(v: &str, prop_name: &str, key_lit: &str) -> String {
+    if is_object_proto_key(prop_name) {
+        format!("Object.prototype.hasOwnProperty.call({v}, {key_lit})")
+    } else {
+        format!("({key_lit} in {v})")
+    }
 }
 
 fn emit_safe_prop_set(out_var: &str, prop_name: &str, key_lit: &str, val_expr: &str) -> String {
@@ -987,8 +1110,9 @@ fn emit_struct_required(
         let prop_var = ctx.next_var("_p");
         let prop_path = format!("{path_expr} + \".\" + {key_lit}");
         if !prop.schema.rejects_undefined() || is_object_proto_key(&prop.name) {
+            let has_key = emit_has_key_expr(v, &prop.name, &key_lit);
             code.push_str(&format!(
-                "if (!Object.prototype.hasOwnProperty.call({v}, {key_lit})) {}\n",
+                "if (!{has_key}) {}\n",
                 ctx.fail_stmt(&prop_path, "missing required property")
             ));
         }
@@ -1020,11 +1144,10 @@ fn emit_struct_with_optional(
         let prop_var = ctx.next_var("_p");
         let prop_path = format!("{path_expr} + \".\" + {key_lit}");
         let prop_check = emit_node(ctx, &prop.schema, &prop_var, &prop_path, None);
+        let has_key = emit_has_key_expr(v, &prop.name, &key_lit);
         match prop.optional {
             OptionalKind::Optional => {
-                code.push_str(&format!(
-                    "if (Object.prototype.hasOwnProperty.call({v}, {key_lit})) {{\n"
-                ));
+                code.push_str(&format!("if ({has_key}) {{\n"));
                 code.push_str(&format!("  let {prop_var} = {v}[{key_lit}];\n"));
                 code.push_str(&format!(
                     "  if ({prop_var} !== undefined) {{\n{prop_check}  }}\n"
@@ -1036,9 +1159,7 @@ fn emit_struct_with_optional(
                 code.push_str("}\n");
             }
             OptionalKind::OptionalKey => {
-                code.push_str(&format!(
-                    "if (Object.prototype.hasOwnProperty.call({v}, {key_lit})) {{\n"
-                ));
+                code.push_str(&format!("if ({has_key}) {{\n"));
                 code.push_str(&format!("  let {prop_var} = {v}[{key_lit}];\n"));
                 code.push_str(&prop_check);
                 if rebuild {
@@ -1050,7 +1171,7 @@ fn emit_struct_with_optional(
             OptionalKind::Required => {
                 if !prop.schema.rejects_undefined() || is_object_proto_key(&prop.name) {
                     code.push_str(&format!(
-                        "if (!Object.prototype.hasOwnProperty.call({v}, {key_lit})) {}\n",
+                        "if (!{has_key}) {}\n",
                         ctx.fail_stmt(&prop_path, "missing required property")
                     ));
                 }
@@ -1139,6 +1260,7 @@ fn emit_union(ctx: &mut EmitCtx<'_>, branches: &[SchemaAst], v: &str, path_expr:
     let ok_var = ctx.next_var("_uok");
     let res_var = ctx.next_var("_ur");
     let mut code = format!("let {ok_var} = false, {res_var};\n");
+    ctx.in_union_branch += 1;
     for branch in branches {
         let bv = ctx.next_var("_bv");
         let b_code = emit_node(ctx, branch, &bv, path_expr, None);
@@ -1147,6 +1269,7 @@ fn emit_union(ctx: &mut EmitCtx<'_>, branches: &[SchemaAst], v: &str, path_expr:
             ctx.cfg.is_fail_fn
         ));
     }
+    ctx.in_union_branch -= 1;
     code.push_str(&format!(
         "if (!{ok_var}) {}\n{v} = {res_var};\n",
         ctx.fail_stmt(path_expr, "union mismatch")

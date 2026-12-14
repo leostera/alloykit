@@ -1011,14 +1011,16 @@ impl<'a> AnalysisEnv<'a> {
         let mut parse_env =
             SchemaParseEnv::new(&self.bundle_map.schema_namespaces, &self.schema_exprs);
         let ast = parse_env.parse_schema(schema_expr)?;
+        let branch_fail_fn = cg.use_rt(RuntimeKey::SchemaFail);
         let fail_fn = if throw_on_fail {
             cg.use_rt(RuntimeKey::SchemaThrow)
         } else {
-            cg.use_rt(RuntimeKey::SchemaFail)
+            branch_fail_fn.clone()
         };
         let is_fail_fn = cg.use_rt(RuntimeKey::IsFail);
         let cfg = SchemaEmitConfig {
             fail_fn: &fail_fn,
+            branch_fail_fn: &branch_fail_fn,
             is_fail_fn: &is_fail_fn,
             validate_only,
         };

@@ -596,12 +596,12 @@ export const checkMult = (raw) => Schema.is(Mult)(raw);
     let (_bmap, res, out) = run_effect_adapter(src);
     assert_eq!(res.compiled_sites, 4, "diagnostics: {:?}", res.diagnostics);
     assert!(
-        out.contains("Object.prototype.hasOwnProperty.call("),
-        "struct property checks MUST use Object.prototype.hasOwnProperty.call: {out}"
+        out.contains(r#"Object.prototype.hasOwnProperty.call(_v, "toString")"#),
+        "Object.prototype keys MUST use Object.prototype.hasOwnProperty.call: {out}"
     );
     assert!(
-        !out.contains(" in "),
-        "MUST NOT use prototype-walking `in` operator: {out}"
+        out.contains(r#"("a" in _v)"#),
+        "Non-Object.prototype keys MUST use `in` (matching effect@4.2.1 requiresOwnProperty): {out}"
     );
     assert!(
         out.contains("toExponential()") && out.contains("BigInt("),
@@ -610,6 +610,86 @@ export const checkMult = (raw) => Schema.is(Mult)(raw);
     assert!(
         !out.contains("% 0.1"),
         "MUST NOT use naive floating-point `% 0.1`: {out}"
+    );
+}
+
+#[test]
+fn codex_effect_4_2_1_six_semantic_parity_regressions() {
+    // (1) Union([String, Number]) decodeUnknownSync must NOT throw on branch 1 mismatch
+    let src1 = r#"
+import { Schema } from "effect";
+const S = Schema.Union([Schema.String, Schema.Number]);
+export function run(x) { return Schema.decodeUnknownSync(S)(x); }
+"#;
+    let (_, _, out1) = run_effect_adapter(src1);
+    assert!(
+        out1.contains("__ak_efsFail") && out1.contains("__ak_efsThrow"),
+        "Union decodeUnknownSync must use non-throwing branch_fail_fn inside branches and throwing fail_fn outside:\n{out1}"
+    );
+
+    // (2) Tuple([Struct({ x: Number })]) decodeUnknownSync must rebuild stripped tuple
+    let src2 = r#"
+import { Schema } from "effect";
+const S = Schema.Tuple([Schema.Struct({ x: Schema.Number })]);
+export function run(x) { return Schema.decodeUnknownSync(S)(x); }
+"#;
+    let (_, _, out2) = run_effect_adapter(src2);
+    assert!(
+        out2.contains("_v = [_t0];"),
+        "Tuple decodeUnknownSync must write stripped element back to _v:\n{out2}"
+    );
+
+    // (3) isBetween({ minimum: 0, maximum: 2, exclusiveMinimum: true }) must use strict >
+    let src3 = r#"
+import { Schema } from "effect";
+const S = Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 2, exclusiveMinimum: true }));
+export function run(x) { return Schema.is(S)(x); }
+"#;
+    let (_, _, out3) = run_effect_adapter(src3);
+    assert!(
+        out3.contains("_v > 0 && _v <= 2"),
+        "exclusiveMinimum must emit strict >:\n{out3}"
+    );
+
+    // (4) isUUID(4) must enforce version 4 + RFC variant [89abAB]
+    let src4 = r#"
+import { Schema } from "effect";
+const S = Schema.String.check(Schema.isUUID(4));
+export function run(x) { return Schema.is(S)(x); }
+"#;
+    let (_, _, out4) = run_effect_adapter(src4);
+    assert!(
+        out4.contains("-4[0-9a-fA-F]{3}-[89abAB]"),
+        "isUUID(4) must enforce version 4 and RFC variant bits:\n{out4}"
+    );
+
+    // (5) Struct({ x: Unknown }) uses ("x" in _v) so Object.create({ x: 1 }) succeeds
+    let src5 = r#"
+import { Schema } from "effect";
+const S = Schema.Struct({ x: Schema.Unknown });
+export function run(x) { return Schema.decodeUnknownSync(S)(x); }
+"#;
+    let (_, _, out5) = run_effect_adapter(src5);
+    assert!(
+        out5.contains(r#"("x" in _v)"#),
+        "Struct({{ x: Unknown }}) must allow inherited non-Object.prototype keys:\n{out5}"
+    );
+
+    // (6) Escaping Data.TaggedError instantiated in uncompiled export must NOT be lowered
+    let src6 = r#"
+import { Data, Schema } from "effect";
+class Local extends Data.TaggedError("Local") {}
+export function valid(x) { return Schema.is(Schema.String)(x); }
+export function make() { return new Local({}); }
+"#;
+    let (_, res6, out6) = run_effect_adapter(src6);
+    assert!(
+        out6.contains(r#"Data.TaggedError("Local")"#),
+        "Escaping Data.TaggedError must stay native so Symbol.iterator / YieldableError is preserved:\n{out6}"
+    );
+    assert!(
+        !res6.erased_packages.contains("effect"),
+        "effect must NOT be erased when native Data.TaggedError survives"
     );
 }
 

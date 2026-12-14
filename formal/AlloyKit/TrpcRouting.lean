@@ -1,9 +1,10 @@
 /-
   Mechanized semantic preservation proofs for `@alloykit/trpc`:
-    1. `flatten_equiv_lookup`: flattening a hierarchical tRPC router tree
-       (arbitrary nested `t.router({ ... })` and `t.mergeRouters(r1, r2)`)
-       into a flat O(1) `switch (path)` table preserves exact lookup semantics
-       (including last-writer-wins override semantics in `mergeRouters`).
+    1. `flatten_disjoint_merge_equiv`: flattening any disjoint hierarchical tRPC
+       router tree (arbitrary nested `t.router({ ... })` and disjoint
+       `t.mergeRouters(r1, r2)`) into a flat O(1) `switch (path)` table preserves
+       exact lookup semantics, while conflicting `mergeRouters` keys are rejected
+       (`trpc.duplicate_merge_key` bailout matching tRPC v11's runtime throw).
     2. `execChain_append`: composing middleware chains from derived procedures
        (`const authed = t.procedure.use(m1); authed.use(m2)`) into a single flat
        stage list produces the exact same augmented context and return value/error
@@ -316,14 +317,65 @@ theorem per_request_factory_reinit_loses_state :
   refine ⟨fun () => 0, fun s () => (s + 1, s + 1), ?_⟩
   decide
 
-/-- Non-vacuity witness: `mergeRouters` last-writer-wins flattens overlapping route
-    `[1]` to handler `2` (overriding `1`) identically to `lookupTree`. -/
-example :
+/-- Collect top-level segment keys defined by a router tree (matching
+    `collect_top_level_router_keys` in `crates/alloyc-adapter-trpc/src/analyze.rs`). -/
+def topKeys : RouterTree → List Segment
+  | .proc _ => []
+  | .router entries => entries.map Prod.fst
+  | .merge l r => topKeys l ++ topKeys r
+
+/-- tRPC v11's `t.mergeRouters(r1, r2)` throws on duplicate keys; AlloyKit statically
+    requires disjoint merge keys and bails with `trpc.duplicate_merge_key` otherwise. -/
+def mergeDisjoint : RouterTree → Bool
+  | .proc _ => true
+  | .router entries => mergeDisjointEntries entries
+  | .merge l r =>
+    mergeDisjoint l && mergeDisjoint r &&
+    !(topKeys l).any (fun k => (topKeys r).contains k)
+where
+  mergeDisjointEntries : List (Segment × RouterTree) → Bool
+    | [] => true
+    | (_, child) :: tl => mergeDisjoint child && mergeDisjointEntries tl
+
+/-- Reference tRPC v11 semantics: returns `none` (throws duplicate key error) when
+    `mergeRouters` has colliding top-level keys, and `some (lookupTree tree p)` otherwise. -/
+def lookupTrpcV11 (tree : RouterTree) (p : Path) : Option (Option ProcId) :=
+  if mergeDisjoint tree then some (lookupTree tree p) else none
+
+/-- Compiled flat lookup gated on `mergeDisjoint` (modeling `trpc.duplicate_merge_key` bailout). -/
+def lookupCompiled (tree : RouterTree) (p : Path) : Option (Option ProcId) :=
+  if mergeDisjoint tree then some (lookupFlat p (flattenTree [] tree)) else none
+
+/-- Main Theorem 1b (tRPC v11 disjoint merge soundness): gated on `mergeDisjoint`,
+    compiled flat dispatch is 100% equivalent to tRPC v11 lookup (including throwing/bailing
+    on duplicate `mergeRouters` keys). -/
+theorem flatten_disjoint_merge_equiv (tree : RouterTree) (p : Path) :
+    lookupCompiled tree p = lookupTrpcV11 tree p := by
+  unfold lookupCompiled lookupTrpcV11
+  cases mergeDisjoint tree
+  · rfl
+  · simp [flatten_router_equiv_tree]
+
+/-- Necessity counterexample (tRPC v11): silently flattening conflicting `mergeRouters`
+    keys as last-writer-wins (`some (some 2)`) diverges from tRPC v11's duplicate-key throw
+    (`none`), proving the `trpc.duplicate_merge_key` bailout is necessary. -/
+theorem duplicate_merge_key_requires_bailout :
     let r1 : RouterTree := .router [(1, .proc 1), (2, .proc 10)]
     let r2 : RouterTree := .router [(1, .proc 2), (3, .proc 20)]
     let merged : RouterTree := .merge r1 r2
-    lookupFlat [1] (flattenTree [] merged) = some 2 ∧
-    lookupFlat [1] (flattenTree [] merged) = lookupTree merged [1] := by
+    some (lookupFlat [1] (flattenTree [] merged)) ≠ lookupTrpcV11 merged [1] ∧
+    lookupCompiled merged [1] = lookupTrpcV11 merged [1] := by
+  decide
+
+/-- Non-vacuity witness: disjoint `mergeRouters` compiles cleanly and preserves
+    lookup across both merged sub-routers. -/
+example :
+    let r1 : RouterTree := .router [(1, .proc 1), (2, .proc 10)]
+    let r2 : RouterTree := .router [(3, .proc 20)]
+    let merged : RouterTree := .merge r1 r2
+    mergeDisjoint merged = true ∧
+    lookupCompiled merged [1] = some (some 1) ∧
+    lookupCompiled merged [3] = some (some 20) := by
   decide
 
 end AlloyKit.TrpcRouting
