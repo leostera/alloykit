@@ -1489,14 +1489,23 @@ async function measureJscStack(
   const emptyMod = join(tmp, `jsc-empty-${spec.id}.mjs`);
   writeFileSync(emptyMod, "export const ok = 1;\n");
 
+  const jscShims = `
+globalThis.setTimeout ??= (fn) => { fn(); return 0; };
+globalThis.clearTimeout ??= () => {};
+globalThis.queueMicrotask ??= (fn) => Promise.resolve().then(fn);
+globalThis.console ??= { log() {}, warn() {}, error() {} };
+globalThis.performance ??= { now: () => preciseTime() * 1e3 };
+globalThis.crypto ??= { getRandomValues(a) { for (let i = 0; i < a.length; i++) a[i] = (i * 31 + 7) & 255; return a; }, randomUUID: () => "00000000-0000-4000-8000-000000000000" };
+globalThis.TextEncoder ??= class { encode(s) { const b = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i) & 255; return b; } };
+globalThis.TextDecoder ??= class { decode(b) { return String.fromCharCode(...b); } };
+`;
+
   const runCold = (modPath: string, trials: number) => {
     const script = join(tmp, `jsc-cold-${spec.id}-${Math.random().toString(36).slice(2)}.mjs`);
     writeFileSync(
       script,
       `
-globalThis.setTimeout ??= (fn) => { fn(); return 0; };
-globalThis.clearTimeout ??= () => {};
-globalThis.console ??= { log() {}, warn() {}, error() {} };
+${jscShims}
 const t0 = preciseTime();
 const mod = await import(${JSON.stringify(modPath)});
 const dtMs = (preciseTime() - t0) * 1e3;
@@ -1524,9 +1533,7 @@ print(JSON.stringify({ ok: Object.keys(mod).length, dtMs }));
     writeFileSync(
       script,
       `
-globalThis.setTimeout ??= (fn) => { fn(); return 0; };
-globalThis.clearTimeout ??= () => {};
-globalThis.console ??= { log() {}, warn() {}, error() {} };
+${jscShims}
 const mod = await import(${JSON.stringify(modPath)});
 ${spec.workloadSnippet}
 const sample = await runOnce();
