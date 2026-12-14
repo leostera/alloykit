@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { preflight } from "../bench/apps/http";
@@ -60,7 +60,14 @@ test.skipIf(process.env.ALLOYKIT_JSON_SERVER_INTEGRATION !== "1")(
   async () => {
     const dir = mkdtempSync(join(tmpdir(), "alloykit-json-server-"));
     try {
-      const { file } = await prepareJsonServer(dir);
+      const buildDir = join(dir, "real");
+      const alias = join(dir, "alias");
+      mkdirSync(buildDir);
+      symlinkSync(buildDir, alias, "dir");
+      const { file } = await prepareJsonServer(alias);
+      const { sources } = JSON.parse(readFileSync(file + ".map", "utf8")) as { sources: string[] };
+      expect(sources.length).toBeGreaterThan(1);
+      expect(sources.every(path => path.startsWith("../source/"))).toBeTrue();
       const trial = join(dir, "trial");
       cpSync(dirname(file), trial, { recursive: true });
       const server = await startJsonServer(Bun.which("node")!, trial, basename(file));

@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
-import { copyFileSync, cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { copyFileSync, cpSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createInterface } from "node:readline";
 import { build, type BuildOptions, version } from "esbuild";
@@ -59,7 +59,9 @@ export async function prepareJsonServer(root: string) {
     entryPoints: [entry], platform: "node", target: "node22", format: "esm",
     bundle: true, minify: true, sourcemap: "linked", define: { "process.env.NODE_ENV": '"production"' },
   } satisfies BuildOptions;
-  await build({ ...options, absWorkingDir: source, outfile: file });
+  // pnpm resolves symlinks in dependency paths. Use that same root for
+  // esbuild so /var and /private/var cannot leak a trial UUID into the map.
+  await build({ ...options, absWorkingDir: realpathSync(source), outfile: relative(source, file) });
   for (const path of ["views", "public", "package.json"]) {
     cpSync(join(source, path), join(dist, path), { recursive: true });
   }
