@@ -148,13 +148,6 @@ export function UnifiedCorrectnessMatrix({
             );
           })}
         </div>
-
-        <div className="cmatrix-totals" aria-label="Verification summary">
-          <span className="cmatrix-total-pill is-win">
-            ✓ {MATRIX.totals.passingChecks.toLocaleString("en-US")} passing
-          </span>
-          <span className="cmatrix-total-pill">{MATRIX.totals.regressions} regressions</span>
-        </div>
       </div>
 
       <div className="umatrix-table-wrap">

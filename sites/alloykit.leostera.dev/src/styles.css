@@ -5845,8 +5845,34 @@ pre {
   white-space: pre;
 }
 
+.correctness-page-head p {
+  max-width: 72ch;
+  line-height: 1.65;
+}
+
+.cmatrix-inline-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line-soft);
+  background: #ffffff;
+  font-family: var(--font-mono);
+  font-size: 0.84em;
+  font-weight: 700;
+  color: var(--ink);
+  vertical-align: 0.04em;
+  white-space: nowrap;
+}
+
+.cmatrix-inline-pill.is-win {
+  border-color: rgba(21, 122, 70, 0.28);
+  background: rgba(21, 122, 70, 0.09);
+  color: #157a46;
+}
+
 .cmatrix-toolbar {
-  justify-content: space-between;
+  justify-content: center;
   flex-wrap: wrap;
   gap: 10px;
 }
