@@ -705,6 +705,50 @@ fn emit_object_body(spec: ObjectEmitSpec<'_>, ectx: &EmitCtx<'_>, st: &mut EmitS
             b.push_str("return _o;");
             return b;
         }
+        if matches!(
+            effective_mode,
+            ObjectMode::Strict | ObjectMode::Passthrough
+        ) {
+            b.push_str("let _m=0;");
+            for (fi, f) in fields.iter().enumerate() {
+                let f_fn = emit_node_fn(&f.schema, ectx, st);
+                let fv = format!("_f{fi}");
+                let hv = format!("_h{fi}");
+                let read = prop_access("v", &f.key);
+                let key_js = js_str(&f.key);
+                if is_optional_like(&f.schema) {
+                    b.push_str(&format!(
+                        "const {hv}=Object.prototype.hasOwnProperty.call(v,{key_js});let {fv};if({hv}){{const _r={read};{fv}={f_fn}(_r);if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}if({fv}!==_r)_m=1}}"
+                    ));
+                } else if matches!(f.schema, SchemaIr::Default { .. }) {
+                    b.push_str(&format!(
+                        "const {hv}=Object.prototype.hasOwnProperty.call(v,{key_js});const _r{fi}={hv}?{read}:undefined;const {fv}={f_fn}(_r{fi});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}if(!{hv}||{fv}!==_r{fi})_m=1;"
+                    ));
+                } else {
+                    b.push_str(&format!(
+                        "const _r{fi}={read};const {fv}={f_fn}(_r{fi});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}if({fv}!==_r{fi})_m=1;"
+                    ));
+                }
+            }
+            b.push_str(
+                "if(!_m)return v;const _o=Object.create(Object.getPrototypeOf(v));for(const _k of Reflect.ownKeys(v)){const _d=Object.getOwnPropertyDescriptor(v,_k);if(_d)Object.defineProperty(_o,_k,_d)}",
+            );
+            for (fi, f) in fields.iter().enumerate() {
+                let fv = format!("_f{fi}");
+                let hv = format!("_h{fi}");
+                let key_js = js_str(&f.key);
+                let define_stmt = format!(
+                    "{{const _d=Object.getOwnPropertyDescriptor(_o,{key_js});Object.defineProperty(_o,{key_js},{{value:{fv},enumerable:_d?_d.enumerable:true,writable:_d?_d.writable:true,configurable:_d?_d.configurable:true}})}}"
+                );
+                if is_optional_like(&f.schema) {
+                    b.push_str(&format!("if({hv}){define_stmt}"));
+                } else {
+                    b.push_str(&define_stmt);
+                }
+            }
+            b.push_str("return _o;");
+            return b;
+        }
         if effective_mode == ObjectMode::ArkDeleteV3 {
             b.push_str("const _o=Object.create(Object.getPrototypeOf(v));");
             for f in fields {
@@ -1228,6 +1272,10 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                 let pre_fn = ectx.pre_fn;
                 b.push_str(&format!(
                     "let _ok=1;const o=new Array(v.length);for(let i=0;i<v.length;i++){{const _ia={err_issues}?{err_issues}.length:0;const r={elem_fn}(v[i]);if(r==={err_sym}){{_ok=0;{pre_fn}(_ia,i)}}else o[i]=r}}if(!_ok)return {err_sym};return o;"
+                ));
+            } else if ectx.vendor == "arktype" {
+                b.push_str(&format!(
+                    "let o=null;for(let i=0;i<v.length;i++){{const _e=v[i];const r={elem_fn}(_e);if(r==={err_sym}){{{err_path}={err_path}?[i,...{err_path}]:[i];return {err_sym}}}if(o)o[i]=r;else if(r!==_e){{o=v.slice();o[i]=r}}}}return o||v;"
                 ));
             } else {
                 b.push_str(&format!(

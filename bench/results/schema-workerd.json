@@ -1,7 +1,7 @@
 {
   "benchmark": "@alloykit/schema (Zod v4, Valibot v1, ArkType v2, Yup v1)",
   "runtime": "Cloudflare workerd (V8)",
-  "timestamp": "2026-12-14T17:58:13.969Z",
+  "timestamp": "2026-12-14T18:23:22.602Z",
   "results": [
     {
       "frontend": "Zod v4",
@@ -29,20 +29,20 @@
       "latencyNsPerOp": {
         "native": {
           "ok": true,
-          "validNs": 770.1,
-          "invalidNs": 1731.3
+          "validNs": 760.7,
+          "invalidNs": 1733.6
         },
         "compiled": {
           "ok": true,
-          "validNs": 45.7,
-          "invalidNs": 64.3
+          "validNs": 48.5,
+          "invalidNs": 60.6
         }
       },
       "isolateFootprint": {
-        "emptyRssKb": 59312,
-        "nativeRssDeltaPerIsoKb": 7255.2,
-        "compiledRssDeltaPerIsoKb": 3.2,
-        "nativeBootMs": 1.55,
+        "emptyRssKb": 59216,
+        "nativeRssDeltaPerIsoKb": 7281.6,
+        "compiledRssDeltaPerIsoKb": 54.4,
+        "nativeBootMs": 1.4,
         "compiledBootMs": 0.25
       }
     },
@@ -72,21 +72,21 @@
       "latencyNsPerOp": {
         "native": {
           "ok": true,
-          "validNs": 723.5,
-          "invalidNs": 816.4
+          "validNs": 723.6,
+          "invalidNs": 813.1
         },
         "compiled": {
           "ok": true,
-          "validNs": 50.5,
-          "invalidNs": 70.5
+          "validNs": 50.9,
+          "invalidNs": 69.9
         }
       },
       "isolateFootprint": {
-        "emptyRssKb": 59312,
-        "nativeRssDeltaPerIsoKb": 44.8,
-        "compiledRssDeltaPerIsoKb": 34.4,
+        "emptyRssKb": 59216,
+        "nativeRssDeltaPerIsoKb": 56.8,
+        "compiledRssDeltaPerIsoKb": 19.2,
         "nativeBootMs": 0.2,
-        "compiledBootMs": 0.25
+        "compiledBootMs": 0.2
       }
     },
     {
@@ -95,10 +95,10 @@
       "libraryStripped": true,
       "bundle": {
         "nativeMinKb": 152.82,
-        "compiledMinKb": 5.36,
+        "compiledMinKb": 5.47,
         "nativeGzKb": 47.33,
-        "compiledGzKb": 1.32,
-        "gzReductionPct": 97.2
+        "compiledGzKb": 1.4,
+        "gzReductionPct": 97
       },
       "verify": {
         "native": {
@@ -115,20 +115,20 @@
       "latencyNsPerOp": {
         "native": {
           "ok": true,
-          "validNs": 721.3,
-          "invalidNs": 197.1
+          "validNs": 726.7,
+          "invalidNs": 194.2
         },
         "compiled": {
           "ok": true,
-          "validNs": 1819,
-          "invalidNs": 33.6
+          "validNs": 63.7,
+          "invalidNs": 35.3
         }
       },
       "isolateFootprint": {
-        "emptyRssKb": 59312,
-        "nativeRssDeltaPerIsoKb": 8897.6,
-        "compiledRssDeltaPerIsoKb": 4,
-        "nativeBootMs": 0.2,
+        "emptyRssKb": 59216,
+        "nativeRssDeltaPerIsoKb": 8903.2,
+        "compiledRssDeltaPerIsoKb": 10.4,
+        "nativeBootMs": 0.15,
         "compiledBootMs": 0.15
       }
     },
@@ -158,21 +158,21 @@
       "latencyNsPerOp": {
         "native": {
           "ok": true,
-          "validNs": 5224.7,
-          "invalidNs": 6676.8
+          "validNs": 5227.6,
+          "invalidNs": 6757.8
         },
         "compiled": {
           "ok": true,
-          "validNs": 28.4,
-          "invalidNs": 24.3
+          "validNs": 28.7,
+          "invalidNs": 22.5
         }
       },
       "isolateFootprint": {
-        "emptyRssKb": 59312,
-        "nativeRssDeltaPerIsoKb": 672,
-        "compiledRssDeltaPerIsoKb": -1.6,
-        "nativeBootMs": 0.55,
-        "compiledBootMs": 0.1
+        "emptyRssKb": 59216,
+        "nativeRssDeltaPerIsoKb": 580,
+        "compiledRssDeltaPerIsoKb": 9.6,
+        "nativeBootMs": 0.6,
+        "compiledBootMs": 0.15
       }
     }
   ]
