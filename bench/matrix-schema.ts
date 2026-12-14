@@ -87,6 +87,7 @@ export interface MatrixSut {
   readonly sourceLabel?: string;
   readonly href?: string;
   readonly playgroundExample?: string;
+  readonly workloadSource?: string;
   readonly runtimes: Partial<Record<MatrixRuntimeId, MatrixRuntimeEntry>>;
 }
 

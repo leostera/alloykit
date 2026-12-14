@@ -1666,6 +1666,7 @@ async function main() {
         summary: spec.summary,
         correctness: spec.correctness,
         playgroundExample: spec.playgroundExample,
+        workloadSource: spec.src.trim(),
         bundle: {
           nativeMinBytes: wdArt.nativeMin,
           compiledMinBytes: wdArt.compiledMin,

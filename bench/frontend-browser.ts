@@ -66,7 +66,7 @@ function parseCli(argv: readonly string[]): CliOptions {
     }
   }
 
-  const allApps = ["shadcn-admin", "excalidraw"];
+  const allApps = ["shadcn-admin", "excalidraw", "drawdb", "it-tools", "mermaid-live-editor"];
   const apps = appFilter ? appFilter.split(",").map(s => s.trim()).filter(Boolean) : allApps;
   return { apps, runs, warmup, skipBuild, noBrowser, target };
 }
@@ -715,6 +715,145 @@ const APPS: Record<string, AppSpec> = {
       };
     },
   },
+  drawdb: {
+    name: "drawdb",
+    repoUrl: "https://github.com/drawdb-io/drawdb.git",
+    dir: join(CACHE_ROOT, "drawdb"),
+    buildSubdir: ".",
+    outDirName: "dist",
+    installCmd: ["bun", "install", "--no-save"],
+    buildCmd: ["bunx", "vite", "build"],
+    readyExpression: `(document.querySelector('#root')?.innerText?.length ?? 0) > 60`,
+    async interactiveWorkload(page) {
+      const m0 = await page.metrics();
+      const t0 = performance.now();
+      let stepsCompleted = 0;
+      // Navigate to the interactive diagram editor and toggle tabs/modals
+      const opened = await page.evalAsync<boolean>(`
+        const a = document.querySelector('a[href*="/editor"]')
+          || [...document.querySelectorAll('a, button')].find(el => /try it|editor|start/i.test(el.textContent || ''));
+        if (!a) return false;
+        a.click();
+        await new Promise(r => setTimeout(r, 400));
+        return true;
+      `);
+      if (opened) stepsCompleted++;
+      await page.waitFor(`document.querySelectorAll('button').length > 5`, 8_000).catch(() => {});
+      for (let i = 0; i < 6; i++) {
+        const clicked = await page.evalAsync<boolean>(`
+          const tabs = [...document.querySelectorAll('[role="tab"], .semi-tabs-tab, nav button')].filter(el => el.offsetParent !== null);
+          const target = tabs[${i} % Math.max(1, tabs.length)];
+          if (!target) return false;
+          target.click();
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          return true;
+        `);
+        if (clicked) stepsCompleted++;
+      }
+      const wallMs = performance.now() - t0;
+      const m1 = await page.metrics();
+      return {
+        wallMs: round2(wallMs),
+        scriptDurationMs: round2(((m1.get("ScriptDuration") ?? 0) - (m0.get("ScriptDuration") ?? 0)) * 1000),
+        taskDurationMs: round2(((m1.get("TaskDuration") ?? 0) - (m0.get("TaskDuration") ?? 0)) * 1000),
+        jsHeapUsedMb: round2((m1.get("JSHeapUsedSize") ?? 0) / (1024 * 1024)),
+        stepsCompleted,
+        consoleErrors: [...page.consoleErrors],
+        pageExceptions: [...page.pageExceptions],
+      };
+    },
+  },
+  "it-tools": {
+    name: "it-tools",
+    repoUrl: "https://github.com/CorentinTh/it-tools.git",
+    dir: join(CACHE_ROOT, "it-tools"),
+    buildSubdir: ".",
+    outDirName: "dist",
+    installCmd: ["pnpm", "install", "--ignore-workspace", "--frozen-lockfile"],
+    buildCmd: ["./node_modules/.bin/vite", "build"],
+    buildEnv: { NODE_OPTIONS: "--max_old_space_size=4096" },
+    readyExpression: `(document.querySelector('#app')?.innerText?.length ?? 0) > 100`,
+    async interactiveWorkload(page) {
+      const m0 = await page.metrics();
+      const t0 = performance.now();
+      const routes = [
+        "/token-generator",
+        "/hash-text",
+        "/uuid-generator",
+        "/json-prettify",
+        "/base64-string-converter",
+        "/jwt-parser",
+        "/",
+      ];
+      let stepsCompleted = 0;
+      for (let round = 0; round < 2; round++) {
+        for (const href of routes) {
+          const clicked = await page.evalAsync<boolean>(`
+            const a = document.querySelector('a[href="${href}"]')
+              || [...document.querySelectorAll('a')].find(el => new URL(el.href, location.origin).pathname === "${href}");
+            if (!a) return false;
+            a.click();
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            return true;
+          `);
+          if (clicked) {
+            await page.waitFor(`location.pathname === "${href}"`, 5_000).catch(() => {});
+            await page.evalAsync("await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));");
+            stepsCompleted++;
+          }
+        }
+      }
+      const wallMs = performance.now() - t0;
+      const m1 = await page.metrics();
+      return {
+        wallMs: round2(wallMs),
+        scriptDurationMs: round2(((m1.get("ScriptDuration") ?? 0) - (m0.get("ScriptDuration") ?? 0)) * 1000),
+        taskDurationMs: round2(((m1.get("TaskDuration") ?? 0) - (m0.get("TaskDuration") ?? 0)) * 1000),
+        jsHeapUsedMb: round2((m1.get("JSHeapUsedSize") ?? 0) / (1024 * 1024)),
+        stepsCompleted,
+        consoleErrors: [...page.consoleErrors],
+        pageExceptions: [...page.pageExceptions],
+      };
+    },
+  },
+  "mermaid-live-editor": {
+    name: "mermaid-live-editor",
+    repoUrl: "https://github.com/mermaid-js/mermaid-live-editor.git",
+    dir: join(CACHE_ROOT, "mermaid-live-editor"),
+    buildSubdir: ".",
+    outDirName: "docs",
+    installCmd: ["pnpm", "install", "--ignore-workspace", "--frozen-lockfile"],
+    buildCmd: ["pnpm", "run", "build"],
+    buildEnv: { NODE_OPTIONS: "--max_old_space_size=4096" },
+    readyExpression: `(document.body?.innerText?.length ?? 0) > 80 && (document.querySelector('svg') !== null)`,
+    async interactiveWorkload(page) {
+      const m0 = await page.metrics();
+      const t0 = performance.now();
+      let stepsCompleted = 0;
+      for (let i = 0; i < 6; i++) {
+        const clicked = await page.evalAsync<boolean>(`
+          const btns = [...document.querySelectorAll('button, [role="tab"]')].filter(el => el.offsetParent !== null && !el.disabled);
+          const target = btns[${i + 2} % Math.max(1, btns.length)];
+          if (!target) return false;
+          target.click();
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          return true;
+        `);
+        if (clicked) stepsCompleted++;
+      }
+      const wallMs = performance.now() - t0;
+      const m1 = await page.metrics();
+      return {
+        wallMs: round2(wallMs),
+        scriptDurationMs: round2(((m1.get("ScriptDuration") ?? 0) - (m0.get("ScriptDuration") ?? 0)) * 1000),
+        taskDurationMs: round2(((m1.get("TaskDuration") ?? 0) - (m0.get("TaskDuration") ?? 0)) * 1000),
+        jsHeapUsedMb: round2((m1.get("JSHeapUsedSize") ?? 0) / (1024 * 1024)),
+        stepsCompleted,
+        consoleErrors: [...page.consoleErrors],
+        pageExceptions: [...page.pageExceptions],
+      };
+    },
+  },
 };
 
 function ensureAppPrepared(app: AppSpec): void {
@@ -808,6 +947,9 @@ async function main() {
   const alloycVersion = runCmd([ALLOYC_BIN, "--version"], REPO_ROOT).stdout.trim();
   const chrome = opts.noBrowser ? null : await launchChrome();
 
+  const existingApps: Record<string, unknown> = existsSync(RESULTS_PATH)
+    ? ((JSON.parse(readFileSync(RESULTS_PATH, "utf8")) as { apps?: Record<string, unknown> }).apps ?? {})
+    : {};
   const results: Record<string, unknown> = {
     timestamp: new Date().toISOString(),
     gitSha,
@@ -815,7 +957,7 @@ async function main() {
     target: opts.target,
     runs: opts.runs,
     warmup: opts.warmup,
-    apps: {} as Record<string, unknown>,
+    apps: { ...existingApps } as Record<string, unknown>,
   };
 
   try {

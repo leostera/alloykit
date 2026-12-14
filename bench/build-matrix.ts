@@ -170,12 +170,13 @@ const REAL_APP_META: Record<
 
 const BROWSER_APP_META: Record<
   string,
-  { name: string; repo: string; href: string; summary: string }
+  { name: string; repo: string; href: string; icon?: string; summary: string }
 > = {
   excalidraw: {
     name: "Excalidraw",
     repo: "excalidraw/excalidraw",
     href: "https://github.com/excalidraw/excalidraw",
+    icon: "react",
     summary:
       "Large client-side Canvas SPA (2.5 MB gzipped, 141 JS chunks) — honest baseline where backend framework erasure does not apply.",
   },
@@ -183,8 +184,33 @@ const BROWSER_APP_META: Record<
     name: "shadcn-admin",
     repo: "satnaing/shadcn-admin",
     href: "https://github.com/satnaing/shadcn-admin",
+    icon: "react",
     summary:
       "Large client-side React + Radix + TanStack Router dashboard (79 JS chunks) — honest CSR baseline.",
+  },
+  drawdb: {
+    name: "drawDB",
+    repo: "drawdb-io/drawdb",
+    href: "https://github.com/drawdb-io/drawdb",
+    icon: "react",
+    summary:
+      "Large client-side React + Semi UI + Monaco + Lexical database diagram editor — honest CSR baseline.",
+  },
+  "it-tools": {
+    name: "IT-Tools",
+    repo: "CorentinTh/it-tools",
+    href: "https://github.com/CorentinTh/it-tools",
+    icon: "vue",
+    summary:
+      "Large client-side Vue 3 + Naive UI + TipTap developer utility suite (80+ tools) — honest Vue SPA baseline.",
+  },
+  "mermaid-live-editor": {
+    name: "Mermaid Live",
+    repo: "mermaid-js/mermaid-live-editor",
+    href: "https://github.com/mermaid-js/mermaid-live-editor",
+    icon: "svelte",
+    summary:
+      "Large client-side Svelte + SvelteKit + Monaco + Mermaid diagram editor — honest Svelte SPA baseline.",
   },
 };
 
@@ -323,7 +349,7 @@ export function buildMatrix(): BenchmarkMatrix {
       name: meta.name,
       summary: meta.summary,
       kind: "app",
-      icon: "react",
+      icon: meta.icon ?? "react",
       correctness: "0 errs",
       reproduceCmd: "bun bench/frontend-browser.ts",
       reproduceNotes: `Builds ${meta.name} with Vite, compiles all ${app.alloyc.chunksCompiled} chunks with @alloykit/alloyc, and benchmarks cold load + interactive UI runs in headless Chromium.`,
@@ -550,8 +576,9 @@ export function buildMatrix(): BenchmarkMatrix {
       icon: stack.icon,
       correctness: stack.correctness,
       reproduceCmd: "bun bench/stacks-multi-runtime.ts",
-      reproduceNotes: `Benchmarks ${stack.label} across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.`,
+      reproduceNotes: `Benchmarks ${stack.label} across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.`,
       playgroundExample: stack.playgroundExample,
+      workloadSource: stack.workloadSource,
       runtimes,
     });
   }

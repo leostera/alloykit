@@ -100,6 +100,7 @@ export default function App() {
   const [bundler, setBundler] = useState<BundlerId>("vite");
   const [toast, setToast] = useState<string | null>(null);
   const [wordIndex, setWordIndex] = useState(0);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const activeInstall = formatInstallCommand(bundler);
 
   useEffect(() => {
@@ -138,7 +139,17 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [toast]);
 
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMobileNavOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [mobileNavOpen]);
+
   function navigate(next: Route, hash?: string) {
+    setMobileNavOpen(false);
     const target =
       next === "play"
         ? "/play"
@@ -245,7 +256,69 @@ export default function App() {
               <GitHubIcon />
             </a>
           </nav>
+
+          <div className="mobile-bar-actions">
+            <a
+              className="topnav-github"
+              href="https://github.com/leostera/alloykit"
+              aria-label="AlloyKit on GitHub"
+              title="AlloyKit on GitHub"
+            >
+              <GitHubIcon />
+            </a>
+            <button
+              type="button"
+              className={`hamburger-btn${mobileNavOpen ? " is-open" : ""}`}
+              aria-expanded={mobileNavOpen}
+              aria-controls="mobile-primary-nav"
+              aria-label={mobileNavOpen ? "Close menu" : "Open menu"}
+              onClick={() => setMobileNavOpen((open) => !open)}
+            >
+              {mobileNavOpen ? (
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true">
+                  <path d="M18 6L6 18M6 6l12 12" />
+                </svg>
+              ) : (
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true">
+                  <path d="M4 7h16M4 12h16M4 17h16" />
+                </svg>
+              )}
+            </button>
+          </div>
         </div>
+
+        {mobileNavOpen && (
+          <nav id="mobile-primary-nav" className="mobile-nav" aria-label="Mobile navigation">
+            <div className="container mobile-nav-inner">
+              <a
+                href="/#how-it-works"
+                onClick={(e) => handleNavClick(e, "home", "#how-it-works")}
+              >
+                How it works
+              </a>
+              <a
+                href="/benchmarks"
+                aria-current={route === "benchmarks" ? "page" : undefined}
+                onClick={(e) => handleNavClick(e, "benchmarks")}
+              >
+                Benchmarks
+              </a>
+              <a href="/play" onClick={(e) => handleNavClick(e, "play")}>
+                Playground
+              </a>
+              <a href="/changelog" onClick={() => setMobileNavOpen(false)}>
+                Changelog
+              </a>
+              <a
+                href="/research"
+                aria-current={route === "research" ? "page" : undefined}
+                onClick={(e) => handleNavClick(e, "research")}
+              >
+                Research
+              </a>
+            </div>
+          </nav>
+        )}
       </header>
 
       <main id="top">

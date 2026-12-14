@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-14T06:18:40.227Z",
+  "generatedAt": "2026-12-14T06:37:00.711Z",
   "machine": {
     "cpu": "Apple M4 Pro",
     "platform": "darwin",
@@ -2113,8 +2113,9 @@
       "icon": "effect",
       "correctness": "485/485",
       "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
-      "reproduceNotes": "Benchmarks EffectTS v4 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "reproduceNotes": "Benchmarks EffectTS v4 across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.",
       "playgroundExample": "effect",
+      "workloadSource": "import { Context, Data, Effect, Exit, Layer, ManagedRuntime, Schema } from \"effect\";\n\nclass LimitExceeded extends Data.TaggedError(\"LimitExceeded\") {}\n\nconst OrderInput = Schema.Struct({\n  sku: Schema.String.pipe(Schema.check(Schema.isMinLength(1))),\n  amount: Schema.Number.pipe(Schema.check(Schema.isGreaterThan(0))),\n  tier: Schema.Union([\n    Schema.Struct({ _tag: Schema.Literal(\"standard\") }),\n    Schema.Struct({ _tag: Schema.Literal(\"priority\"), rushFee: Schema.Number }),\n  ]),\n});\n\nclass Policy extends Context.Service()(\"Policy\") {}\nconst PolicyLive = Layer.succeed(Policy, { maxAmount: 1000, taxBps: 800 });\nconst rt = ManagedRuntime.make(PolicyLive);\n\nexport function priceOrder(raw) {\n  return rt.runSyncExit(\n    Effect.gen(function* () {\n      const input = yield* Schema.decodeUnknownEffect(OrderInput)(raw);\n      const policy = yield* Policy;\n      if (input.amount > policy.maxAmount) {\n        return yield* Effect.fail(new LimitExceeded({ amount: input.amount, limit: policy.maxAmount }));\n      }\n      const rush = input.tier._tag === \"priority\" ? input.tier.rushFee : 0;\n      const tax = Math.round((input.amount * policy.taxBps) / 10000);\n      return { sku: input.sku, total: input.amount + rush + tax };\n    }),\n  );\n}",
       "runtimes": {
         "workerd": {
           "bundle": {
@@ -2497,8 +2498,9 @@
       "icon": "drizzle",
       "correctness": "SQL",
       "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
-      "reproduceNotes": "Benchmarks Drizzle ORM across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "reproduceNotes": "Benchmarks Drizzle ORM across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.",
       "playgroundExample": "drizzle",
+      "workloadSource": "import { drizzle } from \"drizzle-orm/d1\";\nimport { sqliteTable, integer, text } from \"drizzle-orm/sqlite-core\";\nimport { eq, and, gt, desc, inArray } from \"drizzle-orm\";\n\nconst users = sqliteTable(\"users\", {\n  id: integer(\"id\").primaryKey({ autoIncrement: true }),\n  email: text(\"email\").notNull(),\n  displayName: text(\"display_name\"),\n  role: text(\"role\").notNull().default(\"member\"),\n  age: integer(\"age\").notNull().default(0),\n  isActive: integer(\"is_active\", { mode: \"boolean\" }).notNull().default(true),\n  meta: text(\"meta\", { mode: \"json\" }),\n});\n\nexport function createRepo(d1Binding) {\n  const db = drizzle(d1Binding);\n  return {\n    getUserById(id) {\n      return db\n        .select({\n          id: users.id,\n          email: users.email,\n          displayName: users.displayName,\n          isActive: users.isActive,\n          meta: users.meta,\n        })\n        .from(users)\n        .where(eq(users.id, id))\n        .limit(1)\n        .get();\n    },\n    listActiveByRoles(minAge, r1, r2, lim) {\n      return db\n        .select({\n          id: users.id,\n          email: users.email,\n          role: users.role,\n          age: users.age,\n          isActive: users.isActive,\n        })\n        .from(users)\n        .where(and(eq(users.isActive, true), gt(users.age, minAge), inArray(users.role, [r1, r2])))\n        .orderBy(desc(users.age))\n        .limit(lim)\n        .all();\n    },\n    createUser(email, displayName, age, tier) {\n      return db\n        .insert(users)\n        .values({ email, displayName, age, isActive: true, meta: { tier } })\n        .returning({ id: users.id, email: users.email, displayName: users.displayName })\n        .all();\n    },\n  };\n}",
       "runtimes": {
         "workerd": {
           "bundle": {
@@ -2884,8 +2886,9 @@
       "icon": "hono",
       "correctness": "619/619",
       "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
-      "reproduceNotes": "Benchmarks Hono v5 + Effect across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "reproduceNotes": "Benchmarks Hono v5 + Effect across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.",
       "playgroundExample": "hono-effect",
+      "workloadSource": "import { Hono } from \"hono\";\nimport { Context, Data, Effect, Exit, Layer, ManagedRuntime, Schema } from \"effect\";\n\nclass LimitExceeded extends Data.TaggedError(\"LimitExceeded\") {}\n\nconst OrderInput = Schema.Struct({\n  sku: Schema.String.pipe(Schema.check(Schema.isMinLength(1))),\n  amount: Schema.Number.pipe(Schema.check(Schema.isGreaterThan(0))),\n  tier: Schema.Union([\n    Schema.Struct({ _tag: Schema.Literal(\"standard\") }),\n    Schema.Struct({ _tag: Schema.Literal(\"priority\"), rushFee: Schema.Number }),\n  ]),\n});\n\nclass Policy extends Context.Service()(\"Policy\") {}\nconst PolicyLive = Layer.succeed(Policy, { maxAmount: 1000, taxBps: 800 });\nconst rt = ManagedRuntime.make(PolicyLive);\n\nconst app = new Hono();\napp.get(\"/health\", (c) => c.json({ ok: true }));\napp.get(\"/users/:id\", (c) => c.json({ id: c.req.param(\"id\"), q: c.req.query(\"q\") ?? null }));\napp.post(\"/orders/:tenant\", async (c) => {\n  const tenant = c.req.param(\"tenant\");\n  const raw = await c.req.json();\n  const exit = rt.runSyncExit(\n    Effect.gen(function* () {\n      const input = yield* Schema.decodeUnknownEffect(OrderInput)(raw);\n      const policy = yield* Policy;\n      if (input.amount > policy.maxAmount) {\n        return yield* Effect.fail(new LimitExceeded({ amount: input.amount, limit: policy.maxAmount }));\n      }\n      const rush = input.tier._tag === \"priority\" ? input.tier.rushFee : 0;\n      const tax = Math.round((input.amount * policy.taxBps) / 10000);\n      return { tenant, sku: input.sku, total: input.amount + rush + tax };\n    }),\n  );\n  if (Exit.isSuccess(exit)) {\n    return c.json(exit.value, 200);\n  }\n  return c.json({ error: exit.cause.reasons[0]?._tag ?? \"Unknown\" }, 400);\n});\n\nexport default app;",
       "runtimes": {
         "workerd": {
           "bundle": {
@@ -3215,8 +3218,9 @@
       "icon": "trpc",
       "correctness": "RPC",
       "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
-      "reproduceNotes": "Benchmarks tRPC v11 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "reproduceNotes": "Benchmarks tRPC v11 across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.",
       "playgroundExample": "trpc",
+      "workloadSource": "import { initTRPC, TRPCError } from \"@trpc/server\";\nimport { fetchRequestHandler } from \"@trpc/server/adapters/fetch\";\n\nconst t = initTRPC.create({ isDev: false });\n\nconst traceMw = t.middleware(async ({ ctx, path, next }) => {\n  return next({ ctx: { tracePath: path, reqId: ctx.reqId ?? \"anon\" } });\n});\n\nconst authMw = t.middleware(async ({ ctx, next }) => {\n  if (ctx.token !== \"Bearer secret\") {\n    throw new TRPCError({ code: \"UNAUTHORIZED\", message: \"invalid token\" });\n  }\n  return next({ ctx: { userId: \"u_42\", role: \"member\" } });\n});\n\nconst authed = t.procedure.use(traceMw).use(authMw);\n\nfunction parseIdInput(raw) {\n  if (!raw || typeof raw !== \"object\" || typeof raw.id !== \"string\") {\n    throw new Error(\"Expected { id: string }\");\n  }\n  return { id: raw.id };\n}\n\nfunction parseOrderInput(raw) {\n  if (!raw || typeof raw !== \"object\") throw new Error(\"Expected order object\");\n  if (typeof raw.sku !== \"string\" || raw.sku.length === 0) throw new Error(\"Invalid sku\");\n  if (typeof raw.qty !== \"number\" || raw.qty <= 0) throw new Error(\"Invalid qty\");\n  if (typeof raw.unitPrice !== \"number\" || raw.unitPrice <= 0) throw new Error(\"Invalid unitPrice\");\n  return { sku: raw.sku, qty: raw.qty, unitPrice: raw.unitPrice };\n}\n\nconst appRouter = t.router({\n  ping: t.procedure.query(() => ({ ok: true })),\n  users: t.router({\n    byId: authed.input(parseIdInput).query(({ ctx, input }) => ({\n      id: input.id,\n      userId: ctx.userId,\n      role: ctx.role,\n      reqId: ctx.reqId,\n    })),\n  }),\n  orders: t.router({\n    create: authed.input(parseOrderInput).mutation(({ ctx, input }) => ({\n      sku: input.sku,\n      total: input.qty * input.unitPrice,\n      by: ctx.userId,\n    })),\n  }),\n});\n\nexport default {\n  fetch(req) {\n    return fetchRequestHandler({\n      endpoint: \"/trpc\",\n      req,\n      router: appRouter,\n      createContext: ({ req }) => ({\n        token: req.headers.get(\"authorization\") ?? undefined,\n        reqId: req.headers.get(\"x-req-id\") ?? undefined,\n      }),\n    });\n  },\n};",
       "runtimes": {
         "workerd": {
           "bundle": {
@@ -3548,8 +3552,9 @@
       "icon": "xstate",
       "correctness": "SCXML",
       "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
-      "reproduceNotes": "Benchmarks XState v5 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "reproduceNotes": "Benchmarks XState v5 across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.",
       "playgroundExample": "xstate",
+      "workloadSource": "import { setup, createMachine, createActor, assign } from \"xstate\";\n\nconst trafficMachine = createMachine({\n  id: \"traffic\",\n  initial: \"green\",\n  states: {\n    green: { on: { NEXT: \"yellow\" } },\n    yellow: { on: { NEXT: \"red\" } },\n    red: { on: { NEXT: \"green\" } },\n  },\n});\n\nconst counterMachine = setup({\n  guards: {\n    belowLimit: ({ context }, params) => context.count < params.max,\n    isPositive: ({ context }) => context.count > 0,\n  },\n  actions: {\n    inc: assign({ count: ({ context, event }) => context.count + (event.delta ?? 1) }),\n    dec: assign({ count: ({ context }) => context.count - 1 }),\n    reset: assign({ count: 0 }),\n  },\n}).createMachine({\n  id: \"counter\",\n  initial: \"active\",\n  context: { count: 0 },\n  states: {\n    active: {\n      on: {\n        INC: [\n          { guard: { type: \"belowLimit\", params: { max: 100 } }, actions: \"inc\" },\n          { actions: \"reset\" },\n        ],\n        DEC: { guard: \"isPositive\", actions: \"dec\" },\n      },\n    },\n  },\n});\n\nexport function createActors() {\n  return {\n    traffic: createActor(trafficMachine).start(),\n    counter: createActor(counterMachine).start(),\n  };\n}",
       "runtimes": {
         "workerd": {
           "bundle": {
@@ -3936,8 +3941,9 @@
       "icon": "zod",
       "correctness": "fuzz",
       "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
-      "reproduceNotes": "Benchmarks Zod v4 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "reproduceNotes": "Benchmarks Zod v4 across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.",
       "playgroundExample": "zod",
+      "workloadSource": "import { z } from \"zod\";\nconst UserSchema = z.object({\n  id: z.string().min(1),\n  email: z.string().email(),\n  age: z.number().int().min(18).max(120),\n  role: z.enum([\"admin\", \"member\", \"guest\"]),\n  tags: z.array(z.string().min(1)).max(8),\n});\nexport function validateUser(raw) {\n  return UserSchema.safeParse(raw).success;\n}",
       "runtimes": {
         "workerd": {
           "bundle": {
@@ -4320,8 +4326,9 @@
       "icon": "zod",
       "correctness": "fuzz",
       "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
-      "reproduceNotes": "Benchmarks Valibot v1 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "reproduceNotes": "Benchmarks Valibot v1 across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.",
       "playgroundExample": "valibot",
+      "workloadSource": "import * as v from \"valibot\";\nconst UserSchema = v.object({\n  id: v.pipe(v.string(), v.minLength(1)),\n  email: v.pipe(v.string(), v.email()),\n  age: v.pipe(v.number(), v.integer(), v.minValue(18), v.maxValue(120)),\n  role: v.picklist([\"admin\", \"member\", \"guest\"]),\n  tags: v.pipe(v.array(v.pipe(v.string(), v.minLength(1))), v.maxLength(8)),\n});\nexport function validateUser(raw) {\n  return v.safeParse(UserSchema, raw).success;\n}",
       "runtimes": {
         "workerd": {
           "bundle": {
@@ -4708,7 +4715,8 @@
       "icon": "zod",
       "correctness": "fuzz",
       "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
-      "reproduceNotes": "Benchmarks ArkType v2 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "reproduceNotes": "Benchmarks ArkType v2 across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.",
+      "workloadSource": "import { type } from \"arktype\";\nconst UserSchema = type({\n  id: \"string > 0\",\n  email: \"string.email\",\n  age: \"18 <= number.integer <= 120\",\n  role: \"'admin' | 'member' | 'guest'\",\n  tags: \"string[]\",\n});\nexport function validateUser(raw) {\n  const out = UserSchema(raw);\n  return !(out instanceof type.errors);\n}",
       "runtimes": {
         "workerd": {
           "bundle": {
@@ -5095,7 +5103,8 @@
       "icon": "zod",
       "correctness": "fuzz",
       "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
-      "reproduceNotes": "Benchmarks Yup v1 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "reproduceNotes": "Benchmarks Yup v1 across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.",
+      "workloadSource": "import * as yup from \"yup\";\nconst UserSchema = yup.object({\n  id: yup.string().min(1).required(),\n  email: yup.string().email().required(),\n  age: yup.number().integer().min(18).max(120).required(),\n  role: yup.string().oneOf([\"admin\", \"member\", \"guest\"]).required(),\n  tags: yup.array().of(yup.string().min(1).required()).max(8).required(),\n});\nexport function validateUser(raw) {\n  return UserSchema.isValidSync(raw);\n}",
       "runtimes": {
         "workerd": {
           "bundle": {
@@ -5481,8 +5490,9 @@
       "icon": "hono",
       "correctness": "HTTP",
       "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
-      "reproduceNotes": "Benchmarks Hono v5 + Zod v4 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "reproduceNotes": "Benchmarks Hono v5 + Zod v4 across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.",
       "playgroundExample": "hono-effect",
+      "workloadSource": "import { Hono } from \"hono\";\nimport { z } from \"zod\";\n\nconst OrderSchema = z.object({\n  sku: z.string().min(1),\n  qty: z.number().int().min(1),\n  unitPrice: z.number().positive(),\n});\n\nconst app = new Hono();\napp.get(\"/health\", (c) => c.json({ ok: true }));\napp.post(\"/orders/:tenant\", async (c) => {\n  const tenant = c.req.param(\"tenant\");\n  const raw = await c.req.json();\n  const parsed = OrderSchema.safeParse(raw);\n  if (!parsed.success) return c.json({ error: \"invalid\" }, 400);\n  const { sku, qty, unitPrice } = parsed.data;\n  return c.json({ tenant, sku, total: qty * unitPrice }, 200);\n});\nexport default app;",
       "runtimes": {
         "workerd": {
           "bundle": {
@@ -5812,7 +5822,8 @@
       "icon": "react",
       "correctness": "HTML",
       "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
-      "reproduceNotes": "Benchmarks React 19 SSR across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "reproduceNotes": "Benchmarks React 19 SSR across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.",
+      "workloadSource": "import React from \"react\";\nimport { renderToString } from \"react-dom/server\";\n\nfunction PriceBadge({ cents, inStock }) {\n  return (\n    <span className={inStock ? \"price ok\" : \"price out\"} style={{ fontWeight: 600, opacity: inStock ? 1 : 0.5 }}>\n      ${(cents / 100).toFixed(2)}\n    </span>\n  );\n}\n\nfunction ProductRow({ item }) {\n  return (\n    <li className=\"product-row\" data-sku={item.sku}>\n      <div className=\"meta\">\n        <strong>{item.name}</strong>\n        <span className=\"sku\">SKU: {item.sku}</span>\n        <span className=\"tag\">{item.badge}</span>\n      </div>\n      <div className=\"actions\">\n        <PriceBadge cents={item.priceCents} inStock={item.inStock} />\n        <button type=\"button\" disabled={!item.inStock}>\n          {item.inStock ? \"Add to cart\" : \"Sold out\"}\n        </button>\n      </div>\n    </li>\n  );\n}\n\nfunction CatalogPage({ title, items }) {\n  return (\n    <div className=\"catalog\">\n      <header className=\"site-header\"><h1>{title} ({items.length})</h1></header>\n      <main>\n        <ul className=\"product-list\">\n          {items.map((item) => (\n            <ProductRow key={item.id} item={item} />\n          ))}\n        </ul>\n      </main>\n    </div>\n  );\n}\n\nexport function renderCatalog(title, items) {\n  return renderToString(<CatalogPage title={title} items={items} />);\n}",
       "runtimes": {
         "workerd": {
           "bundle": {
@@ -6197,8 +6208,9 @@
       "icon": "hono",
       "correctness": "619/619",
       "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
-      "reproduceNotes": "Benchmarks Hono v5 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "reproduceNotes": "Benchmarks Hono v5 across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.",
       "playgroundExample": "hono-effect",
+      "workloadSource": "import { Hono } from \"hono\";\nconst app = new Hono();\napp.use(\"*\", async (c, next) => {\n  await next();\n  c.header(\"x-powered-by\", \"alloykit\");\n});\napp.get(\"/health\", (c) => c.json({ ok: true, status: \"healthy\" }));\napp.get(\"/users/:id/posts/:slug\", (c) =>\n  c.json({ id: c.req.param(\"id\"), slug: c.req.param(\"slug\") }),\n);\napp.post(\"/items\", async (c) => c.json({ created: true }, 201));\nexport default app;",
       "runtimes": {
         "workerd": {
           "bundle": {
@@ -6531,7 +6543,8 @@
       "icon": "vue",
       "correctness": "VNode",
       "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
-      "reproduceNotes": "Benchmarks Vue 3 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "reproduceNotes": "Benchmarks Vue 3 across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.",
+      "workloadSource": "import {\n  openBlock,\n  createElementBlock,\n  createElementVNode,\n  toDisplayString,\n  normalizeClass,\n  normalizeStyle,\n} from \"vue\";\nexport function renderCard(i) {\n  const cls = normalizeClass([\"btn\", (i & 1) === 0 ? \"active\" : \"\", { disabled: false, primary: true }]);\n  const sty = normalizeStyle({ color: \"navy\", fontSize: \"14px\" });\n  const vnode = (openBlock(), createElementBlock(\"main\", { class: \"page\" }, [\n    createElementVNode(\"header\", { class: \"hero\" }, [\n      createElementVNode(\"h1\", null, \"Welcome to Vue\"),\n      createElementVNode(\"p\", { id: \"sub\" }, \"Fast & Static\"),\n    ]),\n    createElementVNode(\"p\", { class: cls, style: sty }, toDisplayString(\"item-\" + i), 1),\n  ]));\n  return vnode.type + \":\" + vnode.children.length + \":\" + cls + \":\" + JSON.stringify(sty);\n}",
       "runtimes": {
         "workerd": {
           "bundle": {
@@ -6918,7 +6931,8 @@
       "icon": "svelte",
       "correctness": "HTML",
       "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
-      "reproduceNotes": "Benchmarks Svelte 5 SSR across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "reproduceNotes": "Benchmarks Svelte 5 SSR across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.",
+      "workloadSource": "import * as $ from \"svelte/internal/server\";\nexport function renderPanel(i) {\n  const payload = { out: \"\" };\n  const label = (i & 1) === 0 ? \"Active\" : \"Idle\";\n  payload.out += `<article${$.attr(\"id\", \"card-1\")}${$.attr(\"class\", \"panel\")}><header><h2>\\",
       "runtimes": {
         "workerd": {
           "bundle": {
@@ -7305,7 +7319,8 @@
       "icon": "solid",
       "correctness": "HTML",
       "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
-      "reproduceNotes": "Benchmarks SolidJS SSR across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "reproduceNotes": "Benchmarks SolidJS SSR across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.",
+      "workloadSource": "import { ssr, escape, ssrAttribute, mergeProps } from \"solid-js/web\";\nconst _tmpl$ = [\"<section\", \" class=\\\\\"hero\\\\\"><h1>\", \"</h1><p>\", \"</p></section>\"];\nexport function renderHero(i) {\n  const merged = mergeProps({ role: \"region\", tabIndex: 0 }, { id: \"main-\" + i });\n  const res = ssr(_tmpl$, ssrAttribute(\"id\", \"main\", false), escape(\"AlloyKit\"), escape(\"item-\" + i));\n  return (typeof res === \"string\" ? res : res.t) + \"|\" + merged.role + \":\" + merged.id;\n}",
       "runtimes": {
         "workerd": {
           "bundle": {
@@ -7692,7 +7707,8 @@
       "icon": "nextjs",
       "correctness": "HTTP",
       "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
-      "reproduceNotes": "Benchmarks Next.js Edge across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "reproduceNotes": "Benchmarks Next.js Edge across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.",
+      "workloadSource": "import { NextResponse } from \"next/server\";\nconst VERSION = \"16.5.1\";\nexport async function handleEdge(i) {\n  if ((i & 1) === 0) {\n    const r = NextResponse.json({ ok: true, version: VERSION, region: \"iad\" }, { status: 200 });\n    return r.status + \":\" + (await r.text());\n  }\n  const r = NextResponse.redirect(\"https://alloykit.leostera.dev/benchmarks\", 307);\n  return r.status + \":\" + (r.headers.get(\"location\") ?? \"\");\n}",
       "runtimes": {
         "workerd": {
           "bundle": {
@@ -8025,8 +8041,9 @@
       "icon": "typescript",
       "correctness": "exact",
       "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
-      "reproduceNotes": "Benchmarks Plain TypeScript across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "reproduceNotes": "Benchmarks Plain TypeScript across Cloudflare workerd, Node v26, Bun 1.4.5, and Apple JSC with parity checks, latency percentiles, and live memory telemetry.",
       "playgroundExample": "flambda",
+      "workloadSource": "export function scoreOrders(items) {\n  return items\n    .flatMap((order) => order.lines)\n    .filter((line) => line.active && line.qty > 0)\n    .reduce((acc, line) => acc + line.qty * line.priceCents, 0);\n}",
       "runtimes": {
         "workerd": {
           "speed": {

@@ -5631,3 +5631,195 @@ pre {
 .play-output-scroll .code-txt {
   white-space: pre;
 }
+
+/* ==========================================================================
+   Mobile Collapsible Hamburger Navigation
+   ========================================================================== */
+
+.mobile-bar-actions {
+  display: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.hamburger-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.hamburger-btn:hover,
+.hamburger-btn.is-open {
+  background: var(--surface-tint);
+  border-color: var(--hair);
+}
+
+.hamburger-btn:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.mobile-nav {
+  display: none;
+  border-top: 1px solid var(--hair);
+  background: #f7f6f1;
+}
+
+.mobile-nav-inner {
+  display: flex;
+  flex-direction: column;
+  padding-top: 8px;
+  padding-bottom: 12px;
+}
+
+.mobile-nav-inner a {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 4px;
+  text-decoration: none;
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--ink-2);
+  border-bottom: 1px solid rgba(22, 29, 33, 0.06);
+}
+
+.mobile-nav-inner a:last-child {
+  border-bottom: 0;
+}
+
+.mobile-nav-inner a[aria-current="page"],
+.mobile-nav-inner a:hover {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.umatrix-src-details {
+  margin-top: 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: #ffffff;
+  overflow: hidden;
+}
+
+.umatrix-src-details summary {
+  padding: 9px 13px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.umatrix-src-details summary::-webkit-details-marker {
+  display: none;
+}
+
+.umatrix-src-details summary::before {
+  content: "▸";
+  font-size: 11px;
+  color: var(--ink-3);
+  transition: transform 120ms ease;
+}
+
+.umatrix-src-details[open] summary::before {
+  transform: rotate(90deg);
+}
+
+.umatrix-src-details[open] summary {
+  border-bottom: 1px solid var(--line-soft);
+  color: var(--ink);
+}
+
+.umatrix-src-pre {
+  margin: 0;
+  padding: 12px 14px;
+  max-height: 300px;
+  overflow: auto;
+  background: #141c21;
+  color: #e6edf1;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre;
+}
+
+@media (max-width: 720px) {
+  .site {
+    overflow-x: clip;
+  }
+
+  .topnav {
+    display: none;
+  }
+
+  .mobile-bar-actions {
+    display: inline-flex;
+  }
+
+  .mobile-nav {
+    display: block;
+  }
+
+  .hero h1 {
+    font-size: clamp(26px, 7.8vw, 40px);
+  }
+
+  .hero-install-row,
+  .bundler-tabs {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .install-cmd,
+  .onboard-btn {
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+
+  .bun-chart {
+    max-width: 100%;
+    overflow: hidden;
+  }
+
+  .bun-runtime-bar,
+  .bun-chart-tabs {
+    padding: 5px;
+    gap: 4px;
+  }
+
+  .bun-runtime-btn,
+  .bun-chart-tab {
+    font-size: 12px;
+    padding: 6px 4px;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .bun-chart-body {
+    padding: 16px 14px 14px;
+  }
+
+  .bun-chart-head p {
+    white-space: normal;
+  }
+
+  .umatrix-shell,
+  .umatrix-table-wrap {
+    max-width: 100%;
+    min-width: 0;
+  }
+}

@@ -603,6 +603,20 @@ export function UnifiedBenchmarkMatrix({
                           </div>
                         )}
 
+                        {row.workloadSource && (
+                          <details
+                            className="umatrix-src-details"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <summary>
+                              View benchmarked source ({row.workloadSource.split("\n").length} lines)
+                            </summary>
+                            <pre className="umatrix-src-pre">
+                              <code>{row.workloadSource}</code>
+                            </pre>
+                          </details>
+                        )}
+
                         <div className="umatrix-card-foot">
                           <span className="umatrix-card-env">
                             {MATRIX.machine.cpu} ({MATRIX.machine.platform}/{MATRIX.machine.arch})
