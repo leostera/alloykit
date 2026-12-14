@@ -112,6 +112,58 @@ impl EditOrigins {
     }
 }
 
+/// Both lambda lifting and closure conversion emit one const per distinct
+/// initializer. Each executable body has the origin of its first definition.
+pub(crate) struct ClosurePool {
+    pool: alloyc_mir::HoistPool,
+    copies: Option<Vec<(usize, std::ops::Range<usize>)>>,
+}
+
+impl ClosurePool {
+    pub(crate) fn new(prefix: String, origins: &EditOrigins) -> Self {
+        Self {
+            pool: alloyc_mir::HoistPool::new(prefix),
+            copies: origins.enabled().then(Vec::new),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.pool.len()
+    }
+
+    pub(crate) fn intern(
+        &mut self,
+        init: String,
+        at: usize,
+        span: std::ops::Range<usize>,
+    ) -> String {
+        let before = self.pool.len();
+        let name = self.pool.intern(init);
+        if self.pool.len() != before
+            && let Some(copies) = &mut self.copies
+        {
+            copies.push((at, span));
+        }
+        name
+    }
+
+    pub(crate) fn emit(self, pos: usize, leading: &str, origins: &mut EditOrigins) -> TextEdit {
+        use std::fmt::Write;
+        let mut out = String::from(leading);
+        let mut copies = self.copies.into_iter().flatten();
+        for (id, init) in self.pool.entries() {
+            write!(out, "const {id}=").unwrap();
+            if let Some((at, span)) = copies.next() {
+                origins.copy((pos, pos), out.len() + at, span);
+            }
+            out.push_str(init);
+            out.push(';');
+        }
+        out.push('\n');
+        TextEdit::insert(pos, out)
+    }
+}
+
 /// Byte-offset reverse map for a single `apply_text_edits` pass (`post -> pre`).
 #[derive(Debug, Clone)]
 pub struct EditOffsetPass {

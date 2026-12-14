@@ -5,7 +5,7 @@ use crate::capture_project::run_capture_project_pass;
 use crate::collapse_ns::run_collapse_ns_pass;
 use crate::const_fold::run_const_fold_pass;
 use crate::const_pool::run_const_pool_pass;
-use crate::context_split::run_context_split_pass;
+use crate::context_split::run_context_split_mapped;
 use crate::contify::run_contify_pass_for_target;
 use crate::cse::run_cse_pass;
 use crate::deforest::run_deforest_mapped;
@@ -436,7 +436,7 @@ fn finish_from_parsed<'a>(
         }
     }
     if first_dirty.is_none() && options.target.optimize != OptimizePreset::Size {
-        let cs0 = run_context_split_pass(&program, code);
+        let cs0 = run_context_split_mapped(&program, code, &mut origins);
         if !cs0.edits.is_empty() {
             const_fold_sites += cs0.split_closures;
             first_dirty = Some((15, cs0.edits));
@@ -780,7 +780,7 @@ fn finish_from_parsed<'a>(
                     if options.target.optimize == OptimizePreset::Size {
                         Vec::new()
                     } else {
-                        let cs = run_context_split_pass(&parsed.program, &cur_code);
+                        let cs = run_context_split_mapped(&parsed.program, &cur_code, &mut origins);
                         const_fold_sites += cs.split_closures;
                         cs.edits
                     }

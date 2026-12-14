@@ -1159,6 +1159,14 @@ impl<'a> EGraphPassVisitor<'_, 'a> {
         if !strictly_better {
             return false;
         }
+        // Leave spacing to codegen. Replacing an otherwise identical
+        // expression would collapse every branch onto its first token.
+        if emitted_ops == orig_ops
+            && orig_src.bytes().filter(|b| !b.is_ascii_whitespace())
+                .eq(emitted.bytes().filter(|b| !b.is_ascii_whitespace()))
+        {
+            return false;
+        }
         self.occupied.push(span);
         self.edits.push(TextEdit {
             start: span.start,

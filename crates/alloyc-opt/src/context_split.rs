@@ -1,6 +1,7 @@
+use crate::sourcemap::ClosurePool;
 use alloyc_mir::{
     analyze_higher_order_vars, overlaps_any_span, pick_safe_prefix, push_binding_names,
-    push_stmt_decl_names, unwrap_parens, ByteSpan, HoistPool, ScopeStack, TextEdit,
+    push_stmt_decl_names, unwrap_parens, ByteSpan, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, BlockStatement, CallExpression, Expression,
@@ -33,13 +34,21 @@ pub struct ContextSplitOutput {
 /// isolates the escaping closure's `[[Environment]]` to ONLY `{ tagLen }` so `bigPayload` dies
 /// immediately!
 pub fn run_context_split_pass(program: &Program<'_>, source: &str) -> ContextSplitOutput {
+    run_context_split_mapped(program, source, &mut Default::default())
+}
+
+pub(crate) fn run_context_split_mapped(
+    program: &Program<'_>,
+    source: &str,
+    origins: &mut crate::sourcemap::EditOrigins,
+) -> ContextSplitOutput {
     if !source.contains("=>") && !source.contains("function") {
         return ContextSplitOutput::default();
     }
     let prefix = pick_safe_prefix(source, "__ak_cs");
     let mut visitor = ContextSplitVisitor {
         source,
-        pool: HoistPool::new(prefix),
+        pool: ClosurePool::new(prefix, origins),
         edits: Vec::new(),
         claimed: Vec::new(),
         split_closures: 0,
@@ -54,10 +63,7 @@ pub fn run_context_split_pass(program: &Program<'_>, source: &str) -> ContextSpl
 
     let insert_pos = alloyc_mir::compute_hoist_insert_pos(program);
     let factories_hoisted = visitor.pool.len();
-    let decls = visitor.pool.emit_const_decls();
-    visitor
-        .edits
-        .push(TextEdit::insert(insert_pos, format!("\n{decls}\n")));
+    visitor.edits.push(visitor.pool.emit(insert_pos, "\n", origins));
 
     ContextSplitOutput {
         edits: visitor.edits,
@@ -68,7 +74,7 @@ pub fn run_context_split_pass(program: &Program<'_>, source: &str) -> ContextSpl
 
 struct ContextSplitVisitor<'a, 's> {
     source: &'s str,
-    pool: HoistPool,
+    pool: ClosurePool,
     edits: Vec<TextEdit>,
     claimed: Vec<ByteSpan>,
     split_closures: usize,
@@ -211,7 +217,8 @@ impl<'a> ContextSplitVisitor<'a, '_> {
 
             let params_str = sorted_caps.join(",");
             let factory_expr = format!("({params_str})=>({closure_src})");
-            let factory_var = self.pool.intern(factory_expr);
+            let at = factory_expr.len() - closure_src.len() - 1;
+            let factory_var = self.pool.intern(factory_expr, at, start..end);
             // Prevent minified token-gluing: `return(x)=>...` -> `return __ak_cs_0(...)` (not `return__ak_cs_0`!).
             let need_leading_space = start > 0
                 && self

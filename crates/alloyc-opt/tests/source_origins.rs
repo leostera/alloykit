@@ -42,6 +42,7 @@ fn lookup(map: &str, output: &str, key: &str) -> Option<(u32, u32, u32)> {
 #[test]
 fn moving_an_expression_preserves_the_original_file_line_and_column() {
     let cases = [
+        "export function setup(i) {\nconst big={data:new Array(1000).fill(i),tag:'abc'};\nconst tag=big.tag.length;\nconst sum=[1,2,3].map(x=>x+big.data.length);\nreturn ()=>tag+sum.missing;\n}",
         "function pick(a,b){\nreturn a.missing+b;\n}\nexport function run(x){return pick(x,3)}",
         "export function run(x){\nreturn [x,2]\n.reduce((a,v)=>a+v.missing,0)}",
         "export function run(x){\nreturn Math.max(\n...[1,x,3].map(v=>v.missing))}",
@@ -123,4 +124,27 @@ fn repeated_sources_do_not_shift_content_or_ignore_indexes() {
         assert_eq!(map[field], original[field], "{field}");
     }
     assert_eq!(lookup(&json, &out.code, "third"), Some((2, 0, 0)));
+}
+
+#[test]
+fn conditional_spacing_keeps_branch_locations() {
+    let source = "export function title(route) {\n  return route === 'home' ?\n    'Landing page' :\n    'About page';\n}";
+    let map = identity(source);
+    let res = compile_bundle(
+        source,
+        &[],
+        &CompileOptions {
+            file_path: "bundle.mjs",
+            target: NODEJS_NODE_V8,
+            source_map_json: Some(&map),
+            enable_adapters: false,
+            enable_const_fold: true,
+            minify: true,
+            compute_gzip_stats: false,
+        },
+    )
+    .unwrap();
+    let json = res.source_map.unwrap();
+    assert_eq!(lookup(&json, &res.code, "Landing page"), Some((1, 2, 4)));
+    assert_eq!(lookup(&json, &res.code, "About page"), Some((1, 3, 4)));
 }

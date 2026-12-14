@@ -20,9 +20,10 @@
 //! - Strictly verifies ZERO local captures (`local_scopes`), ZERO `this`, ZERO `super`,
 //!   ZERO `arguments`, ZERO `new.target`, ZERO direct `eval`, ZERO `with`.
 
+use crate::sourcemap::ClosurePool;
 use alloyc_mir::{
     compute_hoist_insert_pos, overlaps_any_span, pick_safe_prefix, push_binding_names,
-    push_stmt_decl_names, unwrap_parens, ByteSpan, HoistPool, ScopeStack, TextEdit,
+    push_stmt_decl_names, unwrap_parens, ByteSpan, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
     ArrowFunctionExpression, CallExpression, Expression, Function, IdentifierReference,
@@ -82,7 +83,7 @@ pub(crate) fn run_lambda_lift_mapped(
         local_scope: ScopeStack::new(),
         fn_depth: 0,
         loop_depth: 0,
-        pool: HoistPool::new(&prefix),
+        pool: ClosurePool::new(prefix, origins),
         occupied: Vec::new(),
         edits: Vec::new(),
         hoisted_closures: 0,
@@ -92,33 +93,8 @@ pub(crate) fn run_lambda_lift_mapped(
     let mut edits = visitor.edits;
     let unique_count = visitor.pool.len();
     let deduplicated = visitor.hoisted_closures.saturating_sub(unique_count);
-    let header = visitor.pool.emit_const_decls();
-    if !header.is_empty() {
-        if origins.enabled() {
-            // Pool order is first use. A deduplicated function has only one
-            // executable body, so use its first definition as the origin.
-            let mut entries = visitor.pool.entries().iter().peekable();
-            let mut at = 0;
-            for edit in &edits {
-                let Some((name, init)) = entries.peek() else { break };
-                if *name != edit.replacement {
-                    continue;
-                }
-                let start = at + "const ".len() + name.len() + "=".len();
-                origins.copy(
-                    (hoist_pos, hoist_pos),
-                    start + PURE_OPEN.len(),
-                    edit.start..edit.end,
-                );
-                at = start + init.len() + ";".len();
-                entries.next();
-            }
-        }
-        edits.push(TextEdit {
-            start: hoist_pos,
-            end: hoist_pos,
-            replacement: format!("{header}\n"),
-        });
+    if unique_count != 0 {
+        edits.push(visitor.pool.emit(hoist_pos, "", origins));
     }
 
     LambdaLiftOutput {
@@ -135,7 +111,7 @@ struct LambdaLiftVisitor<'a, 's> {
     local_scope: ScopeStack<'a>,
     fn_depth: usize,
     loop_depth: usize,
-    pool: HoistPool,
+    pool: ClosurePool,
     occupied: Vec<ByteSpan>,
     edits: Vec<TextEdit>,
     hoisted_closures: usize,
@@ -179,7 +155,7 @@ impl<'a> LambdaLiftVisitor<'a, '_> {
         }
 
         let expr_init = format!("{PURE_OPEN}{raw_src})");
-        let hoisted_name = self.pool.intern(&expr_init);
+        let hoisted_name = self.pool.intern(expr_init, PURE_OPEN.len(), bs.start..bs.end);
 
         self.occupied.push(bs);
         self.edits.push(TextEdit {
