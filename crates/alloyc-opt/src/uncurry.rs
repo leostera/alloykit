@@ -15,14 +15,19 @@
 //! Eliminates 100% of intermediate closure allocations per call across V8, workerd, and JSC.
 
 use alloyc_air::{TargetProfile, OVEN_BUN_JSC};
-use alloyc_mir::{overlaps_any_span, push_binding_names, unwrap_parens, ByteSpan, ScopeStack, TextEdit};
+use alloyc_mir::{
+    overlaps_any_span, push_binding_names, push_stmt_decl_names, unwrap_parens, ByteSpan,
+    ScopeStack, TextEdit,
+};
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, AssignmentTarget, BindingPattern, CallExpression,
-    Expression, FormalParameters, Function, Program, Statement, VariableDeclarationKind,
+    CatchClause, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit,
+    ForStatementLeft, FormalParameters, Function, FunctionBody, Program, Statement,
+    VariableDeclarationKind,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Debug)]
 pub struct UncurryOutput {
@@ -114,7 +119,7 @@ pub fn run_uncurry_pass_for_target(
             BindingPattern::AssignmentPattern(assign) => count_binding_names(&assign.left, counts),
         }
     }
-    let mut top_decl_counts: rustc_hash::FxHashMap<String, usize> = Default::default();
+    let mut top_decl_counts: FxHashMap<String, usize> = FxHashMap::default();
     for stmt in &program.body {
         match stmt {
             Statement::FunctionDeclaration(f) => {
@@ -122,9 +127,23 @@ pub fn run_uncurry_pass_for_target(
                     *top_decl_counts.entry(id.name.to_string()).or_default() += 1;
                 }
             }
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    *top_decl_counts.entry(id.name.to_string()).or_default() += 1;
+                }
+            }
             Statement::VariableDeclaration(vd) => {
                 for d in &vd.declarations {
                     count_binding_names(&d.id, &mut top_decl_counts);
+                }
+            }
+            Statement::ImportDeclaration(imp) => {
+                if let Some(specs) = &imp.specifiers {
+                    for s in specs {
+                        *top_decl_counts
+                            .entry(s.local().name.to_string())
+                            .or_default() += 1;
+                    }
                 }
             }
             _ => {}
@@ -190,47 +209,44 @@ pub fn run_uncurry_pass_for_target(
         };
     }
 
+    // Audit #17 Round 3 Perf + Soundness: build ONE name -> candidate index and run ONE
+    // single O(N) AST walk across the program, then commit non-overlapping edits in declaration order.
+    let (mut all_call_edits, unsafe_cands) = {
+        let cand_by_name: FxHashMap<&str, usize> = cands
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.name.as_str(), i))
+            .collect();
+        let mut analyzer = BatchSaturatedUseAnalyzer {
+            source,
+            cands: &cands,
+            cand_by_name: &cand_by_name,
+            shadowed: ScopeStack::new(),
+            call_edits: vec![Vec::new(); cands.len()],
+            unsafe_cands: vec![false; cands.len()],
+        };
+        for stmt in &program.body {
+            analyzer.visit_statement(stmt);
+        }
+        (analyzer.call_edits, analyzer.unsafe_cands)
+    };
+
     let mut edits = Vec::new();
     let mut occupied = Vec::new();
     let mut uncurried_functions = 0usize;
     let mut rewritten_calls = 0usize;
 
-    for cand in cands {
+    for (idx, cand) in cands.into_iter().enumerate() {
+        if unsafe_cands[idx] || all_call_edits[idx].is_empty() {
+            continue;
+        }
         if overlaps_any_span(&occupied, cand.decl_replace_span) {
             continue;
         }
-        let mut analyzer = SaturatedUseAnalyzer {
-            source,
-            cand: &cand,
-            shadowed: ScopeStack::new(),
-            call_edits: Vec::new(),
-            unsafe_use: false,
-        };
-        for stmt in &program.body {
-            let sspan = ByteSpan {
-                start: stmt.span().start as usize,
-                end: stmt.span().end as usize,
-            };
-            if sspan.start <= cand.decl_replace_span.start
-                && cand.decl_replace_span.end <= sspan.end
-            {
-                // Still check the body for recursive/escaping self-references!
-                analyzer.visit_statement(stmt);
-                // Note: the declaration binding itself isn't an IdentifierReference, so any
-                // reference inside its own initializer means recursion -> unsafe_use = true.
-                continue;
-            }
-            analyzer.visit_statement(stmt);
-            if analyzer.unsafe_use {
-                break;
-            }
-        }
-        if analyzer.unsafe_use || analyzer.call_edits.is_empty() {
-            continue;
-        }
+        let call_edits = std::mem::take(&mut all_call_edits[idx]);
         // Reject overlapping call spans.
         let mut ok = true;
-        for (cspan, _) in &analyzer.call_edits {
+        for (cspan, _) in &call_edits {
             if overlaps_any_span(&occupied, *cspan) {
                 ok = false;
                 break;
@@ -239,10 +255,10 @@ pub fn run_uncurry_pass_for_target(
         if !ok {
             continue;
         }
-        for i in 0..analyzer.call_edits.len() {
-            for j in (i + 1)..analyzer.call_edits.len() {
-                let a = analyzer.call_edits[i].0;
-                let b = analyzer.call_edits[j].0;
+        for i in 0..call_edits.len() {
+            for j in (i + 1)..call_edits.len() {
+                let a = call_edits[i].0;
+                let b = call_edits[j].0;
                 if a.start < b.end && b.start < a.end {
                     ok = false;
                     break;
@@ -253,7 +269,6 @@ pub fn run_uncurry_pass_for_target(
             continue;
         }
 
-        let call_edits = analyzer.call_edits;
         occupied.push(cand.decl_replace_span);
         edits.push(TextEdit {
             start: cand.decl_replace_span.start,
@@ -297,6 +312,11 @@ fn collect_simple_params(
     }
     let mut count = 0usize;
     for p in &params.items {
+        // Audit #17 Round 3 (`uncurry`): default initializers `(a = 1) => (b = a) => ...`
+        // change evaluation timing and parameter scope when stages are merged!
+        if p.initializer.is_some() {
+            return None;
+        }
         let BindingPattern::BindingIdentifier(id) = &p.pattern else {
             return None;
         };
@@ -362,10 +382,18 @@ fn extract_curried_expr(name: &str, init: &Expression<'_>, source: &str) -> Opti
         return None;
     }
 
-    // Verify innermost body has no `this`/`arguments`/`super`/`new.target`.
-    let mut safety = UncurryBodyCheck::default();
+    // Verify innermost body has no `this`/`arguments`/`super`/`new.target`,
+    // no recursive self-reference to `name`, and no local/hoisted `let`/`const`/`var`/`function`/`class`
+    // declaration colliding with any outer stage parameter!
+    let mut safety = UncurryBodyCheck {
+        fn_name: name,
+        unsafe_body: false,
+    };
     let body_src = match cur_body {
         ArrowFunctionBody::FunctionBody(fb) => {
+            if body_has_conflicting_binding(fb, &seen_params) {
+                return None;
+            }
             safety.visit_function_body(fb);
             final_is_block = true;
             source[fb.span.start as usize..fb.span.end as usize].to_string()
@@ -419,9 +447,15 @@ fn extract_curried_fn_decl(name: &str, f: &Function<'_>, source: &str) -> Option
     let a0 = collect_simple_params(&f.params, &mut seen_params, &mut all_params)?;
     let a1 = collect_simple_params(&inner.params, &mut seen_params, &mut all_params)?;
 
-    let mut safety = UncurryBodyCheck::default();
+    let mut safety = UncurryBodyCheck {
+        fn_name: name,
+        unsafe_body: false,
+    };
     let body_src = match &inner.body {
         ArrowFunctionBody::FunctionBody(fb) => {
+            if body_has_conflicting_binding(fb, &seen_params) {
+                return None;
+            }
             safety.visit_function_body(fb);
             source[fb.span.start as usize..fb.span.end as usize].to_string()
         }
@@ -447,12 +481,97 @@ fn extract_curried_fn_decl(name: &str, f: &Function<'_>, source: &str) -> Option
     })
 }
 
-#[derive(Default)]
-struct UncurryBodyCheck {
+/// True if `fb` directly declares any binding (`let`/`const`/`var`/`function`/`class`) OR
+/// contains a hoisted `var`/`function` declaration anywhere inside this function (not crossing
+/// nested function boundaries) that collides with any merged stage parameter in `params`.
+fn body_has_conflicting_binding(fb: &FunctionBody<'_>, params: &FxHashSet<String>) -> bool {
+    struct ConflictScan<'p> {
+        params: &'p FxHashSet<String>,
+        top_level: bool,
+        conflict: bool,
+    }
+    impl ConflictScan<'_> {
+        fn check_pat(&mut self, pat: &BindingPattern<'_>) {
+            match pat {
+                BindingPattern::BindingIdentifier(id) => {
+                    if self.params.contains(id.name.as_str()) {
+                        self.conflict = true;
+                    }
+                }
+                BindingPattern::ObjectPattern(obj) => {
+                    for p in &obj.properties {
+                        self.check_pat(&p.value);
+                    }
+                    if let Some(r) = &obj.rest {
+                        self.check_pat(&r.argument);
+                    }
+                }
+                BindingPattern::ArrayPattern(arr) => {
+                    for el in &arr.elements {
+                        if let Some(bp) = el.as_binding_pattern() {
+                            self.check_pat(bp);
+                        }
+                    }
+                    if let Some(r) = &arr.rest {
+                        self.check_pat(&r.argument);
+                    }
+                }
+                BindingPattern::AssignmentPattern(ap) => self.check_pat(&ap.left),
+            }
+        }
+    }
+    impl<'a> Visit<'a> for ConflictScan<'_> {
+        fn visit_function(&mut self, f: &Function<'a>, _flags: oxc_syntax::scope::ScopeFlags) {
+            // Do not descend into nested functions, but check function declaration name at top level
+            // (and Annex B hoisted function declarations in blocks).
+            if let Some(id) = &f.id && self.params.contains(id.name.as_str()) {
+                self.conflict = true;
+            }
+        }
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+        fn visit_variable_declaration(&mut self, vd: &oxc_ast::ast::VariableDeclaration<'a>) {
+            if self.top_level || vd.kind == VariableDeclarationKind::Var {
+                for d in &vd.declarations {
+                    self.check_pat(&d.id);
+                }
+            }
+            walk::walk_variable_declaration(self, vd);
+        }
+        fn visit_class(&mut self, c: &oxc_ast::ast::Class<'a>) {
+            if self.top_level
+                && let Some(id) = &c.id
+                && self.params.contains(id.name.as_str())
+            {
+                self.conflict = true;
+            }
+        }
+        fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
+            let prev = self.top_level;
+            self.top_level = false;
+            walk::walk_block_statement(self, block);
+            self.top_level = prev;
+        }
+    }
+    let mut scan = ConflictScan {
+        params,
+        top_level: true,
+        conflict: false,
+    };
+    for s in &fb.statements {
+        scan.visit_statement(s);
+        if scan.conflict {
+            return true;
+        }
+    }
+    false
+}
+
+struct UncurryBodyCheck<'n> {
+    fn_name: &'n str,
     unsafe_body: bool,
 }
 
-impl<'a> Visit<'a> for UncurryBodyCheck {
+impl<'a> Visit<'a> for UncurryBodyCheck<'_> {
     fn visit_this_expression(&mut self, _: &oxc_ast::ast::ThisExpression) {
         self.unsafe_body = true;
     }
@@ -467,7 +586,8 @@ impl<'a> Visit<'a> for UncurryBodyCheck {
         walk::walk_expression(self, expr);
     }
     fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
-        if matches!(id.name.as_str(), "arguments" | "eval") {
+        let n = id.name.as_str();
+        if matches!(n, "arguments" | "eval") || n == self.fn_name {
             self.unsafe_body = true;
         }
     }
@@ -493,62 +613,109 @@ impl<'a> Visit<'a> for ModuleDynCheck {
     }
 }
 
-struct SaturatedUseAnalyzer<'s, 'c, 'a> {
+struct BatchSaturatedUseAnalyzer<'s, 'c, 'a> {
     source: &'s str,
-    cand: &'c CurriedCand,
+    cands: &'c [CurriedCand],
+    cand_by_name: &'c FxHashMap<&'c str, usize>,
     shadowed: ScopeStack<'a>,
-    call_edits: Vec<(ByteSpan, String)>,
-    unsafe_use: bool,
+    call_edits: Vec<Vec<(ByteSpan, String)>>,
+    unsafe_cands: Vec<bool>,
 }
 
-impl<'a> SaturatedUseAnalyzer<'_, '_, 'a> {
-    /// Try to match an exact N-stage nested call `f(a0...)(a1...)...` whose innermost callee is `cand.name`.
+impl<'a> BatchSaturatedUseAnalyzer<'_, '_, 'a> {
+    /// Try to match an exact N-stage nested call `f(a0...)(a1...)...` whose innermost callee is
+    /// an unshadowed candidate in `cand_by_name`.
     fn match_saturated_call<'b>(
         &self,
         outer: &'b CallExpression<'a>,
-    ) -> Option<Vec<&'b CallExpression<'a>>> {
-        let depth = self.cand.stage_arities.len();
-        let mut stages: Vec<&'b CallExpression<'a>> = Vec::with_capacity(depth);
+    ) -> Option<(usize, Vec<&'b CallExpression<'a>>)> {
+        // Unwind up to 3 call stages to locate the innermost identifier callee.
+        let mut stages: Vec<&'b CallExpression<'a>> = Vec::with_capacity(3);
         let mut cur: &'b CallExpression<'a> = outer;
-        for stage_rev in (0..depth).rev() {
-            if cur.optional || cur.arguments.len() != self.cand.stage_arities[stage_rev] {
-                return None;
-            }
-            if cur.arguments.iter().any(|a| a.as_expression().is_none()) {
+        let cand_idx = loop {
+            if cur.optional || cur.arguments.iter().any(|a| a.as_expression().is_none()) {
                 return None;
             }
             stages.push(cur);
-            if stage_rev == 0 {
-                let Expression::Identifier(id) = unwrap_parens(&cur.callee) else {
-                    return None;
-                };
-                if id.name.as_str() != self.cand.name || self.shadowed.is_shadowed(&self.cand.name)
-                {
-                    return None;
+            if stages.len() > 3 {
+                return None;
+            }
+            match unwrap_parens(&cur.callee) {
+                Expression::Identifier(id) => {
+                    let name = id.name.as_str();
+                    if self.shadowed.is_shadowed(name) {
+                        return None;
+                    }
+                    let &idx = self.cand_by_name.get(name)?;
+                    break idx;
                 }
-            } else {
-                let Expression::CallExpression(inner) = unwrap_parens(&cur.callee) else {
-                    return None;
-                };
-                cur = inner;
+                Expression::CallExpression(inner) => {
+                    cur = inner;
+                }
+                _ => return None,
+            }
+        };
+        stages.reverse();
+        let arities = &self.cands[cand_idx].stage_arities;
+        if stages.len() != arities.len() {
+            return None;
+        }
+        for (st, &arity) in stages.iter().zip(arities.iter()) {
+            if st.arguments.len() != arity {
+                return None;
             }
         }
-        stages.reverse();
-        Some(stages)
+        Some((cand_idx, stages))
     }
 }
 
-impl<'a> Visit<'a> for SaturatedUseAnalyzer<'_, '_, 'a> {
+impl<'a> Visit<'a> for BatchSaturatedUseAnalyzer<'_, '_, 'a> {
     fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
         let mark = self.shadowed.mark();
-        for s in &block.body {
-            if let Statement::VariableDeclaration(vd) = s {
-                for d in &vd.declarations {
-                    push_binding_names(&d.id, &mut self.shadowed);
-                }
+        push_stmt_decl_names(&block.body, &mut self.shadowed);
+        walk::walk_block_statement(self, block);
+        self.shadowed.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &CatchClause<'a>) {
+        let mark = self.shadowed.mark();
+        if let Some(p) = &clause.param {
+            push_binding_names(&p.pattern, &mut self.shadowed);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.shadowed.pop_to(mark);
+    }
+
+    fn visit_for_statement(&mut self, stmt: &ForStatement<'a>) {
+        let mark = self.shadowed.mark();
+        if let Some(ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.shadowed);
             }
         }
-        walk::walk_block_statement(self, block);
+        walk::walk_for_statement(self, stmt);
+        self.shadowed.pop_to(mark);
+    }
+
+    fn visit_for_in_statement(&mut self, stmt: &ForInStatement<'a>) {
+        let mark = self.shadowed.mark();
+        if let ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.shadowed);
+            }
+        }
+        walk::walk_for_in_statement(self, stmt);
+        self.shadowed.pop_to(mark);
+    }
+
+    fn visit_for_of_statement(&mut self, stmt: &ForOfStatement<'a>) {
+        let mark = self.shadowed.mark();
+        if let ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.shadowed);
+            }
+        }
+        walk::walk_for_of_statement(self, stmt);
         self.shadowed.pop_to(mark);
     }
 
@@ -563,6 +730,9 @@ impl<'a> Visit<'a> for SaturatedUseAnalyzer<'_, '_, 'a> {
         if let Some(rest) = &func.params.rest {
             push_binding_names(&rest.rest.argument, &mut self.shadowed);
         }
+        if let Some(body) = &func.body {
+            push_stmt_decl_names(&body.statements, &mut self.shadowed);
+        }
         walk::walk_function(self, func, flags);
         self.shadowed.pop_to(mark);
     }
@@ -575,56 +745,60 @@ impl<'a> Visit<'a> for SaturatedUseAnalyzer<'_, '_, 'a> {
         if let Some(rest) = &func.params.rest {
             push_binding_names(&rest.rest.argument, &mut self.shadowed);
         }
+        if let ArrowFunctionBody::FunctionBody(body) = &func.body {
+            push_stmt_decl_names(&body.statements, &mut self.shadowed);
+        }
         walk::walk_arrow_function_expression(self, func);
         self.shadowed.pop_to(mark);
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if self.unsafe_use {
-            return;
-        }
-        if let Some(stages) = self.match_saturated_call(call) {
-            // Visit every stage's arguments (catching nested or escaping refs to `cand.name`!).
+        if let Some((cand_idx, stages)) = self.match_saturated_call(call) {
+            // Visit every stage's arguments (catching nested or escaping refs to any candidate!).
             let mut flat_args: Vec<&str> = Vec::new();
             for st in &stages {
                 for arg in &st.arguments {
                     self.visit_argument(arg);
-                    if self.unsafe_use {
-                        return;
-                    }
                     let expr = arg.as_expression().expect("checked");
                     flat_args.push(
                         &self.source[expr.span().start as usize..expr.span().end as usize],
                     );
                 }
             }
-            let repl = format!("{}({})", self.cand.name, flat_args.join(","));
-            self.call_edits.push((
-                ByteSpan {
-                    start: call.span.start as usize,
-                    end: call.span.end as usize,
-                },
-                repl,
-            ));
+            if !self.unsafe_cands[cand_idx] {
+                let repl = format!("{}({})", self.cands[cand_idx].name, flat_args.join(","));
+                self.call_edits[cand_idx].push((
+                    ByteSpan {
+                        start: call.span.start as usize,
+                        end: call.span.end as usize,
+                    },
+                    repl,
+                ));
+            }
             return;
         }
         walk::walk_call_expression(self, call);
     }
 
     fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
-        if id.name.as_str() == self.cand.name && !self.shadowed.is_shadowed(&self.cand.name) {
+        let name = id.name.as_str();
+        if !self.shadowed.is_shadowed(name)
+            && let Some(&cand_idx) = self.cand_by_name.get(name)
+        {
             // Any reference outside a saturated call chain means partial application or escape!
-            self.unsafe_use = true;
+            self.unsafe_cands[cand_idx] = true;
         }
     }
 
     fn visit_assignment_target(&mut self, target: &AssignmentTarget<'a>) {
-        if let AssignmentTarget::AssignmentTargetIdentifier(id) = target
-            && id.name.as_str() == self.cand.name
-            && !self.shadowed.is_shadowed(&self.cand.name)
-        {
-            self.unsafe_use = true;
-            return;
+        if let AssignmentTarget::AssignmentTargetIdentifier(id) = target {
+            let name = id.name.as_str();
+            if !self.shadowed.is_shadowed(name)
+                && let Some(&cand_idx) = self.cand_by_name.get(name)
+            {
+                self.unsafe_cands[cand_idx] = true;
+                return;
+            }
         }
         walk::walk_assignment_target(self, target);
     }

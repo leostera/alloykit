@@ -21,7 +21,7 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Debug)]
 pub struct ForOfOutput {
@@ -121,6 +121,13 @@ impl<'a> Visit<'a> for LoopMutationCheck<'a> {
             && id.name.as_str() == self.target
             && !self.shadowed.is_shadowed(self.target)
         {
+            // Audit #17 Round 3 (`for_of`): computed string/dynamic property access like
+            // `xs["push"](2)` or `xs[k]()` can invoke mutating methods! Only allow numeric
+            // index reads when NOT called.
+            if !is_non_string_index_expr(&expr.expression) {
+                self.unsafe_use = true;
+                return;
+            }
             self.visit_expression(&expr.expression);
             return;
         }
@@ -159,14 +166,20 @@ impl<'a> Visit<'a> for LoopMutationCheck<'a> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if let Some(me) = unwrap_parens(&call.callee).as_member_expression()
-            && let MemberExpression::StaticMemberExpression(sme) = me
-            && let Expression::Identifier(id) = unwrap_parens(&sme.object)
-            && id.name.as_str() == self.target
-            && !self.shadowed.is_shadowed(self.target)
-        {
-            self.unsafe_use = true;
-            return;
+        if let Some(me) = unwrap_parens(&call.callee).as_member_expression() {
+            let obj = match me {
+                MemberExpression::StaticMemberExpression(sme) => Some(&sme.object),
+                MemberExpression::ComputedMemberExpression(cme) => Some(&cme.object),
+                MemberExpression::PrivateFieldExpression(pfe) => Some(&pfe.object),
+            };
+            if let Some(obj) = obj
+                && let Expression::Identifier(id) = unwrap_parens(obj)
+                && id.name.as_str() == self.target
+                && !self.shadowed.is_shadowed(self.target)
+            {
+                self.unsafe_use = true;
+                return;
+            }
         }
         walk::walk_call_expression(self, call);
     }
@@ -206,11 +219,42 @@ impl<'a> Visit<'a> for LoopMutationCheck<'a> {
     }
 }
 
+/// True only for syntactic numeric index expressions (never string keys like `"push"` or dynamic keys).
+fn is_non_string_index_expr(expr: &Expression<'_>) -> bool {
+    matches!(unwrap_parens(expr), Expression::NumericLiteral(_))
+}
+
+/// Pre-collect identifier names appearing as the RHS of any `for (... of ident)` in `stmts`,
+/// so we never waste O(N^2) alias scans on local arrays that are never iterated with `for...of`.
+fn collect_demanded_for_of_idents<'a>(stmts: &[Statement<'a>]) -> FxHashSet<&'a str> {
+    struct DemandScan<'a> {
+        demanded: FxHashSet<&'a str>,
+    }
+    impl<'a> Visit<'a> for DemandScan<'a> {
+        fn visit_for_of_statement(&mut self, fo: &ForOfStatement<'a>) {
+            if let Expression::Identifier(id) = unwrap_parens(&fo.right) {
+                self.demanded.insert(id.name.as_str());
+            }
+            walk::walk_for_of_statement(self, fo);
+        }
+    }
+    let mut scan = DemandScan {
+        demanded: FxHashSet::default(),
+    };
+    for s in stmts {
+        scan.visit_statement(s);
+    }
+    scan.demanded
+}
+
 struct ForOfVisitor<'a> {
     source: &'a str,
     prefix: String,
     scope: ScopeStack<'a>,
-    proven_arrays: Vec<FxHashSet<String>>,
+    /// Per-block lexical map: `Some(true)` = proven unmutated array, `Some(false)` = shadowed non-array!
+    /// Looking up from innermost to outermost stops at the first matching frame so inner
+    /// `const xs = new Set(...)` ALWAYS shadows outer `const xs = [1]` (Audit #17 Round 3).
+    proven_arrays: Vec<FxHashMap<String, bool>>,
     edits: Vec<TextEdit>,
     occupied: Vec<ByteSpan>,
     lowered_loops: usize,
@@ -219,38 +263,107 @@ struct ForOfVisitor<'a> {
 
 impl<'a> ForOfVisitor<'a> {
     fn is_proven_array_var(&self, name: &str) -> bool {
-        self.proven_arrays.iter().rev().any(|f| f.contains(name))
+        for frame in self.proven_arrays.iter().rev() {
+            if let Some(&is_arr) = frame.get(name) {
+                return is_arr;
+            }
+        }
+        false
+    }
+
+    fn mark_shadowed_non_array(&mut self, name: &'a str) {
+        self.scope.push(name);
+        if let Some(frame) = self.proven_arrays.last_mut() {
+            frame.insert(name.to_string(), false);
+        }
     }
 
     fn process_stmt_list(&mut self, stmts: &[Statement<'a>]) {
         let mark = self.scope.mark();
-        self.proven_arrays.push(FxHashSet::default());
+        self.proven_arrays.push(FxHashMap::default());
+
+        // Pre-collect demanded `for (... of ident)` RHS names + count bindings in this block
+        // so O(N) unrelated `const a = [...]` declarations cost O(1) instead of O(N^2).
+        let demanded = collect_demanded_for_of_idents(stmts);
+        let mut decl_counts: FxHashMap<&'a str, usize> = FxHashMap::default();
+        for stmt in stmts {
+            match stmt {
+                Statement::VariableDeclaration(vd) => {
+                    for d in &vd.declarations {
+                        let mut tmp = ScopeStack::new();
+                        push_binding_names(&d.id, &mut tmp);
+                        // Also mark block-scoped shadowing for destructuring/non-const bindings later.
+                        if let BindingPattern::BindingIdentifier(id) = &d.id {
+                            *decl_counts.entry(id.name.as_str()).or_insert(0) += 1;
+                        }
+                    }
+                }
+                Statement::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        *decl_counts.entry(id.name.as_str()).or_insert(0) += 1;
+                    }
+                }
+                Statement::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        *decl_counts.entry(id.name.as_str()).or_insert(0) += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
 
         for (idx, stmt) in stmts.iter().enumerate() {
-            if let Statement::VariableDeclaration(vd) = stmt
-                && vd.kind == VariableDeclarationKind::Const
-            {
-                for d in &vd.declarations {
-                    if let BindingPattern::BindingIdentifier(id) = &d.id
-                        && let Some(init) = &d.init
-                    {
-                        // Audit #17 P0.6 (`fi`, `fa`): ONLY mark `const a = [...]` as a proven
-                        // fast-iterable array if `a` is NEVER mutated, aliased, escaped, or given
-                        // a custom `[Symbol.iterator]` anywhere in the remainder of this block!
-                        if is_proven_array_init(init, &self.scope)
-                            && is_unaliased_unmutated_array(id.name.as_str(), &stmts[idx + 1..])
+            match stmt {
+                Statement::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const => {
+                    for d in &vd.declarations {
+                        if let BindingPattern::BindingIdentifier(id) = &d.id
+                            && let Some(init) = &d.init
                         {
-                            if let Some(frame) = self.proven_arrays.last_mut() {
-                                frame.insert(id.name.to_string());
+                            let name = id.name.as_str();
+                            let unique_in_block = decl_counts.get(name).copied().unwrap_or(0) == 1;
+                            // Audit #17 P0.6 + Round 3: ONLY scan `stmts[idx + 1..]` for demanded
+                            // `for...of` identifiers with a unique binding in this block!
+                            if demanded.contains(name)
+                                && unique_in_block
+                                && is_proven_array_init(init, &self.scope)
+                                && is_unaliased_unmutated_array(name, &stmts[idx + 1..])
+                            {
+                                if let Some(frame) = self.proven_arrays.last_mut() {
+                                    frame.insert(name.to_string(), true);
+                                }
+                            } else {
+                                self.mark_shadowed_non_array(name);
                             }
                         } else {
-                            self.scope.push(id.name.as_str());
-                            if let Some(frame) = self.proven_arrays.last_mut() {
-                                frame.remove(id.name.as_str());
+                            // Destructuring or uninitialized const: shadow all bound names!
+                            let mut names = FxHashSet::default();
+                            collect_pat_names(&d.id, &mut names);
+                            for n in names {
+                                self.mark_shadowed_non_array(n);
                             }
                         }
                     }
                 }
+                Statement::VariableDeclaration(vd) => {
+                    for d in &vd.declarations {
+                        let mut names = FxHashSet::default();
+                        collect_pat_names(&d.id, &mut names);
+                        for n in names {
+                            self.mark_shadowed_non_array(n);
+                        }
+                    }
+                }
+                Statement::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        self.mark_shadowed_non_array(id.name.as_str());
+                    }
+                }
+                Statement::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        self.mark_shadowed_non_array(id.name.as_str());
+                    }
+                }
+                _ => {}
             }
 
             let lowered = match stmt {
@@ -489,11 +602,29 @@ fn is_unaliased_unmutated_array<'a>(target: &'a str, rest_stmts: &[Statement<'a>
             }
             walk::walk_static_member_expression(self, me);
         }
+        fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+            if let Some(me) = unwrap_parens(&call.callee).as_member_expression() {
+                let obj = match me {
+                    MemberExpression::StaticMemberExpression(sme) => Some(&sme.object),
+                    MemberExpression::ComputedMemberExpression(cme) => Some(&cme.object),
+                    MemberExpression::PrivateFieldExpression(pfe) => Some(&pfe.object),
+                };
+                if let Some(obj) = obj && self.is_target(obj) {
+                    self.disqualified = true;
+                    return;
+                }
+            }
+            walk::walk_call_expression(self, call);
+        }
         fn visit_computed_member_expression(
             &mut self,
             me: &oxc_ast::ast::ComputedMemberExpression<'a>,
         ) {
             if self.is_target(&me.object) {
+                if !is_non_string_index_expr(&me.expression) {
+                    self.disqualified = true;
+                    return;
+                }
                 self.visit_expression(&me.expression);
                 return;
             }
@@ -517,6 +648,35 @@ fn is_unaliased_unmutated_array<'a>(target: &'a str, rest_stmts: &[Statement<'a>
         }
     }
     true
+}
+
+fn collect_pat_names<'a>(pat: &BindingPattern<'a>, out: &mut FxHashSet<&'a str>) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => {
+            out.insert(id.name.as_str());
+        }
+        BindingPattern::ObjectPattern(obj) => {
+            for p in &obj.properties {
+                collect_pat_names(&p.value, out);
+            }
+            if let Some(r) = &obj.rest {
+                collect_pat_names(&r.argument, out);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for el in &arr.elements {
+                if let Some(bp) = el.as_binding_pattern() {
+                    collect_pat_names(bp, out);
+                }
+            }
+            if let Some(r) = &arr.rest {
+                collect_pat_names(&r.argument, out);
+            }
+        }
+        BindingPattern::AssignmentPattern(ap) => {
+            collect_pat_names(&ap.left, out);
+        }
+    }
 }
 
 fn body_declares_name<'a>(stmt: &Statement<'a>, name: &str) -> bool {

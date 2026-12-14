@@ -83,9 +83,9 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
                 tsOptimize: options.tsOptimize ?? true,
                 emitSourceMap: options.emitSourceMap ?? (emitMap && inputMap !== undefined),
               });
-              let outCode = res.code;
+              let outCode = res.code.replace(/\n?\/\/# sourceMappingURL=[^\n]*\n?$/u, "");
               if (res.map && mapFile) {
-                if (!outCode.includes("sourceMappingURL=") && !isStdout) {
+                if (!isStdout) {
                   outCode = `${outCode}\n//# sourceMappingURL=${basename(mapFile.path)}\n`;
                 }
                 const mapJson = JSON.stringify(res.map);
@@ -159,11 +159,9 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
               tsOptimize: options.tsOptimize ?? true,
               emitSourceMap: options.emitSourceMap ?? (emitMap && inputMap !== undefined),
             });
-            let outCode = res.code;
+            let outCode = res.code.replace(/\n?\/\/# sourceMappingURL=[^\n]*\n?$/u, "");
             if (res.map && hasMap) {
-              if (!outCode.includes("sourceMappingURL=")) {
-                outCode = `${outCode}\n//# sourceMappingURL=${basename(mapPath)}\n`;
-              }
+              outCode = `${outCode}\n//# sourceMappingURL=${basename(mapPath)}\n`;
               await writeFile(mapPath, JSON.stringify(res.map), "utf8");
             }
             await writeFile(jsPath, outCode, "utf8");

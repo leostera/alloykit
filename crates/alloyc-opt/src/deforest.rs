@@ -165,6 +165,75 @@ fn push_stmt_decls<'a>(stmts: &[Statement<'a>], scope: &mut ScopeStack<'a>) {
     }
 }
 
+/// Audit #17 Round 3 (`deforest`): Stricter than `is_statically_pure_cb_expr` — also forbids
+/// implicit `ToNumber`/`ToPrimitive`/`ToString` coercions (`+v`, `-v`, `~v`, `v + 1`, `v * 2`,
+/// `v < 0`, `v == 0`, `${v}`) that invoke `valueOf()` / `toString()` on object elements!
+fn is_coercion_free_cb_expr(expr: &Expression<'_>) -> bool {
+    match unwrap_parens(expr) {
+        Expression::NumericLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::RegExpLiteral(_) => true,
+        Expression::Identifier(id) => !matches!(id.name.as_str(), "arguments" | "eval"),
+        Expression::UnaryExpression(u) => {
+            matches!(
+                u.operator,
+                UnaryOperator::LogicalNot | UnaryOperator::Typeof | UnaryOperator::Void
+            ) && is_coercion_free_cb_expr(&u.argument)
+        }
+        Expression::BinaryExpression(b) => {
+            matches!(
+                b.operator,
+                BinaryOperator::StrictEquality | BinaryOperator::StrictInequality
+            ) && is_coercion_free_cb_expr(&b.left)
+                && is_coercion_free_cb_expr(&b.right)
+        }
+        Expression::LogicalExpression(l) => {
+            is_coercion_free_cb_expr(&l.left) && is_coercion_free_cb_expr(&l.right)
+        }
+        Expression::ConditionalExpression(c) => {
+            is_coercion_free_cb_expr(&c.test)
+                && is_coercion_free_cb_expr(&c.consequent)
+                && is_coercion_free_cb_expr(&c.alternate)
+        }
+        Expression::SequenceExpression(s) => {
+            s.expressions.iter().all(is_coercion_free_cb_expr)
+        }
+        Expression::ArrayExpression(arr) => arr
+            .elements
+            .iter()
+            .all(|el| el.as_expression().is_some_and(is_coercion_free_cb_expr)),
+        Expression::ObjectExpression(obj) => obj.properties.iter().all(|prop| match prop {
+            ObjectPropertyKind::ObjectProperty(op) => {
+                !op.key.is_expression() && is_coercion_free_cb_expr(&op.value)
+            }
+            ObjectPropertyKind::SpreadProperty(_) | ObjectPropertyKind::MethodProperty(_) => false,
+        }),
+        _ => false,
+    }
+}
+
+/// True when an array literal's elements are all statically proven JS primitives (never objects
+/// with `valueOf()` / `toString()` / `[Symbol.toPrimitive]`).
+fn base_elements_are_proven_primitives(expr: &Expression<'_>) -> bool {
+    let Expression::ArrayExpression(arr) = unwrap_parens(expr) else {
+        return false;
+    };
+    arr.elements.iter().all(|el| {
+        matches!(
+            el,
+            oxc_ast::ast::ArrayExpressionElement::Elision(_)
+                | oxc_ast::ast::ArrayExpressionElement::NumericLiteral(_)
+                | oxc_ast::ast::ArrayExpressionElement::StringLiteral(_)
+                | oxc_ast::ast::ArrayExpressionElement::BooleanLiteral(_)
+                | oxc_ast::ast::ArrayExpressionElement::NullLiteral(_)
+                | oxc_ast::ast::ArrayExpressionElement::BigIntLiteral(_)
+        )
+    })
+}
+
 /// R12-12: Statically prove an expression has no observable side effects (no calls,
 /// assignments, updates, member accesses/getters, `new`, `delete`, `in`, `instanceof`,
 /// `await`, `yield`, or nested functions/classes).
@@ -261,6 +330,7 @@ struct UnaryCb {
     param: String,
     body_src: String,
     is_pure: bool,
+    is_coercion_free: bool,
     /// When `body_expr` is a small pure array literal `[e0, e1, ...]` (1..=4 non-spread,
     /// non-elision elements), stores each element's source for zero-alloc `mapMulti` fusion!
     flat_array_elems: Option<Vec<String>>,
@@ -298,6 +368,7 @@ fn extract_unary_cb(
                 param: "__v".to_string(),
                 body_src: format!("{name}(__v)"),
                 is_pure: name == "Boolean",
+                is_coercion_free: name == "Boolean",
                 flat_array_elems: None,
             });
         }
@@ -349,6 +420,7 @@ fn extract_unary_cb(
         param: id.name.as_str().to_string(),
         body_src: span_text(source, body_expr.span()).to_string(),
         is_pure: is_statically_pure_cb_expr(body_expr),
+        is_coercion_free: is_coercion_free_cb_expr(body_expr),
         flat_array_elems,
     })
 }
@@ -454,6 +526,13 @@ impl ArrayStage {
     fn is_pure(&self) -> bool {
         match self {
             ArrayStage::Map(cb) | ArrayStage::Filter(cb) | ArrayStage::FlatMap(cb) => cb.is_pure,
+        }
+    }
+    fn is_coercion_free(&self) -> bool {
+        match self {
+            ArrayStage::Map(cb) | ArrayStage::Filter(cb) | ArrayStage::FlatMap(cb) => {
+                cb.is_coercion_free
+            }
         }
     }
 }
@@ -687,11 +766,19 @@ fn match_array_pipeline_from_call<'a>(
             | ArrayTerminal::FindIndex(_)
             | ArrayTerminal::SliceTake(_)
     );
-    if !rev_stages.is_empty()
-        && is_short_circuit_terminal
-        && !matches!(unwrap_parens(cur), Expression::ArrayExpression(_))
-    {
-        return None;
+    if !rev_stages.is_empty() && is_short_circuit_terminal {
+        if !matches!(unwrap_parens(cur), Expression::ArrayExpression(_)) {
+            return None;
+        }
+        // Audit #17 Round 3 (`deforest`): `[x, { valueOf() { n++; return 1; } }].map(v => +v).slice(0, 1)`
+        // eagerly calls `+v` (invoking `valueOf()`) on ALL elements before `.slice(0, 1)` truncates!
+        // Only fuse short-circuiting terminals after prior stages if elements are proven primitives
+        // OR every preceding stage callback is coercion-free.
+        if !base_elements_are_proven_primitives(cur)
+            && !rev_stages.iter().all(ArrayStage::is_coercion_free)
+        {
+            return None;
+        }
     }
 
     // R12-12: Only fuse multi-stage pipelines (interleaving or short-circuiting terminals after
@@ -1123,10 +1210,29 @@ fn emit_array_pipeline(
         ArrayTerminal::ForEach(_) => {}
     }
 
-    format!(
-        "(({a})=>{{if(!Array.isArray({a}))return {a}{tail};{body}}})({base_src})",
-        tail = pipe.tail_src
-    )
+    // Audit #17 Round 3 (`deforest`): native `.map`/`.filter`/`.flatMap`/`.slice` invoke
+    // `ArraySpeciesCreate(a, len)`, which reads `a.constructor` (observable getter!).
+    // For non-literal bases, guard with `Object.getOwnPropertyDescriptor(a, "constructor") !== void 0
+    // || Object.getPrototypeOf(a) !== Array.prototype` (getter-free inspection!) so any custom
+    // `constructor` descriptor or `Array` subclass falls straight back to the native chain.
+    let needs_species_guard =
+        !matches!(unwrap_parens(pipe.base), Expression::ArrayExpression(_))
+            && (!pipe.stages.is_empty()
+                || matches!(
+                    pipe.terminal,
+                    ArrayTerminal::ToArray | ArrayTerminal::SliceTake(_)
+                ));
+    if needs_species_guard {
+        format!(
+            "(({a})=>{{if(!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},\"constructor\")!==void 0||Object.getPrototypeOf({a})!==Array.prototype)return {a}{tail};{body}}})({base_src})",
+            tail = pipe.tail_src
+        )
+    } else {
+        format!(
+            "(({a})=>{{if(!Array.isArray({a}))return {a}{tail};{body}}})({base_src})",
+            tail = pipe.tail_src
+        )
+    }
 }
 
 fn emit_entries_pipeline(
@@ -1154,18 +1260,22 @@ fn emit_entries_pipeline(
         _ => {}
     }
 
+    // Audit #17 Round 3 (`deforest`): ECMA-262 EnumerableOwnProperties re-checks
+    // `[[GetOwnProperty]](k)` & `desc.enumerable` immediately before reading `o[k]`, so a getter
+    // on an earlier key that deletes or hides a later key omits that later key!
+    let d = format!("{prefix}d{id}");
     match entries_loop {
         ObjectEntriesLoop::KeysIndexed => {
             let ks = format!("{prefix}ks{id}");
             let ki = format!("{prefix}ki{id}");
             let kn = format!("{prefix}kn{id}");
             body.push_str(&format!(
-                "const {ks}=Object.keys({o});for(let {ki}=0,{kn}={ks}.length;{ki}<{kn};{ki}++){{const {k}={ks}[{ki}],{v}={o}[{k}];"
+                "const {ks}=Object.keys({o});for(let {ki}=0,{kn}={ks}.length;{ki}<{kn};{ki}++){{const {k}={ks}[{ki}],{d}=Object.getOwnPropertyDescriptor({o},{k});if(!{d}||!{d}.enumerable)continue;const {v}={o}[{k}];"
             ));
         }
         ObjectEntriesLoop::ForIn => {
             body.push_str(&format!(
-                "for(const {k} in {o}){{if(!Object.prototype.hasOwnProperty.call({o},{k}))continue;const {v}={o}[{k}];"
+                "for(const {k} in {o}){{const {d}=Object.getOwnPropertyDescriptor({o},{k});if(!{d}||!{d}.enumerable)continue;const {v}={o}[{k}];"
             ));
         }
     }
@@ -1480,6 +1590,7 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
             return;
         }
         if !self.scope.is_shadowed("Array")
+            && !self.scope.is_shadowed("Object")
             && let Some(pipe) = match_filter_length(me, self.source, &self.scope) {
                 let code = emit_array_pipeline(&pipe, self.source, &self.prefix, self.prealloc_map, &mut self.uid);
                 self.edits.push(TextEdit::new(
@@ -1585,6 +1696,7 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
 
         // 3. Array pipeline fusion (`.map().filter().reduce()`, `.some()`, `.find()`, V8 `.join()`, etc.)
         if !self.scope.is_shadowed("Array")
+            && !self.scope.is_shadowed("Object")
             && let Some(apipe) = match_array_pipeline_from_call(
                 call,
                 self.source,

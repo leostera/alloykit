@@ -452,5 +452,114 @@ fn audit17_p0_7_and_8_memory_numeric_tdz_and_url() {
         "url",
         "export function f(u){return new URL(u).pathname}console.log(f(\"http://a.com/x^y\"));\n",
     );
+
+    // === Audit #17 Round 3 & 25k Differential Fuzzer Regressions ===
+    // `uncurry`: default params, recursive self-ref, inner let/var collision, local const/catch shadowing
+    assert_node_equiv(
+        "r3_uncurry_default",
+        "const f=(a=10)=>(b=a+1)=>a+b;console.log(f()(2),f(3)());\n",
+    );
+    assert_node_equiv(
+        "r3_uncurry_recursive",
+        "const f=(n)=>(acc)=>n<=0?acc:f(n-1)(acc+n);console.log(f(4)(0));\n",
+    );
+    assert_node_equiv(
+        "r3_uncurry_inner_let",
+        "const f=(a)=>(b)=>{let a=b*2;return a+b};console.log(f(1)(3));\n",
+    );
+    assert_node_equiv(
+        "r3_uncurry_inner_var",
+        "const f=(a)=>(b)=>{var a;return [a,b]};console.log(f(1)(2));\n",
+    );
+    assert_node_equiv(
+        "r3_uncurry_local_shadow",
+        "const f=(a)=>(b)=>a+b;function g(){const f=(x)=>x*10;return f(3)}console.log(f(1)(2),g());\n",
+    );
+    assert_node_equiv(
+        "r3_uncurry_catch_shadow",
+        "const f=(a)=>(b)=>a+b;function g(){try{throw (x)=>x+9}catch(f){return f(1)}}console.log(f(1)(2),g());\n",
+    );
+    // `for_of`: computed method mutation + block-local non-array shadowing outer proven array
+    assert_node_equiv(
+        "r3_for_of_computed_push",
+        "export function run(){const xs=[1];const out=[];for(const x of xs){out.push(x);if(x===1)xs[\"push\"](2)}return out}console.log(run());\n",
+    );
+    assert_node_equiv(
+        "r3_for_of_block_shadow",
+        "export function run(){const xs=[1];let s=0;{const xs=new Set([4,5]);for(const x of xs)s+=x}for(const x of xs)s+=x;return s}console.log(run());\n",
+    );
+    // `capture_project`: getter-bearing object from `await req.json()` or shadowed `structuredClone`
+    assert_node_equiv(
+        "r3_cp_req_json",
+        "let hits=0;const req={async json(){return {get a(){hits++;return 1},b:2}}};export async function run(){const o=await req.json();const fn=()=>o.a;return [hits,fn(),hits]}console.log(await run());\n",
+    );
+    assert_node_equiv(
+        "r3_cp_structured_clone_shadow",
+        "let hits=0;const structuredClone=()=>({get a(){hits++;return 7},b:2});export function run(){const o=structuredClone({});const fn=()=>o.a;return [hits,fn(),hits]}console.log(run());\n",
+    );
+    // `let_float`: do not sink `const o = { x: 1 }` past branch calling earlier closure capturing `o`
+    assert_node_equiv(
+        "r3_let_float_prior_closure",
+        "export function run(b){const get=()=>o.x;const o={x:42};if(b)return get();return o.x+1}console.log(run(true),run(false));\n",
+    );
+    // `trmc`: logical+ArrayCons syntax, n=0 base identity, sparse hole densification, string iterable, `__r` param, `-0`, hex key `0x10`
+    assert_node_equiv(
+        "r3_trmc_logical_cons",
+        "function go(n,base){if(n<=0)return base||go(0,[]);return [n,...go(n-1,base)]}console.log(go(2,[9]),go(0,[7]));\n",
+    );
+    assert_node_equiv(
+        "r3_trmc_cons_identity_sparse_string",
+        "function go(n,base){if(n<=0)return base;return [n,...go(n-1,base)]}const b=[9];const s=[1,,3];console.log(go(0,b)===b,0 in go(1,s),1 in go(1,s),go(1,\"ab\"));\n",
+    );
+    assert_node_equiv(
+        "r3_trmc_param_dunder_r",
+        "function add(__r,n){if(n<=0)return __r;return 1+add(__r,n-1)}console.log(add(5,3));\n",
+    );
+    assert_node_equiv(
+        "r3_trmc_neg_zero",
+        "function z(n,x){if(n<=0)return x%2;return -0+z(n-1,x)}console.log(Object.is(z(2,-2),-0),Object.is(z(0,-2),-0));\n",
+    );
+    assert_node_equiv(
+        "r3_trmc_hex_key",
+        "function build(n){if(n<=0)return {};return {0x10:n,...build(n-1)}}console.log(Object.keys(build(1)));\n",
+    );
+    // `deforest`: Object.entries getter deleting later key, ArraySpeciesCreate constructor getter, valueOf coercion before slice(0,1)
+    assert_node_equiv(
+        "r3_deforest_entries_getter_delete",
+        "export function run(x){return Object.entries({get first(){delete this.tail;return x},tail:4}).map(([,v])=>v)}console.log(run(7));\n",
+    );
+    assert_node_equiv(
+        "r3_deforest_species_constructor_getter",
+        "export function run(x){const a=[x];let n=0;Object.defineProperty(a,\"constructor\",{get(){n++;return Array}});return [a.map(v=>v).join(),n]}console.log(run(3));\n",
+    );
+    assert_node_equiv(
+        "r3_deforest_coercion_before_slice",
+        "export function run(x){let n=0;return [[x,{valueOf(){n++;return 1}}].map(v=>+v).slice(0,1),n]}console.log(run(3));\n",
+    );
+    // `fuel_eval`: closure identity, live for-of push, lazy generator & take(1), inner var scope, __defineGetter__, host powf 1-ULP
+    assert_node_equiv(
+        "r3_fuel_closure_identity",
+        "function id(x){return x}function run(){const f=()=>1;return [id===id,f===f]}console.log(run());\n",
+    );
+    assert_node_equiv(
+        "r3_fuel_for_of_push",
+        "function run(){const a=[1];const out=[];for(const v of a){out.push(v);if(v===1)a.push(2)}return out}console.log(run());\n",
+    );
+    assert_node_equiv(
+        "r3_fuel_lazy_gen_and_take",
+        "function run(){let hits=0;function* g(){hits++;yield 10;yield 20}const it=g();const h0=hits;const t=it.take(1);return [h0,it.next().value,t.next().value,hits]}console.log(run());\n",
+    );
+    assert_node_equiv(
+        "r3_fuel_inner_var",
+        "function run(){var x=1;{var x=2}return x}console.log(run());\n",
+    );
+    assert_node_equiv(
+        "r3_fuel_define_getter",
+        "function run(){return typeof ({}).__defineGetter__}console.log(run());\n",
+    );
+    assert_node_equiv(
+        "r3_fuel_powf_ulp",
+        "function f(a){return a**0.5}export function run(){return f(1.7976931348623157e308)**2===1/0}console.log(run());\n",
+    );
 }
 

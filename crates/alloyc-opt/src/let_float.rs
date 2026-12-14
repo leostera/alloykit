@@ -128,6 +128,10 @@ impl<'a> LetFloatVisitor<'_> {
                 }
             }
 
+            // Audit #17 Round 3 (`let_float`): if any earlier statement in the same block
+            // references `name` (e.g., `const get = () => o; const o = { x: 1 }; if (b) return get();`),
+            // sinking `o` past `if (b)` moves `o` into TDZ when `get()` executes inside `if (b)`!
+            let prior_reads = collect_ident_refs_in_stmts(&stmts[..i]);
             let is_early_exit_guard =
                 if_stmt.alternate.is_none() && stmt_always_exits(&if_stmt.consequent);
 
@@ -146,7 +150,16 @@ impl<'a> LetFloatVisitor<'_> {
                     continue;
                 }
                 let name = id.name.as_str();
-                if cond_reads.contains(name) {
+                if cond_reads.contains(name) || prior_reads.contains(name) {
+                    continue;
+                }
+                // Also reject if any earlier declarator in the same `const` references `name` (e.g. closure capture).
+                let used_in_earlier_decl = vd.declarations[..d_idx].iter().any(|prev| {
+                    prev.init
+                        .as_ref()
+                        .is_some_and(|pinit| collect_ident_refs_in_expr(pinit).contains(name))
+                });
+                if used_in_earlier_decl {
                     continue;
                 }
 

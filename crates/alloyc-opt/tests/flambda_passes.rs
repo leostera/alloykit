@@ -91,7 +91,7 @@ export function closureCapturesParam(n, acc) {
 
     assert_eq!(out.compiled_sites, 4, "expected 4 TCO/TRMC functions lowered:\n{code}");
     assert!(code.contains("while(true)"), "must emit while(true) loop:\n{code}");
-    assert!(code.contains(".concat("), "array cons TRMC must use .concat():\n{code}");
+    assert!(code.contains("for(const "), "array cons TRMC must spread iterable base via for..of:\n{code}");
     assert!(code.contains("Number.isSafeInteger"), "const-add TRMC must guard float64 precision:\n{code}");
     assert!(code.contains("fibNonTail(n - 1) + fibNonTail(n - 2)"), "non-tail fib must stay recursive:\n{code}");
     assert!(

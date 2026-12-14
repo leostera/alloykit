@@ -758,23 +758,25 @@ def combineMax : MaxAcc → NumRes → MaxAcc
   | .val _, .nan => .sawNan
   | .val m, .fin a => .val (maxOpt m a)
 
-/-- Native JS `Math.max(...a.map(f))` with sparse-hole skipping (`!(i in a)`)
-    and deferred-`ToNumber` left-to-right evaluation. -/
+/-- Native JS `Math.max(...a.map(f))`: `.map(f)` preserves sparse holes without calling `f`,
+    then spread `...` yields `undefined` for each hole (`ToNumber(undefined) = NaN`), while
+    deferred left-to-right `ToNumber` still visits remaining elements so later throws surface! -/
 def evalNativeSparseMapMax (f : Option Int → NumRes) (acc : MaxAcc) :
     List SparseElem → MaxAcc
   | [] => acc
-  | .hole :: rest => evalNativeSparseMapMax f acc rest
+  | .hole :: rest => evalNativeSparseMapMax f (combineMax acc .nan) rest
   | .explicitUndef :: rest =>
       evalNativeSparseMapMax f (combineMax acc (f none)) rest
   | .val n :: rest =>
       evalNativeSparseMapMax f (combineMax acc (f (some n))) rest
 
-/-- Guarded fused loop emitted by `deforest.rs`: checks `v === void 0 && !(i in a)`
-    and preserves deferred `ToNumber` even after `NaN`. -/
+/-- Guarded fused loop emitted by `deforest.rs`: checks `!(i in a)` (propagating `NaN` via
+    deferred `ToNumber(undefined)` without calling `f`) and preserves deferred `ToNumber`
+    across all remaining elements even after `NaN`. -/
 def evalFusedSparseMapMax (f : Option Int → NumRes) (xs : List SparseElem) : MaxAcc :=
   xs.foldl (fun acc el =>
     match el with
-    | .hole => acc
+    | .hole => combineMax acc .nan
     | .explicitUndef => combineMax acc (f none)
     | .val n => combineMax acc (f (some n))) (.val none)
 
@@ -783,15 +785,15 @@ def evalFusedSparseMapMax (f : Option Int → NumRes) (xs : List SparseElem) : M
 def evalBuggyUndefSkipMax (f : Option Int → NumRes) (xs : List SparseElem) : MaxAcc :=
   xs.foldl (fun acc el =>
     match el with
-    | .hole => acc
-    | .explicitUndef => acc
+    | .hole => combineMax acc .nan
+    | .explicitUndef => combineMax acc .nan
     | .val n => combineMax acc (f (some n))) (.val none)
 
 /-- Buggy early-exit loop that returns `NaN` immediately instead of deferring
     `ToNumber` across remaining elements (missing a later `BigInt` TypeError). -/
 def evalBuggyEarlyNanMax (f : Option Int → NumRes) : List SparseElem → MaxAcc
   | [] => .val none
-  | .hole :: rest => evalBuggyEarlyNanMax f rest
+  | .hole :: _ => .sawNan
   | .explicitUndef :: rest =>
       match f none with
       | .nan => .sawNan
@@ -807,7 +809,7 @@ theorem fused_sparse_max_equiv_aux (f : Option Int → NumRes) (xs : List Sparse
     (acc : MaxAcc) :
     xs.foldl (fun a el =>
       match el with
-      | .hole => a
+      | .hole => combineMax a .nan
       | .explicitUndef => combineMax a (f none)
       | .val n => combineMax a (f (some n))) acc =
     evalNativeSparseMapMax f acc xs := by
@@ -815,7 +817,7 @@ theorem fused_sparse_max_equiv_aux (f : Option Int → NumRes) (xs : List Sparse
   | nil => rfl
   | cons el rest ih =>
       cases el with
-      | hole => exact ih acc
+      | hole => exact ih (combineMax acc .nan)
       | explicitUndef => exact ih (combineMax acc (f none))
       | val n => exact ih (combineMax acc (f (some n)))
 
@@ -823,14 +825,26 @@ theorem fused_sparse_max_sound (f : Option Int → NumRes) (xs : List SparseElem
     evalFusedSparseMapMax f xs = evalNativeSparseMapMax f (.val none) xs :=
   fused_sparse_max_equiv_aux f xs (.val none)
 
-/-- Non-vacuity witness: `[hole, val 3, explicitUndef, val 5]` with `f(undefined) = 99`
+/-- Non-vacuity witness 1: dense `[val 3, explicitUndef, val 5]` with `f(undefined) = 99`
     computes `some 99` identically in both native and fused loops. -/
 example :
     let f : Option Int → NumRes := fun
       | none => .fin 99
       | some n => .fin n
-    let xs := [SparseElem.hole, .val 3, .explicitUndef, .val 5]
+    let xs := [SparseElem.val 3, .explicitUndef, .val 5]
     evalFusedSparseMapMax f xs = .val (some 99) ∧
+    evalFusedSparseMapMax f xs = evalNativeSparseMapMax f (.val none) xs := by
+  exact ⟨rfl, rfl⟩
+
+/-- Non-vacuity witness 2 (Audit #17): sparse `[hole, val 3, explicitUndef, val 5]` yields
+    `sawNan` (because spreading the preserved hole produces `undefined` -> `NaN`) in both
+    native and fused loops. -/
+example :
+    let f : Option Int → NumRes := fun
+      | none => .fin 99
+      | some n => .fin n
+    let xs := [SparseElem.hole, .val 3, .explicitUndef, .val 5]
+    evalFusedSparseMapMax f xs = .sawNan ∧
     evalFusedSparseMapMax f xs = evalNativeSparseMapMax f (.val none) xs := by
   exact ⟨rfl, rfl⟩
 

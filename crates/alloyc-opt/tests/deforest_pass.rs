@@ -30,8 +30,8 @@ export function sumPosDoubles(xs) {
 export function countEven(xs) {
   return xs.filter((x) => x % 2 === 0).length;
 }
-export function firstBig(a, b, c) {
-  return [a, b, c].map((x) => x + 1).find((x) => x > 10);
+export function firstBig() {
+  return [1, 2, 12].map((x) => x + 1).find((x) => x > 10);
 }
 "#;
     let (out, sites) = run_df(src);
@@ -72,8 +72,8 @@ export function sumEntries(obj) {
     let jsc_df = run_deforest_pass_for_target(&parsed.program, src, &alloyc_air::OVEN_BUN_JSC);
     let jsc_out = apply_text_edits(src, &jsc_df.edits);
     assert!(
-        jsc_out.contains("Object.prototype.hasOwnProperty.call("),
-        "JSC target must use safe Object.prototype.hasOwnProperty.call:\n{jsc_out}"
+        jsc_out.contains("Object.getOwnPropertyDescriptor("),
+        "JSC target must re-check live own enumerable descriptor via Object.getOwnPropertyDescriptor:\n{jsc_out}"
     );
 }
 

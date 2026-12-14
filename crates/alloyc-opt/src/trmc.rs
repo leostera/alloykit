@@ -213,7 +213,9 @@ fn extract_small_int_literal(expr: &Expression<'_>) -> Option<i64> {
     match unwrap_parens(expr) {
         Expression::NumericLiteral(n) => {
             let v = n.value;
-            if v.is_finite() && v.fract() == 0.0 && v.abs() <= 1_000_000.0 {
+            // Audit #17 Round 3 (`trmc`): reject `0` and `-0` because `(-0) + (-0) === -0`
+            // whereas `(-0) + 0 === +0` (and `k == 0` collapses both to `0i64`).
+            if v.is_finite() && v != 0.0 && v.fract() == 0.0 && v.abs() <= 1_000_000.0 {
                 Some(v as i64)
             } else {
                 None
@@ -607,13 +609,27 @@ impl<'a> TrmcAnalyzer<'a> {
                                             });
                                         }
                                         PropertyKey::StaticNumericLiteral(n) => {
-                                            entries.push(ObjSpreadEntry::Static {
-                                                key: n.raw.as_ref().map_or_else(
-                                                    || n.value.to_string(),
-                                                    |r| r.as_str().to_string(),
-                                                ),
-                                                value_span,
-                                            });
+                                            // Audit #17 Round 3 (`trmc`): canonicalize numeric
+                                            // property keys via JS ToString (e.g. `0x10` -> `"16"`,
+                                            // never raw lexeme `"0x10"`).
+                                            let v = n.value;
+                                            if v.is_finite()
+                                                && v.fract() == 0.0
+                                                && v.abs() < 9_007_199_254_740_992.0
+                                            {
+                                                let k = if v == 0.0 {
+                                                    "0".to_string()
+                                                } else {
+                                                    (v as i64).to_string()
+                                                };
+                                                entries.push(ObjSpreadEntry::Static {
+                                                    key: k,
+                                                    value_span,
+                                                });
+                                            } else {
+                                                valid = false;
+                                                break;
+                                            }
                                         }
                                         _ => {
                                             valid = false;
@@ -848,13 +864,28 @@ fn emit_base_return(
     ctx: &EmitPlanCtx<'_>,
 ) -> String {
     let base_src = expr_span.map_or("void 0", |(s, e)| &ctx.source[s..e]);
+    emit_base_return_expr(base_src, is_empty_object_lit, ctx)
+}
+
+fn emit_base_return_expr(
+    base_src: &str,
+    is_empty_object_lit: bool,
+    ctx: &EmitPlanCtx<'_>,
+) -> String {
     let acc = ctx.acc;
     let has = ctx.has;
     let prefix = ctx.prefix;
     let uid = ctx.uid;
     match ctx.trmc_mode {
         None => format!("return ({base_src});"),
-        Some(TrmcMode::ArrayCons) => format!("return {acc}.concat({base_src});"),
+        Some(TrmcMode::ArrayCons) => {
+            // Audit #17 Round 3 (`trmc`): preserve base identity at 0 iterations (`if (!has) return r`),
+            // densify sparse arrays, and spread strings/Sets/iterables identically to `[...prefix, ...r]`!
+            let r = format!("{prefix}r{uid}");
+            format!(
+                "{{const {r}=({base_src});if(!{has})return {r};for(const {prefix}e{uid} of {r}){acc}.push({prefix}e{uid});return {acc};}}"
+            )
+        }
         Some(TrmcMode::ObjectSpread) => {
             if is_empty_object_lit {
                 return format!("return {acc};");
@@ -874,14 +905,18 @@ fn emit_base_return(
         Some(TrmcMode::BitAnd) => format!("return {has}?({acc}&({base_src})):({base_src});"),
         Some(TrmcMode::BitXor) => format!("return {has}?({acc}^({base_src})):({base_src});"),
         Some(TrmcMode::ConstIntAdd) => {
+            // Audit #17 Round 3 (`trmc`): use hygienic `{prefix}r{uid}` / `{prefix}i{uid}`
+            // so parameters named `__r` or `__i` never collide with a TDZ `let`!
+            let r = format!("{prefix}r{uid}");
+            let iv = format!("{prefix}i{uid}");
             let (k, side_left) = ctx.const_add.unwrap_or((1, true));
             let step = if side_left {
-                format!("__r=({k})+__r")
+                format!("{r}=({k})+{r}")
             } else {
-                format!("__r=__r+({k})")
+                format!("{r}={r}+({k})")
             };
             format!(
-                "{{let __r=({base_src});if({acc}===0)return __r;if(typeof __r===\"number\"&&Number.isSafeInteger(__r)&&Number.isSafeInteger(__r+{acc}*({k})))return __r+{acc}*({k});for(let __i=0;__i<{acc};__i++){step};return __r;}}"
+                "{{let {r}=({base_src});if({acc}===0)return {r};if(typeof {r}===\"number\"&&Number.isSafeInteger({r})&&Number.isSafeInteger({r}+{acc}*({k})))return {r}+{acc}*({k});for(let {iv}=0;{iv}<{acc};{iv}++){step};return {r};}}"
             )
         }
     }
@@ -908,7 +943,7 @@ fn emit_return_plan(plan: &ReturnPlan, ctx: &EmitPlanCtx<'_>) -> String {
             let lhs = &source[lhs_span.0..lhs_span.1];
             let swap = emit_parallel_swap(params, arg_spans, source, prefix, uid);
             let lv = format!("{prefix}l{uid}");
-            let base_ret = emit_base_return(None, false, ctx).replace("(void 0)", &lv);
+            let base_ret = emit_base_return_expr(&lv, false, ctx);
             let cond = match *op {
                 "&&" => format!("if(!{lv}){base_ret}"),
                 "||" => format!("if({lv}){base_ret}"),
@@ -937,7 +972,7 @@ fn emit_return_plan(plan: &ReturnPlan, ctx: &EmitPlanCtx<'_>) -> String {
         } => {
             let elems: Vec<&str> = prefix_spans.iter().map(|&(s, e)| &source[s..e]).collect();
             let swap = emit_parallel_swap(params, arg_spans, source, prefix, uid);
-            format!("{{{acc}.push({});{swap}continue {label};}}", elems.join(","))
+            format!("{{{acc}.push({});{has}=true;{swap}continue {label};}}", elems.join(","))
         }
         ReturnPlan::TrmcObjSpread { entries, arg_spans } => {
             // Exact ECMA-262 §13.2.5.5 evaluation order (Audit #6b OS-2):
@@ -1149,7 +1184,7 @@ fn try_lower_self_tail_call(
 
     let preamble = match analyzer.trmc_mode {
         None => String::new(),
-        Some(TrmcMode::ArrayCons) => format!("const {acc}=[];"),
+        Some(TrmcMode::ArrayCons) => format!("const {acc}=[];let {has}=false;"),
         Some(TrmcMode::ObjectSpread) => format!("const {acc}={{}};let {has}=false;"),
         Some(TrmcMode::ConstIntAdd) => format!("let {acc}=0;"),
         Some(TrmcMode::BitOr | TrmcMode::BitAnd | TrmcMode::BitXor) => {

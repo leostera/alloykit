@@ -110,7 +110,16 @@ impl<'a> ObjectSpreadVisitor<'a, '_, '_> {
     }
 
     fn collect_known_shapes_in_stmts(&self, stmts: &[Statement<'a>]) -> FxHashMap<String, Vec<String>> {
-        let mut map = FxHashMap::default();
+        // Audit #17 Round 3 Perf: pre-index direct identifiers appearing in spread properties
+        // ({ ...id }) AND Object.assign(..., id, ...) arguments, then run ONE O(N) batch
+        // read-only/non-escaping scan across all demanded candidates (handles both 0-spread and
+        // 2,048-all-spread in strict linear time!).
+        let demanded = collect_spread_or_assign_idents(stmts);
+        if demanded.is_empty() {
+            return FxHashMap::default();
+        }
+        let mut candidates: FxHashMap<&'a str, (u32, Vec<String>, bool)> = FxHashMap::default();
+        let mut duplicate_names: FxHashSet<&'a str> = FxHashSet::default();
         for stmt in stmts {
             let Statement::VariableDeclaration(vd) = stmt else {
                 continue;
@@ -122,6 +131,10 @@ impl<'a> ObjectSpreadVisitor<'a, '_, '_> {
                 let BindingPattern::BindingIdentifier(id) = &decl.id else {
                     continue;
                 };
+                let name = id.name.as_str();
+                if !demanded.contains(name) {
+                    continue;
+                }
                 let Some(init) = &decl.init else {
                     continue;
                 };
@@ -134,10 +147,24 @@ impl<'a> ObjectSpreadVisitor<'a, '_, '_> {
                 let Some(keys) = extract_plain_static_keys(obj) else {
                     continue;
                 };
-                let name = id.name.as_str();
-                if is_readonly_non_escaping_object_for_spread(stmts, name, decl.span.end) {
-                    map.insert(name.to_string(), keys);
+                if candidates.contains_key(name) {
+                    duplicate_names.insert(name);
+                } else {
+                    candidates.insert(name, (decl.span.end, keys, false));
                 }
+            }
+        }
+        for dup in duplicate_names {
+            candidates.remove(dup);
+        }
+        if candidates.is_empty() {
+            return FxHashMap::default();
+        }
+        batch_check_readonly_non_escaping_objects(stmts, &mut candidates);
+        let mut map = FxHashMap::default();
+        for (name, (_, keys, disqualified)) in candidates {
+            if !disqualified {
+                map.insert(name.to_string(), keys);
             }
         }
         map
@@ -741,32 +768,84 @@ fn is_pure_cond_test(expr: &Expression<'_>) -> bool {
     }
 }
 
-/// Returns true iff `target` in `stmts` is strictly read-only, non-escaping, and never
-/// captured by a nested closure — allowing ONLY member reads (`o.k`) and object spreads (`{ ...o }`).
-fn is_readonly_non_escaping_object_for_spread<'a>(
+/// Pre-index identifiers appearing directly inside object spread properties (`{ ...id }`)
+/// or `Object.assign(..., id, ...)` arguments so we skip non-spread locals in O(1).
+fn collect_spread_or_assign_idents<'a>(stmts: &[Statement<'a>]) -> FxHashSet<&'a str> {
+    struct DemandScan<'a> {
+        demanded: FxHashSet<&'a str>,
+    }
+    impl<'a> Visit<'a> for DemandScan<'a> {
+        fn visit_object_expression(&mut self, obj: &ObjectExpression<'a>) {
+            for prop in &obj.properties {
+                if let ObjectPropertyKind::SpreadProperty(sp) = prop
+                    && let Expression::Identifier(id) = unwrap_parens(&sp.argument)
+                {
+                    self.demanded.insert(id.name.as_str());
+                }
+            }
+            walk::walk_object_expression(self, obj);
+        }
+        fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+            if !call.optional
+                && call.arguments.len() >= 2
+                && let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
+                && !me.optional
+                && me.property.name.as_str() == "assign"
+            {
+                for arg in &call.arguments[1..] {
+                    if let Some(expr) = arg.as_expression()
+                        && let Expression::Identifier(id) = unwrap_parens(expr)
+                    {
+                        self.demanded.insert(id.name.as_str());
+                    }
+                }
+            }
+            walk::walk_call_expression(self, call);
+        }
+    }
+    let mut scan = DemandScan {
+        demanded: FxHashSet::default(),
+    };
+    for s in stmts {
+        scan.visit_statement(s);
+    }
+    scan.demanded
+}
+
+/// Single-pass O(N) read-only / non-escaping analysis for all candidate known-shape locals in `stmts`.
+fn batch_check_readonly_non_escaping_objects<'a>(
     stmts: &[Statement<'a>],
-    target: &'a str,
-    ignore_before: u32,
-) -> bool {
-    struct Scan<'a> {
-        target: &'a str,
-        ignore_before: u32,
+    candidates: &mut FxHashMap<&'a str, (u32, Vec<String>, bool)>,
+) {
+    struct BatchScan<'a, 'c> {
+        candidates: &'c mut FxHashMap<&'a str, (u32, Vec<String>, bool)>,
         scope: ScopeStack<'a>,
         nested_fn_depth: usize,
-        disqualified: bool,
     }
-    impl<'a> Scan<'a> {
-        fn is_target_ident(&self, expr: &Expression<'a>) -> bool {
-            if let Expression::Identifier(id) = unwrap_parens(expr) {
-                id.name.as_str() == self.target
-                    && id.span.start >= self.ignore_before
-                    && !self.scope.is_shadowed(self.target)
-            } else {
-                false
+    impl<'a> BatchScan<'a, '_> {
+        fn match_candidate(&self, expr: &Expression<'a>) -> Option<&'a str> {
+            let Expression::Identifier(id) = unwrap_parens(expr) else {
+                return None;
+            };
+            let name = id.name.as_str();
+            if self.scope.is_shadowed(name) {
+                return None;
+            }
+            let &(ignore_before, _, _) = self.candidates.get(name)?;
+            (id.span.start >= ignore_before).then_some(name)
+        }
+        fn disqualify(&mut self, name: &str) {
+            if let Some(entry) = self.candidates.get_mut(name) {
+                entry.2 = true;
+            }
+        }
+        fn disqualify_expr(&mut self, expr: &Expression<'a>) {
+            if let Some(name) = self.match_candidate(expr) {
+                self.disqualify(name);
             }
         }
     }
-    impl<'a> Visit<'a> for Scan<'a> {
+    impl<'a> Visit<'a> for BatchScan<'a, '_> {
         fn visit_function(&mut self, f: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
             let mark = self.scope.mark();
             if let Some(id) = &f.id {
@@ -805,18 +884,12 @@ fn is_readonly_non_escaping_object_for_spread<'a>(
         fn visit_assignment_expression(&mut self, a: &AssignmentExpression<'a>) {
             match &a.left {
                 AssignmentTarget::AssignmentTargetIdentifier(id)
-                    if id.name.as_str() == self.target && !self.scope.is_shadowed(self.target) =>
+                    if !self.scope.is_shadowed(id.name.as_str()) =>
                 {
-                    self.disqualified = true;
+                    self.disqualify(id.name.as_str());
                 }
-                AssignmentTarget::StaticMemberExpression(me) if self.is_target_ident(&me.object) => {
-                    self.disqualified = true;
-                }
-                AssignmentTarget::ComputedMemberExpression(me)
-                    if self.is_target_ident(&me.object) =>
-                {
-                    self.disqualified = true;
-                }
+                AssignmentTarget::StaticMemberExpression(me) => self.disqualify_expr(&me.object),
+                AssignmentTarget::ComputedMemberExpression(me) => self.disqualify_expr(&me.object),
                 _ => {}
             }
             walk::walk_assignment_expression(self, a);
@@ -824,19 +897,15 @@ fn is_readonly_non_escaping_object_for_spread<'a>(
         fn visit_update_expression(&mut self, u: &UpdateExpression<'a>) {
             match &u.argument {
                 SimpleAssignmentTarget::AssignmentTargetIdentifier(id)
-                    if id.name.as_str() == self.target && !self.scope.is_shadowed(self.target) =>
+                    if !self.scope.is_shadowed(id.name.as_str()) =>
                 {
-                    self.disqualified = true;
+                    self.disqualify(id.name.as_str());
                 }
-                SimpleAssignmentTarget::StaticMemberExpression(me)
-                    if self.is_target_ident(&me.object) =>
-                {
-                    self.disqualified = true;
+                SimpleAssignmentTarget::StaticMemberExpression(me) => {
+                    self.disqualify_expr(&me.object);
                 }
-                SimpleAssignmentTarget::ComputedMemberExpression(me)
-                    if self.is_target_ident(&me.object) =>
-                {
-                    self.disqualified = true;
+                SimpleAssignmentTarget::ComputedMemberExpression(me) => {
+                    self.disqualify_expr(&me.object);
                 }
                 _ => {}
             }
@@ -845,22 +914,14 @@ fn is_readonly_non_escaping_object_for_spread<'a>(
         fn visit_unary_expression(&mut self, u: &UnaryExpression<'a>) {
             if u.operator == UnaryOperator::Delete {
                 match unwrap_parens(&u.argument) {
-                    Expression::StaticMemberExpression(me) if self.is_target_ident(&me.object) => {
-                        self.disqualified = true;
-                    }
-                    Expression::ComputedMemberExpression(me)
-                        if self.is_target_ident(&me.object) =>
-                    {
-                        self.disqualified = true;
-                    }
+                    Expression::StaticMemberExpression(me) => self.disqualify_expr(&me.object),
+                    Expression::ComputedMemberExpression(me) => self.disqualify_expr(&me.object),
                     _ => {}
                 }
             }
             walk::walk_unary_expression(self, u);
         }
         fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-            // Allow `Object.assign({}, target, ...)` as a non-escaping read-only spread source
-            // (when `Object` isn't shadowed in this scope and `target` is in arg position >= 1).
             if !call.optional
                 && call.arguments.len() >= 2
                 && let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
@@ -875,10 +936,10 @@ fn is_readonly_non_escaping_object_for_spread<'a>(
             {
                 for arg in &call.arguments[1..] {
                     if let Some(expr) = arg.as_expression()
-                        && self.is_target_ident(expr)
+                        && let Some(name) = self.match_candidate(expr)
                     {
                         if self.nested_fn_depth > 0 {
-                            self.disqualified = true;
+                            self.disqualify(name);
                         }
                         continue;
                     }
@@ -886,15 +947,9 @@ fn is_readonly_non_escaping_object_for_spread<'a>(
                 }
                 return;
             }
-            // Audit #17 (`object_spread.rs:814`): `base.fn()` passes `base` as `this`, which can
-            // mutate `this.c = 3`! Disqualify any method call on `target`.
             match unwrap_parens(&call.callee) {
-                Expression::StaticMemberExpression(me) if self.is_target_ident(&me.object) => {
-                    self.disqualified = true;
-                }
-                Expression::ComputedMemberExpression(me) if self.is_target_ident(&me.object) => {
-                    self.disqualified = true;
-                }
+                Expression::StaticMemberExpression(me) => self.disqualify_expr(&me.object),
+                Expression::ComputedMemberExpression(me) => self.disqualify_expr(&me.object),
                 _ => {}
             }
             walk::walk_call_expression(self, call);
@@ -904,20 +959,16 @@ fn is_readonly_non_escaping_object_for_spread<'a>(
             tpl: &oxc_ast::ast::TaggedTemplateExpression<'a>,
         ) {
             match unwrap_parens(&tpl.tag) {
-                Expression::StaticMemberExpression(me) if self.is_target_ident(&me.object) => {
-                    self.disqualified = true;
-                }
-                Expression::ComputedMemberExpression(me) if self.is_target_ident(&me.object) => {
-                    self.disqualified = true;
-                }
+                Expression::StaticMemberExpression(me) => self.disqualify_expr(&me.object),
+                Expression::ComputedMemberExpression(me) => self.disqualify_expr(&me.object),
                 _ => {}
             }
             walk::walk_tagged_template_expression(self, tpl);
         }
         fn visit_static_member_expression(&mut self, me: &oxc_ast::ast::StaticMemberExpression<'a>) {
-            if self.is_target_ident(&me.object) {
+            if let Some(name) = self.match_candidate(&me.object) {
                 if self.nested_fn_depth > 0 {
-                    self.disqualified = true;
+                    self.disqualify(name);
                 }
                 return;
             }
@@ -926,10 +977,10 @@ fn is_readonly_non_escaping_object_for_spread<'a>(
         fn visit_object_expression(&mut self, obj: &ObjectExpression<'a>) {
             for prop in &obj.properties {
                 if let ObjectPropertyKind::SpreadProperty(sp) = prop
-                    && self.is_target_ident(&sp.argument)
+                    && let Some(name) = self.match_candidate(&sp.argument)
                 {
                     if self.nested_fn_depth > 0 {
-                        self.disqualified = true;
+                        self.disqualify(name);
                     }
                     continue;
                 }
@@ -937,28 +988,22 @@ fn is_readonly_non_escaping_object_for_spread<'a>(
             }
         }
         fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
-            if id.name.as_str() == self.target
-                && id.span.start >= self.ignore_before
-                && !self.scope.is_shadowed(self.target)
+            let name = id.name.as_str();
+            if !self.scope.is_shadowed(name)
+                && let Some(entry) = self.candidates.get_mut(name)
+                && id.span.start >= entry.0
             {
-                // Any bare reference outside allowed `o.k` read or `{ ...o }` spread escapes!
-                self.disqualified = true;
+                entry.2 = true;
             }
         }
     }
 
-    let mut scan = Scan {
-        target,
-        ignore_before,
+    let mut scan = BatchScan {
+        candidates,
         scope: ScopeStack::new(),
         nested_fn_depth: 0,
-        disqualified: false,
     };
     for s in stmts {
-        if scan.disqualified {
-            return false;
-        }
         scan.visit_statement(s);
     }
-    !scan.disqualified
 }

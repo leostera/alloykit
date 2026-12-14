@@ -279,18 +279,10 @@ fn classify_plain_obj_init(expr: &Expression<'_>) -> Option<PlainObjOrigin> {
             Some(PlainObjOrigin::Literal(own_keys))
         }
         Expression::CallExpression(call) => {
-            if is_json_parse_or_structured_clone(call) {
-                Some(PlainObjOrigin::TrustedPlainNeedsNonNull)
-            } else {
-                None
-            }
-        }
-        Expression::AwaitExpression(aw) => {
-            if let Expression::CallExpression(call) = unwrap_parens(&aw.argument)
-                && let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
-                && me.property.name.as_str() == "json"
-                && call.arguments.is_empty()
-            {
+            // Audit #17 Round 3 (`capture_project`): ONLY trust unshadowed `JSON.parse(s)` (1 arg)
+            // — never `await x.json()` (arbitrary user method returning getters) or `structuredClone`
+            // (may be locally shadowed or wrap non-plain instances).
+            if is_json_parse_call(call) {
                 Some(PlainObjOrigin::TrustedPlainNeedsNonNull)
             } else {
                 None
@@ -300,15 +292,12 @@ fn classify_plain_obj_init(expr: &Expression<'_>) -> Option<PlainObjOrigin> {
     }
 }
 
-fn is_json_parse_or_structured_clone(call: &CallExpression<'_>) -> bool {
+fn is_json_parse_call(call: &CallExpression<'_>) -> bool {
     match unwrap_parens(&call.callee) {
         Expression::StaticMemberExpression(me) => {
             matches!(unwrap_parens(&me.object), Expression::Identifier(id) if id.name.as_str() == "JSON")
                 && me.property.name.as_str() == "parse"
                 && call.arguments.len() == 1
-        }
-        Expression::Identifier(id) => {
-            id.name.as_str() == "structuredClone" && call.arguments.len() == 1
         }
         _ => false,
     }

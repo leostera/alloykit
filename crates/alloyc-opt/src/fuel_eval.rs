@@ -656,6 +656,7 @@ enum JsVal<'p, 'a> {
     Str(JsStr),
     Heap(usize),
     Closure {
+        id: usize,
         node: PureFnNode<'p, 'a>,
         env_id: usize,
     },
@@ -715,6 +716,7 @@ impl<'p, 'a> JsVal<'p, 'a> {
             (Self::Num(a), Self::Num(b)) => a == b,
             (Self::Str(a), Self::Str(b)) => a == b,
             (Self::Heap(a), Self::Heap(b)) => a == b,
+            (Self::Closure { id: a, .. }, Self::Closure { id: b, .. }) => a == b,
             _ => false,
         }
     }
@@ -755,10 +757,21 @@ enum HeapObj<'p, 'a> {
         cursor: usize,
         return_value: Box<JsVal<'p, 'a>>,
     },
+    /// Lazy `it.take(n)` wrapper — advances `source` only when actually consumed!
+    TakeIter {
+        source: usize,
+        remaining: usize,
+    },
+    /// Lazy `it.drop(n)` wrapper — skips `to_drop` items from `source` only when consumed!
+    DropIter {
+        source: usize,
+        to_drop: usize,
+    },
 }
 
 struct EnvFrame<'p, 'a> {
     parent: Option<usize>,
+    is_fn_scope: bool,
     vars: FxHashMap<String, (JsVal<'p, 'a>, bool)>,
 }
 
@@ -781,6 +794,11 @@ struct FuelEvaluator<'p, 'a, 's> {
     shadowed: &'s ScopeStack<'a>,
     envs: Vec<EnvFrame<'p, 'a>>,
     heap: Vec<HeapObj<'p, 'a>>,
+    next_closure_id: usize,
+    /// When eagerly evaluating a generator body, forbid mutating any env frame `< min_mutable_env`
+    /// or heap object `< min_mutable_heap` so suspended generators never leak observable side effects.
+    min_mutable_env: usize,
+    min_mutable_heap: usize,
 }
 
 impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
@@ -796,6 +814,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
         let mut envs = Vec::with_capacity(4);
         envs.push(EnvFrame {
             parent: None,
+            is_fn_scope: true,
             vars: FxHashMap::default(),
         });
         Self {
@@ -807,7 +826,16 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
             shadowed,
             envs,
             heap: Vec::new(),
+            next_closure_id: 1,
+            min_mutable_env: 0,
+            min_mutable_heap: 0,
         }
+    }
+
+    fn alloc_closure_id(&mut self) -> usize {
+        let id = self.next_closure_id;
+        self.next_closure_id += 1;
+        id
     }
 
     fn tick(&mut self, cost: usize) -> EvalResult<()> {
@@ -866,12 +894,31 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
     }
 
     fn push_env(&mut self, parent: usize) -> usize {
+        self.push_env_kind(parent, false)
+    }
+
+    fn push_fn_env(&mut self, parent: usize) -> usize {
+        self.push_env_kind(parent, true)
+    }
+
+    fn push_env_kind(&mut self, parent: usize, is_fn_scope: bool) -> usize {
         let id = self.envs.len();
         self.envs.push(EnvFrame {
             parent: Some(parent),
+            is_fn_scope,
             vars: FxHashMap::default(),
         });
         id
+    }
+
+    fn fn_scope_of(&self, mut env_id: usize) -> usize {
+        while !self.envs[env_id].is_fn_scope {
+            match self.envs[env_id].parent {
+                Some(p) => env_id = p,
+                None => break,
+            }
+        }
+        env_id
     }
 
     fn lookup(&mut self, mut env_id: usize, name: &str) -> Option<JsVal<'p, 'a>> {
@@ -884,9 +931,12 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                 None => break,
             }
         }
-        // Lazy root-frame resolution (env_id == 0): zero-cost lookup into fn_table / const_env / globals.
+        // Lazy root-frame resolution (env_id == 0): cache stable Closure identity so `fn === fn` is true!
         if let Some(&node) = self.fn_table.fns.get(name) {
-            return Some(JsVal::Closure { node, env_id: 0 });
+            let id = self.alloc_closure_id();
+            let jv = JsVal::Closure { id, node, env_id: 0 };
+            self.envs[0].vars.insert(name.to_string(), (jv.clone(), true));
+            return Some(jv);
         }
         if let Some(cv) = self.const_env.get(name) {
             if let Ok(jv) = self.import_const_val(cv) {
@@ -920,7 +970,11 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
 
     fn assign_var(&mut self, mut env_id: usize, name: &str, val: JsVal<'p, 'a>) -> EvalResult<()> {
         loop {
-            if let Some((slot, is_const)) = self.envs[env_id].vars.get_mut(name) {
+            if self.envs[env_id].vars.contains_key(name) {
+                if env_id < self.min_mutable_env {
+                    return Err(FuelAbort);
+                }
+                let (slot, is_const) = self.envs[env_id].vars.get_mut(name).ok_or(FuelAbort)?;
                 if *is_const {
                     return Err(FuelAbort);
                 }
@@ -1014,6 +1068,59 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
         Ok(self.drain_iterable_with_ret(val)?.0)
     }
 
+    /// Pull a single item from an iterator heap object (`Iter`, `TakeIter`, or `DropIter`),
+    /// returning `Ok(Some(v))` on yield or `Ok(None)` when exhausted.
+    fn iter_next_item(&mut self, hid: usize) -> EvalResult<Option<JsVal<'p, 'a>>> {
+        if hid < self.min_mutable_heap {
+            return Err(FuelAbort);
+        }
+        self.tick(1)?;
+        enum IterStep<'p, 'a> {
+            Done,
+            Yield(JsVal<'p, 'a>),
+            TakeFrom(usize),
+            DropFrom(usize, usize),
+        }
+        let step = match &mut self.heap[hid] {
+            HeapObj::Iter { items, cursor, .. } => {
+                if *cursor < items.len() {
+                    let v = items[*cursor].clone();
+                    *cursor += 1;
+                    IterStep::Yield(v)
+                } else {
+                    IterStep::Done
+                }
+            }
+            HeapObj::TakeIter { source, remaining } => {
+                if *remaining == 0 {
+                    IterStep::Done
+                } else {
+                    *remaining -= 1;
+                    IterStep::TakeFrom(*source)
+                }
+            }
+            HeapObj::DropIter { source, to_drop } => {
+                let n = *to_drop;
+                *to_drop = 0;
+                IterStep::DropFrom(*source, n)
+            }
+            _ => return Err(FuelAbort),
+        };
+        match step {
+            IterStep::Done => Ok(None),
+            IterStep::Yield(v) => Ok(Some(v)),
+            IterStep::TakeFrom(src) => self.iter_next_item(src),
+            IterStep::DropFrom(src, n) => {
+                for _ in 0..n {
+                    if self.iter_next_item(src)?.is_none() {
+                        return Ok(None);
+                    }
+                }
+                self.iter_next_item(src)
+            }
+        }
+    }
+
     fn drain_iterable_with_ret(
         &mut self,
         val: &JsVal<'p, 'a>,
@@ -1047,9 +1154,22 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                     cursor,
                     return_value,
                 } => {
+                    if *hid < self.min_mutable_heap {
+                        return Err(FuelAbort);
+                    }
                     let rest = items[*cursor..].to_vec();
                     *cursor = items.len();
                     Ok((rest, (**return_value).clone()))
+                }
+                HeapObj::TakeIter { .. } | HeapObj::DropIter { .. } => {
+                    let mut out = Vec::new();
+                    while let Some(item) = self.iter_next_item(*hid)? {
+                        if out.len() >= MAX_COLLECTION_LEN {
+                            return Err(FuelAbort);
+                        }
+                        out.push(item);
+                    }
+                    Ok((out, JsVal::Undefined))
                 }
                 HeapObj::Set(items) => Ok((items.clone(), JsVal::Undefined)),
                 HeapObj::Uint8Arr(bytes) => Ok((
@@ -1143,7 +1263,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
     }
 
     fn set_obj_prop(&mut self, hid: usize, key: String, val: JsVal<'p, 'a>) -> EvalResult<()> {
-        if key == "__proto__" {
+        if hid < self.min_mutable_heap || key == "__proto__" {
             return Err(FuelAbort);
         }
         match &mut self.heap[hid] {
@@ -1198,7 +1318,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
             return Err(FuelAbort);
         }
         self.depth += 1;
-        let call_env = self.push_env(closure_env);
+        let call_env = self.push_fn_env(closure_env);
 
         let params = node.params();
         let mut no_yield = None;
@@ -1229,22 +1349,35 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
         }
 
         let result = if node.is_generator() {
-            let mut yielded = Some(Vec::new());
-            let mut ret_val = JsVal::Undefined;
-            if let PureFnNode::Func(f) = node
-                && let Some(body) = &f.body
+            // Audit #17 Round 3 (`fuel_eval`): generators are lazy until first `.next()`.
+            // Guard eager materialization by prohibiting any mutation to outer env frames or
+            // outer heap objects during body evaluation — if the generator has observable side
+            // effects before iteration, bail out soundly!
+            let prev_min_env = self.min_mutable_env;
+            let prev_min_heap = self.min_mutable_heap;
+            self.min_mutable_env = self.min_mutable_env.max(call_env);
+            self.min_mutable_heap = self.min_mutable_heap.max(self.heap.len());
+            let gen_res = (|| {
+                let mut yielded = Some(Vec::new());
+                let mut ret_val = JsVal::Undefined;
+                if let PureFnNode::Func(f) = node
+                    && let Some(body) = &f.body
                     && let StmtSignal::Return(v) =
                         self.eval_stmts(&body.statements, call_env, &mut yielded)?
-                    {
-                        ret_val = v;
-                    }
-            let items = yielded.unwrap_or_default();
-            let iid = self.alloc_heap(HeapObj::Iter {
-                items,
-                cursor: 0,
-                return_value: Box::new(ret_val),
-            })?;
-            Ok(JsVal::Heap(iid))
+                {
+                    ret_val = v;
+                }
+                let items = yielded.unwrap_or_default();
+                let iid = self.alloc_heap(HeapObj::Iter {
+                    items,
+                    cursor: 0,
+                    return_value: Box::new(ret_val),
+                })?;
+                Ok(JsVal::Heap(iid))
+            })();
+            self.min_mutable_env = prev_min_env;
+            self.min_mutable_heap = prev_min_heap;
+            gen_res
         } else {
             match node {
                 PureFnNode::Func(f) => {
@@ -1287,17 +1420,20 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
         // Hoist nested function declarations
         for stmt in stmts {
             if let Statement::FunctionDeclaration(f) = stmt
-                && let Some(id) = &f.id {
-                    self.define_var(
+                && let Some(id) = &f.id
+            {
+                let cid = self.alloc_closure_id();
+                self.define_var(
+                    env_id,
+                    id.name.as_str().to_string(),
+                    JsVal::Closure {
+                        id: cid,
+                        node: PureFnNode::Func(f),
                         env_id,
-                        id.name.as_str().to_string(),
-                        JsVal::Closure {
-                            node: PureFnNode::Func(f),
-                            env_id,
-                        },
-                        false,
-                    );
-                }
+                    },
+                    false,
+                );
+            }
         }
         for stmt in stmts {
             let sig = self.eval_stmt(stmt, env_id, yielded)?;
@@ -1329,12 +1465,30 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
             }
             Statement::VariableDeclaration(vd) => {
                 let is_const = vd.kind == VariableDeclarationKind::Const;
+                let target_env = if vd.kind == VariableDeclarationKind::Var {
+                    let fe = self.fn_scope_of(env_id);
+                    if fe < self.min_mutable_env {
+                        return Err(FuelAbort);
+                    }
+                    fe
+                } else {
+                    env_id
+                };
                 for d in &vd.declarations {
                     let val = match &d.init {
                         Some(init) => self.eval_expr(init, env_id, yielded)?,
-                        None => JsVal::Undefined,
+                        None => {
+                            // `var x;` without initializer must NOT overwrite an existing `var x`!
+                            if vd.kind == VariableDeclarationKind::Var
+                                && let BindingPattern::BindingIdentifier(id) = &d.id
+                                && self.envs[target_env].vars.contains_key(id.name.as_str())
+                            {
+                                continue;
+                            }
+                            JsVal::Undefined
+                        }
                     };
-                    self.bind_pattern(&d.id, val, env_id, is_const, yielded)?;
+                    self.bind_pattern(&d.id, val, target_env, is_const, yielded)?;
                 }
                 Ok(StmtSignal::Normal)
             }
@@ -1430,6 +1584,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                         let next_env = self.envs.len();
                         self.envs.push(EnvFrame {
                             parent: self.envs[loop_env].parent,
+                            is_fn_scope: false,
                             vars: cloned_vars,
                         });
                         loop_env = next_env;
@@ -1445,6 +1600,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                             let next_env = self.envs.len();
                             self.envs.push(EnvFrame {
                                 parent: self.envs[loop_env].parent,
+                                is_fn_scope: false,
                                 vars: cloned_vars,
                             });
                             loop_env = next_env;
@@ -1459,6 +1615,57 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                     return Err(FuelAbort);
                 }
                 let rhs = self.eval_expr(&fo.right, env_id, yielded)?;
+                // Audit #17 Round 3 (`fuel_eval`): iterate live `HeapObj::Arr` dynamically by index
+                // so `arr.push(x)` inside `for (const v of arr)` visits newly pushed items per ECMA-262!
+                if let JsVal::Heap(hid) = rhs
+                    && matches!(self.heap[hid], HeapObj::Arr { .. })
+                {
+                    let mut idx = 0usize;
+                    loop {
+                        let item = match &self.heap[hid] {
+                            HeapObj::Arr { items, .. } => {
+                                if idx >= items.len() {
+                                    break;
+                                }
+                                items[idx].clone().unwrap_or(JsVal::Undefined)
+                            }
+                            _ => return Err(FuelAbort),
+                        };
+                        idx += 1;
+                        self.tick(1)?;
+                        let iter_env = self.push_env(env_id);
+                        match &fo.left {
+                            ForStatementLeft::VariableDeclaration(vd) => {
+                                let is_const = vd.kind == VariableDeclarationKind::Const;
+                                let target_env = if vd.kind == VariableDeclarationKind::Var {
+                                    self.fn_scope_of(env_id)
+                                } else {
+                                    iter_env
+                                };
+                                if vd.declarations.len() != 1 {
+                                    return Err(FuelAbort);
+                                }
+                                self.bind_pattern(
+                                    &vd.declarations[0].id,
+                                    item,
+                                    target_env,
+                                    is_const,
+                                    yielded,
+                                )?;
+                            }
+                            other => {
+                                let target = other.as_assignment_target().ok_or(FuelAbort)?;
+                                self.assign_target(target, item, iter_env, yielded)?;
+                            }
+                        }
+                        match self.eval_stmt(&fo.body, iter_env, yielded)? {
+                            StmtSignal::Normal | StmtSignal::Continue => {}
+                            StmtSignal::Break => break,
+                            StmtSignal::Return(v) => return Ok(StmtSignal::Return(v)),
+                        }
+                    }
+                    return Ok(StmtSignal::Normal);
+                }
                 let items = self.drain_iterable(&rhs)?;
                 for item in items {
                     self.tick(1)?;
@@ -1466,13 +1673,18 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                     match &fo.left {
                         ForStatementLeft::VariableDeclaration(vd) => {
                             let is_const = vd.kind == VariableDeclarationKind::Const;
+                            let target_env = if vd.kind == VariableDeclarationKind::Var {
+                                self.fn_scope_of(env_id)
+                            } else {
+                                iter_env
+                            };
                             if vd.declarations.len() != 1 {
                                 return Err(FuelAbort);
                             }
                             self.bind_pattern(
                                 &vd.declarations[0].id,
                                 item,
-                                iter_env,
+                                target_env,
                                 is_const,
                                 yielded,
                             )?;
@@ -1615,7 +1827,9 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                 if a.r#async {
                     return Err(FuelAbort);
                 }
+                let id = self.alloc_closure_id();
                 Ok(JsVal::Closure {
+                    id,
                     node: PureFnNode::Arrow(a),
                     env_id,
                 })
@@ -1624,7 +1838,9 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                 if f.r#async {
                     return Err(FuelAbort);
                 }
+                let id = self.alloc_closure_id();
                 Ok(JsVal::Closure {
+                    id,
                     node: PureFnNode::Func(f),
                     env_id,
                 })
@@ -1910,7 +2126,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
             BinaryOperator::Exponential => Ok(JsVal::Num(js_pow(
                 lv.to_number().ok_or(FuelAbort)?,
                 rv.to_number().ok_or(FuelAbort)?,
-            ))),
+            )?)),
             BinaryOperator::LessThan => match (&lv, &rv) {
                 (JsVal::Str(a), JsVal::Str(b_str)) => {
                     Ok(JsVal::Bool(a.cmp_utf16(b_str) == Ordering::Less))
@@ -2084,7 +2300,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
             AssignmentOperator::Exponential => JsVal::Num(js_pow(
                 cur.to_number().ok_or(FuelAbort)?,
                 rhs.to_number().ok_or(FuelAbort)?,
-            )),
+            )?),
             AssignmentOperator::BitwiseOR => JsVal::Num(f64::from(
                 js_to_int32(cur.to_number().ok_or(FuelAbort)?)
                     | js_to_int32(rhs.to_number().ok_or(FuelAbort)?),
@@ -2380,6 +2596,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
         let JsVal::Closure {
             node,
             env_id: closure_env,
+            ..
         } = fn_val
         else {
             return Err(FuelAbort);
@@ -2557,7 +2774,9 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
         match recv {
             JsVal::Str(s) => self.eval_string_method(&s, method, &args),
             JsVal::Heap(hid) => match &self.heap[hid] {
-                HeapObj::Iter { .. } => self.eval_iter_method(hid, method, &args),
+                HeapObj::Iter { .. } | HeapObj::TakeIter { .. } | HeapObj::DropIter { .. } => {
+                    self.eval_iter_method(hid, method, &args)
+                }
                 HeapObj::Arr { .. } => self.eval_array_method(hid, method, args),
                 HeapObj::Set(_) => match method {
                     "has" if args.len() == 1 => {
@@ -2640,19 +2859,11 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                     return Err(FuelAbort);
                 }
                 let take_n = n.trunc() as usize;
-                let slice = match &mut self.heap[hid] {
-                    HeapObj::Iter { items, cursor, .. } => {
-                        let end = (*cursor).saturating_add(take_n).min(items.len());
-                        let s = items[*cursor..end].to_vec();
-                        *cursor = end;
-                        s
-                    }
-                    _ => return Err(FuelAbort),
-                };
-                let nid = self.alloc_heap(HeapObj::Iter {
-                    items: slice,
-                    cursor: 0,
-                    return_value: Box::new(JsVal::Undefined),
+                // Audit #17 Round 3 (`fuel_eval`): `it.take(n)` is LAZY — do NOT advance `hid`
+                // until the returned iterator is actually pulled via `.next()`, `.toArray()`, or `for-of`!
+                let nid = self.alloc_heap(HeapObj::TakeIter {
+                    source: hid,
+                    remaining: take_n,
                 })?;
                 Ok(JsVal::Heap(nid))
             }
@@ -2664,33 +2875,36 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                     return Err(FuelAbort);
                 }
                 let drop_n = n.trunc() as usize;
-                let (rest, ret_val) = match &mut self.heap[hid] {
-                    HeapObj::Iter {
-                        items,
-                        cursor,
-                        return_value,
-                    } => {
-                        *cursor = (*cursor).saturating_add(drop_n).min(items.len());
-                        (items[*cursor..].to_vec(), (**return_value).clone())
-                    }
-                    _ => return Err(FuelAbort),
-                };
-                let nid = self.alloc_heap(HeapObj::Iter {
-                    items: rest,
-                    cursor: 0,
-                    return_value: Box::new(ret_val),
+                let nid = self.alloc_heap(HeapObj::DropIter {
+                    source: hid,
+                    to_drop: drop_n,
                 })?;
                 Ok(JsVal::Heap(nid))
             }
-            "toArray" if args.is_empty() => {
-                let rest = match &mut self.heap[hid] {
-                    HeapObj::Iter { items, cursor, .. } => {
-                        let r = items[*cursor..].iter().cloned().map(Some).collect();
-                        *cursor = items.len();
-                        r
-                    }
-                    _ => return Err(FuelAbort),
+            "next" if args.is_empty() => {
+                let next_val = self.iter_next_item(hid)?;
+                let (val, done) = match next_val {
+                    Some(v) => (v, false),
+                    None => (JsVal::Undefined, true),
                 };
+                let oid = self.alloc_heap(HeapObj::Obj {
+                    props: vec![
+                        ("value".to_string(), val),
+                        ("done".to_string(), JsVal::Bool(done)),
+                    ],
+                    null_proto: false,
+                    owned: true,
+                })?;
+                Ok(JsVal::Heap(oid))
+            }
+            "toArray" if args.is_empty() => {
+                let mut rest = Vec::new();
+                while let Some(item) = self.iter_next_item(hid)? {
+                    if rest.len() >= MAX_COLLECTION_LEN {
+                        return Err(FuelAbort);
+                    }
+                    rest.push(Some(item));
+                }
                 let aid = self.alloc_heap(HeapObj::Arr {
                     items: rest,
                     owned: true,
@@ -2714,7 +2928,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
         self.tick(len + 1)?;
         match method {
             "filter" => {
-                let Some(JsVal::Closure { node, env_id }) = args.first().cloned() else {
+                let Some(JsVal::Closure { node, env_id, .. }) = args.first().cloned() else {
                     return Err(FuelAbort);
                 };
                 let mut out = Vec::new();
@@ -2738,7 +2952,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                 Ok(JsVal::Heap(aid))
             }
             "map" => {
-                let Some(JsVal::Closure { node, env_id }) = args.first().cloned() else {
+                let Some(JsVal::Closure { node, env_id, .. }) = args.first().cloned() else {
                     return Err(FuelAbort);
                 };
                 let mut out = Vec::with_capacity(len);
@@ -2763,7 +2977,7 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                 Ok(JsVal::Heap(aid))
             }
             "reduce" => {
-                let Some(JsVal::Closure { node, env_id }) = args.first().cloned() else {
+                let Some(JsVal::Closure { node, env_id, .. }) = args.first().cloned() else {
                     return Err(FuelAbort);
                 };
                 let (mut acc, mut k) = if let Some(init) = args.get(1) {
@@ -3561,6 +3775,10 @@ fn is_object_proto_key(key: &str) -> bool {
     matches!(
         key,
         "__proto__"
+            | "__defineGetter__"
+            | "__defineSetter__"
+            | "__lookupGetter__"
+            | "__lookupSetter__"
             | "constructor"
             | "toString"
             | "valueOf"
@@ -3625,20 +3843,56 @@ fn js_to_uint8(n: f64) -> u8 {
     non_neg as u8
 }
 
-fn js_pow(base: f64, exp: f64) -> f64 {
+/// Audit #17 Round 3 (`fuel_eval`): host `f64::powf` for fractional exponents (e.g.
+/// `1.7976931348623157e308 ** 0.5`) can differ by 1 ULP from target V8/JSC libm `pow()`.
+/// Only fold exact IEEE-754 special cases and exact small non-negative integer powers whose
+/// result is a safe integer (or exact `exp == 1.0` / `exp == 2.0`); abort otherwise!
+fn js_pow(base: f64, exp: f64) -> EvalResult<f64> {
     if exp.is_nan() {
-        return f64::NAN;
+        return Ok(f64::NAN);
     }
     if exp == 0.0 {
-        return 1.0;
+        return Ok(1.0);
     }
     if base.is_nan() {
-        return f64::NAN;
+        return Ok(f64::NAN);
     }
     if base.abs() == 1.0 && exp.is_infinite() {
-        return f64::NAN;
+        return Ok(f64::NAN);
     }
-    base.powf(exp)
+    if exp == 1.0 {
+        return Ok(base);
+    }
+    if exp == 2.0 {
+        return Ok(base * base);
+    }
+    if base.is_finite()
+        && base.fract() == 0.0
+        && exp.is_finite()
+        && exp.fract() == 0.0
+        && (0.0..=53.0).contains(&exp)
+    {
+        let mut acc = 1.0_f64;
+        let mut b = base;
+        let mut e = exp as u32;
+        while e > 0 {
+            if e & 1 == 1 {
+                acc *= b;
+                if !acc.is_finite() || acc.abs() > 9_007_199_254_740_991.0 {
+                    return Err(FuelAbort);
+                }
+            }
+            e >>= 1;
+            if e > 0 {
+                b *= b;
+                if !b.is_finite() || b.abs() > 9_007_199_254_740_991.0 {
+                    return Err(FuelAbort);
+                }
+            }
+        }
+        return Ok(acc);
+    }
+    Err(FuelAbort)
 }
 
 fn js_to_integer_or_infinity(arg: Option<&JsVal<'_, '_>>) -> EvalResult<f64> {
@@ -3765,7 +4019,7 @@ fn eval_math_method<'p, 'a>(method: &str, args: &[JsVal<'p, 'a>]) -> EvalResult<
         "pow" => {
             let a = nums.first().copied().unwrap_or(f64::NAN);
             let b = nums.get(1).copied().unwrap_or(f64::NAN);
-            js_pow(a, b)
+            js_pow(a, b)?
         }
         "max" => {
             if nums.is_empty() {
