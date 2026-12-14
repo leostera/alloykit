@@ -53,11 +53,11 @@ export const V0_1: ReleasePost = {
   date: "2026-12-14",
   dateLabel: "Dec. 14, 2026",
   title:
-    "Post-bundle TypeScript compiler: up to 154× smaller bundles, 209× faster execution, and 335× less memory",
+    "Post-bundle TypeScript compiler: 4× smaller bundles, 2.5× faster execution, and 73% less memory",
   summary:
     "AlloyKit 0.1.0 ships the native Rust post-bundle compiler (@alloykit/alloyc) for 6 OS/arch platforms with one-line plugins for Vite, esbuild, Bun, Rolldown, and Wrangler, compile-time evaluation (@alloykit/comptime), chained Source Maps V3, and 25,970/25,970 passing equivalence checks across 5 verification layers.",
   intro: [
-    "AlloyKit 0.1.0 is out — a post-bundle optimizing compiler for TypeScript that runs after Vite, esbuild, Bun, Rolldown, or Wrangler finishes bundling, making your production bundles up to **154× smaller**, **209× faster**, **335× less memory hungry**, and **82× faster to boot** with zero code changes.",
+    "AlloyKit 0.1.0 is out — a post-bundle optimizing compiler for TypeScript that runs after Vite, esbuild, Bun, Rolldown, or Wrangler finishes bundling, delivering **4.1× smaller bundles (−75%)**, **2.5× faster execution**, **73% less memory**, and **2.7× faster cold boot** (geomean across 27 apps and frameworks — and **−52% bundle / 2.2× faster / −54% memory / 2.8× faster boot** mean across real production Cloudflare Worker apps) with zero code changes.",
     "Write idiomatic TypeScript with Hono, Zod, Valibot, ArkType, Yup, Effect, Drizzle, XState, tRPC, React, Vue, Svelte, Solid, or Next.js. Keep full native diagnostics in development and tests, then compile away routers, schema interpreters, effect runtimes, and dead abstractions at build time — emitting **zero `eval`**, **zero `new Function`**, and **chained Source Maps V3** across **6 prebuilt native platforms** (macOS arm64/x64, Linux x64/arm64, Windows x64/arm64).",
     "Add AlloyKit to any Vite project in one command (or swap `@alloykit/vite` for `esbuild`, `bun`, `rolldown`, or `wrangler`):",
   ],

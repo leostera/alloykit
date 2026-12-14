@@ -28,10 +28,10 @@ const PlaygroundPage = lazy(() => import("./playground/PlaygroundPage"));
 type Route = Exclude<SiteRoute, "changelog">;
 
 const HERO_PHRASES = [
-  "154× smaller.",
-  "run 209× faster.",
-  "use 335× less memory.",
-  "boot 82× faster.",
+  "4× smaller.",
+  "run 2.5× faster.",
+  "use 73% less memory.",
+  "boot 2.7× faster.",
 ] as const;
 
 function readRoute(): Route {
@@ -198,10 +198,11 @@ export default function App() {
                   </h1>
 
                   <p className="hero-lede">
-                    AlloyKit is an optimizing TypeScript compiler that works on your bundled code —
-                    making it up to <strong>154× smaller</strong>, <strong>209× faster</strong>,{" "}
-                    <strong>335× less memory hungry</strong>, and{" "}
-                    <strong>82× faster to boot</strong>, with <em>zero</em> code changes.
+                    AlloyKit is an optimizing TypeScript compiler that runs on your bundled code —
+                    making it <strong>4× smaller</strong>, <strong>2.5× faster</strong>,{" "}
+                    <strong>73% lighter on memory</strong>, and{" "}
+                    <strong>2.7× faster to boot</strong> (geomean across 27 apps &amp; frameworks),
+                    with <em>zero</em> code changes.
                   </p>
 
                   <div className="install-block">

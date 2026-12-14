@@ -209,7 +209,7 @@ export const llmsTxt = [
   "",
   "> AlloyKit is a post-bundle optimizing compiler for TypeScript and its ecosystem. It compiles",
   "> your already-bundled JavaScript in a single native Rust pass (`alloyc`), making bundles up to",
-  "> 154x smaller, 209x faster, 335x less memory hungry, and 82x faster to boot — with zero code changes.",
+  "> 4x smaller bundles (-75%), 2.5x faster execution, 73% less memory, and 2.7x faster cold boot (geomean across 27 apps and frameworks) — with zero code changes.",
   "",
   "## Pages & Links",
   "",
