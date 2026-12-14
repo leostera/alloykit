@@ -1,4 +1,5 @@
 pub mod arg_promote;
+pub mod bag_specialize;
 pub mod buffer_reclaim;
 pub mod collapse_ns;
 pub mod const_fold;
@@ -14,6 +15,7 @@ pub mod esm_sweep;
 pub mod fn_merge;
 pub mod for_of;
 pub mod fuel_eval;
+pub mod guard_merge;
 pub mod inline;
 pub mod ipsccp;
 pub mod lambda_lift;
@@ -30,6 +32,7 @@ pub mod sourcemap;
 pub mod specialize;
 pub mod sroa;
 pub mod trmc;
+pub mod typed_array;
 pub mod uncurry;
 
 pub use error::{CompileError, CompileStage};

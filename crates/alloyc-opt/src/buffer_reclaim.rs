@@ -55,6 +55,9 @@ pub fn run_buffer_reclaim_pass(
         auto_free_sites: 0,
         pre_await_drop_sites: 0,
         uid: 0,
+        in_async_fn: false,
+        covered_ranges: Vec::new(),
+        active_numeric_vars: FxHashSet::default(),
     };
     visitor.visit_program(program);
     BufferReclaimOutput {
@@ -392,6 +395,7 @@ fn detect_fresh_buffer_decl(
     stmt: &Statement<'_>,
     scope: &ScopeStack<'_>,
     min_bytes: usize,
+    numeric_vars: &FxHashSet<String>,
 ) -> Option<BufferCandidate> {
     let Statement::VariableDeclaration(vd) = stmt else {
         return None;
@@ -444,8 +448,7 @@ fn detect_fresh_buffer_decl(
         });
     }
 
-    let empty_nums = FxHashSet::default();
-    if !is_guaranteed_numeric_expr(arg, &empty_nums) {
+    if !is_guaranteed_numeric_expr(arg, numeric_vars) {
         return None;
     }
 
@@ -991,13 +994,52 @@ struct BufferReclaimVisitor<'a> {
     auto_free_sites: usize,
     pre_await_drop_sites: usize,
     uid: usize,
+    in_async_fn: bool,
+    covered_ranges: Vec<(usize, usize)>,
+    active_numeric_vars: FxHashSet<String>,
 }
 
 impl<'a> BufferReclaimVisitor<'a> {
-    fn process_function_body(&mut self, body: &FunctionBody<'a>, is_async: bool) {
-        let stmts = &body.statements;
+    fn overlaps_covered(&self, start: usize, end: usize) -> bool {
+        self.covered_ranges
+            .iter()
+            .any(|&(cs, ce)| start < ce && cs < end)
+    }
+
+    fn process_stmt_slice(&mut self, stmts: &[Statement<'a>], is_async: bool) -> FxHashSet<String> {
+        let mut block_numeric_vars: FxHashSet<String> = self.active_numeric_vars.clone();
+        for s in stmts {
+            if let Statement::VariableDeclaration(vd) = s {
+                for d in &vd.declarations {
+                    let mut names = Vec::new();
+                    collect_binding_names_vec(&d.id, &mut names);
+                    for n in names {
+                        block_numeric_vars.remove(&n);
+                    }
+                }
+            }
+        }
         if stmts.len() < 2 {
-            return;
+            for s in stmts {
+                if let Statement::VariableDeclaration(vd) = s
+                    && vd.kind == VariableDeclarationKind::Const
+                {
+                    for d in &vd.declarations {
+                        if let BindingPattern::BindingIdentifier(id) = &d.id
+                            && let Some(init) = &d.init
+                            && is_guaranteed_numeric_expr(init, &block_numeric_vars)
+                        {
+                            block_numeric_vars.insert(id.name.as_str().to_string());
+                        }
+                    }
+                }
+            }
+            return block_numeric_vars;
+        }
+        let slice_start = stmts.first().map_or(0, |s| s.span().start as usize);
+        let slice_end = stmts.last().map_or(0, |s| s.span().end as usize);
+        if self.overlaps_covered(slice_start, slice_end) {
+            return block_numeric_vars;
         }
 
         let mut covered_stmts: FxHashSet<usize> = FxHashSet::default();
@@ -1016,13 +1058,33 @@ impl<'a> BufferReclaimVisitor<'a> {
             all_body_mutated.extend(sc.mutated.iter().copied());
         }
 
+
+
         for (idx, stmt) in stmts.iter().enumerate() {
+            // Track proven-numeric local `const` bindings (e.g. `const n = rows * cols;`) so
+            // dynamic-size `new Uint8Array(n)` can be reclaimed with a runtime byteLength check
+            // while remaining strictly Audit #8 A8-2 sound (never accepting arbitrary objects!).
+            if let Statement::VariableDeclaration(vd) = stmt
+                && vd.kind == VariableDeclarationKind::Const
+            {
+                for d in &vd.declarations {
+                    if let BindingPattern::BindingIdentifier(id) = &d.id
+                        && let Some(init) = &d.init
+                        && is_guaranteed_numeric_expr(init, &block_numeric_vars)
+                    {
+                        block_numeric_vars.insert(id.name.as_str().to_string());
+                    }
+                }
+            }
             if covered_stmts.contains(&idx) {
                 continue;
             }
-            let Some(cand) =
-                detect_fresh_buffer_decl(stmt, &self.scope, self.target.auto_free_min_bytes)
-            else {
+            let Some(cand) = detect_fresh_buffer_decl(
+                stmt,
+                &self.scope,
+                self.target.auto_free_min_bytes,
+                &block_numeric_vars,
+            ) else {
                 continue;
             };
             let mut use_scan = BufferUseScan {
@@ -1165,6 +1227,7 @@ impl<'a> BufferReclaimVisitor<'a> {
             self.edits.extend(strip_kw_edits);
             self.edits
                 .push(TextEdit::insert(region_end, format!("}}finally{{{cleanup}}}")));
+            self.covered_ranges.push((region_start, region_end));
             self.auto_free_sites += 1;
         }
 
@@ -1266,6 +1329,7 @@ impl<'a> BufferReclaimVisitor<'a> {
                 self.edits.push(TextEdit::insert(pos, drop_code));
             }
         }
+        block_numeric_vars
     }
 }
 
@@ -1290,15 +1354,20 @@ impl<'a> Visit<'a> for BufferReclaimVisitor<'a> {
         if let Some(r) = &func.params.rest {
             push_tracked_binding_names(&r.rest.argument, &mut self.scope);
         }
+        let prev_async = self.in_async_fn;
+        let prev_numeric = std::mem::take(&mut self.active_numeric_vars);
+        self.in_async_fn = func.r#async;
         if let Some(body) = &func.body {
-            // R12-15: Push function-body decls BEFORE running `process_function_body` so a
+            // R12-15: Push function-body decls BEFORE running `process_stmt_slice` so a
             // body-local `class Uint8Array` / `const ArrayBuffer` immediately shadows!
             let body_mark = self.scope.mark();
             push_tracked_stmt_decls(&body.statements, &mut self.scope);
-            self.process_function_body(body, func.r#async);
+            self.active_numeric_vars = self.process_stmt_slice(&body.statements, func.r#async);
             self.scope.pop_to(body_mark);
         }
         walk::walk_function(self, func, flags);
+        self.in_async_fn = prev_async;
+        self.active_numeric_vars = prev_numeric;
         self.scope.pop_to(mark);
     }
 
@@ -1310,13 +1379,18 @@ impl<'a> Visit<'a> for BufferReclaimVisitor<'a> {
         if let Some(r) = &arrow.params.rest {
             push_tracked_binding_names(&r.rest.argument, &mut self.scope);
         }
+        let prev_async = self.in_async_fn;
+        let prev_numeric = std::mem::take(&mut self.active_numeric_vars);
+        self.in_async_fn = arrow.r#async;
         if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &arrow.body {
             let body_mark = self.scope.mark();
             push_tracked_stmt_decls(&body.statements, &mut self.scope);
-            self.process_function_body(body, arrow.r#async);
+            self.active_numeric_vars = self.process_stmt_slice(&body.statements, arrow.r#async);
             self.scope.pop_to(body_mark);
         }
         walk::walk_arrow_function_expression(self, arrow);
+        self.in_async_fn = prev_async;
+        self.active_numeric_vars = prev_numeric;
         self.scope.pop_to(mark);
     }
 
@@ -1330,7 +1404,12 @@ impl<'a> Visit<'a> for BufferReclaimVisitor<'a> {
     fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
         let mark = self.scope.mark();
         push_tracked_stmt_decls(&block.body, &mut self.scope);
+        // Grain branch-sensitive buffer reclamation & pre-await drop inside nested blocks
+        // (`if (...) { const buf = new Uint8Array(n); ... }` and branch-local `await`).
+        let prev_numeric = self.active_numeric_vars.clone();
+        self.active_numeric_vars = self.process_stmt_slice(&block.body, self.in_async_fn);
         walk::walk_block_statement(self, block);
+        self.active_numeric_vars = prev_numeric;
         self.scope.pop_to(mark);
     }
 
