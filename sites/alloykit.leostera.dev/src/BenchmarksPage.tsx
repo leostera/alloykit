@@ -1,4 +1,5 @@
 import type { MouseEvent } from "react";
+import { PageHeader } from "./SiteChrome";
 import { UnifiedBenchmarkMatrix } from "./UnifiedBenchmarkMatrix";
 
 interface BenchmarksPageProps {
@@ -10,13 +11,10 @@ export function BenchmarksPage({ onOpenPlaygroundExample, onCopy }: BenchmarksPa
   return (
     <section className="page-band benchmarks-page-band" aria-labelledby="benchmarks-page-title">
       <div className="container">
-        <div className="benchmarks-page-head">
-          <h1 id="benchmarks-page-title">Benchmarks</h1>
-          <p>
-            Switch runtimes or click any row to inspect full bundle, throughput, memory, and
-            cold-boot results.
-          </p>
-        </div>
+        <PageHeader id="benchmarks-page-title" title="Benchmarks">
+          Switch runtimes or click any row to inspect full bundle, throughput, memory, and cold-boot
+          results.
+        </PageHeader>
 
         <UnifiedBenchmarkMatrix
           syncUrl

@@ -3,9 +3,15 @@
  * Mirrors spock.leostera.dev's editorial changelog grammar in AlloyKit's warm-paper,
  * obsidian, and copper design language.
  */
+import {
+  FOOTER_NAV_ITEMS,
+  GITHUB_SVG_PATH,
+  PRIMARY_NAV_ITEMS,
+  SITE_REPO_URL,
+} from "../siteNav.ts";
 import type { PostBlock, PostSection, ReleasePost } from "./types.ts";
 
-export const REPO = "https://github.com/leostera/alloykit";
+export const REPO = SITE_REPO_URL;
 const SITE_ORIGIN = "https://alloykit.leostera.dev";
 
 function esc(s: string): string {
@@ -238,36 +244,64 @@ const STYLES = `
 }
 
 *, *::before, *::after { box-sizing: border-box; }
-html { background: var(--bg); color: var(--ink); -webkit-font-smoothing: antialiased; }
-body { margin: 0; font-family: var(--font-sans); line-height: 1.58; background: var(--bg); color: var(--ink); }
+html { background: var(--bg); color: var(--ink); -webkit-font-smoothing: antialiased; overflow-x: clip; }
+body { margin: 0; font-family: var(--font-sans); line-height: 1.58; background: var(--bg); color: var(--ink); overflow-x: clip; }
 
-.container { width: 100%; max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+.container { width: 100%; max-width: 1200px; margin: 0 auto; padding: 0 28px; }
 .prose-col { width: 100%; max-width: 740px; margin: 0 auto; padding: 0 24px; }
 .col-breakout { width: min(920px, calc(100vw - 48px)); margin-left: 50%; transform: translateX(-50%); }
 
 .topbar {
-  position: sticky; top: 0; z-index: 20;
-  background: rgba(251, 249, 245, 0.9);
-  backdrop-filter: blur(10px);
+  position: sticky; top: 0; z-index: 30;
+  background: rgba(247, 246, 241, 0.88);
+  backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--hair);
 }
 .topbar-inner {
   display: flex; align-items: center; justify-content: space-between;
-  gap: 20px; min-height: 62px;
+  gap: 24px; padding: 10px 0;
 }
 .wordmark {
-  display: inline-flex; align-items: center; gap: 10px;
+  display: inline-flex; align-items: center; gap: 11px;
   text-decoration: none; color: var(--ink);
   font-family: var(--font-display); font-size: 20px; font-weight: 800; letter-spacing: -0.03em;
 }
-.wordmark img { width: 30px; height: 30px; display: block; }
-.topnav { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; }
+.wordmark img { width: 38px; height: 38px; display: block; }
+.topnav { display: flex; align-items: center; gap: 24px; flex-wrap: nowrap; }
 .topnav a {
   text-decoration: none; color: var(--ink-2);
-  font-size: 14px; font-weight: 550; transition: color 0.14s ease;
+  font-size: 14.5px; font-weight: 500; transition: color 0.14s ease;
+  white-space: nowrap;
 }
-.topnav a:hover, .topnav a[aria-current="page"] { color: var(--ink); font-weight: 650; }
-.topnav-gh { display: inline-flex; align-items: center; }
+.topnav a:hover, .topnav a[aria-current="page"] { color: var(--ink); font-weight: 700; }
+.topnav-gh { display: inline-flex; align-items: center; color: var(--ink-2); }
+.topnav-gh:hover { color: var(--ink); }
+
+.mobile-bar-actions { display: none; align-items: center; gap: 10px; }
+.hamburger-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 38px; height: 38px; padding: 0;
+  border: 1px solid transparent; border-radius: 9px;
+  background: transparent; color: var(--ink); cursor: pointer;
+}
+.hamburger-btn.is-open, .hamburger-btn:hover {
+  background: rgba(22, 29, 33, 0.05); border-color: var(--hair);
+}
+.mobile-nav {
+  display: none; border-top: 1px solid var(--hair);
+  background: rgba(247, 246, 241, 0.98); backdrop-filter: blur(12px);
+}
+.mobile-nav[hidden] { display: none !important; }
+.mobile-nav-inner { display: flex; flex-direction: column; padding: 10px 20px 16px; }
+.mobile-nav-inner a {
+  display: block; padding: 11px 2px;
+  font-size: 15.5px; font-weight: 500; color: var(--ink-2);
+  text-decoration: none; border-bottom: 1px solid var(--hair);
+}
+.mobile-nav-inner a:last-child { border-bottom: 0; }
+.mobile-nav-inner a[aria-current="page"], .mobile-nav-inner a:hover {
+  color: var(--ink); font-weight: 700;
+}
 
 .page-hero {
   padding: clamp(44px, 6vw, 68px) 0 32px;
@@ -435,13 +469,21 @@ body { margin: 0; font-family: var(--font-sans); line-height: 1.58; background: 
 .footer-links { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
 
 @media (max-width: 720px) {
-  .topbar-inner { padding: 10px 0; }
-  .topnav { gap: 14px; }
+  .container { padding: 0 20px; }
+  .prose-col { padding: 0 18px; }
+  .topnav { display: none; }
+  .mobile-bar-actions { display: inline-flex; }
+  .mobile-nav { display: block; }
   .col-breakout { width: 100%; margin-left: 0; transform: none; }
+  .cl-upgrade { max-width: 100%; overflow-x: auto; }
+  .cl-code { max-width: 100%; overflow-x: auto; }
+  .cl-table-card, .cl-table-wrap { max-width: 100%; overflow-x: auto; }
 }
 `;
 
-const GITHUB_SVG = `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>`;
+const GITHUB_SVG = `<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="${GITHUB_SVG_PATH}"/></svg>`;
+const HAMBURGER_SVG = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>`;
+const CLOSE_SVG = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>`;
 
 function pageShell(opts: {
   title: string;
@@ -451,6 +493,15 @@ function pageShell(opts: {
   ogUrl: string;
   body: string;
 }): string {
+  const primaryLinks = PRIMARY_NAV_ITEMS.map(
+    (item) =>
+      `<a href="${esc(item.href)}"${item.activeRoute === "changelog" ? ' aria-current="page"' : ""}>${esc(item.label)}</a>`,
+  ).join("\n        ");
+
+  const footerLinks = FOOTER_NAV_ITEMS.map(
+    (item) => `<a href="${esc(item.href)}">${esc(item.label)}</a>`,
+  ).join("\n        ");
+
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -476,19 +527,26 @@ function pageShell(opts: {
   <header class="topbar">
     <div class="container topbar-inner">
       <a class="wordmark" href="/">
-        <img src="/alloykit.svg" alt="" width="30" height="30" />
+        <img src="/alloykit.svg" alt="" width="38" height="38" />
         <span>alloykit</span>
       </a>
       <nav class="topnav" aria-label="Primary">
-        <a href="/#how-it-works">How it works</a>
-        <a href="/benchmarks">Benchmarks</a>
-        <a href="/play">Playground</a>
-        <a href="/research">Research</a>
-        <a href="/changelog" aria-current="page">Changelog</a>
-        <a href="/research">Research</a>
+        ${primaryLinks}
         <a class="topnav-gh" href="${REPO}" aria-label="AlloyKit on GitHub" title="AlloyKit on GitHub">${GITHUB_SVG}</a>
       </nav>
+      <div class="mobile-bar-actions">
+        <a class="topnav-gh" href="${REPO}" aria-label="AlloyKit on GitHub" title="AlloyKit on GitHub">${GITHUB_SVG}</a>
+        <button type="button" class="hamburger-btn" id="mobile-nav-toggle" aria-expanded="false" aria-controls="mobile-primary-nav" aria-label="Open menu">
+          <span data-icon-open>${HAMBURGER_SVG}</span>
+          <span data-icon-close hidden>${CLOSE_SVG}</span>
+        </button>
+      </div>
     </div>
+    <nav id="mobile-primary-nav" class="mobile-nav" aria-label="Mobile navigation" hidden>
+      <div class="container mobile-nav-inner">
+        ${primaryLinks}
+      </div>
+    </nav>
   </header>
 
   <main>
@@ -499,28 +557,41 @@ function pageShell(opts: {
     <div class="container footer-inner">
       <p>made with &lt;3 by <a href="https://github.com/leostera">@leostera</a> at <a href="https://cloudflare.com">@cloudflare</a></p>
       <div class="footer-links">
-        <a href="/play">Playground</a>
-        <a href="/changelog">Changelog</a>
-        <a href="/research">Research</a>
-        <a href="/paper.pdf">Paper (PDF)</a>
-        <a href="${REPO}">GitHub</a>
-        <a href="/llms.txt">llms.txt</a>
+        ${footerLinks}
       </div>
     </div>
   </footer>
 
   <script>
-    document.querySelectorAll("[data-copy]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const text = btn.getAttribute("data-copy") || "";
-        try {
-          await navigator.clipboard.writeText(text);
-          const orig = btn.textContent;
-          btn.textContent = "copied";
-          setTimeout(() => { btn.textContent = orig; }, 1400);
-        } catch {}
+    (() => {
+      const btn = document.getElementById("mobile-nav-toggle");
+      const nav = document.getElementById("mobile-primary-nav");
+      if (btn && nav) {
+        const iconOpen = btn.querySelector("[data-icon-open]");
+        const iconClose = btn.querySelector("[data-icon-close]");
+        const setOpen = (open) => {
+          nav.hidden = !open;
+          btn.classList.toggle("is-open", open);
+          btn.setAttribute("aria-expanded", String(open));
+          btn.setAttribute("aria-label", open ? "Close menu" : "Open menu");
+          if (iconOpen) iconOpen.hidden = open;
+          if (iconClose) iconClose.hidden = !open;
+        };
+        btn.addEventListener("click", () => setOpen(nav.hidden));
+        window.addEventListener("keydown", (e) => { if (e.key === "Escape" && !nav.hidden) setOpen(false); });
+      }
+      document.querySelectorAll("[data-copy]").forEach((el) => {
+        el.addEventListener("click", async () => {
+          const text = el.getAttribute("data-copy") || "";
+          try {
+            await navigator.clipboard.writeText(text);
+            const orig = el.textContent;
+            el.textContent = "copied";
+            setTimeout(() => { el.textContent = orig; }, 1400);
+          } catch {}
+        });
       });
-    });
+    })();
   </script>
 </body>
 </html>`;

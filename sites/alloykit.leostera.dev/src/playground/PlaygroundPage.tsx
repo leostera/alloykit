@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
-import { AlloyMark } from "../AlloyMark";
 import { BrandIcon, type BrandIconId } from "../brandIcons";
 import { highlightLine } from "../CodeStage";
 import type {
@@ -137,7 +136,7 @@ function formatBytes(str: string): string {
   return `${len} B`;
 }
 
-export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps) {
+export default function PlaygroundPage({ onCopy }: PlaygroundPageProps) {
   const initialShared =
     typeof window !== "undefined" ? decodeShareHash(window.location.hash) : null;
   const requestedExampleId =
@@ -362,13 +361,7 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
 
   return (
     <div className="play-page">
-      <header className="play-bar">
-        <a className="play-home" href="/" onClick={onGoHome} aria-label="AlloyKit home">
-          <AlloyMark size={30} bindParent />
-          <span>alloykit</span>
-        </a>
-        <span className="play-crumb">/ playground</span>
-
+      <div className="play-bar" role="toolbar" aria-label="Playground controls">
         <label className="play-field">
           <span>Example</span>
           <select
@@ -430,7 +423,7 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
             {isCustomized && <span className="play-settings-dot" aria-hidden="true" />}
           </button>
         </div>
-      </header>
+      </div>
 
       {settingsOpen && (
         <>

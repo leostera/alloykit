@@ -5845,6 +5845,19 @@ pre {
   white-space: pre;
 }
 
+.site-play {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  min-height: 100vh;
+}
+
+.site-play .play-page {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+}
+
 .correctness-page-head p {
   max-width: 72ch;
   line-height: 1.65;

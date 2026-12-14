@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useState, type MouseEvent } from "react";
+import { CopyIcon } from "./ActionIcons";
 import { AlloyMark } from "./AlloyMark";
 import { BenchmarksPage } from "./BenchmarksPage";
 import {
@@ -11,6 +12,8 @@ import { copyText } from "./clipboard";
 import { CorrectnessPage } from "./CorrectnessPage";
 import { HeroBenchChart } from "./HeroBenchChart";
 import { ResearchPage } from "./ResearchPage";
+import { SiteFooter, SiteHeader } from "./SiteChrome";
+import type { SiteRoute } from "./siteNav";
 import { TransformationTimeline } from "./TransformationTimeline";
 import { UnifiedBenchmarkMatrix } from "./UnifiedBenchmarkMatrix";
 import { WorksWithStrip } from "./WorksWithStrip";
@@ -21,7 +24,7 @@ export const onboardPrompt =
 
 const PlaygroundPage = lazy(() => import("./playground/PlaygroundPage"));
 
-type Route = "home" | "benchmarks" | "correctness" | "research" | "play";
+type Route = Exclude<SiteRoute, "changelog">;
 
 const HERO_PHRASES = [
   "154× smaller",
@@ -75,34 +78,11 @@ function AgentMarks() {
   );
 }
 
-function GitHubIcon() {
-  return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
-    </svg>
-  );
-}
-
-function CopyIcon() {
-  return (
-    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <rect x="5.5" y="5.5" width="8" height="8" rx="1.6" stroke="currentColor" strokeWidth="1.5" />
-      <path
-        d="M3.5 10.5H3a1.5 1.5 0 0 1-1.5-1.5V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-      />
-    </svg>
-  );
-}
-
 export default function App() {
   const [route, setRoute] = useState<Route>(readRoute);
   const [bundler, setBundler] = useState<BundlerId>("vite");
   const [toast, setToast] = useState<string | null>(null);
   const [wordIndex, setWordIndex] = useState(0);
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const activeInstall = formatInstallCommand(bundler);
 
   useEffect(() => {
@@ -143,17 +123,7 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [toast]);
 
-  useEffect(() => {
-    if (!mobileNavOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMobileNavOpen(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [mobileNavOpen]);
-
   function navigate(next: Route, hash?: string) {
-    setMobileNavOpen(false);
     const target =
       next === "play"
         ? "/play"
@@ -204,7 +174,8 @@ export default function App() {
 
   if (route === "play") {
     return (
-      <>
+      <div className="site site-play">
+        <SiteHeader activeRoute="play" onNavigate={handleNavClick} />
         <Suspense fallback={<div className="play-loading">Loading AlloyKit Playground…</div>}>
           <PlaygroundPage
             onGoHome={(e) => handleNavClick(e, "home")}
@@ -218,128 +189,13 @@ export default function App() {
         >
           {toast ?? ""}
         </div>
-      </>
+      </div>
     );
   }
 
   return (
     <div className="site">
-      <header className="topbar">
-        <div className="container topbar-inner">
-          <a className="wordmark" href="/" onClick={(e) => handleNavClick(e, "home")}>
-            <AlloyMark size={38} bindParent />
-            <span>alloykit</span>
-          </a>
-
-          <nav className="topnav" aria-label="Primary">
-            <a href="/#how-it-works" onClick={(e) => handleNavClick(e, "home", "#how-it-works")}>
-              How it works
-            </a>
-            <a
-              href="/benchmarks"
-              aria-current={route === "benchmarks" ? "page" : undefined}
-              onClick={(e) => handleNavClick(e, "benchmarks")}
-            >
-              Benchmarks
-            </a>
-            <a
-              href="/correctness"
-              aria-current={route === "correctness" ? "page" : undefined}
-              onClick={(e) => handleNavClick(e, "correctness")}
-            >
-              Correctness
-            </a>
-            <a href="/play" onClick={(e) => handleNavClick(e, "play")}>
-              Playground
-            </a>
-            <a href="/changelog">Changelog</a>
-            <a
-              href="/research"
-              aria-current={route === "research" ? "page" : undefined}
-              onClick={(e) => handleNavClick(e, "research")}
-            >
-              Research
-            </a>
-            <a
-              className="topnav-github"
-              href="https://github.com/leostera/alloykit"
-              aria-label="AlloyKit on GitHub"
-              title="AlloyKit on GitHub"
-            >
-              <GitHubIcon />
-            </a>
-          </nav>
-
-          <div className="mobile-bar-actions">
-            <a
-              className="topnav-github"
-              href="https://github.com/leostera/alloykit"
-              aria-label="AlloyKit on GitHub"
-              title="AlloyKit on GitHub"
-            >
-              <GitHubIcon />
-            </a>
-            <button
-              type="button"
-              className={`hamburger-btn${mobileNavOpen ? " is-open" : ""}`}
-              aria-expanded={mobileNavOpen}
-              aria-controls="mobile-primary-nav"
-              aria-label={mobileNavOpen ? "Close menu" : "Open menu"}
-              onClick={() => setMobileNavOpen((open) => !open)}
-            >
-              {mobileNavOpen ? (
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true">
-                  <path d="M18 6L6 18M6 6l12 12" />
-                </svg>
-              ) : (
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true">
-                  <path d="M4 7h16M4 12h16M4 17h16" />
-                </svg>
-              )}
-            </button>
-          </div>
-        </div>
-
-        {mobileNavOpen && (
-          <nav id="mobile-primary-nav" className="mobile-nav" aria-label="Mobile navigation">
-            <div className="container mobile-nav-inner">
-              <a
-                href="/#how-it-works"
-                onClick={(e) => handleNavClick(e, "home", "#how-it-works")}
-              >
-                How it works
-              </a>
-              <a
-                href="/benchmarks"
-                aria-current={route === "benchmarks" ? "page" : undefined}
-                onClick={(e) => handleNavClick(e, "benchmarks")}
-              >
-                Benchmarks
-              </a>
-              <a
-                href="/correctness"
-                aria-current={route === "correctness" ? "page" : undefined}
-                onClick={(e) => handleNavClick(e, "correctness")}
-              >
-                Correctness
-              </a>
-              <a href="/play" onClick={(e) => handleNavClick(e, "play")}>
-                Playground
-              </a>
-              <a href="/changelog" onClick={() => setMobileNavOpen(false)}>
-                Changelog
-              </a>
-              <a
-                href="/research"
-                aria-current={route === "research" ? "page" : undefined}
-                onClick={(e) => handleNavClick(e, "research")}
-              >
-                Research
-              </a>
-            </div>
-          </nav>
-        )}
-      </header>
+      <SiteHeader activeRoute={route} onNavigate={handleNavClick} />
 
       <main id="top">
         {route === "research" ? (
@@ -490,31 +346,7 @@ export default function App() {
         )}
       </main>
 
-      <footer className="site-footer">
-        <div className="container footer-inner">
-          <p>
-            made with {"<3"} by <a href="https://github.com/leostera">@leostera</a> at{" "}
-            <a href="https://cloudflare.com">@cloudflare</a>
-          </p>
-          <div className="footer-links">
-            <a href="/benchmarks" onClick={(e) => handleNavClick(e, "benchmarks")}>
-              Benchmarks
-            </a>
-            <a href="/correctness" onClick={(e) => handleNavClick(e, "correctness")}>
-              Correctness
-            </a>
-            <a href="/play" onClick={(e) => handleNavClick(e, "play")}>
-              Playground
-            </a>
-            <a href="/changelog">Changelog</a>
-            <a href="/research" onClick={(e) => handleNavClick(e, "research")}>
-              Research
-            </a>
-            <a href="/llms.txt">llms.txt</a>
-            <a href="https://github.com/leostera/alloykit">GitHub</a>
-          </div>
-        </div>
-      </footer>
+      <SiteFooter onNavigate={handleNavClick} />
 
       <div
         className={`live-toast${toast ? " is-visible" : ""}`}

@@ -1,31 +1,18 @@
 import { RESEARCH_PAPERS } from "./research";
+import { PageHeader } from "./SiteChrome";
 
 interface ResearchPageProps {
   onCopyBibtex: (bibtex: string, title: string) => void;
   onNavigateHome: () => void;
 }
 
-export function ResearchPage({ onCopyBibtex, onNavigateHome }: ResearchPageProps) {
+export function ResearchPage({ onCopyBibtex }: ResearchPageProps) {
   return (
-    <section className="research-page" aria-labelledby="research-title">
+    <section className="page-band benchmarks-page-band research-page" aria-labelledby="research-title">
       <div className="container">
-        <div className="research-header">
-          <a
-            href="/"
-            className="research-back"
-            onClick={(e) => {
-              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-              e.preventDefault();
-              onNavigateHome();
-            }}
-          >
-            ← Back to AlloyKit
-          </a>
-          <h1 id="research-title">Research</h1>
-          <p className="research-lede">
-            Technical reports and formal work behind AlloyKit's bundle-time compilers.
-          </p>
-        </div>
+        <PageHeader id="research-title" title="Research">
+          Technical reports and formal work behind AlloyKit&apos;s bundle-time compilers.
+        </PageHeader>
 
         <div className="paper-list">
           {RESEARCH_PAPERS.map((paper) => (
