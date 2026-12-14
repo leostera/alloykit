@@ -316,6 +316,49 @@ function MemoryPlotView({ plot }: { plot: MatrixMemoryPlot }) {
   );
 }
 
+function ReproduceIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" strokeWidth="1.4" />
+      <path
+        d="M4.5 6.2 6.8 8 4.5 9.8M8.2 9.8h3.1"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function LinkIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M6.7 9.3a3 3 0 0 0 4.2 0l2-2a3 3 0 0 0-4.2-4.2L7.6 4.2M9.3 6.7a3 3 0 0 0-4.2 0l-2 2a3 3 0 0 0 4.2 4.2l1.1-1.1"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function CheckIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M3.2 8.4 6.5 11.7 13 4.8"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 interface UnifiedBenchmarkMatrixProps {
   syncUrl?: boolean;
   onOpenPlaygroundExample?: (e: MouseEvent<HTMLAnchorElement>, exampleId: string) => void;
@@ -542,17 +585,37 @@ export function UnifiedBenchmarkMatrix({
                                 handleCopyPrompt(row, rtDef.label);
                               }}
                             >
-                              {copiedPromptSlug === row.slug ? "✓ Prompt copied" : "Reproduce"}
+                              {copiedPromptSlug === row.slug ? (
+                                <>
+                                  <CheckIcon />
+                                  <span>Prompt copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <ReproduceIcon />
+                                  <span>Reproduce</span>
+                                </>
+                              )}
                             </button>
                             <button
                               type="button"
-                              className="umatrix-card-btn"
+                              className={`umatrix-card-btn${copiedLinkSlug === row.slug ? " is-copied" : ""}`}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 handleCopyLink(row, shareUrl);
                               }}
                             >
-                              {copiedLinkSlug === row.slug ? "✓ Copied" : "Copy link"}
+                              {copiedLinkSlug === row.slug ? (
+                                <>
+                                  <CheckIcon />
+                                  <span>Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <LinkIcon />
+                                  <span>Copy link</span>
+                                </>
+                              )}
                             </button>
                           </div>
                         </div>
