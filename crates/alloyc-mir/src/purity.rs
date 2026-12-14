@@ -134,6 +134,18 @@ impl<'a> Visit<'a> for ClosedFnChecker<'a> {
         self.safe = false;
     }
 
+    fn visit_private_identifier(&mut self, _: &oxc_ast::ast::PrivateIdentifier<'a>) {
+        self.safe = false;
+    }
+
+    fn visit_private_field_expression(&mut self, _: &oxc_ast::ast::PrivateFieldExpression<'a>) {
+        self.safe = false;
+    }
+
+    fn visit_private_in_expression(&mut self, _: &oxc_ast::ast::PrivateInExpression<'a>) {
+        self.safe = false;
+    }
+
     fn visit_function(
         &mut self,
         func: &oxc_ast::ast::Function<'a>,

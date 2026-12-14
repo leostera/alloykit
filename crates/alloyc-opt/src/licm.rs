@@ -761,6 +761,18 @@ fn is_strictly_param_closed_arrow(arrow: &ArrowFunctionExpression<'_>) -> bool {
         fn visit_super(&mut self, _: &oxc_ast::ast::Super) {
             self.ok = false;
         }
+        fn visit_private_identifier(&mut self, _: &oxc_ast::ast::PrivateIdentifier<'a>) {
+            self.ok = false;
+        }
+        fn visit_private_field_expression(
+            &mut self,
+            _: &oxc_ast::ast::PrivateFieldExpression<'a>,
+        ) {
+            self.ok = false;
+        }
+        fn visit_private_in_expression(&mut self, _: &oxc_ast::ast::PrivateInExpression<'a>) {
+            self.ok = false;
+        }
         fn visit_expression(&mut self, expr: &Expression<'a>) {
             if matches!(expr, Expression::NewTarget(_) | Expression::ImportMeta(_)) {
                 self.ok = false;

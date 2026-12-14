@@ -507,9 +507,31 @@ impl<'a, 'c> Visit<'a> for SingleClosureCaptureScan<'a, 'c> {
         self.uses_lexical_special = true;
     }
 
+    fn visit_with_statement(&mut self, _it: &oxc_ast::ast::WithStatement<'a>) {
+        self.uses_lexical_special = true;
+    }
+
+    // JS private fields/methods (`#name`, `self.#secret`, `#secret in self`) are lexically
+    // bound to their enclosing `class` body and cannot be hoisted to module top level!
+    fn visit_private_identifier(&mut self, _it: &oxc_ast::ast::PrivateIdentifier<'a>) {
+        self.uses_lexical_special = true;
+    }
+
+    fn visit_private_field_expression(&mut self, _it: &oxc_ast::ast::PrivateFieldExpression<'a>) {
+        self.uses_lexical_special = true;
+    }
+
+    fn visit_private_in_expression(&mut self, _it: &oxc_ast::ast::PrivateInExpression<'a>) {
+        self.uses_lexical_special = true;
+    }
+
     fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
         let name = id.name.as_str();
         if self.scope.is_shadowed(name) {
+            return;
+        }
+        if name == "eval" || (self.is_arrow && name == "arguments") {
+            self.uses_lexical_special = true;
             return;
         }
         if self.outer_block_locals.is_shadowed(name) {

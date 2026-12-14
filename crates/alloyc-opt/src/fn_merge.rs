@@ -663,6 +663,18 @@ impl<'a> Visit<'a> for CanonicalBodyVisitor<'_, 'a> {
         self.disallowed = true;
     }
 
+    fn visit_private_identifier(&mut self, _: &oxc_ast::ast::PrivateIdentifier<'a>) {
+        self.disallowed = true;
+    }
+
+    fn visit_private_field_expression(&mut self, _: &oxc_ast::ast::PrivateFieldExpression<'a>) {
+        self.disallowed = true;
+    }
+
+    fn visit_private_in_expression(&mut self, _: &oxc_ast::ast::PrivateInExpression<'a>) {
+        self.disallowed = true;
+    }
+
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if let Expression::Identifier(id) = &call.callee
             && id.name == "eval"

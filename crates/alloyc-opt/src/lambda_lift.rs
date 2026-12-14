@@ -348,6 +348,15 @@ impl<'a> Visit<'a> for ClosureCaptureScan<'a, '_> {
     fn visit_with_statement(&mut self, _: &oxc_ast::ast::WithStatement<'a>) {
         self.unsafe_capture = true;
     }
+    fn visit_private_identifier(&mut self, _: &oxc_ast::ast::PrivateIdentifier<'a>) {
+        self.unsafe_capture = true;
+    }
+    fn visit_private_field_expression(&mut self, _: &oxc_ast::ast::PrivateFieldExpression<'a>) {
+        self.unsafe_capture = true;
+    }
+    fn visit_private_in_expression(&mut self, _: &oxc_ast::ast::PrivateInExpression<'a>) {
+        self.unsafe_capture = true;
+    }
     fn visit_function(&mut self, f: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
         let mark = self.inner_scope.mark();
         if let Some(id) = &f.id {

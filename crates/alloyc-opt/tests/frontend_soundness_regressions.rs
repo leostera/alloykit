@@ -110,8 +110,81 @@ export function f(items, run) {
     let out = compile_bundle(code, &[], &opts(false)).expect("compile_bundle must succeed");
     assert!(
         out.code.contains("e === 42"),
-        "sccp must not propagate outer `e = 42` into shadowed `for (let e of ...)` or `catch (e)`:
-{}",
+        "sccp must not propagate outer `e = 42` into shadowed `for (let e of ...)` or `catch (e)`:\n{}",
         out.code
     );
+}
+
+#[test]
+fn context_split_and_lambda_lift_never_hoist_class_private_fields_or_lexical_arguments() {
+    // Exact repro for P0 SyntaxError: `Private field '#secret' must be declared in an enclosing class`
+    // plus sibling `lambda_lift` & arrow-`arguments` cases.
+    let code = r#"
+export class Box {
+  #secret;
+  constructor(v) { this.#secret = v; }
+  makeChecker(bigPayload) {
+    const self = this;
+    const summary = bigPayload.length;
+    const keepBig = () => bigPayload.slice(0, 1);
+    const check = () => #secret in self && self.#secret + summary;
+    return [check, keepBig];
+  }
+  makeCaller(bigPayload) {
+    const self = this;
+    const keepBig = () => bigPayload.length;
+    const call = (...args) => self.#call(...args);
+    return [call, keepBig];
+  }
+  mapPrivate(items) {
+    return items.map((x) => #secret in x ? x.#secret : 0);
+  }
+  makeArgReader(bigPayload) {
+    const tag = bigPayload.length;
+    const keepBig = () => bigPayload.slice(0, 1);
+    const readArgs = () => arguments.length + tag;
+    return [readArgs, keepBig];
+  }
+  #call(x) { return x + this.#secret; }
+}
+"#;
+    for minify in [false, true] {
+        let out = compile_bundle(code, &[], &opts(minify)).expect("compile_bundle must succeed");
+        let class_pos = out
+            .code
+            .find("class ")
+            .expect("compiled output must retain class declaration");
+        let prelude = &out.code[..class_pos];
+        assert!(
+            !prelude.contains("#secret") && !prelude.contains("#call"),
+            "private field/method was illegally hoisted outside enclosing class (minify={minify}):\n{}",
+            out.code
+        );
+        let alloc = oxc_allocator::Allocator::default();
+        let parsed =
+            oxc_parser::Parser::new(&alloc, &out.code, oxc_span::SourceType::mjs()).parse();
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "compiled class output had parse errors (minify={minify}): {:?}\n{}",
+            parsed.diagnostics,
+            out.code
+        );
+        let check = std::process::Command::new("node")
+            .arg("--input-type=module")
+            .arg("-e")
+            .arg(format!(
+                "{}\nconst b = new Box(10);\nconst [chk] = b.makeChecker('abc');\nconst [clr] = b.makeCaller('abc');\nconst [arg] = b.makeArgReader('abc', 99);\nif (chk() !== 13) throw new Error('chk=' + chk());\nif (clr(5) !== 15) throw new Error('clr=' + clr(5));\nif (b.mapPrivate([b, {{}}]).join(',') !== '10,0') throw new Error('mapPrivate');\nif (arg() !== 5) throw new Error('arg=' + arg());\nconsole.log('PRIVATE_HOIST_OK');\n",
+                out.code.replace("export class ", "class ")
+            ))
+            .output()
+            .expect("node must run");
+        assert!(
+            check.status.success(),
+            "V8/Node rejected or failed compiled class (minify={minify}):\nstdout: {}\nstderr: {}\ncode:\n{}",
+            String::from_utf8_lossy(&check.stdout),
+            String::from_utf8_lossy(&check.stderr),
+            out.code
+        );
+        assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "PRIVATE_HOIST_OK");
+    }
 }
