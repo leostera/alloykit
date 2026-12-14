@@ -31,7 +31,7 @@ jobs:
           bun run build
           bun run check
       - name: Run AlloyKit oracle suite & all 5 post-bundle plugins
-        run: bun test --timeout 30000 test/oracle.test.ts test/equivalence.test.ts test/fuzz.test.ts test/hono-oracle.test.ts test/ts-oracle.test.ts test/trpc-oracle.test.ts test/xstate-oracle.test.ts test/drizzle-oracle.test.ts test/plugins-postbundle.test.ts test/alloyc-oracle.test.ts test/audit10-soundness.test.ts test/audit11-soundness.test.ts test/audit12-soundness.test.ts test/audit13-soundness.test.ts
+        run: bun test --timeout 30000 test/oracle.test.ts test/equivalence.test.ts test/fuzz.test.ts test/hono-oracle.test.ts test/ts-oracle.test.ts test/trpc-oracle.test.ts test/xstate-oracle.test.ts test/drizzle-oracle.test.ts test/plugins-postbundle.test.ts test/bundler-source-maps.test.ts test/esbuild-source-maps.test.ts test/alloyc-oracle.test.ts test/audit10-soundness.test.ts test/audit11-soundness.test.ts test/audit12-soundness.test.ts test/audit13-soundness.test.ts
       - name: Run release pipeline contract tests
         run: bun run test:release
       - name: Dry-run package publish tarballs
