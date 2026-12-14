@@ -152,6 +152,20 @@ const REAL_APP_META: Record<
     correctness: "HTML",
     summary: "Official Hono JSX server-rendered blog example, unmodified from upstream.",
   },
+  honoBasic: {
+    slug: "hono-basic",
+    icon: "hono",
+    correctness: "HTTP",
+    summary:
+      "Official Hono kitchen-sink Worker example with nested sub-routers, built-in middleware, and error handlers.",
+  },
+  honoBlogApi: {
+    slug: "hono-blog-api",
+    icon: "hono",
+    correctness: "HTTP",
+    summary:
+      "Official Hono Blog REST API with mounted sub-apps, CORS, BasicAuth, and prettyJSON middleware.",
+  },
 };
 
 const BROWSER_APP_META: Record<
@@ -438,6 +452,7 @@ export function buildMatrix(): BenchmarkMatrix {
       };
     };
 
+    const jsc = stack.jsc;
     const runtimes: MatrixSut["runtimes"] = {
       ...(wd
         ? {
@@ -489,6 +504,42 @@ export function buildMatrix(): BenchmarkMatrix {
         : {}),
       node: makeNodeBun("node"),
       bun: makeNodeBun("bun"),
+      ...(jsc
+        ? {
+            jsc: {
+              bundle: gzCell,
+              speed: ratioCell(
+                opsParts(jsc.nsPerOp.native, jsc.nsPerOp.compiled),
+                jsc.nsPerOp.speedup,
+              ),
+              memory: isPlainTs
+                ? undefined
+                : pctCell(
+                    kbParts(jsc.coldRssDeltaKb.native, jsc.coldRssDeltaKb.compiled),
+                    jsc.coldRssDeltaKb.native,
+                    jsc.coldRssDeltaKb.compiled,
+                  ),
+              boot: isPlainTs
+                ? undefined
+                : ratioCell(
+                    msParts(jsc.coldStartupDeltaMs.native, jsc.coldStartupDeltaMs.compiled),
+                    jsc.coldStartupDeltaMs.speedup,
+                  ),
+              telemetry: {
+                volume: `${fmtInt(jsc.telemetry.totalOps)} ops`,
+                errorRate: "0.00% (0 errors · parity verified)",
+                minifiedBundle: minStr,
+                extraLabel: "Peak RSS",
+                extraValue: `${fmtNum(jsc.telemetry.peakRssKb.native / 1024)} → ${fmtNum(jsc.telemetry.peakRssKb.compiled / 1024)} MB`,
+                percentiles: {
+                  native: jsc.telemetry.percentilesNs.native,
+                  compiled: jsc.telemetry.percentilesNs.compiled,
+                  caption: `Per-operation latency (${fmtInt(jsc.telemetry.totalOps)} ops in Apple WebKit JSC)`,
+                },
+              },
+            },
+          }
+        : {}),
     };
 
     suts.push({
@@ -536,6 +587,14 @@ export function buildMatrix(): BenchmarkMatrix {
         icon: "bun",
         speedCol: "Speed",
         memCol: "Memory (Heap)",
+        bootCol: "Cold Boot",
+      },
+      {
+        id: "jsc",
+        label: "Apple JSC",
+        icon: "webkit",
+        speedCol: "Speed",
+        memCol: "Memory (RSS)",
         bootCol: "Cold Boot",
       },
       {

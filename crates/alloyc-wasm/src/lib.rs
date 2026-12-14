@@ -81,7 +81,21 @@ pub struct WasmCompileResponse {
     pub error: Option<String>,
 }
 
-fn strip_ts_to_js(source: &str, file_path: &str) -> Result<(String, Option<String>), String> {
+#[derive(Debug)]
+enum StripTsError {
+    Parse(String),
+    Transform(String),
+}
+
+impl std::fmt::Display for StripTsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parse(msg) | Self::Transform(msg) => f.write_str(msg),
+        }
+    }
+}
+
+fn strip_ts_to_js(source: &str, file_path: &str) -> Result<(String, Option<String>), StripTsError> {
     let lower = file_path.to_ascii_lowercase();
     let is_ts = lower.ends_with(".ts") || lower.ends_with(".tsx") || lower.ends_with(".mts");
     if !is_ts {
@@ -92,7 +106,7 @@ fn strip_ts_to_js(source: &str, file_path: &str) -> Result<(String, Option<Strin
     let ret = Parser::new(&allocator, source, source_type).parse();
     if !ret.diagnostics.is_empty() {
         let msgs: Vec<String> = ret.diagnostics.iter().map(|e| e.to_string()).collect();
-        return Err(msgs.join("\n"));
+        return Err(StripTsError::Parse(msgs.join("\n")));
     }
     let mut program = ret.program;
     let scoping = SemanticBuilder::new().build(&program).semantic.into_scoping();
@@ -102,7 +116,7 @@ fn strip_ts_to_js(source: &str, file_path: &str) -> Result<(String, Option<Strin
         .build_with_scoping(scoping, &mut program);
     if !tr.diagnostics.is_empty() {
         let msgs: Vec<String> = tr.diagnostics.iter().map(|e| e.to_string()).collect();
-        return Err(msgs.join("\n"));
+        return Err(StripTsError::Transform(msgs.join("\n")));
     }
     let cg = Codegen::new()
         .with_options(CodegenOptions {
@@ -192,7 +206,7 @@ pub fn compile_request(req: WasmCompileRequest) -> WasmCompileResponse {
                 source_map: None,
                 stats: None,
                 diagnostics: Vec::new(),
-                error: Some(err),
+                error: Some(err.to_string()),
             };
         }
     };

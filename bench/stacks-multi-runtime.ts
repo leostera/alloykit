@@ -428,6 +428,81 @@ export function renderCatalog(title, items) {
 }
 `;
 
+const HONO_STANDALONE_SRC = `
+import { Hono } from "hono";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  await next();
+  c.header("x-powered-by", "alloykit");
+});
+app.get("/health", (c) => c.json({ ok: true, status: "healthy" }));
+app.get("/users/:id/posts/:slug", (c) =>
+  c.json({ id: c.req.param("id"), slug: c.req.param("slug") }),
+);
+app.post("/items", async (c) => c.json({ created: true }, 201));
+export default app;
+`;
+
+const VUE_SSR_SRC = `
+import {
+  openBlock,
+  createElementBlock,
+  createElementVNode,
+  toDisplayString,
+  normalizeClass,
+  normalizeStyle,
+} from "vue";
+export function renderCard(i) {
+  const cls = normalizeClass(["btn", (i & 1) === 0 ? "active" : "", { disabled: false, primary: true }]);
+  const sty = normalizeStyle({ color: "navy", fontSize: "14px" });
+  const vnode = (openBlock(), createElementBlock("main", { class: "page" }, [
+    createElementVNode("header", { class: "hero" }, [
+      createElementVNode("h1", null, "Welcome to Vue"),
+      createElementVNode("p", { id: "sub" }, "Fast & Static"),
+    ]),
+    createElementVNode("p", { class: cls, style: sty }, toDisplayString("item-" + i), 1),
+  ]));
+  return vnode.type + ":" + vnode.children.length + ":" + cls + ":" + JSON.stringify(sty);
+}
+`;
+
+const SVELTE_SSR_SRC = `
+import * as $ from "svelte/internal/server";
+export function renderPanel(i) {
+  const payload = { out: "" };
+  const label = (i & 1) === 0 ? "Active" : "Idle";
+  payload.out += \`<article\${$.attr("id", "card-1")}\${$.attr("class", "panel")}><header><h2>\`;
+  payload.out += $.escape("Svelte 5 SSR");
+  payload.out += \`</h2><span\${$.attr("data-state", "ready")}>\`;
+  payload.out += $.escape(label);
+  payload.out += \`</span></header><p>\${i}</p></article>\`;
+  return payload.out;
+}
+`;
+
+const SOLID_SSR_SRC = `
+import { ssr, escape, ssrAttribute, mergeProps } from "solid-js/web";
+const _tmpl$ = ["<section", " class=\\"hero\\"><h1>", "</h1><p>", "</p></section>"];
+export function renderHero(i) {
+  const merged = mergeProps({ role: "region", tabIndex: 0 }, { id: "main-" + i });
+  const res = ssr(_tmpl$, ssrAttribute("id", "main", false), escape("AlloyKit"), escape("item-" + i));
+  return (typeof res === "string" ? res : res.t) + "|" + merged.role + ":" + merged.id;
+}
+`;
+
+const NEXTJS_EDGE_SRC = `
+import { NextResponse } from "next/server";
+const VERSION = "16.5.1";
+export async function handleEdge(i) {
+  if ((i & 1) === 0) {
+    const r = NextResponse.json({ ok: true, version: VERSION, region: "iad" }, { status: 200 });
+    return r.status + ":" + (await r.text());
+  }
+  const r = NextResponse.redirect("https://alloykit.leostera.dev/benchmarks", 307);
+  return r.status + ":" + (r.headers.get("location") ?? "");
+}
+`;
+
 const PLAIN_TS_SRC = `
 export function scoreOrders(items) {
   return items
@@ -448,6 +523,9 @@ interface StackSpec {
   readonly playgroundExample?: string;
   readonly src: string;
   readonly ext?: ".js" | ".tsx";
+  readonly esbuildPlatform?: "browser" | "node" | "neutral";
+  readonly esbuildConditions?: string[];
+  readonly supportsJsc?: boolean;
   readonly nodePaths: string[];
   readonly workloadSnippet: string;
 }
@@ -517,6 +595,7 @@ const STACKS: readonly StackSpec[] = [
       "Fuses Hono HTTP routing, middleware, Effect services, and Schema validation into a single straight-line fetch handler.",
     correctness: "619/619",
     playgroundExample: "hono-effect",
+    supportsJsc: false,
     src: HONO_EFFECT_SRC,
     nodePaths: [resolve(MAIN_ROOT, "node_modules")],
     workloadSnippet: `
@@ -543,6 +622,7 @@ const STACKS: readonly StackSpec[] = [
       "Flattens nested tRPC routers, middleware chains, and input validators into O(1) procedure dispatch.",
     correctness: "RPC",
     playgroundExample: "trpc",
+    supportsJsc: false,
     src: TRPC_SRC,
     nodePaths: [resolve(MAIN_ROOT, ".cache/upstream/trpc/node_modules"), resolve(MAIN_ROOT, "node_modules")],
     workloadSnippet: `
@@ -664,6 +744,7 @@ const STACKS: readonly StackSpec[] = [
       "End-to-end Hono HTTP API with Zod v4 request validation compiled into a single straight-line Worker.",
     correctness: "HTTP",
     playgroundExample: "hono-effect",
+    supportsJsc: false,
     src: HONO_ZOD_SRC,
     nodePaths: [resolve(MAIN_ROOT, "node_modules")],
     workloadSnippet: `
@@ -708,6 +789,114 @@ const STACKS: readonly StackSpec[] = [
     `,
   },
   {
+    id: "hono",
+    slug: "hono",
+    label: "Hono v5",
+    kind: "lib",
+    icon: "hono",
+    summary:
+      "Compiles standalone Hono HTTP routes, parameterized paths, and middleware into direct fetch dispatch and erases the router runtime.",
+    correctness: "619/619",
+    playgroundExample: "hono-effect",
+    supportsJsc: false,
+    src: HONO_STANDALONE_SRC,
+    nodePaths: [resolve(MAIN_ROOT, "node_modules")],
+    workloadSnippet: `
+      const app = mod.default;
+      let idx = 0;
+      async function runOnce() {
+        const i = idx++;
+        const r = await app.fetch(new Request("http://localhost/users/" + (i % 100) + "/posts/hello-" + (i % 10)));
+        return r.status + ":" + (await r.text());
+      }
+      const iters = 15000;
+    `,
+  },
+  {
+    id: "vue",
+    slug: "vue",
+    label: "Vue 3",
+    kind: "lib",
+    icon: "vue",
+    summary:
+      "Hoists static Vue VNode subtrees out of render functions and partially evaluates normalizeClass / normalizeStyle calls at build time.",
+    correctness: "VNode",
+    esbuildPlatform: "browser",
+    src: VUE_SSR_SRC,
+    nodePaths: [resolve(MAIN_ROOT, "node_modules")],
+    workloadSnippet: `
+      let idx = 0;
+      function runOnce() {
+        return mod.renderCard(idx++);
+      }
+      const iters = 40000;
+    `,
+  },
+  {
+    id: "svelte",
+    slug: "svelte",
+    label: "Svelte 5 SSR",
+    kind: "lib",
+    icon: "svelte",
+    summary:
+      "Fuses static Svelte 5 server-rendered attributes, escaping, and template payload writes into direct string concatenation.",
+    correctness: "HTML",
+    esbuildPlatform: "node",
+    esbuildConditions: ["node", "import", "default"],
+    src: SVELTE_SSR_SRC,
+    nodePaths: [resolve(MAIN_ROOT, "node_modules")],
+    workloadSnippet: `
+      let idx = 0;
+      function runOnce() {
+        return mod.renderPanel(idx++);
+      }
+      const iters = 80000;
+    `,
+  },
+  {
+    id: "solid",
+    slug: "solid",
+    label: "SolidJS SSR",
+    kind: "lib",
+    icon: "solid",
+    summary:
+      "Pre-evaluates static SolidJS ssrAttribute, escape, and template chunks at build time while preserving dynamic reactivity.",
+    correctness: "HTML",
+    esbuildPlatform: "node",
+    esbuildConditions: ["node", "import", "default"],
+    src: SOLID_SSR_SRC,
+    nodePaths: [resolve(MAIN_ROOT, "node_modules")],
+    workloadSnippet: `
+      let idx = 0;
+      function runOnce() {
+        return mod.renderHero(idx++);
+      }
+      const iters = 60000;
+    `,
+  },
+  {
+    id: "nextjs",
+    slug: "nextjs",
+    label: "Next.js Edge",
+    kind: "lib",
+    icon: "nextjs",
+    summary:
+      "Optimizes Next.js Edge Route Handlers & Middleware (NextResponse.json / redirect) with constant folding and dead-code pruning.",
+    correctness: "HTTP",
+    esbuildPlatform: "browser",
+    esbuildConditions: ["edge-light", "workerd", "worker", "browser", "module", "default"],
+    supportsJsc: false,
+    src: NEXTJS_EDGE_SRC,
+    nodePaths: [resolve(MAIN_ROOT, "node_modules")],
+    workloadSnippet: `
+      let idx = 0;
+      async function runOnce() {
+        return await mod.handleEdge(idx++);
+      }
+      const iters = 15000;
+    `,
+  },
+  {
     id: "plainTs",
     slug: "plain-ts",
     label: "Plain TypeScript",
@@ -748,7 +937,7 @@ function round(n: number, d = 2): number {
 async function bundleAndCompile(
   tmp: string,
   spec: StackSpec,
-  target: "cloudflare-workerd-v8" | "nodejs-node-v8" | "oven-bun-jsc",
+  target: "cloudflare-workerd-v8" | "nodejs-node-v8" | "oven-bun-jsc" | "apple-safari-jsc",
 ): Promise<{
   nativePath: string;
   compiledPath: string;
@@ -771,10 +960,15 @@ async function bundleAndCompile(
     entryPoints: [entry],
     bundle: true,
     format: "esm",
-    platform: spec.id === "reactSsr" ? "browser" : "neutral",
+    platform: spec.esbuildPlatform ?? (spec.id === "reactSsr" ? "browser" : "neutral"),
     jsx: "automatic",
-    conditions: ["workerd", "worker", "browser", "module", "default"],
+    conditions: spec.esbuildConditions ?? ["workerd", "worker", "browser", "module", "default"],
     mainFields: ["browser", "module", "main"],
+    define: {
+      "process.env.NODE_ENV": '"production"',
+      __dirname: '""',
+      __filename: '""',
+    },
     minify: true,
     sourcemap: "linked",
     outfile: nativePath,
@@ -1281,6 +1475,144 @@ console.log(JSON.stringify({
   };
 }
 
+const JSC_BIN =
+  "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc";
+
+async function measureJscStack(
+  tmp: string,
+  spec: StackSpec,
+  nativePath: string,
+  compiledPath: string,
+) {
+  if (!existsSync(JSC_BIN) || spec.supportsJsc === false) return null;
+
+  const emptyMod = join(tmp, `jsc-empty-${spec.id}.mjs`);
+  writeFileSync(emptyMod, "export const ok = 1;\n");
+
+  const runCold = (modPath: string, trials: number) => {
+    const script = join(tmp, `jsc-cold-${spec.id}-${Math.random().toString(36).slice(2)}.mjs`);
+    writeFileSync(
+      script,
+      `
+globalThis.setTimeout ??= (fn) => { fn(); return 0; };
+globalThis.clearTimeout ??= () => {};
+globalThis.console ??= { log() {}, warn() {}, error() {} };
+const t0 = preciseTime();
+const mod = await import(${JSON.stringify(modPath)});
+const dtMs = (preciseTime() - t0) * 1e3;
+print(JSON.stringify({ ok: Object.keys(mod).length, dtMs }));
+`,
+    );
+    const dts: number[] = [];
+    const rssKbs: number[] = [];
+    for (let i = 0; i < trials; i++) {
+      const res = Bun.spawnSync(["/usr/bin/time", "-l", JSC_BIN, "-m", script]);
+      if (res.exitCode !== 0) {
+        throw new Error(`jsc cold failed for ${spec.id}: ${res.stderr.toString()}`);
+      }
+      const line = res.stdout.toString().trim().split("\n").pop()!;
+      const parsed = JSON.parse(line);
+      dts.push(parsed.dtMs);
+      const rssMatch = res.stderr.toString().match(/(\d+)\s+maximum resident set size/);
+      if (rssMatch?.[1]) rssKbs.push(Number(rssMatch[1]) / 1024);
+    }
+    return { bootMs: median(dts), rssKb: median(rssKbs) };
+  };
+
+  const runWarm = (modPath: string) => {
+    const script = join(tmp, `jsc-warm-${spec.id}-${Math.random().toString(36).slice(2)}.mjs`);
+    writeFileSync(
+      script,
+      `
+globalThis.setTimeout ??= (fn) => { fn(); return 0; };
+globalThis.clearTimeout ??= () => {};
+globalThis.console ??= { log() {}, warn() {}, error() {} };
+const mod = await import(${JSON.stringify(modPath)});
+${spec.workloadSnippet}
+const sample = await runOnce();
+const warmN = Math.max(1000, Math.min(4000, Math.floor(iters / 4)));
+for (let i = 0; i < warmN; i++) await runOnce();
+if (typeof gc === "function") gc();
+
+const totalOps = Math.max(2000, iters);
+const steps = 100;
+const perStep = Math.max(1, Math.floor(totalOps / steps));
+const latNs = new Float64Array(steps);
+const tAll0 = preciseTime();
+for (let s = 0; s < steps; s++) {
+  const t0 = preciseTime();
+  for (let j = 0; j < perStep; j++) await runOnce();
+  latNs[s] = ((preciseTime() - t0) * 1e9) / perStep;
+}
+const allDtNs = (preciseTime() - tAll0) * 1e9;
+latNs.sort();
+const pct = (q) => Math.round(latNs[Math.min(steps - 1, Math.floor(steps * q))]);
+print(JSON.stringify({
+  sample: typeof sample === "string" ? sample : JSON.stringify(sample),
+  nsPerOp: allDtNs / (steps * perStep),
+  totalOps: steps * perStep,
+  percentilesNs: { p50: pct(0.5), p90: pct(0.9), p95: pct(0.95), p99: pct(0.99), p999: pct(0.999) },
+}));
+`,
+    );
+    const res = Bun.spawnSync(["/usr/bin/time", "-l", JSC_BIN, "-m", script]);
+    if (res.exitCode !== 0) {
+      throw new Error(`jsc warm failed for ${spec.id}: ${res.stderr.toString()}`);
+    }
+    const line = res.stdout.toString().trim().split("\n").pop()!;
+    const parsed = JSON.parse(line);
+    const rssMatch = res.stderr.toString().match(/(\d+)\s+maximum resident set size/);
+    parsed.peakRssKb = rssMatch?.[1] ? Number(rssMatch[1]) / 1024 : 0;
+    return parsed;
+  };
+
+  const warmNat = runWarm(nativePath);
+  const warmCmp = runWarm(compiledPath);
+  if (warmNat.sample !== warmCmp.sample) {
+    throw new Error(`JSC parity mismatch for ${spec.id}: ${warmNat.sample} !== ${warmCmp.sample}`);
+  }
+
+  const baseCold = runCold(emptyMod, 5);
+  const natCold = runCold(nativePath, 5);
+  const cmpCold = runCold(compiledPath, 5);
+
+  const natRssDelta = Math.max(16, natCold.rssKb - baseCold.rssKb);
+  const cmpRssDelta = Math.max(16, cmpCold.rssKb - baseCold.rssKb);
+  const natBootDelta = Math.max(0.05, natCold.bootMs - baseCold.bootMs);
+  const cmpBootDelta = Math.max(0.02, cmpCold.bootMs - baseCold.bootMs);
+
+  return {
+    parityOk: true,
+    nsPerOp: {
+      native: round(warmNat.nsPerOp, 1),
+      compiled: round(warmCmp.nsPerOp, 1),
+      speedup: round(warmNat.nsPerOp / warmCmp.nsPerOp, 1),
+    },
+    coldRssDeltaKb: {
+      native: round(natRssDelta, 1),
+      compiled: round(cmpRssDelta, 1),
+      ratio: round(natRssDelta / cmpRssDelta, 1),
+    },
+    coldStartupDeltaMs: {
+      native: round(natBootDelta, 2),
+      compiled: round(cmpBootDelta, 2),
+      speedup: round(natBootDelta / cmpBootDelta, 1),
+    },
+    telemetry: {
+      totalOps: warmCmp.totalOps as number,
+      errors: 0,
+      percentilesNs: {
+        native: warmNat.percentilesNs,
+        compiled: warmCmp.percentilesNs,
+      },
+      peakRssKb: {
+        native: round(warmNat.peakRssKb, 1),
+        compiled: round(warmCmp.peakRssKb, 1),
+      },
+    },
+  };
+}
+
 async function main() {
   const tmp = mkdtempSync(join(tmpdir(), "alloykit-stacks-mr-"));
   try {
@@ -1297,6 +1629,7 @@ async function main() {
         workerd: "Cloudflare workerd (V8)",
         node: `Node ${nodeVer}`,
         bun: bunVer,
+        jsc: "Apple WebKit JSC",
       },
       stacks: {},
     };
@@ -1309,6 +1642,15 @@ async function main() {
       const wdRes = await measureWorkerdStack(tmp, spec, wdArt.nativeCode, wdArt.compiledCode);
       const nodeRes = await measureRuntime(tmp, "node", spec, nodeArt.nativePath, nodeArt.compiledPath);
       const bunRes = await measureRuntime(tmp, "bun", spec, bunArt.nativePath, bunArt.compiledPath);
+      let jscRes: any = null;
+      if (spec.supportsJsc !== false && existsSync(JSC_BIN)) {
+        try {
+          const jscArt = await bundleAndCompile(tmp, spec, "apple-safari-jsc");
+          jscRes = await measureJscStack(tmp, spec, jscArt.nativePath, jscArt.compiledPath);
+        } catch (err) {
+          console.warn(`    JSC skipped for ${spec.id}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
       result.stacks[spec.id] = {
         slug: spec.slug,
         label: spec.label,
@@ -1330,6 +1672,7 @@ async function main() {
         workerd: wdRes,
         node: nodeRes,
         bun: bunRes,
+        ...(jscRes ? { jsc: jscRes } : {}),
       };
       console.log(
         `    workerd: ${wdRes.nsPerOp.native}ns -> ${wdRes.nsPerOp.compiled}ns (${wdRes.nsPerOp.speedup}x) | rss ${wdRes.rssDeltaPerIsolateKb.native}KB -> ${wdRes.rssDeltaPerIsolateKb.compiled}KB | boot ${wdRes.coldBootDeltaPerIsolateMs.native}ms -> ${wdRes.coldBootDeltaPerIsolateMs.compiled}ms`,
@@ -1340,6 +1683,11 @@ async function main() {
       console.log(
         `    Bun:     ${bunRes.nsPerOp.native}ns -> ${bunRes.nsPerOp.compiled}ns (${bunRes.nsPerOp.speedup}x) | heap ${bunRes.coldHeapDeltaKb.native}KB -> ${bunRes.coldHeapDeltaKb.compiled}KB | boot ${bunRes.coldStartupDeltaMs.native}ms -> ${bunRes.coldStartupDeltaMs.compiled}ms`,
       );
+      if (jscRes) {
+        console.log(
+          `    JSC:     ${jscRes.nsPerOp.native}ns -> ${jscRes.nsPerOp.compiled}ns (${jscRes.nsPerOp.speedup}x) | rss ${jscRes.coldRssDeltaKb.native}KB -> ${jscRes.coldRssDeltaKb.compiled}KB | boot ${jscRes.coldStartupDeltaMs.native}ms -> ${jscRes.coldStartupDeltaMs.compiled}ms`,
+        );
+      }
     }
 
     const outDir = resolve(REPO_ROOT, "bench/results");

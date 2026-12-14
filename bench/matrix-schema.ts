@@ -1,4 +1,4 @@
-export type MatrixRuntimeId = "workerd" | "node" | "bun" | "browser";
+export type MatrixRuntimeId = "workerd" | "node" | "bun" | "jsc" | "browser";
 export type MatrixSutKind = "app" | "lib" | "ts";
 
 export interface MatrixRuntimeDef {

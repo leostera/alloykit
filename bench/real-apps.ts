@@ -110,6 +110,34 @@ const APPS: readonly RealAppSpec[] = [
     itersNodeBun: 15000,
     itersWorkerd: 30000,
   },
+  {
+    id: "honoBasic",
+    name: "Hono Kitchen-Sink Worker",
+    repo: "honojs/examples",
+    repoUrl: "https://github.com/honojs/examples",
+    subdir: "basic",
+    commit: "3b0b62875a",
+    stack: "Hono + Sub-routers + Middleware",
+    entryRel: "src/index.ts",
+    endpointPath: "/book/42",
+    endpointLabel: "GET /book/42 (nested sub-router + middleware)",
+    itersNodeBun: 15000,
+    itersWorkerd: 25000,
+  },
+  {
+    id: "honoBlogApi",
+    name: "Hono Blog REST API",
+    repo: "honojs/examples",
+    repoUrl: "https://github.com/honojs/examples",
+    subdir: "blog",
+    commit: "3b0b62875a",
+    stack: "Hono + CORS + BasicAuth + Sub-app",
+    entryRel: "src/index.ts",
+    endpointPath: "/api",
+    endpointLabel: "GET /api (mounted sub-app + prettyJSON)",
+    itersNodeBun: 15000,
+    itersWorkerd: 25000,
+  },
 ];
 
 function runSync(cmd: string[], cwd?: string): string {
@@ -412,17 +440,31 @@ console.log(JSON.stringify({
   };
 }
 
-function getFreePort(): Promise<number> {
-  return new Promise((res, rej) => {
-    const srv = net.createServer();
-    srv.listen(0, "127.0.0.1", () => {
+async function getFreePorts(n: number): Promise<number[]> {
+  const servers: net.Server[] = [];
+  const ports: number[] = [];
+  try {
+    for (let i = 0; i < n; i++) {
+      const srv = net.createServer();
+      await new Promise<void>((res, rej) => {
+        srv.once("error", rej);
+        srv.listen(0, "127.0.0.1", () => res());
+      });
       const addr = srv.address();
-      if (typeof addr === "object" && addr) {
-        const p = addr.port;
-        srv.close(() => res(p));
-      } else rej(new Error("no port"));
-    });
-  });
+      if (typeof addr !== "object" || !addr) throw new Error("no port");
+      servers.push(srv);
+      ports.push(addr.port);
+    }
+  } finally {
+    await Promise.all(
+      servers.map((s) => new Promise<void>((res) => s.close(() => res()))),
+    );
+  }
+  return ports;
+}
+
+async function getFreePort(): Promise<number> {
+  return (await getFreePorts(1))[0]!;
 }
 
 function getRssKb(pid: number): number {
@@ -615,7 +657,7 @@ const w :Workerd.Worker = (
   // Measure N-isolate RSS & sequential cold boot delta above empty baseline
   async function measureIsolateFootprint(modFile: string | null) {
     const N = 16;
-    const p = await getFreePort();
+    const ports = await getFreePorts(N);
     const services: string[] = [];
     const workers: string[] = [];
     const routes: string[] = [];
@@ -627,7 +669,7 @@ const w :Workerd.Worker = (
       workers.push(
         `const w${i} :Workerd.Worker = (modules = [${mods}], compatibilityDate = "2026-01-01", compatibilityFlags = ["nodejs_compat"]);`,
       );
-      routes.push(`(name = "r${i}", address = "127.0.0.1:${p + i}", http = (), service = "s${i}")`);
+      routes.push(`(name = "r${i}", address = "127.0.0.1:${ports[i]}", http = (), service = "s${i}")`);
     }
     const cPath = join(wdDir, `iso-${modFile ?? "empty"}.capnp`);
     writeFileSync(
@@ -647,12 +689,12 @@ ${workers.join("\n")}
     try {
       const path = modFile ? spec.endpointPath : "/";
       // Wait for workerd listener using isolate 0, then time sequential cold boots on isolates 1..N-1
-      await waitForHttp(`http://127.0.0.1:${p}${path}`).catch(() => {});
+      await waitForHttp(`http://127.0.0.1:${ports[0]}${path}`);
       const bootSamples: number[] = [];
       const rssSeriesKb: number[] = [getRssKb(child.pid!)];
       for (let i = 1; i < N; i++) {
         const t0 = performance.now();
-        await fetch(`http://127.0.0.1:${p + i}${path}`).then((r) => r.text());
+        await fetch(`http://127.0.0.1:${ports[i]}${path}`).then((r) => r.text());
         bootSamples.push(performance.now() - t0);
         rssSeriesKb.push(getRssKb(child.pid!));
       }
