@@ -1,9 +1,9 @@
 {
-  "generatedAt": "2026-12-14T11:51:35.174Z",
+  "generatedAt": "2026-12-14T12:32:44.410Z",
   "compiler": "alloyc 0.1.0",
   "totals": {
     "suites": 11,
-    "passingChecks": 25841,
+    "passingChecks": 25970,
     "regressions": 0
   },
   "categories": [
@@ -631,10 +631,10 @@
       "kind": "proof",
       "icon": "typescript",
       "status": "pass",
-      "passed": 223,
-      "total": 223,
+      "passed": 343,
+      "total": 343,
       "unit": "theorems",
-      "scope": "13 modules · 0 sorry",
+      "scope": "18 modules · 0 sorry",
       "parity": "0 sorry",
       "summary": "Machine-checked observational equivalence proofs for AlloyKit's core lowering passes: Effect erasure, Hono routing, Schema elision, Scoped LIFO finalizers, TS fusion, and memory passes.",
       "sourceLabel": "formal/AlloyKit/",
@@ -643,11 +643,11 @@
       "facts": [
         {
           "label": "Proved theorems",
-          "value": "223 / 223"
+          "value": "343 / 343"
         },
         {
           "label": "Proof modules",
-          "value": "13 files"
+          "value": "18 files"
         },
         {
           "label": "Unproved admits",
@@ -674,10 +674,38 @@
           "note": "0 sorry"
         },
         {
+          "name": "MemoryAndCompilerPasses.lean",
+          "target": "formal/AlloyKit",
+          "passed": 32,
+          "total": 32,
+          "note": "0 sorry"
+        },
+        {
+          "name": "ProductionSoundness.lean",
+          "target": "formal/AlloyKit",
+          "passed": 32,
+          "total": 32,
+          "note": "0 sorry"
+        },
+        {
+          "name": "RemainingOptAndMir.lean",
+          "target": "formal/AlloyKit",
+          "passed": 29,
+          "total": 29,
+          "note": "0 sorry"
+        },
+        {
           "name": "MemoryAndAdapters.lean",
           "target": "formal/AlloyKit",
           "passed": 27,
           "total": 27,
+          "note": "0 sorry"
+        },
+        {
+          "name": "FrontendAdapters.lean",
+          "target": "formal/AlloyKit",
+          "passed": 17,
+          "total": 17,
           "note": "0 sorry"
         },
         {
@@ -700,34 +728,6 @@
           "passed": 11,
           "total": 11,
           "note": "0 sorry"
-        },
-        {
-          "name": "DrizzleSql.lean",
-          "target": "formal/AlloyKit",
-          "passed": 8,
-          "total": 8,
-          "note": "0 sorry"
-        },
-        {
-          "name": "EffectLowering.lean",
-          "target": "formal/AlloyKit",
-          "passed": 7,
-          "total": 7,
-          "note": "0 sorry"
-        },
-        {
-          "name": "HonoRouting.lean",
-          "target": "formal/AlloyKit",
-          "passed": 6,
-          "total": 6,
-          "note": "0 sorry"
-        },
-        {
-          "name": "TrpcRouting.lean",
-          "target": "formal/AlloyKit",
-          "passed": 6,
-          "total": 6,
-          "note": "0 sorry"
         }
       ]
     },
@@ -738,10 +738,10 @@
       "kind": "proof",
       "icon": "typescript",
       "status": "pass",
-      "passed": 313,
-      "total": 313,
+      "passed": 322,
+      "total": 322,
       "unit": "models",
-      "scope": "73 specs",
+      "scope": "74 specs",
       "parity": "0 counterexamples",
       "summary": "Exhaustive bounded model checking of observational equivalence between uncompiled source semantics and lowered output semantics across 73 transformation specifications.",
       "sourceLabel": "specs/",
@@ -750,11 +750,11 @@
       "facts": [
         {
           "label": "Verified models",
-          "value": "313 / 313"
+          "value": "322 / 322"
         },
         {
           "label": "Spec files",
-          "value": "73 specs"
+          "value": "74 specs"
         },
         {
           "label": "Counterexamples",
@@ -809,6 +809,13 @@
           "note": "obs_equiv verified"
         },
         {
+          "name": "alloyc_audit16_production_soundness.spock",
+          "target": "specs/",
+          "passed": 9,
+          "total": 9,
+          "note": "obs_equiv verified"
+        },
+        {
           "name": "alloyc_const_fold_and_schema.spock",
           "target": "specs/",
           "passed": 6,
@@ -824,13 +831,6 @@
         },
         {
           "name": "drizzle_outer_join_and_runtime_undef.spock",
-          "target": "specs/",
-          "passed": 5,
-          "total": 5,
-          "note": "obs_equiv verified"
-        },
-        {
-          "name": "schema_closed_fn_inlining.spock",
           "target": "specs/",
           "passed": 5,
           "total": 5,

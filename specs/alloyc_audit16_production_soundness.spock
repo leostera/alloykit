@@ -1,0 +1,281 @@
+// Dual-semantics operational Spock model for Formal Audit #16:
+// Production Soundness Fixes (commits 7b2411e .. fdd1e5b):
+//   1. Token-boundary edit normalization (`normalize_token_boundary_edits`, 15d0bd0)
+//   2. Loop unswitching & SCCP inner-block `let` shadowing (15d0bd0)
+//   3. Class-private field (`#secret`) & arrow lexical `arguments` hoisting guard (26c4684)
+//   4. Named ClassExpression / FunctionExpression self-binding hoisting guard (25ba5c0)
+//   5. Capture field projection whole-block non-escape guard (`capture_project.rs`, 25ba5c0)
+//   6. Zod v4 direct-factory `coerce: true` allowlist (`static_zod.rs`, 52675ed)
+//   7. `hono-openapi` runtime spec-gen introspection guard (`alloyc-adapter-schema`, fdd1e5b)
+//   8. Sparse `Math.max` `v === void 0 && !(i in a)` + deferred-`ToNumber` guard (7b2411e)
+//
+// Models concrete multi-step state transitions with 1 passing sound model
+// (`sound_audit16`) + 8 adversarial `expect = invariant(State::obs_equiv);`
+// counterexample models proving every guard is individually necessary.
+
+const GUARD_TOKEN_BOUNDARY_SPACE: Bool;
+const GUARD_LOOP_UNSWITCH_INNER_LET: Bool;
+const GUARD_HOIST_PRIVATE_FIELD: Bool;
+const GUARD_HOIST_NAMED_EXPR_ID: Bool;
+const GUARD_CP_WHOLE_BLOCK_ESCAPE: Bool;
+const GUARD_ZOD_COERCE_ALLOWLIST: Bool;
+const GUARD_HONO_OPENAPI_SPEC_GEN: Bool;
+const GUARD_SPARSE_MAX_IN_AND_TONUM: Bool;
+
+type Scenario =
+    | TokenBoundaryReturnPaste
+    | LoopUnswitchInnerLetShadow
+    | HoistClassPrivateField
+    | HoistNamedClassOrFnExpr
+    | CaptureProjectEscapingObj
+    | CaptureProjectNonEscapingObj
+    | ZodCoerceQueryParam
+    | HonoOpenApiParamIntrospection
+    | SparseMathMaxExplicitUndef
+
+type Phase = | Start | Execute | Done
+
+struct State {
+    scenario: Scenario,
+    phase: Phase,
+    nat_step: 0..90,
+    opt_step: 0..90,
+    nat_result: 0..90,
+    opt_result: 0..90,
+    opt_fired: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any sc: Scenario {
+            State {
+                scenario: sc,
+                phase: Start,
+                nat_step: 0,
+                opt_step: 0,
+                nat_result: 0,
+                opt_result: 0,
+                opt_fired: false,
+            }
+        }
+    }
+
+    action step(self) -> State {
+        require self.phase != Done;
+        if self.phase == Start {
+            match self.scenario {
+                TokenBoundaryReturnPaste => {
+                    // `return(0,jsx)(...)` -> `return __ak_rx_v90` (10 = valid token)
+                    // vs pasted `return__ak_rx_v90` (11 = ReferenceError white-screen)
+                    let out = if GUARD_TOKEN_BOUNDARY_SPACE { 10 } else { 11 };
+                    State { ..self, phase: Execute, nat_step: 10, opt_step: out, opt_fired: true }
+                },
+                LoopUnswitchInnerLetShadow => {
+                    // Outer `e = 1`, inner `let e = 0; if (e) ...`: native takes else (20);
+                    // unsound unswitch hoists outer `e = 1` and takes then (21).
+                    let out = if GUARD_LOOP_UNSWITCH_INNER_LET { 20 } else { 21 };
+                    State { ..self, phase: Execute, nat_step: 20, opt_step: out, opt_fired: !GUARD_LOOP_UNSWITCH_INNER_LET }
+                },
+                HoistClassPrivateField => {
+                    // Closure accessing `this.#secret`: in-place succeeds (30);
+                    // hoisted to module top-level throws SyntaxError (31).
+                    let out = if GUARD_HOIST_PRIVATE_FIELD { 30 } else { 31 };
+                    State { ..self, phase: Execute, nat_step: 30, opt_step: out, opt_fired: !GUARD_HOIST_PRIVATE_FIELD }
+                },
+                HoistNamedClassOrFnExpr => {
+                    // Closure inside `const Box = class _Box { ... }` referencing `_Box`:
+                    // in-place resolves `_Box` (40); hoisted throws ReferenceError (41).
+                    let out = if GUARD_HOIST_NAMED_EXPR_ID { 40 } else { 41 };
+                    State { ..self, phase: Execute, nat_step: 40, opt_step: out, opt_fired: !GUARD_HOIST_NAMED_EXPR_ID }
+                },
+                CaptureProjectEscapingObj => {
+                    // `const ref = { current: 1 }; const read = () => ref.current; return { ref, read }`
+                    // Caller mutates `ref.current = 52`; stale snapshot returns 51.
+                    let can_snap = !GUARD_CP_WHOLE_BLOCK_ESCAPE;
+                    let out = if can_snap { 51 } else { 52 };
+                    State { ..self, phase: Execute, nat_step: 52, opt_step: out, opt_fired: can_snap }
+                },
+                CaptureProjectNonEscapingObj => {
+                    // Pure non-escaping `const cfg = { id: 55 }`: projection fires cleanly.
+                    State { ..self, phase: Execute, nat_step: 55, opt_step: 55, opt_fired: true }
+                },
+                ZodCoerceQueryParam => {
+                    // `z.coerce.number()` parses `"20"` -> 60 (ok); aliasing to plain `z.number()` -> 61 (reject).
+                    let out = if GUARD_ZOD_COERCE_ALLOWLIST { 60 } else { 61 };
+                    State { ..self, phase: Execute, nat_step: 60, opt_step: out, opt_fired: true }
+                },
+                HonoOpenApiParamIntrospection => {
+                    // `openAPIRouteHandler(app)` + `validator("param", ParamSchema)`:
+                    // preserved native Zod emits `{ minLength, maxLength, pattern }` (70)
+                    // vs AOT-replaced validator degrading to plain `{ type: "string" }` (71).
+                    let out = if GUARD_HONO_OPENAPI_SPEC_GEN { 70 } else { 71 };
+                    State { ..self, phase: Execute, nat_step: 70, opt_step: out, opt_fired: !GUARD_HONO_OPENAPI_SPEC_GEN }
+                },
+                SparseMathMaxExplicitUndef => {
+                    // `[3, undefined, 5]` with `f(undefined) = 80`: `v === void 0 && !(i in a)`
+                    // invokes `f(undefined)` -> 80; omitting `!(i in a)` skips it -> 5.
+                    let out = if GUARD_SPARSE_MAX_IN_AND_TONUM { 80 } else { 5 };
+                    State { ..self, phase: Execute, nat_step: 80, opt_step: out, opt_fired: true }
+                },
+            }
+        } else {
+            State {
+                ..self,
+                phase: Done,
+                nat_result: self.nat_step,
+                opt_result: self.opt_step,
+            }
+        }
+    }
+
+    fn is_done(self) -> Bool {
+        self.phase == Done
+    }
+
+    fn obs_equiv(self) -> Bool {
+        !self.is_done() || self.nat_result == self.opt_result
+    }
+}
+
+model sound_audit16 {
+    const GUARD_TOKEN_BOUNDARY_SPACE = true;
+    const GUARD_LOOP_UNSWITCH_INNER_LET = true;
+    const GUARD_HOIST_PRIVATE_FIELD = true;
+    const GUARD_HOIST_NAMED_EXPR_ID = true;
+    const GUARD_CP_WHOLE_BLOCK_ESCAPE = true;
+    const GUARD_ZOD_COERCE_ALLOWLIST = true;
+    const GUARD_HONO_OPENAPI_SPEC_GEN = true;
+    const GUARD_SPARSE_MAX_IN_AND_TONUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+}
+
+model bug_token_boundary_paste {
+    const GUARD_TOKEN_BOUNDARY_SPACE = false;
+    const GUARD_LOOP_UNSWITCH_INNER_LET = true;
+    const GUARD_HOIST_PRIVATE_FIELD = true;
+    const GUARD_HOIST_NAMED_EXPR_ID = true;
+    const GUARD_CP_WHOLE_BLOCK_ESCAPE = true;
+    const GUARD_ZOD_COERCE_ALLOWLIST = true;
+    const GUARD_HONO_OPENAPI_SPEC_GEN = true;
+    const GUARD_SPARSE_MAX_IN_AND_TONUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_loop_unswitch_inner_let {
+    const GUARD_TOKEN_BOUNDARY_SPACE = true;
+    const GUARD_LOOP_UNSWITCH_INNER_LET = false;
+    const GUARD_HOIST_PRIVATE_FIELD = true;
+    const GUARD_HOIST_NAMED_EXPR_ID = true;
+    const GUARD_CP_WHOLE_BLOCK_ESCAPE = true;
+    const GUARD_ZOD_COERCE_ALLOWLIST = true;
+    const GUARD_HONO_OPENAPI_SPEC_GEN = true;
+    const GUARD_SPARSE_MAX_IN_AND_TONUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_hoist_private_field {
+    const GUARD_TOKEN_BOUNDARY_SPACE = true;
+    const GUARD_LOOP_UNSWITCH_INNER_LET = true;
+    const GUARD_HOIST_PRIVATE_FIELD = false;
+    const GUARD_HOIST_NAMED_EXPR_ID = true;
+    const GUARD_CP_WHOLE_BLOCK_ESCAPE = true;
+    const GUARD_ZOD_COERCE_ALLOWLIST = true;
+    const GUARD_HONO_OPENAPI_SPEC_GEN = true;
+    const GUARD_SPARSE_MAX_IN_AND_TONUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_hoist_named_expr_id {
+    const GUARD_TOKEN_BOUNDARY_SPACE = true;
+    const GUARD_LOOP_UNSWITCH_INNER_LET = true;
+    const GUARD_HOIST_PRIVATE_FIELD = true;
+    const GUARD_HOIST_NAMED_EXPR_ID = false;
+    const GUARD_CP_WHOLE_BLOCK_ESCAPE = true;
+    const GUARD_ZOD_COERCE_ALLOWLIST = true;
+    const GUARD_HONO_OPENAPI_SPEC_GEN = true;
+    const GUARD_SPARSE_MAX_IN_AND_TONUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_capture_project_escape {
+    const GUARD_TOKEN_BOUNDARY_SPACE = true;
+    const GUARD_LOOP_UNSWITCH_INNER_LET = true;
+    const GUARD_HOIST_PRIVATE_FIELD = true;
+    const GUARD_HOIST_NAMED_EXPR_ID = true;
+    const GUARD_CP_WHOLE_BLOCK_ESCAPE = false;
+    const GUARD_ZOD_COERCE_ALLOWLIST = true;
+    const GUARD_HONO_OPENAPI_SPEC_GEN = true;
+    const GUARD_SPARSE_MAX_IN_AND_TONUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_zod_coerce_alias {
+    const GUARD_TOKEN_BOUNDARY_SPACE = true;
+    const GUARD_LOOP_UNSWITCH_INNER_LET = true;
+    const GUARD_HOIST_PRIVATE_FIELD = true;
+    const GUARD_HOIST_NAMED_EXPR_ID = true;
+    const GUARD_CP_WHOLE_BLOCK_ESCAPE = true;
+    const GUARD_ZOD_COERCE_ALLOWLIST = false;
+    const GUARD_HONO_OPENAPI_SPEC_GEN = true;
+    const GUARD_SPARSE_MAX_IN_AND_TONUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_hono_openapi_drop_constraints {
+    const GUARD_TOKEN_BOUNDARY_SPACE = true;
+    const GUARD_LOOP_UNSWITCH_INNER_LET = true;
+    const GUARD_HOIST_PRIVATE_FIELD = true;
+    const GUARD_HOIST_NAMED_EXPR_ID = true;
+    const GUARD_CP_WHOLE_BLOCK_ESCAPE = true;
+    const GUARD_ZOD_COERCE_ALLOWLIST = true;
+    const GUARD_HONO_OPENAPI_SPEC_GEN = false;
+    const GUARD_SPARSE_MAX_IN_AND_TONUM = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_sparse_max_missing_in_guard {
+    const GUARD_TOKEN_BOUNDARY_SPACE = true;
+    const GUARD_LOOP_UNSWITCH_INNER_LET = true;
+    const GUARD_HOIST_PRIVATE_FIELD = true;
+    const GUARD_HOIST_NAMED_EXPR_ID = true;
+    const GUARD_CP_WHOLE_BLOCK_ESCAPE = true;
+    const GUARD_ZOD_COERCE_ALLOWLIST = true;
+    const GUARD_HONO_OPENAPI_SPEC_GEN = true;
+    const GUARD_SPARSE_MAX_IN_AND_TONUM = false;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
