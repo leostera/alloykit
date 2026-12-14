@@ -38,15 +38,9 @@ pub struct SourceLineIndex<'a> {
 
 impl<'a> SourceLineIndex<'a> {
     pub fn new(source: &'a str) -> Self {
-        let mut line_starts = vec![0usize];
-        for (i, b) in source.bytes().enumerate() {
-            if b == b'\n' {
-                line_starts.push(i + 1);
-            }
-        }
         Self {
             source,
-            line_starts,
+            line_starts: crate::js_line_starts(source),
         }
     }
 
@@ -165,6 +159,13 @@ mod tests {
         // Out-of-bounds offset clamps cleanly without panicking
         let eof = idx.line_col(src.len() + 999);
         assert_eq!(eof, LineCol { line: 4, col: 1 });
+    }
+
+    #[test]
+    fn diagnostics_use_javascript_line_breaks_and_character_columns() {
+        let src = "a\rb\r\nc\nd\u{2028}e\u{2029}😀x";
+        let idx = SourceLineIndex::new(src);
+        assert_eq!(idx.line_col(src.len() - 1), LineCol { line: 6, col: 2 });
     }
 
     #[test]

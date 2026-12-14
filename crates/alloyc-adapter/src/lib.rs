@@ -17,7 +17,7 @@ pub use cross_chunk::{
 };
 pub use diagnostic::{Diagnostic, DiagnosticKind, LineCol, SourceLineIndex};
 pub use provenance::{
-    classify_source_path, BundleProvenanceIndex as ProvenanceIndex, ProvenanceError,
+    classify_source_path, js_line_starts, BundleProvenanceIndex as ProvenanceIndex, ProvenanceError,
 };
 
 /// Output produced by a single post-bundle framework adapter pass.

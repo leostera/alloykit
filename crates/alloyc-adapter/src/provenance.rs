@@ -88,17 +88,52 @@ pub enum ProvenanceError {
     SourceMapParse(#[from] oxc_sourcemap::Error),
 }
 
-/// Classify a Source Map V3 source path into npm package name vs `"<user>"`.
+/// UTF-8 offsets of ECMAScript line starts, including an empty final line.
+/// Skip runs of ordinary bytes and inspect only possible line terminators.
+pub fn js_line_starts(source: &str) -> Vec<usize> {
+    let bytes = source.as_bytes();
+    let mut starts = vec![0];
+    for i in memchr::memchr3_iter(b'\n', b'\r', 0xe2, bytes) {
+        match bytes[i] {
+            // The LF in CRLF will add the single start for this pair.
+            b'\r' if bytes.get(i + 1) == Some(&b'\n') => {}
+            b'\r' | b'\n' => starts.push(i + 1),
+            _ if matches!(bytes.get(i + 1..i + 3), Some([0x80, 0xa8 | 0xa9])) => {
+                starts.push(i + 3);
+            }
+            _ => {}
+        }
+    }
+    starts
+}
+
+/// Only a complete node_modules path component identifies an npm package.
 pub fn classify_source_path(src: &str) -> String {
     let normalized: Cow<'_, str> = if src.as_bytes().contains(&b'\\') {
         Cow::Owned(src.replace('\\', "/"))
     } else {
         Cow::Borrowed(src)
     };
-    let Some(nm_idx) = normalized.rfind("node_modules/") else {
+    // A URL host, query string or fragment is not part of the package path.
+    let path = normalized.split(['?', '#']).next().unwrap_or_default();
+    let path = match path
+        .split_once("://")
+        .map(|(_, s)| s)
+        .or_else(|| path.strip_prefix("//"))
+    {
+        Some(authority) => authority.split_once('/').map_or("", |(_, path)| path),
+        None => path,
+    };
+    let Some(after) = path
+        .rsplit_once("/node_modules/")
+        .map(|(_, tail)| tail)
+        .or_else(|| path.strip_prefix("node_modules/"))
+    else {
         return "<user>".to_string();
     };
-    let after = &normalized[nm_idx + "node_modules/".len()..];
+    if after.split('/').any(|part| part == "..") {
+        return "<user>".to_string();
+    }
     let mut parts = after.split('/');
     let Some(first) = parts.next() else {
         return "<unknown>".to_string();
@@ -114,8 +149,27 @@ pub fn classify_source_path(src: &str) -> String {
 #[derive(Debug, Clone, Copy)]
 struct CompactTok {
     dst_col: u32,
+    // A one-field source map segment ends the preceding origin. Keep its
+    // column even though it has no source ID.
+    origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Origin {
     source_id: u32,
     name_id: Option<u32>,
+}
+
+impl From<oxc_sourcemap::Token> for CompactTok {
+    fn from(tok: oxc_sourcemap::Token) -> Self {
+        Self {
+            dst_col: tok.get_dst_col(),
+            origin: tok.get_source_id().map(|source_id| Origin {
+                source_id,
+                name_id: tok.get_name_id(),
+            }),
+        }
+    }
 }
 
 /// Flat Compressed Sparse Row (CSR) token table: ONE contiguous `Vec<CompactTok>`
@@ -139,11 +193,11 @@ impl CsrTokens {
         let mut out_of_order = false;
 
         for tok in raw_tokens {
-            let Some(source_id) = tok.get_source_id() else {
-                continue;
-            };
             let dst_line = tok.get_dst_line() as usize;
-            if dst_line < cur_line {
+            if dst_line < cur_line
+                || (dst_line == cur_line
+                    && tokens.last().is_some_and(|t| t.dst_col > tok.get_dst_col()))
+            {
                 out_of_order = true;
                 break;
             }
@@ -151,11 +205,7 @@ impl CsrTokens {
                 line_offsets.push(tokens.len() as u32);
                 cur_line += 1;
             }
-            tokens.push(CompactTok {
-                dst_col: tok.get_dst_col(),
-                source_id,
-                name_id: tok.get_name_id(),
-            });
+            tokens.push(tok.into());
         }
 
         if !out_of_order {
@@ -169,19 +219,9 @@ impl CsrTokens {
         // Fallback for non-monotonic source maps: sort by (dst_line, dst_col) and pack into CSR.
         let mut pairs: Vec<(u32, CompactTok)> = Vec::with_capacity(total);
         for tok in map.get_tokens() {
-            let Some(source_id) = tok.get_source_id() else {
-                continue;
-            };
-            pairs.push((
-                tok.get_dst_line(),
-                CompactTok {
-                    dst_col: tok.get_dst_col(),
-                    source_id,
-                    name_id: tok.get_name_id(),
-                },
-            ));
+            pairs.push((tok.get_dst_line(), tok.into()));
         }
-        pairs.sort_unstable_by_key(|(line, t)| (*line, t.dst_col));
+        pairs.sort_by_key(|(line, t)| (*line, t.dst_col));
 
         tokens.clear();
         line_offsets.clear();
@@ -239,12 +279,7 @@ impl BundleProvenanceIndex {
             })
             .collect();
 
-        let bytes = code.as_bytes();
-        let mut line_starts = Vec::with_capacity((bytes.len() / 48).max(16));
-        line_starts.push(0);
-        for pos in memchr::memchr_iter(b'\n', bytes) {
-            line_starts.push(pos + 1);
-        }
+        let line_starts = js_line_starts(code);
 
         let mut non_ascii_lines = FxHashMap::default();
         for line_idx in 0..line_starts.len() {
@@ -339,7 +374,8 @@ impl BundleProvenanceIndex {
         ns_name: &str,
         prop_name: &str,
     ) -> Option<&ExportOrigin> {
-        self.cross_chunk.imported_namespace_member(ns_name, prop_name)
+        self.cross_chunk
+            .imported_namespace_member(ns_name, prop_name)
     }
 
     /// Returns `true` if this chunk imports any symbol or namespace from npm package `pkg`.
@@ -380,18 +416,17 @@ impl BundleProvenanceIndex {
     }
 
     #[inline]
-    fn find_tok(&self, offset: usize) -> Option<CompactTok> {
+    fn find_tok(&self, offset: usize) -> Option<Origin> {
         let csr = self.csr()?;
         let (line, col) = self.offset_to_line_col(offset);
         let segs = csr.line_slice(line)?;
-        if segs.is_empty() || col < segs[0].dst_col {
-            return None;
-        }
-        let idx = match segs.binary_search_by_key(&col, |t| t.dst_col) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
+        // Match Oxc's lookup cursor, including repeated columns.
+        let next = segs.partition_point(|t| t.dst_col < col);
+        let tok = match segs.get(next) {
+            Some(at) if at.dst_col == col => at,
+            _ => segs.get(next.checked_sub(1)?)?,
         };
-        segs.get(idx).copied()
+        tok.origin
     }
 
     /// Lookup package name (`"hono"`, `"zod"`, `"<user>"`, etc.) at a byte offset.
@@ -445,11 +480,61 @@ mod tests {
 
     #[test]
     fn classify_source_path_distinguishes_scoped_unscoped_and_user() {
-        assert_eq!(classify_source_path("../node_modules/hono/dist/index.js"), "hono");
+        assert_eq!(
+            classify_source_path("../node_modules/hono/dist/index.js"),
+            "hono"
+        );
         assert_eq!(
             classify_source_path("node_modules/@hono/zod-validator/dist/index.js"),
             "@hono/zod-validator"
         );
         assert_eq!(classify_source_path("src/routes/users.ts"), "<user>");
+        assert_eq!(
+            classify_source_path(r"C:\app\node_modules\hono\src.js"),
+            "hono"
+        );
+        assert_eq!(
+            classify_source_path("webpack://app/./node_modules/a/node_modules/b/index.js"),
+            "b"
+        );
+        for path in [
+            "src/custom_node_modules/hono/index.ts",
+            "src/page.ts?source=node_modules/hono/index.js",
+            "src/page.ts#/node_modules/hono/index.js",
+            "https://node_modules/hono/index.js",
+            "node_modules/hono/../../src/app.js",
+        ] {
+            assert_eq!(classify_source_path(path), "<user>", "{path}");
+        }
+    }
+
+    #[test]
+    fn provenance_honors_unmapped_boundaries_and_utf16_columns() {
+        // Mapped at column 0, explicitly unmapped at 2, mapped to user.ts at 4.
+        let code = "ab😀cd";
+        let map = r#"{"version":3,"sources":["node_modules/hono/index.js","user.ts"],"names":["Hono"],"mappings":"AAAAA,E,ECAA"}"#;
+        let index = BundleProvenanceIndex::from_json_str(code, map).unwrap();
+        assert_eq!(index.lookup_symbol(1), Some(("hono", Some("Hono"))));
+        assert_eq!(index.pkg_at(2), "<unmapped>");
+        assert_eq!(index.lookup_symbol(2), None);
+        assert_eq!(index.lookup_symbol_with_source(2), None);
+        assert_eq!(index.offset_to_line_col(6), (0, 4));
+        assert_eq!(
+            index.lookup_symbol_with_source(6),
+            Some(("<user>", None, Some("user.ts")))
+        );
+    }
+
+    #[test]
+    fn provenance_uses_ecmascript_lines_and_stops_at_an_empty_line() {
+        for separator in ["\n", "\r\n", "\r", "\u{2028}", "\u{2029}"] {
+            let code = format!("a{separator}€{separator}x{separator}");
+            let map = r#"{"version":3,"sources":["node_modules/hono/index.js","user.ts"],"names":[],"mappings":"AAAA;;ACAA"}"#;
+            let index = BundleProvenanceIndex::from_json_str(&code, map).unwrap();
+            assert_eq!(index.pkg_at(0), "hono");
+            assert_eq!(index.pkg_at(code.find('€').unwrap()), "<unmapped>");
+            assert_eq!(index.pkg_at(code.find('x').unwrap()), "<user>");
+            assert_eq!(index.offset_to_line_col(code.len()), (3, 0));
+        }
     }
 }

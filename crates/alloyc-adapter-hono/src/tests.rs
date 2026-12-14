@@ -1,5 +1,5 @@
 use crate::HonoAdapter;
-use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter, DiagnosticKind};
+use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter, DiagnosticKind, ProvenanceIndex};
 use alloyc_air::{TargetProfile, CLOUDFLARE_WORKERD_V8, OVEN_BUN_JSC};
 use alloyc_mir::apply_text_edits;
 use oxc_allocator::Allocator;
@@ -20,6 +20,59 @@ class Hono extends HonoBase {}
 
 fn run_adapter(user_code: &str) -> (String, AdapterResult) {
     run_adapter_for_target(user_code, &CLOUDFLARE_WORKERD_V8)
+}
+
+#[test]
+fn source_map_boundaries_must_not_turn_a_local_class_into_a_hono_router() {
+    let local = r#"class Hono { get(){return this} request(){return "custom"} }
+        const app=new Hono();app.get("/",c=>c.text("OK"));export default app;"#;
+    let vendor = "node_modules/hono/dist/hono.js";
+    // The vendor prefix occupies ten UTF-16 columns. A one-field segment at
+    // column ten ends that mapping, even when no other source follows it.
+    for (separator, first_source, mappings) in [
+        ("", vendor, "AAAA,U"),
+        ("", vendor, "AAAA,UCAA"),
+        ("\n", vendor, "AAAA;ACAA"),
+        ("\r\n", vendor, "AAAA;ACAA"),
+        ("\r", vendor, "AAAA;ACAA"),
+        ("\u{2028}", vendor, "AAAA;ACAA"),
+        ("\u{2029}", vendor, "AAAA;ACAA"),
+        ("", "src/custom_node_modules/hono/index.ts", "AAAA"),
+        ("", vendor, "AAAA"),
+    ] {
+        let code = format!("/*vendor*/{separator}{local}");
+        let map = serde_json::json!({
+            "version": 3, "sources": [first_source, "user.ts"], "names": [], "mappings": mappings
+        });
+        let provenance = ProvenanceIndex::from_json_str(&code, &map.to_string()).unwrap();
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &code, SourceType::mjs()).parse();
+        assert!(parsed.diagnostics.is_empty());
+        let result = HonoAdapter.transform(&AdapterContext {
+            source: &code,
+            program: &parsed.program,
+            provenance: Some(&provenance),
+            target: &CLOUDFLARE_WORKERD_V8,
+        });
+        if first_source == vendor && mappings == "AAAA" {
+            // The positive control still recognizes a mapped Hono class.
+            assert_eq!(result.compiled_sites, 1);
+            continue;
+        }
+        assert_eq!(result.compiled_sites, 0, "{separator:?} {map}");
+        let output = apply_text_edits(&code, &result.edits);
+        let script = format!("{output}\nconsole.log(await app.request('/'));");
+        let run = std::process::Command::new("node")
+            .args(["--input-type=module", "-e", &script])
+            .output()
+            .expect("node");
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "custom");
+    }
 }
 
 fn run_adapter_for_target(user_code: &str, target: &TargetProfile) -> (String, AdapterResult) {
