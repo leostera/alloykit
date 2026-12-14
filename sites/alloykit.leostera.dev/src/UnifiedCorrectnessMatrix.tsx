@@ -163,16 +163,12 @@ export function UnifiedCorrectnessMatrix({
             <col className="cmatrix-col-suite" />
             <col className="cmatrix-col-status" />
             <col className="cmatrix-col-checks" />
-            <col className="cmatrix-col-scope" />
-            <col className="cmatrix-col-parity" />
           </colgroup>
           <thead>
             <tr>
               <th>Suite</th>
               <th>Status</th>
               <th>Passing</th>
-              <th>Scope</th>
-              <th>Parity</th>
             </tr>
           </thead>
           <tbody>
@@ -220,17 +216,11 @@ export function UnifiedCorrectnessMatrix({
                         <span className="umatrix-cell-sub">{suite.unit}</span>
                       </div>
                     </td>
-                    <td>
-                      <span className="cmatrix-scope-val">{suite.scope}</span>
-                    </td>
-                    <td>
-                      <span className="umatrix-ok">{suite.parity}</span>
-                    </td>
                   </tr>
 
                   {isOpen && (
                     <tr className="umatrix-detail-row">
-                      <td colSpan={5}>
+                      <td colSpan={3}>
                         <div className="umatrix-card">
                           <div className="umatrix-card-top">
                             <p className="umatrix-card-summary">{suite.summary}</p>

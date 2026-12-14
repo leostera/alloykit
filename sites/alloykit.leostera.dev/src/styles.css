@@ -5885,7 +5885,8 @@ pre {
 }
 
 .cmatrix-table {
-  min-width: 860px;
+  min-width: 0;
+  width: 100%;
 }
 
 .cmatrix-totals {
@@ -5915,23 +5916,43 @@ pre {
 }
 
 .cmatrix-col-suite {
-  width: 39%;
+  width: 58%;
 }
 
 .cmatrix-col-status {
-  width: 10%;
+  width: 18%;
 }
 
 .cmatrix-col-checks {
-  width: 15%;
+  width: 24%;
 }
 
-.cmatrix-col-scope {
-  width: 21%;
-}
+@media (max-width: 720px) {
+  .cmatrix .umatrix-kind {
+    display: none;
+  }
 
-.cmatrix-col-parity {
-  width: 15%;
+  .cmatrix-table th,
+  .cmatrix-table td {
+    padding: 12px 10px;
+  }
+
+  .cmatrix .umatrix-cell-ratio {
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+
+  .cmatrix-col-suite {
+    width: 44%;
+  }
+
+  .cmatrix-col-status {
+    width: 21%;
+  }
+
+  .cmatrix-col-checks {
+    width: 35%;
+  }
 }
 
 .cmatrix-scope-val {
