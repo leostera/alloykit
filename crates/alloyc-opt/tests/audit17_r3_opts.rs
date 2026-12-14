@@ -214,8 +214,7 @@ fn deforest_guards_own_overridden_array_methods() {
     let out = opt_for(src, CLOUDFLARE_WORKERD_V8);
     assert!(
         out.contains(r#"getOwnPropertyDescriptor"#) && out.contains(r#""map""#),
-        "deforest must guard against own overridden .map property:
-{out}"
+        "deforest must guard against own overridden .map property:\n{out}"
     );
     let driver = r#"
 const a = [1, 2];
@@ -224,9 +223,50 @@ const b = [1, 2];
 console.log(JSON.stringify([f(a), f(b)]));
 "#;
     assert_eq!(
-        run_node_mjs(&format!("{src}
-{driver}")),
-        run_node_mjs(&format!("{out}
-{driver}"))
+        run_node_mjs(&format!("{src}\n{driver}")),
+        run_node_mjs(&format!("{out}\n{driver}"))
     );
+}
+
+#[test]
+fn deforest_object_entries_snapshots_before_valueof_and_getter_interleaving() {
+    let src = r#"
+export function entries(row) {
+  let n = 0;
+  for (const [k, v] of Object.entries(row)) { n += v; }
+  return n;
+}
+let total = 0;
+export function entriesTotal(row) {
+  total = 0;
+  for (const [k, v] of Object.entries(row)) { total += v; }
+  return total;
+}
+export function getTotal() { return total; }
+export function entriesPipe(row) {
+  return Object.entries(row).filter(([, v]) => v > 0).map(([, v]) => v * 10).reduce((a, b) => a + b, 0);
+}
+"#;
+    let out = opt_for(src, NODEJS_NODE_V8);
+    let driver = r#"
+let scale = 1;
+const r1 = entries({ a: { valueOf() { return scale; } }, get b() { scale = 7; return 2; } });
+const rPlain = entries({ a: 7, b: 2 });
+const rowMut = { a: { valueOf() { rowMut.b = 99; return 1; } }, b: 2 };
+const rMut = entries(rowMut);
+let threw = false;
+try { entriesTotal({ a: 1, get b() { throw new Error("boom"); } }); } catch { threw = true; }
+const rTotalAfterThrow = getTotal();
+let scale2 = 1;
+const rPipe = entriesPipe({ a: { valueOf() { return scale2; } }, get b() { scale2 = 7; return 2; } });
+console.log(JSON.stringify({ r1, rPlain, rMut, threw, rTotalAfterThrow, rPipe }));
+"#;
+    let native = run_node_mjs(&format!("{src}\n{driver}"));
+    let compiled = run_node_mjs(&format!("{out}\n{driver}"));
+    assert_eq!(native, compiled, "compiled:\n{out}");
+    assert!(native.contains(r#""r1":9"#), "expected r1=9, got {native}");
+    assert!(native.contains(r#""rPlain":9"#), "expected rPlain=9, got {native}");
+    assert!(native.contains(r#""rMut":3"#), "expected rMut=3, got {native}");
+    assert!(native.contains(r#""rTotalAfterThrow":0"#), "expected rTotalAfterThrow=0, got {native}");
+    assert!(native.contains(r#""rPipe":90"#), "expected rPipe=90, got {native}");
 }

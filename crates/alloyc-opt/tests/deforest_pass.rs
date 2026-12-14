@@ -59,21 +59,26 @@ export function sumEntries(obj) {
     let (out, sites) = run_df(src);
     assert_eq!(sites, 2, "expected 2 fused Object.entries pipelines:\n{out}");
     assert!(
-        out.contains("typeof __ak_dfe0!==\"object\"||__ak_dfe0===null"),
-        "must guard null & non-object per ts_object_entries_fusion.spock:\n{out}"
+        out.contains("Object.entries(") && out.contains("for(let "),
+        "external Object.entries pipelines must snapshot once via Object.entries then fuse stages into a single indexed loop:\n{out}"
     );
     assert!(
-        out.contains("Object.keys("),
-        "V8 target must use Object.keys indexed loop (own enumerable keys, 1.1x-2.0x faster on V8):\n{out}"
+        !out.contains(".filter(") && !out.contains(".map(") && !out.contains(".reduce("),
+        "intermediate filter/map/reduce stages must be deforested:\n{out}"
     );
-    // JSC target uses `for..in` + `Object.prototype.hasOwnProperty.call` (14x-17.5x faster on JSC).
+    // Proven plain getter-free object literals eliminate Object.entries completely.
+    let lit_src = r#"export function litSum(x) { return Object.entries({ a: x, b: 2 }).filter(([, v]) => v > 0).reduce((a, [, v]) => a + v, 0); }"#;
     let alloc = Allocator::default();
-    let parsed = Parser::new(&alloc, src, SourceType::mjs()).parse();
-    let jsc_df = run_deforest_pass_for_target(&parsed.program, src, &alloyc_air::OVEN_BUN_JSC);
-    let jsc_out = apply_text_edits(src, &jsc_df.edits);
+    let parsed = Parser::new(&alloc, lit_src, SourceType::mjs()).parse();
+    let v8_lit = apply_text_edits(lit_src, &run_deforest_pass(&parsed.program, lit_src).edits);
     assert!(
-        jsc_out.contains("Object.getOwnPropertyDescriptor("),
-        "JSC target must re-check live own enumerable descriptor via Object.getOwnPropertyDescriptor:\n{jsc_out}"
+        v8_lit.contains("Object.keys("),
+        "V8 plain literal Object.entries must use Object.keys indexed loop:\n{v8_lit}"
+    );
+    let jsc_lit = apply_text_edits(lit_src, &run_deforest_pass_for_target(&parsed.program, lit_src, &alloyc_air::OVEN_BUN_JSC).edits);
+    assert!(
+        jsc_lit.contains("Object.prototype.hasOwnProperty.call("),
+        "JSC plain literal Object.entries must use for..in + hasOwnProperty:\n{jsc_lit}"
     );
 }
 

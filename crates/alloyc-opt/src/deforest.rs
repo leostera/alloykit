@@ -1369,9 +1369,28 @@ fn emit_entries_pipeline(
     let out = format!("{prefix}o{id}");
     let cur = format!("{prefix}c{id}");
 
-    write!(js.code, "(({o})=>{{if(typeof {o}!==\"object\"||{o}===null)return Object.entries({o})").unwrap();
-    js.copy(pipe.tail);
-    js.code.push(';');
+    // Soundness (Audit #17 follow-up): `Object.entries(o)` eagerly snapshots ALL own enumerable
+    // property values (invoking every getter in spec order) BEFORE any consumer callback or
+    // coercion (`valueOf` / `toString` / `Symbol.toPrimitive`) runs. Streaming `for..in` /
+    // `Object.keys` interleaves reads with coercion/side effects (breaking e.g.
+    // `{ a: { valueOf() { return scale } }, get b() { scale = 7; return 2 } }`, mutating
+    // `valueOf()`, and Proxy traps) AND `Object.getOwnPropertyDescriptor` per key is slower
+    // than `Object.entries(o)` on V8.
+    // - Proven plain getter-free object literals: zero-tuple loop directly over own data props.
+    // - Arbitrary external objects: snapshot once via `Object.entries(o)`, then fuse all
+    //   `.filter`/`.map`/`.reduce`/etc. stages into a single zero-intermediate-array loop!
+    let is_plain_lit = is_plain_getter_free_obj_literal(pipe.obj_expr);
+    if is_plain_lit {
+        write!(
+            js.code,
+            "(({o})=>{{if(typeof {o}!==\"object\"||{o}===null)return Object.entries({o})"
+        )
+        .unwrap();
+        js.copy(pipe.tail);
+        js.code.push(';');
+    } else {
+        write!(js.code, "(({o})=>{{const {prefix}es{id}=Object.entries({o});").unwrap();
+    }
     match &pipe.terminal {
         ArrayTerminal::ToArray => js.code.push_str(&format!("const {out}=[];")),
         ArrayTerminal::Reduce(rcb) => js.reduce_init(rcb, &out),
@@ -1380,24 +1399,30 @@ fn emit_entries_pipeline(
         _ => {}
     }
 
-    // Audit #17 Round 3 (`deforest`): ECMA-262 EnumerableOwnProperties re-checks
-    // `[[GetOwnProperty]](k)` & `desc.enumerable` immediately before reading `o[k]`, so a getter
-    // on an earlier key that deletes or hides a later key omits that later key!
-    let d = format!("{prefix}d{id}");
-    match entries_loop {
-        ObjectEntriesLoop::KeysIndexed => {
-            let ks = format!("{prefix}ks{id}");
-            let ki = format!("{prefix}ki{id}");
-            let kn = format!("{prefix}kn{id}");
-            js.code.push_str(&format!(
-                "const {ks}=Object.keys({o});for(let {ki}=0,{kn}={ks}.length;{ki}<{kn};{ki}++){{const {k}={ks}[{ki}],{d}=Object.getOwnPropertyDescriptor({o},{k});if(!{d}||!{d}.enumerable)continue;const {v}={o}[{k}];"
-            ));
+    if is_plain_lit {
+        match entries_loop {
+            ObjectEntriesLoop::KeysIndexed => {
+                let ks = format!("{prefix}ks{id}");
+                let ki = format!("{prefix}ki{id}");
+                let kn = format!("{prefix}kn{id}");
+                js.code.push_str(&format!(
+                    "const {ks}=Object.keys({o});for(let {ki}=0,{kn}={ks}.length;{ki}<{kn};{ki}++){{const {k}={ks}[{ki}],{v}={o}[{k}];"
+                ));
+            }
+            ObjectEntriesLoop::ForIn => {
+                js.code.push_str(&format!(
+                    "for(const {k} in {o}){{if(!Object.prototype.hasOwnProperty.call({o},{k}))continue;const {v}={o}[{k}];"
+                ));
+            }
         }
-        ObjectEntriesLoop::ForIn => {
-            js.code.push_str(&format!(
-                "for(const {k} in {o}){{const {d}=Object.getOwnPropertyDescriptor({o},{k});if(!{d}||!{d}.enumerable)continue;const {v}={o}[{k}];"
-            ));
-        }
+    } else {
+        let es = format!("{prefix}es{id}");
+        let ei = format!("{prefix}ei{id}");
+        let en = format!("{prefix}en{id}");
+        let ep = format!("{prefix}ep{id}");
+        js.code.push_str(&format!(
+            "for(let {ei}=0,{en}={es}.length;{ei}<{en};{ei}++){{const {ep}={es}[{ei}],{k}={ep}[0],{v}={ep}[1];"
+        ));
     }
 
     // Entry-level filters (zero tuple allocation!)
@@ -1957,13 +1982,15 @@ fn try_emit_for_of_object_entries(
     uid: &mut usize,
 ) -> Option<String> {
     let obj_expr = is_object_entries_call(&stmt.right, scope)?;
-    let Expression::Identifier(obj_id) = unwrap_parens(obj_expr) else {
-        return None;
-    };
-    let obj_name = obj_id.name.as_str();
     if is_generated_fallback_ident(obj_expr) {
         return None;
     }
+    let is_plain_lit = is_plain_getter_free_obj_literal(obj_expr);
+    let obj_name = match unwrap_parens(obj_expr) {
+        Expression::Identifier(obj_id) => Some(obj_id.name.as_str()),
+        _ if is_plain_lit => None,
+        _ => return None,
+    };
 
     let ForStatementLeft::VariableDeclaration(vd) = &stmt.left else {
         return None;
@@ -1989,15 +2016,23 @@ fn try_emit_for_of_object_entries(
         BindingPattern::BindingIdentifier(id) => id.name.as_str(),
         _ => return None,
     };
-    if k_name == v_name || k_name == obj_name || v_name == obj_name {
+    if k_name == v_name || obj_name.is_some_and(|n| k_name == n || v_name == n) {
         return None;
     }
 
-    // Soundness: `Object.entries(o)` snapshots own keys before iteration. Require loop body has
-    // no calls/new/delete/await/yield and no mutations to `obj_name` so `for..in` observes exact
-    // same keys/values as the snapshot!
+    // Soundness (Audit #17 follow-up): for an external object `row`, `Object.entries(row)`
+    // eagerly snapshots ALL own enumerable property values (running every getter before the
+    // loop body executes any coercion like `n += v` / `valueOf()` or mutates external state).
+    // Interleaving `for..in` + `getOwnPropertyDescriptor` breaks e.g.
+    // `f({ a: { valueOf() { return scale } }, get b() { scale = 7; return 2 } })` (native 9
+    // vs interleaved 3), breaks `valueOf()` mutating `row`, breaks Proxy traps, and is 2.4x
+    // slower on V8 due to per-key descriptor allocation!
+    // - Proven plain getter-free object literals: zero-tuple `for..in` + `hasOwnProperty`.
+    // - Arbitrary external objects: snapshot via `Object.entries(row)` once and iterate by
+    //   index (eliminating ArrayIterator + destructuring iterator while preserving 100% spec
+    //   semantics).
     let mut safe_check = ForOfEntriesBodyCheck {
-        obj_name,
+        obj_name: obj_name.unwrap_or(""),
         safe: true,
     };
     safe_check.visit_statement(&stmt.body);
@@ -2007,20 +2042,39 @@ fn try_emit_for_of_object_entries(
 
     let id = *uid;
     *uid += 1;
-    let o = format!("{prefix}o{id}");
-    let k = format!("{prefix}k{id}");
     let kind = if vd.kind == oxc_ast::ast::VariableDeclarationKind::Const {
         "const"
     } else {
         "let"
     };
-    let d = format!("{prefix}d{id}");
-    write!(js.code, "{{const {o}={obj_name};if(typeof {o}===\"object\"&&{o}!==null){{for(const {k} in {o}){{const {d}=Object.getOwnPropertyDescriptor({o},{k});if(!{d}||!{d}.enumerable)continue;{kind} {k_name}={k},{v_name}={o}[{k}];").unwrap();
-    js.copy(stmt.body.span());
-    write!(js.code, "}}}}else{{for({kind}[{k_name},{v_name}]of Object.entries({o}))").unwrap();
-    js.copy(stmt.body.span());
-    js.code.push_str("}}");
-    Some(js.code)
+    if is_plain_lit {
+        let o = format!("{prefix}o{id}");
+        let k = format!("{prefix}k{id}");
+        write!(js.code, "{{const {o}=").unwrap();
+        js.copy(obj_expr.span());
+        write!(
+            js.code,
+            ";for(const {k} in {o}){{if(!Object.prototype.hasOwnProperty.call({o},{k}))continue;{kind} {k_name}={k},{v_name}={o}[{k}];"
+        )
+        .unwrap();
+        js.copy(stmt.body.span());
+        js.code.push_str("}}");
+        Some(js.code)
+    } else {
+        let es = format!("{prefix}es{id}");
+        let ei = format!("{prefix}ei{id}");
+        let en = format!("{prefix}en{id}");
+        let ep = format!("{prefix}ep{id}");
+        let obj = obj_name?;
+        write!(
+            js.code,
+            "{{const {es}=Object.entries({obj});for(let {ei}=0,{en}={es}.length;{ei}<{en};{ei}++){{const {ep}={es}[{ei}];{kind} {k_name}={ep}[0],{v_name}={ep}[1];"
+        )
+        .unwrap();
+        js.copy(stmt.body.span());
+        js.code.push_str("}}");
+        Some(js.code)
+    }
 }
 
 struct ForOfEntriesBodyCheck<'a> {

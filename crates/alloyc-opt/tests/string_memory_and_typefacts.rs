@@ -182,8 +182,8 @@ export function sumCsv(csv) {
         "expected all 4 sites fused:\n{code}"
     );
     assert!(
-        code.contains("Object.getOwnPropertyDescriptor("),
-        "{code}"
+        code.contains("Object.entries(obj);for(let "),
+        "external for-of Object.entries must snapshot before iterating to prevent getter/coercion interleaving:\n{code}"
     );
     assert!(code.contains(".set(("), "{code}");
     assert!(
