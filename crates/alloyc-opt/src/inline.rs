@@ -30,6 +30,7 @@ pub struct InlineOutput {
 struct InlineCandidate {
     params: Vec<String>,
     body_src: String,
+    body_start: usize,
     param_use_spans: Vec<(usize, usize, usize)>, // (rel_start, rel_end, param_idx)
     param_use_counts: Vec<usize>,
     param_first_use_pos: Vec<Option<usize>>,
@@ -60,6 +61,15 @@ pub fn run_inline_pass_for_target(
     program: &Program<'_>,
     source: &str,
     target: &TargetProfile,
+) -> InlineOutput {
+    run_inline_mapped(program, source, target, &mut Default::default())
+}
+
+pub(crate) fn run_inline_mapped(
+    program: &Program<'_>,
+    source: &str,
+    target: &TargetProfile,
+    origins: &mut crate::sourcemap::EditOrigins,
 ) -> InlineOutput {
     let reassigned = collect_reassigned(program);
     let candidates = collect_inline_candidates(program, source, &reassigned);
@@ -135,6 +145,7 @@ pub fn run_inline_pass_for_target(
 
     let _prefix = pick_safe_prefix(source, "__ak_in");
     let mut inliner = CallInliner {
+        origins,
         source,
         candidates: &candidates,
         allowed: &allowed,
@@ -749,6 +760,7 @@ fn analyze_candidate<'a>(
     Some(InlineCandidate {
         params: param_names,
         body_src,
+        body_start,
         param_use_spans: analyzer.use_spans,
         param_use_counts: analyzer.use_counts,
         param_first_use_pos: analyzer.param_first_use_pos,
@@ -1128,6 +1140,7 @@ struct ConstBindingEntry<'a> {
 }
 
 struct CallInliner<'a, 'c> {
+    origins: &'c mut crate::sourcemap::EditOrigins,
     source: &'a str,
     candidates: &'c FxHashMap<String, InlineCandidate>,
     allowed: &'c FxHashSet<String>,
@@ -1463,6 +1476,7 @@ impl<'a> CallInliner<'a, '_> {
 
         // Apply parameter substitutions into `cand.body_src`
         let mut sub_edits: Vec<TextEdit> = Vec::with_capacity(cand.param_use_spans.len());
+        let mut arguments = FxHashMap::default();
         for &(rel_s, rel_e, pidx) in &cand.param_use_spans {
             let arg_expr = arg_exprs[pidx];
             let asp = arg_expr.span();
@@ -1481,8 +1495,25 @@ impl<'a> CallInliner<'a, '_> {
             } else {
                 format!("({arg_src})")
             };
+            if self.origins.enabled() {
+                let prefix = if needs_deref { "(0," } else { "(" };
+                arguments.insert(rel_s, (prefix.len(), asp.start as usize..asp.end as usize));
+            }
             sub_edits.push(TextEdit::new(rel_s, rel_e, repl));
         }
+        // Keep the callee's spelling and the caller's substituted expressions
+        // distinct even when they originate in different TypeScript files.
+        let call_site = (call.span.start as usize, call.span.end as usize);
+        self.origins.body(
+            call_site,
+            1, // opening parenthesis
+            cand.body_start..cand.body_start + cand.body_src.len(),
+            &sub_edits,
+            |origins, at, change| {
+                let (prefix, span) = &arguments[&change.start];
+                origins.copy(call_site, at + prefix, span.clone());
+            },
+        );
         let inlined_body = alloyc_mir::apply_text_edits(&cand.body_src, &sub_edits);
         self.edits.push(TextEdit::new(
             call.span.start as usize,

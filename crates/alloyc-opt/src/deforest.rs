@@ -6,7 +6,9 @@ use oxc_ast::ast::{
     Statement, UnaryOperator,
 };
 use oxc_ast_visit::{walk, Visit};
-use oxc_span::GetSpan;
+use oxc_span::{GetSpan, Span};
+use std::fmt::Write;
+use crate::sourcemap::EditOrigins;
 
 #[derive(Debug)]
 pub struct DeforestOutput {
@@ -34,6 +36,15 @@ pub fn run_deforest_pass_for_target(
     source: &str,
     target: &TargetProfile,
 ) -> DeforestOutput {
+    run_deforest_mapped(program, source, target, &mut Default::default())
+}
+
+pub(crate) fn run_deforest_mapped(
+    program: &Program<'_>,
+    source: &str,
+    target: &TargetProfile,
+    origins: &mut EditOrigins,
+) -> DeforestOutput {
     // Fast-path bailout: every deforest pattern requires `.map`, `.filter`, `.flatMap`, `.entries`, `.split`, or `Math`.
     if !source.contains(".map")
         && !source.contains(".filter")
@@ -57,6 +68,7 @@ pub fn run_deforest_pass_for_target(
     let entries_loop = target.object_entries_loop;
     let mut visitor = DeforestVisitor {
         source,
+        origins,
         prefix,
         fuse_join,
         prealloc_map,
@@ -345,23 +357,29 @@ fn is_safe_inline_expr(expr: &Expression<'_>) -> bool {
     chk.safe
 }
 
+#[derive(Clone, Copy)]
+enum CallbackBody {
+    Source(Span),
+    Builtin(&'static str),
+}
+
 #[derive(Clone)]
 struct UnaryCb {
     param: String,
-    body_src: String,
+    body: CallbackBody,
     is_pure: bool,
     is_coercion_free: bool,
     /// When `body_expr` is a small pure array literal `[e0, e1, ...]` (1..=4 non-spread,
     /// non-elision elements), stores each element's source for zero-alloc `mapMulti` fusion!
-    flat_array_elems: Option<Vec<String>>,
+    flat_array_elems: Option<Vec<Span>>,
 }
 
 #[derive(Clone)]
 struct ReduceCb {
     acc_param: String,
     val_param: String,
-    body_src: String,
-    init_src: String,
+    body: Span,
+    init: Span,
     is_pure: bool,
 }
 
@@ -369,13 +387,12 @@ struct ReduceCb {
 struct EntryCb {
     key_param: Option<String>,
     val_param: Option<String>,
-    body_src: String,
+    body: Span,
     is_pure: bool,
 }
 
 fn extract_unary_cb(
     arg: &Argument<'_>,
-    source: &str,
     scope: &ScopeStack<'_>,
 ) -> Option<UnaryCb> {
     let expr = unwrap_parens(arg.as_expression()?);
@@ -386,7 +403,11 @@ fn extract_unary_cb(
         if matches!(name, "Boolean" | "Number" | "String") && !scope.is_shadowed(name) {
             return Some(UnaryCb {
                 param: "__v".to_string(),
-                body_src: format!("{name}(__v)"),
+                body: CallbackBody::Builtin(match name {
+                    "Boolean" => "Boolean(__v)",
+                    "Number" => "Number(__v)",
+                    _ => "String(__v)",
+                }),
                 is_pure: name == "Boolean",
                 is_coercion_free: name == "Boolean",
                 flat_array_elems: None,
@@ -424,7 +445,7 @@ fn extract_unary_cb(
                     }
                     _ => {
                         if let Some(e) = el.as_expression() {
-                            elems.push(span_text(source, e.span()).to_string());
+                            elems.push(e.span());
                         } else {
                             ok = false;
                             break;
@@ -438,14 +459,14 @@ fn extract_unary_cb(
     };
     Some(UnaryCb {
         param: id.name.as_str().to_string(),
-        body_src: span_text(source, body_expr.span()).to_string(),
+        body: CallbackBody::Source(body_expr.span()),
         is_pure: is_statically_pure_cb_expr(body_expr),
         is_coercion_free: is_coercion_free_cb_expr(body_expr),
         flat_array_elems,
     })
 }
 
-fn extract_reduce_cb(call: &CallExpression<'_>, source: &str) -> Option<ReduceCb> {
+fn extract_reduce_cb(call: &CallExpression<'_>) -> Option<ReduceCb> {
     if call.arguments.len() != 2 {
         return None;
     }
@@ -479,15 +500,15 @@ fn extract_reduce_cb(call: &CallExpression<'_>, source: &str) -> Option<ReduceCb
     Some(ReduceCb {
         acc_param: acc_id.name.as_str().to_string(),
         val_param: val_id.name.as_str().to_string(),
-        body_src: span_text(source, body_expr.span()).to_string(),
-        init_src: span_text(source, init_expr.span()).to_string(),
+        body: body_expr.span(),
+        init: init_expr.span(),
         // `is_pure` requires BOTH callback AND initialValue to be pure (e.g. `xs.pop()` must NOT
         // be hoisted ahead of prior `.map()` stages!).
         is_pure: is_statically_pure_cb_expr(body_expr) && is_statically_pure_cb_expr(init_expr),
     })
 }
 
-fn extract_entry_cb(arg: &Argument<'_>, source: &str) -> Option<EntryCb> {
+fn extract_entry_cb(arg: &Argument<'_>) -> Option<EntryCb> {
     let expr = unwrap_parens(arg.as_expression()?);
     let Expression::ArrowFunctionExpression(arrow) = expr else {
         return None;
@@ -531,7 +552,7 @@ fn extract_entry_cb(arg: &Argument<'_>, source: &str) -> Option<EntryCb> {
     Some(EntryCb {
         key_param,
         val_param,
-        body_src: span_text(source, body_expr.span()).to_string(),
+        body: body_expr.span(),
         is_pure: is_statically_pure_cb_expr(body_expr),
     })
 }
@@ -591,7 +612,7 @@ struct ArrayPipeline<'a> {
     base: &'a Expression<'a>,
     stages: Vec<ArrayStage>,
     terminal: ArrayTerminal,
-    tail_src: String,
+    tail: Span,
 }
 
 struct EntriesPipeline<'a> {
@@ -600,7 +621,7 @@ struct EntriesPipeline<'a> {
     mapped_entry: Option<EntryCb>,
     post_stages: Vec<ArrayStage>,
     terminal: ArrayTerminal,
-    tail_src: String,
+    tail: Span,
 }
 
 fn is_object_entries_call<'a>(expr: &'a Expression<'a>, scope: &ScopeStack<'_>) -> Option<&'a Expression<'a>> {
@@ -652,36 +673,36 @@ fn match_array_pipeline_from_call<'a>(
     let outer_method = outer_me.property.name.as_str();
     let (terminal, mut cur): (ArrayTerminal, &'a Expression<'a>) = match outer_method {
         "map" if call.arguments.len() == 1 => {
-            rev_stages.push(ArrayStage::Map(extract_unary_cb(&call.arguments[0], source, scope)?));
+            rev_stages.push(ArrayStage::Map(extract_unary_cb(&call.arguments[0], scope)?));
             (ArrayTerminal::ToArray, &outer_me.object)
         }
         "filter" if call.arguments.len() == 1 => {
-            rev_stages.push(ArrayStage::Filter(extract_unary_cb(&call.arguments[0], source, scope)?));
+            rev_stages.push(ArrayStage::Filter(extract_unary_cb(&call.arguments[0], scope)?));
             (ArrayTerminal::ToArray, &outer_me.object)
         }
         "flatMap" if call.arguments.len() == 1 => {
-            rev_stages.push(ArrayStage::FlatMap(extract_unary_cb(&call.arguments[0], source, scope)?));
+            rev_stages.push(ArrayStage::FlatMap(extract_unary_cb(&call.arguments[0], scope)?));
             (ArrayTerminal::ToArray, &outer_me.object)
         }
-        "reduce" => (ArrayTerminal::Reduce(extract_reduce_cb(call, source)?), &outer_me.object),
+        "reduce" => (ArrayTerminal::Reduce(extract_reduce_cb(call)?), &outer_me.object),
         "some" if call.arguments.len() == 1 => (
-            ArrayTerminal::Some(extract_unary_cb(&call.arguments[0], source, scope)?),
+            ArrayTerminal::Some(extract_unary_cb(&call.arguments[0], scope)?),
             &outer_me.object,
         ),
         "every" if call.arguments.len() == 1 => (
-            ArrayTerminal::Every(extract_unary_cb(&call.arguments[0], source, scope)?),
+            ArrayTerminal::Every(extract_unary_cb(&call.arguments[0], scope)?),
             &outer_me.object,
         ),
         "find" if call.arguments.len() == 1 => (
-            ArrayTerminal::Find(extract_unary_cb(&call.arguments[0], source, scope)?),
+            ArrayTerminal::Find(extract_unary_cb(&call.arguments[0], scope)?),
             &outer_me.object,
         ),
         "findIndex" if call.arguments.len() == 1 => (
-            ArrayTerminal::FindIndex(extract_unary_cb(&call.arguments[0], source, scope)?),
+            ArrayTerminal::FindIndex(extract_unary_cb(&call.arguments[0], scope)?),
             &outer_me.object,
         ),
         "forEach" if call.arguments.len() == 1 => (
-            ArrayTerminal::ForEach(extract_unary_cb(&call.arguments[0], source, scope)?),
+            ArrayTerminal::ForEach(extract_unary_cb(&call.arguments[0], scope)?),
             &outer_me.object,
         ),
         "slice" if call.arguments.len() == 2 => {
@@ -732,21 +753,21 @@ fn match_array_pipeline_from_call<'a>(
         }
         match me.property.name.as_str() {
             "map" => {
-                let Some(cb) = extract_unary_cb(&inner_call.arguments[0], source, scope) else {
+                let Some(cb) = extract_unary_cb(&inner_call.arguments[0], scope) else {
                     break;
                 };
                 rev_stages.push(ArrayStage::Map(cb));
                 cur = &me.object;
             }
             "filter" => {
-                let Some(cb) = extract_unary_cb(&inner_call.arguments[0], source, scope) else {
+                let Some(cb) = extract_unary_cb(&inner_call.arguments[0], scope) else {
                     break;
                 };
                 rev_stages.push(ArrayStage::Filter(cb));
                 cur = &me.object;
             }
             "flatMap" => {
-                let Some(cb) = extract_unary_cb(&inner_call.arguments[0], source, scope) else {
+                let Some(cb) = extract_unary_cb(&inner_call.arguments[0], scope) else {
                     break;
                 };
                 rev_stages.push(ArrayStage::FlatMap(cb));
@@ -813,15 +834,13 @@ fn match_array_pipeline_from_call<'a>(
     }
 
     rev_stages.reverse();
-    let base_end = cur.span().end as usize;
-    let call_end = call.span.end as usize;
-    let tail_src = source[base_end..call_end].to_string();
+    let tail = Span::new(cur.span().end, call.span.end);
 
     Some(ArrayPipeline {
         base: cur,
         stages: rev_stages,
         terminal,
-        tail_src,
+        tail,
     })
 }
 
@@ -846,14 +865,12 @@ fn match_filter_length<'a>(
         return None;
     }
     pipe.terminal = ArrayTerminal::Length;
-    pipe.tail_src.push_str(".length");
     Some(pipe)
 }
 
 /// Match zero-tuple `Object.entries(obj).filter(([k,v]) => ...).map(([k,v]) => ...)[...]`!
 fn match_entries_pipeline_from_call<'a>(
     call: &'a CallExpression<'a>,
-    source: &str,
     scope: &ScopeStack<'_>,
 ) -> Option<EntriesPipeline<'a>> {
     let Expression::StaticMemberExpression(outer_me) = unwrap_parens(&call.callee) else {
@@ -901,38 +918,38 @@ fn match_entries_pipeline_from_call<'a>(
         if mapped_entry.is_none() {
             match method {
                 "filter" if c.arguments.len() == 1 => {
-                    entry_filters.push(extract_entry_cb(&c.arguments[0], source)?);
+                    entry_filters.push(extract_entry_cb(&c.arguments[0])?);
                 }
                 "map" if c.arguments.len() == 1 => {
-                    mapped_entry = Some(extract_entry_cb(&c.arguments[0], source)?);
+                    mapped_entry = Some(extract_entry_cb(&c.arguments[0])?);
                 }
                 _ => return None,
             }
         } else {
             match method {
                 "map" if c.arguments.len() == 1 => {
-                    post_stages.push(ArrayStage::Map(extract_unary_cb(&c.arguments[0], source, scope)?));
+                    post_stages.push(ArrayStage::Map(extract_unary_cb(&c.arguments[0], scope)?));
                 }
                 "filter" if c.arguments.len() == 1 => {
-                    post_stages.push(ArrayStage::Filter(extract_unary_cb(&c.arguments[0], source, scope)?));
+                    post_stages.push(ArrayStage::Filter(extract_unary_cb(&c.arguments[0], scope)?));
                 }
                 "reduce" if is_last => {
-                    terminal = ArrayTerminal::Reduce(extract_reduce_cb(c, source)?);
+                    terminal = ArrayTerminal::Reduce(extract_reduce_cb(c)?);
                 }
                 "some" if is_last && c.arguments.len() == 1 => {
-                    terminal = ArrayTerminal::Some(extract_unary_cb(&c.arguments[0], source, scope)?);
+                    terminal = ArrayTerminal::Some(extract_unary_cb(&c.arguments[0], scope)?);
                 }
                 "every" if is_last && c.arguments.len() == 1 => {
-                    terminal = ArrayTerminal::Every(extract_unary_cb(&c.arguments[0], source, scope)?);
+                    terminal = ArrayTerminal::Every(extract_unary_cb(&c.arguments[0], scope)?);
                 }
                 "find" if is_last && c.arguments.len() == 1 => {
-                    terminal = ArrayTerminal::Find(extract_unary_cb(&c.arguments[0], source, scope)?);
+                    terminal = ArrayTerminal::Find(extract_unary_cb(&c.arguments[0], scope)?);
                 }
                 "findIndex" if is_last && c.arguments.len() == 1 => {
-                    terminal = ArrayTerminal::FindIndex(extract_unary_cb(&c.arguments[0], source, scope)?);
+                    terminal = ArrayTerminal::FindIndex(extract_unary_cb(&c.arguments[0], scope)?);
                 }
                 "forEach" if is_last && c.arguments.len() == 1 => {
-                    terminal = ArrayTerminal::ForEach(extract_unary_cb(&c.arguments[0], source, scope)?);
+                    terminal = ArrayTerminal::ForEach(extract_unary_cb(&c.arguments[0], scope)?);
                 }
                 _ => return None,
             }
@@ -987,9 +1004,7 @@ fn match_entries_pipeline_from_call<'a>(
         }
     }
 
-    let entries_end = cur.span().end as usize;
-    let call_end = call.span.end as usize;
-    let tail_src = source[entries_end..call_end].to_string();
+    let tail = Span::new(cur.span().end, call.span.end);
 
     Some(EntriesPipeline {
         obj_expr,
@@ -997,13 +1012,106 @@ fn match_entries_pipeline_from_call<'a>(
         mapped_entry,
         post_stages,
         terminal,
-        tail_src,
+        tail,
     })
+}
+
+/// Build the replacement in output order. Only ranges appended directly from
+/// the input carry origins. In particular, a guard's fallback and the hot
+/// loop can both contain the same callback, at distinct generated offsets.
+struct Emission<'a> {
+    source: &'a str,
+    edit: Span,
+    origins: &'a mut EditOrigins,
+    code: String,
+}
+
+impl<'a> Emission<'a> {
+    fn new(source: &'a str, edit: Span, origins: &'a mut EditOrigins) -> Self {
+        Self { source, edit, origins, code: String::new() }
+    }
+
+    fn copy(&mut self, span: Span) {
+        if self.origins.enabled() {
+            self.origins.copy(
+                (self.edit.start as usize, self.edit.end as usize),
+                self.code.len(),
+                span.start as usize..span.end as usize,
+            );
+        }
+        self.code.push_str(span_text(self.source, span));
+    }
+
+    fn callback(&mut self, cb: &UnaryCb) {
+        match cb.body {
+            CallbackBody::Source(span) => self.copy(span),
+            CallbackBody::Builtin(text) => self.code.push_str(text),
+        }
+    }
+
+    fn stage(&mut self, stage: &ArrayStage, cur: &str) {
+        match stage {
+            ArrayStage::Map(cb) => {
+                write!(self.code, "{{const {}={cur};{cur}=(", cb.param).unwrap();
+                self.callback(cb);
+                self.code.push_str(");}");
+            }
+            ArrayStage::Filter(cb) => {
+                write!(self.code, "{{const {}={cur};if(!(", cb.param).unwrap();
+                self.callback(cb);
+                self.code.push_str("))continue;}");
+            }
+            ArrayStage::FlatMap(_) => unreachable!("flatMap has its own nested loop"),
+        }
+    }
+
+    fn reduce_init(&mut self, cb: &ReduceCb, out: &str) {
+        write!(self.code, "let {out}=(").unwrap();
+        self.copy(cb.init);
+        self.code.push_str(");");
+    }
+
+    fn terminal(&mut self, term: &ArrayTerminal, out: &str, cur: &str, prefix: &str, id: usize) {
+        match term {
+            ArrayTerminal::Reduce(cb) => {
+                write!(self.code, "{{const {}={out},{}={cur};{out}=(", cb.acc_param, cb.val_param).unwrap();
+                self.copy(cb.body);
+                self.code.push_str(");}");
+            }
+            ArrayTerminal::Some(cb) | ArrayTerminal::Find(cb) | ArrayTerminal::FindIndex(cb) => {
+                write!(self.code, "{{const {}={cur};if(", cb.param).unwrap();
+                self.callback(cb);
+                match term {
+                    ArrayTerminal::Some(_) => self.code.push_str(")return true;}"),
+                    ArrayTerminal::Find(_) => write!(self.code, ")return {cur};}}").unwrap(),
+                    _ => write!(self.code, ")return {prefix}fi{id};}}{prefix}fi{id}++;").unwrap(),
+                }
+            }
+            ArrayTerminal::Every(cb) => {
+                write!(self.code, "{{const {}={cur};if(!(", cb.param).unwrap();
+                self.callback(cb);
+                self.code.push_str("))return false;}");
+            }
+            ArrayTerminal::ForEach(cb) => {
+                write!(self.code, "{{const {}={cur};(", cb.param).unwrap();
+                self.callback(cb);
+                self.code.push_str(");}");
+            }
+            _ => unreachable!("expected a terminal with a callback"),
+        }
+    }
+
+    fn finish(mut self, base: Span) -> String {
+        self.code.push_str("})(");
+        self.copy(base);
+        self.code.push(')');
+        self.code
+    }
 }
 
 fn emit_array_pipeline(
     pipe: &ArrayPipeline<'_>,
-    source: &str,
+    mut js: Emission<'_>,
     prefix: &str,
     prealloc_map: bool,
     uid: &mut usize,
@@ -1015,7 +1123,6 @@ fn emit_array_pipeline(
     let n = format!("{prefix}n{id}");
     let out = format!("{prefix}o{id}");
     let cur = format!("{prefix}v{id}");
-    let base_src = span_text(source, pipe.base.span());
 
     let has_filter_or_flatmap = pipe
         .stages
@@ -1023,27 +1130,47 @@ fn emit_array_pipeline(
         .any(|s| matches!(s, ArrayStage::Filter(_) | ArrayStage::FlatMap(_)));
     let use_prealloc =
         prealloc_map && !has_filter_or_flatmap && matches!(pipe.terminal, ArrayTerminal::ToArray);
-    let mut body = String::new();
+
+    // Audit #17 Round 3 (`deforest`): native `.map`/`.filter`/`.flatMap`/`.slice` invoke
+    // `ArraySpeciesCreate(a, len)`, which reads `a.constructor` (observable getter!).
+    // For non-literal bases, guard with `Object.getOwnPropertyDescriptor(a, "constructor") !== void 0
+    // || Object.getPrototypeOf(a) !== Array.prototype` (getter-free inspection!) so any custom
+    // `constructor` descriptor or `Array` subclass falls straight back to the native chain.
+    let needs_species_guard =
+        !matches!(unwrap_parens(pipe.base), Expression::ArrayExpression(_))
+            && (!pipe.stages.is_empty()
+                || matches!(
+                    pipe.terminal,
+                    ArrayTerminal::ToArray | ArrayTerminal::SliceTake(_)
+                ));
+    if needs_species_guard {
+        write!(js.code, "(({a})=>{{if(!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},\"constructor\")!==void 0||Object.getPrototypeOf({a})!==Array.prototype)return {a}").unwrap();
+    } else {
+        write!(js.code, "(({a})=>{{if(!Array.isArray({a}))return {a}").unwrap();
+    }
+    js.copy(pipe.tail);
+    if matches!(pipe.terminal, ArrayTerminal::Length) {
+        js.code.push_str(".length");
+    }
+    js.code.push(';');
 
     // Terminal-specific preamble
     match &pipe.terminal {
         ArrayTerminal::ToArray if use_prealloc => {
             // Cap `new Array(n)` prealloc at 65536 (V8 `kInitialMaxFastElementArray`) so
             // huge arrays never drop into dictionary mode up front.
-            body.push_str(&format!(
+            js.code.push_str(&format!(
                 "const {n}={a}.length,{out}={n}<=65536?new Array({n}):[];"
             ));
         }
-        ArrayTerminal::ToArray => body.push_str(&format!("const {out}=[];")),
+        ArrayTerminal::ToArray => js.code.push_str(&format!("const {out}=[];")),
         ArrayTerminal::SliceTake(lim) => {
-            body.push_str(&format!("const {out}=[],{prefix}k{id}=({lim});if({prefix}k{id}<=0)return {out};"));
+            js.code.push_str(&format!("const {out}=[],{prefix}k{id}=({lim});if({prefix}k{id}<=0)return {out};"));
         }
-        ArrayTerminal::Reduce(rcb) => {
-            body.push_str(&format!("let {out}=({});", rcb.init_src));
-        }
-        ArrayTerminal::Length => body.push_str(&format!("let {out}=0;")),
-        ArrayTerminal::Join(_) => body.push_str(&format!("let {out}=\"\",{prefix}f{id}=true;")),
-        ArrayTerminal::FindIndex(_) => body.push_str(&format!("let {prefix}fi{id}=0;")),
+        ArrayTerminal::Reduce(rcb) => js.reduce_init(rcb, &out),
+        ArrayTerminal::Length => js.code.push_str(&format!("let {out}=0;")),
+        ArrayTerminal::Join(_) => js.code.push_str(&format!("let {out}=\"\",{prefix}f{id}=true;")),
+        ArrayTerminal::FindIndex(_) => js.code.push_str(&format!("let {prefix}fi{id}=0;")),
         ArrayTerminal::Some(_)
         | ArrayTerminal::Every(_)
         | ArrayTerminal::Find(_)
@@ -1052,9 +1179,9 @@ fn emit_array_pipeline(
 
     // Loop header
     if use_prealloc {
-        body.push_str(&format!("for(let {i}=0;{i}<{n};{i}++){{"));
+        js.code.push_str(&format!("for(let {i}=0;{i}<{n};{i}++){{"));
     } else {
-        body.push_str(&format!("for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{"));
+        js.code.push_str(&format!("for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{"));
     }
 
     // Sparse-hole handling (Audit #7 D7-1 & D7-2 + Audit #12 R12-11!)
@@ -1070,28 +1197,28 @@ fn emit_array_pipeline(
     // BEFORE `Get(a, i)` (`a[i]`)! Checking `cur === void 0` first skipped `Proxy.has` traps
     // when `Proxy.has` returns `false` for an element whose `Get` returns non-undefined!
     if use_prealloc {
-        body.push_str(&format!("if(!({i} in {a}))continue;let {cur}={a}[{i}];"));
+        js.code.push_str(&format!("if(!({i} in {a}))continue;let {cur}={a}[{i}];"));
     } else if let ArrayTerminal::Join(sep) = &pipe.terminal
         && !has_filter_or_flatmap
     {
-        body.push_str(&format!(
+        js.code.push_str(&format!(
             "if(!({i} in {a})){{if({prefix}f{id}){prefix}f{id}=false;else {out}+={sep};continue;}}let {cur}={a}[{i}];"
         ));
     } else if sparse_preserving_map_only {
         if matches!(pipe.terminal, ArrayTerminal::SliceTake(_)) {
-            body.push_str(&format!(
+            js.code.push_str(&format!(
                 "if(!({i} in {a})){{{out}.length++;if({out}.length>={prefix}k{id})break;continue;}}let {cur}={a}[{i}];"
             ));
         } else {
-            body.push_str(&format!(
+            js.code.push_str(&format!(
                 "if(!({i} in {a})){{{out}.length++;continue;}}let {cur}={a}[{i}];"
             ));
         }
     } else if sparse_find_on_map_only {
         // `.map(f).find(p)` visits holes left by `.map` as `undefined` without calling `f`!
-        body.push_str(&format!("let {cur};if({i} in {a}){{{cur}={a}[{i}];"));
+        js.code.push_str(&format!("let {cur};if({i} in {a}){{{cur}={a}[{i}];"));
     } else {
-        body.push_str(&format!("if(!({i} in {a}))continue;let {cur}={a}[{i}];"));
+        js.code.push_str(&format!("if(!({i} in {a}))continue;let {cur}={a}[{i}];"));
     }
 
     // Pipeline stages (CBV lexical block per stage to prevent param name collisions!)
@@ -1099,47 +1226,37 @@ fn emit_array_pipeline(
     let mut open_flatmap_braces = 0usize;
     for (stage_idx, stage) in pipe.stages.iter().enumerate() {
         match stage {
-            ArrayStage::Map(cb) => {
-                body.push_str(&format!(
-                    "{{const {p}={cur};{cur}=({b});}}",
-                    p = cb.param,
-                    b = cb.body_src
-                ));
-            }
-            ArrayStage::Filter(cb) => {
-                body.push_str(&format!(
-                    "{{const {p}={cur};if(!({b}))continue;}}",
-                    p = cb.param,
-                    b = cb.body_src
-                ));
-            }
+            ArrayStage::Map(_) | ArrayStage::Filter(_) => js.stage(stage, &cur),
             ArrayStage::FlatMap(cb) => {
                 let fi = format!("{prefix}fj{id}_{stage_idx}");
                 if let Some(elems) = &cb.flat_array_elems {
                     // Zero-allocation `mapMulti` literal-array expansion: never allocates `[e0, e1, ...]`!
-                    let mut selector = String::new();
-                    for (ei, elem_src) in elems.iter().enumerate() {
-                        if ei + 1 < elems.len() {
-                            selector.push_str(&format!("{fi}==={ei}?({elem_src}):"));
-                        } else {
-                            selector.push_str(&format!("({elem_src})"));
-                        }
-                    }
-                    body.push_str(&format!(
-                        "{{const {p}={cur};for(let {fi}=0;{fi}<{len};{fi}++){{let {cur}={selector};",
+                    write!(
+                        js.code,
+                        "{{const {p}={cur};for(let {fi}=0;{fi}<{len};{fi}++){{let {cur}=",
                         p = cb.param,
                         len = elems.len(),
-                    ));
+                    ).unwrap();
+                    for (ei, &elem) in elems.iter().enumerate() {
+                        if ei + 1 < elems.len() {
+                            write!(js.code, "{fi}==={ei}?").unwrap();
+                        }
+                        js.code.push('(');
+                        js.copy(elem);
+                        js.code.push(')');
+                        if ei + 1 < elems.len() {
+                            js.code.push(':');
+                        }
+                    }
+                    js.code.push(';');
                     open_flatmap_braces += 2;
                 } else {
                     let fm = format!("{prefix}fm{id}_{stage_idx}");
                     let fa = format!("{prefix}fa{id}_{stage_idx}");
                     let fl = format!("{prefix}fl{id}_{stage_idx}");
-                    body.push_str(&format!(
-                        "{{const {p}={cur};{cur}=({b});}}const {fm}={cur},{fa}=Array.isArray({fm}),{fl}={fa}?{fm}.length:1;for(let {fi}=0;{fi}<{fl};{fi}++){{if({fa}&&!({fi} in {fm}))continue;let {cur}={fa}?{fm}[{fi}]:{fm};",
-                        p = cb.param,
-                        b = cb.body_src
-                    ));
+                    write!(js.code, "{{const {}={cur};{cur}=(", cb.param).unwrap();
+                    js.callback(cb);
+                    write!(js.code, ");}}const {fm}={cur},{fa}=Array.isArray({fm}),{fl}={fa}?{fm}.length:1;for(let {fi}=0;{fi}<{fl};{fi}++){{if({fa}&&!({fi} in {fm}))continue;let {cur}={fa}?{fm}[{fi}]:{fm};").unwrap();
                     open_flatmap_braces += 1;
                 }
             }
@@ -1147,16 +1264,16 @@ fn emit_array_pipeline(
     }
 
     if sparse_find_on_map_only {
-        body.push('}');
+        js.code.push('}');
     }
 
     // Terminal body
     match &pipe.terminal {
         ArrayTerminal::ToArray if use_prealloc => {
-            body.push_str(&format!("{out}[{i}]={cur};"));
+            js.code.push_str(&format!("{out}[{i}]={cur};"));
         }
         ArrayTerminal::ToArray => {
-            body.push_str(&format!("{out}.push({cur});"));
+            js.code.push_str(&format!("{out}.push({cur});"));
         }
         ArrayTerminal::SliceTake(_) => {
             let stop = if open_flatmap_braces > 0 {
@@ -1164,116 +1281,55 @@ fn emit_array_pipeline(
             } else {
                 "break;".to_string()
             };
-            body.push_str(&format!(
+            js.code.push_str(&format!(
                 "{out}.push({cur});if({out}.length>={prefix}k{id}){stop}"
             ));
         }
-        ArrayTerminal::Reduce(rcb) => {
-            body.push_str(&format!(
-                "{{const {ap}={out},{vp}={cur};{out}=({b});}}",
-                ap = rcb.acc_param,
-                vp = rcb.val_param,
-                b = rcb.body_src
-            ));
-        }
-        ArrayTerminal::Some(cb) => {
-            body.push_str(&format!(
-                "{{const {p}={cur};if({b})return true;}}",
-                p = cb.param,
-                b = cb.body_src
-            ));
-        }
-        ArrayTerminal::Every(cb) => {
-            body.push_str(&format!(
-                "{{const {p}={cur};if(!({b}))return false;}}",
-                p = cb.param,
-                b = cb.body_src
-            ));
-        }
-        ArrayTerminal::Find(cb) => {
-            body.push_str(&format!(
-                "{{const {p}={cur};if({b})return {cur};}}",
-                p = cb.param,
-                b = cb.body_src
-            ));
-        }
-        ArrayTerminal::FindIndex(cb) => {
-            body.push_str(&format!(
-                "{{const {p}={cur};if({b})return {prefix}fi{id};}}{prefix}fi{id}++;",
-                p = cb.param,
-                b = cb.body_src
-            ));
-        }
-        ArrayTerminal::ForEach(cb) => {
-            body.push_str(&format!(
-                "{{const {p}={cur};({b});}}",
-                p = cb.param,
-                b = cb.body_src
-            ));
+        ArrayTerminal::Reduce(_) | ArrayTerminal::Some(_) | ArrayTerminal::Every(_)
+        | ArrayTerminal::Find(_) | ArrayTerminal::FindIndex(_) | ArrayTerminal::ForEach(_) => {
+            js.terminal(&pipe.terminal, &out, &cur, prefix, id);
         }
         ArrayTerminal::Length => {
-            body.push_str(&format!("{out}++;"));
+            js.code.push_str(&format!("{out}++;"));
         }
         ArrayTerminal::Join(sep) => {
             // Exact ECMA-262 Array.prototype.join semantics:
             //   - `null` / `undefined` -> `""`
             //   - template `${v}` calls `ToString(v)` (toString before valueOf, throws on Symbol)
-            body.push_str(&format!(
+            js.code.push_str(&format!(
                 "if({prefix}f{id}){prefix}f{id}=false;else {out}+={sep};{out}+={cur}==null?\"\":`${{{cur}}}`;"
             ));
         }
     }
 
     for _ in 0..open_flatmap_braces {
-        body.push('}');
+        js.code.push('}');
     }
-    body.push('}');
+    js.code.push('}');
 
     // Terminal return (preserve exact sparse trailing-hole length when n > 65536 fell back to `[]`).
     if use_prealloc {
-        body.push_str(&format!("if({n}>65536&&{out}.length!=={n}){out}.length={n};"));
+        js.code.push_str(&format!("if({n}>65536&&{out}.length!=={n}){out}.length={n};"));
     }
     match &pipe.terminal {
         ArrayTerminal::ToArray
         | ArrayTerminal::SliceTake(_)
         | ArrayTerminal::Reduce(_)
         | ArrayTerminal::Length
-        | ArrayTerminal::Join(_) => body.push_str(&format!("return {out};")),
-        ArrayTerminal::Some(_) => body.push_str("return false;"),
-        ArrayTerminal::Every(_) => body.push_str("return true;"),
-        ArrayTerminal::Find(_) => body.push_str("return void 0;"),
-        ArrayTerminal::FindIndex(_) => body.push_str("return -1;"),
+        | ArrayTerminal::Join(_) => js.code.push_str(&format!("return {out};")),
+        ArrayTerminal::Some(_) => js.code.push_str("return false;"),
+        ArrayTerminal::Every(_) => js.code.push_str("return true;"),
+        ArrayTerminal::Find(_) => js.code.push_str("return void 0;"),
+        ArrayTerminal::FindIndex(_) => js.code.push_str("return -1;"),
         ArrayTerminal::ForEach(_) => {}
     }
 
-    // Audit #17 Round 3 (`deforest`): native `.map`/`.filter`/`.flatMap`/`.slice` invoke
-    // `ArraySpeciesCreate(a, len)`, which reads `a.constructor` (observable getter!).
-    // For non-literal bases, guard with `Object.getOwnPropertyDescriptor(a, "constructor") !== void 0
-    // || Object.getPrototypeOf(a) !== Array.prototype` (getter-free inspection!) so any custom
-    // `constructor` descriptor or `Array` subclass falls straight back to the native chain.
-    let needs_species_guard =
-        !matches!(unwrap_parens(pipe.base), Expression::ArrayExpression(_))
-            && (!pipe.stages.is_empty()
-                || matches!(
-                    pipe.terminal,
-                    ArrayTerminal::ToArray | ArrayTerminal::SliceTake(_)
-                ));
-    if needs_species_guard {
-        format!(
-            "(({a})=>{{if(!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},\"constructor\")!==void 0||Object.getPrototypeOf({a})!==Array.prototype)return {a}{tail};{body}}})({base_src})",
-            tail = pipe.tail_src
-        )
-    } else {
-        format!(
-            "(({a})=>{{if(!Array.isArray({a}))return {a}{tail};{body}}})({base_src})",
-            tail = pipe.tail_src
-        )
-    }
+    js.finish(pipe.base.span())
 }
 
 fn emit_entries_pipeline(
     pipe: &EntriesPipeline<'_>,
-    source: &str,
+    mut js: Emission<'_>,
     prefix: &str,
     entries_loop: ObjectEntriesLoop,
     uid: &mut usize,
@@ -1285,14 +1341,15 @@ fn emit_entries_pipeline(
     let v = format!("{prefix}v{id}");
     let out = format!("{prefix}o{id}");
     let cur = format!("{prefix}c{id}");
-    let obj_src = span_text(source, pipe.obj_expr.span());
 
-    let mut body = String::new();
+    write!(js.code, "(({o})=>{{if(typeof {o}!==\"object\"||{o}===null)return Object.entries({o})").unwrap();
+    js.copy(pipe.tail);
+    js.code.push(';');
     match &pipe.terminal {
-        ArrayTerminal::ToArray => body.push_str(&format!("const {out}=[];")),
-        ArrayTerminal::Reduce(rcb) => body.push_str(&format!("let {out}=({});", rcb.init_src)),
-        ArrayTerminal::Length => body.push_str(&format!("let {out}=0;")),
-        ArrayTerminal::FindIndex(_) => body.push_str(&format!("let {prefix}fi{id}=0;")),
+        ArrayTerminal::ToArray => js.code.push_str(&format!("const {out}=[];")),
+        ArrayTerminal::Reduce(rcb) => js.reduce_init(rcb, &out),
+        ArrayTerminal::Length => js.code.push_str(&format!("let {out}=0;")),
+        ArrayTerminal::FindIndex(_) => js.code.push_str(&format!("let {prefix}fi{id}=0;")),
         _ => {}
     }
 
@@ -1305,12 +1362,12 @@ fn emit_entries_pipeline(
             let ks = format!("{prefix}ks{id}");
             let ki = format!("{prefix}ki{id}");
             let kn = format!("{prefix}kn{id}");
-            body.push_str(&format!(
+            js.code.push_str(&format!(
                 "const {ks}=Object.keys({o});for(let {ki}=0,{kn}={ks}.length;{ki}<{kn};{ki}++){{const {k}={ks}[{ki}],{d}=Object.getOwnPropertyDescriptor({o},{k});if(!{d}||!{d}.enumerable)continue;const {v}={o}[{k}];"
             ));
         }
         ObjectEntriesLoop::ForIn => {
-            body.push_str(&format!(
+            js.code.push_str(&format!(
                 "for(const {k} in {o}){{const {d}=Object.getOwnPropertyDescriptor({o},{k});if(!{d}||!{d}.enumerable)continue;const {v}={o}[{k}];"
             ));
         }
@@ -1325,7 +1382,9 @@ fn emit_entries_pipeline(
         if let Some(vp) = &fcb.val_param {
             bind.push_str(&format!("const {vp}={v};"));
         }
-        body.push_str(&format!("{{{bind}if(!({b}))continue;}}", b = fcb.body_src));
+        write!(js.code, "{{{bind}if(!(").unwrap();
+        js.copy(fcb.body);
+        js.code.push_str("))continue;}");
     }
 
     // Entry-level map (or `[k, v]` if filter-only)
@@ -1337,106 +1396,50 @@ fn emit_entries_pipeline(
         if let Some(vp) = &mcb.val_param {
             bind.push_str(&format!("const {vp}={v};"));
         }
-        body.push_str(&format!("let {cur};{{{bind}{cur}=({b});}}", b = mcb.body_src));
+        write!(js.code, "let {cur};{{{bind}{cur}=(").unwrap();
+        js.copy(mcb.body);
+        js.code.push_str(");}");
     } else {
-        body.push_str(&format!("let {cur}=[{k},{v}];"));
+        js.code.push_str(&format!("let {cur}=[{k},{v}];"));
     }
 
     // Post-map stages
     for stage in &pipe.post_stages {
-        match stage {
-            ArrayStage::Map(cb) => {
-                body.push_str(&format!(
-                    "{{const {p}={cur};{cur}=({b});}}",
-                    p = cb.param,
-                    b = cb.body_src
-                ));
-            }
-            ArrayStage::Filter(cb) => {
-                body.push_str(&format!(
-                    "{{const {p}={cur};if(!({b}))continue;}}",
-                    p = cb.param,
-                    b = cb.body_src
-                ));
-            }
-            ArrayStage::FlatMap(_) => {}
-        }
+        js.stage(stage, &cur);
     }
 
     // Terminal
     match &pipe.terminal {
-        ArrayTerminal::ToArray => body.push_str(&format!("{out}.push({cur});")),
-        ArrayTerminal::Reduce(rcb) => {
-            body.push_str(&format!(
-                "{{const {ap}={out},{vp}={cur};{out}=({b});}}",
-                ap = rcb.acc_param,
-                vp = rcb.val_param,
-                b = rcb.body_src
-            ));
+        ArrayTerminal::ToArray => js.code.push_str(&format!("{out}.push({cur});")),
+        ArrayTerminal::Reduce(_) | ArrayTerminal::Some(_) | ArrayTerminal::Every(_)
+        | ArrayTerminal::Find(_) | ArrayTerminal::FindIndex(_) | ArrayTerminal::ForEach(_) => {
+            js.terminal(&pipe.terminal, &out, &cur, prefix, id);
         }
-        ArrayTerminal::Some(cb) => {
-            body.push_str(&format!(
-                "{{const {p}={cur};if({b})return true;}}",
-                p = cb.param,
-                b = cb.body_src
-            ));
-        }
-        ArrayTerminal::Every(cb) => {
-            body.push_str(&format!(
-                "{{const {p}={cur};if(!({b}))return false;}}",
-                p = cb.param,
-                b = cb.body_src
-            ));
-        }
-        ArrayTerminal::Find(cb) => {
-            body.push_str(&format!(
-                "{{const {p}={cur};if({b})return {cur};}}",
-                p = cb.param,
-                b = cb.body_src
-            ));
-        }
-        ArrayTerminal::FindIndex(cb) => {
-            body.push_str(&format!(
-                "{{const {p}={cur};if({b})return {prefix}fi{id};}}{prefix}fi{id}++;",
-                p = cb.param,
-                b = cb.body_src
-            ));
-        }
-        ArrayTerminal::ForEach(cb) => {
-            body.push_str(&format!(
-                "{{const {p}={cur};({b});}}",
-                p = cb.param,
-                b = cb.body_src
-            ));
-        }
-        ArrayTerminal::Length => body.push_str(&format!("{out}++;")),
+        ArrayTerminal::Length => js.code.push_str(&format!("{out}++;")),
         ArrayTerminal::SliceTake(_) | ArrayTerminal::Join(_) => {}
     }
 
-    body.push('}');
+    js.code.push('}');
 
     match &pipe.terminal {
         ArrayTerminal::ToArray | ArrayTerminal::Reduce(_) | ArrayTerminal::Length => {
-            body.push_str(&format!("return {out};"))
+            js.code.push_str(&format!("return {out};"))
         }
-        ArrayTerminal::Some(_) => body.push_str("return false;"),
-        ArrayTerminal::Every(_) => body.push_str("return true;"),
-        ArrayTerminal::Find(_) => body.push_str("return void 0;"),
-        ArrayTerminal::FindIndex(_) => body.push_str("return -1;"),
+        ArrayTerminal::Some(_) => js.code.push_str("return false;"),
+        ArrayTerminal::Every(_) => js.code.push_str("return true;"),
+        ArrayTerminal::Find(_) => js.code.push_str("return void 0;"),
+        ArrayTerminal::FindIndex(_) => js.code.push_str("return -1;"),
         ArrayTerminal::ForEach(_) | ArrayTerminal::SliceTake(_) | ArrayTerminal::Join(_) => {}
     }
 
-    format!(
-        "(({o})=>{{if(typeof {o}!==\"object\"||{o}===null)return Object.entries({o}){tail};{body}}})({obj_src})",
-        tail = pipe.tail_src
-    )
+    js.finish(pipe.obj_expr.span())
 }
 
 /// Emit loop-fused `Math.max(...arr)` / `Math.min(...arr)` (and `Math.max(...arr.filter/map(...))`)
 /// with exact `NaN`, `-0`/`+0`, and sparse-hole semantics!
 fn try_emit_math_minmax_spread(
     call: &CallExpression<'_>,
-    source: &str,
+    mut js: Emission<'_>,
     scope: &ScopeStack<'_>,
     has_proxy: bool,
     prefix: &str,
@@ -1489,14 +1492,14 @@ fn try_emit_math_minmax_spread(
         }
         match ime.property.name.as_str() {
             "map" => {
-                let Some(cb) = extract_unary_cb(&ic.arguments[0], source, scope) else {
+                let Some(cb) = extract_unary_cb(&ic.arguments[0], scope) else {
                     break;
                 };
                 rev_stages.push(ArrayStage::Map(cb));
                 cur = &ime.object;
             }
             "filter" => {
-                let Some(cb) = extract_unary_cb(&ic.arguments[0], source, scope) else {
+                let Some(cb) = extract_unary_cb(&ic.arguments[0], scope) else {
                     break;
                 };
                 rev_stages.push(ArrayStage::Filter(cb));
@@ -1527,8 +1530,7 @@ fn try_emit_math_minmax_spread(
     let v = format!("{prefix}v{id}");
     let x = format!("{prefix}x{id}");
 
-    let base_src = span_text(source, cur.span());
-    let tail_src = &source[cur.span().end as usize..arg_expr.span().end as usize];
+
     let init = if is_max { "-Infinity" } else { "Infinity" };
     let cmp = if is_max { ">" } else { "<" };
     let has_filter = rev_stages.iter().any(|s| matches!(s, ArrayStage::Filter(_)));
@@ -1551,6 +1553,9 @@ fn try_emit_math_minmax_spread(
         )
     };
 
+    write!(js.code, "(({a})=>{{if({guard})return Math.{op}(...{a}").unwrap();
+    js.copy(Span::new(cur.span().end, arg_expr.span().end));
+    write!(js.code, ");let {acc}={init}").unwrap();
     if single_map {
         let fb = format!("{prefix}b{id}");
         let j = format!("{prefix}j{id}");
@@ -1560,63 +1565,46 @@ fn try_emit_math_minmax_spread(
         // Fast path: all mapped values are `number` -> zero array allocation, zero spread!
         // Cold path: first non-number switches to `fb` so remaining `a[i]` getters & `cb` calls
         // run strictly before any `ToNumber` coercion or `BigInt`/`Symbol` TypeError.
-        return Some(format!(
-            "(({a})=>{{if({guard})return Math.{op}(...{a}{tail_src});let {acc}={init},{fb}=null;for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{if(!({i} in {a})){{if({fb}){fb}.push(void 0);else {acc}=NaN;continue;}}let {v}={a}[{i}];{{const {p}={v};{v}=({b});}}if({fb}){{{fb}.push({v});continue;}}if(typeof {v}!==\"number\"){{{fb}=[{v}];continue;}}if({v}!=={v}){acc}=NaN;else if({v}{cmp}{acc}||({v}===0&&{acc}===0&&1/{v}{cmp}1/{acc})){acc}={v};}}if({fb}){{for(let {j}=0;{j}<{fb}.length;{j}++){{const {x}=+{fb}[{j}];if({x}!=={x}){acc}=NaN;else if({x}{cmp}{acc}||({x}===0&&{acc}===0&&1/{x}{cmp}1/{acc})){acc}={x};}}}}return {acc};}})({base_src})",
-            p = cb.param,
-            b = cb.body_src,
-        ));
+        write!(js.code, ",{fb}=null;for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{if(!({i} in {a})){{if({fb}){fb}.push(void 0);else {acc}=NaN;continue;}}let {v}={a}[{i}];{{const {p}={v};{v}=(", p = cb.param).unwrap();
+        js.callback(cb);
+        write!(js.code, ");}}if({fb}){{{fb}.push({v});continue;}}if(typeof {v}!==\"number\"){{{fb}=[{v}];continue;}}if({v}!=={v}){acc}=NaN;else if({v}{cmp}{acc}||({v}===0&&{acc}===0&&1/{v}{cmp}1/{acc})){acc}={v};}}if({fb}){{for(let {j}=0;{j}<{fb}.length;{j}++){{const {x}=+{fb}[{j}];if({x}!=={x}){acc}=NaN;else if({x}{cmp}{acc}||({x}===0&&{acc}===0&&1/{x}{cmp}1/{acc})){acc}={x};}}}}return {acc};").unwrap();
+        return Some(js.finish(cur.span()));
     }
 
-    let mut loop_body = String::new();
+    write!(js.code, ";for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{").unwrap();
     if rev_stages.is_empty() {
         // Direct `Math.max(...a)` spread uses `%ArrayIteratorPrototype%.next` (`Get(a, i)` directly,
         // NOT `HasProperty`): sparse holes read `undefined` -> `+undefined === NaN`, and Proxies
         // with a `has` trap still read `a[i]` cleanly!
-        loop_body.push_str(&format!("let {v}={a}[{i}];"));
+        js.code.push_str(&format!("let {v}={a}[{i}];"));
     } else if has_filter {
         // Audit #17 (`a4990bf7955577fd`): `.filter()` checks `HasProperty(a, i)` BEFORE `Get(a, i)`,
         // so a Proxy masking index `i` via `has()` skips index `i` even when `a[i] !== undefined`!
-        loop_body.push_str(&format!("if(!({i} in {a}))continue;let {v}={a}[{i}];"));
+        js.code.push_str(&format!("if(!({i} in {a}))continue;let {v}={a}[{i}];"));
     } else {
         // R12-13 + Audit #17: `.map()` checks `HasProperty(a, i)` BEFORE `Get(a, i)`, preserves
         // holes, and spread converts each hole to `undefined` -> `NaN` without early-exiting!
-        loop_body.push_str(&format!(
+        js.code.push_str(&format!(
             "if(!({i} in {a})){{{acc}=NaN;continue;}}let {v}={a}[{i}];"
         ));
     }
 
     for stage in &rev_stages {
-        match stage {
-            ArrayStage::Map(cb) => {
-                loop_body.push_str(&format!(
-                    "{{const {p}={v};{v}=({b});}}",
-                    p = cb.param,
-                    b = cb.body_src
-                ));
-            }
-            ArrayStage::Filter(cb) => {
-                loop_body.push_str(&format!(
-                    "{{const {p}={v};if(!({b}))continue;}}",
-                    p = cb.param,
-                    b = cb.body_src
-                ));
-            }
-            ArrayStage::FlatMap(_) => {}
-        }
+        js.stage(stage, &v);
     }
 
     // R12-13: Exact IEEE-754 Math.max/min semantics: ToNumber EVERY element without early-break
     // on NaN, sticky NaN in `acc` (all comparisons with NaN are false), and -0/+0 tie-break!
-    loop_body.push_str(&format!(
+    js.code.push_str(&format!(
         "const {x}=+{v};if({x}!=={x}){acc}=NaN;else if({x}{cmp}{acc}||({x}===0&&{acc}===0&&1/{x}{cmp}1/{acc})){acc}={x};"
     ));
 
-    Some(format!(
-        "(({a})=>{{if({guard})return Math.{op}(...{a}{tail_src});let {acc}={init};for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{{loop_body}}}return {acc};}})({base_src})"
-    ))
+    write!(js.code, "}}return {acc};").unwrap();
+    Some(js.finish(cur.span()))
 }
 
-struct DeforestVisitor<'a> {
+struct DeforestVisitor<'a, 'o> {
+    origins: &'o mut EditOrigins,
     source: &'a str,
     prefix: String,
     fuse_join: bool,
@@ -1630,7 +1618,7 @@ struct DeforestVisitor<'a> {
     in_labeled_stmt: bool,
 }
 
-impl<'a> Visit<'a> for DeforestVisitor<'a> {
+impl<'a> Visit<'a> for DeforestVisitor<'a, '_> {
     fn visit_program(&mut self, program: &Program<'a>) {
         // R12-14: Track top-level global shadowing (`const Math = ...`, `const Array = ...`, etc.).
         let mark = self.scope.mark();
@@ -1641,7 +1629,7 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
 
     fn visit_static_member_expression(&mut self, me: &oxc_ast::ast::StaticMemberExpression<'a>) {
         // 0. `s.split(sep)...length` streaming cursor fusion
-        if let Some(code) = try_emit_split_length(me, self.source, &self.scope, &self.prefix, &mut self.uid) {
+        if let Some(code) = try_emit_split_length(me, Emission::new(self.source, me.span, self.origins), &self.scope, &self.prefix, &mut self.uid) {
             self.edits.push(TextEdit::new(
                 me.span.start as usize,
                 me.span.end as usize,
@@ -1654,7 +1642,7 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
             && !self.scope.is_shadowed("Object")
             && let Some(pipe) = match_filter_length(me, self.source, &self.scope)
             && (!self.has_proxy || matches!(unwrap_parens(pipe.base), Expression::ArrayExpression(_))) {
-                let code = emit_array_pipeline(&pipe, self.source, &self.prefix, self.prealloc_map, &mut self.uid);
+                let code = emit_array_pipeline(&pipe, Emission::new(self.source, me.span, self.origins), &self.prefix, self.prealloc_map, &mut self.uid);
                 self.edits.push(TextEdit::new(
                     me.span.start as usize,
                     me.span.end as usize,
@@ -1673,7 +1661,7 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
             && !self.scope.is_shadowed("TypeError")
             && let Some(code) = try_emit_new_map_from_array_map(
                 ne,
-                self.source,
+                Emission::new(self.source, ne.span, self.origins),
                 &self.scope,
                 self.has_proxy,
                 &self.prefix,
@@ -1698,7 +1686,7 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
             && !self.scope.is_shadowed("TypeError")
             && let Some(code) = try_emit_from_entries_from_array_map(
                 call,
-                self.source,
+                Emission::new(self.source, call.span, self.origins),
                 &self.scope,
                 self.has_proxy,
                 &self.prefix,
@@ -1716,7 +1704,7 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
 
         // 0b. `s.split(sep).filter(...).map(...).reduce/forEach/some/every` streaming cursor loop
         if let Some(code) =
-            try_emit_split_pipeline_from_call(call, self.source, &self.scope, &self.prefix, &mut self.uid)
+            try_emit_split_pipeline_from_call(call, Emission::new(self.source, call.span, self.origins), &self.scope, &self.prefix, &mut self.uid)
         {
             self.edits.push(TextEdit::new(
                 call.span.start as usize,
@@ -1730,7 +1718,7 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
         // 1. Math.max(...arr) / Math.min(...arr) loop fusion
         if let Some(code) = try_emit_math_minmax_spread(
             call,
-            self.source,
+            Emission::new(self.source, call.span, self.origins),
             &self.scope,
             self.has_proxy,
             &self.prefix,
@@ -1748,10 +1736,10 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
 
         // 2. Zero-tuple `Object.entries(obj).filter/map(...)` fusion
         if !self.scope.is_shadowed("Object")
-            && let Some(epipe) = match_entries_pipeline_from_call(call, self.source, &self.scope) {
+            && let Some(epipe) = match_entries_pipeline_from_call(call, &self.scope) {
                 let code = emit_entries_pipeline(
                     &epipe,
-                    self.source,
+                    Emission::new(self.source, call.span, self.origins),
                     &self.prefix,
                     self.entries_loop,
                     &mut self.uid,
@@ -1776,7 +1764,7 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
                 self.fuse_join,
             )
             && (!self.has_proxy || matches!(unwrap_parens(apipe.base), Expression::ArrayExpression(_))) {
-                let code = emit_array_pipeline(&apipe, self.source, &self.prefix, self.prealloc_map, &mut self.uid);
+                let code = emit_array_pipeline(&apipe, Emission::new(self.source, call.span, self.origins), &self.prefix, self.prealloc_map, &mut self.uid);
                 self.edits.push(TextEdit::new(
                     call.span.start as usize,
                     call.span.end as usize,
@@ -1874,7 +1862,7 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
             && !self.scope.is_shadowed("Object")
             && let Some(code) = try_emit_for_of_object_entries(
                 stmt,
-                self.source,
+                Emission::new(self.source, stmt.span, self.origins),
                 &self.scope,
                 &self.prefix,
                 &mut self.uid,
@@ -1930,7 +1918,7 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
 
 fn try_emit_for_of_object_entries(
     stmt: &oxc_ast::ast::ForOfStatement<'_>,
-    source: &str,
+    mut js: Emission<'_>,
     scope: &ScopeStack<'_>,
     prefix: &str,
     uid: &mut usize,
@@ -1993,12 +1981,13 @@ fn try_emit_for_of_object_entries(
     } else {
         "let"
     };
-    let body_src = span_text(source, stmt.body.span());
-
     let d = format!("{prefix}d{id}");
-    Some(format!(
-        "{{const {o}={obj_name};if(typeof {o}===\"object\"&&{o}!==null){{for(const {k} in {o}){{const {d}=Object.getOwnPropertyDescriptor({o},{k});if(!{d}||!{d}.enumerable)continue;{kind} {k_name}={k},{v_name}={o}[{k}];{body_src}}}}}else{{for({kind}[{k_name},{v_name}]of Object.entries({o})){body_src}}}}}"
-    ))
+    write!(js.code, "{{const {o}={obj_name};if(typeof {o}===\"object\"&&{o}!==null){{for(const {k} in {o}){{const {d}=Object.getOwnPropertyDescriptor({o},{k});if(!{d}||!{d}.enumerable)continue;{kind} {k_name}={k},{v_name}={o}[{k}];").unwrap();
+    js.copy(stmt.body.span());
+    write!(js.code, "}}}}else{{for({kind}[{k_name},{v_name}]of Object.entries({o}))").unwrap();
+    js.copy(stmt.body.span());
+    js.code.push_str("}}");
+    Some(js.code)
 }
 
 struct ForOfEntriesBodyCheck<'a> {
@@ -2063,11 +2052,11 @@ impl<'a> Visit<'a> for ForOfEntriesBodyCheck<'a> {
 
 struct PairMapCb {
     param: String,
-    key_src: String,
-    val_src: String,
+    key: Span,
+    val: Span,
 }
 
-fn extract_pair_map_cb(arg: &Argument<'_>, source: &str) -> Option<PairMapCb> {
+fn extract_pair_map_cb(arg: &Argument<'_>) -> Option<PairMapCb> {
     let expr = arg.as_expression()?;
     let Expression::ArrowFunctionExpression(arrow) = unwrap_parens(expr) else {
         return None;
@@ -2092,16 +2081,15 @@ fn extract_pair_map_cb(arg: &Argument<'_>, source: &str) -> Option<PairMapCb> {
     }
     Some(PairMapCb {
         param: pid.name.as_str().to_string(),
-        key_src: span_text(source, k_expr.span()).to_string(),
-        val_src: span_text(source, v_expr.span()).to_string(),
+        key: k_expr.span(),
+        val: v_expr.span(),
     })
 }
 
 fn match_array_to_pair_pipeline<'a>(
     arg_expr: &'a Expression<'a>,
-    source: &str,
     scope: &ScopeStack<'_>,
-) -> Option<(&'a Expression<'a>, Vec<ArrayStage>, PairMapCb, String)> {
+) -> Option<(&'a Expression<'a>, Vec<ArrayStage>, PairMapCb, Span)> {
     let Expression::CallExpression(map_call) = unwrap_parens(arg_expr) else {
         return None;
     };
@@ -2114,7 +2102,7 @@ fn match_array_to_pair_pipeline<'a>(
     if me.optional || me.property.name.as_str() != "map" {
         return None;
     }
-    let pair_cb = extract_pair_map_cb(&map_call.arguments[0], source)?;
+    let pair_cb = extract_pair_map_cb(&map_call.arguments[0])?;
 
     let mut rev_stages = Vec::new();
     let mut cur: &'a Expression<'a> = &me.object;
@@ -2130,14 +2118,14 @@ fn match_array_to_pair_pipeline<'a>(
         }
         match ime.property.name.as_str() {
             "map" => {
-                let Some(cb) = extract_unary_cb(&ic.arguments[0], source, scope) else {
+                let Some(cb) = extract_unary_cb(&ic.arguments[0], scope) else {
                     break;
                 };
                 rev_stages.push(ArrayStage::Map(cb));
                 cur = &ime.object;
             }
             "filter" => {
-                let Some(cb) = extract_unary_cb(&ic.arguments[0], source, scope) else {
+                let Some(cb) = extract_unary_cb(&ic.arguments[0], scope) else {
                     break;
                 };
                 rev_stages.push(ArrayStage::Filter(cb));
@@ -2150,28 +2138,27 @@ fn match_array_to_pair_pipeline<'a>(
         return None;
     }
     rev_stages.reverse();
-    let tail_src = source[cur.span().end as usize..arg_expr.span().end as usize].to_string();
-    Some((cur, rev_stages, pair_cb, tail_src))
+    let tail = Span::new(cur.span().end, arg_expr.span().end);
+    Some((cur, rev_stages, pair_cb, tail))
 }
 
 struct PairPipeline<'a> {
     base: &'a Expression<'a>,
     stages: Vec<ArrayStage>,
     pair_cb: PairMapCb,
-    tail_src: String,
+    tail: Span,
 }
 
 fn emit_pair_pipeline(
     pipe: &PairPipeline<'_>,
     is_map: bool,
-    source: &str,
+    mut js: Emission<'_>,
     prefix: &str,
     uid: &mut usize,
 ) -> String {
     let base = pipe.base;
     let stages = &pipe.stages;
     let pair_cb = &pipe.pair_cb;
-    let tail_src = &pipe.tail_src;
     let id = *uid;
     *uid += 1;
     let a = format!("{prefix}a{id}");
@@ -2182,7 +2169,6 @@ fn emit_pair_pipeline(
     let pk = format!("{prefix}k{id}");
     let pv = format!("{prefix}w{id}");
 
-    let base_src = span_text(source, base.span());
     let has_filter = stages.iter().any(|s| matches!(s, ArrayStage::Filter(_)));
     let hole_handler = if has_filter {
         "continue;"
@@ -2190,66 +2176,42 @@ fn emit_pair_pipeline(
         "throw new TypeError(\"Iterator value undefined is not an entry object\");"
     };
 
-    let mut body = format!("let {v}={a}[{i}];if({v}===void 0&&!({i} in {a})){hole_handler}");
+    let guard = if matches!(unwrap_parens(pipe.base), Expression::ArrayExpression(_)) {
+        format!("!Array.isArray({a})")
+    } else {
+        format!(
+            "!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},\"constructor\")!==void 0||Object.getPrototypeOf({a})!==Array.prototype"
+        )
+    };
+    let fallback = if is_map { "new Map" } else { "Object.fromEntries" };
+    let init = if is_map { "new Map()" } else { "{}" };
+    write!(js.code, "(({a})=>{{if({guard})return {fallback}({a}").unwrap();
+    js.copy(pipe.tail);
+    write!(js.code, ");const {out}={init};for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{").unwrap();
+    write!(js.code, "let {v}={a}[{i}];if({v}===void 0&&!({i} in {a})){hole_handler}").unwrap();
     for stage in stages {
-        match stage {
-            ArrayStage::Map(cb) => {
-                body.push_str(&format!(
-                    "{{const {p}={v};{v}=({b});}}",
-                    p = cb.param,
-                    b = cb.body_src
-                ));
-            }
-            ArrayStage::Filter(cb) => {
-                body.push_str(&format!(
-                    "{{const {p}={v};if(!({b}))continue;}}",
-                    p = cb.param,
-                    b = cb.body_src
-                ));
-            }
-            ArrayStage::FlatMap(_) => {}
-        }
+        js.stage(stage, &v);
     }
     if is_map {
-        body.push_str(&format!(
-            "{{const {p}={v};{out}.set(({k}),({w}));}}",
-            p = pair_cb.param,
-            k = pair_cb.key_src,
-            w = pair_cb.val_src
-        ));
-        let guard = if matches!(unwrap_parens(pipe.base), Expression::ArrayExpression(_)) {
-            format!("!Array.isArray({a})")
-        } else {
-            format!(
-                "!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},\"constructor\")!==void 0||Object.getPrototypeOf({a})!==Array.prototype"
-            )
-        };
-        format!(
-            "(({a})=>{{if({guard})return new Map({a}{tail_src});const {out}=new Map();for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{{body}}}return {out};}})({base_src})"
-        )
+        write!(js.code, "{{const {}={v};{out}.set((", pair_cb.param).unwrap();
+        js.copy(pair_cb.key);
+        js.code.push_str("),(");
+        js.copy(pair_cb.val);
+        js.code.push_str("));}");
     } else {
-        let guard = if matches!(unwrap_parens(pipe.base), Expression::ArrayExpression(_)) {
-            format!("!Array.isArray({a})")
-        } else {
-            format!(
-                "!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},\"constructor\")!==void 0||Object.getPrototypeOf({a})!==Array.prototype"
-            )
-        };
-        body.push_str(&format!(
-            "{{const {p}={v}, {pk}=({k}), {pv}=({w});if({pk}===\"__proto__\")Object.defineProperty({out},{pk},{{value:{pv},enumerable:true,writable:true,configurable:true}});else {out}[{pk}]={pv};}}",
-            p = pair_cb.param,
-            k = pair_cb.key_src,
-            w = pair_cb.val_src
-        ));
-        format!(
-            "(({a})=>{{if({guard})return Object.fromEntries({a}{tail_src});const {out}={{}};for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{{body}}}return {out};}})({base_src})"
-        )
+        write!(js.code, "{{const {}={v}, {pk}=(", pair_cb.param).unwrap();
+        js.copy(pair_cb.key);
+        write!(js.code, "), {pv}=(").unwrap();
+        js.copy(pair_cb.val);
+        write!(js.code, ");if({pk}===\"__proto__\")Object.defineProperty({out},{pk},{{value:{pv},enumerable:true,writable:true,configurable:true}});else {out}[{pk}]={pv};}}").unwrap();
     }
+    write!(js.code, "}}return {out};").unwrap();
+    js.finish(base.span())
 }
 
 fn try_emit_new_map_from_array_map(
     ne: &oxc_ast::ast::NewExpression<'_>,
-    source: &str,
+    js: Emission<'_>,
     scope: &ScopeStack<'_>,
     has_proxy: bool,
     prefix: &str,
@@ -2262,17 +2224,17 @@ fn try_emit_new_map_from_array_map(
         return None;
     }
     let arg_expr = ne.arguments[0].as_expression()?;
-    let (base, stages, pair_cb, tail_src) = match_array_to_pair_pipeline(arg_expr, source, scope)?;
+    let (base, stages, pair_cb, tail) = match_array_to_pair_pipeline(arg_expr, scope)?;
     if has_proxy && !matches!(unwrap_parens(base), Expression::ArrayExpression(_)) {
         return None;
     }
-    let pipe = PairPipeline { base, stages, pair_cb, tail_src };
-    Some(emit_pair_pipeline(&pipe, true, source, prefix, uid))
+    let pipe = PairPipeline { base, stages, pair_cb, tail };
+    Some(emit_pair_pipeline(&pipe, true, js, prefix, uid))
 }
 
 fn try_emit_from_entries_from_array_map(
     call: &CallExpression<'_>,
-    source: &str,
+    js: Emission<'_>,
     scope: &ScopeStack<'_>,
     has_proxy: bool,
     prefix: &str,
@@ -2294,12 +2256,12 @@ fn try_emit_from_entries_from_array_map(
         return None;
     }
     let arg_expr = call.arguments[0].as_expression()?;
-    let (base, stages, pair_cb, tail_src) = match_array_to_pair_pipeline(arg_expr, source, scope)?;
+    let (base, stages, pair_cb, tail) = match_array_to_pair_pipeline(arg_expr, scope)?;
     if has_proxy && !matches!(unwrap_parens(base), Expression::ArrayExpression(_)) {
         return None;
     }
-    let pipe = PairPipeline { base, stages, pair_cb, tail_src };
-    Some(emit_pair_pipeline(&pipe, false, source, prefix, uid))
+    let pipe = PairPipeline { base, stages, pair_cb, tail };
+    Some(emit_pair_pipeline(&pipe, false, js, prefix, uid))
 }
 
 struct SplitPipeline<'a> {
@@ -2308,7 +2270,7 @@ struct SplitPipeline<'a> {
     sep_utf16_len: usize,
     stages: Vec<ArrayStage>,
     terminal: ArrayTerminal,
-    tail_src: String,
+    tail: Span,
 }
 
 fn match_split_base<'a>(
@@ -2345,7 +2307,7 @@ fn match_split_base<'a>(
 
 fn try_emit_split_length(
     me: &oxc_ast::ast::StaticMemberExpression<'_>,
-    source: &str,
+    js: Emission<'_>,
     scope: &ScopeStack<'_>,
     prefix: &str,
     uid: &mut usize,
@@ -2367,12 +2329,12 @@ fn try_emit_split_length(
         }
         match ime.property.name.as_str() {
             "filter" => {
-                let cb = extract_unary_cb(&ic.arguments[0], source, scope)?;
+                let cb = extract_unary_cb(&ic.arguments[0], scope)?;
                 rev_stages.push(ArrayStage::Filter(cb));
                 cur = &ime.object;
             }
             "map" => {
-                let cb = extract_unary_cb(&ic.arguments[0], source, scope)?;
+                let cb = extract_unary_cb(&ic.arguments[0], scope)?;
                 rev_stages.push(ArrayStage::Map(cb));
                 cur = &ime.object;
             }
@@ -2382,9 +2344,9 @@ fn try_emit_split_length(
     if rev_stages.is_empty() {
         return None;
     }
-    let (str_expr, sep_raw, sep_utf16_len) = match_split_base(cur, source)?;
+    let (str_expr, sep_raw, sep_utf16_len) = match_split_base(cur, js.source)?;
     rev_stages.reverse();
-    let tail_src = source[str_expr.span().end as usize..me.span.end as usize].to_string();
+    let tail = Span::new(str_expr.span().end, js.edit.end);
     Some(emit_split_pipeline(
         &SplitPipeline {
             str_expr,
@@ -2392,9 +2354,9 @@ fn try_emit_split_length(
             sep_utf16_len,
             stages: rev_stages,
             terminal: ArrayTerminal::Length,
-            tail_src,
+            tail,
         },
-        source,
+        js,
         prefix,
         uid,
     ))
@@ -2402,7 +2364,7 @@ fn try_emit_split_length(
 
 fn try_emit_split_pipeline_from_call(
     call: &CallExpression<'_>,
-    source: &str,
+    js: Emission<'_>,
     scope: &ScopeStack<'_>,
     prefix: &str,
     uid: &mut usize,
@@ -2420,22 +2382,21 @@ fn try_emit_split_pipeline_from_call(
     let mut rev_stages = Vec::new();
     let terminal = match me.property.name.as_str() {
         "reduce" if call.arguments.len() == 2 => {
-            let rcb = extract_reduce_cb(call, source)?;
+            let rcb = extract_reduce_cb(call)?;
             ArrayTerminal::Reduce(rcb)
         }
         "some" if call.arguments.len() == 1 => {
-            ArrayTerminal::Some(extract_unary_cb(&call.arguments[0], source, scope)?)
+            ArrayTerminal::Some(extract_unary_cb(&call.arguments[0], scope)?)
         }
         "every" if call.arguments.len() == 1 => {
-            ArrayTerminal::Every(extract_unary_cb(&call.arguments[0], source, scope)?)
+            ArrayTerminal::Every(extract_unary_cb(&call.arguments[0], scope)?)
         }
         "forEach" if call.arguments.len() == 1 => {
-            ArrayTerminal::ForEach(extract_unary_cb(&call.arguments[0], source, scope)?)
+            ArrayTerminal::ForEach(extract_unary_cb(&call.arguments[0], scope)?)
         }
         "filter" if call.arguments.len() == 1 => {
             rev_stages.push(ArrayStage::Filter(extract_unary_cb(
                 &call.arguments[0],
-                source,
                 scope,
             )?));
             ArrayTerminal::ToArray
@@ -2443,7 +2404,6 @@ fn try_emit_split_pipeline_from_call(
         "map" if call.arguments.len() == 1 => {
             rev_stages.push(ArrayStage::Map(extract_unary_cb(
                 &call.arguments[0],
-                source,
                 scope,
             )?));
             ArrayTerminal::ToArray
@@ -2464,12 +2424,12 @@ fn try_emit_split_pipeline_from_call(
         }
         match ime.property.name.as_str() {
             "filter" => {
-                let cb = extract_unary_cb(&ic.arguments[0], source, scope)?;
+                let cb = extract_unary_cb(&ic.arguments[0], scope)?;
                 rev_stages.push(ArrayStage::Filter(cb));
                 cur = &ime.object;
             }
             "map" => {
-                let cb = extract_unary_cb(&ic.arguments[0], source, scope)?;
+                let cb = extract_unary_cb(&ic.arguments[0], scope)?;
                 rev_stages.push(ArrayStage::Map(cb));
                 cur = &ime.object;
             }
@@ -2477,9 +2437,9 @@ fn try_emit_split_pipeline_from_call(
         }
     }
 
-    let (str_expr, sep_raw, sep_utf16_len) = match_split_base(cur, source)?;
+    let (str_expr, sep_raw, sep_utf16_len) = match_split_base(cur, js.source)?;
     rev_stages.reverse();
-    let tail_src = source[str_expr.span().end as usize..call.span.end as usize].to_string();
+    let tail = Span::new(str_expr.span().end, js.edit.end);
     Some(emit_split_pipeline(
         &SplitPipeline {
             str_expr,
@@ -2487,9 +2447,9 @@ fn try_emit_split_pipeline_from_call(
             sep_utf16_len,
             stages: rev_stages,
             terminal,
-            tail_src,
+            tail,
         },
-        source,
+        js,
         prefix,
         uid,
     ))
@@ -2497,7 +2457,7 @@ fn try_emit_split_pipeline_from_call(
 
 fn emit_split_pipeline(
     pipe: &SplitPipeline<'_>,
-    source: &str,
+    mut js: Emission<'_>,
     prefix: &str,
     uid: &mut usize,
 ) -> String {
@@ -2513,71 +2473,43 @@ fn emit_split_pipeline(
     let v = format!("{prefix}v{id}");
     let out = format!("{prefix}o{id}");
 
-    let str_src = span_text(source, pipe.str_expr.span());
-    let (init_stmt, term_body, ret_stmt) = match &pipe.terminal {
-        ArrayTerminal::ToArray => (
-            format!("const {out}=[];"),
-            format!("{out}.push({v});"),
-            format!("return {out};"),
-        ),
-        ArrayTerminal::Length => (
-            format!("let {out}=0;"),
-            format!("{out}++;"),
-            format!("return {out};"),
-        ),
-        ArrayTerminal::Reduce(rcb) => (
-            format!("let {out}=({});", rcb.init_src),
-            format!(
-                "{{const {ap}={out},{vp}={v};{out}=({b});}}",
-                ap = rcb.acc_param,
-                vp = rcb.val_param,
-                b = rcb.body_src
-            ),
-            format!("return {out};"),
-        ),
-        ArrayTerminal::Some(cb) => (
-            String::new(),
-            format!("{{const {p}={v};if({b})return true;}}", p = cb.param, b = cb.body_src),
-            "return false;".to_string(),
-        ),
-        ArrayTerminal::Every(cb) => (
-            String::new(),
-            format!("{{const {p}={v};if(!({b}))return false;}}", p = cb.param, b = cb.body_src),
-            "return true;".to_string(),
-        ),
-        ArrayTerminal::ForEach(cb) => (
-            String::new(),
-            format!("{{const {p}={v};void({b});}}", p = cb.param, b = cb.body_src),
-            String::new(),
-        ),
-        _ => unreachable!(),
-    };
-
-    let mut stage_body = String::new();
-    for stage in &pipe.stages {
-        match stage {
-            ArrayStage::Map(cb) => {
-                stage_body.push_str(&format!(
-                    "{{const {p}={v};{v}=({b});}}",
-                    p = cb.param,
-                    b = cb.body_src
-                ));
-            }
-            ArrayStage::Filter(cb) => {
-                stage_body.push_str(&format!(
-                    "{{const {p}={v};if(!({b}))continue;}}",
-                    p = cb.param,
-                    b = cb.body_src
-                ));
-            }
-            ArrayStage::FlatMap(_) => {}
-        }
+    write!(js.code, "(({s})=>{{if(typeof {s}!==\"string\")return {s}").unwrap();
+    js.copy(pipe.tail);
+    js.code.push(';');
+    match &pipe.terminal {
+        ArrayTerminal::ToArray => write!(js.code, "const {out}=[];").unwrap(),
+        ArrayTerminal::Length => write!(js.code, "let {out}=0;").unwrap(),
+        ArrayTerminal::Reduce(cb) => js.reduce_init(cb, &out),
+        _ => {}
     }
-
-    format!(
-        "(({s})=>{{if(typeof {s}!==\"string\")return {s}{tail};{init_stmt}for(let {pos}=0,{len}={s}.length,{done}=false;!{done};){{const {st}={pos},{ix}={s}.indexOf({sep},{st}),{en}={ix}===-1?({done}=true,{len}):({pos}={ix}+{slen},{ix});let {v}={s}.slice({st},{en});{stage_body}{term_body}}}{ret_stmt}}})({str_src})",
-        tail = pipe.tail_src,
+    write!(
+        js.code,
+        "for(let {pos}=0,{len}={s}.length,{done}=false;!{done};){{const {st}={pos},{ix}={s}.indexOf({sep},{st}),{en}={ix}===-1?({done}=true,{len}):({pos}={ix}+{slen},{ix});let {v}={s}.slice({st},{en});",
         sep = pipe.sep_raw,
         slen = pipe.sep_utf16_len,
-    )
+    ).unwrap();
+    for stage in &pipe.stages {
+        js.stage(stage, &v);
+    }
+    match &pipe.terminal {
+        ArrayTerminal::ToArray => write!(js.code, "{out}.push({v});").unwrap(),
+        ArrayTerminal::Length => write!(js.code, "{out}++;").unwrap(),
+        ArrayTerminal::ForEach(cb) => {
+            write!(js.code, "{{const {}={v};void(", cb.param).unwrap();
+            js.callback(cb);
+            js.code.push_str(");}");
+        }
+        term => js.terminal(term, &out, &v, prefix, id),
+    }
+    js.code.push('}');
+    match pipe.terminal {
+        ArrayTerminal::ToArray | ArrayTerminal::Length | ArrayTerminal::Reduce(_) => {
+            write!(js.code, "return {out};").unwrap();
+        }
+        ArrayTerminal::Some(_) => js.code.push_str("return false;"),
+        ArrayTerminal::Every(_) => js.code.push_str("return true;"),
+        ArrayTerminal::ForEach(_) => {}
+        _ => unreachable!(),
+    }
+    js.finish(pipe.str_expr.span())
 }

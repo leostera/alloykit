@@ -66,6 +66,14 @@ const SAFE_GLOBAL_SINKS: &[&str] = &[
 ];
 
 pub fn run_lambda_lift_pass(program: &Program<'_>, source: &str) -> LambdaLiftOutput {
+    run_lambda_lift_mapped(program, source, &mut Default::default())
+}
+
+pub(crate) fn run_lambda_lift_mapped(
+    program: &Program<'_>,
+    source: &str,
+    origins: &mut crate::sourcemap::EditOrigins,
+) -> LambdaLiftOutput {
     let prefix = pick_safe_prefix(source, "__ak_ll");
     let hoist_pos = compute_hoist_insert_pos(program);
 
@@ -78,7 +86,6 @@ pub fn run_lambda_lift_pass(program: &Program<'_>, source: &str) -> LambdaLiftOu
         occupied: Vec::new(),
         edits: Vec::new(),
         hoisted_closures: 0,
-        unique_before: 0,
     };
     visitor.visit_program(program);
 
@@ -87,6 +94,26 @@ pub fn run_lambda_lift_pass(program: &Program<'_>, source: &str) -> LambdaLiftOu
     let deduplicated = visitor.hoisted_closures.saturating_sub(unique_count);
     let header = visitor.pool.emit_const_decls();
     if !header.is_empty() {
+        if origins.enabled() {
+            // Pool order is first use. A deduplicated function has only one
+            // executable body, so use its first definition as the origin.
+            let mut entries = visitor.pool.entries().iter().peekable();
+            let mut at = 0;
+            for edit in &edits {
+                let Some((name, init)) = entries.peek() else { break };
+                if *name != edit.replacement {
+                    continue;
+                }
+                let start = at + "const ".len() + name.len() + "=".len();
+                origins.copy(
+                    (hoist_pos, hoist_pos),
+                    start + PURE_OPEN.len(),
+                    edit.start..edit.end,
+                );
+                at = start + init.len() + ";".len();
+                entries.next();
+            }
+        }
         edits.push(TextEdit {
             start: hoist_pos,
             end: hoist_pos,
@@ -101,6 +128,8 @@ pub fn run_lambda_lift_pass(program: &Program<'_>, source: &str) -> LambdaLiftOu
     }
 }
 
+const PURE_OPEN: &str = "/* @__PURE__ */ (";
+
 struct LambdaLiftVisitor<'a, 's> {
     source: &'s str,
     local_scope: ScopeStack<'a>,
@@ -110,7 +139,6 @@ struct LambdaLiftVisitor<'a, 's> {
     occupied: Vec<ByteSpan>,
     edits: Vec<TextEdit>,
     hoisted_closures: usize,
-    unique_before: usize,
 }
 
 impl<'a> LambdaLiftVisitor<'a, '_> {
@@ -150,8 +178,7 @@ impl<'a> LambdaLiftVisitor<'a, '_> {
             return false;
         }
 
-        let expr_init = format!("/* @__PURE__ */ ({raw_src})");
-        self.unique_before = self.pool.len();
+        let expr_init = format!("{PURE_OPEN}{raw_src})");
         let hoisted_name = self.pool.intern(&expr_init);
 
         self.occupied.push(bs);

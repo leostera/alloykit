@@ -115,8 +115,11 @@ pub fn minify_program_with_chain<'a>(
     parsed_input_map: Option<&OwnedSourceMap>,
     chain_ctx: Option<&ChainedSourceContext<'_>>,
 ) -> Result<MinifyOutput, CompileError> {
+    let mut origins = crate::sourcemap::EditOrigins::new(
+        parsed_input_map.is_some() || options.input_map_json.is_some(),
+    );
     if options.mangle
-        && let Some((guarded_owned, tdz_edits)) = guard_tdz_hazards(source, &program)
+        && let Some((guarded_owned, tdz_edits)) = guard_tdz_hazards(source, &program, &mut origins)
     {
         let guarded_alloc = Allocator::default();
         let guarded_parsed = Parser::new(&guarded_alloc, &guarded_owned, SourceType::mjs()).parse();
@@ -131,7 +134,7 @@ pub fn minify_program_with_chain<'a>(
         let mut extended_chain = chain_ctx
             .map(|ctx| ctx.chain.clone())
             .unwrap_or_default();
-        extended_chain.record_pass(source, &tdz_edits);
+        extended_chain.record_with_origins(source, &tdz_edits, &mut origins);
         let extended_ctx = ChainedSourceContext {
             original_bundle: chain_ctx.map_or(source, |ctx| ctx.original_bundle),
             post_edit_code: &guarded_owned,
@@ -205,7 +208,7 @@ fn finish_minify_program<'a>(
     }
     let mut printed = cg.build(&program);
     if options.mangle {
-        fix_minified_import_backticks(&mut printed.code);
+        fix_minified_import_backticks(&mut printed.code, printed.map.as_mut());
     }
 
     let out_map = match (printed.map, parsed_input_map, options.input_map_json) {
@@ -248,7 +251,7 @@ fn finish_minify_program<'a>(
 // `ImportExpression.source` back to a double-quoted `StringLiteral` (1-for-1 byte replace
 // for normal specifiers, preserving SourceMap V3 columns).
 
-fn fix_minified_import_backticks(code: &mut String) {
+fn fix_minified_import_backticks(code: &mut String, map: Option<&mut oxc_sourcemap::SourceMap<'_>>) {
     if !code.contains("import(`") {
         return;
     }
@@ -284,7 +287,19 @@ fn fix_minified_import_backticks(code: &mut String) {
     let mut collector = ImportBacktickCollector { edits: Vec::new() };
     collector.visit_program(&parsed.program);
     if !collector.edits.is_empty() {
-        *code = apply_text_edits(code, &collector.edits);
+        let rewritten = apply_text_edits(code, &collector.edits);
+        // Normal module names change only their quotes. Escaping a newline,
+        // quote or backslash can also change generated UTF-16 coordinates.
+        if let Some(map) = map
+            && collector.edits.iter().any(|e| {
+                let raw = &code[e.start..e.end];
+                raw.contains(['\\', '\n', '\r', '\u{2028}', '\u{2029}'])
+                    || e.replacement.len() != raw.len()
+            })
+        {
+            crate::sourcemap::remap_generated_literals(map, code, &rewritten, &collector.edits);
+        }
+        *code = rewritten;
     }
 }
 
@@ -570,7 +585,11 @@ fn rewrite_expr_children<'a>(alloc: &'a Allocator, expr: &mut Expression<'a>) {
 /// between the closure's creation and the lexical declaration's initialization) and wraps ONLY
 /// those reads in an opaque zero-allocation helper (`function __ak_tdz(v){0 in arguments;return v;}`)
 /// so `oxc_minifier` preserves exact JS TDZ semantics with zero overhead on normal bundles.
-fn guard_tdz_hazards(source: &str, program: &Program<'_>) -> Option<(String, Vec<TextEdit>)> {
+fn guard_tdz_hazards(
+    source: &str,
+    program: &Program<'_>,
+    origins: &mut crate::sourcemap::EditOrigins,
+) -> Option<(String, Vec<TextEdit>)> {
     let mut scan = TdzHazardScan::new();
     scan.visit_program(program);
     if scan.hazards.is_empty() {
@@ -593,6 +612,8 @@ fn guard_tdz_hazards(source: &str, program: &Program<'_>) -> Option<(String, Vec
     for (start, end) in scan.hazard_inits {
         if seen_inits.insert((start, end)) {
             let init_src = &source[start..end];
+            // The barrier wraps the initializer, including any nested closures.
+            origins.copy((start, end), helper.len() + 1, start..end);
             edits.push(TextEdit::new(start, end, format!("{helper}({init_src})")));
         }
     }

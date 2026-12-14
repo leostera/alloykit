@@ -36,7 +36,16 @@ enum TrmcMode {
 ///     (bit-exact safe-int fast path + iterative unwind fallback for floats/strings/NaN/-0)
 ///   - Guaranteed primitive-number bitwise TRMC: `return expr | f(args)` / `&` / `^`
 pub fn run_trmc_pass(program: &Program<'_>, source: &str) -> TrmcOutput {
+    run_trmc_mapped(program, source, &mut Default::default())
+}
+
+pub(crate) fn run_trmc_mapped(
+    program: &Program<'_>,
+    source: &str,
+    origins: &mut crate::sourcemap::EditOrigins,
+) -> TrmcOutput {
     let mut runner = TrmcProgramWalk {
+        origins,
         source,
         prefix: None,
         scope: ScopeStack::new(),
@@ -103,6 +112,7 @@ fn push_stmt_decls<'a>(stmts: &[Statement<'a>], scope: &mut ScopeStack<'a>) {
 }
 
 struct TrmcProgramWalk<'s, 'a> {
+    origins: &'s mut crate::sourcemap::EditOrigins,
     source: &'s str,
     prefix: Option<String>,
     scope: ScopeStack<'a>,
@@ -146,9 +156,8 @@ impl<'s, 'a> Visit<'a> for TrmcProgramWalk<'s, 'a> {
                     self.source,
                     pfx,
                     self.uid,
-                    obj_or_reflect_shadowed,
-                    num_shadowed,
-                    math_shadowed,
+                    (obj_or_reflect_shadowed, num_shadowed, math_shadowed),
+                    self.origins,
                 ) {
                     self.edits.push(TextEdit::new(
                         body.span.start as usize,
@@ -1077,9 +1086,8 @@ fn try_lower_self_tail_call(
     source: &str,
     prefix: &str,
     uid: usize,
-    outer_obj_or_reflect_shadowed: bool,
-    outer_number_shadowed: bool,
-    outer_math_shadowed: bool,
+    (outer_obj_or_reflect_shadowed, outer_number_shadowed, outer_math_shadowed): (bool, bool, bool),
+    origins: &mut crate::sourcemap::EditOrigins,
 ) -> Option<String> {
     if func.r#async || func.generator {
         return None;
@@ -1150,7 +1158,6 @@ fn try_lower_self_tail_call(
     // Rewrite every `return` statement inside `body` relative to `body.span.start`!
     let body_start = body.span.start as usize;
     let body_end = body.span.end as usize;
-    let body_src = &source[body_start..body_end];
     // Strip outer `{` and `}`
     let inner_start = body_start + 1;
     let inner_end = body_end - 1;
@@ -1195,9 +1202,24 @@ fn try_lower_self_tail_call(
         None => "return;".to_string(),
         _ => emit_base_return(None, false, &emit_ctx),
     };
-    let _ = body_src;
-
-    Some(format!(
-        "{{{preamble}{label}:while(true){{{rewritten_inner};{implicit_fallthrough}}}}}"
-    ))
+    let open = format!("{{{preamble}{label}:while(true){{");
+    let body_site = (body_start, body_end);
+    origins.body(
+        body_site,
+        open.len(),
+        inner_start..inner_start + inner_src.len(),
+        &inner_edits,
+        |origins, at, change| {
+            let key = (inner_start + change.start, inner_start + change.end);
+            if let ReturnPlan::Base { expr_span: Some((start, end)), .. } = &analyzer.plans[&key] {
+                // A base expression is emitted in parentheses. Bitwise
+                // accumulation emits a copy on each branch of a conditional.
+                let expr = &source[*start..*end];
+                for (index, _) in change.replacement.match_indices(&format!("({expr})")) {
+                    origins.copy(body_site, at + index + 1, *start..*end);
+                }
+            }
+        },
+    );
+    Some(format!("{open}{rewritten_inner};{implicit_fallthrough}}}}}"))
 }

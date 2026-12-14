@@ -12,7 +12,7 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_regular_expression::{ConstructorParser, Options as RegexOptions};
-use oxc_span::GetSpan;
+use oxc_span::{GetSpan, Span};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Debug)]
@@ -53,6 +53,15 @@ pub fn run_licm_pass_for_target(
     source: &str,
     target: &TargetProfile,
 ) -> LicmOutput {
+    run_licm_mapped(program, source, target, &mut Default::default())
+}
+
+pub(crate) fn run_licm_mapped(
+    program: &Program<'_>,
+    source: &str,
+    target: &TargetProfile,
+    origins: &mut crate::sourcemap::EditOrigins,
+) -> LicmOutput {
     let enable_web_jsg =
         target.prefer_native_web_fast_paths && target.omit_transfer_feature_check;
     let allow_url_helpers = enable_web_jsg && target.optimize != OptimizePreset::Size;
@@ -87,7 +96,9 @@ pub fn run_licm_pass_for_target(
         depth: 0,
         in_try: 0,
         hoisted_by_expr: FxHashMap::default(),
-        hoisted_decls: Vec::new(),
+        insert_at: alloyc_mir::compute_hoist_insert_pos(program),
+        decl_block: String::new(),
+        origins,
         edits: Vec::new(),
         hoisted_sites: 0,
     };
@@ -100,16 +111,8 @@ pub fn run_licm_pass_for_target(
         };
     }
 
-    if !visitor.hoisted_decls.is_empty() {
-        // Insert hoisted declarations after leading directives & imports, never past
-        // top-level executable statements (prevents mid-file `import` TDZ crashes).
-        let insert_at = alloyc_mir::compute_hoist_insert_pos(program);
-
-        let mut decl_block = String::from("\n");
-        for (var_name, expr_src) in &visitor.hoisted_decls {
-            decl_block.push_str(&format!("const {var_name}=/* @__PURE__ */{expr_src};\n"));
-        }
-        visitor.edits.push(TextEdit::insert(insert_at, decl_block));
+    if !visitor.decl_block.is_empty() {
+        visitor.edits.push(TextEdit::insert(visitor.insert_at, visitor.decl_block));
     }
 
     LicmOutput {
@@ -1075,7 +1078,9 @@ struct LicmVisitor<'a, 't> {
     depth: usize,
     in_try: usize,
     hoisted_by_expr: FxHashMap<String, String>,
-    hoisted_decls: Vec<(String, String)>,
+    insert_at: usize,
+    decl_block: String,
+    origins: &'t mut crate::sourcemap::EditOrigins,
     edits: Vec<TextEdit>,
     hoisted_sites: usize,
 }
@@ -1154,23 +1159,45 @@ impl<'a> LicmVisitor<'a, '_> {
         }
     }
 
-    fn intern_hoisted(&mut self, expr_src: String) -> String {
-        if let Some(existing) = self.hoisted_by_expr.get(&expr_src) {
-            existing.clone()
-        } else {
-            let name = format!("{}{}", self.prefix, self.hoisted_decls.len());
-            self.hoisted_by_expr.insert(expr_src.clone(), name.clone());
-            self.hoisted_decls.push((name.clone(), expr_src));
-            name
+    fn intern_hoisted(&mut self, expr: String, copies: &[(usize, Span)]) -> String {
+        // A shared initializer has one executable definition. Keep the first
+        // occurrence's origin, just as we keep its position in the pool.
+        if let Some(existing) = self.hoisted_by_expr.get(&expr) {
+            return existing.clone();
         }
+        let name = format!("{}{}", self.prefix, self.hoisted_by_expr.len());
+        if self.decl_block.is_empty() {
+            self.decl_block.push('\n');
+        }
+        self.decl_block.push_str("const ");
+        self.decl_block.push_str(&name);
+        self.decl_block.push_str("=/* @__PURE__ */");
+        if self.origins.enabled() {
+            for &(offset, span) in copies {
+                self.origins.copy(
+                    (self.insert_at, self.insert_at),
+                    self.decl_block.len() + offset,
+                    span.start as usize..span.end as usize,
+                );
+            }
+        }
+        self.decl_block.push_str(&expr);
+        self.decl_block.push_str(";\n");
+        self.hoisted_by_expr.insert(expr, name.clone());
+        name
     }
 
-    /// Attempts to build a hoisted `ResponseInit` literal with `new Headers(...)` when all
-    /// properties of `init_obj` are constant, safe, and include a `headers` entry.
-    fn try_build_const_response_init(&self, init_obj: &ObjectExpression<'a>) -> Option<String> {
-        let mut has_headers = false;
+    fn intern_span(&mut self, span: Span) -> String {
+        let expr = self.source[span.start as usize..span.end as usize].trim();
+        self.intern_hoisted(expr.to_owned(), &[(0, span)])
+    }
+
+    /// Hoist a constant ResponseInit. Only the literal header object is
+    /// copied when we introduce a new Headers constructor around it.
+    fn try_hoist_const_response_init(&mut self, init_obj: &ObjectExpression<'a>) -> Option<String> {
         let mut seen_keys = FxHashSet::default();
-        let mut parts: Vec<String> = Vec::with_capacity(init_obj.properties.len());
+        let mut init = String::from("{");
+        let mut copies = Vec::new();
 
         for prop in &init_obj.properties {
             let ObjectPropertyKind::ObjectProperty(op) = prop else {
@@ -1181,59 +1208,42 @@ impl<'a> LicmVisitor<'a, '_> {
                 return None;
             }
             let val = unwrap_parens(&op.value);
-            match key {
-                "status" => {
-                    if !is_valid_http_status(val) {
-                        return None;
-                    }
-                    let sp = val.span();
-                    parts.push(format!(
-                        "status:{}",
-                        self.source[sp.start as usize..sp.end as usize].trim()
-                    ));
-                }
-                "statusText" => {
-                    let Expression::StringLiteral(s) = val else {
-                        return None;
-                    };
-                    if !s.value.as_str().is_some_and(is_valid_http_header_value) {
-                        return None;
-                    }
-                    let sp = val.span();
-                    parts.push(format!(
-                        "statusText:{}",
-                        self.source[sp.start as usize..sp.end as usize].trim()
-                    ));
-                }
-                "headers" => {
-                    has_headers = true;
-                    match val {
-                        Expression::ObjectExpression(h_obj) => {
-                            if !is_valid_const_headers_object(h_obj) {
-                                return None;
-                            }
-                            let sp = h_obj.span;
-                            let obj_src = self.source[sp.start as usize..sp.end as usize].trim();
-                            parts.push(format!("headers:new Headers({obj_src})"));
-                        }
-                        Expression::NewExpression(_)
-                            if is_valid_const_new_headers(val, &self.scope, self.top_decls) =>
-                        {
-                            let sp = val.span();
-                            let h_src = self.source[sp.start as usize..sp.end as usize].trim();
-                            parts.push(format!("headers:{h_src}"));
-                        }
-                        _ => return None,
-                    }
-                }
+            let wrap_headers = match (key, val) {
+                ("status", _) if is_valid_http_status(val) => false,
+                ("statusText", Expression::StringLiteral(s))
+                    if s.value.as_str().is_some_and(is_valid_http_header_value) => false,
+                ("headers", Expression::ObjectExpression(obj))
+                    if is_valid_const_headers_object(obj) => true,
+                ("headers", Expression::NewExpression(_))
+                    if is_valid_const_new_headers(val, &self.scope, self.top_decls) => false,
                 _ => return None,
+            };
+
+            if seen_keys.len() > 1 {
+                init.push(',');
+            }
+            if self.origins.enabled() && op.key.span().source_text(self.source) == key {
+                copies.push((init.len(), op.key.span()));
+            }
+            init.push_str(key);
+            init.push(':');
+            if wrap_headers {
+                init.push_str("new Headers(");
+            }
+            let span = val.span();
+            if self.origins.enabled() {
+                copies.push((init.len(), span));
+            }
+            init.push_str(span.source_text(self.source).trim());
+            if wrap_headers {
+                init.push(')');
             }
         }
-
-        if !has_headers {
+        if !seen_keys.contains("headers") {
             return None;
         }
-        Some(format!("{{{}}}", parts.join(",")))
+        init.push('}');
+        Some(self.intern_hoisted(init, &copies))
     }
 
     /// Hoist local non-escaping, read-only `const s = new Set([constPrims...])` and
@@ -1305,10 +1315,7 @@ impl<'a> LicmVisitor<'a, '_> {
                 }
 
                 let sp = init.span();
-                let expr_src = self.source[sp.start as usize..sp.end as usize]
-                    .trim()
-                    .to_string();
-                let var_name = self.intern_hoisted(expr_src);
+                let var_name = self.intern_span(sp);
                 self.edits.push(TextEdit::new(
                     sp.start as usize,
                     sp.end as usize,
@@ -1345,7 +1352,7 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
             && id.name.as_str() == "URL"
             && let Some(arg0) = ne.arguments[0].as_expression()
         {
-            let helper = self.intern_hoisted(URL_PATHNAME_HELPER_EXPR.to_string());
+            let helper = self.intern_hoisted(URL_PATHNAME_HELPER_EXPR.to_string(), &[]);
             let arg_sp = arg0.span();
             let arg_src = self.source[arg_sp.start as usize..arg_sp.end as usize].trim();
             self.edits.push(TextEdit::new(
@@ -1382,7 +1389,7 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
                     call.arguments[0].as_expression(),
                 )
             {
-                let helper = self.intern_hoisted(URL_QGET_HELPER_EXPR.to_string());
+                let helper = self.intern_hoisted(URL_QGET_HELPER_EXPR.to_string(), &[]);
                 let u_sp = arg_u.span();
                 let k_sp = arg_k.span();
                 let u_src = self.source[u_sp.start as usize..u_sp.end as usize].trim();
@@ -1399,10 +1406,7 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
                 && self.is_hoistable_stateless_receiver(call, ne, me.property.name.as_str())
             {
                 let sp = ne.span;
-                let expr_src = self.source[sp.start as usize..sp.end as usize]
-                    .trim()
-                    .to_string();
-                let var_name = self.intern_hoisted(expr_src);
+                let var_name = self.intern_span(sp);
                 self.edits.push(TextEdit::new(
                     me.object.span().start as usize,
                     me.object.span().end as usize,
@@ -1432,10 +1436,7 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
                 && is_strictly_param_closed_arrow(arrow)
             {
                 let sp = arg0.span();
-                let expr_src = self.source[sp.start as usize..sp.end as usize]
-                    .trim()
-                    .to_string();
-                let var_name = self.intern_hoisted(expr_src);
+                let var_name = self.intern_span(sp);
                 self.edits.push(TextEdit::new(
                     sp.start as usize,
                     sp.end as usize,
@@ -1480,9 +1481,7 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
 
                         // Sub-case 1: entire constant `ResponseInit` with `headers` -> hoist as
                         // `{status:...,headers:new Headers({...})}` to hit C++ `Headers::clone()`.
-                        if let Some(hoisted_init_src) = self.try_build_const_response_init(init_obj)
-                        {
-                            let var_name = self.intern_hoisted(hoisted_init_src);
+                        if let Some(var_name) = self.try_hoist_const_response_init(init_obj) {
                             self.edits.push(TextEdit::new(
                                 init_obj.span.start as usize,
                                 init_obj.span.end as usize,
@@ -1522,11 +1521,7 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
                                         &init_obj.properties[h_idx]
                                     {
                                         let h_sp = op.value.span();
-                                        let h_src = self.source
-                                            [h_sp.start as usize..h_sp.end as usize]
-                                            .trim()
-                                            .to_string();
-                                        let var_name = self.intern_hoisted(h_src);
+                                        let var_name = self.intern_span(h_sp);
                                         self.edits.push(TextEdit::new(
                                             h_sp.start as usize,
                                             h_sp.end as usize,
@@ -1751,5 +1746,49 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
         self.depth += 1;
         walk::walk_do_while_statement(self, stmt);
         self.depth -= 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sourcemap::{EditOffsetChain, EditOrigins};
+    use alloyc_air::CLOUDFLARE_WORKERD_V8;
+    use alloyc_mir::apply_text_edits;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    #[test]
+    fn hoisted_headers_keep_the_first_initializer_origin() {
+        let source = r#"import "π";
+const unrelated = "GET, HEAD";
+function reply(body, status) {
+  new Response(body, { status: 200, headers: { /*α*/ "content-type": "text/markdown; charset=utf-8" } });
+  new Response(body, { headers: {allow:"GET, HEAD"}, statusText: "Denied", status: 405 });
+  new Response(body, { headers: {allow:"GET, HEAD"}, statusText: "Denied", status: 405 });
+  return new Response(body, { status, headers: new Headers({vary:"Origin"}) });
+}"#;
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, source, SourceType::mjs()).parse();
+        assert!(parsed.diagnostics.is_empty());
+        let target = &CLOUDFLARE_WORKERD_V8;
+        let mut origins = EditOrigins::new(true);
+        let result = run_licm_mapped(&parsed.program, source, target, &mut origins);
+        assert_eq!(result.hoisted_sites, 4);
+        assert_eq!(result.edits, run_licm_pass_for_target(&parsed.program, source, target).edits);
+        let output = apply_text_edits(source, &result.edits);
+        assert_eq!(output.matches("new Headers(").count(), 3);
+
+        let mut chain = EditOffsetChain::new();
+        chain.record_with_origins(source, &result.edits, &mut origins);
+        for text in ["text/markdown; charset=utf-8", "allow:\"GET, HEAD\"", "Denied", "405", "Origin"] {
+            let old = source.find(text).unwrap();
+            let new = output.find(text).unwrap();
+            for i in 0..text.len() {
+                assert_eq!(chain.map_verbatim_to_original(new + i), Some(old + i));
+            }
+        }
+        let wrapper = output.find("new Headers(").unwrap();
+        assert_eq!(chain.map_verbatim_to_original(wrapper), None);
     }
 }

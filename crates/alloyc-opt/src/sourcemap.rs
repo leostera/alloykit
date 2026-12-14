@@ -1,6 +1,7 @@
 use alloyc_mir::TextEdit;
-use oxc_sourcemap::{OwnedSourceMap, SourceMap, SourceMapBuilder};
+use oxc_sourcemap::{OwnedSourceMap, SourceMap, Token};
 use rustc_hash::FxHashMap;
+use std::borrow::Cow;
 
 /// Single contiguous mapping segment produced by one `apply_text_edits` pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +17,77 @@ struct EditSegment {
     verbatim: bool,
 }
 
+/// Fragments of replacements copied from known AST spans. Coordinates
+/// are relative to each replacement, so unrelated edits in a batch (or
+/// edits dropped on conflict) cannot shift another rewrite's fragments.
+#[derive(Default)]
+pub(crate) struct EditOrigins {
+    enabled: bool,
+    fragments: FxHashMap<(usize, usize), Vec<EditSegment>>,
+}
+
+impl EditOrigins {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(crate) fn copy(
+        &mut self,
+        edit: (usize, usize),
+        at: usize,
+        original: std::ops::Range<usize>,
+    ) {
+        if self.enabled && !original.is_empty() {
+            self.fragments.entry(edit).or_default().push(EditSegment {
+                new_start: at,
+                new_end: at + original.len(),
+                old_start: original.start,
+                verbatim: true,
+            });
+        }
+    }
+
+    /// Flatten an edited body into its enclosing replacement. A substitution
+    /// may have come from outside the body (e.g. an inlined argument).
+    pub(crate) fn body(
+        &mut self,
+        edit: (usize, usize),
+        at: usize,
+        original: std::ops::Range<usize>,
+        changes: &[TextEdit],
+        mut substitute: impl FnMut(&mut Self, usize, &TextEdit),
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let mut sorted = changes.iter().collect::<Vec<_>>();
+        sorted.sort_by_key(|e| (e.start, e.end));
+        let (mut old, mut new) = (0, at);
+        for change in sorted {
+            if change.start < old {
+                continue;
+            }
+            self.copy(
+                edit,
+                new,
+                original.start + old..original.start + change.start,
+            );
+            new += change.start - old;
+            substitute(self, new, change);
+            new += change.replacement.len();
+            old = change.end;
+        }
+        self.copy(edit, new, original.start + old..original.end);
+    }
+}
+
 /// Byte-offset reverse map for a single `apply_text_edits` pass (`post -> pre`).
 #[derive(Debug, Clone)]
 pub struct EditOffsetPass {
@@ -26,6 +98,10 @@ pub struct EditOffsetPass {
 impl EditOffsetPass {
     /// Build a reverse offset map matching `alloyc_mir::apply_text_edits(source, edits)`.
     pub fn from_edits(source: &str, edits: &[TextEdit]) -> Self {
+        Self::with_origins(source, edits, &mut EditOrigins::default())
+    }
+
+    fn with_origins(source: &str, edits: &[TextEdit], origins: &mut EditOrigins) -> Self {
         let mut sorted: Vec<&TextEdit> = edits.iter().collect();
         sorted.sort_by_key(|e| (e.start, e.end));
 
@@ -48,15 +124,41 @@ impl EditOffsetPass {
                 new_cursor += len;
             }
             let rep_len = edit.replacement.len();
-            if rep_len > 0 {
-                segments.push(EditSegment {
-                    new_start: new_cursor,
-                    new_end: new_cursor + rep_len,
-                    old_start: edit.start,
-                    verbatim: false,
-                });
-                new_cursor += rep_len;
+            let mut cursor = 0;
+            let append_anchor = |segments: &mut Vec<EditSegment>, start, end| {
+                if start < end {
+                    segments.push(EditSegment {
+                        new_start: new_cursor + start,
+                        new_end: new_cursor + end,
+                        old_start: edit.start,
+                        verbatim: false,
+                    });
+                }
+            };
+            if let Some(mut pieces) = origins.fragments.remove(&(edit.start, edit.end)) {
+                pieces.sort_by_key(|s| s.new_start);
+                for piece in pieces {
+                    let old_end = piece.old_start + piece.new_end - piece.new_start;
+                    // Boundary normalization or a conflicting rewrite must
+                    // never cause us to attribute different bytes as copied.
+                    if piece.new_start < cursor
+                        || piece.new_end > rep_len
+                        || edit.replacement.get(piece.new_start..piece.new_end)
+                            != source.get(piece.old_start..old_end)
+                    {
+                        continue;
+                    }
+                    append_anchor(&mut segments, cursor, piece.new_start);
+                    segments.push(EditSegment {
+                        new_start: new_cursor + piece.new_start,
+                        new_end: new_cursor + piece.new_end,
+                        ..piece
+                    });
+                    cursor = piece.new_end;
+                }
             }
+            append_anchor(&mut segments, cursor, rep_len);
+            new_cursor += rep_len;
             old_cursor = edit.end;
         }
 
@@ -140,8 +242,20 @@ impl EditOffsetChain {
 
     pub fn record_pass(&mut self, prev_source: &str, edits: &[TextEdit]) {
         if !edits.is_empty() {
-            self.passes.push(EditOffsetPass::from_edits(prev_source, edits));
+            self.passes
+                .push(EditOffsetPass::from_edits(prev_source, edits));
         }
+    }
+
+    pub(crate) fn record_with_origins(
+        &mut self,
+        source: &str,
+        edits: &[TextEdit],
+        origins: &mut EditOrigins,
+    ) {
+        self.passes
+            .push(EditOffsetPass::with_origins(source, edits, origins));
+        origins.fragments.clear();
     }
 
     pub fn pop_pass(&mut self) {
@@ -200,41 +314,14 @@ struct Utf16LineCol {
 
 impl<'a> LineTable<'a> {
     fn new(source: &'a str) -> Self {
-        let mut line_starts = vec![0usize];
-        let bytes = source.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\n' => {
-                    line_starts.push(i + 1);
-                    i += 1;
-                }
-                b'\r' => {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                        line_starts.push(i + 2);
-                        i += 2;
-                    } else {
-                        line_starts.push(i + 1);
-                        i += 1;
-                    }
-                }
-                // ECMA-262 §12.3 LineTerminators: U+2028 (LS) = E2 80 A8, U+2029 (PS) = E2 80 A9
-                0xE2 if i + 2 < bytes.len()
-                    && bytes[i + 1] == 0x80
-                    && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) =>
-                {
-                    line_starts.push(i + 3);
-                    i += 3;
-                }
-                _ => {
-                    i += 1;
-                }
-            }
-        }
+        let line_starts = alloyc_adapter::js_line_starts(source);
         let mut utf16_checkpoints: FxHashMap<usize, Vec<(usize, u32)>> = FxHashMap::default();
         for line_idx in 0..line_starts.len() {
             let start = line_starts[line_idx];
-            let end = line_starts.get(line_idx + 1).copied().unwrap_or(source.len());
+            let end = line_starts
+                .get(line_idx + 1)
+                .copied()
+                .unwrap_or(source.len());
             if end - start > UTF16_CHECKPOINT_STRIDE {
                 let slice = &source[start..end];
                 if !slice.is_ascii() {
@@ -344,38 +431,25 @@ pub fn compose_source_maps(
     file_path: &str,
     chain_ctx: Option<&ChainedSourceContext<'_>>,
 ) -> String {
-    let mut cursor = in_map.as_source_map().lookup_cursor();
-    let mut builder = SourceMapBuilder::default();
-    builder.set_file(file_path);
+    let input = in_map.as_source_map();
+    let mut cursor = input.lookup_cursor();
+    let mut tokens = Vec::with_capacity(gen_map.get_tokens().len());
 
-    let sources = in_map.get_sources();
-    let mut source_id_map: Vec<Option<u32>> = Vec::with_capacity(sources.len());
-    let mut exact_contents: Vec<Option<&str>> = Vec::with_capacity(sources.len());
-    let mut has_any_content = false;
-    for (idx, src_opt) in sources.enumerate() {
-        let mapped = src_opt.map(|src_name| {
-            let content = in_map.get_source_content(idx as u32);
-            if content.is_some() {
-                has_any_content = true;
-            }
-            exact_contents.push(content);
-            builder.add_source_and_content(src_name, content.unwrap_or(""))
-        });
-        source_id_map.push(mapped);
-    }
-    let names = in_map.get_names();
-    let mut name_id_map: Vec<u32> = Vec::with_capacity(names.len());
-    for name in names {
-        name_id_map.push(builder.add_name(name));
-    }
-
-    let tables = chain_ctx
-        .filter(|ctx| !ctx.chain.is_empty())
-        .map(|ctx| (LineTable::new(ctx.post_edit_code), LineTable::new(ctx.original_bundle), ctx.chain));
+    let tables = chain_ctx.filter(|ctx| !ctx.chain.is_empty()).map(|ctx| {
+        (
+            LineTable::new(ctx.post_edit_code),
+            LineTable::new(ctx.original_bundle),
+            ctx.chain,
+        )
+    });
 
     for tok in gen_map.get_tokens() {
         let dst_line = tok.get_dst_line();
         let dst_col = tok.get_dst_col();
+        if tok.get_source_id().is_none() {
+            tokens.push(Token::unmapped(dst_line, dst_col));
+            continue;
+        }
         let lookup_pos = match &tables {
             Some((post_tbl, orig_tbl, chain)) => {
                 let post_byte = post_tbl.line_col_to_byte(tok.get_src_line(), tok.get_src_col());
@@ -388,36 +462,75 @@ pub fn compose_source_maps(
             },
         };
 
-        if let Some(orig) = cursor.lookup_token(lookup_pos.line, lookup_pos.col) {
-            let mapped_src = orig
-                .get_source_id()
-                .and_then(|sid| source_id_map.get(sid as usize).copied().flatten());
-            let mapped_name = orig
-                .get_name_id()
-                .and_then(|nid| name_id_map.get(nid as usize).copied());
-            builder.add_token(
+        // Dropping a gap would extend the preceding segment across generated code.
+        let token = match cursor.lookup_token(lookup_pos.line, lookup_pos.col) {
+            Some(orig) if orig.get_source_id().is_some() => Token::new(
                 dst_line,
                 dst_col,
                 orig.get_src_line(),
                 orig.get_src_col(),
-                mapped_src,
-                mapped_name,
-            );
-        }
+                orig.get_source_id(),
+                orig.get_name_id(),
+            ),
+            _ => Token::unmapped(dst_line, dst_col),
+        };
+        tokens.push(token);
     }
 
-    let mut sm = builder.into_sourcemap();
-    if has_any_content {
-        sm.set_source_contents(exact_contents);
-    } else {
-        sm.set_source_contents(Vec::new());
-    }
-    if let Some(root) = in_map.as_source_map().get_source_root() {
-        let mut parts = sm.into_parts();
-        parts.source_root = Some(root.into());
-        sm = SourceMap::from_parts(parts);
+    // Source indexes are positional, including null slots and repeated paths.
+    // Interning just the URLs can associate a different file's content or ignore flag.
+    let mut sm = SourceMap::new(
+        Some(Cow::Borrowed(file_path)),
+        input.get_names().map(Cow::Borrowed).collect(),
+        input.get_source_root().map(Cow::Borrowed),
+        input.get_sources().map(|v| v.map(Cow::Borrowed)).collect(),
+        input
+            .get_source_contents()
+            .map(|v| v.map(Cow::Borrowed))
+            .collect(),
+        tokens.into_boxed_slice(),
+        None,
+    );
+    if let Some(ignored) = input.get_ignore_list() {
+        sm.set_ignore_list(ignored.to_vec());
     }
     sm.to_json_string()
+}
+
+/// Correct generated positions after codegen. The edits are sorted disjoint
+/// literal replacements, so both the token and edit cursors only move forward.
+pub(crate) fn remap_generated_literals(
+    map: &mut SourceMap<'_>,
+    before: &str,
+    after: &str,
+    edits: &[TextEdit],
+) {
+    let old = LineTable::new(before);
+    let new = LineTable::new(after);
+    let mut parts = std::mem::take(map).into_parts();
+    let mut remaining = edits;
+    let (mut consumed, mut produced) = (0, 0);
+    for tok in &mut parts.tokens {
+        let offset = old.line_col_to_byte(tok.get_dst_line(), tok.get_dst_col());
+        while let Some(edit) = remaining.first().filter(|e| e.end <= offset) {
+            produced += edit.start - consumed + edit.replacement.len();
+            consumed = edit.end;
+            remaining = &remaining[1..];
+        }
+        // A rewritten specifier is one string token. Keep its opening position.
+        let start = remaining.first().map_or(offset, |e| e.start.min(offset));
+        let pos = new.byte_to_line_col(produced + (start - consumed));
+        *tok = Token::new(
+            pos.line,
+            pos.col,
+            tok.get_src_line(),
+            tok.get_src_col(),
+            tok.get_source_id(),
+            tok.get_name_id(),
+        );
+    }
+    parts.token_chunks = None;
+    *map = SourceMap::from_parts(parts);
 }
 
 #[cfg(test)]
