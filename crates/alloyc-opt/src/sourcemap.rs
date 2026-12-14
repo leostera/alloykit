@@ -22,6 +22,7 @@ enum SegmentKind {
     /// original declarations eligible for dead-library erasure.
     Copy,
     Anchor,
+    Inserted,
 }
 
 /// Fragments of replacements copied from known AST spans. Coordinates
@@ -207,7 +208,11 @@ impl EditOffsetPass {
                         new_start: new_cursor + start,
                         new_end: new_cursor + end,
                         old_start: edit.start,
-                        kind: SegmentKind::Anchor,
+                        kind: if edit.start == edit.end {
+                            SegmentKind::Inserted
+                        } else {
+                            SegmentKind::Anchor
+                        },
                     });
                 }
             };
@@ -254,54 +259,41 @@ impl EditOffsetPass {
         }
     }
 
-    /// Map a byte offset in the post-edit text back to its byte offset in the pre-edit text.
-    pub fn map_to_prev(&self, new_offset: usize) -> usize {
-        if self.segments.is_empty() {
-            return new_offset.min(self.old_len);
-        }
-        let idx = match self
-            .segments
-            .binary_search_by_key(&new_offset, |s| s.new_start)
-        {
-            Ok(i) => i,
-            Err(0) => 0,
-            Err(i) => i - 1,
-        };
-        let seg = self.segments[idx];
-        if new_offset < seg.new_end {
-            if seg.kind != SegmentKind::Anchor {
-                seg.old_start + (new_offset - seg.new_start)
+    /// Look up the pre-edit coordinate once. Diagnostics can use the insertion
+    /// site as a fallback. Source maps and package erasure need stricter rules.
+    fn trace(&self, offset: usize) -> (usize, SegmentKind) {
+        let next = self.segments.partition_point(|s| s.new_start <= offset);
+        if next == 0 {
+            let kind = if offset <= self.old_len {
+                SegmentKind::Unchanged
             } else {
-                seg.old_start
-            }
-        } else if seg.kind != SegmentKind::Anchor {
-            (seg.old_start + (seg.new_end - seg.new_start)).min(self.old_len)
-        } else {
-            seg.old_start.min(self.old_len)
+                SegmentKind::Anchor
+            };
+            return (offset.min(self.old_len), kind);
         }
+        let seg = self.segments[next - 1];
+        let old = match seg.kind {
+            SegmentKind::Unchanged | SegmentKind::Copy => {
+                seg.old_start + (offset.min(seg.new_end) - seg.new_start)
+            }
+            SegmentKind::Anchor | SegmentKind::Inserted => seg.old_start,
+        };
+        let kind = if offset >= seg.new_end {
+            SegmentKind::Anchor
+        } else {
+            seg.kind
+        };
+        (old, kind)
     }
 
-    /// Map a byte offset in the post-edit text back to the pre-edit text ONLY when the byte
-    /// came from an unmodified (`verbatim`) region. Returns `None` for bytes inside synthesized
-    /// or rewritten edit replacements (e.g. injected adapter helpers at offset 0).
+    pub fn map_to_prev(&self, new_offset: usize) -> usize {
+        self.trace(new_offset).0
+    }
+
+    /// Only untouched source is eligible for package erasure.
     pub fn map_verbatim_to_prev(&self, new_offset: usize) -> Option<usize> {
-        if self.segments.is_empty() {
-            return (new_offset <= self.old_len).then_some(new_offset);
-        }
-        let idx = match self
-            .segments
-            .binary_search_by_key(&new_offset, |s| s.new_start)
-        {
-            Ok(i) => i,
-            Err(0) => return None,
-            Err(i) => i - 1,
-        };
-        let seg = self.segments[idx];
-        if seg.kind == SegmentKind::Unchanged && new_offset < seg.new_end {
-            Some(seg.old_start + (new_offset - seg.new_start))
-        } else {
-            None
-        }
+        let (old, kind) = self.trace(new_offset);
+        (kind == SegmentKind::Unchanged).then_some(old)
     }
 }
 
@@ -348,6 +340,17 @@ impl EditOffsetChain {
             offset = pass.map_to_prev(offset);
         }
         offset
+    }
+
+    fn source_position(&self, mut offset: usize) -> Option<usize> {
+        for pass in self.passes.iter().rev() {
+            let (old, kind) = pass.trace(offset);
+            if kind == SegmentKind::Inserted {
+                return None;
+            }
+            offset = old;
+        }
+        Some(offset)
     }
 
     /// Map a byte offset in the current edited buffer back to the original bundle ONLY when
@@ -529,7 +532,10 @@ pub fn compose_source_maps(
         let lookup_pos = match &tables {
             Some((post_tbl, orig_tbl, chain)) => {
                 let post_byte = post_tbl.line_col_to_byte(tok.get_src_line(), tok.get_src_col());
-                let orig_byte = chain.map_to_original(post_byte);
+                let Some(orig_byte) = chain.source_position(post_byte) else {
+                    tokens.push(Token::unmapped(dst_line, dst_col));
+                    continue;
+                };
                 orig_tbl.byte_to_line_col(orig_byte)
             }
             None => Utf16LineCol {
@@ -613,6 +619,22 @@ pub(crate) fn remap_generated_literals(
 mod tests {
     use super::*;
     use alloyc_mir::apply_text_edits;
+
+    #[test]
+    fn synthetic_insertions_do_not_borrow_the_first_source_location() {
+        let mut chain = EditOffsetChain::new();
+        let mut origins = EditOrigins::new(true);
+        let src = "load(item)";
+        let header = "const x=item;";
+        origins.copy((0, 0), 8, 5..9);
+        chain.record_with_origins(src, &[TextEdit::insert(0, header.to_owned())], &mut origins);
+        assert_eq!(chain.source_position(0), None);
+        assert_eq!(chain.source_position(8), Some(5));
+        assert_eq!(chain.source_position(12), None);
+        assert_eq!(chain.source_position(header.len()), Some(0));
+        assert_eq!(chain.map_verbatim_to_original(8), None);
+        assert_eq!(chain.map_to_original(0), 0);
+    }
 
     #[test]
     fn edit_offset_chain_tracks_deletion_and_inline_replacement() {
