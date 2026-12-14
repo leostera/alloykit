@@ -169,7 +169,7 @@ function renderBlock(block: PostBlock): string {
           return `<tr>${cells}</tr>`;
         })
         .join("\n          ");
-      return `<figure class="cl-table-fig col-breakout">
+      return `<figure class="cl-table-fig">
       <div class="cl-table-card">
         <div class="cl-table-wrap">
           <table class="cl-table">
@@ -216,9 +216,9 @@ function versionEl(tag: string): string {
 
 const STYLES = `
 :root {
-  --bg: #fbf9f5;
+  --bg: #f7f6f1;
   --surface: #ffffff;
-  --surface-tint: #f4efe6;
+  --surface-tint: #f2efe7;
   --ink: #141a1d;
   --ink-2: #3b464c;
   --ink-3: #647178;
@@ -248,11 +248,14 @@ const STYLES = `
 
 *, *::before, *::after { box-sizing: border-box; }
 html { background: var(--bg); color: var(--ink); -webkit-font-smoothing: antialiased; overflow-x: clip; }
-body { margin: 0; font-family: var(--font-sans); line-height: 1.58; background: var(--bg); color: var(--ink); overflow-x: clip; }
+body {
+  margin: 0; min-height: 100vh; display: flex; flex-direction: column;
+  font-family: var(--font-sans); line-height: 1.58; background: var(--bg); color: var(--ink); overflow-x: clip;
+}
+main { flex: 1 0 auto; }
 
 .container { width: 100%; max-width: 1200px; margin: 0 auto; padding: 0 28px; }
 .prose-col { width: 100%; max-width: 740px; margin: 0 auto; padding: 0 24px; }
-.col-breakout { width: min(920px, calc(100vw - 48px)); margin-left: 50%; transform: translateX(-50%); }
 
 .topbar {
   position: sticky; top: 0; z-index: 30;
@@ -428,23 +431,29 @@ body { margin: 0; font-family: var(--font-sans); line-height: 1.58; background: 
 .cl-code-term .ok { color: var(--term-pass); }
 .cl-code-term .d { color: var(--code-dim); }
 
-.cl-table-fig { margin-top: 24px; margin-bottom: 24px; }
+.cl-table-fig { margin: 22px 0; }
 .cl-table-card { border: 1px solid var(--hair); border-radius: 12px; background: var(--surface); overflow: hidden; }
-.cl-table-wrap { overflow-x: auto; }
+.cl-table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
 .cl-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .cl-table th, .cl-table td {
-  padding: 10px 14px; text-align: left; border-bottom: 1px solid var(--hair);
+  padding: 10px 13px; text-align: left; border-bottom: 1px solid var(--hair); vertical-align: top;
 }
 .cl-table thead th {
-  font: 700 11.5px/1.2 var(--font-mono); letter-spacing: 0.05em;
+  font: 700 11px/1.2 var(--font-mono); letter-spacing: 0.05em;
   text-transform: uppercase; color: var(--ink-3); background: var(--surface-tint);
   white-space: nowrap;
 }
-.cl-table tbody th { font-weight: 650; color: var(--ink); white-space: nowrap; }
+.cl-table tbody th { font-weight: 650; color: var(--ink); }
 .cl-table tbody td { color: var(--ink-2); }
 .cl-table .cl-num { text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .cl-table tbody tr:last-child th, .cl-table tbody tr:last-child td { border-bottom: 0; }
 .cl-table-cap { margin-top: 8px; font-size: 12.5px; color: var(--ink-3); }
+
+.cl-footer-links {
+  margin: 34px 0 0; padding-top: 22px; border-top: 1px solid var(--hair);
+  list-style: none; padding-left: 0; display: flex; flex-direction: column; gap: 8px;
+  font-size: 15px;
+}
 
 .cl-callout {
   margin: 20px 0; padding: 14px 16px;
@@ -473,12 +482,11 @@ body { margin: 0; font-family: var(--font-sans); line-height: 1.58; background: 
 
 @media (max-width: 720px) {
   .container { padding: 0 20px; }
-  .topbar-inner { padding: 10px 20px; }
+  .topbar-inner { padding: 10px 0; }
   .prose-col { padding: 0 18px; }
   .topnav { display: none; }
   .mobile-bar-actions { display: inline-flex; }
   .mobile-nav { display: block; }
-  .col-breakout { width: 100%; margin-left: 0; transform: none; }
   .cl-upgrade { max-width: 100%; overflow-x: auto; }
   .cl-code { max-width: 100%; overflow-x: auto; }
   .cl-table-card, .cl-table-wrap { max-width: 100%; overflow-x: auto; }
@@ -655,7 +663,14 @@ export function changelogPost(
 
   const releaseNotesLine = post.prevTag
     ? `<p class="cl-p">You can also read the full commit list in the <a class="inline-link" href="${REPO}/compare/${esc(post.prevTag)}...${esc(post.tag)}">${esc(post.tag)} diff</a> or browse the <a class="inline-link" href="${REPO}/releases/tag/${esc(post.tag)}">GitHub release</a>.</p>`
-    : `<p class="cl-p">Try every pass live in the <a class="inline-link" href="/play">browser playground</a>, read the 16-page <a class="inline-link" href="/research">technical report</a>, or inspect the source on <a class="inline-link" href="${REPO}">GitHub</a>.</p>`;
+    : `<p class="cl-p">Or hand <a class="inline-link" href="/setup.md">/setup.md</a> to your coding agent, try passes live in the <a class="inline-link" href="/play">browser playground</a>, or browse <a class="inline-link" href="${REPO}/releases/tag/${esc(post.tag)}">${esc(post.tag)} on GitHub</a>.</p>`;
+
+  const footerLinksHtml =
+    post.footerLinks && post.footerLinks.length > 0
+      ? `<ul class="cl-footer-links">
+          ${post.footerLinks.map((l) => `<li><a class="inline-link" href="${esc(l.href)}">${esc(l.label)}</a></li>`).join("\n          ")}
+        </ul>`
+      : "";
 
   const toc =
     post.sections.length > 1
@@ -695,6 +710,7 @@ export function changelogPost(
           <div class="cl-post-body">
             ${post.sections.map(renderSection).join("\n\n")}
           </div>
+          ${footerLinksHtml}
           ${navLinks}
         </div>
       </div>

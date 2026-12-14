@@ -359,16 +359,15 @@ describe("alloykit.leostera.dev worker", () => {
     const postRes = await app.fetch(new Request("https://alloykit.leostera.dev/changelog/v0.1"), env);
     expect(postRes.status).toBe(200);
     const postHtml = await postRes.text();
-    expect(postHtml).toContain("Keep the library. Delete the runtime.");
+    expect(postHtml).toContain("Post-bundle TypeScript compiler");
     expect(postHtml).toContain("@alloykit/comptime");
-    expect(postHtml).toContain("[@tail_mod_cons]");
-    expect(postHtml).toContain("Source Map V3");
-    expect(postHtml).toContain("Zero Lean or Spock dependency in your builds");
-    expect(postHtml).toContain("196 proved theorems");
-    expect(postHtml).toContain("304 / 304 passing");
     expect(postHtml).toContain("@alloykit/alloyc");
-    expect(postHtml).toContain("23 Cargo crates");
-    expect(postHtml).toContain("17,974 / 17,974 passing");
+    expect(postHtml).toContain("@alloykit/vite");
+    expect(postHtml).toContain("Source Maps V3");
+    expect(postHtml).toContain("25,970");
+    expect(postHtml).toContain("17,974 / 17,974");
+    expect(postHtml).toContain("/setup.md");
+    expect(postHtml).toContain("https://github.com/leostera/alloykit/releases/tag/v0.1.0");
     expect(postHtml).not.toContain("**");
 
     // Canonical 301 redirects

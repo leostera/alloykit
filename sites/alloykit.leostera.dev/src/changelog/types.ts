@@ -53,4 +53,6 @@ export interface ReleasePost {
   /** Primary install/upgrade command shown right in the intro, Rust-blog style */
   readonly installCmd?: string;
   readonly sections: readonly PostSection[];
+  /** Optional editorial footer links rendered below the final section (Spock style) */
+  readonly footerLinks?: readonly ReleaseLink[];
 }
