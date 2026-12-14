@@ -165,7 +165,7 @@ pub fn run_bag_specialize_pass(
         return BagSpecializeOutput::default();
     }
 
-    let insert_pos = compute_hoist_pos(program);
+    let insert_pos = alloyc_mir::compute_hoist_insert_pos(program);
     edits.push(TextEdit::insert(insert_pos, clone_decls));
 
     BagSpecializeOutput {
@@ -628,20 +628,4 @@ impl<'a, 'b> Visit<'a> for GlobalMutScan<'a, 'b> {
         }
         walk::walk_update_expression(self, expr);
     }
-}
-
-fn compute_hoist_pos(program: &Program<'_>) -> usize {
-    let mut pos = 0usize;
-    for stmt in &program.body {
-        match stmt {
-            Statement::ImportDeclaration(_) => pos = stmt.span().end as usize,
-            Statement::ExpressionStatement(es)
-                if matches!(&es.expression, Expression::StringLiteral(_)) =>
-            {
-                pos = stmt.span().end as usize;
-            }
-            _ => break,
-        }
-    }
-    pos
 }

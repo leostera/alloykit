@@ -1,5 +1,6 @@
 use alloyc_mir::TextEdit;
 use oxc_sourcemap::{OwnedSourceMap, SourceMap, SourceMapBuilder};
+use rustc_hash::FxHashMap;
 
 /// Single contiguous mapping segment produced by one `apply_text_edits` pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +144,10 @@ impl EditOffsetChain {
         }
     }
 
+    pub fn pop_pass(&mut self) {
+        self.passes.pop();
+    }
+
     pub fn is_empty(&self) -> bool {
         self.passes.is_empty()
     }
@@ -174,9 +179,17 @@ pub struct ChainedSourceContext<'a> {
     pub chain: &'a EditOffsetChain,
 }
 
+/// Sparse UTF-16 checkpoint spacing for long non-ASCII lines (avoids O(line_len * tokens)
+/// rescanning while keeping memory overhead tiny: ~3 KB per 100 KB of dense non-ASCII text).
+const UTF16_CHECKPOINT_STRIDE: usize = 256;
+
 struct LineTable<'a> {
     source: &'a str,
     line_starts: Vec<usize>,
+    /// For lines that are non-ASCII and longer than `UTF16_CHECKPOINT_STRIDE`, stores sorted
+    /// `(rel_byte, utf16_col)` checkpoints so both `line_col_to_byte` and `byte_to_line_col`
+    /// run in O(log(line_len / 256) + 256) instead of O(line_len)!
+    utf16_checkpoints: FxHashMap<usize, Vec<(usize, u32)>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,14 +201,62 @@ struct Utf16LineCol {
 impl<'a> LineTable<'a> {
     fn new(source: &'a str) -> Self {
         let mut line_starts = vec![0usize];
-        for (i, b) in source.bytes().enumerate() {
-            if b == b'\n' {
-                line_starts.push(i + 1);
+        let bytes = source.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\n' => {
+                    line_starts.push(i + 1);
+                    i += 1;
+                }
+                b'\r' => {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                        line_starts.push(i + 2);
+                        i += 2;
+                    } else {
+                        line_starts.push(i + 1);
+                        i += 1;
+                    }
+                }
+                // ECMA-262 §12.3 LineTerminators: U+2028 (LS) = E2 80 A8, U+2029 (PS) = E2 80 A9
+                0xE2 if i + 2 < bytes.len()
+                    && bytes[i + 1] == 0x80
+                    && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) =>
+                {
+                    line_starts.push(i + 3);
+                    i += 3;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        let mut utf16_checkpoints: FxHashMap<usize, Vec<(usize, u32)>> = FxHashMap::default();
+        for line_idx in 0..line_starts.len() {
+            let start = line_starts[line_idx];
+            let end = line_starts.get(line_idx + 1).copied().unwrap_or(source.len());
+            if end - start > UTF16_CHECKPOINT_STRIDE {
+                let slice = &source[start..end];
+                if !slice.is_ascii() {
+                    let mut cps = Vec::with_capacity((end - start) / UTF16_CHECKPOINT_STRIDE + 1);
+                    let mut units = 0u32;
+                    let mut next_mark = UTF16_CHECKPOINT_STRIDE;
+                    cps.push((0usize, 0u32));
+                    for (rel_byte, ch) in slice.char_indices() {
+                        if rel_byte >= next_mark {
+                            cps.push((rel_byte, units));
+                            next_mark = rel_byte + UTF16_CHECKPOINT_STRIDE;
+                        }
+                        units += ch.len_utf16() as u32;
+                    }
+                    utf16_checkpoints.insert(line_idx, cps);
+                }
             }
         }
         Self {
             source,
             line_starts,
+            utf16_checkpoints,
         }
     }
 
@@ -212,10 +273,18 @@ impl<'a> LineTable<'a> {
         if slice.is_ascii() {
             return start + (utf16_col as usize).min(slice.len());
         }
-        let mut units = 0u32;
-        for (rel_byte, ch) in slice.char_indices() {
+        let (base_byte, mut units) = if let Some(cps) = self.utf16_checkpoints.get(&line_idx) {
+            let idx = match cps.binary_search_by_key(&utf16_col, |&(_, u)| u) {
+                Ok(i) => i,
+                Err(i) => i.saturating_sub(1),
+            };
+            cps[idx]
+        } else {
+            (0usize, 0u32)
+        };
+        for (rel_byte, ch) in slice[base_byte..].char_indices() {
             if units >= utf16_col {
-                return start + rel_byte;
+                return start + base_byte + rel_byte;
             }
             units += ch.len_utf16() as u32;
         }
@@ -234,11 +303,26 @@ impl<'a> LineTable<'a> {
         while end > start && !self.source.is_char_boundary(end) {
             end -= 1;
         }
-        let prefix = &self.source[start..end];
-        let col = if prefix.is_ascii() {
-            prefix.len() as u32
+        let rel_target = end - start;
+        let col = if let Some(cps) = self.utf16_checkpoints.get(&line_idx) {
+            let idx = match cps.binary_search_by_key(&rel_target, |&(b, _)| b) {
+                Ok(i) => i,
+                Err(i) => i.saturating_sub(1),
+            };
+            let (base_byte, base_units) = cps[idx];
+            let tail = &self.source[start + base_byte..end];
+            if tail.is_ascii() {
+                base_units + tail.len() as u32
+            } else {
+                base_units + tail.encode_utf16().count() as u32
+            }
         } else {
-            prefix.encode_utf16().count() as u32
+            let prefix = &self.source[start..end];
+            if prefix.is_ascii() {
+                prefix.len() as u32
+            } else {
+                prefix.encode_utf16().count() as u32
+            }
         };
         Utf16LineCol {
             line: line_idx as u32,
@@ -249,7 +333,7 @@ impl<'a> LineTable<'a> {
 
 /// Compose `in_map` (original TS -> bundled JS) with `gen_map` (post-edit JS -> optimized JS),
 /// translating through `chain_ctx` whenever pre-minify text edits shifted line/column offsets,
-/// and preserving original `sources`, `sourcesContent`, and `names`.
+/// and preserving original `sourceRoot`, `sources`, `sourcesContent`, and `names`.
 pub fn compose_source_maps(
     in_map: &OwnedSourceMap,
     gen_map: &SourceMap,
@@ -262,9 +346,15 @@ pub fn compose_source_maps(
 
     let sources = in_map.get_sources();
     let mut source_id_map: Vec<Option<u32>> = Vec::with_capacity(sources.len());
+    let mut exact_contents: Vec<Option<&str>> = Vec::with_capacity(sources.len());
+    let mut has_any_content = false;
     for (idx, src_opt) in sources.enumerate() {
         let mapped = src_opt.map(|src_name| {
             let content = in_map.get_source_content(idx as u32);
+            if content.is_some() {
+                has_any_content = true;
+            }
+            exact_contents.push(content);
             builder.add_source_and_content(src_name, content.unwrap_or(""))
         });
         source_id_map.push(mapped);
@@ -312,7 +402,18 @@ pub fn compose_source_maps(
         }
     }
 
-    builder.into_sourcemap().to_json_string()
+    let mut sm = builder.into_sourcemap();
+    if has_any_content {
+        sm.set_source_contents(exact_contents);
+    } else {
+        sm.set_source_contents(Vec::new());
+    }
+    if let Some(root) = in_map.as_source_map().get_source_root() {
+        let mut parts = sm.into_parts();
+        parts.source_root = Some(root.into());
+        sm = SourceMap::from_parts(parts);
+    }
+    sm.to_json_string()
 }
 
 #[cfg(test)]

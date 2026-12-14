@@ -1,9 +1,8 @@
 use alloyc_mir::{overlaps_any_span, pick_safe_prefix, ByteSpan, TextEdit};
 use oxc_ast::ast::{
-    Expression, Program, RegExpFlags, Statement,
+    Expression, Program, RegExpFlags,
 };
 use oxc_ast_visit::{walk, Visit};
-use oxc_span::GetSpan;
 use rustc_hash::FxHashMap;
 
 const MIN_STRING_POOL_BYTES: usize = 32;
@@ -116,7 +115,7 @@ pub fn run_const_pool_pass(program: &Program<'_>, source: &str) -> ConstPoolOutp
         return ConstPoolOutput::default();
     }
 
-    let insert_pos = compute_hoist_pos(program);
+    let insert_pos = alloyc_mir::compute_hoist_insert_pos(program);
     edits.push(TextEdit::insert(
         insert_pos,
         format!("
@@ -221,20 +220,34 @@ impl<'a> Visit<'a> for PoolScanner<'a> {
         walk::walk_assignment_expression(self, expr);
     }
 
-    fn visit_reg_exp_literal(&mut self, re: &oxc_ast::ast::RegExpLiteral<'a>) {
-        if re
-            .regex
-            .flags
-            .intersects(RegExpFlags::G | RegExpFlags::Y)
+    // Audit #17 P0.6 (`rx`, `rx2`): ONLY pool a stateless (non-`g`/non-`y`) RegExp literal when it
+    // is the direct, non-escaping receiver of `/pat/.test(...)` or `/pat/.exec(...)`!
+    // Pooling arbitrary expression-position RegExp literals breaks identity (`/a/ === /a/`) and
+    // allows user writes to `.lastIndex` (`const r = /a/; r.lastIndex = 7`) to leak across sites.
+    fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
+        if !call.optional
+            && let Expression::StaticMemberExpression(me) = alloyc_mir::unwrap_parens(&call.callee)
+            && !me.optional
+            && matches!(me.property.name.as_str(), "test" | "exec")
+            && let Expression::RegExpLiteral(re) = alloyc_mir::unwrap_parens(&me.object)
+            && !re.regex.flags.intersects(RegExpFlags::G | RegExpFlags::Y)
         {
+            let sp = re.span;
+            let raw = self.source[sp.start as usize..sp.end as usize].to_string();
+            self.regex_groups
+                .entry(raw)
+                .or_default()
+                .push((sp.start as usize, sp.end as usize));
+            for arg in &call.arguments {
+                self.visit_argument(arg);
+            }
             return;
         }
-        let sp = re.span;
-        let raw = self.source[sp.start as usize..sp.end as usize].to_string();
-        self.regex_groups
-            .entry(raw)
-            .or_default()
-            .push((sp.start as usize, sp.end as usize));
+        walk::walk_call_expression(self, call);
+    }
+
+    fn visit_reg_exp_literal(&mut self, _re: &oxc_ast::ast::RegExpLiteral<'a>) {
+        // Non-callee RegExp literals may escape (identity comparison or `.lastIndex` mutation).
     }
 
     fn visit_string_literal(&mut self, s: &oxc_ast::ast::StringLiteral<'a>) {
@@ -249,20 +262,4 @@ impl<'a> Visit<'a> for PoolScanner<'a> {
             .or_default()
             .push((sp.start as usize, sp.end as usize));
     }
-}
-
-fn compute_hoist_pos(program: &Program<'_>) -> usize {
-    let mut pos = 0usize;
-    for stmt in &program.body {
-        match stmt {
-            Statement::ImportDeclaration(_) => pos = stmt.span().end as usize,
-            Statement::ExpressionStatement(es)
-                if matches!(&es.expression, Expression::StringLiteral(_)) =>
-            {
-                pos = stmt.span().end as usize;
-            }
-            _ => break,
-        }
-    }
-    pos
 }

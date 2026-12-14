@@ -751,6 +751,53 @@ impl<'a> Visit<'a> for CallCheck {
     fn visit_new_expression(&mut self, _n: &oxc_ast::ast::NewExpression<'a>) {
         self.found = true;
     }
+    fn visit_tagged_template_expression(&mut self, _t: &oxc_ast::ast::TaggedTemplateExpression<'a>) {
+        self.found = true;
+    }
+    fn visit_await_expression(&mut self, _a: &oxc_ast::ast::AwaitExpression<'a>) {
+        // Suspending via `await` allows queued microtasks/closures to mutate captured variables!
+        self.found = true;
+    }
+    fn visit_yield_expression(&mut self, _y: &oxc_ast::ast::YieldExpression<'a>) {
+        self.found = true;
+    }
+    fn visit_static_member_expression(&mut self, _m: &oxc_ast::ast::StaticMemberExpression<'a>) {
+        // Property reads/writes may invoke user getters/setters that mutate closure variables!
+        self.found = true;
+    }
+    fn visit_computed_member_expression(&mut self, _m: &oxc_ast::ast::ComputedMemberExpression<'a>) {
+        self.found = true;
+    }
+    fn visit_private_field_expression(&mut self, _m: &oxc_ast::ast::PrivateFieldExpression<'a>) {
+        self.found = true;
+    }
+    fn visit_for_of_statement(&mut self, _f: &oxc_ast::ast::ForOfStatement<'a>) {
+        self.found = true;
+    }
+    fn visit_spread_element(&mut self, _s: &oxc_ast::ast::SpreadElement<'a>) {
+        self.found = true;
+    }
+    fn visit_template_literal(&mut self, t: &oxc_ast::ast::TemplateLiteral<'a>) {
+        if !t.expressions.is_empty() {
+            self.found = true;
+        }
+    }
+    fn visit_binary_expression(&mut self, _b: &oxc_ast::ast::BinaryExpression<'a>) {
+        // Coercions (`+`, `<`, `==`, etc.) may invoke `Symbol.toPrimitive`/`valueOf`/`toString`.
+        self.found = true;
+    }
+    fn visit_unary_expression(&mut self, u: &oxc_ast::ast::UnaryExpression<'a>) {
+        if !matches!(
+            u.operator,
+            oxc_ast::ast::UnaryOperator::LogicalNot
+                | oxc_ast::ast::UnaryOperator::Typeof
+                | oxc_ast::ast::UnaryOperator::Void
+        ) {
+            self.found = true;
+        } else {
+            walk::walk_unary_expression(self, u);
+        }
+    }
 }
 
 fn stmt_has_call(stmt: &Statement<'_>) -> bool {

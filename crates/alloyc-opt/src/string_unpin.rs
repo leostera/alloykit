@@ -9,7 +9,7 @@ use oxc_ast::ast::{
     VariableDeclarationKind,
 };
 use oxc_ast_visit::{walk, Visit};
-use oxc_span::{GetSpan, Span};
+use oxc_span::Span;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Debug, Default)]
@@ -82,7 +82,7 @@ pub fn run_string_unpin_pass(
     visitor.visit_program(program);
 
     if visitor.unpinned_slices > 0 {
-        let insert_pos = compute_hoist_pos(program);
+        let insert_pos = alloyc_mir::compute_hoist_insert_pos(program);
         let min_len = target.string_slice_pin_min_len.max(1);
         let helper_code = format!(
             "\nfunction {h}(p,s){{if(typeof p!==\"string\"||typeof s!==\"string\")return s;const pl=p.length,sl=s.length;if(pl<1024||sl<{min_len}||(sl<<3)>=pl)return s;if(sl<=256){{const a=new Array(sl);for(let i=0;i<sl;i++)a[i]=s.charCodeAt(i);return String.fromCharCode.apply(null,a)}}let r=\"\";const c=new Array(256);for(let i=0;i<sl;i+=256){{const e=i+256<sl?i+256:sl,n=e-i;if(n===256){{for(let j=0;j<256;j++)c[j]=s.charCodeAt(i+j);r+=String.fromCharCode.apply(null,c)}}else{{const t=new Array(n);for(let j=0;j<n;j++)t[j]=s.charCodeAt(i+j);r+=String.fromCharCode.apply(null,t)}}}}return r}}\n",
@@ -711,17 +711,4 @@ fn needs_leading_space(source: &str, start: usize) -> bool {
             .as_bytes()
             .get(start - 1)
             .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
-}
-
-fn compute_hoist_pos(program: &Program<'_>) -> usize {
-    let mut pos = 0usize;
-    for d in &program.directives {
-        pos = pos.max(d.span.end as usize);
-    }
-    for stmt in &program.body {
-        if matches!(stmt, Statement::ImportDeclaration(_)) {
-            pos = pos.max(stmt.span().end as usize);
-        }
-    }
-    pos
 }

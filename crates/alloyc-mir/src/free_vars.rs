@@ -33,7 +33,8 @@ pub struct HigherOrderVarSummary {
 pub fn analyze_higher_order_vars<'a>(stmts: &[Statement<'a>]) -> HigherOrderVarSummary {
     let mut visitor = FreeVarVisitor {
         closure_depth: 0,
-        nested_bindings: ScopeStack::new(),
+        func_bindings: ScopeStack::new(),
+        block_bindings: ScopeStack::new(),
         summary: HigherOrderVarSummary::default(),
     };
     for stmt in stmts {
@@ -73,15 +74,22 @@ pub fn has_hoisted_decl_in_stmt<'a>(stmt: &Statement<'a>) -> bool {
 
 struct FreeVarVisitor<'a> {
     closure_depth: usize,
-    nested_bindings: ScopeStack<'a>,
+    /// Function/class-scoped bindings inside closures (params, named fn/class ids, `var`).
+    func_bindings: ScopeStack<'a>,
+    /// Block-scoped bindings inside closures (`let`, `const`, `class`, `catch`, `for` headers).
+    block_bindings: ScopeStack<'a>,
     summary: HigherOrderVarSummary,
 }
 
 impl<'a> FreeVarVisitor<'a> {
+    fn is_nested_shadowed(&self, name: &str) -> bool {
+        self.func_bindings.is_shadowed(name) || self.block_bindings.is_shadowed(name)
+    }
+
     fn record_write(&mut self, name: &str) {
         if self.closure_depth == 0 {
             self.summary.all_written_vars.insert(name.to_string());
-        } else if !self.nested_bindings.is_shadowed(name) {
+        } else if !self.is_nested_shadowed(name) {
             self.summary.closure_written_vars.insert(name.to_string());
             self.summary.all_written_vars.insert(name.to_string());
         }
@@ -140,14 +148,95 @@ impl<'a> FreeVarVisitor<'a> {
         }
     }
 
-    fn push_pattern_if_nested(&mut self, pat: &BindingPattern<'a>) {
+    fn push_func_pattern_if_nested(&mut self, pat: &BindingPattern<'a>) {
         if self.closure_depth > 0 {
-            push_binding_names(pat, &mut self.nested_bindings);
+            push_binding_names(pat, &mut self.func_bindings);
+        }
+    }
+
+    fn push_block_pattern_if_nested(&mut self, pat: &BindingPattern<'a>) {
+        if self.closure_depth > 0 {
+            push_binding_names(pat, &mut self.block_bindings);
+        }
+    }
+
+    fn push_block_stmts_decls(&mut self, stmts: &[Statement<'a>]) {
+        if self.closure_depth == 0 {
+            return;
+        }
+        for s in stmts {
+            match s {
+                Statement::VariableDeclaration(vd)
+                    if !matches!(vd.kind, oxc_ast::ast::VariableDeclarationKind::Var) =>
+                {
+                    for d in &vd.declarations {
+                        push_binding_names(&d.id, &mut self.block_bindings);
+                    }
+                }
+                Statement::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        self.block_bindings.push(id.name.as_str());
+                    }
+                }
+                Statement::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        self.block_bindings.push(id.name.as_str());
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }
 
 impl<'a> Visit<'a> for FreeVarVisitor<'a> {
+    fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
+        let mark = self.block_bindings.mark();
+        self.push_block_stmts_decls(&block.body);
+        walk::walk_block_statement(self, block);
+        self.block_bindings.pop_to(mark);
+    }
+
+    fn visit_switch_statement(&mut self, sw: &oxc_ast::ast::SwitchStatement<'a>) {
+        self.visit_expression(&sw.discriminant);
+        let mark = self.block_bindings.mark();
+        for case in &sw.cases {
+            self.push_block_stmts_decls(&case.consequent);
+        }
+        for case in &sw.cases {
+            self.visit_switch_case(case);
+        }
+        self.block_bindings.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.block_bindings.mark();
+        if let Some(param) = &clause.param {
+            self.push_block_pattern_if_nested(&param.pattern);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.block_bindings.pop_to(mark);
+    }
+
+    fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
+        let mark = self.block_bindings.mark();
+        if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
+            for d in &vd.declarations {
+                if self.closure_depth > 0 {
+                    if matches!(vd.kind, oxc_ast::ast::VariableDeclarationKind::Var) {
+                        self.push_func_pattern_if_nested(&d.id);
+                    } else {
+                        self.push_block_pattern_if_nested(&d.id);
+                    }
+                } else if matches!(vd.kind, oxc_ast::ast::VariableDeclarationKind::Var) {
+                    collect_pattern_names(&d.id, &mut self.summary.hoisted_var_decls);
+                }
+            }
+        }
+        walk::walk_for_statement(self, stmt);
+        self.block_bindings.pop_to(mark);
+    }
+
     fn visit_variable_declaration(&mut self, decl: &oxc_ast::ast::VariableDeclaration<'a>) {
         if self.closure_depth == 0
             && matches!(decl.kind, oxc_ast::ast::VariableDeclarationKind::Var)
@@ -158,7 +247,11 @@ impl<'a> Visit<'a> for FreeVarVisitor<'a> {
         }
         if self.closure_depth > 0 {
             for d in &decl.declarations {
-                self.push_pattern_if_nested(&d.id);
+                if matches!(decl.kind, oxc_ast::ast::VariableDeclarationKind::Var) {
+                    self.push_func_pattern_if_nested(&d.id);
+                } else {
+                    self.push_block_pattern_if_nested(&d.id);
+                }
             }
         }
         walk::walk_variable_declaration(self, decl);
@@ -175,33 +268,45 @@ impl<'a> Visit<'a> for FreeVarVisitor<'a> {
     }
 
     fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
+        let mark = self.block_bindings.mark();
         if let Some(at) = stmt.left.as_assignment_target() {
             self.record_assignment_target(at);
         } else if let ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
             for d in &vd.declarations {
                 if self.closure_depth > 0 {
-                    self.push_pattern_if_nested(&d.id);
+                    if matches!(vd.kind, oxc_ast::ast::VariableDeclarationKind::Var) {
+                        self.push_func_pattern_if_nested(&d.id);
+                    } else {
+                        self.push_block_pattern_if_nested(&d.id);
+                    }
                 } else if matches!(vd.kind, oxc_ast::ast::VariableDeclarationKind::Var) {
                     collect_pattern_names(&d.id, &mut self.summary.hoisted_var_decls);
                 }
             }
         }
         walk::walk_for_in_statement(self, stmt);
+        self.block_bindings.pop_to(mark);
     }
 
     fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
+        let mark = self.block_bindings.mark();
         if let Some(at) = stmt.left.as_assignment_target() {
             self.record_assignment_target(at);
         } else if let ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
             for d in &vd.declarations {
                 if self.closure_depth > 0 {
-                    self.push_pattern_if_nested(&d.id);
+                    if matches!(vd.kind, oxc_ast::ast::VariableDeclarationKind::Var) {
+                        self.push_func_pattern_if_nested(&d.id);
+                    } else {
+                        self.push_block_pattern_if_nested(&d.id);
+                    }
                 } else if matches!(vd.kind, oxc_ast::ast::VariableDeclarationKind::Var) {
                     collect_pattern_names(&d.id, &mut self.summary.hoisted_var_decls);
                 }
             }
         }
         walk::walk_for_of_statement(self, stmt);
+        self.block_bindings.pop_to(mark);
     }
 
     fn visit_with_statement(&mut self, stmt: &WithStatement<'a>) {
@@ -210,7 +315,8 @@ impl<'a> Visit<'a> for FreeVarVisitor<'a> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if let Expression::Identifier(id) = &call.callee
+        // ECMA-262 §13.3.6.1: parenthesized `(eval)(...)` is STILL a direct eval!
+        if let Expression::Identifier(id) = crate::unwrap_parens(&call.callee)
             && id.name == "eval"
         {
             self.summary.has_dynamic_scope = true;
@@ -224,45 +330,57 @@ impl<'a> Visit<'a> for FreeVarVisitor<'a> {
         {
             self.summary.hoisted_var_decls.insert(id.name.to_string());
         }
-        let mark = self.nested_bindings.mark();
+        let fmark = self.func_bindings.mark();
+        let bmark = self.block_bindings.mark();
         self.closure_depth += 1;
         if let Some(id) = &func.id {
-            self.nested_bindings.push(id.name.as_str());
+            self.func_bindings.push(id.name.as_str());
         }
         for p in &func.params.items {
-            self.push_pattern_if_nested(&p.pattern);
+            self.push_func_pattern_if_nested(&p.pattern);
         }
         if let Some(rest) = &func.params.rest {
-            self.push_pattern_if_nested(&rest.rest.argument);
+            self.push_func_pattern_if_nested(&rest.rest.argument);
+        }
+        if let Some(body) = &func.body {
+            self.push_block_stmts_decls(&body.statements);
         }
         walk::walk_function(self, func, flags);
         self.closure_depth -= 1;
-        self.nested_bindings.pop_to(mark);
+        self.block_bindings.pop_to(bmark);
+        self.func_bindings.pop_to(fmark);
     }
 
     fn visit_arrow_function_expression(&mut self, func: &ArrowFunctionExpression<'a>) {
-        let mark = self.nested_bindings.mark();
+        let fmark = self.func_bindings.mark();
+        let bmark = self.block_bindings.mark();
         self.closure_depth += 1;
         for p in &func.params.items {
-            self.push_pattern_if_nested(&p.pattern);
+            self.push_func_pattern_if_nested(&p.pattern);
         }
         if let Some(rest) = &func.params.rest {
-            self.push_pattern_if_nested(&rest.rest.argument);
+            self.push_func_pattern_if_nested(&rest.rest.argument);
+        }
+        if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(fb) = &func.body {
+            self.push_block_stmts_decls(&fb.statements);
         }
         walk::walk_arrow_function_expression(self, func);
         self.closure_depth -= 1;
-        self.nested_bindings.pop_to(mark);
+        self.block_bindings.pop_to(bmark);
+        self.func_bindings.pop_to(fmark);
     }
 
     fn visit_class(&mut self, class: &Class<'a>) {
-        let mark = self.nested_bindings.mark();
+        let fmark = self.func_bindings.mark();
+        let bmark = self.block_bindings.mark();
         self.closure_depth += 1;
         if let Some(id) = &class.id {
-            self.nested_bindings.push(id.name.as_str());
+            self.func_bindings.push(id.name.as_str());
         }
         walk::walk_class(self, class);
         self.closure_depth -= 1;
-        self.nested_bindings.pop_to(mark);
+        self.block_bindings.pop_to(bmark);
+        self.func_bindings.pop_to(fmark);
     }
 }
 

@@ -236,9 +236,8 @@ impl DenseVal {
     }
 
     fn join(&self, other: &DenseVal) -> DenseVal {
-        if self == other {
-            return self.clone();
-        }
+        // Audit #17 P0.2 (`round5`): check `(Const, Const)` via `same_value` FIRST!
+        // Rust's `f64` `PartialEq` treats `0.0 == -0.0`, which conflates `+0` and `-0` (`1/x`)!
         match (self, other) {
             (DenseVal::Const(a), DenseVal::Const(b)) => {
                 if a.same_value(b) {
@@ -251,6 +250,7 @@ impl DenseVal {
                     DenseVal::Top
                 }
             }
+            _ if self == other => self.clone(),
             (DenseVal::PlainObj(a), DenseVal::PlainObj(b)) => {
                 let mut merged = FxHashMap::default();
                 for (k, va) in a.iter() {
@@ -416,6 +416,7 @@ impl<'a> SccpProgramVisitor<'_> {
             compiled_sites: &mut self.compiled_sites,
             summary_only: false,
             return_summary: None,
+            break_states: Vec::new(),
         };
         analyzer.analyze_stmts(stmts, &mut initial);
     }
@@ -452,6 +453,9 @@ struct FnSccpAnalyzer<'s, 'b> {
     compiled_sites: &'b mut usize,
     summary_only: bool,
     return_summary: Option<DenseVal>,
+    /// States captured at `break [label];` statements so enclosing `LabeledStatement`, loops,
+    /// and `SwitchStatement` soundly join all abrupt-completion edges (Audit #17 P0.2 `label`).
+    break_states: Vec<(Option<String>, RegionState)>,
 }
 
 impl<'a> FnSccpAnalyzer<'_, '_> {
@@ -511,26 +515,70 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
         }
     }
 
-    fn analyze_block_stmts(&mut self, stmts: &[Statement<'a>], state: &mut RegionState) {
-        // Save outer bindings that may be shadowed by block-scoped `let`/`const`.
-        let mut shadowed: Vec<(String, Option<DenseVal>)> = Vec::new();
-        let mut block_decls: FxHashSet<String> = FxHashSet::default();
-        for s in stmts {
-            if let Statement::VariableDeclaration(vd) = s
-                && matches!(
-                    vd.kind,
-                    VariableDeclarationKind::Let | VariableDeclarationKind::Const
-                )
-            {
-                for d in &vd.declarations {
-                    if let BindingPattern::BindingIdentifier(id) = &d.id {
-                        let name = id.name.to_string();
-                        if block_decls.insert(name.clone()) {
-                            let prev = state.env.remove(&name);
-                            shadowed.push((name, prev));
-                        }
+    fn collect_lexical_block_names(stmts: &[Statement<'a>], out: &mut Vec<String>) {
+        fn push_pat(pat: &BindingPattern<'_>, out: &mut Vec<String>) {
+            match pat {
+                BindingPattern::BindingIdentifier(id) => out.push(id.name.to_string()),
+                BindingPattern::ObjectPattern(obj) => {
+                    for p in &obj.properties {
+                        push_pat(&p.value, out);
+                    }
+                    if let Some(r) = &obj.rest {
+                        push_pat(&r.argument, out);
                     }
                 }
+                BindingPattern::ArrayPattern(arr) => {
+                    for el in &arr.elements {
+                        if let Some(bp) = el.as_binding_pattern() {
+                            push_pat(bp, out);
+                        }
+                    }
+                    if let Some(r) = &arr.rest {
+                        push_pat(&r.argument, out);
+                    }
+                }
+                BindingPattern::AssignmentPattern(ap) => push_pat(&ap.left, out),
+            }
+        }
+        for s in stmts {
+            match s {
+                Statement::VariableDeclaration(vd)
+                    if matches!(
+                        vd.kind,
+                        VariableDeclarationKind::Let | VariableDeclarationKind::Const
+                    ) =>
+                {
+                    for d in &vd.declarations {
+                        push_pat(&d.id, out);
+                    }
+                }
+                Statement::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        out.push(id.name.to_string());
+                    }
+                }
+                Statement::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        out.push(id.name.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn analyze_block_stmts(&mut self, stmts: &[Statement<'a>], state: &mut RegionState) {
+        // Save outer bindings that may be shadowed by ANY block-scoped `let`/`const`/`class`/`function`
+        // including destructured patterns (`let [x] = [2]` — Audit #17 P0.2 `des`) so references
+        // before the declaration see TDZ instead of the outer value!
+        let mut shadowed: Vec<(String, Option<DenseVal>)> = Vec::new();
+        let mut block_decls: FxHashSet<String> = FxHashSet::default();
+        let mut names = Vec::new();
+        Self::collect_lexical_block_names(stmts, &mut names);
+        for name in names {
+            if block_decls.insert(name.clone()) {
+                let prev = state.env.remove(&name);
+                shadowed.push((name, prev));
             }
         }
 
@@ -637,7 +685,12 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 self.eval_and_rewrite_expr(&th.argument, state, false);
                 state.reachable = false;
             }
-            Statement::BreakStatement(_) | Statement::ContinueStatement(_) => {
+            Statement::BreakStatement(brk) => {
+                let label = brk.label.as_ref().map(|l| l.name.to_string());
+                self.break_states.push((label, state.clone()));
+                state.reachable = false;
+            }
+            Statement::ContinueStatement(_) => {
                 state.reachable = false;
             }
             Statement::IfStatement(ifs) => {
@@ -742,6 +795,7 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 self.eval_and_rewrite_expr(&w.test, &mut body_state, false);
                 self.refine_from_guard(&w.test, true, &mut body_state);
                 self.analyze_stmt(&w.body, &mut body_state);
+                self.break_states.retain(|(lbl, _)| lbl.is_some());
                 state.widen_names(&written);
             }
             Statement::DoWhileStatement(dw) => {
@@ -752,9 +806,47 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 let mut body_state = state.clone();
                 self.analyze_stmt(&dw.body, &mut body_state);
                 self.eval_and_rewrite_expr(&dw.test, &mut body_state, false);
+                self.break_states.retain(|(lbl, _)| lbl.is_some());
                 state.widen_names(&written);
             }
             Statement::ForStatement(f) => {
+                // Audit #17 P0.2 (`forinit2`): execute loop initializer ONCE before checking loop
+                // condition/body! Save/restore outer bindings shadowed by loop-header `let`/`const`.
+                let mut header_shadowed: Vec<(String, Option<DenseVal>)> = Vec::new();
+                if let Some(init) = &f.init {
+                    match init {
+                        oxc_ast::ast::ForStatementInit::VariableDeclaration(vd) => {
+                            let is_lexical = matches!(
+                                vd.kind,
+                                VariableDeclarationKind::Let | VariableDeclarationKind::Const
+                            );
+                            if is_lexical {
+                                let mut names = Vec::new();
+                                for d in &vd.declarations {
+                                    Self::collect_pat_names_vec(&d.id, &mut names);
+                                }
+                                let mut seen = FxHashSet::default();
+                                for n in names {
+                                    if seen.insert(n.clone()) {
+                                        let prev = state.env.remove(&n);
+                                        header_shadowed.push((n, prev));
+                                    }
+                                }
+                            }
+                            for d in &vd.declarations {
+                                if let Some(init_expr) = &d.init {
+                                    self.eval_and_rewrite_expr(init_expr, state, false);
+                                }
+                                self.invalidate_pattern(&d.id, state);
+                            }
+                        }
+                        other => {
+                            if let Some(expr) = other.as_expression() {
+                                self.eval_and_rewrite_expr(expr, state, false);
+                            }
+                        }
+                    }
+                }
                 let mut written = FxHashSet::default();
                 if let Some(t) = &f.test {
                     collect_written_vars_in_expr(t, &mut written);
@@ -765,17 +857,27 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 collect_written_vars_in_stmt(&f.body, &mut written);
                 state.widen_names(&written);
                 let mut body_state = state.clone();
-                if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &f.init {
-                    for d in &vd.declarations {
-                        self.invalidate_pattern(&d.id, &mut body_state);
-                    }
-                }
                 if let Some(t) = &f.test {
                     self.eval_and_rewrite_expr(t, &mut body_state, false);
                     self.refine_from_guard(t, true, &mut body_state);
                 }
                 self.analyze_stmt(&f.body, &mut body_state);
+                if let Some(u) = &f.update {
+                    let mut upd_state = state.clone();
+                    self.eval_and_rewrite_expr(u, &mut upd_state, false);
+                }
+                self.break_states.retain(|(lbl, _)| lbl.is_some());
                 state.widen_names(&written);
+                for (name, prev) in header_shadowed {
+                    match prev {
+                        Some(v) => {
+                            state.env.insert(name, v);
+                        }
+                        None => {
+                            state.env.remove(&name);
+                        }
+                    }
+                }
             }
             Statement::ForInStatement(fi) => {
                 let mut written = FxHashSet::default();
@@ -788,6 +890,7 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                     }
                 }
                 self.analyze_stmt(&fi.body, &mut body_state);
+                self.break_states.retain(|(lbl, _)| lbl.is_some());
                 state.widen_names(&written);
             }
             Statement::ForOfStatement(fo) => {
@@ -801,6 +904,7 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                     }
                 }
                 self.analyze_stmt(&fo.body, &mut body_state);
+                self.break_states.retain(|(lbl, _)| lbl.is_some());
                 state.widen_names(&written);
             }
             Statement::TryStatement(ts) => {
@@ -824,17 +928,57 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
             }
             Statement::SwitchStatement(sw) => {
                 self.eval_and_rewrite_expr(&sw.discriminant, state, false);
+                // Audit #17 P0.2 (`sw`): all switch cases share ONE lexical environment — pre-shadow
+                // every `let`/`const`/`class`/`function` across ALL cases before analyzing any case!
+                let mut shadowed: Vec<(String, Option<DenseVal>)> = Vec::new();
+                let mut switch_decls: FxHashSet<String> = FxHashSet::default();
+                for case in &sw.cases {
+                    let mut names = Vec::new();
+                    Self::collect_lexical_block_names(&case.consequent, &mut names);
+                    for name in names {
+                        if switch_decls.insert(name.clone()) {
+                            let prev = state.env.remove(&name);
+                            shadowed.push((name, prev));
+                        }
+                    }
+                }
                 let mut written = FxHashSet::default();
                 collect_written_vars_in_stmt(stmt, &mut written);
                 state.widen_names(&written);
                 for case in &sw.cases {
                     let mut case_state = state.clone();
+                    if let Some(test) = &case.test {
+                        self.eval_and_rewrite_expr(test, &mut case_state, false);
+                    }
                     self.analyze_stmts(&case.consequent, &mut case_state);
                 }
+                self.break_states.retain(|(lbl, _)| lbl.is_some());
                 state.widen_names(&written);
+                for (name, prev) in shadowed {
+                    match prev {
+                        Some(v) => {
+                            state.env.insert(name, v);
+                        }
+                        None => {
+                            state.env.remove(&name);
+                        }
+                    }
+                }
             }
             Statement::LabeledStatement(ls) => {
+                // Audit #17 P0.2 (`label`): drain & join every `break <label>` completion edge!
+                let target_label = ls.label.name.as_str();
+                let mark = self.break_states.len();
                 self.analyze_stmt(&ls.body, state);
+                let mut remaining = Vec::new();
+                for (lbl, bstate) in self.break_states.drain(mark..) {
+                    if lbl.as_deref() == Some(target_label) {
+                        *state = state.join(&bstate);
+                    } else {
+                        remaining.push((lbl, bstate));
+                    }
+                }
+                self.break_states.extend(remaining);
             }
             _ => {
                 // Any other statement: conservatively widen anything it writes.
@@ -845,13 +989,45 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
         }
     }
 
-    fn invalidate_pattern(&self, pat: &BindingPattern<'a>, state: &mut RegionState) {
+    fn collect_pat_names_vec(pat: &BindingPattern<'_>, out: &mut Vec<String>) {
+        match pat {
+            BindingPattern::BindingIdentifier(id) => out.push(id.name.to_string()),
+            BindingPattern::ObjectPattern(obj) => {
+                for p in &obj.properties {
+                    Self::collect_pat_names_vec(&p.value, out);
+                }
+                if let Some(r) = &obj.rest {
+                    Self::collect_pat_names_vec(&r.argument, out);
+                }
+            }
+            BindingPattern::ArrayPattern(arr) => {
+                for el in &arr.elements {
+                    if let Some(bp) = el.as_binding_pattern() {
+                        Self::collect_pat_names_vec(bp, out);
+                    }
+                }
+                if let Some(r) = &arr.rest {
+                    Self::collect_pat_names_vec(&r.argument, out);
+                }
+            }
+            BindingPattern::AssignmentPattern(ap) => Self::collect_pat_names_vec(&ap.left, out),
+        }
+    }
+
+    fn invalidate_pattern(&mut self, pat: &BindingPattern<'a>, state: &mut RegionState) {
         match pat {
             BindingPattern::BindingIdentifier(id) => {
                 state.env.remove(id.name.as_str());
             }
             BindingPattern::ObjectPattern(obj) => {
                 for p in &obj.properties {
+                    if p.key.is_expression()
+                        && let Some(key_expr) = p.key.as_expression()
+                    {
+                        let mut written = FxHashSet::default();
+                        collect_written_vars_in_expr(key_expr, &mut written);
+                        state.widen_names(&written);
+                    }
                     self.invalidate_pattern(&p.value, state);
                 }
                 if let Some(r) = &obj.rest {
@@ -869,6 +1045,11 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 }
             }
             BindingPattern::AssignmentPattern(ap) => {
+                // Audit #17 P0.2 (`defo2`): default initializer expressions are conditionally
+                // executed and may mutate outer variables!
+                let mut written = FxHashSet::default();
+                collect_written_vars_in_expr(&ap.right, &mut written);
+                state.widen_names(&written);
                 self.invalidate_pattern(&ap.left, state);
             }
         }
@@ -1757,33 +1938,84 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
         assign: &AssignmentExpression<'a>,
         state: &mut RegionState,
     ) -> DenseVal {
-        let rhs_alias = match unwrap_parens(&assign.right) {
-            Expression::Identifier(id) => Some(id.name.as_str()),
-            _ => None,
+        // Audit #17 P0.2 (`lhs5`, `lhs4`, `short`):
+        // Strictly obey ECMA-262 §13.15.2 evaluation order:
+        //   1. Evaluate LHS reference BEFORE RHS (e.g. `o[x = 2] = x` mutates `x` before RHS reads it).
+        //   2. For logical assignments (`&&=`, `||=`, `??=`), RHS is CONDITIONAL — run RHS on a
+        //      cloned state and join, never treat RHS writes as unconditional!
+        //   3. For compound assignments (`+=`, `-=`, ...), read the PRE-RHS LHS value before RHS runs.
+        let is_logical = matches!(
+            assign.operator,
+            AssignmentOperator::LogicalAnd
+                | AssignmentOperator::LogicalOr
+                | AssignmentOperator::LogicalNullish
+        );
+
+        let eval_rhs = |this: &mut Self, st: &mut RegionState| -> DenseVal {
+            let rhs_alias = match unwrap_parens(&assign.right) {
+                Expression::Identifier(id) => Some(id.name.as_str()),
+                _ => None,
+            };
+            let mut rhs_val = this.eval_and_rewrite_expr(&assign.right, st, false);
+            if let Some(src_name) = rhs_alias
+                && matches!(rhs_val, DenseVal::PlainObj(_))
+            {
+                st.demote_plain_obj(src_name);
+                rhs_val = DenseVal::NonNullObj;
+            }
+            rhs_val
         };
-        let mut rhs_val = self.eval_and_rewrite_expr(&assign.right, state, false);
-        if let Some(src_name) = rhs_alias
-            && matches!(rhs_val, DenseVal::PlainObj(_))
-        {
-            state.demote_plain_obj(src_name);
-            rhs_val = DenseVal::NonNullObj;
-        }
+
         match &assign.left {
             AssignmentTarget::StaticMemberExpression(me) => {
+                self.eval_and_rewrite_expr(&me.object, state, false);
                 if let Expression::Identifier(id) = unwrap_parens(&me.object) {
                     state.demote_plain_obj(id.name.as_str());
+                }
+                if is_logical {
+                    let mut rhs_state = state.clone();
+                    eval_rhs(self, &mut rhs_state);
+                    *state = state.join(&rhs_state);
+                } else {
+                    eval_rhs(self, state);
                 }
                 DenseVal::Top
             }
             AssignmentTarget::ComputedMemberExpression(me) => {
+                self.eval_and_rewrite_expr(&me.object, state, false);
+                self.eval_and_rewrite_expr(&me.expression, state, false);
                 if let Expression::Identifier(id) = unwrap_parens(&me.object) {
                     state.demote_plain_obj(id.name.as_str());
                 }
-                self.eval_and_rewrite_expr(&me.expression, state, false);
+                if is_logical {
+                    let mut rhs_state = state.clone();
+                    eval_rhs(self, &mut rhs_state);
+                    *state = state.join(&rhs_state);
+                } else {
+                    eval_rhs(self, state);
+                }
                 DenseVal::Top
             }
             AssignmentTarget::AssignmentTargetIdentifier(id) => {
                 let name = id.name.as_str();
+                let pre_lhs = state.env.get(name).cloned();
+
+                if is_logical {
+                    // RHS only executes when LHS does not short-circuit.
+                    let mut rhs_state = state.clone();
+                    let rhs_val = eval_rhs(self, &mut rhs_state);
+                    let joined_lhs = match &pre_lhs {
+                        Some(prev) => prev.join(&rhs_val).strip_plain_obj(),
+                        None => DenseVal::Top,
+                    };
+                    *state = state.join(&rhs_state);
+                    if let Some(slot) = state.env.get_mut(name) {
+                        *slot = joined_lhs.clone();
+                    }
+                    return joined_lhs;
+                }
+
+                let mut rhs_val = eval_rhs(self, state);
                 if let Some(slot) = state.env.get_mut(name) {
                     match assign.operator {
                         AssignmentOperator::Assign => {
@@ -1794,9 +2026,10 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                             return rhs_val;
                         }
                         AssignmentOperator::Addition => {
-                            let next = match (&*slot, &rhs_val) {
+                            // Use `pre_lhs` (evaluated BEFORE RHS), NOT post-RHS `*slot` (`lhs4`)!
+                            let next = match (pre_lhs.as_ref(), &rhs_val) {
                                 (
-                                    DenseVal::Const(SccpPrim::Num(a)),
+                                    Some(DenseVal::Const(SccpPrim::Num(a))),
                                     DenseVal::Const(SccpPrim::Num(b)),
                                 ) => DenseVal::Const(SccpPrim::Num(a + b)),
                                 _ => DenseVal::Top,
@@ -1805,9 +2038,9 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                             return next;
                         }
                         AssignmentOperator::Subtraction => {
-                            let next = match (&*slot, &rhs_val) {
+                            let next = match (pre_lhs.as_ref(), &rhs_val) {
                                 (
-                                    DenseVal::Const(SccpPrim::Num(a)),
+                                    Some(DenseVal::Const(SccpPrim::Num(a))),
                                     DenseVal::Const(SccpPrim::Num(b)),
                                 ) => DenseVal::Const(SccpPrim::Num(a - b)),
                                 _ => DenseVal::Top,
@@ -1826,11 +2059,12 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 let mut written = FxHashSet::default();
                 collect_written_vars_in_target(&assign.left, &mut written);
                 collect_written_vars_in_expr(&assign.right, &mut written);
-                if let AssignmentTarget::ComputedMemberExpression(me) = &assign.left {
-                    self.eval_and_rewrite_expr(&me.object, state, false);
-                    self.eval_and_rewrite_expr(&me.expression, state, false);
-                } else if let AssignmentTarget::StaticMemberExpression(me) = &assign.left {
-                    self.eval_and_rewrite_expr(&me.object, state, false);
+                if is_logical {
+                    let mut rhs_state = state.clone();
+                    eval_rhs(self, &mut rhs_state);
+                    *state = state.join(&rhs_state);
+                } else {
+                    eval_rhs(self, state);
                 }
                 state.widen_names(&written);
                 DenseVal::Top
@@ -2420,6 +2654,7 @@ fn summarize_arrow<'a>(
                 compiled_sites: &mut count,
                 summary_only: true,
                 return_summary: None,
+                break_states: Vec::new(),
             };
             let rv = analyzer.eval_and_rewrite_expr(expr, &mut state, false);
             if matches!(rv, DenseVal::Top) {
@@ -2471,6 +2706,7 @@ fn summarize_body<'a>(
         compiled_sites: &mut count,
         summary_only: true,
         return_summary: None,
+        break_states: Vec::new(),
     };
     analyzer.analyze_stmts(stmts, &mut state);
     let mut summary = analyzer.return_summary?;

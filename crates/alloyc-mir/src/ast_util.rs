@@ -11,6 +11,9 @@ use rustc_hash::FxHashSet;
 /// modules) never push hoisted `const` declarations past top-level initializers into TDZ.
 pub fn compute_hoist_insert_pos(program: &Program<'_>) -> usize {
     let mut pos = 0usize;
+    if let Some(hb) = &program.hashbang {
+        pos = pos.max(hb.span.end as usize);
+    }
     for dir in &program.directives {
         pos = pos.max(dir.span.end as usize);
     }

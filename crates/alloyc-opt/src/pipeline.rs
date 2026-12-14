@@ -145,8 +145,19 @@ fn gzip_size(bytes: &[u8]) -> usize {
 }
 
 fn strip_sourcemap_comment(src: &str) -> String {
-    if let Some(pos) = src.rfind("//# sourceMappingURL=") {
-        src[..pos].trim_end().to_string()
+    // Audit #17 P0: Only strip a trailing `//# sourceMappingURL=...` comment on the final
+    // non-empty line! Never match inside string literals like
+    // `export const banner = "//# sourceMappingURL=foo";` or non-final comments!
+    let trimmed = src.trim_end();
+    let line_start = trimmed
+        .rfind(['\n', '\r'])
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let last_line = &trimmed[line_start..];
+    if last_line.starts_with("//# sourceMappingURL=")
+        || last_line.starts_with("//@ sourceMappingURL=")
+    {
+        trimmed[..line_start].trim_end().to_string()
     } else {
         src.to_string()
     }
@@ -595,8 +606,18 @@ fn finish_from_parsed<'a>(
         });
     };
     normalize_token_boundary_edits(code, &mut first_edits);
-    chain.record_pass(code, &first_edits);
-    let mut cur_code = apply_text_edits(code, &first_edits);
+    let mut cur_code = {
+        let candidate = apply_text_edits(code, &first_edits);
+        let check_alloc = Allocator::default();
+        let check_parsed = Parser::new(&check_alloc, &candidate, SourceType::mjs()).parse();
+        if check_parsed.diagnostics.is_empty() {
+            chain.record_pass(code, &first_edits);
+            candidate
+        } else {
+            code.to_string()
+        }
+    };
+    let mut prev_valid_code: Option<String> = None;
 
     // Remaining stages (`1..26`), reusing a single parsed AST across every consecutive
     // no-op stage AND batching non-overlapping edits across independent passes (Odin-style
@@ -631,6 +652,16 @@ fn finish_from_parsed<'a>(
     while stage < 26 {
         let iter_alloc = Allocator::default();
         let parsed = Parser::new(&iter_alloc, &cur_code, SourceType::mjs()).parse();
+        // Soundness guard (Audit #17 P0.1): if the previous stage introduced ANY parse diagnostic
+        // or panic, roll back `cur_code` and `chain` to the last known-valid program and continue
+        // from the next stage rather than corrupting or silently emitting 0 bytes!
+        if !parsed.diagnostics.is_empty()
+            && let Some(prev) = prev_valid_code.take()
+        {
+            cur_code = prev;
+            chain.pop_pass();
+            continue;
+        }
         let mut next_code: Option<String> = None;
 
         while stage < 26 {
@@ -860,6 +891,7 @@ fn finish_from_parsed<'a>(
                 let mut edits = edits;
                 normalize_token_boundary_edits(&cur_code, &mut edits);
                 chain.record_pass(&cur_code, &edits);
+                prev_valid_code = Some(cur_code.clone());
                 next_code = Some(apply_text_edits(&cur_code, &edits));
                 break;
             }
@@ -903,6 +935,16 @@ fn finish_from_parsed<'a>(
         }
     }
 
+    // Verify final post-edit buffer parses cleanly before handing to minify (Audit #17 P0.1).
+    if let Some(prev) = prev_valid_code.take() {
+        let final_alloc = Allocator::default();
+        let final_parsed = Parser::new(&final_alloc, &cur_code, SourceType::mjs()).parse();
+        if !final_parsed.diagnostics.is_empty() {
+            cur_code = prev;
+            chain.pop_pass();
+        }
+    }
+
     let const_fold_ms = round_ms(t_cf.elapsed());
     let t_min = Instant::now();
     let (out_code, out_map) = if options.minify || options.source_map_json.is_some() {
@@ -934,16 +976,20 @@ fn finish_from_parsed<'a>(
     })
 }
 
-/// Odin-inspired edit batcher: merges edits from a subsequent independent pass into `acc`,
-/// dropping any edit whose byte span overlaps or touches an already-accepted edit (including
-/// same-offset point insertions) so multiple passes can share a single Oxc AST parse cleanly.
+/// Atomic edit batcher: merges edits from a subsequent independent pass into `acc` ONLY IF
+/// the ENTIRE incoming batch is disjoint from `acc` (including same-offset point insertions).
+/// Rejecting the whole incoming batch on any conflict guarantees multi-edit passes (e.g. a
+/// hoisted declaration + multiple reference rewrites) are never partially applied!
 fn merge_non_overlapping_edits(acc: &mut Vec<TextEdit>, incoming: Vec<TextEdit>) {
+    if incoming.is_empty() {
+        return;
+    }
     if acc.is_empty() {
         *acc = incoming;
         return;
     }
-    for edit in incoming {
-        let conflicts = acc.iter().any(|existing| {
+    let any_conflict = incoming.iter().any(|edit| {
+        acc.iter().any(|existing| {
             if existing.start == existing.end && edit.start == edit.end {
                 existing.start == edit.start
             } else if existing.start == existing.end {
@@ -953,10 +999,10 @@ fn merge_non_overlapping_edits(acc: &mut Vec<TextEdit>, incoming: Vec<TextEdit>)
             } else {
                 existing.start < edit.end && edit.start < existing.end
             }
-        });
-        if !conflicts {
-            acc.push(edit);
-        }
+        })
+    });
+    if !any_conflict {
+        acc.extend(incoming);
     }
 }
 
@@ -978,6 +1024,12 @@ fn finish_from_code(
     }
     let alloc = Allocator::default();
     let parsed = Parser::new(&alloc, code, SourceType::mjs()).parse();
+    if let Some(err) = parsed.diagnostics.into_iter().next() {
+        return Err(CompileError::Parse {
+            stage: crate::error::CompileStage::Minify,
+            source: Box::new(err),
+        });
+    }
     finish_from_parsed(
         &alloc,
         parsed.program,
@@ -1171,6 +1223,12 @@ pub fn compile_bundle_with_hints(
             let alloc0 = Allocator::default();
             let parsed0 = Parser::new(&alloc0, &cur_code, SourceType::mjs()).parse();
             ad_state.parse_ms += round_ms(t_p0.elapsed());
+            if let Some(err) = parsed0.diagnostics.into_iter().next() {
+                return Err(CompileError::Parse {
+                    stage: crate::error::CompileStage::Minify,
+                    source: Box::new(err),
+                });
+            }
 
             let t_ad = Instant::now();
             let ctx0 = AdapterContext {

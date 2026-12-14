@@ -1281,12 +1281,25 @@ impl<'a> Visit<'a> for Folder<'a, '_> {
             if untaken.is_none_or(|s| !has_hoisted_var_or_func(s)) {
                 let replacement = if test_val.is_truthy() {
                     let c = stmt.consequent.span();
-                    self.source[c.start as usize..c.end as usize].to_string()
+                    let raw = &self.source[c.start as usize..c.end as usize];
+                    // Wrap open `if` without `else` in `{...}` to prevent dangling-`else` capture!
+                    if matches!(&stmt.consequent, Statement::IfStatement(inner) if inner.alternate.is_none()) {
+                        format!("{{{raw}}}")
+                    } else {
+                        raw.to_string()
+                    }
                 } else if let Some(alt) = &stmt.alternate {
                     let a = alt.span();
-                    self.source[a.start as usize..a.end as usize].to_string()
+                    let raw = &self.source[a.start as usize..a.end as usize];
+                    if matches!(alt, Statement::IfStatement(inner) if inner.alternate.is_none()) {
+                        format!("{{{raw}}}")
+                    } else {
+                        raw.to_string()
+                    }
                 } else {
-                    String::new()
+                    // Emit `;` (empty statement), never `""`, so `if (x) if (false) foo(); bar();`
+                    // becomes `if (x) ; bar();` instead of `if (x) bar();`!
+                    ";".to_string()
                 };
                 self.simplified_branch = true;
                 self.emit_edit(sp.start as usize, sp.end as usize, replacement);
@@ -1306,8 +1319,22 @@ impl<'a> Visit<'a> for Folder<'a, '_> {
             };
             let cs = chosen.span();
             let raw = &self.source[cs.start as usize..cs.end as usize];
+            // ECMA-262: `ConditionalExpression` calls `GetValue` on the chosen branch, stripping
+            // any Reference Record! `(true ? o.m : null)()` MUST bind `this = undefined`, NOT `o`,
+            // and `(true ? eval : null)(s)` MUST be indirect eval, NOT direct eval.
+            let needs_deref = matches!(
+                unwrap_parens(chosen),
+                Expression::StaticMemberExpression(_)
+                    | Expression::ComputedMemberExpression(_)
+                    | Expression::PrivateFieldExpression(_)
+            ) || matches!(unwrap_parens(chosen), Expression::Identifier(id) if id.name == "eval");
+            let repl = if needs_deref {
+                format!("(0,{raw})")
+            } else {
+                format!("({raw})")
+            };
             self.simplified_branch = true;
-            self.emit_edit(sp.start as usize, sp.end as usize, format!("({raw})"));
+            self.emit_edit(sp.start as usize, sp.end as usize, repl);
             return;
         }
         walk::walk_conditional_expression(self, it);

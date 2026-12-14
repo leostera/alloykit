@@ -7,7 +7,7 @@ use oxc_ast::ast::{
     Function, Program, Statement,
 };
 use oxc_ast_visit::{walk, Visit};
-use oxc_span::{GetSpan, Span};
+use oxc_span::Span;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 const MAX_FACTORY_CAPTURES: usize = 4;
@@ -52,7 +52,7 @@ pub fn run_context_split_pass(program: &Program<'_>, source: &str) -> ContextSpl
         return ContextSplitOutput::default();
     }
 
-    let insert_pos = compute_hoist_pos(program);
+    let insert_pos = alloyc_mir::compute_hoist_insert_pos(program);
     let factories_hoisted = visitor.pool.len();
     let decls = visitor.pool.emit_const_decls();
     visitor
@@ -705,20 +705,4 @@ fn collect_pat_names_with_pos<'a>(
             collect_pat_names_with_pos(&a.left, decl_end, out);
         }
     }
-}
-
-fn compute_hoist_pos(program: &Program<'_>) -> usize {
-    let mut pos = 0usize;
-    for stmt in &program.body {
-        match stmt {
-            Statement::ImportDeclaration(_) => pos = stmt.span().end as usize,
-            Statement::ExpressionStatement(es)
-                if matches!(&es.expression, Expression::StringLiteral(_)) =>
-            {
-                pos = stmt.span().end as usize;
-            }
-            _ => break,
-        }
-    }
-    pos
 }

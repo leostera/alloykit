@@ -106,9 +106,10 @@ fn emit_const_prim(c: &ConstPrim) -> Option<String> {
     }
 }
 
-fn eval_const_expr(
+fn eval_const_expr_scoped(
     expr: &Expression<'_>,
     top_consts: &FxHashMap<String, ConstPrim>,
+    shadowed: Option<&ScopeStack<'_>>,
 ) -> Option<ConstPrim> {
     match unwrap_parens(expr) {
         Expression::StringLiteral(s) => s.value.as_str().map(|v| ConstPrim::Str(v.to_string())),
@@ -116,6 +117,9 @@ fn eval_const_expr(
         Expression::BooleanLiteral(b) => Some(ConstPrim::Bool(b.value)),
         Expression::NullLiteral(_) => Some(ConstPrim::Null),
         Expression::Identifier(id) => {
+            if shadowed.is_some_and(|s| s.is_shadowed(id.name.as_str())) {
+                return None;
+            }
             if id.name.as_str() == "undefined" {
                 Some(ConstPrim::Undefined)
             } else {
@@ -130,22 +134,45 @@ fn eval_const_expr(
                     None
                 }
             }
-            UnaryOperator::UnaryNegation => match eval_const_expr(&u.argument, top_consts)? {
-                ConstPrim::Num(n) => Some(ConstPrim::Num(-n)),
-                _ => None,
-            },
-            UnaryOperator::UnaryPlus => match eval_const_expr(&u.argument, top_consts)? {
-                ConstPrim::Num(n) => Some(ConstPrim::Num(n)),
-                _ => None,
-            },
-            UnaryOperator::LogicalNot => match eval_const_expr(&u.argument, top_consts)? {
-                ConstPrim::Bool(b) => Some(ConstPrim::Bool(!b)),
-                _ => None,
-            },
+            UnaryOperator::UnaryNegation => {
+                match eval_const_expr_scoped(&u.argument, top_consts, shadowed)? {
+                    ConstPrim::Num(n) => Some(ConstPrim::Num(-n)),
+                    _ => None,
+                }
+            }
+            UnaryOperator::UnaryPlus => {
+                match eval_const_expr_scoped(&u.argument, top_consts, shadowed)? {
+                    ConstPrim::Num(n) => Some(ConstPrim::Num(n)),
+                    _ => None,
+                }
+            }
+            UnaryOperator::LogicalNot => {
+                match eval_const_expr_scoped(&u.argument, top_consts, shadowed)? {
+                    ConstPrim::Bool(b) => Some(ConstPrim::Bool(!b)),
+                    _ => None,
+                }
+            }
             _ => None,
         },
         _ => None,
     }
+}
+
+fn eval_const_expr(
+    expr: &Expression<'_>,
+    top_consts: &FxHashMap<String, ConstPrim>,
+) -> Option<ConstPrim> {
+    eval_const_expr_scoped(expr, top_consts, None)
+}
+
+fn is_pure_literal_expr(expr: &Expression<'_>) -> bool {
+    matches!(
+        unwrap_parens(expr),
+        Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+    )
 }
 
 fn is_pure_arg_expr(expr: &Expression<'_>) -> bool {
@@ -153,18 +180,18 @@ fn is_pure_arg_expr(expr: &Expression<'_>) -> bool {
         Expression::StringLiteral(_)
         | Expression::NumericLiteral(_)
         | Expression::BooleanLiteral(_)
-        | Expression::NullLiteral(_)
-        | Expression::Identifier(_) => true,
-        Expression::UnaryExpression(u) => {
-            matches!(
-                u.operator,
-                UnaryOperator::Void
-                    | UnaryOperator::UnaryNegation
-                    | UnaryOperator::UnaryPlus
-                    | UnaryOperator::LogicalNot
-                    | UnaryOperator::Typeof
-            ) && is_pure_arg_expr(&u.argument)
-        }
+        | Expression::NullLiteral(_) => true,
+        // Note: `Identifier` alone could throw ReferenceError if undeclared or TDZ, OR
+        // in `UnaryPlus`/`UnaryNegation` invoke `valueOf`/`Symbol.toPrimitive` or throw on BigInt/Symbol!
+        Expression::UnaryExpression(u) => match u.operator {
+            UnaryOperator::Void | UnaryOperator::LogicalNot | UnaryOperator::Typeof => {
+                is_pure_arg_expr(&u.argument)
+            }
+            UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus => {
+                is_pure_literal_expr(&u.argument)
+            }
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -223,16 +250,27 @@ struct CandFn<'a> {
     const_return: Option<ConstPrim>,
 }
 
-fn analyze_pure_const_return(
-    stmts: &[Statement<'_>],
+fn analyze_pure_const_return<'a>(
+    stmts: &[Statement<'a>],
+    params: &[FormalParameter<'a>],
+    fn_name: Option<&'a str>,
     top_consts: &FxHashMap<String, ConstPrim>,
 ) -> Option<ConstPrim> {
     if stmts.len() != 1 {
         return None;
     }
     if let Statement::ReturnStatement(ret) = &stmts[0] {
+        // Audit #17 P0 (`ipsccp.rs:648`): shadow function's own name & parameter names so
+        // `const x = 41; function id(x) { return x }` NEVER folds `id(y)` to module const `41`!
+        let mut shadowed = ScopeStack::new();
+        if let Some(n) = fn_name {
+            shadowed.push(n);
+        }
+        for p in params {
+            push_binding_names(&p.pattern, &mut shadowed);
+        }
         match &ret.argument {
-            Some(arg) => eval_const_expr(arg, top_consts),
+            Some(arg) => eval_const_expr_scoped(arg, top_consts, Some(&shadowed)),
             None => Some(ConstPrim::Undefined),
         }
     } else {
@@ -317,7 +355,11 @@ impl<'a, 'b> Visit<'a> for CallGraphScan<'a, 'b> {
                         if !is_pure_arg_expr(expr) {
                             all_pure = false;
                         }
-                        lat.join(eval_const_expr(expr, self.top_consts));
+                        lat.join(eval_const_expr_scoped(
+                            expr,
+                            self.top_consts,
+                            Some(&self.shadowed),
+                        ));
                     } else {
                         all_pure = false;
                         lat.join(None);
@@ -331,7 +373,13 @@ impl<'a, 'b> Visit<'a> for CallGraphScan<'a, 'b> {
                     all_pure = false;
                 }
             }
-            if all_pure && cand.const_return.is_some() && !cand.is_async {
+            // Audit #17 P0.3 (`ip4`, `ip5`): never eliminate a call if ANY parameter has a default
+            // initializer (`x = sideEffect()`) or destructuring pattern (`{ x }` throws on `null`)!
+            let params_effect_free = cand
+                .params
+                .iter()
+                .all(|p| matches!(p, Some(cp) if !cp.has_default));
+            if all_pure && params_effect_free && cand.const_return.is_some() && !cand.is_async {
                 self.pure_calls
                     .push((name.to_string(), ByteSpan::from_oxc(call.span)));
             }
@@ -422,6 +470,51 @@ impl<'a, 'b> Visit<'a> for CallGraphScan<'a, 'b> {
             push_binding_names(&p.pattern, &mut self.shadowed);
         }
         walk::walk_catch_clause(self, clause);
+        self.shadowed.pop_to(mark);
+    }
+
+    fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
+        let mark = self.shadowed.mark();
+        if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.shadowed);
+            }
+        }
+        walk::walk_for_statement(self, stmt);
+        self.shadowed.pop_to(mark);
+    }
+
+    fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
+        let mark = self.shadowed.mark();
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.shadowed);
+            }
+        }
+        walk::walk_for_in_statement(self, stmt);
+        self.shadowed.pop_to(mark);
+    }
+
+    fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
+        let mark = self.shadowed.mark();
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.shadowed);
+            }
+        }
+        walk::walk_for_of_statement(self, stmt);
+        self.shadowed.pop_to(mark);
+    }
+
+    fn visit_switch_statement(&mut self, sw: &oxc_ast::ast::SwitchStatement<'a>) {
+        self.visit_expression(&sw.discriminant);
+        let mark = self.shadowed.mark();
+        for c in &sw.cases {
+            push_stmt_decl_names(&c.consequent, &mut self.shadowed);
+        }
+        for c in &sw.cases {
+            self.visit_switch_case(c);
+        }
         self.shadowed.pop_to(mark);
     }
 }
@@ -645,7 +738,12 @@ pub fn run_ipsccp_pass(program: &Program<'_>, source: &str) -> IpsccpOutput {
                     collect_written_vars_in_stmt(s, &mut written);
                 }
                 let const_return = if !f.r#async {
-                    analyze_pure_const_return(&body.statements, &top_consts)
+                    analyze_pure_const_return(
+                        &body.statements,
+                        &f.params.items,
+                        Some(name),
+                        &top_consts,
+                    )
                 } else {
                     None
                 };
@@ -671,32 +769,37 @@ pub fn run_ipsccp_pass(program: &Program<'_>, source: &str) -> IpsccpOutput {
                         continue;
                     }
                     let Some(init) = &d.init else { continue };
-                    let (is_async, params, body_stmts, decl_span) = match unwrap_parens(init) {
-                        Expression::ArrowFunctionExpression(af)
-                            if af.params.rest.is_none() =>
-                        {
-                            let ArrowFunctionBody::FunctionBody(fb) = &af.body else {
-                                continue;
-                            };
-                            (
-                                af.r#async,
-                                collect_params(&af.params.items),
-                                fb.statements.as_slice(),
-                                ByteSpan::from_oxc(af.span),
-                            )
-                        }
-                        Expression::FunctionExpression(fe)
-                            if !fe.generator && fe.params.rest.is_none() && fe.body.is_some() =>
-                        {
-                            (
-                                fe.r#async,
-                                collect_params(&fe.params.items),
-                                fe.body.as_ref().unwrap().statements.as_slice(),
-                                ByteSpan::from_oxc(fe.span),
-                            )
-                        }
-                        _ => continue,
-                    };
+                    let (is_async, raw_params, params, body_stmts, decl_span) =
+                        match unwrap_parens(init) {
+                            Expression::ArrowFunctionExpression(af)
+                                if af.params.rest.is_none() =>
+                            {
+                                let ArrowFunctionBody::FunctionBody(fb) = &af.body else {
+                                    continue;
+                                };
+                                (
+                                    af.r#async,
+                                    af.params.items.as_slice(),
+                                    collect_params(&af.params.items),
+                                    fb.statements.as_slice(),
+                                    ByteSpan::from_oxc(af.span),
+                                )
+                            }
+                            Expression::FunctionExpression(fe)
+                                if !fe.generator
+                                    && fe.params.rest.is_none()
+                                    && fe.body.is_some() =>
+                            {
+                                (
+                                    fe.r#async,
+                                    fe.params.items.as_slice(),
+                                    collect_params(&fe.params.items),
+                                    fe.body.as_ref().unwrap().statements.as_slice(),
+                                    ByteSpan::from_oxc(fe.span),
+                                )
+                            }
+                            _ => continue,
+                        };
                     if cands.contains_key(name) || dup_names.contains(name) {
                         cands.remove(name);
                         dup_names.insert(name.to_string());
@@ -714,7 +817,7 @@ pub fn run_ipsccp_pass(program: &Program<'_>, source: &str) -> IpsccpOutput {
                         collect_written_vars_in_stmt(s, &mut written);
                     }
                     let const_return = if !is_async {
-                        analyze_pure_const_return(body_stmts, &top_consts)
+                        analyze_pure_const_return(body_stmts, raw_params, Some(name), &top_consts)
                     } else {
                         None
                     };
