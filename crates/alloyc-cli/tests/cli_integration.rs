@@ -1147,3 +1147,128 @@ console.log("OK");
 
     let _ = fs::remove_dir_all(&root);
 }
+
+fn assert_original_frame(output: &Path, original: &Path) {
+    let result = Command::new("node")
+        .arg("--enable-source-maps")
+        .arg(output)
+        .output()
+        .expect("node");
+    assert!(!result.status.success(), "the fixture throws");
+    let trace = String::from_utf8_lossy(&result.stderr).replace('\\', "/");
+    let resolved = original
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    let location = format!("{}:1:1", resolved.trim_start_matches("//?/"));
+    assert!(
+        trace
+            .lines()
+            .any(|line| line.trim_start().starts_with("at ") && line.contains(&location)),
+        "expected {location} in {trace}"
+    );
+}
+
+#[test]
+fn cli_relocates_an_explicit_map_and_escapes_the_output_link() {
+    let root = unique_temp_dir("alloyc-cli-map-file");
+    let input = root.join("bundle.mjs");
+    let map = root.join("vendor maps/entry.map");
+    let output = root.join("out/chunks/bundle #100%.mjs");
+    let original = root.join("src/original.ts");
+    fs::create_dir_all(map.parent().unwrap()).unwrap();
+    fs::create_dir_all(original.parent().unwrap()).unwrap();
+    let code = "throw new Error('boom');";
+    fs::write(&original, code).unwrap();
+    fs::write(&input, code).unwrap();
+    fs::write(
+        &map,
+        r#"{"version":3,"file":"old.mjs","sources":["original.ts"],"sourceRoot":"../src/","names":[],"mappings":"AAAA"}"#,
+    )
+    .unwrap();
+
+    let result = Command::new(alloyc_bin())
+        .arg(&input)
+        .arg("--sourcemap")
+        .arg(&map)
+        .arg("--out")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let code = fs::read_to_string(&output).unwrap();
+    assert!(
+        code.ends_with("//# sourceMappingURL=bundle%20%23100%25.mjs.map\n"),
+        "{code}"
+    );
+    let map: serde_json::Value =
+        serde_json::from_slice(&fs::read(output.with_extension("mjs.map")).unwrap()).unwrap();
+    assert_eq!(map["file"], "bundle #100%.mjs");
+    assert_eq!(map["sourceRoot"], "../../vendor%20maps/../src/");
+    assert_original_frame(&output, &original);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cli_directory_relocates_relative_sources_and_keeps_classic_script_maps() {
+    let root = unique_temp_dir("alloyc-cli-map-dir");
+    let dist = root.join("dist");
+    let published = root.join("publish/chunks");
+    let original = root.join("src/original.ts");
+    fs::create_dir_all(&dist).unwrap();
+    fs::create_dir_all(original.parent().unwrap()).unwrap();
+    fs::write(&original, "throw new Error('boom');").unwrap();
+    fs::write(
+        dist.join("classic.js"),
+        "function run(){throw new Error('boom')}run();\n//# sourceMappingURL=classic.js.map\n",
+    )
+    .unwrap();
+    fs::write(
+        dist.join("classic.js.map"),
+        r#"{"version":3,"sources":["../src/original.ts"],"names":[],"mappings":"AAAA"}"#,
+    )
+    .unwrap();
+    fs::write(dist.join("module.mjs"), "throw new Error('boom');").unwrap();
+    fs::write(
+        dist.join("module.mjs.map"),
+        r#"{"version":3,"sources":["../src/original.ts","https://example.org/vendor.ts","webpack:///app.ts","/absolute.ts"],"names":[],"mappings":"AAAA"}"#,
+    )
+    .unwrap();
+
+    let result = Command::new(alloyc_bin())
+        .arg(&dist)
+        .arg("--no-minify")
+        .arg("--out")
+        .arg(&published)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let classic = published.join("classic.js");
+    let code = fs::read_to_string(&classic).unwrap();
+    assert_eq!(code.matches("//# sourceMappingURL=").count(), 1);
+    assert_original_frame(&classic, &original);
+    assert_original_frame(&published.join("module.mjs"), &original);
+
+    let map: serde_json::Value =
+        serde_json::from_slice(&fs::read(published.join("module.mjs.map")).unwrap()).unwrap();
+    assert!(map.get("sourceRoot").is_none());
+    assert_eq!(
+        map["sources"],
+        serde_json::json!([
+            "../../dist/../src/original.ts",
+            "https://example.org/vendor.ts",
+            "webpack:///app.ts",
+            "/absolute.ts"
+        ])
+    );
+    fs::remove_dir_all(root).unwrap();
+}

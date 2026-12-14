@@ -1,4 +1,5 @@
 use crate::diagnostics_fmt::{build_file_report, DirectoryReport, FileReport, SavingsSummary};
+use crate::map_output::{encode_component, relocate_map};
 use alloyc_adapter::{
     extract_chunk_module_info, find_bare_empty_import_specifiers, normalize_chunk_path,
     scan_chunk_import_usage, AdapterContext,
@@ -124,14 +125,6 @@ pub fn sourcemap_path_for(js_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn strip_sourcemap_comment(src: &str) -> &str {
-    if let Some(pos) = src.rfind("//# sourceMappingURL=") {
-        src[..pos].trim_end()
-    } else {
-        src
-    }
-}
-
 fn collect_recursive(
     root: &Path,
     current: &Path,
@@ -197,6 +190,7 @@ pub fn write_compiled_chunk(
     out_path: &Path,
     code: &str,
     source_map: Option<&str>,
+    input_map_path: &Path,
 ) -> Result<(), CliError> {
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
@@ -210,11 +204,13 @@ pub fn write_compiled_chunk(
     let mut final_code = code.to_string();
     if let Some(map_json) = source_map {
         let map_path = sourcemap_path_for(out_path);
+        let map_json = relocate_map(map_json, input_map_path, out_path)?;
         fs::write(&map_path, map_json).map_err(|source| CliError::WriteFile {
             path: map_path.clone(),
             source,
         })?;
-        if let Some(map_name) = map_path.file_name().and_then(|n| n.to_str()) {
+        if let Some(name) = map_path.file_name() {
+            let map_name = encode_component(name);
             final_code.push_str(&format!("\n//# sourceMappingURL={map_name}\n"));
         }
     }
@@ -270,7 +266,9 @@ fn build_cross_chunk_graph(chunks: &[LoadedChunk], config: DirCompileConfig) -> 
     let infos: Vec<ChunkModuleInfo> = chunks
         .par_iter()
         .map(|chunk| {
-            let code = strip_sourcemap_comment(&chunk.input_code);
+            // Parse the actual chunk. A sourceMappingURL string can occur inside
+            // a literal, and a trailing comment is harmless to this AST scan.
+            let code = chunk.input_code.as_str();
             let alloc = Allocator::default();
             let parsed = Parser::new(&alloc, code, SourceType::mjs()).parse();
             let prov = chunk
@@ -745,7 +743,12 @@ pub fn compile_directory(
         .zip(compiled.par_iter())
         .map(|(chunk, comp)| {
             let out_path = output_dir.join(&chunk.rel_path);
-            write_compiled_chunk(&out_path, &comp.res.code, comp.res.source_map.as_deref())?;
+            write_compiled_chunk(
+                &out_path,
+                &comp.res.code,
+                comp.res.source_map.as_deref(),
+                &sourcemap_path_for(&chunk.in_path),
+            )?;
             Ok(build_file_report(
                 chunk.rel_path.to_string_lossy().into_owned(),
                 out_path.to_string_lossy().into_owned(),

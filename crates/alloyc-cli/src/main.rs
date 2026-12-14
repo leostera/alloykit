@@ -1,5 +1,6 @@
 mod diagnostics_fmt;
 mod directory;
+mod map_output;
 
 use alloyc_adapter::BundleAdapter;
 use alloyc_adapter_angular::AngularAdapter;
@@ -152,21 +153,17 @@ fn run_single_file(cli: &Cli, input_path: &Path, out_path: Option<&Path>) -> Res
         source,
     })?;
 
-    let source_map_json = if cli.no_sourcemap {
+    let input_map_path = cli
+        .sourcemap
+        .clone()
+        .unwrap_or_else(|| sourcemap_path_for(input_path));
+    let source_map_json = if cli.no_sourcemap || !input_map_path.exists() {
         None
     } else {
-        let candidate = cli
-            .sourcemap
-            .clone()
-            .unwrap_or_else(|| sourcemap_path_for(input_path));
-        if candidate.exists() {
-            Some(fs::read_to_string(&candidate).map_err(|source| CliError::ReadFile {
-                path: candidate,
-                source,
-            })?)
-        } else {
-            None
-        }
+        Some(fs::read_to_string(&input_map_path).map_err(|source| CliError::ReadFile {
+            path: input_map_path.clone(),
+            source,
+        })?)
     };
 
     let opt_preset = OptimizePreset::parse(&cli.optimize).unwrap_or(OptimizePreset::Balanced);
@@ -210,7 +207,7 @@ fn run_single_file(cli: &Cli, input_path: &Path, out_path: Option<&Path>) -> Res
     })?;
 
     if let Some(out) = out_path {
-        write_compiled_chunk(out, &res.code, res.source_map.as_deref())?;
+        write_compiled_chunk(out, &res.code, res.source_map.as_deref(), &input_map_path)?;
     } else {
         print!("{}", res.code);
     }

@@ -1256,8 +1256,14 @@ pub fn compile_bundle_with_hints(
                 0,
                 0.0,
                 FinishOutput {
-                    code: bundle_code.to_string(),
-                    source_map: None,
+                    // No transformation took place. Pass the matching input map
+                    // through so callers can emit it alongside the relocated script.
+                    code: if options.source_map_json.is_some() {
+                        initial_code
+                    } else {
+                        bundle_code.to_string()
+                    },
+                    source_map: options.source_map_json.map(str::to_owned),
                     const_fold_sites: 0,
                     const_fold_ms: 0.0,
                     minify_ms: 0.0,
