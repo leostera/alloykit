@@ -1,6 +1,6 @@
 //! A relative source URL is resolved against the map, which may live in
 //! a different directory from both the input and the output JavaScript.
-use crate::directory::CliError;
+use crate::error::CliError;
 use serde_json::value::{RawValue, to_raw_value};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;

@@ -1,5 +1,6 @@
 mod diagnostics_fmt;
 mod directory;
+mod error;
 mod map_output;
 
 use alloyc_adapter::BundleAdapter;
@@ -24,8 +25,9 @@ use diagnostics_fmt::{
 };
 use directory::{
     compile_directory, discover_directory_files, is_js_chunk_name, sourcemap_path_for,
-    write_compiled_chunk, CliError, DirCompileConfig,
+    write_compiled_chunk, DirCompileConfig,
 };
+use error::CliError;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

@@ -1,4 +1,5 @@
 use crate::diagnostics_fmt::{build_file_report, DirectoryReport, FileReport, SavingsSummary};
+use crate::error::CliError;
 use crate::map_output::{encode_component, relocate_map};
 use alloyc_adapter::{
     extract_chunk_module_info, find_bare_empty_import_specifiers, normalize_chunk_path,
@@ -22,7 +23,7 @@ use alloyc_air::TargetProfile;
 use alloyc_mir::apply_text_edits;
 use alloyc_opt::esm_sweep::{compute_dead_export_edits, compute_dead_import_edits};
 use alloyc_opt::{
-    compile_bundle_with_hints, CompileError, CompileOptions, CompileResult, CrossChunkCompileHints,
+    compile_bundle_with_hints, CompileOptions, CompileResult, CrossChunkCompileHints,
 };
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
@@ -33,46 +34,6 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use thiserror::Error;
-
-#[derive(Debug, Error)]
-pub enum CliError {
-    #[error("failed to read {path}: {source}")]
-    ReadFile {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("failed to write {path}: {source}")]
-    WriteFile {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("failed to read directory {path}: {source}")]
-    ReadDir {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("failed to copy asset {from} -> {to}: {source}")]
-    CopyAsset {
-        from: PathBuf,
-        to: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("no .js/.mjs/.cjs bundle chunks found in directory: {0}")]
-    NoChunksFound(PathBuf),
-    #[error("compile error in {path}: {source}")]
-    Compile {
-        path: PathBuf,
-        #[source]
-        source: CompileError,
-    },
-    #[error("failed to serialize JSON report: {0}")]
-    Json(#[from] serde_json::Error),
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct DirCompileConfig {
