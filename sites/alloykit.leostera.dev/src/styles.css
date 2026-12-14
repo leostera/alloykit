@@ -230,11 +230,11 @@ pre {
 
 .hero h1 {
   font-family: var(--font-display);
-  font-size: clamp(32px, 3.65vw, 48px);
+  font-size: clamp(36px, 3.85vw, 52px);
   font-weight: 800;
-  line-height: 1.06;
+  line-height: 1.05;
   letter-spacing: -0.035em;
-  margin: 0 0 18px;
+  margin: 0 0 20px;
   color: var(--ink);
 }
 
@@ -364,6 +364,13 @@ pre {
 }
 
 .agent-marks {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+}
+
+.agent-marks svg {
   display: block;
   flex: none;
 }
@@ -6105,7 +6112,7 @@ pre {
   }
 
   .hero h1 {
-    font-size: clamp(26px, 7.8vw, 40px);
+    font-size: clamp(32px, 8.6vw, 44px);
   }
 
   .hero-install-row,

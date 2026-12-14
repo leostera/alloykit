@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState, type MouseEvent } from "react";
 import { CopyIcon } from "./ActionIcons";
 import { AlloyMark } from "./AlloyMark";
+import { AgentMarks } from "./brandIcons";
 import { BenchmarksPage } from "./BenchmarksPage";
 import {
   BUNDLER_META,
@@ -27,10 +28,10 @@ const PlaygroundPage = lazy(() => import("./playground/PlaygroundPage"));
 type Route = Exclude<SiteRoute, "changelog">;
 
 const HERO_PHRASES = [
-  "154× smaller",
-  "run 209× faster",
-  "use 335× less memory",
-  "boot 82× faster",
+  "154× smaller.",
+  "run 209× faster.",
+  "use 335× less memory.",
+  "boot 82× faster.",
 ] as const;
 
 function readRoute(): Route {
@@ -41,41 +42,6 @@ function readRoute(): Route {
   if (path.startsWith("/correctness")) return "correctness";
   if (path.startsWith("/research")) return "research";
   return "home";
-}
-
-function AgentMarks() {
-  return (
-    <svg
-      className="agent-marks"
-      width="92"
-      height="22"
-      viewBox="0 0 132 32"
-      fill="none"
-      aria-hidden="true"
-    >
-      <g stroke="#d47b5e" strokeWidth="2.2" strokeLinecap="round">
-        {Array.from({ length: 12 }, (_, i) => (
-          <path key={i} d="M15 3v7" transform={`rotate(${i * 30} 15 16)`} />
-        ))}
-      </g>
-      <path
-        d="M49 3c3-2 6 0 7 3 4-1 7 2 7 6 3 2 3 6 0 8 0 5-4 8-8 7-3 3-7 2-9-1-5 1-8-3-7-7-3-3-2-7 1-9-1-4 3-7 6-6l3-1Z"
-        fill="#171918"
-      />
-      <path
-        d="m46 12 3 4-3 4m7 0h5"
-        stroke="white"
-        strokeWidth="1.8"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <path d="m82 2 14 8v15l-14 7-14-8V10l14-8Z" fill="#171918" />
-      <path d="m69 10 13 7 13-7M82 17v14" stroke="white" strokeWidth="1.8" />
-      <path d="M105 3h24v27h-24z" fill="#171918" />
-      <path d="M111 9h12v15h-12z" fill="white" />
-      <path d="M111 9h12v5h-12z" fill="#b5b7b3" />
-    </svg>
-  );
 }
 
 export default function App() {
@@ -114,7 +80,7 @@ export default function App() {
             ? "Correctness — AlloyKit"
             : route === "research"
               ? "Research — AlloyKit"
-              : "AlloyKit — Make your bundles faster, smaller, leaner for free.";
+              : "AlloyKit — Make your bundles faster, smaller, leaner.";
   }, [route]);
 
   useEffect(() => {
@@ -229,8 +195,6 @@ export default function App() {
                         {HERO_PHRASES[wordIndex]}
                       </em>
                     </button>
-                    <br />
-                    for free.
                   </h1>
 
                   <p className="hero-lede">
