@@ -249,7 +249,7 @@ fn finish_minify_program<'a>(
 // for normal specifiers, preserving SourceMap V3 columns).
 
 fn fix_minified_import_backticks(code: &mut String) {
-    if !code.contains("import(") || !code.contains('`') {
+    if !code.contains("import(`") {
         return;
     }
     let alloc = Allocator::default();
@@ -688,9 +688,45 @@ fn collect_sync_calls_in_stmts(stmts: &[Statement<'_>]) -> Vec<SyncCallSpan> {
 struct TdzHazardScan<'a> {
     bindings: FxHashMap<&'a str, Vec<TdzBinding>>,
     undo: Vec<&'a str>,
-    scope_calls: Vec<Vec<SyncCallSpan>>,
+    /// Per-scope sorted sync-call intervals with prefix-max `end` for O(log N) TDZ queries
+    /// (eliminates O(N^2) slowdown on large 10-20 MB single-file bundles).
+    scope_calls: Vec<ScopeCallIndex>,
     fn_frames: Vec<FnFrame>,
     hazards: Vec<TdzHazard>,
+}
+
+struct ScopeCallIndex {
+    /// Sorted by `start` ascending.
+    starts: Vec<u32>,
+    /// `prefix_max_end[i] = max_{j <= i} calls[j].end`.
+    prefix_max_end: Vec<u32>,
+}
+
+impl ScopeCallIndex {
+    fn from_calls(mut calls: Vec<SyncCallSpan>) -> Self {
+        calls.sort_unstable_by_key(|c| c.start);
+        let mut starts = Vec::with_capacity(calls.len());
+        let mut prefix_max_end = Vec::with_capacity(calls.len());
+        let mut max_end = 0u32;
+        for c in calls {
+            starts.push(c.start);
+            if c.end > max_end {
+                max_end = c.end;
+            }
+            prefix_max_end.push(max_end);
+        }
+        Self {
+            starts,
+            prefix_max_end,
+        }
+    }
+
+    /// True iff any call satisfies `c.start < decl_end && c.end >= earliest` in O(log N).
+    #[inline]
+    fn has_overlapping_call(&self, earliest: u32, decl_end: u32) -> bool {
+        let k = self.starts.partition_point(|&s| s < decl_end);
+        k > 0 && self.prefix_max_end[k - 1] >= earliest
+    }
 }
 
 impl<'a> TdzHazardScan<'a> {
@@ -820,7 +856,7 @@ impl<'a> TdzHazardScan<'a> {
         if let Some(frame) = self.fn_frames.get(binding.fn_depth) {
             let earliest = if frame.is_hoisted_decl { 0 } else { frame.start };
             if let Some(calls) = self.scope_calls.get(binding.scope_idx) {
-                return calls.iter().any(|c| c.end >= earliest && c.start < decl_end);
+                return calls.has_overlapping_call(earliest, decl_end);
             }
         }
         false
@@ -828,7 +864,8 @@ impl<'a> TdzHazardScan<'a> {
 
     fn visit_scoped_stmts(&mut self, stmts: &[Statement<'a>]) {
         let scope_idx = self.scope_calls.len();
-        self.scope_calls.push(collect_sync_calls_in_stmts(stmts));
+        self.scope_calls
+            .push(ScopeCallIndex::from_calls(collect_sync_calls_in_stmts(stmts)));
         let mark = self.mark();
         self.push_stmts_decls(stmts, scope_idx);
         for s in stmts {
@@ -858,7 +895,7 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
         for case in &stmt.cases {
             calls.extend(collect_sync_calls_in_stmts(&case.consequent));
         }
-        self.scope_calls.push(calls);
+        self.scope_calls.push(ScopeCallIndex::from_calls(calls));
         let mark = self.mark();
         for case in &stmt.cases {
             self.push_stmts_decls(&case.consequent, scope_idx);

@@ -592,3 +592,69 @@ export function add(a, b) {
     assert!(res.diagnostics.is_empty());
     assert!(res.stats.erased_packages.is_empty());
 }
+
+#[test]
+fn non_svelte_react_tailwind_clsx_escape_html_until_found_zero_false_positives() {
+    // Regression: real-world React + Tailwind (`react-email`) & server (`opencode`) bundles
+    // contain `hidden="until-found"`, `<!>`, `.__t`, `escape-html` (with `&gt;`/`&#39;`),
+    // `clsx`, `stringify`, and `{ get, set }` — NONE of these are Svelte!
+    let src = r#"
+const HIDDEN_ATTR = "until-found";
+const EMPTY_COMMENT = "<!>";
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+function toVal(mix) {
+  var k, y, str = "";
+  if (typeof mix === "string" || typeof mix === "number") {
+    str += mix;
+  } else if (typeof mix === "object") {
+    if (Array.isArray(mix)) {
+      for (k = 0; k < mix.length; k++) { if (mix[k] && (y = toVal(mix[k]))) { str && (str += " "); str += y; } }
+    } else {
+      for (y in mix) { if (mix[y]) { str && (str += " "); str += y; } }
+    }
+  }
+  return str;
+}
+function clsx() {
+  var i = 0, tmp, x, str = "";
+  while (i < arguments.length) {
+    if ((tmp = arguments[i++]) && (x = toVal(tmp))) { str && (str += " "); str += x; }
+  }
+  return str;
+}
+function stringify(v) { return typeof v === "string" ? v : v == null ? "" : String(v); }
+const store = { get: (x) => x.__t, set: (x, v) => { x.__t = v; } };
+export function renderEmail(props) {
+  return `<div hidden="${HIDDEN_ATTR}" class="${clsx("p-4", props.cls)}">${escapeHtml("<a>'b'</a>")}${EMPTY_COMMENT}${stringify(props.name)}</div>`;
+}
+export { store };
+"#;
+    let res = compile_svelte(src, false);
+    assert_eq!(
+        res.stats.adapter_sites, 0,
+        "svelte adapter must NEVER rewrite non-Svelte React/Tailwind helpers:\n{}",
+        res.code
+    );
+    let svelte_diags: Vec<_> = res
+        .diagnostics
+        .iter()
+        .filter(|d| d.source == "svelte")
+        .collect();
+    assert!(
+        svelte_diags.is_empty(),
+        "svelte adapter must emit ZERO diagnostics on non-Svelte bundles: {:?}",
+        svelte_diags
+    );
+    assert!(
+        res.code.contains("escapeHtml(") && res.code.contains("clsx("),
+        "non-Svelte escapeHtml/clsx calls must remain intact:\n{}",
+        res.code
+    );
+}

@@ -215,10 +215,15 @@ fn fingerprint_svelte_function(
     known_symbols: &FxHashMap<String, SvelteSymbol>,
     clsx_helpers: &FxHashSet<String>,
 ) -> Option<SvelteSymbol> {
-    // 1. Exact escape(value, is_attr = false): `&amp;` + `&lt;` + (`&quot;` or regex)
+    // 1. Exact Svelte 5 escape(value, is_attr = false): `&amp;` + `&lt;` + (`&quot;` or regex)
+    //    and MUST NOT escape `>` or `'` (unlike `escape-html` / React / Lodash / `he`!).
     if (1..=2).contains(&param_count)
         && body_text.contains("&amp;")
         && body_text.contains("&lt;")
+        && !body_text.contains("&gt;")
+        && !body_text.contains("&#39;")
+        && !body_text.contains("&#x27;")
+        && !body_text.contains("&apos;")
         && (body_text.contains("&quot;")
             || body_text.contains("[&\"<]")
             || body_text.contains("[&<]"))
@@ -437,7 +442,23 @@ fn inspect_namespace_object(
             }
         }
     }
-    if server_hits + client_hits >= 2 {
+    // Require at least one Svelte-unique export key so generic `{ get, set }` or
+    // `{ escape, stringify }` objects in non-Svelte bundles NEVER match!
+    let has_unique_svelte_key = targets.iter().any(|(sym, _)| {
+        matches!(
+            sym,
+            SvelteSymbol::AttrClass
+                | SvelteSymbol::FromHtml
+                | SvelteSymbol::FromSvg
+                | SvelteSymbol::FromMathml
+                | SvelteSymbol::TemplateEffect
+                | SvelteSymbol::SetText
+                | SvelteSymbol::SetAttribute
+                | SvelteSymbol::SetClass
+                | SvelteSymbol::DerivedBy
+        )
+    });
+    if server_hits + client_hits >= 2 && has_unique_svelte_key {
         Some(NamespaceObjectMatch {
             is_server: server_hits > 0,
             is_client: client_hits > 0,
@@ -469,28 +490,33 @@ impl<'a> Visit<'a> for PayloadParamScanner {
 }
 
 fn has_svelte_signal(ctx: &AdapterContext<'_>) -> bool {
-    if ctx
-        .provenance
-        .is_some_and(|p| p.has_any_package(|pkg| pkg == "svelte" || pkg.starts_with("svelte/")))
-    {
-        return true;
+    if let Some(p) = ctx.provenance {
+        if p.has_any_package(|pkg| pkg == "svelte" || pkg.starts_with("svelte/")) {
+            return true;
+        }
+        // Provenance exclusivity: if the bundle carries a real SourceMap V3 with packages
+        // and NONE of them is `svelte`, bail immediately (zero false positives on React/Node!).
+        if p.has_sourcemap()
+            && p.has_any_package(|pkg| !pkg.is_empty() && pkg != "user")
+            && !ctx.source.contains("svelte/internal")
+        {
+            return false;
+        }
     }
     let s = ctx.source;
     s.contains("svelte/internal")
         || s.contains("$$payload")
+        || s.contains("$$renderer")
         || s.contains("create_fragment_from_html")
-        || s.contains("from_html")
         || s.contains("template_effect")
         || s.contains("disclose-version")
-        || s.contains("<!--[-->")
-        || s.contains("<!--]-->")
-        || s.contains("attr_class")
-        || s.contains("until-found")
-        || s.contains(".__t")
+        || s.contains("__svelte")
+        || (s.contains("<!--[-->") && s.contains("<!--]-->"))
         || s.contains(".__attributes")
         || s.contains("active_reaction")
-        || s.contains("render_effect(")
-        || s.contains("<!>")
+        || s.contains("mark_reactions")
+        || s.contains("update_derived")
+        || (s.contains("<!>") && s.contains("cloneNode") && s.contains("template"))
 }
 
 /// Detect all Svelte 5 server & client bindings via ESM imports, CJS requires,
@@ -627,9 +653,16 @@ pub fn detect_svelte_bindings(ctx: &AdapterContext<'_>) -> DetectedSvelteBinding
     for _round in 0..2 {
         for stmt in &ctx.program.body {
             let stmt_span = stmt.span();
-            let from_svelte_prov = ctx
-                .provenance
-                .is_some_and(|p| p.pkg_at(stmt_span.start as usize) == "svelte");
+            let stmt_pkg = ctx.provenance.map(|p| p.pkg_at(stmt_span.start as usize));
+            let from_svelte_prov = stmt_pkg == Some("svelte");
+            // Never fingerprint a declaration proven by SourceMap V3 to belong to another npm package!
+            if let Some(pkg) = stmt_pkg
+                && !pkg.is_empty()
+                && pkg != "user"
+                && pkg != "svelte"
+            {
+                continue;
+            }
             if from_svelte_prov {
                 bindings
                     .lib_stmt_spans
@@ -883,6 +916,40 @@ pub fn detect_svelte_bindings(ctx: &AdapterContext<'_>) -> DetectedSvelteBinding
             bindings.has_payload_param = true;
             bindings.has_server_mode = true;
         }
+    }
+
+    // 6. Final Svelte-anchor gate: when there is NO Svelte provenance, NO Svelte ESM/CJS import,
+    //    NO `$$payload`/`$$renderer`, and NO Svelte-unique runtime symbol (only generic helpers
+    //    like `escape`/`clsx`/`stringify`/`attr`/`get`/`set`), return empty so unrelated React,
+    //    Tailwind, or Node/Workers bundles NEVER suffer false-positive rewrites or diagnostics!
+    let has_svelte_prov = ctx
+        .provenance
+        .is_some_and(|p| p.has_any_package(|pkg| pkg == "svelte" || pkg.starts_with("svelte/")));
+    let has_svelte_unique_sym = bindings.symbols.values().any(|sym| {
+        matches!(
+            sym,
+            SvelteSymbol::AttrClass
+                | SvelteSymbol::FromHtml
+                | SvelteSymbol::FromSvg
+                | SvelteSymbol::FromMathml
+                | SvelteSymbol::TemplateEffect
+                | SvelteSymbol::SetText
+                | SvelteSymbol::SetAttribute
+                | SvelteSymbol::SetClass
+                | SvelteSymbol::DerivedBy
+        )
+    });
+    let has_svelte_hydration_pair =
+        ctx.source.contains("<!--[-->") && ctx.source.contains("<!--]-->");
+    if !has_svelte_prov
+        && bindings.imports.is_empty()
+        && bindings.server_namespaces.is_empty()
+        && bindings.client_namespaces.is_empty()
+        && !bindings.has_payload_param
+        && !has_svelte_unique_sym
+        && !has_svelte_hydration_pair
+    {
+        return DetectedSvelteBindings::default();
     }
 
     bindings

@@ -43,7 +43,7 @@ use crate::uncurry::run_uncurry_pass_for_target;
 use alloyc_adapter::{
     AdapterContext, BundleAdapter, ChunkImportProvenance, Diagnostic, ProvenanceIndex,
 };
-use alloyc_air::TargetProfile;
+use alloyc_air::{OptimizePreset, TargetProfile};
 use alloyc_mir::{apply_text_edits, TextEdit};
 use flate2::{write::GzEncoder, Compression};
 use oxc_allocator::Allocator;
@@ -422,7 +422,7 @@ fn finish_from_parsed<'a>(
             first_dirty = Some((14, apply_text_edits(code, &cp0.edits)));
         }
     }
-    if first_dirty.is_none() {
+    if first_dirty.is_none() && options.target.optimize != OptimizePreset::Size {
         let cs0 = run_context_split_pass(&program, code);
         if !cs0.edits.is_empty() {
             const_fold_sites += cs0.split_closures;
@@ -460,7 +460,7 @@ fn finish_from_parsed<'a>(
             first_dirty = Some((17, apply_text_edits(code, &batch_edits)));
         }
     }
-    if first_dirty.is_none() {
+    if first_dirty.is_none() && options.target.optimize != OptimizePreset::Size {
         let mut batch_edits: Vec<TextEdit> = Vec::new();
         let sb0 = run_string_build_pass(&program, code);
         if !sb0.edits.is_empty() {
@@ -751,10 +751,14 @@ fn finish_from_parsed<'a>(
                     cp.edits
                 }
                 14 => {
-                    let cs = run_context_split_pass(&parsed.program, &cur_code);
-                    const_fold_sites += cs.split_closures;
                     stage = 15;
-                    cs.edits
+                    if options.target.optimize == OptimizePreset::Size {
+                        Vec::new()
+                    } else {
+                        let cs = run_context_split_pass(&parsed.program, &cur_code);
+                        const_fold_sites += cs.split_closures;
+                        cs.edits
+                    }
                 }
                 15 => {
                     let br = run_buffer_reclaim_pass(&parsed.program, &cur_code, &options.target);
@@ -777,15 +781,19 @@ fn finish_from_parsed<'a>(
                     batch
                 }
                 17 => {
-                    let mut batch = Vec::new();
-                    let sb = run_string_build_pass(&parsed.program, &cur_code);
-                    const_fold_sites += sb.rewritten_loops;
-                    merge_non_overlapping_edits(&mut batch, sb.edits);
-                    let su = run_string_unpin_pass(&parsed.program, &cur_code, &options.target);
-                    const_fold_sites += su.unpinned_slices + su.unpinned_subarrays;
-                    merge_non_overlapping_edits(&mut batch, su.edits);
                     stage = 18;
-                    batch
+                    if options.target.optimize == OptimizePreset::Size {
+                        Vec::new()
+                    } else {
+                        let mut batch = Vec::new();
+                        let sb = run_string_build_pass(&parsed.program, &cur_code);
+                        const_fold_sites += sb.rewritten_loops;
+                        merge_non_overlapping_edits(&mut batch, sb.edits);
+                        let su = run_string_unpin_pass(&parsed.program, &cur_code, &options.target);
+                        const_fold_sites += su.unpinned_slices + su.unpinned_subarrays;
+                        merge_non_overlapping_edits(&mut batch, su.edits);
+                        batch
+                    }
                 }
                 18 => {
                     let ll = run_lambda_lift_pass(&parsed.program, &cur_code);
