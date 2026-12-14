@@ -8,7 +8,7 @@
 
 import type { Plugin } from "vite";
 import {
-  compileBundle,
+  compileBundlerChunk,
   forwardNativeDiagnostics,
   type AlloyKitDiagnostic,
   type AlloyKitTargetInput,
@@ -42,45 +42,17 @@ export function alloykit(options: AlloyKitViteOptions = {}): Plugin {
       if (!options.environments || options.environments.length === 0) return true;
       return options.environments.includes(env.name);
     },
-    async generateBundle(
-      _outputOptions: unknown,
-      bundle: Record<
-        string,
-        { type: string; isEntry?: boolean; code?: string; map?: unknown; source?: string | Uint8Array }
-      >,
-    ) {
+    async generateBundle(outputOptions, bundle) {
       for (const [fileName, item] of Object.entries(bundle)) {
         if (item.type !== "chunk" || typeof item.code !== "string") continue;
         if (entryOnly && !item.isEntry) continue;
         if (!/\.[cm]?js$/.test(fileName)) continue;
 
-        const mapFileName = `${fileName}.map`;
-        const mapAsset = bundle[mapFileName];
-        let inputMap: string | undefined;
-        if (mapAsset && mapAsset.type === "asset" && typeof mapAsset.source === "string") {
-          inputMap = mapAsset.source;
-        } else if (item.map && typeof item.map === "object") {
-          inputMap = JSON.stringify(item.map);
-        }
-
         try {
-          const res = await compileBundle(item.code, {
-            filePath: fileName,
-            ...(inputMap !== undefined ? { sourceMap: inputMap } : {}),
-            ...(options.target !== undefined ? { target: options.target } : {}),
-            ...(options.binaryPath !== undefined ? { binaryPath: options.binaryPath } : {}),
-            ...(options.nativeBinary !== undefined ? { nativeBinary: options.nativeBinary } : {}),
-            ...(options.addonPath !== undefined ? { addonPath: options.addonPath } : {}),
-            ...(options.nativeAddon !== undefined ? { nativeAddon: options.nativeAddon } : {}),
-            minify: options.minify ?? true,
-            frameworks: options.frameworks ?? true,
-            tsOptimize: options.tsOptimize ?? true,
-            emitSourceMap: options.emitSourceMap ?? (emitMap && inputMap !== undefined),
+          const res = await compileBundlerChunk(fileName, item, bundle, outputOptions, {
+            ...options,
+            emitSourceMap: options.emitSourceMap ?? emitMap,
           });
-          item.code = res.code;
-          if (res.map && mapAsset && mapAsset.type === "asset") {
-            mapAsset.source = JSON.stringify(res.map);
-          }
           forwardNativeDiagnostics(res, fileName, options.onDiagnostic);
         } catch (err) {
           if (options.onUnsupported === "error") throw err;

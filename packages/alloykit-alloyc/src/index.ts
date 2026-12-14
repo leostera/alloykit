@@ -11,6 +11,9 @@ export {
   type SourceMapV3,
 } from "./types.js";
 
+export { decodeInlineSourceMap, inlineSourceMapUrl, splitSourceMapComment } from "./source-map-url.js";
+export { compileBundlerChunk } from "./bundler-map.js";
+
 export {
   compileBundle,
   compileBundleAuto,
