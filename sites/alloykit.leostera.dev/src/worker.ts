@@ -126,6 +126,8 @@ export const onboarding = [
   "",
   "## 8. Technical papers & repository",
   "",
+  "- Benchmarks: https://alloykit.leostera.dev/benchmarks",
+  "- Correctness: https://alloykit.leostera.dev/correctness",
   "- Playground: https://alloykit.leostera.dev/play",
   "- Changelog: https://alloykit.leostera.dev/changelog",
   "- Research: https://alloykit.leostera.dev/research",
@@ -180,14 +182,14 @@ const PAGE_OG_META: Record<string, PageOgMeta> = {
   "/benchmarks": {
     title: "Benchmarks — AlloyKit",
     description:
-      "Verified bundle, throughput, memory, and cold-boot benchmarks across Cloudflare workerd, Node, and Bun — with zero code changes.",
+      "Verified bundle, throughput, memory, and cold-boot benchmarks across 27 real apps and libraries on Cloudflare workerd, Node v26, Bun, Apple JSC, and Chromium — with zero code changes.",
     url: "https://alloykit.leostera.dev/benchmarks",
     image: "https://alloykit.leostera.dev/og-benchmarks.png",
   },
   "/correctness": {
     title: "Correctness — AlloyKit",
     description:
-      "Every upstream test suite, differential oracle, fuzzer, real app parity check, and soundness proof run against AlloyKit.",
+      "25,841 passing checks with 0 regressions across 5 methodologies: upstream test suites, differential oracles & fuzzing, real open-source apps, production edge verification, and Spock + Lean 4 proofs.",
     url: "https://alloykit.leostera.dev/correctness",
     image: "https://alloykit.leostera.dev/og-correctness.png",
   },
@@ -205,7 +207,8 @@ const PAGE_OG_META: Record<string, PageOgMeta> = {
   },
   "/research": {
     title: "Research & Proofs — AlloyKit",
-    description: "Technical papers and correctness proofs behind AlloyKit's optimizing TypeScript compiler.",
+    description:
+      "Technical papers and formal verification behind AlloyKit's optimizing TypeScript compiler.",
     url: "https://alloykit.leostera.dev/research",
     image: "https://alloykit.leostera.dev/og-research.png",
   },
@@ -252,13 +255,22 @@ app.all("*", async (c) => {
   const res = await c.env.ASSETS.fetch(c.req.raw);
   const { pathname } = new URL(c.req.url);
   const normalized = pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
-  const meta =
+  const baseMeta =
     PAGE_OG_META[normalized] ??
     (normalized.startsWith("/benchmarks/")
       ? PAGE_OG_META["/benchmarks"]
       : normalized.startsWith("/correctness/")
         ? PAGE_OG_META["/correctness"]
         : undefined);
+  const meta = baseMeta
+    ? {
+        ...baseMeta,
+        url:
+          normalized.startsWith("/benchmarks/") || normalized.startsWith("/correctness/")
+            ? `https://alloykit.leostera.dev${normalized}`
+            : baseMeta.url,
+      }
+    : undefined;
   const contentType = res.headers.get("content-type") ?? "";
   if (meta && contentType.includes("text/html") && c.req.method === "GET") {
     const html = await res.text();
