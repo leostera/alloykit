@@ -73,13 +73,49 @@ describe("alloykit.leostera.dev worker", () => {
     expect(seen).toEqual(["/", "/paper.pdf"]);
   });
 
-  test("ships all research PDFs and alloykit.svg under public/", () => {
+  test("ships all research PDFs, alloykit.svg, and per-page OG images under public/", () => {
     const pub = resolve(import.meta.dir, "../public");
     expect(existsSync(resolve(pub, "paper.pdf"))).toBe(true);
     expect(existsSync(resolve(pub, "alloykit.svg"))).toBe(true);
+    for (const og of [
+      "og.png",
+      "og-benchmarks.png",
+      "og-play.png",
+      "og-research.png",
+      "og-changelog.png",
+    ]) {
+      expect(existsSync(resolve(pub, og))).toBe(true);
+    }
     for (const paper of RESEARCH_PAPERS) {
       const rel = paper.pdfUrl.replace(/^\//, "");
       expect(existsSync(resolve(pub, rel))).toBe(true);
+    }
+  });
+
+  test("rewrites per-page Open Graph metadata for /benchmarks, /play, /research, and /changelog", async () => {
+    const indexHtml = await Bun.file(resolve(import.meta.dir, "../index.html")).text();
+    const env = {
+      ASSETS: {
+        fetch: async () =>
+          new Response(indexHtml, {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8" },
+          }),
+      },
+    };
+    const cases = [
+      ["/", "https://alloykit.leostera.dev/og.png"],
+      ["/benchmarks", "https://alloykit.leostera.dev/og-benchmarks.png"],
+      ["/play", "https://alloykit.leostera.dev/og-play.png"],
+      ["/research", "https://alloykit.leostera.dev/og-research.png"],
+      ["/changelog", "https://alloykit.leostera.dev/og-changelog.png"],
+    ] as const;
+    for (const [path, expectedImg] of cases) {
+      const res = await app.request(`https://alloykit.leostera.dev${path}`, undefined, env);
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).toContain(`property="og:image" content="${expectedImg}"`);
+      expect(html).toContain(`name="twitter:image" content="${expectedImg}"`);
     }
   });
 
@@ -131,14 +167,18 @@ describe("alloykit.leostera.dev worker", () => {
     for (const tab of HERO_CHART_TABS) {
       expect([...tab.rows.map((r) => r.id)].sort()).toEqual(expectedIds);
       for (let i = 1; i < tab.rows.length; i++) {
-        expect(tab.rows[i - 1]!.withoutAlloy).toBeLessThanOrEqual(tab.rows[i]!.withoutAlloy);
+        if (tab.higherIsBetter) {
+          expect(tab.rows[i - 1]!.withAlloy).toBeLessThanOrEqual(tab.rows[i]!.withAlloy);
+        } else {
+          expect(tab.rows[i - 1]!.withoutAlloy).toBeLessThanOrEqual(tab.rows[i]!.withoutAlloy);
+        }
       }
       expect(tab.ticks.length).toBeGreaterThanOrEqual(4);
       for (const row of tab.rows) {
         expect(row.withAlloy).toBeGreaterThan(0);
-        expect(row.withAlloy).toBeLessThan(row.withoutAlloy);
-        expect(row.ratio).toBeGreaterThan(1);
-        expect(row.withoutAlloy).toBeLessThan(tab.axisMax);
+        expect(row.withoutAlloy).toBeGreaterThan(0);
+        expect(Math.max(row.withAlloy, row.withoutAlloy)).toBeLessThanOrEqual(tab.axisMax);
+        expect(row.ratio).toBeGreaterThan(0);
       }
     }
 

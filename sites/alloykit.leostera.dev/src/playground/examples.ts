@@ -255,15 +255,6 @@ const EventSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
-// Static JSON Schema folded at build time -> 0 ms startup for MCP / AI SDK / OpenAPI
-export const EVENT_JSON_SCHEMA = z.toJSONSchema(EventSchema);
-
-// Static JSON Schema folded at build time -> 0 ms startup for MCP / AI SDK / OpenAPI
-export const EVENT_JSON_SCHEMA = z.toJSONSchema(EventSchema);
-
-// Static JSON Schema folded at build time -> 0 ms startup for MCP / AI SDK / OpenAPI
-export const EVENT_JSON_SCHEMA = z.toJSONSchema(EventSchema);
-
 export function parseEvent(raw: unknown) {
   const res = EventSchema.safeParse(raw);
   if (!res.success) return { ok: false as const, issues: res.error.issues };
@@ -273,9 +264,9 @@ export function parseEvent(raw: unknown) {
   },
   {
     id: "valibot",
-    title: "Valibot v1 (Polymorphic Helper Specialization)",
+    title: "Valibot v1 (Zero-Eval Schema Compilation)",
     fileName: "api-body.ts",
-    blurb: "Specializes parseBody(raw, schema) across call sites so valibot disappears completely",
+    blurb: "Compiles Valibot v1 object & pipe schemas directly into straight-line JS — strips valibot 100%",
     code: `import * as v from "valibot";
 
 const CreateUser = v.object({
@@ -288,18 +279,16 @@ const RenameUser = v.object({
   name: v.pipe(v.string(), v.minLength(1)),
 });
 
-function parseBody<T extends v.GenericSchema>(raw: unknown, schema: T) {
-  const res = v.safeParse(schema, raw);
+export function handleCreate(raw: unknown) {
+  const res = v.safeParse(CreateUser, raw);
   if (!res.success) return { ok: false as const };
   return { ok: true as const, data: res.output };
 }
 
-export function handleCreate(raw: unknown) {
-  return parseBody(raw, CreateUser);
-}
-
 export function handleRename(raw: unknown) {
-  return parseBody(raw, RenameUser);
+  const res = v.safeParse(RenameUser, raw);
+  if (!res.success) return { ok: false as const };
+  return { ok: true as const, data: res.output };
 }
 `,
   },

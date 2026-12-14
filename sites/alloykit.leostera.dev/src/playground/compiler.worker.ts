@@ -1,40 +1,15 @@
-import { recoverOriginalSource, SourceMapPipeline, type AlloyKitTarget } from "@alloykit/core";
-import { transformDrizzleSource } from "@alloykit/drizzle";
-import { transformEffectSource } from "@alloykit/effect";
-import { transformHonoSource } from "@alloykit/hono";
-import { transformSchemaSource } from "@alloykit/schema";
-import { transformTrpcSource } from "@alloykit/trpc";
-import { transformTsSource } from "@alloykit/ts/compiler";
-import { transformXStateSource } from "@alloykit/xstate";
-import ts from "typescript";
+export type AlloyKitTarget =
+  | "cloudflare-workerd-v8"
+  | "oven-bun-jsc"
+  | "nodejs-node-v8"
+  | "google-chromium-v8"
+  | "apple-safari-jsc"
+  | "mozilla-firefox-spidermonkey"
+  | "fastly-compute-spidermonkey"
+  | "oracle-graalvm-graaljs"
+  | "generic-es-any";
 
-function formatCompiledJs(source: string): string {
-  try {
-    const transpiled = ts.transpileModule(source, {
-      compilerOptions: {
-        target: ts.ScriptTarget.ES2022,
-        module: ts.ModuleKind.ESNext,
-        removeComments: false,
-      },
-    }).outputText;
-    const sf = ts.createSourceFile(
-      "compiled.js",
-      transpiled,
-      ts.ScriptTarget.ES2022,
-      true,
-      ts.ScriptKind.JS,
-    );
-    const printed = ts
-      .createPrinter({ newLine: ts.NewLineKind.LineFeed })
-      .printFile(sf);
-    return printed
-      .replace(/^( +)/gm, (spaces) => " ".repeat(Math.ceil(spaces.length / 2)))
-      .replace(/^\s*\n+/, "")
-      .trimEnd();
-  } catch {
-    return source.replace(/^\s*\n+/, "").trimEnd();
-  }
-}
+export type OptimizePreset = "balanced" | "size" | "speed";
 
 export interface AdapterToggles {
   readonly effect: boolean;
@@ -43,7 +18,19 @@ export interface AdapterToggles {
   readonly xstate: boolean;
   readonly trpc: boolean;
   readonly hono: boolean;
-  readonly ts: boolean;
+  readonly react: boolean;
+  readonly nextjs: boolean;
+  readonly vue: boolean;
+  readonly svelte: boolean;
+  readonly solid: boolean;
+  readonly angular: boolean;
+}
+
+export interface PlayOptimizationSettings {
+  readonly preset: OptimizePreset;
+  readonly wholeProgram: boolean;
+  readonly minify: boolean;
+  readonly enablePlugins: boolean;
 }
 
 export interface PlayDiagnostic {
@@ -59,6 +46,7 @@ export interface CompileRequest {
   readonly fileName: string;
   readonly target: AlloyKitTarget;
   readonly adapters: AdapterToggles;
+  readonly optimizations: PlayOptimizationSettings;
 }
 
 export interface CompileResponse {
@@ -75,145 +63,192 @@ export interface CompileResponse {
   readonly error?: string;
 }
 
+interface WasmExports {
+  memory: WebAssembly.Memory;
+  alloc(len: number): number;
+  dealloc(ptr: number, len: number): void;
+  compile_bundle_json(reqPtr: number, reqLen: number): bigint;
+}
+
+interface WasmDiagnostic {
+  source: string;
+  kind: "compiled" | "fallback" | "warning";
+  code: string;
+  message: string;
+  line: number | null;
+  col: number | null;
+}
+
+interface WasmCompileStats {
+  file: string;
+  target: string;
+  inputBytes: number;
+  outputBytes: number;
+  adapterSites: number;
+  erasedPackages: string[];
+  deletedLibraryStatements: number;
+  constFoldSites: number;
+}
+
+interface WasmCompileResponse {
+  ok: boolean;
+  code: string;
+  pretty: string;
+  changed: boolean;
+  sourceMap: string | null;
+  stats: WasmCompileStats | null;
+  diagnostics: WasmDiagnostic[];
+  error: string | null;
+}
+
+let wasmExportsPromise: Promise<WasmExports> | null = null;
+
+async function loadAlloycWasm(): Promise<WasmExports> {
+  if (!wasmExportsPromise) {
+    wasmExportsPromise = (async () => {
+      const wasmUrl = new URL("/alloyc.wasm", self.location.origin);
+      const resp = await fetch(wasmUrl);
+      if (!resp.ok) {
+        throw new Error(`Failed to fetch /alloyc.wasm (HTTP ${resp.status})`);
+      }
+      const bytes = await resp.arrayBuffer();
+      const mod = await WebAssembly.compile(bytes);
+      const imports: Record<string, Record<string, () => number>> = {};
+      for (const imp of WebAssembly.Module.imports(mod)) {
+        imports[imp.module] ??= {};
+        imports[imp.module]![imp.name] = () => 0;
+      }
+      const inst = await WebAssembly.instantiate(mod, imports);
+      return inst.exports as unknown as WasmExports;
+    })();
+  }
+  return wasmExportsPromise;
+}
+
+function callAlloycWasm(
+  exports: WasmExports,
+  payload: Record<string, unknown>,
+): WasmCompileResponse {
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const reqBytes = enc.encode(JSON.stringify(payload));
+  const reqPtr = exports.alloc(reqBytes.length);
+  if (reqPtr === 0) {
+    throw new Error("alloyc.wasm failed to allocate request buffer");
+  }
+  new Uint8Array(exports.memory.buffer, reqPtr, reqBytes.length).set(reqBytes);
+  const packed = exports.compile_bundle_json(reqPtr, reqBytes.length);
+  exports.dealloc(reqPtr, reqBytes.length);
+  if (packed === 0n) {
+    throw new Error("alloyc.wasm returned empty response buffer");
+  }
+  const outPtr = Number(packed >> 32n);
+  const outLen = Number(packed & 0xffffffffn);
+  const outJson = dec.decode(new Uint8Array(exports.memory.buffer, outPtr, outLen));
+  exports.dealloc(outPtr, outLen);
+  return JSON.parse(outJson) as WasmCompileResponse;
+}
+
 async function compileInPlayground(req: CompileRequest): Promise<CompileResponse> {
   const started = performance.now();
-  const diagnostics: PlayDiagnostic[] = [];
-  const fired: string[] = [];
-  let current = req.code;
-  const filePath = `/playground/${req.fileName || "index.ts"}`;
-  const smPipeline = new SourceMapPipeline(filePath);
-
-  const pushDiag =
-    (adapter: string) =>
-    (d: { kind: "compiled" | "fallback" | "warning"; site: string; reason?: string }) => {
-      diagnostics.push({
-        adapter,
-        kind: d.kind,
-        site: d.site,
-        ...(d.reason ? { reason: d.reason } : {}),
-      });
-    };
+  const fileName = req.fileName || "index.ts";
+  const filePath = `/playground/${fileName}`;
 
   try {
-    if (req.adapters.effect) {
-      const res = await transformEffectSource(current, filePath, {
-        onUnsupported: "fallback",
-        onDiagnostic: pushDiag("@alloykit/effect"),
-      });
-      if (res && res.code !== current) {
-        smPipeline.recordStage(current, res.code);
-        current = res.code;
-        fired.push("@alloykit/effect");
-      }
-    }
+    const wasm = await loadAlloycWasm();
 
-    if (req.adapters.schema) {
-      const res = await transformSchemaSource(current, filePath, {
-        onUnsupported: "fallback",
-        target: req.target,
-        onDiagnostic: pushDiag("@alloykit/schema"),
-      });
-      if (res && res.code !== current) {
-        smPipeline.recordStage(current, res.code);
-        current = res.code;
-        fired.push("@alloykit/schema");
-      }
-    }
+    const adapterKeys = Object.keys(req.adapters) as (keyof AdapterToggles)[];
+    const enabledAdapters = req.optimizations.enablePlugins
+      ? adapterKeys.filter((k) => req.adapters[k])
+      : [];
 
-    if (req.adapters.drizzle) {
-      const res = transformDrizzleSource(current, filePath, {
-        onUnsupported: "fallback",
-        onDiagnostic: pushDiag("@alloykit/drizzle"),
-      });
-      if (res && res.code !== current) {
-        smPipeline.recordStage(current, res.code);
-        current = res.code;
-        fired.push("@alloykit/drizzle");
-      }
-    }
-
-    if (req.adapters.xstate) {
-      const res = transformXStateSource(current, filePath, {
-        onUnsupported: "fallback",
-        onDiagnostic: pushDiag("@alloykit/xstate"),
-      });
-      if (res && res.code !== current) {
-        smPipeline.recordStage(current, res.code);
-        current = res.code;
-        fired.push("@alloykit/xstate");
-      }
-    }
-
-    if (req.adapters.trpc) {
-      const res = transformTrpcSource(current, filePath, {
-        onUnsupported: "fallback",
-        target: req.target,
-        onDiagnostic: pushDiag("@alloykit/trpc"),
-      });
-      if (res && res.code !== current) {
-        smPipeline.recordStage(current, res.code);
-        current = res.code;
-        fired.push("@alloykit/trpc");
-      }
-    }
-
-    if (req.adapters.hono) {
-      const res = transformHonoSource(current, filePath, {
-        onUnsupported: "fallback",
-        target: req.target,
-        onDiagnostic: pushDiag("@alloykit/hono"),
-      });
-      if (res && res.code !== current) {
-        smPipeline.recordStage(current, res.code);
-        current = res.code;
-        fired.push("@alloykit/hono");
-      }
-    }
-
-    if (req.adapters.ts) {
-      const res = await transformTsSource(current, filePath, {
-        onUnsupported: "fallback",
-        target: req.target,
-        sourcemap: true,
-        onDiagnostic: pushDiag("@alloykit/ts"),
-      });
-      if (res && res.code !== current) {
-        smPipeline.recordStage(current, res.code, res.map);
-        current = res.code;
-        fired.push("@alloykit/ts");
-      }
-    }
+    const wasmRes = callAlloycWasm(wasm, {
+      code: req.code,
+      filePath,
+      target: req.target,
+      optimize: req.optimizations.preset,
+      enableAdapters: req.optimizations.enablePlugins && enabledAdapters.length > 0,
+      enableConstFold: req.optimizations.wholeProgram,
+      minify: req.optimizations.minify,
+      computeGzipStats: false,
+      adapters: enabledAdapters,
+    });
 
     const elapsedMs = performance.now() - started;
-    const map = smPipeline.getMap();
-    const sourcemapJson = map ? JSON.stringify(map, null, 2) : null;
-    const recoveredExact =
-      sourcemapJson !== null && recoverOriginalSource(sourcemapJson) === req.code;
 
+    if (!wasmRes.ok) {
+      return {
+        id: req.id,
+        ok: false,
+        output: req.code,
+        pretty: req.code,
+        sourcemapJson: null,
+        recoveredExact: false,
+        changed: false,
+        elapsedMs,
+        fired: [],
+        diagnostics: [],
+        error: wasmRes.error ?? "alloyc.wasm compile failed",
+      };
+    }
+
+    const diagnostics: PlayDiagnostic[] = wasmRes.diagnostics.map((d) => ({
+      adapter: d.source.startsWith("@alloykit/") ? d.source : `alloyc/${d.source}`,
+      kind: d.kind,
+      site: d.line != null ? `${d.code} (L${d.line}:${d.col ?? 1})` : d.code,
+      reason: d.message,
+    }));
+
+    const firedSet = new Set<string>();
+    for (const d of wasmRes.diagnostics) {
+      if (d.kind === "compiled") {
+        firedSet.add(d.source === "const_fold" ? "alloyc/mir" : `alloyc/${d.source}`);
+      }
+    }
+    for (const pkg of wasmRes.stats?.erasedPackages ?? []) {
+      firedSet.add(`erased:${pkg}`);
+    }
+
+    let formattedMap: string | null = null;
+    let recoveredExact = false;
+    if (wasmRes.sourceMap) {
+      try {
+        const parsedMap = JSON.parse(wasmRes.sourceMap) as { sourcesContent?: unknown[] };
+        formattedMap = JSON.stringify(parsedMap, null, 2);
+        recoveredExact =
+          Array.isArray(parsedMap.sourcesContent) &&
+          typeof parsedMap.sourcesContent[0] === "string" &&
+          parsedMap.sourcesContent[0] === req.code;
+      } catch {
+        formattedMap = wasmRes.sourceMap;
+      }
+    }
+
+    const cleanOutput = wasmRes.code.replace(/^\s*\n+/, "").trimEnd();
     return {
       id: req.id,
       ok: true,
-      output: current.replace(/^\s*\n+/, "").trimEnd(),
-      pretty: formatCompiledJs(current),
-      sourcemapJson,
+      output: cleanOutput,
+      pretty: req.optimizations.minify ? cleanOutput : wasmRes.pretty || cleanOutput,
+      sourcemapJson: formattedMap,
       recoveredExact,
-      changed: current !== req.code,
+      changed: wasmRes.changed,
       elapsedMs,
-      fired,
+      fired: [...firedSet],
       diagnostics,
     };
   } catch (err) {
     return {
       id: req.id,
       ok: false,
-      output: current,
-      pretty: current,
+      output: req.code,
+      pretty: req.code,
       sourcemapJson: null,
       recoveredExact: false,
       changed: false,
       elapsedMs: performance.now() - started,
-      fired,
-      diagnostics,
+      fired: [],
+      diagnostics: [],
       error: err instanceof Error ? err.message : String(err),
     };
   }

@@ -2,11 +2,13 @@ import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from
 import { AlloyMark } from "../AlloyMark";
 import { BrandIcon, type BrandIconId } from "../brandIcons";
 import { highlightLine } from "../CodeStage";
-import type { AlloyKitTarget } from "@alloykit/core";
 import type {
   AdapterToggles,
+  AlloyKitTarget,
   CompileRequest,
   CompileResponse,
+  OptimizePreset,
+  PlayOptimizationSettings,
 } from "./compiler.worker";
 
 const TARGET_TRIPLES: readonly { readonly id: AlloyKitTarget; readonly label: string }[] = [
@@ -28,35 +30,71 @@ interface PlaygroundPageProps {
 }
 
 const DEFAULT_ADAPTERS: AdapterToggles = {
-  ts: true,
   effect: true,
   schema: true,
   hono: true,
   drizzle: true,
   xstate: true,
   trpc: true,
+  react: true,
+  nextjs: true,
+  vue: true,
+  svelte: true,
+  solid: true,
+  angular: true,
 };
 
-const ADAPTER_PILLS: readonly {
+const DEFAULT_OPTIMIZATIONS: PlayOptimizationSettings = {
+  preset: "balanced",
+  wholeProgram: true,
+  minify: false,
+  enablePlugins: true,
+};
+
+const OPTIMIZE_PRESETS: readonly {
+  readonly id: OptimizePreset;
+  readonly label: string;
+  readonly hint: string;
+}[] = [
+  { id: "balanced", label: "Balanced", hint: "Default size + speed trade-off" },
+  { id: "size", label: "Size", hint: "Prioritize smallest gzipped output" },
+  { id: "speed", label: "Speed", hint: "Aggressive inlining & unrolling" },
+];
+
+const BACKEND_PLUGINS: readonly {
   readonly key: keyof AdapterToggles;
   readonly label: string;
+  readonly detail: string;
   readonly icon: BrandIconId;
 }[] = [
-  { key: "ts", label: "TS", icon: "typescript" },
-  { key: "effect", label: "Effect", icon: "effect" },
-  { key: "schema", label: "Schema", icon: "zod" },
-  { key: "hono", label: "Hono", icon: "hono" },
-  { key: "drizzle", label: "Drizzle", icon: "drizzle" },
-  { key: "xstate", label: "XState", icon: "xstate" },
-  { key: "trpc", label: "tRPC", icon: "trpc" },
+  { key: "effect", label: "Effect", detail: "EffectTS v4", icon: "effect" },
+  { key: "schema", label: "Schema", detail: "Zod · Valibot · ArkType · Yup", icon: "zod" },
+  { key: "hono", label: "Hono", detail: "Router & middleware", icon: "hono" },
+  { key: "drizzle", label: "Drizzle", detail: "SQL query compilation", icon: "drizzle" },
+  { key: "xstate", label: "XState", detail: "State machines", icon: "xstate" },
+  { key: "trpc", label: "tRPC", detail: "Procedure dispatch", icon: "trpc" },
+];
+
+const FRONTEND_PLUGINS: readonly {
+  readonly key: keyof AdapterToggles;
+  readonly label: string;
+  readonly detail: string;
+}[] = [
+  { key: "react", label: "React", detail: "JSX & SSR" },
+  { key: "nextjs", label: "Next.js", detail: "App & Pages" },
+  { key: "vue", label: "Vue", detail: "Templates" },
+  { key: "svelte", label: "Svelte", detail: "Components" },
+  { key: "solid", label: "Solid", detail: "Signals" },
+  { key: "angular", label: "Angular", detail: "Templates" },
 ];
 
 function encodeShareHash(
   code: string,
   adapters: AdapterToggles,
   target: AlloyKitTarget,
+  optimizations: PlayOptimizationSettings,
 ): string {
-  const payload = JSON.stringify({ c: code, a: adapters, t: target });
+  const payload = JSON.stringify({ c: code, a: adapters, t: target, o: optimizations });
   const bytes = new TextEncoder().encode(payload);
   let bin = "";
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]!);
@@ -69,6 +107,7 @@ function decodeShareHash(
   readonly code: string;
   readonly adapters?: Partial<AdapterToggles>;
   readonly target?: AlloyKitTarget;
+  readonly optimizations?: Partial<PlayOptimizationSettings>;
 } | null {
   if (!hash.startsWith("#code=")) return null;
   try {
@@ -81,9 +120,10 @@ function decodeShareHash(
       c?: unknown;
       a?: Partial<AdapterToggles>;
       t?: AlloyKitTarget;
+      o?: Partial<PlayOptimizationSettings>;
     };
     if (typeof parsed.c === "string") {
-      return { code: parsed.c, adapters: parsed.a, target: parsed.t };
+      return { code: parsed.c, adapters: parsed.a, target: parsed.t, optimizations: parsed.o };
     }
   } catch {
     // Ignore malformed share links
@@ -100,15 +140,20 @@ function formatBytes(str: string): string {
 export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps) {
   const initialShared =
     typeof window !== "undefined" ? decodeShareHash(window.location.hash) : null;
-  const firstExample = PLAYGROUND_EXAMPLES[0]!;
+  const requestedExampleId =
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("example")
+      : null;
+  const initialExample =
+    PLAYGROUND_EXAMPLES.find((ex) => ex.id === requestedExampleId) ?? PLAYGROUND_EXAMPLES[0]!;
 
-  const [exampleId, setExampleId] = useState<string>(initialShared ? "" : firstExample.id);
-  const [code, setCode] = useState<string>(initialShared ? initialShared.code : firstExample.code);
+  const [exampleId, setExampleId] = useState<string>(initialShared ? "" : initialExample.id);
+  const [code, setCode] = useState<string>(initialShared ? initialShared.code : initialExample.code);
   const [fileName, setFileName] = useState<string>(
-    initialShared ? "playground.ts" : firstExample.fileName,
+    initialShared ? "playground.ts" : initialExample.fileName,
   );
   const [blurb, setBlurb] = useState<string>(
-    initialShared ? "Shared snippet" : firstExample.blurb,
+    initialShared ? "Shared snippet" : initialExample.blurb,
   );
   const [target, setTarget] = useState<AlloyKitTarget>(
     initialShared?.target ?? "cloudflare-workerd-v8",
@@ -117,6 +162,11 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
     ...DEFAULT_ADAPTERS,
     ...(initialShared?.adapters ?? {}),
   });
+  const [optimizations, setOptimizations] = useState<PlayOptimizationSettings>({
+    ...DEFAULT_OPTIMIZATIONS,
+    ...(initialShared?.optimizations ?? {}),
+  });
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [draft, setDraft] = useState<string | null>(null);
   const [outputTab, setOutputTab] = useState<"js" | "raw" | "map" | "passes">("js");
 
@@ -160,6 +210,7 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
     nextFile: string,
     nextAdapters: AdapterToggles,
     nextTarget: AlloyKitTarget,
+    nextOptimizations: PlayOptimizationSettings,
   ) {
     const worker = workerRef.current;
     if (!worker) return;
@@ -171,17 +222,28 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
       fileName: nextFile,
       target: nextTarget,
       adapters: nextAdapters,
+      optimizations: nextOptimizations,
     };
     worker.postMessage(req);
   }
 
-  // Real-time compilation on every edit / adapter / target toggle (110ms debounce)
+  // Real-time compilation on every edit / adapter / optimization / target toggle (110ms debounce)
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      runCompile(code, fileName, adapters, target);
+      runCompile(code, fileName, adapters, target, optimizations);
     }, 110);
     return () => window.clearTimeout(timer);
-  }, [code, fileName, adapters, target]);
+  }, [code, fileName, adapters, target, optimizations]);
+
+  // Close settings drawer on Escape
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") setSettingsOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [settingsOpen]);
 
   function handleSelectExample(id: string) {
     if (!id) {
@@ -219,6 +281,28 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
     setAdapters((prev) => ({ ...prev, [key]: !prev[key] }));
   }
 
+  function setAllAdapters(value: boolean) {
+    setAdapters({
+      effect: value,
+      schema: value,
+      hono: value,
+      drizzle: value,
+      xstate: value,
+      trpc: value,
+      react: value,
+      nextjs: value,
+      vue: value,
+      svelte: value,
+      solid: value,
+      angular: value,
+    });
+  }
+
+  function resetSettings() {
+    setAdapters(DEFAULT_ADAPTERS);
+    setOptimizations(DEFAULT_OPTIMIZATIONS);
+  }
+
   function handleEditorScroll() {
     const ta = textareaRef.current;
     if (!ta) return;
@@ -234,7 +318,7 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
   function handleEditorKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
-      runCompile(code, fileName, adapters, target);
+      runCompile(code, fileName, adapters, target, optimizations);
       return;
     }
     if (e.key === "Tab") {
@@ -251,11 +335,20 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
   }
 
   function handleShare() {
-    const hash = encodeShareHash(code, adapters, target);
+    const hash = encodeShareHash(code, adapters, target, optimizations);
     const url = `${window.location.origin}/play${hash}`;
     window.history.replaceState({}, "", `/play${hash}`);
     onCopy(url, "Copied shareable playground link");
   }
+
+  const enabledPluginCount = Object.values(adapters).filter(Boolean).length;
+  const totalPluginCount = Object.keys(adapters).length;
+  const isCustomized =
+    optimizations.preset !== DEFAULT_OPTIMIZATIONS.preset ||
+    optimizations.wholeProgram !== DEFAULT_OPTIMIZATIONS.wholeProgram ||
+    optimizations.minify !== DEFAULT_OPTIMIZATIONS.minify ||
+    optimizations.enablePlugins !== DEFAULT_OPTIMIZATIONS.enablePlugins ||
+    enabledPluginCount !== totalPluginCount;
 
   const inputLines = code.split("\n");
   const outputText =
@@ -307,25 +400,6 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
           </select>
         </label>
 
-        <div className="play-adapters" role="group" aria-label="Toggle compiler adapters">
-          {ADAPTER_PILLS.map((pill) => {
-            const on = adapters[pill.key];
-            return (
-              <button
-                key={pill.key}
-                type="button"
-                aria-pressed={on}
-                className="play-adapter-pill"
-                onClick={() => toggleAdapter(pill.key)}
-                title={`Toggle @alloykit/${pill.key}`}
-              >
-                <BrandIcon id={pill.icon} size={13} />
-                <span>{pill.label}</span>
-              </button>
-            );
-          })}
-        </div>
-
         <span className="play-grow" />
 
         <div className="play-bar-actions">
@@ -340,8 +414,229 @@ export default function PlaygroundPage({ onGoHome, onCopy }: PlaygroundPageProps
           >
             Copy JS
           </button>
+          <button
+            type="button"
+            className={`play-btn-settings${settingsOpen ? " is-open" : ""}`}
+            onClick={() => setSettingsOpen((prev) => !prev)}
+            aria-expanded={settingsOpen}
+            aria-controls="play-settings-drawer"
+            title="Configure optimizations and plugins"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+            <span>Settings</span>
+            {isCustomized && <span className="play-settings-dot" aria-hidden="true" />}
+          </button>
         </div>
       </header>
+
+      {settingsOpen && (
+        <>
+          <div
+            className="play-drawer-backdrop"
+            onClick={() => setSettingsOpen(false)}
+            aria-hidden="true"
+          />
+          <aside
+            id="play-settings-drawer"
+            className="play-drawer"
+            role="dialog"
+            aria-label="Compiler settings"
+          >
+            <div className="play-drawer-head">
+              <div>
+                <h2>Compiler settings</h2>
+                <p>Changes recompile live in your browser.</p>
+              </div>
+              <button
+                type="button"
+                className="play-drawer-close"
+                onClick={() => setSettingsOpen(false)}
+                aria-label="Close settings"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="play-drawer-body">
+              <section className="play-drawer-sec">
+                <div className="play-drawer-sec-head">
+                  <h3>Optimization goal</h3>
+                </div>
+                <div className="play-preset-seg" role="radiogroup" aria-label="Optimization goal">
+                  {OPTIMIZE_PRESETS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={optimizations.preset === p.id}
+                      className={`play-preset-btn${optimizations.preset === p.id ? " is-active" : ""}`}
+                      onClick={() =>
+                        setOptimizations((prev) => ({ ...prev, preset: p.id }))
+                      }
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="play-drawer-hint">
+                  {OPTIMIZE_PRESETS.find((p) => p.id === optimizations.preset)?.hint}
+                </p>
+              </section>
+
+              <section className="play-drawer-sec">
+                <div className="play-drawer-sec-head">
+                  <h3>Optimizations</h3>
+                </div>
+                <div className="play-toggle-list">
+                  <label className="play-toggle-row">
+                    <div>
+                      <strong>Whole-program TypeScript passes</strong>
+                      <span>Inlining, constant folding, loop fusion, uncurrying &amp; recursion lowering</span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={optimizations.wholeProgram}
+                      onChange={(e) =>
+                        setOptimizations((prev) => ({ ...prev, wholeProgram: e.target.checked }))
+                      }
+                    />
+                  </label>
+
+                  <label className="play-toggle-row">
+                    <div>
+                      <strong>Minify output</strong>
+                      <span>Strip whitespace, mangle local identifiers &amp; fold dead branches</span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={optimizations.minify}
+                      onChange={(e) =>
+                        setOptimizations((prev) => ({ ...prev, minify: e.target.checked }))
+                      }
+                    />
+                  </label>
+
+                  <label className="play-toggle-row">
+                    <div>
+                      <strong>Library &amp; framework plugins</strong>
+                      <span>Compile away runtime abstractions &amp; dead framework code</span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={optimizations.enablePlugins}
+                      onChange={(e) =>
+                        setOptimizations((prev) => ({ ...prev, enablePlugins: e.target.checked }))
+                      }
+                    />
+                  </label>
+                </div>
+              </section>
+
+              <section
+                className={`play-drawer-sec${optimizations.enablePlugins ? "" : " is-disabled"}`}
+              >
+                <div className="play-drawer-sec-head">
+                  <h3>
+                    Plugins{" "}
+                    <span className="play-drawer-count">
+                      {optimizations.enablePlugins ? enabledPluginCount : 0}/{totalPluginCount}
+                    </span>
+                  </h3>
+                  <div className="play-drawer-links">
+                    <button
+                      type="button"
+                      disabled={!optimizations.enablePlugins}
+                      onClick={() => setAllAdapters(true)}
+                    >
+                      All
+                    </button>
+                    <span>·</span>
+                    <button
+                      type="button"
+                      disabled={!optimizations.enablePlugins}
+                      onClick={() => setAllAdapters(false)}
+                    >
+                      None
+                    </button>
+                  </div>
+                </div>
+
+                <div className="play-plugin-group-label">Backend &amp; Data</div>
+                <div className="play-plugin-grid">
+                  {BACKEND_PLUGINS.map((p) => {
+                    const checked = optimizations.enablePlugins && adapters[p.key];
+                    return (
+                      <label
+                        key={p.key}
+                        className={`play-plugin-card${checked ? " is-on" : ""}`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={adapters[p.key]}
+                          disabled={!optimizations.enablePlugins}
+                          onChange={() => toggleAdapter(p.key)}
+                        />
+                        <span className="play-plugin-icon">
+                          <BrandIcon id={p.icon} size={15} />
+                        </span>
+                        <span className="play-plugin-text">
+                          <strong>{p.label}</strong>
+                          <span>{p.detail}</span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+
+                <div className="play-plugin-group-label">Frontend Frameworks</div>
+                <div className="play-plugin-grid">
+                  {FRONTEND_PLUGINS.map((p) => {
+                    const checked = optimizations.enablePlugins && adapters[p.key];
+                    return (
+                      <label
+                        key={p.key}
+                        className={`play-plugin-card${checked ? " is-on" : ""}`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={adapters[p.key]}
+                          disabled={!optimizations.enablePlugins}
+                          onChange={() => toggleAdapter(p.key)}
+                        />
+                        <span className="play-plugin-text">
+                          <strong>{p.label}</strong>
+                          <span>{p.detail}</span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </section>
+            </div>
+
+            <div className="play-drawer-foot">
+              <button
+                type="button"
+                className="play-btn-quiet"
+                onClick={resetSettings}
+                disabled={!isCustomized}
+              >
+                Reset defaults
+              </button>
+              <button
+                type="button"
+                className="play-btn-primary"
+                onClick={() => setSettingsOpen(false)}
+              >
+                Done
+              </button>
+            </div>
+          </aside>
+        </>
+      )}
 
       <div className="play-panes">
         <section className="play-pane play-pane-input" aria-label="TypeScript input">

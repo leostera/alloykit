@@ -462,6 +462,13 @@ function pageShell(opts: {
   <meta property="og:description" content="${esc(opts.description)}" />
   <meta property="og:type" content="${opts.ogType ?? "website"}" />
   <meta property="og:url" content="${esc(opts.ogUrl)}" />
+  <meta property="og:image" content="https://alloykit.leostera.dev/og-changelog.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="${esc(opts.ogTitle ?? opts.title)}" />
+  <meta name="twitter:description" content="${esc(opts.description)}" />
+  <meta name="twitter:image" content="https://alloykit.leostera.dev/og-changelog.png" />
   <link rel="icon" type="image/svg+xml" href="/alloykit.svg" />
   <style>${STYLES}</style>
 </head>
@@ -473,10 +480,10 @@ function pageShell(opts: {
         <span>alloykit</span>
       </a>
       <nav class="topnav" aria-label="Primary">
-        <a href="/#before-after">Before &amp; After</a>
-        <a href="/#benchmarks">Benchmarks</a>
-        <a href="/#how-it-works">How it compiles</a>
+        <a href="/#how-it-works">How it works</a>
+        <a href="/benchmarks">Benchmarks</a>
         <a href="/play">Playground</a>
+        <a href="/research">Research</a>
         <a href="/changelog" aria-current="page">Changelog</a>
         <a href="/research">Research</a>
         <a class="topnav-gh" href="${REPO}" aria-label="AlloyKit on GitHub" title="AlloyKit on GitHub">${GITHUB_SVG}</a>

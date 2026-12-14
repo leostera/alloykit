@@ -1,7 +1,6 @@
 import { lazy, Suspense, useEffect, useState, type MouseEvent } from "react";
 import { AlloyMark } from "./AlloyMark";
-import { ArchitectureTabs } from "./ArchitectureTabs";
-import { BenchmarkExplorer } from "./BenchmarkExplorer";
+import { BenchmarksPage } from "./BenchmarksPage";
 import {
   BUNDLER_META,
   BUNDLER_ORDER,
@@ -9,9 +8,10 @@ import {
   type BundlerId,
 } from "./benchmarks";
 import { copyText } from "./clipboard";
-import { CodeStage } from "./CodeStage";
 import { HeroBenchChart } from "./HeroBenchChart";
 import { ResearchPage } from "./ResearchPage";
+import { TransformationTimeline } from "./TransformationTimeline";
+import { UnifiedBenchmarkMatrix } from "./UnifiedBenchmarkMatrix";
 import { WorksWithStrip } from "./WorksWithStrip";
 
 export const installCommand = formatInstallCommand("vite");
@@ -20,12 +20,20 @@ export const onboardPrompt =
 
 const PlaygroundPage = lazy(() => import("./playground/PlaygroundPage"));
 
-type Route = "home" | "research" | "play";
+type Route = "home" | "benchmarks" | "research" | "play";
+
+const HERO_PHRASES = [
+  "154× smaller",
+  "run 209× faster",
+  "use 335× less memory",
+  "boot 82× faster",
+] as const;
 
 function readRoute(): Route {
   if (typeof window === "undefined") return "home";
   const path = window.location.pathname;
   if (path.startsWith("/play") || path.startsWith("/try")) return "play";
+  if (path.startsWith("/benchmarks")) return "benchmarks";
   if (path.startsWith("/research")) return "research";
   return "home";
 }
@@ -91,6 +99,7 @@ export default function App() {
   const [route, setRoute] = useState<Route>(readRoute);
   const [bundler, setBundler] = useState<BundlerId>("vite");
   const [toast, setToast] = useState<string | null>(null);
+  const [wordIndex, setWordIndex] = useState(0);
   const activeInstall = formatInstallCommand(bundler);
 
   useEffect(() => {
@@ -100,12 +109,27 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      setWordIndex((i) => (i + 1) % HERO_PHRASES.length);
+    }, 2600);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
     document.title =
       route === "play"
         ? "Playground — AlloyKit"
-        : route === "research"
-          ? "Research — AlloyKit"
-          : "AlloyKit — Keep the library. Delete the runtime.";
+        : route === "benchmarks"
+          ? "Benchmarks — AlloyKit"
+          : route === "research"
+            ? "Research — AlloyKit"
+            : "AlloyKit — Make your bundles faster, smaller, leaner for free.";
   }, [route]);
 
   useEffect(() => {
@@ -116,7 +140,15 @@ export default function App() {
 
   function navigate(next: Route, hash?: string) {
     const target =
-      next === "play" ? "/play" : next === "research" ? "/research" : hash ? `/${hash}` : "/";
+      next === "play"
+        ? "/play"
+        : next === "benchmarks"
+          ? "/benchmarks"
+          : next === "research"
+            ? "/research"
+            : hash
+              ? `/${hash}`
+              : "/";
     if (window.location.pathname + window.location.hash !== target) {
       window.history.pushState({}, "", target);
     }
@@ -134,6 +166,14 @@ export default function App() {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
     e.preventDefault();
     navigate(next, hash);
+  }
+
+  function handleOpenPlaygroundExample(e: MouseEvent<HTMLAnchorElement>, exampleId: string) {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    window.history.pushState(null, "", `/play?example=${encodeURIComponent(exampleId)}`);
+    setRoute("play");
+    window.scrollTo({ top: 0 });
   }
 
   async function copyAndAnnounce(text: string, message: string) {
@@ -175,14 +215,15 @@ export default function App() {
           </a>
 
           <nav className="topnav" aria-label="Primary">
-            <a href="/#before-after" onClick={(e) => handleNavClick(e, "home", "#before-after")}>
-              Before &amp; After
-            </a>
-            <a href="/#benchmarks" onClick={(e) => handleNavClick(e, "home", "#benchmarks")}>
-              Benchmarks
-            </a>
             <a href="/#how-it-works" onClick={(e) => handleNavClick(e, "home", "#how-it-works")}>
-              How it compiles
+              How it works
+            </a>
+            <a
+              href="/benchmarks"
+              aria-current={route === "benchmarks" ? "page" : undefined}
+              onClick={(e) => handleNavClick(e, "benchmarks")}
+            >
+              Benchmarks
             </a>
             <a href="/play" onClick={(e) => handleNavClick(e, "play")}>
               Playground
@@ -213,23 +254,39 @@ export default function App() {
             onCopyBibtex={(bibtex) => copyAndAnnounce(bibtex, "Copied BibTeX citation")}
             onNavigateHome={() => navigate("home")}
           />
+        ) : route === "benchmarks" ? (
+          <BenchmarksPage
+            onOpenPlaygroundExample={handleOpenPlaygroundExample}
+            onCopy={copyAndAnnounce}
+          />
         ) : (
           <>
             <section className="hero" aria-labelledby="hero-title">
               <div className="container hero-grid">
                 <div className="hero-copy">
                   <h1 id="hero-title">
-                    Keep the library.
+                    Make your bundles
                     <br />
-                    <em className="hero-accent">Delete</em> the runtime.
+                    <button
+                      type="button"
+                      className="hero-rotator"
+                      onClick={() => setWordIndex((i) => (i + 1) % HERO_PHRASES.length)}
+                      title="Click to cycle"
+                      aria-live="polite"
+                    >
+                      <em key={HERO_PHRASES[wordIndex]} className="hero-accent hero-rotator-word">
+                        {HERO_PHRASES[wordIndex]}
+                      </em>
+                    </button>
+                    <br />
+                    for free.
                   </h1>
 
                   <p className="hero-lede">
-                    A native Rust post-bundle compiler (<code>alloyc</code>, 23 Cargo crates, 44×
-                    faster builds) for Vite, esbuild, Bun, Rolldown, and Wrangler. Compiles plain
-                    TypeScript plus 12 libraries (Hono, Zod, Valibot, ArkType, Yup, Effect, Drizzle,
-                    XState, tRPC, React, Vue, Svelte, Solid, Angular, Next.js) into straight-line JS
-                    — up to 154× smaller bundles and 373× faster execution, with zero code changes.
+                    AlloyKit is an optimizing TypeScript compiler that works on your bundled code —
+                    making it up to <strong>154× smaller</strong>, <strong>209× faster</strong>,{" "}
+                    <strong>335× less memory hungry</strong>, and{" "}
+                    <strong>82× faster to boot</strong>, with <em>zero</em> code changes.
                   </p>
 
                   <div className="install-block">
@@ -271,70 +328,67 @@ export default function App() {
                         <AgentMarks />
                       </button>
                     </div>
-
                   </div>
                 </div>
 
-                <HeroBenchChart />
+                <HeroBenchChart onOpenBenchmarks={(e) => handleNavClick(e, "benchmarks")} />
               </div>
             </section>
 
             <WorksWithStrip />
 
-            <section id="before-after" className="band" aria-labelledby="before-after-title">
+            <section id="how-it-works" className="band" aria-labelledby="how-it-works-title">
               <div className="container">
                 <div className="band-head">
-                  <h2 id="before-after-title">Write idiomatic TS. Ship straight-line JS.</h2>
+                  <h2 id="how-it-works-title">How AlloyKit transforms your bundle</h2>
                   <p>
-                    Dev and test stay untouched with full diagnostics. Production builds optimize
-                    plain TypeScript by default and erase Hono and Effect runtimes automatically.{" "}
-                    <a
-                      href="/play"
-                      className="inline-play-link"
-                      onClick={(e) => handleNavClick(e, "play")}
-                    >
-                      Try it live in the playground →
-                    </a>
+                    Step through the pipeline to watch a real bundled Worker shrink from 99.5 KB of
+                    framework overhead down to 5 KB of straight-line JavaScript.
                   </p>
                 </div>
 
-                <CodeStage
+                <TransformationTimeline
                   onCopy={(code, label) => copyAndAnnounce(code, `Copied ${label}`)}
+                  onOpenPlayground={(e) => handleNavClick(e, "play")}
+                  onOpenBenchmarks={(e) => handleNavClick(e, "benchmarks")}
                 />
               </div>
             </section>
 
             <section id="benchmarks" className="band band-tinted" aria-labelledby="benchmarks-title">
               <div className="container">
-                <div className="band-head">
-                  <h2 id="benchmarks-title">Measured across workerd, Node, and Bun</h2>
-                  <p>
-                    Pick a runtime and a library to inspect verified bundle, memory, cold-boot, and
-                    speed measurements — loaded directly from committed benchmark JSONs.
-                  </p>
+                <div className="band-head band-head-split">
+                  <div>
+                    <h2 id="benchmarks-title">
+                      <a
+                        href="/benchmarks"
+                        className="band-title-link"
+                        onClick={(e) => handleNavClick(e, "benchmarks")}
+                      >
+                        Benchmarks
+                        <span className="band-title-arrow" aria-hidden="true">
+                          →
+                        </span>
+                      </a>
+                    </h2>
+                    <p>
+                      Switch runtimes to compare correctness, bundle size, speed, memory, and cold
+                      boot across real GitHub apps, libraries, and plain TypeScript.
+                    </p>
+                  </div>
+                  <a
+                    href="/benchmarks"
+                    className="band-cta-link"
+                    onClick={(e) => handleNavClick(e, "benchmarks")}
+                  >
+                    Full benchmarks page →
+                  </a>
                 </div>
 
-                <BenchmarkExplorer
-                  bundler={bundler}
-                  onCopyConfig={(snippet) =>
-                    copyAndAnnounce(snippet, `Copied ${BUNDLER_META[bundler].configFile} snippet`)
-                  }
+                <UnifiedBenchmarkMatrix
+                  onOpenPlaygroundExample={handleOpenPlaygroundExample}
+                  onCopy={copyAndAnnounce}
                 />
-              </div>
-            </section>
-
-            <section id="how-it-works" className="band" aria-labelledby="how-title">
-              <div className="container">
-                <div className="band-head">
-                  <h2 id="how-title">12 isolated adapters, 4-engine TTI, safe fallback</h2>
-                  <p>
-                    Native Rust <code>alloyc</code> runs 12 strictly isolated framework adapters and
-                    a 14-stage 9-compiler optimizer calibrated across workerd, V8, and JSC — with
-                    chained Source Maps V3 and zero <code>eval</code>.
-                  </p>
-                </div>
-
-                <ArchitectureTabs />
               </div>
             </section>
           </>
@@ -348,6 +402,9 @@ export default function App() {
             <a href="https://cloudflare.com">@cloudflare</a>
           </p>
           <div className="footer-links">
+            <a href="/benchmarks" onClick={(e) => handleNavClick(e, "benchmarks")}>
+              Benchmarks
+            </a>
             <a href="/play" onClick={(e) => handleNavClick(e, "play")}>
               Playground
             </a>
@@ -355,9 +412,8 @@ export default function App() {
             <a href="/research" onClick={(e) => handleNavClick(e, "research")}>
               Research
             </a>
-            <a href="/paper.pdf">Paper (PDF)</a>
-            <a href="https://github.com/leostera/alloykit">GitHub</a>
             <a href="/llms.txt">llms.txt</a>
+            <a href="https://github.com/leostera/alloykit">GitHub</a>
           </div>
         </div>
       </footer>

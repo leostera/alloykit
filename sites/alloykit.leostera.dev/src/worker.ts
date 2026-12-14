@@ -169,6 +169,96 @@ app.all("/changelog*", (c) => {
   });
 });
 
-app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
+interface PageOgMeta {
+  readonly title: string;
+  readonly description: string;
+  readonly url: string;
+  readonly image: string;
+}
+
+const PAGE_OG_META: Record<string, PageOgMeta> = {
+  "/benchmarks": {
+    title: "Benchmarks — AlloyKit",
+    description:
+      "Verified bundle, throughput, memory, and cold-boot benchmarks across Cloudflare workerd, Node, and Bun — with zero code changes.",
+    url: "https://alloykit.leostera.dev/benchmarks",
+    image: "https://alloykit.leostera.dev/og-benchmarks.png",
+  },
+  "/play": {
+    title: "Live Playground — AlloyKit",
+    description: "Try AlloyKit live on your own TypeScript code right in the browser.",
+    url: "https://alloykit.leostera.dev/play",
+    image: "https://alloykit.leostera.dev/og-play.png",
+  },
+  "/try": {
+    title: "Live Playground — AlloyKit",
+    description: "Try AlloyKit live on your own TypeScript code right in the browser.",
+    url: "https://alloykit.leostera.dev/play",
+    image: "https://alloykit.leostera.dev/og-play.png",
+  },
+  "/research": {
+    title: "Research & Proofs — AlloyKit",
+    description: "Technical papers and correctness proofs behind AlloyKit's optimizing TypeScript compiler.",
+    url: "https://alloykit.leostera.dev/research",
+    image: "https://alloykit.leostera.dev/og-research.png",
+  },
+};
+
+function rewriteHtmlOg(html: string, meta: PageOgMeta): string {
+  return html
+    .replace(/<title>[^<]*<\/title>/, `<title>${meta.title}</title>`)
+    .replace(
+      /<meta\s+name="description"\s+content="[^"]*"\s*\/>/,
+      `<meta name="description" content="${meta.description}" />`,
+    )
+    .replace(
+      /<meta\s+property="og:url"\s+content="[^"]*"\s*\/>/,
+      `<meta property="og:url" content="${meta.url}" />`,
+    )
+    .replace(
+      /<meta\s+property="og:title"\s+content="[^"]*"\s*\/>/,
+      `<meta property="og:title" content="${meta.title}" />`,
+    )
+    .replace(
+      /<meta\s+property="og:description"\s+content="[^"]*"\s*\/>/,
+      `<meta property="og:description" content="${meta.description}" />`,
+    )
+    .replace(
+      /<meta\s+property="og:image"\s+content="[^"]*"\s*\/>/,
+      `<meta property="og:image" content="${meta.image}" />`,
+    )
+    .replace(
+      /<meta\s+name="twitter:title"\s+content="[^"]*"\s*\/>/,
+      `<meta name="twitter:title" content="${meta.title}" />`,
+    )
+    .replace(
+      /<meta\s+name="twitter:description"\s+content="[^"]*"\s*\/>/,
+      `<meta name="twitter:description" content="${meta.description}" />`,
+    )
+    .replace(
+      /<meta\s+name="twitter:image"\s+content="[^"]*"\s*\/>/,
+      `<meta name="twitter:image" content="${meta.image}" />`,
+    );
+}
+
+app.all("*", async (c) => {
+  const res = await c.env.ASSETS.fetch(c.req.raw);
+  const { pathname } = new URL(c.req.url);
+  const normalized = pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+  const meta =
+    PAGE_OG_META[normalized] ??
+    (normalized.startsWith("/benchmarks/") ? PAGE_OG_META["/benchmarks"] : undefined);
+  const contentType = res.headers.get("content-type") ?? "";
+  if (meta && contentType.includes("text/html") && c.req.method === "GET") {
+    const html = await res.text();
+    const headers = new Headers(res.headers);
+    headers.delete("content-length");
+    return new Response(rewriteHtmlOg(html, meta), {
+      status: res.status,
+      headers,
+    });
+  }
+  return res;
+});
 
 export default app;
