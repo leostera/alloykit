@@ -53,6 +53,31 @@ fn run_node_mjs(code: &str) -> String {
 }
 
 #[test]
+fn fn_merge_preserves_self_and_forward_captures_in_chainable_builders() {
+    // Pi's bundled Markdown parser returns a builder from its own methods.
+    for declarations in [
+        "let builder = { append: item => { value += item; return builder; }, read: () => value };",
+        "const append = item => { value += item; return builder; }, builder = { append, read: () => value };",
+        "const append = item => { value += item; return builder; }; const builder = { append, read: () => value };",
+    ] {
+        let src = format!(
+            r#"
+function a(value) {{ {declarations} return builder; }}
+function b(value) {{ {declarations} return builder; }}
+function c(value) {{ {declarations} return builder; }}
+console.log([a,b,c].map(f => f("start").append("!").read()).join(","));
+"#
+        );
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, &src, SourceType::mjs()).parse();
+        assert!(parsed.diagnostics.is_empty());
+        let out = alloyc_opt::fn_merge::run_fn_merge_pass(&parsed.program, &src);
+        let rewritten = alloyc_mir::apply_text_edits(&src, &out.edits);
+        assert_eq!(run_node_mjs(&rewritten), "start!,start!,start!");
+    }
+}
+
+#[test]
 fn sroa_scalarizes_non_escaping_objects_and_tuples_with_writes() {
     let src = r#"
 export function bbox(x, y, w, h) {

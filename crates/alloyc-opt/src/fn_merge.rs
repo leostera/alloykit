@@ -421,10 +421,7 @@ where
         return None;
     }
 
-    // Pre-pass: collect simple local `const`/`let`/`var` bindings declared directly in the
-    // function body (never shadowed by a nested scope or formal param) so minified functions
-    // with arbitrary mangled local names (`const e=...` vs `const n=...`) alpha-normalize to
-    // identical skeletons `__av0`, `__av1`, ...!
+    // Normalize simple lexical bindings in declaration order during the body walk.
     let mut visitor = CanonicalBodyVisitor {
         source,
         body_start: body_span.start,
@@ -432,6 +429,7 @@ where
         own_name,
         param_map,
         local_map: FxHashMap::default(),
+        unmapped_refs: FxHashSet::default(),
         local_counter: 0,
         nested_depth: 0,
         inner_decls: ScopeStack::new(),
@@ -548,6 +546,7 @@ struct CanonicalBodyVisitor<'s, 'a> {
     own_name: Option<&'s str>,
     param_map: FxHashMap<String, String>,
     local_map: FxHashMap<String, String>,
+    unmapped_refs: FxHashSet<&'a str>,
     local_counter: usize,
     nested_depth: usize,
     inner_decls: ScopeStack<'a>,
@@ -558,7 +557,7 @@ struct CanonicalBodyVisitor<'s, 'a> {
 }
 
 impl<'a> CanonicalBodyVisitor<'_, 'a> {
-    fn lookup_canon(&self, name: &str) -> Option<String> {
+    fn lookup_canon(&mut self, name: &'a str) -> Option<String> {
         if let Some(c) = self.param_map.get(name) {
             return Some(c.clone());
         }
@@ -567,6 +566,7 @@ impl<'a> CanonicalBodyVisitor<'_, 'a> {
         {
             return Some(c.clone());
         }
+        self.unmapped_refs.insert(name);
         None
     }
 
@@ -703,7 +703,9 @@ impl<'a> Visit<'a> for CanonicalBodyVisitor<'_, 'a> {
                 && let BindingPattern::BindingIdentifier(id) = &d.id
             {
                 let name = id.name.as_str();
-                if self.local_map.contains_key(name) {
+                // A closure can capture this binding in its own initializer or
+                // an earlier statement. Renaming it now would leave a free name.
+                if self.local_map.contains_key(name) || self.unmapped_refs.contains(name) {
                     self.disallowed = true;
                     return;
                 }
