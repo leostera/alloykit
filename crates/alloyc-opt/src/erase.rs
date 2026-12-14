@@ -1868,11 +1868,38 @@ pub fn compute_dead_library_erase_with_chain<'a>(
         }
     }
 
+    // Global property reads have no lexical edge to a separate initialization
+    // statement. Group global accesses by adapter marker so a surviving read
+    // keeps matching initializers (including bundler temporaries) reachable.
+    let mut global_accesses: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+    if !markers.init_markers.is_empty() {
+        for (idx, stmt) in program.body.iter().enumerate() {
+            let text = stmt.span().source_text(source);
+            if text.contains("globalThis") {
+                for &marker in markers.init_markers {
+                    if text.contains(marker) {
+                        global_accesses.entry(marker).or_default().push(idx);
+                    }
+                }
+            }
+        }
+    }
+
     // Fixed-point: keep `__export(ns, { ... })` and `ns || (ns = {})` alive whenever `ns`
     // itself survived (transitively across multiple defs of `ns`)!
-    if !export_init_for_ns.is_empty() {
+    if !export_init_for_ns.is_empty() || !global_accesses.is_empty() {
         let mut extra_q = Vec::new();
         loop {
+            for accesses in global_accesses.values() {
+                if accesses.iter().any(|&idx| live[idx]) {
+                    for &idx in accesses {
+                        if !live[idx] && matches!(program.body[idx], Statement::ExpressionStatement(_)) {
+                            live[idx] = true;
+                            extra_q.push(idx);
+                        }
+                    }
+                }
+            }
             for (ns, init_indices) in &export_init_for_ns {
                 if let Some(def_indices) = defs_by_name.get(ns)
                     && def_indices.iter().any(|&di| live[di])
@@ -2088,6 +2115,39 @@ export const ok = 42;
             "User class prototype side effect must NEVER be erased:\n{result}"
         );
         assert!(result.contains("export const ok = 42;"));
+    }
+
+    #[test]
+    fn global_initializers_follow_live_reads_even_with_erased_package_provenance() {
+        let map = r#"{
+            "version": 3, "sources": ["node_modules/zod/v4/core.js", "src/app.ts"],
+            "names": [], "mappings": "AAAA;AACA;AACA;AACA;AACA;ACJA"
+        }"#;
+        let mut erased = FxHashSet::default();
+        erased.insert("zod".to_owned());
+        let markers = ErasureMarkers {
+            init_markers: &["__zod_global"],
+            decl_markers: &[],
+        };
+        for (export, keep) in [("cfg.jitless", true), ("42", false)] {
+            let src = format!(
+                "var ci, ri;\nfunction make() {{return {{}}}}\n\
+                 (ci=globalThis).__zod_globalConfig??(ci.__zod_globalConfig={{}});\n\
+                 (ri=globalThis).__zod_globalRegistry??(ri.__zod_globalRegistry=make());\n\
+                 var cfg=globalThis.__zod_globalConfig;\nexport const result={export};"
+            );
+            let prov = ProvenanceIndex::from_json_str(&src, map).unwrap();
+            let alloc = Allocator::default();
+            let parsed = Parser::new(&alloc, &src, SourceType::mjs()).parse();
+            let out = compute_dead_library_erase(
+                &parsed.program, &src, &erased, &markers, Some(&prov), 0,
+            );
+            let result = apply_text_edits(&src, &out.edits);
+            assert_eq!(result.contains("ci.__zod_globalConfig={}"), keep, "{result}");
+            assert_eq!(result.contains("function make"), keep, "{result}");
+            assert_eq!(result.contains("var ci"), keep, "{result}");
+            assert_eq!(result.contains("var cfg"), keep, "{result}");
+        }
     }
 
     #[test]
