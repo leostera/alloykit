@@ -12,9 +12,16 @@ struct EditSegment {
     new_end: usize,
     /// Anchor byte offset in the pre-edit text.
     old_start: usize,
-    /// True if bytes were copied verbatim (`old_offset = old_start + (new_offset - new_start)`),
-    /// false if bytes were replaced (`old_offset = old_start`).
-    verbatim: bool,
+    kind: SegmentKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentKind {
+    Unchanged,
+    /// Generated copies retain positions for debugging. They are not
+    /// original declarations eligible for dead-library erasure.
+    Copy,
+    Anchor,
 }
 
 /// Fragments of replacements copied from known AST spans. Coordinates
@@ -34,6 +41,23 @@ impl EditOrigins {
         }
     }
 
+    pub(crate) fn transform(
+        &mut self,
+        adapter: &dyn alloyc_adapter::BundleAdapter,
+        ctx: &alloyc_adapter::AdapterContext<'_>,
+    ) -> alloyc_adapter::AdapterResult {
+        if !self.enabled {
+            return adapter.transform(ctx);
+        }
+        self.fragments.clear();
+        adapter.transform_with_origins(
+            ctx,
+            Some(&mut |pos, at, span| {
+                self.copy((pos, pos), at, span.start..span.end);
+            }),
+        )
+    }
+
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
     }
@@ -49,7 +73,7 @@ impl EditOrigins {
                 new_start: at,
                 new_end: at + original.len(),
                 old_start: original.start,
-                verbatim: true,
+                kind: SegmentKind::Copy,
             });
         }
     }
@@ -119,7 +143,7 @@ impl EditOffsetPass {
                     new_start: new_cursor,
                     new_end: new_cursor + len,
                     old_start: old_cursor,
-                    verbatim: true,
+                    kind: SegmentKind::Unchanged,
                 });
                 new_cursor += len;
             }
@@ -131,7 +155,7 @@ impl EditOffsetPass {
                         new_start: new_cursor + start,
                         new_end: new_cursor + end,
                         old_start: edit.start,
-                        verbatim: false,
+                        kind: SegmentKind::Anchor,
                     });
                 }
             };
@@ -168,7 +192,7 @@ impl EditOffsetPass {
                 new_start: new_cursor,
                 new_end: new_cursor + len,
                 old_start: old_cursor,
-                verbatim: true,
+                kind: SegmentKind::Unchanged,
             });
         }
 
@@ -193,12 +217,12 @@ impl EditOffsetPass {
         };
         let seg = self.segments[idx];
         if new_offset < seg.new_end {
-            if seg.verbatim {
+            if seg.kind != SegmentKind::Anchor {
                 seg.old_start + (new_offset - seg.new_start)
             } else {
                 seg.old_start
             }
-        } else if seg.verbatim {
+        } else if seg.kind != SegmentKind::Anchor {
             (seg.old_start + (seg.new_end - seg.new_start)).min(self.old_len)
         } else {
             seg.old_start.min(self.old_len)
@@ -221,7 +245,7 @@ impl EditOffsetPass {
             Err(i) => i - 1,
         };
         let seg = self.segments[idx];
-        if seg.verbatim && new_offset < seg.new_end {
+        if seg.kind == SegmentKind::Unchanged && new_offset < seg.new_end {
             Some(seg.old_start + (new_offset - seg.new_start))
         } else {
             None

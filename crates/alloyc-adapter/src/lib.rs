@@ -46,6 +46,11 @@ pub struct AdapterContext<'a> {
     pub target: &'a TargetProfile,
 }
 
+/// Reports a copied fragment in a zero-width insertion. Both the insertion
+/// point and the original span are input byte offsets. The second argument
+/// is the byte offset within the inserted text.
+pub type RecordInsertion<'a> = dyn FnMut(usize, usize, alloyc_mir::ByteSpan) + 'a;
+
 /// Pluggable post-bundle framework adapter contract (mirrors `@alloykit/core`'s `AlloyKitAdapter`).
 pub trait BundleAdapter: Send + Sync {
     /// Human-readable adapter identifier (e.g. `"hono"`, `"schema"`, `"trpc"`).
@@ -67,4 +72,14 @@ pub trait BundleAdapter: Send + Sync {
     /// Analyze the parsed Oxc `Program` and return exact byte-offset `TextEdit`s
     /// replacing framework constructs with lowered AIR codegen.
     fn transform(&self, ctx: &AdapterContext<'_>) -> AdapterResult;
+
+    /// Adapters that move code into new declarations can preserve the
+    /// original locations without changing the edit or analysis API.
+    fn transform_with_origins(
+        &self,
+        ctx: &AdapterContext<'_>,
+        _record: Option<&mut RecordInsertion<'_>>,
+    ) -> AdapterResult {
+        self.transform(ctx)
+    }
 }

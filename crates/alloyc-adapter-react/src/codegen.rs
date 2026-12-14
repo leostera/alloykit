@@ -145,16 +145,24 @@ pub fn emit_monomorphic_element(
     version: ReactVersion,
     refs: &ReactRuntimeRefs,
 ) -> String {
+    let prefix = element_prefix(tag, key, refs);
+    format!("{prefix}{props_js}{}", element_suffix(version))
+}
+
+pub(crate) fn element_prefix(tag: &str, key: &FastPathKeyIr, refs: &ReactRuntimeRefs) -> String {
     let key_js = emit_fast_path_key(key);
-    let owner = match version {
-        ReactVersion::React18 => ",_owner:null",
-        ReactVersion::React19 | ReactVersion::Unknown => "",
-    };
     format!(
-        "{{$$typeof:{},type:{},key:{key_js},ref:null,props:{props_js}{owner}}}",
+        "{{$$typeof:{},type:{},key:{key_js},ref:null,props:",
         refs.el_sym,
         js_string_literal(tag),
     )
+}
+
+pub(crate) fn element_suffix(version: ReactVersion) -> &'static str {
+    match version {
+        ReactVersion::React18 => ",_owner:null}",
+        ReactVersion::React19 | ReactVersion::Unknown => "}",
+    }
 }
 
 fn emit_fast_path_key(key: &FastPathKeyIr) -> String {

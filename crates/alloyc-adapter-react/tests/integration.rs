@@ -1017,3 +1017,54 @@ export function MMe(){return(0,t)("svg",{width:24,height:24,children:(0,t)("path
 }
 
 
+
+#[test]
+fn hoisted_nested_jsx_keeps_distinct_prop_origins() {
+    let source = r#"import {jsx, jsxs} from 'react/jsx-runtime';
+export function View() {
+  return jsxs("header", {children: [
+    jsx("h1", {title:"same", children:"left"}),
+    jsx("h2", {title:"same", children:"right"})
+  ]});
+}"#;
+    let mut builder = SourceMapBuilder::default();
+    let sid = builder.add_source_and_content("src/view.tsx", source);
+    for (line, text) in source.lines().enumerate() {
+        for col in 0..text.len() as u32 {
+            builder.add_token(line as u32, col, line as u32, col, Some(sid), None);
+        }
+    }
+    let input_map = builder.into_sourcemap().to_json_string();
+    for minify in [false, true] {
+        let out = compile_bundle(
+            source,
+            &[&ReactAdapter],
+            &CompileOptions {
+                file_path: "bundle.mjs",
+                source_map_json: Some(&input_map),
+                target: GENERIC_ES_ANY,
+                enable_adapters: true,
+                enable_const_fold: true,
+                minify,
+                compute_gzip_stats: false,
+            },
+        )
+        .unwrap();
+        assert!(out.diagnostics.iter().any(|d| d.code == "react.vnode.hoisted"));
+        let json = out.source_map.unwrap();
+        let map = oxc_sourcemap::OwnedSourceMap::from_json_string(&json).unwrap();
+        let table = map.generate_lookup_table();
+        let labels: Vec<_> = out.code.match_indices("same").collect();
+        assert_eq!(labels.len(), 2, "{}", out.code);
+        for (i, (pos, _)) in labels.iter().enumerate() {
+            let prefix = &out.code[..pos - 1];
+            let line = prefix.matches('\n').count() as u32;
+            let col = prefix.rsplit('\n').next().unwrap().len() as u32;
+            let tok = map.lookup_token(&table, line, col).unwrap();
+            let original = source.lines().nth(i + 3).unwrap();
+            assert_eq!(tok.get_source_id(), Some(sid));
+            assert_eq!(tok.get_src_line(), (i + 3) as u32);
+            assert_eq!(tok.get_src_col(), original.find("\"same\"").unwrap() as u32);
+        }
+    }
+}

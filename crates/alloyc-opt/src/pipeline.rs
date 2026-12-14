@@ -1295,6 +1295,7 @@ pub fn compile_bundle_with_hints(
 
     if options.enable_adapters && !adapters.is_empty() {
         let mut idx = 0usize;
+        let mut origins = EditOrigins::new(options.source_map_json.is_some());
 
         // Initial parse: runs pre_normalize and all leading no-op adapters on a single AST!
         // If NO adapter emits edits and no Pass 3 hints are active, reuse this exact AST
@@ -1334,7 +1335,7 @@ pub fn compile_bundle_with_hints(
                 let mut first_edits = None;
                 for (i, adapter) in adapters.iter().enumerate() {
                     let t_ad_i = Instant::now();
-                    let res = adapter.transform(&ctx0);
+                    let res = origins.transform(*adapter, &ctx0);
                     ad_state.adapters_ms += round_ms(t_ad_i.elapsed());
                     idx = i + 1;
                     if let Some(edits) =
@@ -1371,7 +1372,7 @@ pub fn compile_bundle_with_hints(
 
         if let Some(mut edits) = initial_edits {
             normalize_token_boundary_edits(&cur_code, &mut edits);
-            chain.record_pass(&cur_code, &edits);
+            chain.record_with_origins(&cur_code, &edits, &mut origins);
             cur_code = apply_text_edits(&cur_code, &edits);
             prov_valid = false;
         }
@@ -1398,7 +1399,7 @@ pub fn compile_bundle_with_hints(
                 while idx < adapters.len() {
                     let adapter = adapters[idx];
                     let t_ad = Instant::now();
-                    let res = adapter.transform(&ctx_a);
+                    let res = origins.transform(adapter, &ctx_a);
                     ad_state.adapters_ms += round_ms(t_ad.elapsed());
                     idx += 1;
                     if let Some(edits) =
@@ -1498,7 +1499,7 @@ pub fn compile_bundle_with_hints(
             };
             if let Some(mut edits) = pending {
                 normalize_token_boundary_edits(&cur_code, &mut edits);
-                chain.record_pass(&cur_code, &edits);
+                chain.record_with_origins(&cur_code, &edits, &mut origins);
                 cur_code = apply_text_edits(&cur_code, &edits);
                 prov_valid = false;
             }

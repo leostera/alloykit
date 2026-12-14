@@ -12,7 +12,7 @@ pub mod analyze;
 pub mod codegen;
 pub mod ir;
 
-use crate::analyze::{analyze_react_module, detect_react_module, CjsModuleKind, ReactBindingKind};
+use crate::analyze::{analyze_with_origins, detect_react_module, CjsModuleKind, ReactBindingKind, VNodeOrigins};
 use crate::codegen::{
     emit_fast_path_prefix, emit_fast_path_suffix, emit_react_runtime, emit_ssr_helper_fn,
     emit_ssr_root,
@@ -128,6 +128,14 @@ impl BundleAdapter for ReactAdapter {
     }
 
     fn transform(&self, ctx: &AdapterContext<'_>) -> AdapterResult {
+        self.transform_with_origins(ctx, None)
+    }
+
+    fn transform_with_origins(
+        &self,
+        ctx: &AdapterContext<'_>,
+        mut record: Option<&mut alloyc_adapter::RecordInsertion<'_>>,
+    ) -> AdapterResult {
         let has_prov = ctx.provenance.is_some_and(|p| {
             p.has_any_package(|pkg| {
                 pkg == "react"
@@ -142,7 +150,8 @@ impl BundleAdapter for ReactAdapter {
 
         let prefix = pick_safe_prefix(ctx.source, "__ak_rx");
         let refs = ReactRuntimeRefs::with_prefix(&prefix);
-        let analysis = analyze_react_module(ctx, &refs);
+        let mut copies = record.as_ref().map(|_| VNodeOrigins::default());
+        let analysis = analyze_with_origins(ctx, &refs, copies.as_mut());
 
         if !analysis.info.has_any_react() {
             return AdapterResult::default();
@@ -150,14 +159,15 @@ impl BundleAdapter for ReactAdapter {
 
         let mut edits: Vec<TextEdit> = Vec::new();
         let mut used_runtime: BTreeSet<ReactRuntimeFeature> = BTreeSet::new();
-        let mut prelude_decls: Vec<String> = Vec::new();
-        let mut post_init_decls: Vec<String> = Vec::new();
+        let mut prelude = Declarations::default();
+        let mut post_init = Declarations::default();
         let mut compiled_sites = 0usize;
 
         for helper in &analysis.ssr_helpers {
             let emitted = emit_ssr_helper_fn(helper, &refs);
             used_runtime.extend(emitted.used_runtime);
-            prelude_decls.push(emitted.code);
+            prelude.code.push_str(&emitted.code);
+            prelude.code.push('\n');
         }
 
         for site in &analysis.ssr_sites {
@@ -182,15 +192,9 @@ impl BundleAdapter for ReactAdapter {
                 vnode.span.end,
                 vnode.var_name.clone(),
             ));
-            let decl = format!(
-                "const {} = /* @__PURE__ */ {};",
-                vnode.var_name, vnode.init_js
-            );
-            if vnode.needs_post_react_init {
-                post_init_decls.push(decl);
-            } else {
-                prelude_decls.push(decl);
-            }
+            let decls = if vnode.needs_post_react_init { &mut post_init } else { &mut prelude };
+            let fragments = copies.as_mut().and_then(|c| c.remove(&vnode.span));
+            decls.declare(&vnode.var_name, &vnode.init_js, fragments.into_iter().flatten());
             compiled_sites += 1;
         }
 
@@ -201,10 +205,8 @@ impl BundleAdapter for ReactAdapter {
                 prop.var_name.clone(),
             ));
             if prop.emit_decl {
-                prelude_decls.push(format!(
-                    "const {} = /* @__PURE__ */ {};",
-                    prop.var_name, prop.init_js
-                ));
+                let fragment = record.is_some().then_some((0, prop.span));
+                prelude.declare(&prop.var_name, &prop.init_js, fragment);
             }
             compiled_sites += 1;
         }
@@ -238,33 +240,11 @@ impl BundleAdapter for ReactAdapter {
             &used_runtime,
         );
 
-        let mut top_block: Vec<String> = Vec::new();
-        if !runtime_js.is_empty() {
-            top_block.push(runtime_js);
-        }
-        top_block.extend(prelude_decls);
-
         alloyc_mir::normalize_token_boundary_edits(ctx.source, &mut edits);
-
-        if !top_block.is_empty() {
-            let offset = analysis.info.after_imports_offset;
-            let joined = top_block.join("\n");
-            let formatted = if offset > 0 {
-                format!("\n{joined}\n")
-            } else {
-                format!("{joined}\n")
-            };
-            edits.push(TextEdit::insert(offset, formatted));
-        }
-
-        if !post_init_decls.is_empty() {
-            let offset = analysis
-                .info
-                .react_init_end_offset
-                .max(analysis.info.after_imports_offset);
-            let formatted = format!("\n{}\n", post_init_decls.join("\n"));
-            edits.push(TextEdit::insert(offset, formatted));
-        }
+        let start = analysis.info.after_imports_offset;
+        prelude.insert(start, runtime_js, &mut record, &mut edits);
+        let after_init = analysis.info.react_init_end_offset.max(start);
+        post_init.insert(after_init, String::new(), &mut record, &mut edits);
 
         let mut erased_packages = FxHashSet::default();
         let mut erasure_init_markers = Vec::new();
@@ -295,4 +275,51 @@ fn source_might_contain_react(source: &str) -> bool {
         || source.contains("$$typeof")
         || source.contains("renderToString")
         || source.contains("renderToStaticMarkup")
+}
+
+#[derive(Default)]
+struct Declarations {
+    code: String,
+    fragments: Vec<(usize, alloyc_mir::ByteSpan)>,
+}
+
+impl Declarations {
+    fn declare(
+        &mut self,
+        name: &str,
+        init: &str,
+        fragments: impl IntoIterator<Item = (usize, alloyc_mir::ByteSpan)>,
+    ) {
+        use std::fmt::Write;
+        write!(self.code, "const {name} = /* @__PURE__ */ ").unwrap();
+        let at = self.code.len();
+        self.fragments.extend(fragments.into_iter().map(|(i, span)| (at + i, span)));
+        self.code.push_str(init);
+        self.code.push_str(";\n");
+    }
+
+    fn insert(
+        self,
+        pos: usize,
+        mut runtime: String,
+        record: &mut Option<&mut alloyc_adapter::RecordInsertion<'_>>,
+        edits: &mut Vec<TextEdit>,
+    ) {
+        if self.code.is_empty() && runtime.is_empty() {
+            return;
+        }
+        if !runtime.is_empty() {
+            runtime.push('\n');
+        }
+        if pos != 0 {
+            runtime.insert(0, '\n');
+        }
+        if let Some(record) = record {
+            for (index, span) in self.fragments {
+                record(pos, runtime.len() + index, span);
+            }
+        }
+        runtime.push_str(&self.code);
+        edits.push(TextEdit::insert(pos, runtime));
+    }
 }

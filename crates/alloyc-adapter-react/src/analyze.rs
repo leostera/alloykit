@@ -1,6 +1,6 @@
 //! Oxc AST + SourceMap V3 provenance analysis for React 18/19 and `react-dom/server`.
 
-use crate::codegen::{can_produce_text, emit_monomorphic_element};
+use crate::codegen::{can_produce_text, element_prefix, element_suffix};
 use crate::ir::{
     format_js_number, format_static_style_number, hyphenate_style_name, is_raw_text_element,
     is_unitless_css_prop, is_valid_html_attr_name, is_void_element, map_react_prop_to_html,
@@ -106,6 +106,16 @@ pub struct ReactAnalysis {
 
 /// Main analysis entry point for `ReactAdapter`.
 pub fn analyze_react_module(ctx: &AdapterContext<'_>, refs: &ReactRuntimeRefs) -> ReactAnalysis {
+    analyze_with_origins(ctx, refs, None)
+}
+
+pub(crate) type VNodeOrigins = FxHashMap<ByteSpan, Vec<(usize, ByteSpan)>>;
+
+pub(crate) fn analyze_with_origins(
+    ctx: &AdapterContext<'_>,
+    refs: &ReactRuntimeRefs,
+    origins: Option<&mut VNodeOrigins>,
+) -> ReactAnalysis {
     let info = detect_react_module(ctx);
     if !info.has_any_react() {
         return ReactAnalysis {
@@ -151,6 +161,7 @@ pub fn analyze_react_module(ctx: &AdapterContext<'_>, refs: &ReactRuntimeRefs) -
     let mut fast_path_sites = Vec::new();
 
     let mut jsx_walk = JsxOptVisitor {
+        origins,
         ctx,
         info: &info,
         refs,
@@ -4356,7 +4367,16 @@ fn extract_single_return_expr_from_arrow<'b, 'a>(
     None
 }
 
+/// Build the initializer and its copied spans together. Repeated prop
+/// values and nested elements retain their own original source locations.
+#[derive(Default)]
+struct StaticInit {
+    js: String,
+    copies: Vec<(usize, ByteSpan)>,
+}
+
 struct JsxOptVisitor<'a, 'b> {
+    origins: Option<&'b mut VNodeOrigins>,
     ctx: &'b AdapterContext<'a>,
     info: &'b ReactModuleInfo,
     refs: &'b ReactRuntimeRefs,
@@ -4786,32 +4806,42 @@ impl<'a> JsxOptVisitor<'a, '_> {
     /// Build the module-scope initializer for a hoisted static JSX VNode.
     /// If fast-path eligible, lowers the static tree directly into monomorphic element objects!
     fn build_hoisted_vnode_init(
-        &self,
+        &mut self,
         call: &CallExpression<'a>,
         kind: ReactBindingKind,
     ) -> (String, bool, bool) {
-        if let Some(lowered) = self.try_render_static_fast_path_vnode(call, kind) {
-            return (lowered, true, false);
+        let mut init = StaticInit::default();
+        let lowered = self.render_element(call, kind, &mut init).is_some();
+        if !lowered {
+            self.copy_static(&mut init, call.span);
         }
-        let sp = call.span;
-        let raw = self.ctx.source[sp.start as usize..sp.end as usize].to_string();
-        let needs_post = self.info.react_init_end_offset > self.info.after_imports_offset;
-        (raw, false, needs_post)
+        if let Some(origins) = &mut self.origins {
+            origins.insert(span_to_byte(call.span), init.copies);
+        }
+        let needs_post = !lowered && self.info.react_init_end_offset > self.info.after_imports_offset;
+        (init.js, lowered, needs_post)
     }
 
-    fn try_render_static_fast_path_vnode(
+    fn copy_static(&self, init: &mut StaticInit, span: Span) {
+        if self.origins.is_some() {
+            init.copies.push((init.js.len(), span_to_byte(span)));
+        }
+        init.js.push_str(span.source_text(self.ctx.source));
+    }
+
+    fn render_element(
         &self,
         call: &CallExpression<'a>,
         kind: ReactBindingKind,
-    ) -> Option<String> {
+        init: &mut StaticInit,
+    ) -> Option<()> {
         if !matches!(kind, ReactBindingKind::Jsx | ReactBindingKind::Jsxs) {
             return None;
         }
         if self.info.version == ReactVersion::Unknown && self.info.jsx_probe_callee.is_none() {
             return None;
         }
-        let tag_expr = call.arguments.first()?.as_expression()?;
-        let tag = get_static_string(tag_expr)?;
+        let tag = get_static_string(call.arguments.first()?.as_expression()?)?;
         let props_expr = call.arguments.get(1)?.as_expression()?;
         let Expression::ObjectExpression(obj) = unwrap_parens(props_expr) else {
             return None;
@@ -4819,57 +4849,71 @@ impl<'a> JsxOptVisitor<'a, '_> {
         if object_has_prop_named(obj, "key") || object_has_prop_named(obj, "ref") {
             return None;
         }
-        let key_ir = match call.arguments.get(2) {
+        let key = match call.arguments.get(2) {
             None => FastPathKeyIr::Null,
             Some(arg) => eval_static_fast_path_key(arg.as_expression()?)?,
         };
-        let props_js = self.render_static_props_object(obj)?;
-        Some(emit_monomorphic_element(
-            &tag,
-            &key_ir,
-            &props_js,
-            self.info.version,
-            self.refs,
-        ))
+
+        // If a child cannot be lowered, roll back the partial element
+        // before appending the original call, including all of its props.
+        let mark = (init.js.len(), init.copies.len());
+        init.js.push_str(&element_prefix(&tag, &key, self.refs));
+        if self.render_static_props_object(obj, init).is_none() {
+            init.js.truncate(mark.0);
+            init.copies.truncate(mark.1);
+            return None;
+        }
+        init.js.push_str(element_suffix(self.info.version));
+        Some(())
     }
 
-    fn render_static_props_object(&self, obj: &ObjectExpression<'a>) -> Option<String> {
-        let mut pairs = Vec::with_capacity(obj.properties.len());
-        for prop in &obj.properties {
+    fn render_static_props_object(
+        &self,
+        obj: &ObjectExpression<'a>,
+        init: &mut StaticInit,
+    ) -> Option<()> {
+        init.js.push('{');
+        for (i, prop) in obj.properties.iter().enumerate() {
             let ObjectPropertyKind::ObjectProperty(p) = prop else {
                 return None;
             };
-            let key_src = &self.ctx.source[p.key.span().start as usize..p.key.span().end as usize];
-            let val_js = self.render_static_value(&p.value)?;
-            pairs.push(format!("{key_src}:{val_js}"));
+            if i != 0 {
+                init.js.push(',');
+            }
+            self.copy_static(init, p.key.span());
+            init.js.push(':');
+            self.render_static_value(&p.value, init)?;
         }
-        Some(format!("{{{}}}", pairs.join(",")))
+        init.js.push('}');
+        Some(())
     }
 
-    fn render_static_value(&self, expr: &Expression<'a>) -> Option<String> {
+    fn render_static_value(&self, expr: &Expression<'a>, init: &mut StaticInit) -> Option<()> {
         let u = unwrap_parens(expr);
         if is_pure_constant_literal(u) {
-            let sp = u.span();
-            return Some(self.ctx.source[sp.start as usize..sp.end as usize].to_string());
+            self.copy_static(init, u.span());
+            return Some(());
         }
         match u {
             Expression::CallExpression(c) => {
                 let k = classify_react_call(&c.callee, self.info, &self.scope)?;
-                if let Some(lowered) = self.try_render_static_fast_path_vnode(c, k) {
-                    return Some(lowered);
+                if self.render_element(c, k, init).is_none() {
+                    self.copy_static(init, c.span);
                 }
-                let sp = c.span;
-                Some(self.ctx.source[sp.start as usize..sp.end as usize].to_string())
             }
             Expression::ArrayExpression(arr) => {
-                let mut items = Vec::with_capacity(arr.elements.len());
-                for el in &arr.elements {
-                    items.push(self.render_static_value(el.as_expression()?)?);
+                init.js.push('[');
+                for (i, el) in arr.elements.iter().enumerate() {
+                    if i != 0 {
+                        init.js.push(',');
+                    }
+                    self.render_static_value(el.as_expression()?, init)?;
                 }
-                Some(format!("[{}]", items.join(",")))
+                init.js.push(']');
             }
-            _ => None,
+            _ => return None,
         }
+        Some(())
     }
 
     fn check_fast_path_site(&self, call: &CallExpression<'a>) -> Result<FastPathJsxSite, ReactError> {

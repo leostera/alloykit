@@ -1785,7 +1785,8 @@ function reply(body, status) {
             let old = source.find(text).unwrap();
             let new = output.find(text).unwrap();
             for i in 0..text.len() {
-                assert_eq!(chain.map_verbatim_to_original(new + i), Some(old + i));
+                assert_eq!(chain.map_to_original(new + i), old + i);
+                assert_eq!(chain.map_verbatim_to_original(new + i), None);
             }
         }
         let wrapper = output.find("new Headers(").unwrap();
