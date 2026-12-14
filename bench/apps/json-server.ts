@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { copyFileSync, cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { createInterface } from "node:readline";
 import { build, type BuildOptions, version } from "esbuild";
 import { sha256 } from "./bundle";
@@ -117,12 +118,34 @@ export const jsonServerCases: HttpCase[] = [
   }),
 ];
 
+export function seedDatabase(dir: string) {
+  writeFileSync(join(dir, "db.json"), database, { flag: "wx" });
+}
+
+// A correct HTTP response can still hide a lost write or an unintended mutation.
+// Keep this check outside the timed workload, once per preflight request.
+export function databaseVerifier(dir: string) {
+  // The upstream normalized adapter adds this field on its first write.
+  const $schema = "./node_modules/json-server/schema.json";
+  let expected: unknown = { authors, posts };
+  return (c: HttpCase, id: string | undefined) => {
+    if (c.generatedId || c.method === "PATCH") {
+      if (!id) throw new Error("Expected the new record ID");
+      expected = { $schema, authors, posts: [...posts, { ...(c.generatedId ? created : updated), id }] };
+    } else if (c.method === "DELETE") {
+      expected = { $schema, authors, posts };
+    }
+    const actual = JSON.parse(readFileSync(join(dir, "db.json"), "utf8"));
+    if (!isDeepStrictEqual(actual, expected)) throw new Error(`Unexpected database after ${c.method} ${c.path}`);
+  };
+}
+
 export async function startJsonServer(binary: string, dir: string, entry: string) {
   if (!/^[a-zA-Z0-9_-]+\.mjs$/.test(entry)) throw new Error("Expected a JSON Server .mjs basename");
   // Preserve the package layout used by ../views and ../package.json.
   mkdirSync(join(dir, "lib"));
   copyFileSync(join(dir, entry), join(dir, "lib", entry));
-  writeFileSync(join(dir, "db.json"), database, { flag: "wx" });
+  seedDatabase(dir);
   writeFileSync(join(dir, "loopback.mjs"), loopback, { flag: "wx" });
   const startedAt = performance.now();
   const child = spawn(binary, ["--import", "./loopback.mjs", "./lib/" + entry, ...args], {
@@ -157,6 +180,7 @@ export async function startJsonServer(binary: string, dir: string, entry: string
     if (!child.pid) throw new Error("Missing JSON Server PID");
     return {
       url: `http://127.0.0.1:${port}`, startedAt, readyMs: performance.now() - startedAt, pid: child.pid, close,
+      verifyState: databaseVerifier(dir),
     };
   } catch (error) {
     await close();

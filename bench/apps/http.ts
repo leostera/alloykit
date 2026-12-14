@@ -31,7 +31,9 @@ export function sourcePin(repo: string) {
   return entry;
 }
 
-export type HttpServer = Awaited<ReturnType<typeof startWorker>>;
+export type HttpServer = Awaited<ReturnType<typeof startWorker>> & {
+  verifyState?: (request: HttpCase, id: string | undefined) => void;
+};
 export interface ResponseData {
   status: number;
   headers: Record<string, string>;
@@ -96,7 +98,9 @@ function check(c: HttpCase, raw: ResponseData, id?: string): ResponseData {
   return { status: raw.status, body, headers };
 }
 
-export async function preflight(origin: string, cases: HttpCase[], raw: ResponseData[], expected?: ResponseData[]) {
+export async function preflight(
+  origin: string, cases: HttpCase[], raw: ResponseData[], expected?: ResponseData[], verifyState?: HttpServer["verifyState"],
+) {
   let id: string | undefined;
   const rows: ResponseData[] = [];
   if (expected && expected.length !== cases.length) throw new Error("Incomplete reference");
@@ -110,6 +114,7 @@ export async function preflight(origin: string, cases: HttpCase[], raw: Response
     }
     const row = check(c, data, id);
     if (expected && !isDeepStrictEqual(row, expected[index])) throw new Error(`Parity failed for ${c.method} ${c.path}`);
+    verifyState?.(c, id);
     rows.push(row);
   }
   return rows;

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync, unlinkSync, rmdirSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { summarizeHttp } from "../bench/apps/statistics";
 import { measureHttp, preflight, timedReads, type HttpCase, type HttpServer, type ResponseData } from "../bench/apps/http";
 
 async function loopback(
@@ -223,4 +224,23 @@ test("a missing compiler blocks both HTTP rows before any upstream installation"
     expect(row.error).toContain("absent-alloyc");
     expect(row).not.toHaveProperty("summary");
   }
+});
+
+test("mixed-route pooled percentiles cannot determine paired HTTP performance", () => {
+  const sample = (latencyUs: number[]) => ({
+    latencyUs, spawnToBodyMs: 1, elapsedMs: 1, bytes: 42, coldRssKiB: null, rssKiB: null,
+  });
+  const blocks = [{
+    original: sample([12, 1, 16, 15, 3, 2]), compiled: sample([15, 5, 13, 9, 2, 2]),
+    order: ["original", "compiled"] as const,
+  }];
+  const settings = { blocks: 1, cycles: 3 };
+  const result = summarizeHttp(blocks, [0, 3], settings);
+  expect(result.distributionUs.original.p50).toBe(7.5);
+  expect(result.distributionUs.compiled.p50).toBe(7);
+  expect(result).not.toHaveProperty("latencyUs");
+  expect(result.cycleUs).toMatchObject({ original: 13, compiled: 20, ratio: 13 / 20 });
+  expect(result.routes.map(r => [r.caseIndex, r.latencyUs.ratio])).toEqual([[0, 12 / 13], [3, 2 / 5]]);
+  expect(() => summarizeHttp(blocks, [0, 3], { ...settings, cycles: 4 })).toThrow("Missing samples");
+  expect(() => summarizeHttp(blocks, [0, 0], settings)).toThrow("Invalid HTTP workload");
 });

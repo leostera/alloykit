@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { jsonServerCases, prepareJsonServer, startJsonServer } from "../bench/apps/json-server";
+import { preflight } from "../bench/apps/http";
+import { databaseVerifier, seedDatabase, jsonServerCases, prepareJsonServer, startJsonServer } from "../bench/apps/json-server";
 
 test("timed JSON Server queries are independent reads with distinct results", () => {
   const timed = jsonServerCases.filter(c => c.timed);
@@ -79,6 +80,7 @@ test.skipIf(process.env.ALLOYKIT_JSON_SERVER_INTEGRATION !== "1")(
             id = JSON.parse(body).id;
             expect(id).toMatch(/^[A-Za-z0-9_-]{11}$/);
           }
+          server.verifyState(c, id);
           const expected = c.body!.replaceAll(":createdId", id);
           expect(body).toBe(expected);
           for (const [key, value] of Object.entries(c.headers ?? {})) {
@@ -95,3 +97,31 @@ test.skipIf(process.env.ALLOYKIT_JSON_SERVER_INTEGRATION !== "1")(
     }
   }, 240_000,
 );
+
+test("a matching HTTP response cannot hide a dropped write or an unrelated database change", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "alloykit-json-check-"));
+  const create = jsonServerCases.find(c => c.generatedId)!;
+  const reject = jsonServerCases.find(c => c.status === 400)!;
+  let reply = create;
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch: () => new Response(reply.body!.replaceAll(":createdId", "0123456789a"), {
+      status: reply.status, headers: reply.headers!,
+    }),
+  });
+  try {
+    seedDatabase(dir);
+    const check = () => preflight(server.url.origin, [reply], [], undefined, databaseVerifier(dir));
+    await expect(check()).rejects.toThrow("Unexpected database after POST");
+    reply = reject;
+    expect(await check()).toHaveLength(1);
+    const file = join(dir, "db.json");
+    const state = JSON.parse(readFileSync(file, "utf8"));
+    state.posts.push({ id: "unexpected", category: 1 });
+    writeFileSync(file, JSON.stringify(state));
+    await expect(check()).rejects.toThrow("Unexpected database after POST");
+  } finally {
+    await server.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

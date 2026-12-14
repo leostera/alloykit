@@ -9,7 +9,7 @@ import { sha256, TARGET } from "./apps/bundle";
 import { measureHttp, preflight, timedReads, type HttpServer, type ResponseData } from "./apps/http";
 import { jsonServerCases, prepareJsonServer, startJsonServer } from "./apps/json-server";
 import { prepareShortener, shortenerCases, startShortener } from "./apps/shortener";
-import { orderFor, summarize, type Block, type Sample, type Variant } from "./apps/statistics";
+import { orderFor, summarizeHttp, type Block, type Sample, type Variant } from "./apps/statistics";
 
 const apps = [
   { id: "json-server", runtime: "node", cases: jsonServerCases, prepare: prepareJsonServer, start: startJsonServer },
@@ -84,7 +84,7 @@ interface Row {
   timedIndices: number[];
   parity: Record<Variant, ResponseData[]>;
   blocks: Block[];
-  summary?: ReturnType<typeof summarize>;
+  summary?: ReturnType<typeof summarizeHttp>;
 }
 
 async function run(app: App, row: Row, settings: Settings, dir: string) {
@@ -114,7 +114,7 @@ async function run(app: App, row: Row, settings: Settings, dir: string) {
   }
 
   row.stage = "baseline";
-  const expected = await withServer(file, s => preflight(s.url, app.cases, row.parity.original));
+  const expected = await withServer(file, s => preflight(s.url, app.cases, row.parity.original, undefined, s.verifyState));
   row.stage = "compile";
   const candidate = settings.control ? null : compile(file, app.runtime, dir);
   const compiled = candidate?.file ?? file;
@@ -122,7 +122,7 @@ async function run(app: App, row: Row, settings: Settings, dir: string) {
   row.artifact.compiled = describe(compiled);
   if (!candidate && row.artifact.original.sha256 !== row.artifact.compiled.sha256) throw new Error("Unequal control");
   row.stage = "parity";
-  await withServer(compiled, s => preflight(s.url, app.cases, row.parity.compiled, expected));
+  await withServer(compiled, s => preflight(s.url, app.cases, row.parity.compiled, expected, s.verifyState));
 
   row.stage = "measurement";
   for (let i = 0; i < settings.blocks; i++) {
@@ -134,9 +134,7 @@ async function run(app: App, row: Row, settings: Settings, dir: string) {
     }
     row.blocks.push({ order, original: pair.original!, compiled: pair.compiled! });
   }
-  const summary = summarize(row.blocks, "http", {
-    blocks: settings.blocks, samples: settings.cycles * row.timedIndices.length,
-  });
+  const summary = summarizeHttp(row.blocks, row.timedIndices, settings);
   if (!settings.smoke) row.summary = summary;
   row.stage = "complete";
   row.status = "passed";
@@ -188,7 +186,7 @@ async function main() {
   report.status = rows.every(row => row.status === "passed") ? "passed" : "failed";
   save();
   for (const row of rows) {
-    console.log(row.id, row.status, row.stage, row.error ?? "", row.summary?.latencyUs ?? "");
+    console.log(row.id, row.status, row.stage, row.error ?? "", row.summary ? { cycleUs: row.summary.cycleUs } : "");
     if (row.status !== "passed") process.exitCode = 1;
   }
 }

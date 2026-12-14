@@ -82,3 +82,33 @@ export function completeGeomean(expected: readonly string[], rows: Score[]): num
         !Number.isFinite(x.ratio) || !(x.ratio! > 0))) return null;
   return Math.exp(rows.reduce((s, x) => s + Math.log(x.ratio!), 0) / rows.length);
 }
+
+// Comparing the median of interleaved fast and slow routes can reverse the
+// direction of every per-route comparison. Pair like requests and full cycles.
+export function summarizeHttp(
+  blocks: Block[], timedIndices: readonly number[], expected: { blocks: number; cycles: number },
+) {
+  const width = timedIndices.length;
+  if (!width || new Set(timedIndices).size !== width ||
+      !timedIndices.every(i => Number.isSafeInteger(i) && i >= 0) ||
+      !Number.isSafeInteger(expected.cycles) || expected.cycles < 1) {
+    throw new Error("Invalid HTTP workload");
+  }
+  const { firstBodyMs, rssKiB, distributionUs } = summarize(blocks, "http", {
+    blocks: expected.blocks, samples: expected.cycles * width,
+  });
+  function compare(metric: (values: number[]) => number) {
+    return paired(blocks.map(b => metric(b.original.latencyUs)), blocks.map(b => metric(b.compiled.latencyUs)));
+  }
+  const routes = timedIndices.map((caseIndex, offset) => ({
+    caseIndex, latencyUs: compare(values => median(values.filter((_, i) => i % width === offset))),
+  }));
+  const cycleUs = compare(values => {
+    const cycles: number[] = [];
+    for (let i = 0; i < values.length; i += width) {
+      cycles.push(values.slice(i, i + width).reduce((total, us) => total + us, 0));
+    }
+    return median(cycles);
+  });
+  return { cycleUs, routes, firstBodyMs, rssKiB, distributionUs };
+}
