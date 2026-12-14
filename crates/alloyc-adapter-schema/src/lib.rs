@@ -1682,13 +1682,13 @@ impl BundleAdapter for SchemaAdapter {
         let mut valibot_call_fns: FxHashMap<String, &'static str> = FxHashMap::default();
         let mut hono_validator_fns: FxHashSet<String> = FxHashSet::default();
         let mut hono_wrapper_fns: FxHashSet<String> = FxHashSet::default();
+        let mut openapi_pkg_fns: FxHashSet<String> = FxHashSet::default();
         let mut zod_compile_fns: FxHashSet<String> = FxHashSet::default();
         let mut alloykit_compile_fns: FxHashSet<String> = FxHashSet::default();
         let mut alloykit_compile_json_fns: FxHashSet<String> = FxHashSet::default();
         let mut alloykit_compile_stringify_fns: FxHashSet<String> = FxHashSet::default();
         let mut zod_namespaces: FxHashSet<String> = FxHashSet::default();
-        let has_openapi_spec_gen =
-            ctx.source.contains("generateSpecs(") || ctx.source.contains("openAPISpecs(");
+        let has_openapi_spec_gen = detect_openapi_spec_gen(ctx);
         // Precompute whole-source marker presence ONCE so non-matching bundles avoid 8+ substring scans per statement.
         let has_add_validated_data = ctx.source.contains(".addValidatedData(");
         let has_tilde_run = ctx.source.contains("~run");
@@ -1711,8 +1711,11 @@ impl BundleAdapter for SchemaAdapter {
                     "@hono/zod-validator" | "@hono/standard-validator" | "@hono/valibot-validator" => {
                         hono_wrapper_fns.insert(local.clone());
                     }
-                    "hono-openapi" if !has_openapi_spec_gen => {
-                        hono_wrapper_fns.insert(local.clone());
+                    "hono-openapi" => {
+                        openapi_pkg_fns.insert(local.clone());
+                        if !has_openapi_spec_gen {
+                            hono_wrapper_fns.insert(local.clone());
+                        }
                     }
                     "zod" => {
                         if origin.is_namespace || orig == Some("z") {
@@ -1785,6 +1788,9 @@ impl BundleAdapter for SchemaAdapter {
                 alloykit_compile_stringify_fns.extend(names.iter().cloned());
             }
             if let Some(p) = pkg {
+                if p == "hono-openapi" {
+                    openapi_pkg_fns.extend(names.iter().cloned());
+                }
                 if matches!(
                     p,
                     "@hono/zod-validator" | "@hono/standard-validator" | "@hono/valibot-validator"
@@ -1954,6 +1960,18 @@ impl BundleAdapter for SchemaAdapter {
                 {
                     for d in &vd.declarations {
                         let Some(init) = &d.init else { continue };
+                        let dsp = d.span();
+                        let d_pkg = ctx
+                            .provenance
+                            .filter(|p| p.has_sourcemap())
+                            .map(|p| p.pkg_at(dsp.start as usize));
+                        let d_src = &ctx.source[dsp.start as usize..dsp.end as usize];
+                        if has_openapi_spec_gen
+                            && (d_pkg == Some("hono-openapi")
+                                || is_openapi_validator_wrapper_src(d_src))
+                        {
+                            continue;
+                        }
                         let mut finder = ContainsAnyIdent {
                             targets: &hono_validator_fns,
                             found: false,
@@ -1966,6 +1984,18 @@ impl BundleAdapter for SchemaAdapter {
                         }
                     }
                 } else {
+                    let sp = stmt.span();
+                    let s_pkg = ctx
+                        .provenance
+                        .filter(|p| p.has_sourcemap())
+                        .map(|p| p.pkg_at(sp.start as usize));
+                    let s_src = &ctx.source[sp.start as usize..sp.end as usize];
+                    if has_openapi_spec_gen
+                        && (s_pkg == Some("hono-openapi")
+                            || is_openapi_validator_wrapper_src(s_src))
+                    {
+                        continue;
+                    }
                     let mut finder = ContainsAnyIdent {
                         targets: &hono_validator_fns,
                         found: false,
@@ -2033,6 +2063,38 @@ impl BundleAdapter for SchemaAdapter {
             }
         }
 
+        // Propagate top-level aliases of `hono-openapi` symbols and exclude them from
+        // `hono_wrapper_fns` whenever runtime OpenAPI spec generation is active.
+        if has_openapi_spec_gen && !openapi_pkg_fns.is_empty() {
+            for _ in 0..3 {
+                let prev = openapi_pkg_fns.len();
+                for stmt in &ctx.program.body {
+                    if let Statement::VariableDeclaration(vd) = stmt {
+                        for d in &vd.declarations {
+                            if let (BindingPattern::BindingIdentifier(lhs), Some(init)) =
+                                (&d.id, &d.init)
+                                && let Expression::Identifier(rhs) = unwrap_parens(init)
+                                && openapi_pkg_fns.contains(rhs.name.as_str())
+                            {
+                                openapi_pkg_fns.insert(lhs.name.as_str().to_string());
+                            }
+                        }
+                    }
+                }
+                if openapi_pkg_fns.len() == prev {
+                    break;
+                }
+            }
+            for name in &openapi_pkg_fns {
+                hono_wrapper_fns.remove(name);
+            }
+        }
+        let blocked_openapi_wrappers: FxHashSet<String> = if has_openapi_spec_gen {
+            openapi_pkg_fns
+        } else {
+            FxHashSet::default()
+        };
+
         for (stmt_idx, stmt) in ctx.program.body.iter().enumerate() {
             let vd = match stmt {
                 Statement::VariableDeclaration(decl) => Some(decl.as_ref()),
@@ -2093,6 +2155,7 @@ impl BundleAdapter for SchemaAdapter {
         let mut scanner = SchemaCallScanner {
             decl_inits: &decl_inits,
             hono_wrapper_fns: &hono_wrapper_fns,
+            blocked_openapi_wrappers: &blocked_openapi_wrappers,
             valibot_call_fns: &valibot_call_fns,
             zod_compile_fns: &zod_compile_fns,
             alloykit_compile_fns: &alloykit_compile_fns,
@@ -2814,6 +2877,7 @@ impl BundleAdapter for SchemaAdapter {
                 arktype_vars: &arktype_vars,
                 yup_vars: &yup_vars,
                 hono_wrapper_fns: &hono_wrapper_fns,
+                blocked_openapi_wrappers: &blocked_openapi_wrappers,
                 has_hono_validator: !hono_validator_fns.is_empty() && !has_openapi_spec_gen,
                 valibot_call_fns: &valibot_call_fns,
                 skip_spans: &skip_spans,
@@ -3202,11 +3266,14 @@ impl BundleAdapter for SchemaAdapter {
         }
 
         // Soundness invariant: NEVER partially strip a runtime library if any schema from that
-        // vendor fell back or escaped to uncompiled runtime code!
+        // vendor fell back or escaped to uncompiled runtime code (or when runtime OpenAPI spec
+        // generation is active, since `hono-openapi` introspects native schema metadata at runtime!).
         let mut erased_pkgs: FxHashSet<String> = FxHashSet::default();
-        for vendor in &compiled_vendors {
-            if !fallback_vendors.contains(vendor) {
-                erased_pkgs.insert(vendor.clone());
+        if !has_openapi_spec_gen {
+            for vendor in &compiled_vendors {
+                if !fallback_vendors.contains(vendor) {
+                    erased_pkgs.insert(vendor.clone());
+                }
             }
         }
 
@@ -3402,9 +3469,101 @@ fn push_scanner_stmt_decls<'a, F: Fn(&str) -> bool>(
     }
 }
 
+/// Detect whether runtime OpenAPI specification generation (`hono-openapi` `generateSpecs`,
+/// `openAPISpecs`, `openAPIRouteHandler`, or minified equivalent) is active in this bundle.
+/// When active, `hono-openapi`'s `validator(target, schema)` introspects schema metadata at
+/// runtime (e.g., `minLength`, `maxLength`, `pattern` via Zod `_zod` / `~standard.jsonSchema`),
+/// so schemas passed to `hono-openapi`'s `validator(...)` MUST remain native schema objects.
+fn detect_openapi_spec_gen(ctx: &AdapterContext<'_>) -> bool {
+    if ctx.source.contains("generateSpecs(")
+        || ctx.source.contains("openAPISpecs(")
+        || ctx.source.contains("openAPIRouteHandler(")
+    {
+        return true;
+    }
+    if let Some(prov) = ctx.provenance {
+        for origin in prov.cross_chunk_imports().symbols.values() {
+            if origin.package == "hono-openapi"
+                && matches!(
+                    origin.original_name.as_deref(),
+                    Some("generateSpecs" | "openAPISpecs" | "openAPIRouteHandler")
+                )
+            {
+                return true;
+            }
+        }
+    }
+    // Minified structural fingerprint: OpenAPI 3.0/3.1 document generation survives esbuild --minify!
+    let has_openapi_version = ctx.source.contains("\"3.1.0\"")
+        || ctx.source.contains("'3.1.0'")
+        || ctx.source.contains("\"3.0.3\"")
+        || ctx.source.contains("'3.0.3'")
+        || ctx.source.contains("\"3.0.0\"")
+        || ctx.source.contains("'3.0.0'");
+    if has_openapi_version
+        && ctx.source.contains("openapi")
+        && ctx.source.contains("paths")
+        && (ctx.source.contains("components")
+            || ctx.source.contains("requestBody")
+            || ctx.source.contains("operationId"))
+    {
+        return true;
+    }
+    // SourceMap provenance check: any `hono-openapi` statement/declarator inspecting `.routes`
+    // or assembling an `openapi` + `paths` document indicates active runtime spec generation.
+    if let Some(prov) = ctx.provenance.filter(|p| p.has_sourcemap()) {
+        for stmt in &ctx.program.body {
+            let sp = stmt.span();
+            if prov.pkg_at(sp.start as usize) == "hono-openapi" {
+                let s_text = &ctx.source[sp.start as usize..sp.end as usize];
+                if s_text.contains(".routes")
+                    || (s_text.contains("openapi") && s_text.contains("paths"))
+                {
+                    return true;
+                }
+            }
+            if let Statement::VariableDeclaration(vd) = stmt
+                && vd.declarations.len() > 1
+            {
+                for d in &vd.declarations {
+                    let dsp = d.span();
+                    if prov.pkg_at(dsp.start as usize) == "hono-openapi" {
+                        let d_text = &ctx.source[dsp.start as usize..dsp.end as usize];
+                        if d_text.contains(".routes")
+                            || (d_text.contains("openapi") && d_text.contains("paths"))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when a 1-hop Hono validator wrapper body attaches OpenAPI metadata
+/// (e.g. `hono-openapi`'s `validator(target, schema)` attaching `mw[uniqueSymbol] = ...`
+/// or calling `toJsonSchema` / `loadVendor` / `Object.assign(mw, ...)`).
+fn is_openapi_validator_wrapper_src(src: &str) -> bool {
+    src.contains("uniqueSymbol")
+        || src.contains("toJsonSchema")
+        || src.contains("jsonSchema")
+        || src.contains("loadVendor")
+        || src.contains("describeRoute")
+        || src.contains("openAPIRouteHandler")
+        || src.contains("generateSpecs")
+        || src.contains("openAPISpecs")
+        || src.contains("standard-openapi")
+        || src.contains("Object.assign(")
+        || src.contains("]=")
+        || src.contains("] =")
+}
+
 struct SchemaCallScanner<'a, 's> {
     decl_inits: &'s FxHashMap<String, (usize, usize, usize)>,
     hono_wrapper_fns: &'s FxHashSet<String>,
+    blocked_openapi_wrappers: &'s FxHashSet<String>,
     valibot_call_fns: &'s FxHashMap<String, &'static str>,
     zod_compile_fns: &'s FxHashSet<String>,
     alloykit_compile_fns: &'s FxHashSet<String>,
@@ -3739,10 +3898,11 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
         // 2. Direct call: zValidator("json", schema) / sValidator / vValidator / hono-openapi validator / compile / valibot parse/safeParse/is
         if let Expression::Identifier(fn_id) = callee {
             let fn_name = fn_id.name.as_str();
-            let is_hono_validator_call = self.hono_wrapper_fns.contains(fn_name)
-                || matches!(fn_name, "zValidator" | "sValidator" | "vValidator")
-                || (self.has_hono_validator
-                    && fn_name.trim_end_matches(|c: char| c.is_ascii_digit()) == "validator");
+            let is_hono_validator_call = !self.blocked_openapi_wrappers.contains(fn_name)
+                && (self.hono_wrapper_fns.contains(fn_name)
+                    || matches!(fn_name, "zValidator" | "sValidator" | "vValidator")
+                    || (self.has_hono_validator
+                        && fn_name.trim_end_matches(|c: char| c.is_ascii_digit()) == "validator"));
             if is_hono_validator_call {
                 if call.arguments.len() >= 2
                     && let (Some(a0), Some(a1)) = (
@@ -4257,6 +4417,7 @@ struct SchemaEscapeVisitor<'a> {
     arktype_vars: &'a FxHashSet<String>,
     yup_vars: &'a FxHashSet<String>,
     hono_wrapper_fns: &'a FxHashSet<String>,
+    blocked_openapi_wrappers: &'a FxHashSet<String>,
     has_hono_validator: bool,
     valibot_call_fns: &'a FxHashMap<String, &'static str>,
     skip_spans: &'a [(usize, usize)],
@@ -4388,10 +4549,11 @@ impl<'a> Visit<'a> for SchemaEscapeVisitor<'a> {
                 }
                 return;
             }
-            if (self.hono_wrapper_fns.contains(fn_name)
-                || matches!(fn_name, "zValidator" | "sValidator" | "vValidator")
-                || (self.has_hono_validator
-                    && fn_name.trim_end_matches(|c: char| c.is_ascii_digit()) == "validator"))
+            if !self.blocked_openapi_wrappers.contains(fn_name)
+                && (self.hono_wrapper_fns.contains(fn_name)
+                    || matches!(fn_name, "zValidator" | "sValidator" | "vValidator")
+                    || (self.has_hono_validator
+                        && fn_name.trim_end_matches(|c: char| c.is_ascii_digit()) == "validator"))
                 && call.arguments.len() >= 2
             {
                 for (ai, arg) in call.arguments.iter().enumerate() {
@@ -6955,5 +7117,101 @@ export function runDyn(x) { return DynCoerceSchema.safeParse(x); }
         assert_eq!(v["defPage"], 1);
         assert_eq!(v["badSuccess"], false);
         assert_eq!(v["badNanSuccess"], false);
+    }
+
+    #[test]
+    fn hono_openapi_route_handler_and_minified_spec_gen_preserve_param_schema_introspection() {
+        // P2 regression: when `openAPIRouteHandler(app)` (unminified) OR a minified OpenAPI 3.1.0
+        // spec generator is active, `hono-openapi`'s `validator("param", ParamSchema)` MUST NOT
+        // replace `ParamSchema` with an AOT validator lacking Zod/JSON-Schema constraints
+        // (`minLength`, `maxLength`, `pattern`), while non-OpenAPI schemas in the same bundle
+        // STILL compile AOT!
+        let src_unminified = r#"
+function $constructor(name, init) { return function(def) { this._zod = { def }; }; }
+const ZodString = /* @__PURE__ */ $constructor("ZodString", () => {});
+const ZodObject = /* @__PURE__ */ $constructor("ZodObject", () => {});
+function string() {
+  const s = new ZodString({ type: "string", checks: [] });
+  s.min = (n) => { s._min = n; return s; };
+  s.max = (n) => { s._max = n; return s; };
+  s.regex = (re) => { s._pattern = re.source; return s; };
+  return s;
+}
+function object(shape) { return new ZodObject({ type: "object", shape }); }
+function honoValidator(target, fn) {
+  return async (c, next) => {
+    const res = await fn({}, c);
+    if (res instanceof Response) return res;
+    c.req.addValidatedData(target, res);
+    await next();
+  };
+}
+function sValidator(target, schema, hook) {
+  return honoValidator(target, async (value) => schema["~standard"].validate(value));
+}
+const uniqueSymbol = Symbol("hono-openapi");
+function validator(target, schema, hook) {
+  const mw = sValidator(target, schema, hook);
+  mw[uniqueSymbol] = { target, schema };
+  return mw;
+}
+function openAPIRouteHandler(app) {
+  return (c) => c.json({ openapi: "3.1.0", paths: app.routes });
+}
+const ParamSchema = object({ id: string().min(1).max(64).regex(/^[a-z0-9-]+$/) });
+const InternalSchema = object({ token: string().min(1) });
+export const mwParam = validator("param", ParamSchema);
+export const mwInline = validator("param", object({ slug: string().min(2).max(32) }));
+export const specHandler = openAPIRouteHandler({ routes: [] });
+export function checkInternal(x) { return InternalSchema.safeParse(x); }
+"#;
+        let res = run_adapter(src_unminified);
+        let transformed = alloyc_mir::apply_text_edits(src_unminified, &res.edits);
+        assert!(
+            transformed.contains("const ParamSchema = object({ id: string().min(1).max(64).regex(/^[a-z0-9-]+$/) });"),
+            "ParamSchema passed to hono-openapi validator() must remain native Zod object when openAPIRouteHandler() is active:\n{transformed}"
+        );
+        assert!(
+            transformed.contains("validator(\"param\", object({ slug: string().min(2).max(32) }))"),
+            "inline schema passed to hono-openapi validator() must remain native Zod object when openAPIRouteHandler() is active:\n{transformed}"
+        );
+        assert!(
+            !res.erased_packages.contains("zod"),
+            "zod must NOT be erased when OpenAPI-introspected ParamSchema is retained"
+        );
+        assert_eq!(
+            res.compiled_sites, 1,
+            "InternalSchema.safeParse() in the same bundle should still compile AOT (compiled_sites={})",
+            res.compiled_sites
+        );
+
+        // Minified bundle (1-2 char names, zero sourcemaps, 1-hop inlined `validator` attaching `mw[sym] = ...`):
+        let src_minified = r#"
+function $c(n,i){return function(d){this._zod={def:d}}}
+const Zs=$c("ZodString",()=>{}),Zo=$c("ZodObject",()=>{});
+function st(){const s=new Zs({type:"string",checks:[]});s.min=()=>s;s.max=()=>s;s.regex=()=>s;return s}
+function ob(sh){return new Zo({type:"object",shape:sh})}
+function hv(t,f){return async(c,n)=>{const r=await f({},c);if(r instanceof Response)return r;c.req.addValidatedData(t,r);await n()}}
+const sy=Symbol("o");
+function oaVal(t,sc){const m=hv(t,async v=>sc["~standard"].validate(v));m[sy]={target:t,schema:sc};return m}
+function gen(a){return{openapi:"3.1.0",paths:{},components:{},routes:a.routes}}
+const Ps=ob({id:st().min(1).max(64).regex(/^[a-z]+$/)});
+const In=ob({ok:st().min(1)});
+export const r1=oaVal("param",Ps),r2=gen({routes:[]}),fn=x=>In.safeParse(x);
+"#;
+        let res_min = run_adapter(src_minified);
+        let transformed_min = alloyc_mir::apply_text_edits(src_minified, &res_min.edits);
+        assert!(
+            transformed_min.contains("const Ps=ob({id:st().min(1).max(64).regex(/^[a-z]+$/)});"),
+            "minified 1-hop hono-openapi validator param schema must stay native when OpenAPI 3.1.0 spec generator is active:\n{transformed_min}"
+        );
+        assert!(
+            !res_min.erased_packages.contains("zod"),
+            "zod must NOT be erased on minified OpenAPI bundle"
+        );
+        assert_eq!(
+            res_min.compiled_sites, 1,
+            "non-OpenAPI schema `In.safeParse(x)` should still compile AOT on minified OpenAPI bundle"
+        );
     }
 }
