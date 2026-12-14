@@ -182,7 +182,7 @@ export function sumCsv(csv) {
         "expected all 4 sites fused:\n{code}"
     );
     assert!(
-        code.contains("Object.prototype.hasOwnProperty.call"),
+        code.contains("Object.getOwnPropertyDescriptor("),
         "{code}"
     );
     assert!(code.contains(".set(("), "{code}");

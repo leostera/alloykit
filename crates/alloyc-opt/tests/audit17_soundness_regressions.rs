@@ -561,5 +561,29 @@ fn audit17_p0_7_and_8_memory_numeric_tdz_and_url() {
         "r3_fuel_powf_ulp",
         "function f(a){return a**0.5}export function run(){return f(1.7976931348623157e308)**2===1/0}console.log(run());\n",
     );
+    // `a4990bf7955577fd` & `9e9f11142fb4a2ac`: Proxy masking index 2 in Math.max(...proxy.filter().map()) & getter hiding tail
+    assert_node_equiv(
+        "r3_deforest_math_max_proxy_has",
+        r#"export function run(x){const p=new Proxy([undefined,null,x,0,4],{has(t,k){return k==="2"?false:Reflect.has(t,k)}});return Math.max(...p.filter(Boolean).map(v=>v*3))}console.log(run(Number.MAX_SAFE_INTEGER));"#,
+    );
+    assert_node_equiv(
+        "r3_deforest_entries_getter_hide_nan",
+        "export function run(x){const o={get first(){Object.defineProperty(this,\"tail\",{enumerable:false});return x},tail:4,mid:1};return Object.entries(o).map(([,v])=>v+NaN)}console.log(run(NaN));\n",
+    );
+    // `dbf53f48d6ae10c7`: Math.max(...a.map(...)) with Symbol.species getter on a.constructor
+    assert_node_equiv(
+        "r3_deforest_math_max_species_getter",
+        "export function run(x){let hits=0;const a=[,x,2,x-1];a.constructor={get [Symbol.species](){hits++;return Array}};return [Math.max(...a.map(v=>v+x)),hits]}console.log(run(3));\n",
+    );
+    // `4f4377b43c2df325`: Proxy array get traps on map().join()
+    assert_node_equiv(
+        "r3_deforest_proxy_get_traps",
+        "export function run(x){const log=[];const a=new Proxy([x,2],{get(t,k,r){log.push(String(k));return Reflect.get(t,k,r)}});return [a.map(v=>v).join(),log]}console.log(run(5));\n",
+    );
+    // `957d6b7674faa3a1`: Object.entries(...).map(...).every(...) must eagerly invoke getters before every() short-circuits
+    assert_node_equiv(
+        "r3_deforest_entries_every_eager_getters",
+        "export function run(x){const a={get first(){a.more=x;return 1},2:x,1:3,b:x-1,tail:2};const y=Object.entries(a).map(([k,v])=>v+x).every(v=>v!==0);return [y,Object.keys(a)]}console.log(run(0));\n",
+    );
 }
 

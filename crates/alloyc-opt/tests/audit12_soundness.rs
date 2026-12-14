@@ -436,7 +436,7 @@ export function minAll(xs) {
         "R12-13: Math.max/min MUST NOT early-return NaN before coercing remaining elements (e.g. [NaN, 1n] / [, 1n]):\n{code}"
     );
     assert!(
-        code.contains("=NaN;continue;}") && code.contains("=NaN;else if("),
+        code.contains("=NaN;else if("),
         "R12-13: must mark acc=NaN and continue coercing every element:\n{code}"
     );
 }

@@ -61,6 +61,7 @@ pub fn run_deforest_pass_for_target(
         fuse_join,
         prealloc_map,
         entries_loop,
+        has_proxy: source.contains("Proxy"),
         scope: ScopeStack::new(),
         edits: Vec::new(),
         compiled_sites: 0,
@@ -84,8 +85,27 @@ fn span_text(source: &str, span: oxc_span::Span) -> &str {
 fn is_deforest_tracked_global(name: &str) -> bool {
     matches!(
         name,
-        "Array" | "Object" | "Math" | "Boolean" | "Number" | "String" | "Map" | "TypeError"
+        "Array"
+            | "Object"
+            | "Math"
+            | "Boolean"
+            | "Number"
+            | "String"
+            | "Map"
+            | "TypeError"
+            | "Symbol"
     )
+}
+
+/// True when `expr` is a plain `{ k: v, ... }` literal with no getters/setters/methods or spreads.
+fn is_plain_getter_free_obj_literal(expr: &Expression<'_>) -> bool {
+    let Expression::ObjectExpression(obj) = unwrap_parens(expr) else {
+        return false;
+    };
+    obj.properties.iter().all(|p| match p {
+        ObjectPropertyKind::ObjectProperty(_) => true,
+        ObjectPropertyKind::MethodProperty(_) | ObjectPropertyKind::SpreadProperty(_) => false,
+    })
 }
 
 fn push_binding_names<'a>(pat: &BindingPattern<'a>, scope: &mut ScopeStack<'a>) {
@@ -923,6 +943,22 @@ fn match_entries_pipeline_from_call<'a>(
         return None;
     }
 
+    // Audit #17 Round 3 (`957d6b7674faa3a1`): `Object.entries(obj)` eagerly reads EVERY
+    // own enumerable property getter BEFORE any consumer (`.every`/`.some`/`.find`/`.findIndex`/
+    // `.slice(0, k)`) can short-circuit! Only fuse short-circuiting terminals on `Object.entries`
+    // when `obj` is a plain getter-free object literal.
+    let is_short_circuit = matches!(
+        terminal,
+        ArrayTerminal::Some(_)
+            | ArrayTerminal::Every(_)
+            | ArrayTerminal::Find(_)
+            | ArrayTerminal::FindIndex(_)
+            | ArrayTerminal::SliceTake(_)
+    );
+    if is_short_circuit && !is_plain_getter_free_obj_literal(obj_expr) {
+        return None;
+    }
+
     // R12-12: Multi-stage or short-circuiting Object.entries pipelines must have pure callbacks!
     let terminal_has_cb = !matches!(
         terminal,
@@ -1402,10 +1438,11 @@ fn try_emit_math_minmax_spread(
     call: &CallExpression<'_>,
     source: &str,
     scope: &ScopeStack<'_>,
+    has_proxy: bool,
     prefix: &str,
     uid: &mut usize,
 ) -> Option<String> {
-    if scope.is_shadowed("Math") || scope.is_shadowed("Array") {
+    if scope.is_shadowed("Math") || scope.is_shadowed("Array") || scope.is_shadowed("Object") || scope.is_shadowed("Symbol") {
         return None;
     }
     if call.optional || call.arguments.len() != 1 {
@@ -1495,6 +1532,24 @@ fn try_emit_math_minmax_spread(
     let init = if is_max { "-Infinity" } else { "Infinity" };
     let cmp = if is_max { ">" } else { "<" };
     let has_filter = rev_stages.iter().any(|s| matches!(s, ArrayStage::Filter(_)));
+    let is_literal_base = matches!(unwrap_parens(cur), Expression::ArrayExpression(_));
+    // Audit #17 Round 3 (`4f4377b43c2df325`): Proxy arrays pass `Array.isArray` and prototype
+    // checks while observing `get:"map"`/`get:"constructor"`/`has` traps. When `Proxy` is present
+    // in the module, only fuse inline array literals.
+    if has_proxy && !is_literal_base {
+        return None;
+    }
+    let guard = if is_literal_base {
+        format!("!Array.isArray({a})")
+    } else if rev_stages.is_empty() {
+        format!(
+            "!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},Symbol.iterator)!==void 0||Object.getPrototypeOf({a})!==Array.prototype"
+        )
+    } else {
+        format!(
+            "!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},\"constructor\")!==void 0||Object.getPrototypeOf({a})!==Array.prototype"
+        )
+    };
 
     if single_map {
         let fb = format!("{prefix}b{id}");
@@ -1506,22 +1561,27 @@ fn try_emit_math_minmax_spread(
         // Cold path: first non-number switches to `fb` so remaining `a[i]` getters & `cb` calls
         // run strictly before any `ToNumber` coercion or `BigInt`/`Symbol` TypeError.
         return Some(format!(
-            "(({a})=>{{if(!Array.isArray({a}))return Math.{op}(...{a}{tail_src});let {acc}={init},{fb}=null;for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{if(!({i} in {a})){{if({fb}){fb}.push(void 0);else {acc}=NaN;continue;}}let {v}={a}[{i}];{{const {p}={v};{v}=({b});}}if({fb}){{{fb}.push({v});continue;}}if(typeof {v}!==\"number\"){{{fb}=[{v}];continue;}}if({v}!=={v}){acc}=NaN;else if({v}{cmp}{acc}||({v}===0&&{acc}===0&&1/{v}{cmp}1/{acc})){acc}={v};}}if({fb}){{for(let {j}=0;{j}<{fb}.length;{j}++){{const {x}=+{fb}[{j}];if({x}!=={x}){acc}=NaN;else if({x}{cmp}{acc}||({x}===0&&{acc}===0&&1/{x}{cmp}1/{acc})){acc}={x};}}}}return {acc};}})({base_src})",
+            "(({a})=>{{if({guard})return Math.{op}(...{a}{tail_src});let {acc}={init},{fb}=null;for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{if(!({i} in {a})){{if({fb}){fb}.push(void 0);else {acc}=NaN;continue;}}let {v}={a}[{i}];{{const {p}={v};{v}=({b});}}if({fb}){{{fb}.push({v});continue;}}if(typeof {v}!==\"number\"){{{fb}=[{v}];continue;}}if({v}!=={v}){acc}=NaN;else if({v}{cmp}{acc}||({v}===0&&{acc}===0&&1/{v}{cmp}1/{acc})){acc}={v};}}if({fb}){{for(let {j}=0;{j}<{fb}.length;{j}++){{const {x}=+{fb}[{j}];if({x}!=={x}){acc}=NaN;else if({x}{cmp}{acc}||({x}===0&&{acc}===0&&1/{x}{cmp}1/{acc})){acc}={x};}}}}return {acc};}})({base_src})",
             p = cb.param,
             b = cb.body_src,
         ));
     }
 
     let mut loop_body = String::new();
-    if has_filter {
-        loop_body.push_str(&format!(
-            "let {v}={a}[{i}];if({v}===void 0&&!({i} in {a}))continue;"
-        ));
+    if rev_stages.is_empty() {
+        // Direct `Math.max(...a)` spread uses `%ArrayIteratorPrototype%.next` (`Get(a, i)` directly,
+        // NOT `HasProperty`): sparse holes read `undefined` -> `+undefined === NaN`, and Proxies
+        // with a `has` trap still read `a[i]` cleanly!
+        loop_body.push_str(&format!("let {v}={a}[{i}];"));
+    } else if has_filter {
+        // Audit #17 (`a4990bf7955577fd`): `.filter()` checks `HasProperty(a, i)` BEFORE `Get(a, i)`,
+        // so a Proxy masking index `i` via `has()` skips index `i` even when `a[i] !== undefined`!
+        loop_body.push_str(&format!("if(!({i} in {a}))continue;let {v}={a}[{i}];"));
     } else {
-        // R12-13: ECMA-262 Math.max/min MUST coerce ALL elements with ToNumber before returning
-        // NaN (e.g. Math.max(...[, 1n]) must throw TypeError, never early-return NaN!).
+        // R12-13 + Audit #17: `.map()` checks `HasProperty(a, i)` BEFORE `Get(a, i)`, preserves
+        // holes, and spread converts each hole to `undefined` -> `NaN` without early-exiting!
         loop_body.push_str(&format!(
-            "let {v}={a}[{i}];if({v}===void 0&&!({i} in {a})){{{acc}=NaN;continue;}}"
+            "if(!({i} in {a})){{{acc}=NaN;continue;}}let {v}={a}[{i}];"
         ));
     }
 
@@ -1552,7 +1612,7 @@ fn try_emit_math_minmax_spread(
     ));
 
     Some(format!(
-        "(({a})=>{{if(!Array.isArray({a}))return Math.{op}(...{a}{tail_src});let {acc}={init};for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{{loop_body}}}return {acc};}})({base_src})"
+        "(({a})=>{{if({guard})return Math.{op}(...{a}{tail_src});let {acc}={init};for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{{loop_body}}}return {acc};}})({base_src})"
     ))
 }
 
@@ -1562,6 +1622,7 @@ struct DeforestVisitor<'a> {
     fuse_join: bool,
     prealloc_map: bool,
     entries_loop: ObjectEntriesLoop,
+    has_proxy: bool,
     scope: ScopeStack<'a>,
     edits: Vec<TextEdit>,
     compiled_sites: usize,
@@ -1591,7 +1652,8 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
         }
         if !self.scope.is_shadowed("Array")
             && !self.scope.is_shadowed("Object")
-            && let Some(pipe) = match_filter_length(me, self.source, &self.scope) {
+            && let Some(pipe) = match_filter_length(me, self.source, &self.scope)
+            && (!self.has_proxy || matches!(unwrap_parens(pipe.base), Expression::ArrayExpression(_))) {
                 let code = emit_array_pipeline(&pipe, self.source, &self.prefix, self.prealloc_map, &mut self.uid);
                 self.edits.push(TextEdit::new(
                     me.span.start as usize,
@@ -1607,11 +1669,13 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
     fn visit_new_expression(&mut self, ne: &oxc_ast::ast::NewExpression<'a>) {
         if !self.scope.is_shadowed("Map")
             && !self.scope.is_shadowed("Array")
+            && !self.scope.is_shadowed("Object")
             && !self.scope.is_shadowed("TypeError")
             && let Some(code) = try_emit_new_map_from_array_map(
                 ne,
                 self.source,
                 &self.scope,
+                self.has_proxy,
                 &self.prefix,
                 &mut self.uid,
             )
@@ -1636,6 +1700,7 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
                 call,
                 self.source,
                 &self.scope,
+                self.has_proxy,
                 &self.prefix,
                 &mut self.uid,
             )
@@ -1663,8 +1728,14 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
         }
 
         // 1. Math.max(...arr) / Math.min(...arr) loop fusion
-        if let Some(code) =
-            try_emit_math_minmax_spread(call, self.source, &self.scope, &self.prefix, &mut self.uid)
+        if let Some(code) = try_emit_math_minmax_spread(
+            call,
+            self.source,
+            &self.scope,
+            self.has_proxy,
+            &self.prefix,
+            &mut self.uid,
+        )
         {
             self.edits.push(TextEdit::new(
                 call.span.start as usize,
@@ -1703,7 +1774,8 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
                 &self.scope,
                 false,
                 self.fuse_join,
-            ) {
+            )
+            && (!self.has_proxy || matches!(unwrap_parens(apipe.base), Expression::ArrayExpression(_))) {
                 let code = emit_array_pipeline(&apipe, self.source, &self.prefix, self.prealloc_map, &mut self.uid);
                 self.edits.push(TextEdit::new(
                     call.span.start as usize,
@@ -1923,8 +1995,9 @@ fn try_emit_for_of_object_entries(
     };
     let body_src = span_text(source, stmt.body.span());
 
+    let d = format!("{prefix}d{id}");
     Some(format!(
-        "{{const {o}={obj_name};if(typeof {o}===\"object\"&&{o}!==null){{for(const {k} in {o}){{if(!Object.prototype.hasOwnProperty.call({o},{k}))continue;{kind} {k_name}={k},{v_name}={o}[{k}];{body_src}}}}}else{{for({kind}[{k_name},{v_name}]of Object.entries({o})){body_src}}}}}"
+        "{{const {o}={obj_name};if(typeof {o}===\"object\"&&{o}!==null){{for(const {k} in {o}){{const {d}=Object.getOwnPropertyDescriptor({o},{k});if(!{d}||!{d}.enumerable)continue;{kind} {k_name}={k},{v_name}={o}[{k}];{body_src}}}}}else{{for({kind}[{k_name},{v_name}]of Object.entries({o})){body_src}}}}}"
     ))
 }
 
@@ -1944,6 +2017,15 @@ impl<'a> Visit<'a> for ForOfEntriesBodyCheck<'a> {
         self.safe = false;
     }
     fn visit_yield_expression(&mut self, _y: &oxc_ast::ast::YieldExpression<'a>) {
+        self.safe = false;
+    }
+    fn visit_break_statement(&mut self, _b: &oxc_ast::ast::BreakStatement<'a>) {
+        self.safe = false;
+    }
+    fn visit_return_statement(&mut self, _r: &oxc_ast::ast::ReturnStatement<'a>) {
+        self.safe = false;
+    }
+    fn visit_throw_statement(&mut self, _t: &oxc_ast::ast::ThrowStatement<'a>) {
         self.safe = false;
     }
     fn visit_unary_expression(&mut self, u: &oxc_ast::ast::UnaryExpression<'a>) {
@@ -2135,10 +2217,24 @@ fn emit_pair_pipeline(
             k = pair_cb.key_src,
             w = pair_cb.val_src
         ));
+        let guard = if matches!(unwrap_parens(pipe.base), Expression::ArrayExpression(_)) {
+            format!("!Array.isArray({a})")
+        } else {
+            format!(
+                "!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},\"constructor\")!==void 0||Object.getPrototypeOf({a})!==Array.prototype"
+            )
+        };
         format!(
-            "(({a})=>{{if(!Array.isArray({a}))return new Map({a}{tail_src});const {out}=new Map();for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{{body}}}return {out};}})({base_src})"
+            "(({a})=>{{if({guard})return new Map({a}{tail_src});const {out}=new Map();for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{{body}}}return {out};}})({base_src})"
         )
     } else {
+        let guard = if matches!(unwrap_parens(pipe.base), Expression::ArrayExpression(_)) {
+            format!("!Array.isArray({a})")
+        } else {
+            format!(
+                "!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},\"constructor\")!==void 0||Object.getPrototypeOf({a})!==Array.prototype"
+            )
+        };
         body.push_str(&format!(
             "{{const {p}={v}, {pk}=({k}), {pv}=({w});if({pk}===\"__proto__\")Object.defineProperty({out},{pk},{{value:{pv},enumerable:true,writable:true,configurable:true}});else {out}[{pk}]={pv};}}",
             p = pair_cb.param,
@@ -2146,7 +2242,7 @@ fn emit_pair_pipeline(
             w = pair_cb.val_src
         ));
         format!(
-            "(({a})=>{{if(!Array.isArray({a}))return Object.fromEntries({a}{tail_src});const {out}={{}};for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{{body}}}return {out};}})({base_src})"
+            "(({a})=>{{if({guard})return Object.fromEntries({a}{tail_src});const {out}={{}};for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{{body}}}return {out};}})({base_src})"
         )
     }
 }
@@ -2155,6 +2251,7 @@ fn try_emit_new_map_from_array_map(
     ne: &oxc_ast::ast::NewExpression<'_>,
     source: &str,
     scope: &ScopeStack<'_>,
+    has_proxy: bool,
     prefix: &str,
     uid: &mut usize,
 ) -> Option<String> {
@@ -2166,6 +2263,9 @@ fn try_emit_new_map_from_array_map(
     }
     let arg_expr = ne.arguments[0].as_expression()?;
     let (base, stages, pair_cb, tail_src) = match_array_to_pair_pipeline(arg_expr, source, scope)?;
+    if has_proxy && !matches!(unwrap_parens(base), Expression::ArrayExpression(_)) {
+        return None;
+    }
     let pipe = PairPipeline { base, stages, pair_cb, tail_src };
     Some(emit_pair_pipeline(&pipe, true, source, prefix, uid))
 }
@@ -2174,6 +2274,7 @@ fn try_emit_from_entries_from_array_map(
     call: &CallExpression<'_>,
     source: &str,
     scope: &ScopeStack<'_>,
+    has_proxy: bool,
     prefix: &str,
     uid: &mut usize,
 ) -> Option<String> {
@@ -2194,6 +2295,9 @@ fn try_emit_from_entries_from_array_map(
     }
     let arg_expr = call.arguments[0].as_expression()?;
     let (base, stages, pair_cb, tail_src) = match_array_to_pair_pipeline(arg_expr, source, scope)?;
+    if has_proxy && !matches!(unwrap_parens(base), Expression::ArrayExpression(_)) {
+        return None;
+    }
     let pipe = PairPipeline { base, stages, pair_cb, tail_src };
     Some(emit_pair_pipeline(&pipe, false, source, prefix, uid))
 }
