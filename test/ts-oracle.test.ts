@@ -1600,7 +1600,15 @@ export function process(nums: number[]) {
     }
   });
 
-  testPerFileOnly("Source Map V3 (.js.map): separate recoverable source map maps compiled output -> original TS lines AND losslessly recovers original source", async () => {
+  test("source map lookups stop at unmapped segments", () => {
+    const map: SourceMapV3 = { version: 3, sources: ["app.ts"], names: [], mappings: "AAAA,E,EACA" };
+    expect(lookupOriginalPosition(map, 1, 1).line).toBe(1);
+    expect(lookupOriginalPosition(map, 1, 2).source).toBeNull();
+    expect(lookupOriginalPosition(map, 1, 3).source).toBeNull();
+    expect(lookupOriginalPosition(map, 1, 4).line).toBe(2);
+  });
+
+  test("source map recovers the exact TypeScript and tracks loop and callback expressions", async () => {
     const dir = await mkdtemp(join(tmpdir(), "alloykit-sm-"));
     try {
       const originalSource = [
@@ -1626,37 +1634,37 @@ export function process(nums: number[]) {
         platform: "neutral",
         sourcemap: true,
         outfile,
-        plugins: [alloykitEsbuild({ frameworks: false })],
+        plugins: [alloykitEsbuild({ frameworks: false, minify: false, onUnsupported: "error" })],
       });
 
       const compiledCode = await readFile(outfile, "utf8");
       const mapJson = await readFile(`${outfile}.map`, "utf8");
       const map = JSON.parse(mapJson) as SourceMapV3;
 
-      // 1. Separate .mjs.map file exists, is standard Source Map V3, and compiled code is TRMC-optimized!
       expect(map.version).toBe(3);
       expect(compiledCode).toContain("while (true)");
       expect(compiledCode).toContain("//# sourceMappingURL=app.mjs.map");
 
-      // 2. Lossless original-source recovery directly from the .map file!
       const recovered = recoverOriginalSource(mapJson);
       expect(recovered).toBe(originalSource);
 
-      // 3. Generated lines inside compiled sumDown & doublePos map back to their exact original TS lines!
-      const compLines = compiledCode.split("\n");
-      const whileLineIdx = compLines.findIndex((l) => l.includes("while (true)"));
-      expect(whileLineIdx).toBeGreaterThan(-1);
-      const origPos = lookupOriginalPosition(map, whileLineIdx + 1, 2);
-      expect(origPos).not.toBeNull();
-      expect(origPos!.source).toContain("app.ts");
-      expect(origPos!.line).toBeGreaterThanOrEqual(2);
-      expect(origPos!.line).toBeLessThanOrEqual(5);
-
-      const doublePosLineIdx = compLines.findIndex((l) => l.includes("function doublePos("));
-      expect(doublePosLineIdx).toBeGreaterThan(-1);
-      const origDoublePos = lookupOriginalPosition(map, doublePosLineIdx + 1, 0);
-      expect(origDoublePos).not.toBeNull();
-      expect(origDoublePos!.line).toBe(6);
+      // Check both a fused body and any guarded fallback that retains it.
+      // A generated helper name has no reliable TypeScript position.
+      const input = originalSource.split("\n");
+      const output = compiledCode.split("\n");
+      for (const expr of ["n <= 0", "n > 0", "n * 2", "a + b"]) {
+        const line = input.findIndex(text => text.includes(expr));
+        const column = input[line]?.indexOf(expr) ?? -1;
+        expect(line).toBeGreaterThanOrEqual(0);
+        expect(compiledCode).toContain(expr);
+        for (const [i, text] of output.entries()) {
+          const col = text.indexOf(expr);
+          if (col < 0) continue;
+          const pos = lookupOriginalPosition(map, i + 1, col);
+          expect(pos.source).toContain("app.ts");
+          expect([pos.line, pos.column]).toEqual([line + 1, column]);
+        }
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

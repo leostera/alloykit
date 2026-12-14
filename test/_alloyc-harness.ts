@@ -159,6 +159,10 @@ export function lookupOriginalPosition(
 
       if (vals.length >= 1) {
         genCol += vals[0]!;
+        // A one-field segment terminates the preceding mapping.
+        if (vals.length === 1 && lineIdx === genLine1 - 1 && genCol <= genCol0) {
+          best = { source: null, line: null, column: null, name: null };
+        }
         if (vals.length >= 4) {
           srcIdx += vals[1]!;
           origLine += vals[2]!;
