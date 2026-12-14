@@ -32,7 +32,8 @@ test("rejected tRPC mutations leave the known list unchanged on both sides", () 
   const probes = probesFor(WORKERS.find(spec => spec.id === "trpcCloudflare")!);
   const rejected = probes.flatMap((probe, i) =>
     probe.method === "POST" && probe.status >= 400 ? [i] : []);
-  expect(rejected).toHaveLength(5);
+  expect(rejected).toHaveLength(6);
+  expect(rejected.some(i => probes[i]?.path.includes("%63onnectionParams=x&connectionParams=null"))).toBeTrue();
   expect(rejected.some(i => probes[i]?.headers?.accept === "application/jsonl")).toBeTrue();
   for (const i of rejected) {
     const read = probes[i + 1]!;
