@@ -16,15 +16,15 @@ use crate::ir::{
 use alloyc_adapter::AdapterContext;
 use alloyc_mir::{
     analyze_binding_in_stmts, get_static_string, is_pure_constant_literal, pick_safe_prefix,
-    push_binding_names, push_stmt_decl_names, unwrap_parens, AccessKey, EscapeOptions, ScopeStack,
-    TextEdit,
+    push_binding_names, push_stmt_decl_names, split_variable_declaration, unwrap_parens, AccessKey,
+    EscapeOptions, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, AssignmentExpression, AssignmentTarget, BindingPattern,
     CallExpression, Declaration, ExportDefaultDeclarationKind, Expression, ForStatementInit,
     ForStatementLeft, Function, FunctionBody, ImportDeclarationSpecifier, ModuleExportName,
     ObjectMethodKind, ObjectPropertyKind, PropertyKey, Statement, UnaryOperator,
-    UpdateExpression, VariableDeclarationKind,
+    UpdateExpression,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::{GetSpan, Span};
@@ -139,36 +139,6 @@ fn slice_span(source: &str, span: Span) -> &str {
     &source[span.start as usize..span.end as usize]
 }
 
-fn stmt_decl_has_solid_hint(text: &str, bindings: &SolidBindings) -> bool {
-    if text.contains("template(")
-        || text.contains("_$template")
-        || text.contains("createComponent")
-        || text.contains("mergeProps")
-        || text.contains("splitProps")
-        || text.contains("renderToString")
-        || text.contains("ssr(")
-        || text.contains("ssrAttribute")
-        || text.contains("ssrElement")
-        || text.contains("escape(")
-        || text.contains("classList(")
-    {
-        return true;
-    }
-    for name in bindings.local_to_primitive.keys() {
-        let call_pat = format!("{name}(");
-        if text.contains(&call_pat) {
-            return true;
-        }
-    }
-    for ns in &bindings.namespaces {
-        let dot_pat = format!("{ns}.");
-        if text.contains(&dot_pat) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Pre-normalization pass:
 /// 1. Splits top-level multi-declarator `var`/`const`/`let` statements touching Solid
 ///    templates or helpers so minified Vite/esbuild/Rolldown bundles preserve exact order
@@ -198,27 +168,14 @@ pub fn compute_pre_normalize_edits(ctx: &AdapterContext<'_>) -> Vec<TextEdit> {
             continue;
         }
         let sp = span_to_byte(vd.span);
-        if bindings.lib_stmt_spans.contains(&sp) {
+        // A minified helper name such as `m` can also occur in literal
+        // text like "sum(". Only split for actual, unshadowed references.
+        if collect_surviving_solid_refs(std::slice::from_ref(stmt), &bindings, &[]).is_empty() {
             continue;
         }
-        let text = &ctx.source[sp.start..sp.end];
-        if !stmt_decl_has_solid_hint(text, &bindings) {
-            continue;
+        if split_variable_declaration(ctx.program, vd, &mut edits) {
+            split_stmt_spans.push(sp);
         }
-        let kw = match vd.kind {
-            VariableDeclarationKind::Const => "const",
-            VariableDeclarationKind::Let => "let",
-            VariableDeclarationKind::Var => "var",
-            VariableDeclarationKind::Using => "using",
-            VariableDeclarationKind::AwaitUsing => "await using",
-        };
-        let mut parts = Vec::with_capacity(vd.declarations.len());
-        for d in &vd.declarations {
-            let dtext = slice_span(ctx.source, d.span);
-            parts.push(format!("{kw} {dtext};"));
-        }
-        edits.push(TextEdit::new(sp.start, sp.end, parts.join("\n")));
-        split_stmt_spans.push(sp);
     }
 
     // 2. Unwrap CJS indirect calls `(0, ns.fn)` outside already-split statements.
@@ -3398,7 +3355,7 @@ fn is_covered(span: ByteSpan, covered: &[ByteSpan]) -> bool {
 /// Collect all surviving non-shadowed identifier references to Solid bindings outside `covered`
 /// spans and library/import statements.
 fn collect_surviving_solid_refs(
-    ctx: &AdapterContext<'_>,
+    statements: &[Statement<'_>],
     bindings: &SolidBindings,
     covered_spans: &[ByteSpan],
 ) -> FxHashSet<String> {
@@ -3467,7 +3424,7 @@ fn collect_surviving_solid_refs(
         scope: ScopeStack::new(),
         surviving: FxHashSet::default(),
     };
-    for stmt in &ctx.program.body {
+    for stmt in statements {
         if matches!(stmt, Statement::ImportDeclaration(_)) {
             continue;
         }
@@ -3657,7 +3614,8 @@ pub fn analyze_solid_module(
         }
     }
 
-    let mut surviving_refs = collect_surviving_solid_refs(ctx, bindings, &all_covered);
+    let mut surviving_refs =
+        collect_surviving_solid_refs(&ctx.program.body, bindings, &all_covered);
     // Account for Solid bindings still referenced by our own emitted replacements (e.g. `untrack`
     // or partial-fused `ssr(...)` callee).
     for site in &opt_sites {

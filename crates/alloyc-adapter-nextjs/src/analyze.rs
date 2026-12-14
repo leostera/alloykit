@@ -10,8 +10,8 @@ use crate::ir::{
 use alloyc_adapter::{AdapterContext, Diagnostic};
 use alloyc_mir::{
     analyze_binding_in_stmts, get_static_string, push_binding_names, push_stmt_decl_names,
-    try_eval_static_json, unwrap_parens, unwrap_parens_and_ts, verify_closed_pure_fn, AccessKey,
-    EscapeOptions, ScopeStack, TextEdit,
+    split_variable_declaration, try_eval_static_json, unwrap_parens, unwrap_parens_and_ts,
+    verify_closed_pure_fn, AccessKey, EscapeOptions, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, AssignmentExpression, AssignmentTarget, BinaryOperator,
@@ -91,20 +91,7 @@ pub fn pre_normalize_nextjs(ctx: &AdapterContext<'_>) -> Vec<TextEdit> {
         if !has_next_decl {
             continue;
         }
-        let kw = vd.kind.as_str();
-        let parts: Vec<String> = vd
-            .declarations
-            .iter()
-            .map(|d| {
-                let s = &ctx.source[d.span.start as usize..d.span.end as usize];
-                format!("{kw} {s};")
-            })
-            .collect();
-        edits.push(TextEdit::new(
-            vd.span.start as usize,
-            vd.span.end as usize,
-            parts.join("\n"),
-        ));
+        split_variable_declaration(ctx.program, vd, &mut edits);
     }
     edits
 }

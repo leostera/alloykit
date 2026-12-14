@@ -1,6 +1,7 @@
-use crate::ScopeStack;
+use crate::{ScopeStack, TextEdit};
 use oxc_ast::ast::{
     BindingPattern, Expression, ObjectPropertyKind, Program, PropertyKey, Statement, UnaryOperator,
+    VariableDeclaration,
 };
 use rustc_hash::FxHashSet;
 
@@ -31,6 +32,41 @@ pub fn compute_hoist_insert_pos(program: &Program<'_>) -> usize {
         }
     }
     pos
+}
+
+/// Split a standalone variable statement by replacing only the commas between
+/// declarators. Original names and initializers retain their exact source spans.
+/// Multiple adapters may request the same split in one batch. A nonempty
+/// replacement is applied only once even if the edit is duplicated.
+pub fn split_variable_declaration(
+    program: &Program<'_>,
+    declaration: &VariableDeclaration<'_>,
+    edits: &mut Vec<TextEdit>,
+) -> bool {
+    // A line break after a comma would become a forbidden line break
+    // between `using` and the next binding.
+    if declaration.declarations.len() < 2 || declaration.kind.is_using() {
+        return false;
+    }
+    let mark = edits.len();
+    for pair in declaration.declarations.windows(2) {
+        let start = pair[0].span.end as usize;
+        let end = pair[1].span.start as usize;
+        let gap = &program.source_text[start..end];
+        // Commas in comments belong to the comment, including line comments
+        // that end on a different line from the actual separator.
+        let comma = gap
+            .match_indices(',')
+            .map(|(offset, _)| start + offset)
+            .find(|&pos| !oxc_ast::is_inside_comment(&program.comments, pos as u32));
+        let Some(pos) = comma else {
+            edits.truncate(mark);
+            return false;
+        };
+        let keyword = declaration.kind.as_str();
+        edits.push(TextEdit::new(pos, pos + 1, format!(";\n{keyword} ")));
+    }
+    true
 }
 
 /// Strip any number of enclosing parenthesized expressions.

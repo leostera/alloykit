@@ -365,3 +365,52 @@ export function sum(arr) {
         assert!(res.diagnostics.is_empty());
     }
 }
+
+#[test]
+fn documentation_and_shadowed_calls_do_not_trigger_solid_splitting() {
+    // The worker changelog mentions "solid-js". Its HTML escaper is named
+    // `m` after bundling, and "sum(" appeared in a code sample on the page.
+    let src = r#"function m(e){return e.replace(/&/g,"&amp;").replace(/</g,"&lt;")}
+var info="solid-js",
+ message="hello",
+ demo="sum(";
+var example=(m)=>m("x"), other=obj.m("y");
+export {info,message,demo,m,example,other};"#;
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, src, SourceType::mjs()).parse();
+    assert!(parsed.diagnostics.is_empty());
+    let ctx = AdapterContext {
+        source: src,
+        program: &parsed.program,
+        provenance: None,
+        target: &CLOUDFLARE_WORKERD_V8,
+    };
+    assert!(SolidAdapter.pre_normalize(&ctx).is_empty());
+}
+
+#[test]
+fn split_solid_declarators_keep_distinct_original_positions() {
+    let src = r#"import { escape as m } from "solid-js/web";
+var info=m(user),
+ message="hello",
+ demo="sum(";
+export {info,message,demo};"#;
+    let mut builder = SourceMapBuilder::default();
+    let file = builder.set_source_and_content("src/post.ts", src);
+    for (line, col) in [(0, 0), (1, 0), (2, 9), (3, 6), (4, 0)] {
+        builder.add_token(line, col, line, col, Some(file), None);
+    }
+    let map = builder.into_sourcemap().to_json_string();
+    for minify in [true, false] {
+        let out = compile_with_solid(src, Some(&map), minify);
+        let mapped = oxc_sourcemap::SourceMap::from_json_string(out.source_map.as_ref().unwrap())
+            .unwrap();
+        for (marker, expected) in [("hello", (2, 9)), ("sum(", (3, 6))] {
+            let before = &out.code[..out.code.find(marker).unwrap()];
+            let line = before.matches('\n').count() as u32;
+            let col = before.rsplit('\n').next().unwrap().encode_utf16().count() as u32;
+            let token = mapped.lookup_cursor().lookup_token(line, col).unwrap();
+            assert_eq!((token.get_src_line(), token.get_src_col()), expected, "{marker}");
+        }
+    }
+}

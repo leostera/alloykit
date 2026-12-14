@@ -11,7 +11,8 @@ pub mod scope;
 pub use ast_util::{
     compute_hoist_insert_pos, get_static_string, get_static_uint_index, push_binding_names,
     push_binding_names_filtered, push_one_stmt_decl_names_filtered, push_stmt_decl_names,
-    push_stmt_decl_names_filtered, try_eval_static_json, unwrap_parens, unwrap_parens_and_ts,
+    push_stmt_decl_names_filtered, split_variable_declaration, try_eval_static_json, unwrap_parens,
+    unwrap_parens_and_ts,
 };
 pub use const_lattice::{ConstPrim, ConstValue};
 pub use edits::{

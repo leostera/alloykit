@@ -6,7 +6,7 @@ use crate::ir::{
     TrpcUnsupportedError,
 };
 use alloyc_adapter::AdapterContext;
-use alloyc_mir::{push_binding_names, ScopeStack, TextEdit};
+use alloyc_mir::{push_binding_names, split_variable_declaration, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     AssignmentExpression, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty,
     BindingPattern, CallExpression, Declaration, ExportDefaultDeclarationKind, Expression,
@@ -119,7 +119,10 @@ pub fn has_trpc_signal(source: &str) -> bool {
 /// into individual top-level statements so minified bundles preserve exact evaluation order
 /// and clean per-statement dead-code deletion.
 pub fn compute_pre_normalize_edits(ctx: &AdapterContext<'_>) -> Vec<TextEdit> {
-    if !has_trpc_signal(ctx.source) {
+    // A string literal (documentation, sample code, package names) alone
+    // is not a binding. Splitting it would also invalidate provenance for
+    // every subsequent adapter in this bundle.
+    if !has_trpc_signal(ctx.source) || detect_trpc_bindings(ctx).is_empty() {
         return Vec::new();
     }
     let mut edits = Vec::new();
@@ -135,24 +138,7 @@ pub fn compute_pre_normalize_edits(ctx: &AdapterContext<'_>) -> Vec<TextEdit> {
         if !stmt_has_trpc_hint(text) {
             continue;
         }
-        let kw = match vd.kind {
-            VariableDeclarationKind::Const => "const",
-            VariableDeclarationKind::Let => "let",
-            VariableDeclarationKind::Var => "var",
-            VariableDeclarationKind::Using => "using",
-            VariableDeclarationKind::AwaitUsing => "await using",
-        };
-        let mut split_stmts = Vec::with_capacity(vd.declarations.len());
-        for d in &vd.declarations {
-            let dsp = d.span;
-            let dtext = &ctx.source[dsp.start as usize..dsp.end as usize];
-            split_stmts.push(format!("{kw} {dtext};"));
-        }
-        edits.push(TextEdit::new(
-            sp.start as usize,
-            sp.end as usize,
-            split_stmts.join("\n"),
-        ));
+        split_variable_declaration(ctx.program, vd, &mut edits);
     }
     edits
 }

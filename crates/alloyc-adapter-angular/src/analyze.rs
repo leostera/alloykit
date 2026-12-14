@@ -13,7 +13,7 @@ use crate::ir::{
 use alloyc_adapter::AdapterContext;
 use alloyc_mir::{
     get_static_string, get_static_uint_index, is_closed_pure_fn_expr, is_pure_constant_literal,
-    push_binding_names, push_stmt_decl_names, try_eval_static_json, unwrap_parens,
+    push_binding_names, push_stmt_decl_names, split_variable_declaration, try_eval_static_json, unwrap_parens,
     unwrap_parens_and_ts, verify_closed_pure_fn, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
@@ -21,7 +21,7 @@ use oxc_ast::ast::{
     BindingPattern, CallExpression, Class, ClassElement, Declaration, Expression, Function,
     FunctionBody, ImportDeclarationSpecifier, LogicalOperator, MethodDefinitionKind,
     ObjectExpression, ObjectPropertyKind, PropertyKey, SimpleAssignmentTarget, Statement,
-    UnaryOperator, VariableDeclarationKind,
+    UnaryOperator,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::{GetSpan, Span};
@@ -115,20 +115,9 @@ pub fn compute_pre_normalize_edits(ctx: &AdapterContext<'_>) -> Vec<TextEdit> {
         {
             continue;
         }
-        let kw = match vd.kind {
-            VariableDeclarationKind::Const => "const",
-            VariableDeclarationKind::Let => "let",
-            VariableDeclarationKind::Var => "var",
-            VariableDeclarationKind::Using => "using",
-            VariableDeclarationKind::AwaitUsing => "await using",
-        };
-        let parts: Vec<String> = vd
-            .declarations
-            .iter()
-            .map(|d| format!("{kw} {};", slice_span(ctx.source, d.span)))
-            .collect();
-        edits.push(TextEdit::new(sp.start, sp.end, parts.join("\n")));
-        split_stmt_spans.push(sp);
+        if split_variable_declaration(ctx.program, vd, &mut edits) {
+            split_stmt_spans.push(sp);
+        }
     }
 
     // 2. Unwrap CJS indirect calls `(0, ns.ɵɵ...)(...)` outside already-split statements.

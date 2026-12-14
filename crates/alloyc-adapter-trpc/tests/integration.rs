@@ -341,3 +341,54 @@ export default { fetch(req) { return fetchRequestHandler({ endpoint: "/trpc", re
         );
     }
 }
+
+#[test]
+fn trpc_documentation_alone_does_not_trigger_normalization() {
+    let source = r#"var name="@trpc/server",example="initTRPC.create()",other=42;"#;
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, source, SourceType::mjs()).parse();
+    assert!(parsed.diagnostics.is_empty());
+    let ctx = AdapterContext {
+        source,
+        program: &parsed.program,
+        provenance: None,
+        target: &CLOUDFLARE_WORKERD_V8,
+    };
+    assert!(TrpcAdapter.pre_normalize(&ctx).is_empty());
+}
+
+#[test]
+fn trpc_split_preserves_comments_and_maps_even_for_duplicate_requests() {
+    let source = r#"import {initTRPC} from "@trpc/server";
+const a=f(1,2)/* , */,t=initTRPC.create()// ,
+,/* , */b=g("third");"#;
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, source, SourceType::mjs()).parse();
+    assert!(parsed.diagnostics.is_empty());
+    let ctx = AdapterContext {
+        source,
+        program: &parsed.program,
+        provenance: None,
+        target: &CLOUDFLARE_WORKERD_V8,
+    };
+    let mut edits = TrpcAdapter.pre_normalize(&ctx);
+    assert_eq!(edits.len(), 2);
+    // Other adapters can request an identical split in the same batch.
+    edits.extend_from_within(..);
+    let output = apply_text_edits(source, &edits);
+    assert_eq!(
+        output,
+        r#"import {initTRPC} from "@trpc/server";
+const a=f(1,2)/* , */;
+const t=initTRPC.create()// ,
+;
+const /* , */b=g("third");"#
+    );
+    let offsets = alloyc_opt::EditOffsetPass::from_edits(source, &edits);
+    for fragment in ["f(1,2)", "initTRPC.create()", "/* , */b", "third"] {
+        assert_eq!(
+            offsets.map_verbatim_to_prev(output.find(fragment).unwrap()),
+            source.find(fragment)
+        );
+    }
+}
