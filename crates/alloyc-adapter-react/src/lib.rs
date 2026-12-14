@@ -244,6 +244,8 @@ impl BundleAdapter for ReactAdapter {
         }
         top_block.extend(prelude_decls);
 
+        alloyc_mir::normalize_token_boundary_edits(ctx.source, &mut edits);
+
         if !top_block.is_empty() {
             let offset = analysis.info.after_imports_offset;
             let joined = top_block.join("\n");

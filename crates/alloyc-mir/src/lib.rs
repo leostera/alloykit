@@ -14,7 +14,10 @@ pub use ast_util::{
     push_stmt_decl_names_filtered, try_eval_static_json, unwrap_parens, unwrap_parens_and_ts,
 };
 pub use const_lattice::{ConstPrim, ConstValue};
-pub use edits::{apply_text_edits, overlaps_any_span, pick_safe_prefix, ByteSpan, TextEdit};
+pub use edits::{
+    apply_text_edits, normalize_token_boundary_edits, overlaps_any_span, pick_safe_prefix,
+    ByteSpan, TextEdit,
+};
 pub use escape::{
     analyze_binding_in_stmts, AccessKey, EscapeOptions, EscapeReport, MemberAccess,
     MethodCallAccess,

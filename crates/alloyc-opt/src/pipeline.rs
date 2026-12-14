@@ -44,7 +44,7 @@ use alloyc_adapter::{
     AdapterContext, BundleAdapter, ChunkImportProvenance, Diagnostic, ProvenanceIndex,
 };
 use alloyc_air::{OptimizePreset, TargetProfile};
-use alloyc_mir::{apply_text_edits, TextEdit};
+use alloyc_mir::{apply_text_edits, normalize_token_boundary_edits, TextEdit};
 use flate2::{write::GzEncoder, Compression};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::Program;
@@ -287,24 +287,22 @@ fn finish_from_parsed<'a>(
     // until the first pass produces edits. If NO pass produces edits, hand `(allocator,
     // program)` straight into `minify_program_with_chain` with ZERO extra parses!
     let mut const_fold_sites = 0usize;
-    let mut first_dirty: Option<(usize, String)> = None;
+    let mut first_dirty: Option<(usize, Vec<TextEdit>)> = None;
 
     // Pass 0..9 fast path on the borrowed `(allocator, &program, code)`
     {
         let fe0 = run_fuel_eval_pass(&program, code);
         if !fe0.edits.is_empty() {
             const_fold_sites += fe0.compiled_sites;
-            chain.record_pass(code, &fe0.edits);
-            first_dirty = Some((1, apply_text_edits(code, &fe0.edits)));
+            first_dirty = Some((1, fe0.edits));
         }
     }
     if first_dirty.is_none() {
         let cf0 = run_const_fold_pass(&program, code);
         if !cf0.edits.is_empty() {
             const_fold_sites += cf0.compiled_sites;
-            chain.record_pass(code, &cf0.edits);
             let next_stage = if cf0.needs_fixpoint { 2 } else { 3 };
-            first_dirty = Some((next_stage, apply_text_edits(code, &cf0.edits)));
+            first_dirty = Some((next_stage, cf0.edits));
         }
     }
     if first_dirty.is_none() {
@@ -325,8 +323,7 @@ fn finish_from_parsed<'a>(
             merge_non_overlapping_edits(&mut batch_edits, uc0.edits);
         }
         if !batch_edits.is_empty() {
-            chain.record_pass(code, &batch_edits);
-            first_dirty = Some((4, apply_text_edits(code, &batch_edits)));
+            first_dirty = Some((4, batch_edits));
         }
     }
     if first_dirty.is_none() {
@@ -342,48 +339,42 @@ fn finish_from_parsed<'a>(
             merge_non_overlapping_edits(&mut batch_edits, fo0.edits);
         }
         if !batch_edits.is_empty() {
-            chain.record_pass(code, &batch_edits);
-            first_dirty = Some((5, apply_text_edits(code, &batch_edits)));
+            first_dirty = Some((5, batch_edits));
         }
     }
     if first_dirty.is_none() {
         let ip0 = run_ipsccp_pass(&program, code);
         if !ip0.edits.is_empty() {
             const_fold_sites += ip0.propagated_params + ip0.folded_returns;
-            chain.record_pass(code, &ip0.edits);
-            first_dirty = Some((6, apply_text_edits(code, &ip0.edits)));
+            first_dirty = Some((6, ip0.edits));
         }
     }
     if first_dirty.is_none() {
         let ap0 = run_arg_promote_pass(&program, code);
         if !ap0.edits.is_empty() {
             const_fold_sites += ap0.promoted_params;
-            chain.record_pass(code, &ap0.edits);
-            first_dirty = Some((7, apply_text_edits(code, &ap0.edits)));
+            first_dirty = Some((7, ap0.edits));
         }
     }
     if first_dirty.is_none() {
         let bs0 = run_bag_specialize_pass(&program, code, &options.target);
         if !bs0.edits.is_empty() {
             const_fold_sites += bs0.specialized_clones + bs0.rewritten_calls;
-            chain.record_pass(code, &bs0.edits);
-            first_dirty = Some((9, apply_text_edits(code, &bs0.edits)));
+            first_dirty = Some((9, bs0.edits));
         }
     }
     if first_dirty.is_none() {
         let sp0 = run_specialize_pass_for_target(&program, code, &options.target);
         if !sp0.edits.is_empty() {
             const_fold_sites += sp0.specialized_clones;
-            chain.record_pass(code, &sp0.edits);
-            first_dirty = Some((10, apply_text_edits(code, &sp0.edits)));
+            first_dirty = Some((10, sp0.edits));
         }
     }
     if first_dirty.is_none() {
         let inl0 = run_inline_pass_for_target(&program, code, &options.target);
         if !inl0.edits.is_empty() {
             const_fold_sites += inl0.compiled_sites;
-            chain.record_pass(code, &inl0.edits);
-            first_dirty = Some((11, apply_text_edits(code, &inl0.edits)));
+            first_dirty = Some((11, inl0.edits));
         }
     }
     if first_dirty.is_none() {
@@ -404,8 +395,7 @@ fn finish_from_parsed<'a>(
             merge_non_overlapping_edits(&mut batch_edits, so0.edits);
         }
         if !batch_edits.is_empty() {
-            chain.record_pass(code, &batch_edits);
-            first_dirty = Some((12, apply_text_edits(code, &batch_edits)));
+            first_dirty = Some((12, batch_edits));
         }
     }
     if first_dirty.is_none() {
@@ -423,32 +413,28 @@ fn finish_from_parsed<'a>(
             merge_non_overlapping_edits(&mut batch_edits, tc0.edits);
         }
         if !batch_edits.is_empty() {
-            chain.record_pass(code, &batch_edits);
-            first_dirty = Some((13, apply_text_edits(code, &batch_edits)));
+            first_dirty = Some((13, batch_edits));
         }
     }
     if first_dirty.is_none() {
         let cp0 = run_capture_project_pass(&program, code);
         if !cp0.edits.is_empty() {
             const_fold_sites += cp0.projected_closures;
-            chain.record_pass(code, &cp0.edits);
-            first_dirty = Some((14, apply_text_edits(code, &cp0.edits)));
+            first_dirty = Some((14, cp0.edits));
         }
     }
     if first_dirty.is_none() && options.target.optimize != OptimizePreset::Size {
         let cs0 = run_context_split_pass(&program, code);
         if !cs0.edits.is_empty() {
             const_fold_sites += cs0.split_closures;
-            chain.record_pass(code, &cs0.edits);
-            first_dirty = Some((15, apply_text_edits(code, &cs0.edits)));
+            first_dirty = Some((15, cs0.edits));
         }
     }
     if first_dirty.is_none() {
         let br0 = run_buffer_reclaim_pass(&program, code, &options.target);
         if !br0.edits.is_empty() {
             const_fold_sites += br0.auto_free_sites + br0.pre_await_drop_sites;
-            chain.record_pass(code, &br0.edits);
-            first_dirty = Some((16, apply_text_edits(code, &br0.edits)));
+            first_dirty = Some((16, br0.edits));
         }
     }
     if first_dirty.is_none() {
@@ -469,8 +455,7 @@ fn finish_from_parsed<'a>(
             merge_non_overlapping_edits(&mut batch_edits, ta0.edits);
         }
         if !batch_edits.is_empty() {
-            chain.record_pass(code, &batch_edits);
-            first_dirty = Some((17, apply_text_edits(code, &batch_edits)));
+            first_dirty = Some((17, batch_edits));
         }
     }
     if first_dirty.is_none() && options.target.optimize != OptimizePreset::Size {
@@ -486,24 +471,21 @@ fn finish_from_parsed<'a>(
             merge_non_overlapping_edits(&mut batch_edits, su0.edits);
         }
         if !batch_edits.is_empty() {
-            chain.record_pass(code, &batch_edits);
-            first_dirty = Some((18, apply_text_edits(code, &batch_edits)));
+            first_dirty = Some((18, batch_edits));
         }
     }
     if first_dirty.is_none() {
         let ll0 = run_lambda_lift_pass(&program, code);
         if !ll0.edits.is_empty() {
             const_fold_sites += ll0.hoisted_closures;
-            chain.record_pass(code, &ll0.edits);
-            first_dirty = Some((19, apply_text_edits(code, &ll0.edits)));
+            first_dirty = Some((19, ll0.edits));
         }
     }
     if first_dirty.is_none() {
         let lc0 = run_licm_pass_for_target(&program, code, &options.target);
         if !lc0.edits.is_empty() {
             const_fold_sites += lc0.hoisted_sites;
-            chain.record_pass(code, &lc0.edits);
-            first_dirty = Some((20, apply_text_edits(code, &lc0.edits)));
+            first_dirty = Some((20, lc0.edits));
         }
     }
     if first_dirty.is_none() {
@@ -524,8 +506,7 @@ fn finish_from_parsed<'a>(
             merge_non_overlapping_edits(&mut batch_edits, gm0.edits);
         }
         if !batch_edits.is_empty() {
-            chain.record_pass(code, &batch_edits);
-            first_dirty = Some((21, apply_text_edits(code, &batch_edits)));
+            first_dirty = Some((21, batch_edits));
         }
     }
     if first_dirty.is_none() {
@@ -547,44 +528,39 @@ fn finish_from_parsed<'a>(
             merge_non_overlapping_edits(&mut batch_edits, cs0.edits);
         }
         if !batch_edits.is_empty() {
-            chain.record_pass(code, &batch_edits);
-            first_dirty = Some((22, apply_text_edits(code, &batch_edits)));
+            first_dirty = Some((22, batch_edits));
         }
     }
     if first_dirty.is_none() {
         let lf0 = run_let_float_pass(&program, code);
         if !lf0.edits.is_empty() {
             const_fold_sites += lf0.floated_in_sites;
-            chain.record_pass(code, &lf0.edits);
-            first_dirty = Some((23, apply_text_edits(code, &lf0.edits)));
+            first_dirty = Some((23, lf0.edits));
         }
     }
     if first_dirty.is_none() {
         let lr0 = run_lazy_rodata_pass(&program, code, &options.target);
         if !lr0.edits.is_empty() {
             const_fold_sites += lr0.deferred_literals;
-            chain.record_pass(code, &lr0.edits);
-            first_dirty = Some((24, apply_text_edits(code, &lr0.edits)));
+            first_dirty = Some((24, lr0.edits));
         }
     }
     if first_dirty.is_none() {
         let pl0 = run_const_pool_pass(&program, code);
         if !pl0.edits.is_empty() {
             const_fold_sites += pl0.total_sites();
-            chain.record_pass(code, &pl0.edits);
-            first_dirty = Some((25, apply_text_edits(code, &pl0.edits)));
+            first_dirty = Some((25, pl0.edits));
         }
     }
     if first_dirty.is_none() {
         let fm0 = run_fn_merge_pass_for_target(&program, code, &options.target);
         if !fm0.edits.is_empty() {
             const_fold_sites += fm0.merged_functions;
-            chain.record_pass(code, &fm0.edits);
-            first_dirty = Some((26, apply_text_edits(code, &fm0.edits)));
+            first_dirty = Some((26, fm0.edits));
         }
     }
 
-    let Some((mut stage, mut cur_code)) = first_dirty else {
+    let Some((mut stage, mut first_edits)) = first_dirty else {
         // ZERO optimizer edits — reuse `(allocator, program)` directly into minify!
         let const_fold_ms = round_ms(t_cf.elapsed());
         let t_min = Instant::now();
@@ -618,6 +594,9 @@ fn finish_from_parsed<'a>(
             minify_ms: round_ms(t_min.elapsed()),
         });
     };
+    normalize_token_boundary_edits(code, &mut first_edits);
+    chain.record_pass(code, &first_edits);
+    let mut cur_code = apply_text_edits(code, &first_edits);
 
     // Remaining stages (`1..26`), reusing a single parsed AST across every consecutive
     // no-op stage AND batching non-overlapping edits across independent passes (Odin-style
@@ -878,6 +857,8 @@ fn finish_from_parsed<'a>(
                 }
             };
             if !edits.is_empty() {
+                let mut edits = edits;
+                normalize_token_boundary_edits(&cur_code, &mut edits);
                 chain.record_pass(&cur_code, &edits);
                 next_code = Some(apply_text_edits(&cur_code, &edits));
                 break;
@@ -1249,7 +1230,8 @@ pub fn compile_bundle_with_hints(
             }
         };
 
-        if let Some(edits) = initial_edits {
+        if let Some(mut edits) = initial_edits {
+            normalize_token_boundary_edits(&cur_code, &mut edits);
             chain.record_pass(&cur_code, &edits);
             cur_code = apply_text_edits(&cur_code, &edits);
             prov_valid = false;
@@ -1375,7 +1357,8 @@ pub fn compile_bundle_with_hints(
                 }
                 applied_edits
             };
-            if let Some(edits) = pending {
+            if let Some(mut edits) = pending {
+                normalize_token_boundary_edits(&cur_code, &mut edits);
                 chain.record_pass(&cur_code, &edits);
                 cur_code = apply_text_edits(&cur_code, &edits);
                 prov_valid = false;

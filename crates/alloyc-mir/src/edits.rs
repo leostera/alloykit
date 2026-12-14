@@ -88,6 +88,52 @@ impl TextEdit {
     }
 }
 
+#[inline]
+const fn is_js_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Prevent minified JS token pasting when an AST replacement replaces a punctuation-delimited
+/// node (e.g. `return(0,jsx)(...)`, `return{...}`, `throw[...]`) with an identifier or keyword
+/// (e.g. `__ak_rx_v90`, `__ak_ro0`), which would otherwise merge into `return__ak_rx_v90`.
+///
+/// Mutates `edits` in place BEFORE `EditOffsetChain::record_pass` + `apply_text_edits` so
+/// SourceMap V3 byte offsets stay 100% column-exact.
+pub fn normalize_token_boundary_edits(source: &str, edits: &mut [TextEdit]) {
+    let bytes = source.as_bytes();
+    for edit in edits.iter_mut() {
+        if edit.start >= edit.end || edit.end > bytes.len() || edit.replacement.is_empty() {
+            continue;
+        }
+        let orig_first = bytes[edit.start];
+        let orig_last = bytes[edit.end - 1];
+        if edit.start > 0 {
+            let prev = bytes[edit.start - 1];
+            let repl_first = edit.replacement.as_bytes()[0];
+            let needs_left_space = (is_js_ident_byte(prev)
+                && !is_js_ident_byte(orig_first)
+                && is_js_ident_byte(repl_first))
+                || (prev == b'-' && orig_first != b'-' && repl_first == b'-')
+                || (prev == b'+' && orig_first != b'+' && repl_first == b'+');
+            if needs_left_space {
+                edit.replacement.insert(0, ' ');
+            }
+        }
+        if edit.end < bytes.len() {
+            let next = bytes[edit.end];
+            let repl_last = *edit.replacement.as_bytes().last().unwrap_or(&0);
+            let needs_right_space = (is_js_ident_byte(next)
+                && !is_js_ident_byte(orig_last)
+                && is_js_ident_byte(repl_last))
+                || (next == b'-' && orig_last != b'-' && repl_last == b'-')
+                || (next == b'+' && orig_last != b'+' && repl_last == b'+');
+            if needs_right_space {
+                edit.replacement.push(' ');
+            }
+        }
+    }
+}
+
 /// Apply non-overlapping `TextEdit`s to `source` in a single O(N) linear pass.
 pub fn apply_text_edits(source: &str, edits: &[TextEdit]) -> String {
     if edits.is_empty() {

@@ -992,3 +992,28 @@ console.log("FORWARD_REF_MEMO_OK");
     assert_eq!(check.trim(), "FORWARD_REF_MEMO_OK");
 }
 
+#[test]
+fn react_minified_return_jsx_static_vnode_hoist_preserves_space() {
+    let code = r#"import { jsx as t } from "react/jsx-runtime";
+export function jMe(){return(0,t)("svg",{width:16,height:16,children:(0,t)("path",{d:"M0 0h16v16H0z"})})}
+export function MMe(){return(0,t)("svg",{width:24,height:24,children:(0,t)("path",{d:"M1 1h22v22H1z"})})}
+"#;
+    let (out, res) = transform_only(code, None);
+    assert!(
+        res.compiled_sites > 0,
+        "expected React static VNode hoisting on minified return(0,t)(...), got:\n{out}"
+    );
+    assert!(
+        !out.contains("return__ak_"),
+        "minified `return(0,jsx)(...)` hoist must preserve whitespace after `return`, got:\n{out}"
+    );
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, &out, SourceType::mjs()).parse();
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "compiled React output must parse cleanly: {:?}\n{out}",
+        parsed.diagnostics
+    );
+}
+
+

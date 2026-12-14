@@ -137,28 +137,14 @@ impl<'a> ProgramUnswitchVisitor<'_> {
             _ => return,
         };
 
-        // Collect all variables written anywhere in the loop (init, test, update, body) +
-        // closure-written variables + any variables declared by loop init/left (shadowing outer!).
+        // Collect all variables written OR declared anywhere inside the loop (init, left,
+        // inner block `let`/`const`/`var`, `catch (e)`, nested `function`/`class`) +
+        // closure-written variables. An inner block declaration like `let t = ...` inside a
+        // loop body shadows an outer parameter/local `t` and MUST NEVER be unswitched!
         let mut forbidden = FxHashSet::default();
         collect_written_vars_in_stmt(loop_stmt, &mut forbidden);
+        collect_all_declared_names_in_stmt(loop_stmt, &mut forbidden);
         forbidden.extend(closure_written.iter().cloned());
-        match loop_stmt {
-            Statement::ForStatement(f) => {
-                if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &f.init {
-                    for d in &vd.declarations {
-                        collect_pat_names(&d.id, &mut forbidden);
-                    }
-                }
-            }
-            Statement::ForOfStatement(fo) => {
-                if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &fo.left {
-                    for d in &vd.declarations {
-                        collect_pat_names(&d.id, &mut forbidden);
-                    }
-                }
-            }
-            _ => {}
-        }
 
         let mut scan = LoopCondScanner {
             source: self.source,
@@ -444,6 +430,38 @@ fn collect_pat_names(pat: &BindingPattern<'_>, out: &mut FxHashSet<String>) {
         }
         BindingPattern::AssignmentPattern(a) => collect_pat_names(&a.left, out),
     }
+}
+
+/// Collect EVERY identifier declared anywhere inside `stmt` (variable declarations in loop
+/// headers or nested blocks, catch parameters, nested function/class declarations). Used so
+/// inner-block shadowing (e.g. `for (...) { let t = ...; if (!t) return e; }`) can never be
+/// confused with an outer parameter/local of the same minified name.
+fn collect_all_declared_names_in_stmt(stmt: &Statement<'_>, out: &mut FxHashSet<String>) {
+    struct DeclScan<'o>(&'o mut FxHashSet<String>);
+    impl<'a> Visit<'a> for DeclScan<'_> {
+        fn visit_variable_declarator(&mut self, decl: &oxc_ast::ast::VariableDeclarator<'a>) {
+            collect_pat_names(&decl.id, self.0);
+            walk::walk_variable_declarator(self, decl);
+        }
+        fn visit_catch_parameter(&mut self, param: &oxc_ast::ast::CatchParameter<'a>) {
+            collect_pat_names(&param.pattern, self.0);
+            walk::walk_catch_parameter(self, param);
+        }
+        fn visit_function(&mut self, func: &Function<'a>, _flags: oxc_syntax::scope::ScopeFlags) {
+            if let Some(id) = &func.id {
+                self.0.insert(id.name.as_str().to_string());
+            }
+            // Don't descend into nested function bodies (LoopCondScanner never descends there).
+        }
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+        fn visit_class(&mut self, cls: &oxc_ast::ast::Class<'a>) {
+            if let Some(id) = &cls.id {
+                self.0.insert(id.name.as_str().to_string());
+            }
+        }
+    }
+    let mut scan = DeclScan(out);
+    scan.visit_statement(stmt);
 }
 
 fn stmt_contains_call(stmt: &Statement<'_>) -> bool {

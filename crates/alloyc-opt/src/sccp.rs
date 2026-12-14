@@ -765,6 +765,11 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 collect_written_vars_in_stmt(&f.body, &mut written);
                 state.widen_names(&written);
                 let mut body_state = state.clone();
+                if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &f.init {
+                    for d in &vd.declarations {
+                        self.invalidate_pattern(&d.id, &mut body_state);
+                    }
+                }
                 if let Some(t) = &f.test {
                     self.eval_and_rewrite_expr(t, &mut body_state, false);
                     self.refine_from_guard(t, true, &mut body_state);
@@ -777,6 +782,11 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 collect_written_vars_in_stmt(stmt, &mut written);
                 state.widen_names(&written);
                 let mut body_state = state.clone();
+                if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &fi.left {
+                    for d in &vd.declarations {
+                        self.invalidate_pattern(&d.id, &mut body_state);
+                    }
+                }
                 self.analyze_stmt(&fi.body, &mut body_state);
                 state.widen_names(&written);
             }
@@ -785,6 +795,11 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 collect_written_vars_in_stmt(stmt, &mut written);
                 state.widen_names(&written);
                 let mut body_state = state.clone();
+                if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &fo.left {
+                    for d in &vd.declarations {
+                        self.invalidate_pattern(&d.id, &mut body_state);
+                    }
+                }
                 self.analyze_stmt(&fo.body, &mut body_state);
                 state.widen_names(&written);
             }
@@ -796,6 +811,9 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 state.widen_names(&written);
                 if let Some(handler) = &ts.handler {
                     let mut catch_state = state.clone();
+                    if let Some(param) = &handler.param {
+                        self.invalidate_pattern(&param.pattern, &mut catch_state);
+                    }
                     self.analyze_block_stmts(&handler.body.body, &mut catch_state);
                 }
                 if let Some(fin) = &ts.finalizer {
