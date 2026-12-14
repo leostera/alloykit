@@ -209,6 +209,22 @@ fn v8_runtime_string_dispatch_semantics_and_proto_pollution_safety() {
                 key: "k11".to_string(),
                 body_js: "return 'k11';".to_string(),
             },
+            StringDispatchArm {
+                key: "k12".to_string(),
+                body_js: "return 'k12';".to_string(),
+            },
+            StringDispatchArm {
+                key: "k13".to_string(),
+                body_js: "return 'k13';".to_string(),
+            },
+            StringDispatchArm {
+                key: "k14".to_string(),
+                body_js: "return 'k14';".to_string(),
+            },
+            StringDispatchArm {
+                key: "k15".to_string(),
+                body_js: "return 'k15';".to_string(),
+            },
         ],
         default_js: Some("return 'miss';".to_string()),
     };

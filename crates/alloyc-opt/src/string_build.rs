@@ -97,6 +97,7 @@ impl<'a> StringBuildVisitor<'a> {
                 match_string_let_decl(&stmts[i], self.source)
                 && !ho.closure_written_vars.contains(var_name)
                 && is_supported_loop(&stmts[i + 1])
+                && !has_small_const_trip_count(&stmts[i + 1])
             {
                 let loop_stmt = &stmts[i + 1];
                 // Must not be referenced before declaration (e.g. captured by an earlier closure)
@@ -232,6 +233,74 @@ fn match_string_let_decl<'a>(
         )),
         _ => None,
     }
+}
+
+/// Audit #17 R2: For small constant trip counts (`<= 256`), V8 ConsString and JSC
+/// JSRopeString beat `[].push + .join("")` by 2.7x-3.2x because they avoid array allocation
+/// and polymorphic pushes. Only lower loops with dynamic or large (`> 256`) trip counts.
+fn has_small_const_trip_count(stmt: &Statement<'_>) -> bool {
+    let Statement::ForStatement(f) = stmt else {
+        return false;
+    };
+    let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &f.init else {
+        return false;
+    };
+    if vd.declarations.len() != 1 {
+        return false;
+    }
+    let decl = &vd.declarations[0];
+    let BindingPattern::BindingIdentifier(idx_id) = &decl.id else {
+        return false;
+    };
+    let Some(Expression::NumericLiteral(start_num)) = decl.init.as_ref().map(unwrap_parens) else {
+        return false;
+    };
+    if !start_num.value.is_finite() || start_num.value < 0.0 || start_num.value.fract() != 0.0 {
+        return false;
+    }
+    let Some(Expression::BinaryExpression(test)) = f.test.as_ref().map(unwrap_parens) else {
+        return false;
+    };
+    let inclusive = match test.operator {
+        BinaryOperator::LessThan => false,
+        BinaryOperator::LessEqualThan => true,
+        _ => return false,
+    };
+    let Expression::Identifier(lhs_id) = unwrap_parens(&test.left) else {
+        return false;
+    };
+    if lhs_id.name.as_str() != idx_id.name.as_str() {
+        return false;
+    }
+    let Expression::NumericLiteral(end_num) = unwrap_parens(&test.right) else {
+        return false;
+    };
+    if !end_num.value.is_finite() || end_num.value.fract() != 0.0 {
+        return false;
+    }
+    let Some(upd) = f.update.as_ref().map(unwrap_parens) else {
+        return false;
+    };
+    let step_is_one = match upd {
+        Expression::UpdateExpression(u) => {
+            u.operator == oxc_ast::ast::UpdateOperator::Increment
+                && matches!(
+                    &u.argument,
+                    oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id)
+                        if id.name.as_str() == idx_id.name.as_str()
+                )
+        }
+        _ => false,
+    };
+    if !step_is_one {
+        return false;
+    }
+    let trips = if inclusive {
+        (end_num.value - start_num.value) + 1.0
+    } else {
+        end_num.value - start_num.value
+    };
+    (0.0..=256.0).contains(&trips)
 }
 
 fn is_supported_loop(stmt: &Statement<'_>) -> bool {

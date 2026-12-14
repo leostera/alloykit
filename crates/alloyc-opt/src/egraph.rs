@@ -9,7 +9,7 @@
 //!   implements Algorithm 1 (`LocalPrune`) via B-hypergraph reachability to losslessly prune
 //!   all local-dead cyclic e-nodes before cost-based DAG extraction.
 
-use alloyc_mir::{overlaps_any_span, unwrap_parens, ByteSpan, ScopeStack, TextEdit};
+use alloyc_mir::{SpanSet, unwrap_parens, ByteSpan, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     BinaryExpression, BinaryOperator, BindingPattern, ConditionalExpression, Expression, Function,
     LogicalExpression, LogicalOperator, Program, Statement, UnaryExpression, UnaryOperator,
@@ -36,7 +36,7 @@ pub fn run_egraph_pass(program: &Program<'_>, source: &str) -> EGraphOptOutput {
         locals: ScopeStack::new(),
         const_types: Vec::new(),
         edits: Vec::new(),
-        occupied: Vec::new(),
+        occupied: SpanSet::new(),
         rewritten_sites: 0,
         pruned_dead_enodes: 0,
     };
@@ -1080,7 +1080,7 @@ struct EGraphPassVisitor<'s, 'a> {
     locals: ScopeStack<'a>,
     const_types: Vec<(&'a str, (bool, bool))>,
     edits: Vec<TextEdit>,
-    occupied: Vec<ByteSpan>,
+    occupied: SpanSet,
     rewritten_sites: usize,
     pruned_dead_enodes: usize,
 }
@@ -1127,7 +1127,7 @@ impl<'a> EGraphPassVisitor<'_, 'a> {
             start: expr.span().start as usize,
             end: expr.span().end as usize,
         };
-        if overlaps_any_span(&self.occupied, span) {
+        if self.occupied.overlaps(span) {
             return false;
         }
         // Only run EqSat on compound expressions (>= 2 operators) to avoid O(N) overhead on atoms.
@@ -1167,7 +1167,7 @@ impl<'a> EGraphPassVisitor<'_, 'a> {
         {
             return false;
         }
-        self.occupied.push(span);
+        self.occupied.try_insert(span);
         self.edits.push(TextEdit {
             start: span.start,
             end: span.end,

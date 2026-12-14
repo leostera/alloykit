@@ -1,6 +1,6 @@
 use crate::sourcemap::ClosurePool;
 use alloyc_mir::{
-    analyze_higher_order_vars, overlaps_any_span, pick_safe_prefix, push_binding_names,
+    analyze_higher_order_vars, SpanSet, pick_safe_prefix, push_binding_names,
     push_stmt_decl_names, unwrap_parens, ByteSpan, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
@@ -50,7 +50,7 @@ pub(crate) fn run_context_split_mapped(
         source,
         pool: ClosurePool::new(prefix, origins),
         edits: Vec::new(),
-        claimed: Vec::new(),
+        claimed: SpanSet::new(),
         split_closures: 0,
         fn_depth: 0,
         non_module_locals: ScopeStack::new(),
@@ -76,7 +76,7 @@ struct ContextSplitVisitor<'a, 's> {
     source: &'s str,
     pool: ClosurePool,
     edits: Vec<TextEdit>,
-    claimed: Vec<ByteSpan>,
+    claimed: SpanSet,
     split_closures: usize,
     fn_depth: usize,
     /// Bindings lexically scoped to an enclosing named class expression, named function
@@ -87,10 +87,10 @@ struct ContextSplitVisitor<'a, 's> {
 impl<'a> ContextSplitVisitor<'a, '_> {
     fn try_claim(&mut self, start: usize, end: usize) -> bool {
         let span = ByteSpan::new(start, end);
-        if overlaps_any_span(&self.claimed, span) {
+        if self.claimed.overlaps(span) {
             return false;
         }
-        self.claimed.push(span);
+        self.claimed.try_insert(span);
         true
     }
 

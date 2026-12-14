@@ -1,10 +1,10 @@
 use alloyc_mir::{
-    overlaps_any_span, push_binding_names, push_stmt_decl_names, unwrap_parens, ByteSpan,
+    SpanSet, push_binding_names, push_stmt_decl_names, unwrap_parens, ByteSpan,
     ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, AssignmentOperator, AssignmentTarget,
-    BinaryOperator, BindingPattern, BlockStatement, CallExpression, Declaration, Expression,
+    BinaryOperator, BindingPattern, BlockStatement, CallExpression, Expression,
     ForStatement, ForStatementInit, Function, Program, SimpleAssignmentTarget, Statement,
     UnaryOperator, UpdateOperator, VariableDeclarationKind,
 };
@@ -38,14 +38,17 @@ impl TypedArrayOutput {
 ///    When `view = ta.slice(...)` never escapes, is read-only, and `ta` is never mutated across
 ///    `view`'s live range in the same block.
 pub fn run_typed_array_pass(program: &Program<'_>, source: &str) -> TypedArrayOutput {
-    if !source.contains("Array") {
+    if !source.contains("Array")
+        && !source.contains("padStart")
+        && !source.contains("fromCharCode")
+    {
         return TypedArrayOutput::default();
     }
     let mut visitor = TypedArrayVisitor {
         source,
         scope: ScopeStack::new(),
         edits: Vec::new(),
-        claimed: Vec::new(),
+        claimed: SpanSet::new(),
         copy_loops: 0,
         fill_loops: 0,
         readonly_subarrays: 0,
@@ -129,16 +132,11 @@ fn classify_typed_array_ctor(name: &str) -> Option<TaKind> {
     Some(kind)
 }
 
-#[inline]
-fn is_tracked_ta_global(name: &str) -> bool {
-    classify_typed_array_ctor(name).is_some()
-}
-
 struct TypedArrayVisitor<'a> {
     source: &'a str,
     scope: ScopeStack<'a>,
     edits: Vec<TextEdit>,
-    claimed: Vec<ByteSpan>,
+    claimed: SpanSet,
     copy_loops: usize,
     fill_loops: usize,
     readonly_subarrays: usize,
@@ -147,10 +145,10 @@ struct TypedArrayVisitor<'a> {
 impl<'a> TypedArrayVisitor<'a> {
     fn try_claim(&mut self, start: usize, end: usize) -> bool {
         let span = ByteSpan::new(start, end);
-        if overlaps_any_span(&self.claimed, span) {
+        if self.claimed.overlaps(span) {
             return false;
         }
-        self.claimed.push(span);
+        self.claimed.try_insert(span);
         true
     }
 
@@ -222,6 +220,36 @@ impl<'a> TypedArrayVisitor<'a> {
                     }
                 }
                 continue;
+            }
+
+            // Audit #17 R3 #4a: let s = ""; for (let i = 0; i < a.length; i++) s += a[i].toString(16).padStart(2, "0");
+            // -> guarded a.toHex() fast path (14x V8 / 9.5x JSC; exact fallback for non-Uint8Array or older engines).
+            if idx + 1 < stmts.len()
+                && !self.scope.is_shadowed("Uint8Array")
+                && let Statement::VariableDeclaration(vd) = stmt
+                && vd.kind == VariableDeclarationKind::Let
+                && vd.declarations.len() == 1
+                && let BindingPattern::BindingIdentifier(s_id) = &vd.declarations[0].id
+                && let Some(Expression::StringLiteral(sl)) = vd.declarations[0].init.as_ref().map(unwrap_parens)
+                && sl.value.is_empty()
+                && let Statement::ForStatement(for_stmt) = &stmts[idx + 1]
+                && let Some(arr_name) = match_uint8_hex_loop(for_stmt, s_id.name.as_str())
+                && self.scope.is_shadowed(arr_name)
+            {
+                let fsp = for_stmt.span;
+                if self.try_claim(fsp.start as usize, fsp.end as usize) {
+                    let s_name = s_id.name.as_str();
+                    let orig_for = &self.source[fsp.start as usize..fsp.end as usize];
+                    self.edits.push(TextEdit::new(
+                        fsp.start as usize,
+                        fsp.end as usize,
+                        format!(
+                            "if({arr_name} instanceof Uint8Array&&typeof {arr_name}.toHex===\"function\"){s_name}={arr_name}.byteLength?{arr_name}.toHex():\"\";else {orig_for}"
+                        ),
+                    ));
+                    self.copy_loops += 1;
+                    continue;
+                }
             }
 
             // Patterns A & B: canonical `for (let i = 0; i < bound; i++) dst[i] = ...;`
@@ -470,7 +498,7 @@ impl<'a> TypedArrayVisitor<'a> {
 impl<'a> Visit<'a> for TypedArrayVisitor<'a> {
     fn visit_program(&mut self, program: &Program<'a>) {
         let mark = self.scope.mark();
-        push_tracked_stmt_decls(&program.body, &mut self.scope);
+        push_stmt_decl_names(&program.body, &mut self.scope);
         walk::walk_program(self, program);
         self.scope.pop_to(mark);
     }
@@ -478,18 +506,17 @@ impl<'a> Visit<'a> for TypedArrayVisitor<'a> {
     fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
         let mark = self.scope.mark();
         if let Some(id) = &func.id {
-            self.scope
-                .push_if(id.name.as_str(), is_tracked_ta_global);
+            self.scope.push(id.name.as_str());
         }
         for p in &func.params.items {
-            push_tracked_binding_names(&p.pattern, &mut self.scope);
+            push_binding_names(&p.pattern, &mut self.scope);
         }
         if let Some(r) = &func.params.rest {
-            push_tracked_binding_names(&r.rest.argument, &mut self.scope);
+            push_binding_names(&r.rest.argument, &mut self.scope);
         }
         if let Some(body) = &func.body {
             let bmark = self.scope.mark();
-            push_tracked_stmt_decls(&body.statements, &mut self.scope);
+            push_stmt_decl_names(&body.statements, &mut self.scope);
             self.process_block_stmts(&body.statements);
             self.scope.pop_to(bmark);
         }
@@ -500,14 +527,14 @@ impl<'a> Visit<'a> for TypedArrayVisitor<'a> {
     fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
         let mark = self.scope.mark();
         for p in &arrow.params.items {
-            push_tracked_binding_names(&p.pattern, &mut self.scope);
+            push_binding_names(&p.pattern, &mut self.scope);
         }
         if let Some(r) = &arrow.params.rest {
-            push_tracked_binding_names(&r.rest.argument, &mut self.scope);
+            push_binding_names(&r.rest.argument, &mut self.scope);
         }
         if let ArrowFunctionBody::FunctionBody(body) = &arrow.body {
             let bmark = self.scope.mark();
-            push_tracked_stmt_decls(&body.statements, &mut self.scope);
+            push_stmt_decl_names(&body.statements, &mut self.scope);
             self.process_block_stmts(&body.statements);
             self.scope.pop_to(bmark);
         }
@@ -517,7 +544,7 @@ impl<'a> Visit<'a> for TypedArrayVisitor<'a> {
 
     fn visit_block_statement(&mut self, block: &BlockStatement<'a>) {
         let mark = self.scope.mark();
-        push_tracked_stmt_decls(&block.body, &mut self.scope);
+        push_stmt_decl_names(&block.body, &mut self.scope);
         self.process_block_stmts(&block.body);
         walk::walk_block_statement(self, block);
         self.scope.pop_to(mark);
@@ -530,6 +557,182 @@ impl<'a> Visit<'a> for TypedArrayVisitor<'a> {
         }
         walk::walk_catch_clause(self, clause);
         self.scope.pop_to(mark);
+    }
+
+    // Audit #17 R3 #4b: btoa(String.fromCharCode(...a)) -> guarded a.toBase64() fast path
+    // (50x V8 / 52x JSC; avoids call-stack limit on Uint8Array; exact fallback for non-Uint8Array).
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if !call.optional
+            && call.arguments.len() == 1
+            && !self.scope.is_shadowed("btoa")
+            && !self.scope.is_shadowed("String")
+            && !self.scope.is_shadowed("Uint8Array")
+            && let Expression::Identifier(btoa_id) = unwrap_parens(&call.callee)
+            && btoa_id.name.as_str() == "btoa"
+            && let Some(arg0) = call.arguments[0].as_expression()
+            && let Expression::CallExpression(inner) = unwrap_parens(arg0)
+            && !inner.optional
+            && inner.arguments.len() == 1
+            && let Expression::StaticMemberExpression(sf_me) = unwrap_parens(&inner.callee)
+            && !sf_me.optional
+            && sf_me.property.name.as_str() == "fromCharCode"
+            && let Expression::Identifier(str_id) = unwrap_parens(&sf_me.object)
+            && str_id.name.as_str() == "String"
+            && let oxc_ast::ast::Argument::SpreadElement(sp) = &inner.arguments[0]
+            && let Expression::Identifier(arr_id) = unwrap_parens(&sp.argument)
+            && self.scope.is_shadowed(arr_id.name.as_str())
+        {
+            let csp = call.span;
+            if self.try_claim(csp.start as usize, csp.end as usize) {
+                let a = arr_id.name.as_str();
+                self.edits.push(TextEdit::new(
+                    csp.start as usize,
+                    csp.end as usize,
+                    format!(
+                        "({a} instanceof Uint8Array&&typeof {a}.toBase64===\"function\"?({a}.byteLength?{a}.toBase64():\"\"):btoa(String.fromCharCode(...{a})))"
+                    ),
+                ));
+                self.copy_loops += 1;
+                return;
+            }
+        }
+        walk::walk_call_expression(self, call);
+    }
+}
+
+/// Match canonical for (let i = 0; i < a.length; i++) s += a[i].toString(16).padStart(2, "0");
+/// and return the array identifier a.
+fn match_uint8_hex_loop<'a>(for_stmt: &'a ForStatement<'a>, target_s: &str) -> Option<&'a str> {
+    let Some(ForStatementInit::VariableDeclaration(vd)) = &for_stmt.init else {
+        return None;
+    };
+    if vd.declarations.len() != 1 {
+        return None;
+    }
+    let BindingPattern::BindingIdentifier(idx_id) = &vd.declarations[0].id else {
+        return None;
+    };
+    let idx_name = idx_id.name.as_str();
+    if idx_name == target_s {
+        return None;
+    }
+    if !matches!(
+        vd.declarations[0].init.as_ref().map(unwrap_parens),
+        Some(Expression::NumericLiteral(n)) if n.value == 0.0
+    ) {
+        return None;
+    }
+    let Some(Expression::BinaryExpression(test)) = for_stmt.test.as_ref().map(unwrap_parens) else {
+        return None;
+    };
+    if test.operator != BinaryOperator::LessThan {
+        return None;
+    }
+    let Expression::Identifier(lhs_id) = unwrap_parens(&test.left) else {
+        return None;
+    };
+    if lhs_id.name.as_str() != idx_name {
+        return None;
+    }
+    let Expression::StaticMemberExpression(len_me) = unwrap_parens(&test.right) else {
+        return None;
+    };
+    if len_me.optional || len_me.property.name.as_str() != "length" {
+        return None;
+    }
+    let Expression::Identifier(arr_id) = unwrap_parens(&len_me.object) else {
+        return None;
+    };
+    let arr_name = arr_id.name.as_str();
+    if arr_name == idx_name || arr_name == target_s {
+        return None;
+    }
+    if !for_stmt
+        .update
+        .as_ref()
+        .is_some_and(|u| is_unit_increment(u, idx_name))
+    {
+        return None;
+    }
+
+    let body_stmt = match &for_stmt.body {
+        Statement::BlockStatement(b) if b.body.len() == 1 => &b.body[0],
+        other => other,
+    };
+    let Statement::ExpressionStatement(es) = body_stmt else {
+        return None;
+    };
+    let Expression::AssignmentExpression(assign) = unwrap_parens(&es.expression) else {
+        return None;
+    };
+    if assign.operator != AssignmentOperator::Addition {
+        return None;
+    }
+    let AssignmentTarget::AssignmentTargetIdentifier(s_lhs) = &assign.left else {
+        return None;
+    };
+    if s_lhs.name.as_str() != target_s {
+        return None;
+    }
+    // RHS: a[i].toString(16).padStart(2, "0")
+    let Expression::CallExpression(pad_call) = unwrap_parens(&assign.right) else {
+        return None;
+    };
+    if pad_call.optional || pad_call.arguments.len() != 2 {
+        return None;
+    }
+    if !matches!(
+        pad_call.arguments[0].as_expression().map(unwrap_parens),
+        Some(Expression::NumericLiteral(n)) if n.value == 2.0
+    ) {
+        return None;
+    }
+    if !matches!(
+        pad_call.arguments[1].as_expression().map(unwrap_parens),
+        Some(Expression::StringLiteral(sl)) if sl.value.as_str() == Some("0")
+    ) {
+        return None;
+    }
+    let Expression::StaticMemberExpression(pad_me) = unwrap_parens(&pad_call.callee) else {
+        return None;
+    };
+    if pad_me.optional || pad_me.property.name.as_str() != "padStart" {
+        return None;
+    }
+    let Expression::CallExpression(ts_call) = unwrap_parens(&pad_me.object) else {
+        return None;
+    };
+    if ts_call.optional || ts_call.arguments.len() != 1 {
+        return None;
+    }
+    if !matches!(
+        ts_call.arguments[0].as_expression().map(unwrap_parens),
+        Some(Expression::NumericLiteral(n)) if n.value == 16.0
+    ) {
+        return None;
+    }
+    let Expression::StaticMemberExpression(ts_me) = unwrap_parens(&ts_call.callee) else {
+        return None;
+    };
+    if ts_me.optional || ts_me.property.name.as_str() != "toString" {
+        return None;
+    }
+    let Expression::ComputedMemberExpression(idx_me) = unwrap_parens(&ts_me.object) else {
+        return None;
+    };
+    if idx_me.optional {
+        return None;
+    }
+    let Expression::Identifier(obj_id) = unwrap_parens(&idx_me.object) else {
+        return None;
+    };
+    let Expression::Identifier(prop_id) = unwrap_parens(&idx_me.expression) else {
+        return None;
+    };
+    if obj_id.name.as_str() == arr_name && prop_id.name.as_str() == idx_name {
+        Some(arr_name)
+    } else {
+        None
     }
 }
 
@@ -962,73 +1165,5 @@ impl<'a> Visit<'a> for TaMutationScan<'a> {
             }
         }
         walk::walk_call_expression(self, call);
-    }
-}
-
-fn push_tracked_binding_names<'a>(pat: &BindingPattern<'a>, scope: &mut ScopeStack<'a>) {
-    match pat {
-        BindingPattern::BindingIdentifier(id) => {
-            scope.push_if(id.name.as_str(), is_tracked_ta_global);
-        }
-        BindingPattern::ObjectPattern(obj) => {
-            for p in &obj.properties {
-                push_tracked_binding_names(&p.value, scope);
-            }
-            if let Some(r) = &obj.rest {
-                push_tracked_binding_names(&r.argument, scope);
-            }
-        }
-        BindingPattern::ArrayPattern(arr) => {
-            for el in &arr.elements {
-                if let Some(bp) = el.as_binding_pattern() {
-                    push_tracked_binding_names(bp, scope);
-                }
-            }
-            if let Some(r) = &arr.rest {
-                push_tracked_binding_names(&r.argument, scope);
-            }
-        }
-        BindingPattern::AssignmentPattern(a) => push_tracked_binding_names(&a.left, scope),
-    }
-}
-
-fn push_tracked_stmt_decls<'a>(stmts: &[Statement<'a>], scope: &mut ScopeStack<'a>) {
-    for stmt in stmts {
-        match stmt {
-            Statement::VariableDeclaration(vd) => {
-                for d in &vd.declarations {
-                    push_tracked_binding_names(&d.id, scope);
-                }
-            }
-            Statement::FunctionDeclaration(f) => {
-                if let Some(id) = &f.id {
-                    scope.push_if(id.name.as_str(), is_tracked_ta_global);
-                }
-            }
-            Statement::ClassDeclaration(c) => {
-                if let Some(id) = &c.id {
-                    scope.push_if(id.name.as_str(), is_tracked_ta_global);
-                }
-            }
-            Statement::ExportDeclaration(ed) => match &ed.declaration {
-                Declaration::VariableDeclaration(vd) => {
-                    for d in &vd.declarations {
-                        push_tracked_binding_names(&d.id, scope);
-                    }
-                }
-                Declaration::FunctionDeclaration(f) => {
-                    if let Some(id) = &f.id {
-                        scope.push_if(id.name.as_str(), is_tracked_ta_global);
-                    }
-                }
-                Declaration::ClassDeclaration(c) => {
-                    if let Some(id) = &c.id {
-                        scope.push_if(id.name.as_str(), is_tracked_ta_global);
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
-        }
     }
 }

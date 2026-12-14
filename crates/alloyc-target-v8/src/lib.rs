@@ -254,7 +254,7 @@ mod tests {
         assert!(node.profile().omit_transfer_feature_check);
         assert!(node.tuning.pre_await_drop);
         assert_eq!(node.tuning.auto_free_min_bytes, 4096);
-        assert_eq!(node.tuning.string_dispatch_threshold, 12);
+        assert_eq!(node.tuning.string_dispatch_threshold, 16);
         assert_eq!(node.profile().array_hole_check, ArrayHoleCheck::In);
         assert_eq!(node.profile().object_entries_loop, ObjectEntriesLoop::KeysIndexed);
         assert!(node.profile().prefer_new_array_collect);
@@ -310,7 +310,7 @@ mod tests {
         );
         assert!(small_out.dispatch_stmt.ends_with("else{return -1;}"));
 
-        let mut large_arms = make_arms(12);
+        let mut large_arms = make_arms(16);
         large_arms[0].key = "__proto__".to_string();
         large_arms.push(StringDispatchArm {
             key: "__proto__".to_string(),
@@ -325,7 +325,7 @@ mod tests {
         let decl = large_out
             .hoisted_decl
             .as_deref()
-            .expect("table should be hoisted at >= 12 arms");
+            .expect("table should be hoisted at >= 16 arms");
         assert!(decl.contains("new Map(["));
         assert!(decl.contains("[\"__proto__\",0]"));
         assert!(

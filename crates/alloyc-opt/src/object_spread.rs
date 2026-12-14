@@ -11,7 +11,7 @@
 
 use alloyc_air::{TargetEngine, TargetProfile};
 use alloyc_mir::{
-    is_valid_js_ident, overlaps_any_span, push_binding_names, push_stmt_decl_names, unwrap_parens,
+    is_valid_js_ident, SpanSet, push_binding_names, push_stmt_decl_names, unwrap_parens,
     ByteSpan, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
@@ -55,7 +55,7 @@ pub fn run_object_spread_pass(
         scope: ScopeStack::new(),
         block_shadowed: ScopeStack::new(),
         known_shapes: Vec::new(),
-        occupied: Vec::new(),
+        occupied: SpanSet::new(),
         out: ObjectSpreadOutput::default(),
     };
     visitor.visit_program(program);
@@ -71,7 +71,7 @@ struct ObjectSpreadVisitor<'a, 's, 't> {
     block_shadowed: ScopeStack<'a>,
     /// Stack of function-level known-shape local object literals (`name -> ordered keys`).
     known_shapes: Vec<FxHashMap<String, Vec<String>>>,
-    occupied: Vec<ByteSpan>,
+    occupied: SpanSet,
     out: ObjectSpreadOutput,
 }
 
@@ -85,13 +85,13 @@ impl<'a> ObjectSpreadVisitor<'a, '_, '_> {
             start: span.start as usize,
             end: span.end as usize,
         };
-        if overlaps_any_span(&self.occupied, bs) {
+        if self.occupied.overlaps(bs) {
             return false;
         }
         if self.source[bs.start..bs.end] == replacement {
             return false;
         }
-        self.occupied.push(bs);
+        self.occupied.try_insert(bs);
         self.out.edits.push(TextEdit {
             start: bs.start,
             end: bs.end,

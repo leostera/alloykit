@@ -111,6 +111,9 @@ pub struct TargetProfile {
     /// Coalesce repeated optional-chain properties inside object/array literals into a ternary
     /// (V8 neutral/win; 1.90x slower on JSC/Bun per Audit #17 R2).
     pub coalesce_opt_chain_literals: bool,
+    /// Lower `new TextEncoder().encode(s).byteLength` to `Buffer.byteLength(s, "utf8")`
+    /// when `Buffer` is unshadowed (true on Node & Bun: 9.0x V8 / 5.8x JSC per Audit #17 R3).
+    pub prefer_buffer_byte_length: bool,
 }
 
 pub const CLOUDFLARE_WORKERD_V8: TargetProfile = TargetProfile {
@@ -118,7 +121,7 @@ pub const CLOUDFLARE_WORKERD_V8: TargetProfile = TargetProfile {
     engine: TargetEngine::V8,
     optimize: OptimizePreset::Balanced,
     string_dispatch_mode: StringDispatchMode::MapIntSwitch,
-    string_dispatch_threshold: 12,
+    string_dispatch_threshold: 16,
     auto_free_min_bytes: 4096,
     omit_transfer_feature_check: true,
     pre_await_drop: true,
@@ -146,6 +149,7 @@ pub const CLOUDFLARE_WORKERD_V8: TargetProfile = TargetProfile {
     string_slice_pin_min_len: 13,
     prefer_text_encoder_encode_into: true,
     coalesce_opt_chain_literals: true,
+    prefer_buffer_byte_length: false,
 };
 
 pub const GOOGLE_CHROMIUM_V8: TargetProfile = TargetProfile {
@@ -153,7 +157,7 @@ pub const GOOGLE_CHROMIUM_V8: TargetProfile = TargetProfile {
     engine: TargetEngine::V8,
     optimize: OptimizePreset::Balanced,
     string_dispatch_mode: StringDispatchMode::MapIntSwitch,
-    string_dispatch_threshold: 12,
+    string_dispatch_threshold: 16,
     auto_free_min_bytes: 4096,
     omit_transfer_feature_check: false,
     pre_await_drop: true,
@@ -181,6 +185,7 @@ pub const GOOGLE_CHROMIUM_V8: TargetProfile = TargetProfile {
     string_slice_pin_min_len: 13,
     prefer_text_encoder_encode_into: false,
     coalesce_opt_chain_literals: true,
+    prefer_buffer_byte_length: false,
 };
 
 pub const NODEJS_NODE_V8: TargetProfile = TargetProfile {
@@ -188,7 +193,7 @@ pub const NODEJS_NODE_V8: TargetProfile = TargetProfile {
     engine: TargetEngine::V8,
     optimize: OptimizePreset::Balanced,
     string_dispatch_mode: StringDispatchMode::MapIntSwitch,
-    string_dispatch_threshold: 12,
+    string_dispatch_threshold: 16,
     auto_free_min_bytes: 4096,
     omit_transfer_feature_check: false,
     pre_await_drop: true,
@@ -216,6 +221,7 @@ pub const NODEJS_NODE_V8: TargetProfile = TargetProfile {
     string_slice_pin_min_len: 13,
     prefer_text_encoder_encode_into: false,
     coalesce_opt_chain_literals: true,
+    prefer_buffer_byte_length: true,
 };
 
 pub const OVEN_BUN_JSC: TargetProfile = TargetProfile {
@@ -251,6 +257,7 @@ pub const OVEN_BUN_JSC: TargetProfile = TargetProfile {
     string_slice_pin_min_len: 3,
     prefer_text_encoder_encode_into: true,
     coalesce_opt_chain_literals: false,
+    prefer_buffer_byte_length: true,
 };
 
 pub const APPLE_WEBKIT_JSC: TargetProfile = TargetProfile {
@@ -286,6 +293,7 @@ pub const APPLE_WEBKIT_JSC: TargetProfile = TargetProfile {
     string_slice_pin_min_len: 3,
     prefer_text_encoder_encode_into: false,
     coalesce_opt_chain_literals: false,
+    prefer_buffer_byte_length: false,
 };
 
 pub const MOZILLA_FIREFOX_SPIDERMONKEY: TargetProfile = TargetProfile {
@@ -321,6 +329,7 @@ pub const MOZILLA_FIREFOX_SPIDERMONKEY: TargetProfile = TargetProfile {
     string_slice_pin_min_len: 13,
     prefer_text_encoder_encode_into: false,
     coalesce_opt_chain_literals: false,
+    prefer_buffer_byte_length: false,
 };
 
 pub const ORACLE_GRAALJS: TargetProfile = TargetProfile {
@@ -356,6 +365,7 @@ pub const ORACLE_GRAALJS: TargetProfile = TargetProfile {
     string_slice_pin_min_len: 13,
     prefer_text_encoder_encode_into: false,
     coalesce_opt_chain_literals: false,
+    prefer_buffer_byte_length: false,
 };
 
 pub const GENERIC_ES_ANY: TargetProfile = TargetProfile {
@@ -391,6 +401,7 @@ pub const GENERIC_ES_ANY: TargetProfile = TargetProfile {
     string_slice_pin_min_len: 13,
     prefer_text_encoder_encode_into: false,
     coalesce_opt_chain_literals: false,
+    prefer_buffer_byte_length: false,
 };
 
 impl TargetProfile {

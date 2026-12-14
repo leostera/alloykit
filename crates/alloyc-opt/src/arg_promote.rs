@@ -17,7 +17,7 @@
 //! Deno V8, and Cloudflare `workerd` V8 while shrinking minified call-site bytes.
 
 use alloyc_mir::{
-    analyze_binding_in_stmts, overlaps_any_span, pick_safe_prefix, push_binding_names,
+    analyze_binding_in_stmts, SpanSet, pick_safe_prefix, push_binding_names,
     push_stmt_decl_names, unwrap_parens, AccessKey, ByteSpan, EscapeOptions, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
@@ -610,7 +610,7 @@ pub fn run_arg_promote_pass(program: &Program<'_>, source: &str) -> ArgPromoteOu
     let prefix = pick_safe_prefix(source, "__ak_ap");
     let mut uid = 0usize;
     let mut edits: Vec<TextEdit> = Vec::new();
-    let mut occupied: Vec<ByteSpan> = Vec::new();
+    let mut occupied = SpanSet::new();
     let mut promoted_params = 0usize;
     let mut rewritten_calls = 0usize;
 
@@ -640,7 +640,7 @@ pub fn run_arg_promote_pass(program: &Program<'_>, source: &str) -> ArgPromoteOu
             if !fn_calls.iter().all(|c| c.args.len() > pi) {
                 continue;
             }
-            if overlaps_any_span(&occupied, param.span) {
+            if occupied.overlaps(param.span) {
                 continue;
             }
 
@@ -687,19 +687,21 @@ pub fn run_arg_promote_pass(program: &Program<'_>, source: &str) -> ArgPromoteOu
                     }
 
                     let mut call_spans: Vec<ByteSpan> = Vec::with_capacity(fn_calls.len());
-                    let mut overlap = overlaps_any_span(&occupied, param.span);
+                    let mut batch_spans = SpanSet::new();
+                    let mut overlap = occupied.overlaps(param.span);
                     for c in fn_calls {
                         if let CallArgShape::Object { span, .. } = &c.args[pi] {
                             // Audit #17 (`arg_promote.rs:680`): reject if ANY call span overlaps
                             // `occupied`, `param.span`, OR another call span in the same batch
                             // (e.g. nested `f({ a: f({ a: 1 }) })`) so signature & calls commit atomically!
-                            if overlaps_any_span(&occupied, *span)
-                                || overlaps_any_span(&call_spans, *span)
+                            if occupied.overlaps(*span)
+                                || batch_spans.overlaps(*span)
                                 || (param.span.start < span.end && span.start < param.span.end)
                             {
                                 overlap = true;
                                 break;
                             }
+                            batch_spans.try_insert(*span);
                             call_spans.push(*span);
                         }
                     }
@@ -715,7 +717,7 @@ pub fn run_arg_promote_pass(program: &Program<'_>, source: &str) -> ArgPromoteOu
                         param_decls.push(tmp);
                     }
 
-                    occupied.push(param.span);
+                    occupied.try_insert(param.span);
                     edits.push(TextEdit {
                         start: param.span.start,
                         end: param.span.end,
@@ -736,7 +738,7 @@ pub fn run_arg_promote_pass(program: &Program<'_>, source: &str) -> ArgPromoteOu
                                         .unwrap_or_else(|| "(void 0)".to_string())
                                 })
                                 .collect();
-                            occupied.push(sp);
+                            occupied.try_insert(sp);
                             edits.push(TextEdit {
                                 start: sp.start,
                                 end: sp.end,
@@ -819,7 +821,7 @@ pub fn run_arg_promote_pass(program: &Program<'_>, source: &str) -> ArgPromoteOu
                     let mut call_spans = Vec::with_capacity(fn_calls.len());
                     for c in fn_calls {
                         if let CallArgShape::Object { span, .. } = &c.args[pi] {
-                            if overlaps_any_span(&occupied, *span) {
+                            if occupied.overlaps(*span) {
                                 overlap = true;
                                 break;
                             }
@@ -827,7 +829,7 @@ pub fn run_arg_promote_pass(program: &Program<'_>, source: &str) -> ArgPromoteOu
                         }
                     }
                     for mr in &report.member_reads {
-                        if overlaps_any_span(&occupied, ByteSpan::from_oxc(mr.span)) {
+                        if occupied.overlaps(ByteSpan::from_oxc(mr.span)) {
                             overlap = true;
                             break;
                         }
@@ -845,7 +847,7 @@ pub fn run_arg_promote_pass(program: &Program<'_>, source: &str) -> ArgPromoteOu
                         new_params.push(pn);
                     }
 
-                    occupied.push(param.span);
+                    occupied.try_insert(param.span);
                     edits.push(TextEdit {
                         start: param.span.start,
                         end: param.span.end,
@@ -855,7 +857,7 @@ pub fn run_arg_promote_pass(program: &Program<'_>, source: &str) -> ArgPromoteOu
                     for mr in &report.member_reads {
                         if let AccessKey::Prop(k) = &mr.key {
                             let sp = ByteSpan::from_oxc(mr.span);
-                            occupied.push(sp);
+                            occupied.try_insert(sp);
                             edits.push(TextEdit {
                                 start: sp.start,
                                 end: sp.end,
@@ -878,7 +880,7 @@ pub fn run_arg_promote_pass(program: &Program<'_>, source: &str) -> ArgPromoteOu
                                         .unwrap_or_else(|| "(void 0)".to_string())
                                 })
                                 .collect();
-                            occupied.push(sp);
+                            occupied.try_insert(sp);
                             edits.push(TextEdit {
                                 start: sp.start,
                                 end: sp.end,
@@ -934,7 +936,7 @@ pub fn run_arg_promote_pass(program: &Program<'_>, source: &str) -> ArgPromoteOu
                     let mut call_spans = Vec::with_capacity(fn_calls.len());
                     for c in fn_calls {
                         if let CallArgShape::Tuple { span, .. } = &c.args[pi] {
-                            if overlaps_any_span(&occupied, *span) {
+                            if occupied.overlaps(*span) {
                                 overlap = true;
                                 break;
                             }
@@ -942,7 +944,7 @@ pub fn run_arg_promote_pass(program: &Program<'_>, source: &str) -> ArgPromoteOu
                         }
                     }
                     for mr in &report.member_reads {
-                        if overlaps_any_span(&occupied, ByteSpan::from_oxc(mr.span)) {
+                        if occupied.overlaps(ByteSpan::from_oxc(mr.span)) {
                             overlap = true;
                             break;
                         }
@@ -958,7 +960,7 @@ pub fn run_arg_promote_pass(program: &Program<'_>, source: &str) -> ArgPromoteOu
                         new_params.push(pn);
                     }
 
-                    occupied.push(param.span);
+                    occupied.try_insert(param.span);
                     edits.push(TextEdit {
                         start: param.span.start,
                         end: param.span.end,
@@ -968,7 +970,7 @@ pub fn run_arg_promote_pass(program: &Program<'_>, source: &str) -> ArgPromoteOu
                     for mr in &report.member_reads {
                         if let AccessKey::Index(idx) = mr.key {
                             let sp = ByteSpan::from_oxc(mr.span);
-                            occupied.push(sp);
+                            occupied.try_insert(sp);
                             edits.push(TextEdit {
                                 start: sp.start,
                                 end: sp.end,
@@ -990,7 +992,7 @@ pub fn run_arg_promote_pass(program: &Program<'_>, source: &str) -> ArgPromoteOu
                                         .unwrap_or_else(|| "(void 0)".to_string())
                                 })
                                 .collect();
-                            occupied.push(sp);
+                            occupied.try_insert(sp);
                             edits.push(TextEdit {
                                 start: sp.start,
                                 end: sp.end,

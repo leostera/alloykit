@@ -65,13 +65,16 @@ pub(crate) fn run_licm_mapped(
     let enable_web_jsg =
         target.prefer_native_web_fast_paths && target.omit_transfer_feature_check;
     let allow_url_helpers = enable_web_jsg && target.optimize != OptimizePreset::Size;
+    let allow_split_first = target.optimize != OptimizePreset::Size;
+    let prefer_buffer_byte_length = target.prefer_buffer_byte_length;
     // Fast-path O(1) bailout when none of the hoistable constructors / Web JSG triggers exist.
     let has_base_trigger = source.contains("TextEncoder")
         || source.contains("RegExp")
         || source.contains("Intl")
         || source.contains("Set")
         || source.contains("Map")
-        || source.contains("=>");
+        || source.contains("=>")
+        || (allow_split_first && source.contains(".split("));
     let has_web_trigger = enable_web_jsg
         && (source.contains("TextDecoder")
             || source.contains("Response")
@@ -92,6 +95,8 @@ pub(crate) fn run_licm_mapped(
         top_decls: &top_decls,
         enable_web_jsg,
         allow_url_helpers,
+        allow_split_first,
+        prefer_buffer_byte_length,
         scope: ScopeStack::new(),
         depth: 0,
         in_try: 0,
@@ -1068,12 +1073,16 @@ fn try_lower_response_redirect(
     Some(format!("Response.redirect({loc},{st})"))
 }
 
+const SPLIT_FIRST_HELPER_EXPR: &str = "(s,d)=>{if(typeof s!==\"string\")return s.split(d)[0];const p=s.indexOf(d);return p<0?s:s.slice(0,p)}";
+
 struct LicmVisitor<'a, 't> {
     source: &'a str,
     prefix: String,
     top_decls: &'t FxHashSet<&'a str>,
     enable_web_jsg: bool,
     allow_url_helpers: bool,
+    allow_split_first: bool,
+    prefer_buffer_byte_length: bool,
     scope: ScopeStack<'a>,
     depth: usize,
     in_try: usize,
@@ -1333,6 +1342,103 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
         push_stmt_decls(&program.body, &mut self.scope);
         walk::walk_program(self, program);
         self.scope.pop_to(mark);
+    }
+
+    fn visit_expression(&mut self, expr: &Expression<'a>) {
+        // Audit #17 R3 #5: new TextEncoder().encode(x).byteLength (or .length)
+        // -> Buffer.byteLength(x, "utf8") on Node/Bun (9.0x V8 / 5.8x JSC) or hoisted
+        // 4KB encodeInto scratch on web/workerd (1.40x V8, zero temp allocation).
+        if self.depth > 0
+            && let Expression::StaticMemberExpression(me) = expr
+            && !me.optional
+            && matches!(me.property.name.as_str(), "byteLength" | "length")
+            && !self.scope.is_shadowed("TextEncoder")
+            && !self.top_decls.contains("TextEncoder")
+            && let Expression::CallExpression(call) = unwrap_parens(&me.object)
+            && !call.optional
+            && call.arguments.len() == 1
+            && let Some(arg0) = call.arguments[0].as_expression()
+            && let Expression::StaticMemberExpression(enc_me) = unwrap_parens(&call.callee)
+            && !enc_me.optional
+            && enc_me.property.name.as_str() == "encode"
+            && let Expression::NewExpression(ne) = unwrap_parens(&enc_me.object)
+            && ne.arguments.is_empty()
+            && let Expression::Identifier(te_id) = unwrap_parens(&ne.callee)
+            && te_id.name.as_str() == "TextEncoder"
+        {
+            let arg_sp = arg0.span();
+            let arg_src = self.source[arg_sp.start as usize..arg_sp.end as usize].trim();
+            if self.prefer_buffer_byte_length
+                && !self.scope.is_shadowed("Buffer")
+                && !self.top_decls.contains("Buffer")
+            {
+                let enc = self.intern_hoisted("new TextEncoder()".to_string(), &[]);
+                let helper = self.intern_hoisted(
+                    format!(
+                        "s=>typeof s===\"string\"?Buffer.byteLength(s,\"utf8\"):{enc}.encode(s).byteLength"
+                    ),
+                    &[],
+                );
+                self.edits.push(TextEdit::new(
+                    me.span.start as usize,
+                    me.span.end as usize,
+                    format!("{helper}({arg_src})"),
+                ));
+                self.hoisted_sites += 1;
+                return;
+            }
+            if !self.scope.is_shadowed("Uint8Array") && !self.top_decls.contains("Uint8Array") {
+                let enc = self.intern_hoisted("new TextEncoder()".to_string(), &[]);
+                let tmp = self.intern_hoisted("new Uint8Array(4096)".to_string(), &[]);
+                let helper = self.intern_hoisted(
+                    format!(
+                        "s=>typeof s===\"string\"&&s.length<=1365?{enc}.encodeInto(s,{tmp}).written:{enc}.encode(s).byteLength"
+                    ),
+                    &[],
+                );
+                self.edits.push(TextEdit::new(
+                    me.span.start as usize,
+                    me.span.end as usize,
+                    format!("{helper}({arg_src})"),
+                ));
+                self.hoisted_sites += 1;
+                return;
+            }
+        }
+
+        // Audit #17 R3 #3: s.split(nonEmptyLit)[0] -> zero-alloc indexOf + slice
+        // (33x V8 / 15x JSC; 591B -> 25B; guarded with typeof s === "string").
+        if self.depth > 0
+            && self.allow_split_first
+            && let Expression::ComputedMemberExpression(cme) = expr
+            && !cme.optional
+            && let Expression::NumericLiteral(idx_lit) = unwrap_parens(&cme.expression)
+            && idx_lit.value == 0.0
+            && let Expression::CallExpression(call) = unwrap_parens(&cme.object)
+            && !call.optional
+            && call.arguments.len() == 1
+            && let Some(sep_arg) = call.arguments[0].as_expression()
+            && let Expression::StringLiteral(sep_lit) = unwrap_parens(sep_arg)
+            && sep_lit.value.as_str().is_some_and(|s| !s.is_empty())
+            && let Expression::StaticMemberExpression(sp_me) = unwrap_parens(&call.callee)
+            && !sp_me.optional
+            && sp_me.property.name.as_str() == "split"
+        {
+            let helper = self.intern_hoisted(SPLIT_FIRST_HELPER_EXPR.to_string(), &[]);
+            let obj_sp = sp_me.object.span();
+            let sep_sp = sep_lit.span;
+            let obj_src = self.source[obj_sp.start as usize..obj_sp.end as usize].trim();
+            let sep_src = &self.source[sep_sp.start as usize..sep_sp.end as usize];
+            self.edits.push(TextEdit::new(
+                cme.span.start as usize,
+                cme.span.end as usize,
+                format!("{helper}({obj_src},{sep_src})"),
+            ));
+            self.hoisted_sites += 1;
+            return;
+        }
+
+        walk::walk_expression(self, expr);
     }
 
     fn visit_static_member_expression(

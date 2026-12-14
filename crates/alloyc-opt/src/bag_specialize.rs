@@ -1,6 +1,6 @@
 use alloyc_air::{OptimizePreset, TargetProfile};
 use alloyc_mir::{
-    overlaps_any_span, pick_safe_prefix, push_binding_names, push_stmt_decl_names, unwrap_parens,
+    SpanSet, pick_safe_prefix, push_binding_names, push_stmt_decl_names, unwrap_parens,
     ByteSpan, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
@@ -107,7 +107,7 @@ pub fn run_bag_specialize_pass(
     let mut clones_by_fn: FxHashMap<&str, String> = FxHashMap::default();
     let mut clone_decls = String::new();
     let mut edits: Vec<TextEdit> = Vec::new();
-    let mut claimed: Vec<ByteSpan> = Vec::new();
+    let mut claimed = SpanSet::new();
     let mut specialized_clones = 0usize;
     let mut rewritten_calls = 0usize;
 
@@ -116,7 +116,7 @@ pub fn run_bag_specialize_pass(
             continue;
         };
         let call_span = ByteSpan::new(site.call_start, site.call_end);
-        if overlaps_any_span(&claimed, call_span) {
+        if claimed.overlaps(call_span) {
             continue;
         }
 
@@ -152,7 +152,7 @@ pub fn run_bag_specialize_pass(
             new_args.push(source[s..e].to_string());
         }
 
-        claimed.push(call_span);
+        claimed.try_insert(call_span);
         edits.push(TextEdit::new(
             site.call_start,
             site.call_end,

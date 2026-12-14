@@ -186,7 +186,10 @@ pub fn run_lazy_rodata_pass(
         let cache_var = format!("{prefix_cache}{deferred_literals}");
         let getter_fn = format!("{prefix_get}{deferred_literals}");
 
-        let init_rhs = if use_json_parse {
+        // Audit #17 R2: flat numeric arrays parse faster as native JS literals than
+        // `JSON.parse("[1,2,...]")` on JSC/V8 (2.12ms vs 3.27ms for 20k numbers), while
+        // still getting full lazy startup deferral when uncalled!
+        let init_rhs = if use_json_parse && !is_flat_numeric_array(cand.init_expr) {
             let Some(json_str) = serialize_ast_to_json(cand.init_expr) else {
                 continue;
             };
@@ -232,6 +235,27 @@ pub fn run_lazy_rodata_pass(
         deferred_literals,
         rewritten_reads,
     }
+}
+
+fn is_flat_numeric_array(expr: &Expression<'_>) -> bool {
+    let Expression::ArrayExpression(arr) = unwrap_parens(expr) else {
+        return false;
+    };
+    !arr.elements.is_empty()
+        && arr.elements.iter().all(|el| {
+            let Some(e) = el.as_expression() else {
+                return false;
+            };
+            match unwrap_parens(e) {
+                Expression::NumericLiteral(_) => true,
+                Expression::UnaryExpression(u)
+                    if matches!(u.operator, UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus) =>
+                {
+                    matches!(unwrap_parens(&u.argument), Expression::NumericLiteral(_))
+                }
+                _ => false,
+            }
+        })
 }
 
 fn is_pure_static_json_ast(expr: &Expression<'_>, depth: usize) -> bool {

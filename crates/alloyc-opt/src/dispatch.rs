@@ -1,6 +1,6 @@
 use alloyc_air::{StringDispatchMode, TargetProfile};
 use alloyc_mir::{
-    get_static_string, overlaps_any_span, pick_safe_prefix, unwrap_parens, ByteSpan, TextEdit,
+    get_static_string, SpanSet, pick_safe_prefix, unwrap_parens, ByteSpan, TextEdit,
 };
 use oxc_ast::ast::{
     BinaryOperator, Declaration, Expression, IfStatement, Program, Statement, SwitchStatement,
@@ -98,7 +98,7 @@ pub fn run_dispatch_pass(
         next_id: 0,
         hoisted_decls: Vec::new(),
         edits: Vec::new(),
-        occupied: Vec::new(),
+        occupied: SpanSet::new(),
         lowered_sites: 0,
     };
     visitor.visit_program(program);
@@ -217,7 +217,7 @@ struct DispatchVisitor<'a> {
     next_id: usize,
     hoisted_decls: Vec<String>,
     edits: Vec<TextEdit>,
-    occupied: Vec<ByteSpan>,
+    occupied: SpanSet,
     lowered_sites: usize,
 }
 
@@ -233,7 +233,7 @@ impl<'a> DispatchVisitor<'a> {
             start: sw.span.start as usize,
             end: sw.span.end as usize,
         };
-        if overlaps_any_span(&self.occupied, sw_span) {
+        if self.occupied.overlaps(sw_span) {
             return;
         }
 
@@ -329,7 +329,7 @@ impl<'a> DispatchVisitor<'a> {
                 .push(TextEdit::new(test_start, test_end, format!(" {arm_id}")));
         }
 
-        self.occupied.push(sw_span);
+        self.occupied.try_insert(sw_span);
         self.next_id += 1;
         self.lowered_sites += 1;
     }
@@ -347,7 +347,7 @@ impl<'a> DispatchVisitor<'a> {
             start: ifs.span.start as usize,
             end: ifs.span.end as usize,
         };
-        if overlaps_any_span(&self.occupied, if_span) {
+        if self.occupied.overlaps(if_span) {
             return;
         }
         let mut disc_src: Option<&'a str> = None;
@@ -418,7 +418,7 @@ impl<'a> DispatchVisitor<'a> {
                     out.push_str(&format!("default:{{{fsrc}}}"));
                 }
                 out.push('}');
-                self.occupied.push(if_span);
+                self.occupied.try_insert(if_span);
                 self.edits.push(TextEdit::new(
                     ifs.span.start as usize,
                     ifs.span.end as usize,
@@ -473,7 +473,7 @@ impl<'a> DispatchVisitor<'a> {
         }
         out.push('}');
 
-        self.occupied.push(if_span);
+        self.occupied.try_insert(if_span);
         self.edits.push(TextEdit::new(
             ifs.span.start as usize,
             ifs.span.end as usize,

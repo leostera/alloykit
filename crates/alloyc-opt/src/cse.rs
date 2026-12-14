@@ -14,7 +14,7 @@
 //! replaces it with the existing `const` binding — saving both runtime work and bundle bytes!
 
 use alloyc_mir::{
-    collect_written_vars_in_expr, collect_written_vars_in_stmt, overlaps_any_span,
+    collect_written_vars_in_expr, collect_written_vars_in_stmt, SpanSet,
     push_binding_names, unwrap_parens, ByteSpan, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
@@ -37,7 +37,7 @@ pub fn run_cse_pass(program: &Program<'_>, source: &str) -> CseOutput {
         source,
         top_shadowed: ScopeStack::new(),
         edits: Vec::new(),
-        occupied: Vec::new(),
+        occupied: SpanSet::new(),
         eliminated_sites: 0,
     };
     visitor.visit_program(program);
@@ -51,7 +51,7 @@ struct CseVisitor<'s, 'a> {
     source: &'s str,
     top_shadowed: ScopeStack<'a>,
     edits: Vec<TextEdit>,
-    occupied: Vec<ByteSpan>,
+    occupied: SpanSet,
     eliminated_sites: usize,
 }
 
@@ -287,7 +287,7 @@ struct CseExprRewriter<'s, 'm> {
     locals: &'m FxHashSet<String>,
     math_shadowed: bool,
     edits: &'m mut Vec<TextEdit>,
-    occupied: &'m mut Vec<ByteSpan>,
+    occupied: &'m mut SpanSet,
     eliminated_sites: &'m mut usize,
 }
 
@@ -303,14 +303,14 @@ impl<'a> Visit<'a> for CseExprRewriter<'_, '_> {
             start: expr.span().start as usize,
             end: expr.span().end as usize,
         };
-        if !overlaps_any_span(self.occupied, span)
+        if !self.occupied.overlaps(span)
             && let Some((key, _)) = canonical_pure_key(expr, self.locals, self.math_shadowed)
             && let Some(hit) = self.avail.get(&key)
             && hit.binding.len() < (span.end - span.start)
         {
             // Never replace a binding with itself (already guaranteed by len check, double-safe).
             if self.source[span.start..span.end] != hit.binding {
-                self.occupied.push(span);
+                self.occupied.try_insert(span);
                 self.edits.push(TextEdit {
                     start: span.start,
                     end: span.end,

@@ -16,7 +16,7 @@
 //!    every return path, pure-argument call sites `f(a, b)` fold directly to that literal.
 
 use alloyc_mir::{
-    collect_written_vars_in_stmt, emit_js_string, overlaps_any_span, push_binding_names,
+    collect_written_vars_in_stmt, emit_js_string, SpanSet, push_binding_names,
     push_stmt_decl_names, unwrap_parens, ByteSpan, ConstPrim, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
@@ -858,7 +858,7 @@ pub fn run_ipsccp_pass(program: &Program<'_>, source: &str) -> IpsccpOutput {
     scan.visit_program(program);
 
     let mut edits: Vec<TextEdit> = Vec::new();
-    let mut occupied: Vec<ByteSpan> = Vec::new();
+    let mut occupied = SpanSet::new();
     let mut propagated_params = 0usize;
     let mut folded_returns = 0usize;
 
@@ -876,10 +876,10 @@ pub fn run_ipsccp_pass(program: &Program<'_>, source: &str) -> IpsccpOutput {
         let Some(lit) = emit_const_prim(ret_c) else {
             continue;
         };
-        if overlaps_any_span(&occupied, *call_span) {
+        if occupied.overlaps(*call_span) {
             continue;
         }
-        occupied.push(*call_span);
+        occupied.try_insert(*call_span);
         edits.push(TextEdit {
             start: call_span.start,
             end: call_span.end,
@@ -963,10 +963,10 @@ pub fn run_ipsccp_pass(program: &Program<'_>, source: &str) -> IpsccpOutput {
             let mut applied_any = false;
             for e in repl.edits {
                 let sp = ByteSpan::new(e.start, e.end);
-                if overlaps_any_span(&occupied, sp) {
+                if occupied.overlaps(sp) {
                     continue;
                 }
-                occupied.push(sp);
+                occupied.try_insert(sp);
                 edits.push(e);
                 applied_any = true;
             }

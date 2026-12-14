@@ -22,7 +22,7 @@
 
 use crate::sourcemap::ClosurePool;
 use alloyc_mir::{
-    compute_hoist_insert_pos, overlaps_any_span, pick_safe_prefix, push_binding_names,
+    compute_hoist_insert_pos, SpanSet, pick_safe_prefix, push_binding_names,
     push_stmt_decl_names, unwrap_parens, ByteSpan, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
@@ -84,7 +84,7 @@ pub(crate) fn run_lambda_lift_mapped(
         fn_depth: 0,
         loop_depth: 0,
         pool: ClosurePool::new(prefix, origins),
-        occupied: Vec::new(),
+        occupied: SpanSet::new(),
         edits: Vec::new(),
         hoisted_closures: 0,
     };
@@ -112,7 +112,7 @@ struct LambdaLiftVisitor<'a, 's> {
     fn_depth: usize,
     loop_depth: usize,
     pool: ClosurePool,
-    occupied: Vec<ByteSpan>,
+    occupied: SpanSet,
     edits: Vec<TextEdit>,
     hoisted_closures: usize,
 }
@@ -145,7 +145,7 @@ impl<'a> LambdaLiftVisitor<'a, '_> {
             start: span.start as usize,
             end: span.end as usize,
         };
-        if bs.end - bs.start < min_bytes || overlaps_any_span(&self.occupied, bs) {
+        if bs.end - bs.start < min_bytes || self.occupied.overlaps(bs) {
             return false;
         }
 
@@ -157,7 +157,7 @@ impl<'a> LambdaLiftVisitor<'a, '_> {
         let expr_init = format!("{PURE_OPEN}{raw_src})");
         let hoisted_name = self.pool.intern(expr_init, PURE_OPEN.len(), bs.start..bs.end);
 
-        self.occupied.push(bs);
+        self.occupied.try_insert(bs);
         self.edits.push(TextEdit {
             start: bs.start,
             end: bs.end,

@@ -1,5 +1,5 @@
 use alloyc_mir::{
-    analyze_higher_order_vars, overlaps_any_span, pick_safe_prefix, push_binding_names,
+    analyze_higher_order_vars, SpanSet, pick_safe_prefix, push_binding_names,
     push_stmt_decl_names, unwrap_parens, ByteSpan, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
@@ -45,7 +45,7 @@ pub fn run_capture_project_pass(program: &Program<'_>, source: &str) -> CaptureP
     let mut visitor = CaptureProjectVisitor {
         prefix,
         edits: Vec::new(),
-        claimed: Vec::new(),
+        claimed: SpanSet::new(),
         projected_closures: 0,
         projected_fields: 0,
         uid: 0,
@@ -71,7 +71,7 @@ enum PlainObjOrigin {
 struct CaptureProjectVisitor {
     prefix: String,
     edits: Vec<TextEdit>,
-    claimed: Vec<ByteSpan>,
+    claimed: SpanSet,
     projected_closures: usize,
     projected_fields: usize,
     uid: usize,
@@ -80,10 +80,10 @@ struct CaptureProjectVisitor {
 impl CaptureProjectVisitor {
     fn try_claim(&mut self, start: usize, end: usize) -> bool {
         let span = ByteSpan::new(start, end);
-        if overlaps_any_span(&self.claimed, span) {
+        if self.claimed.overlaps(span) {
             return false;
         }
-        self.claimed.push(span);
+        self.claimed.try_insert(span);
         true
     }
 
@@ -187,7 +187,7 @@ impl CaptureProjectVisitor {
                             v
                         };
                         for &(s, e) in spans {
-                            if overlaps_any_span(&self.claimed, ByteSpan::new(s, e)) {
+                            if self.claimed.overlaps(ByteSpan::new(s, e)) {
                                 all_claimed = false;
                                 break;
                             }

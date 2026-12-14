@@ -20,7 +20,7 @@
 
 use alloyc_mir::{
     analyze_higher_order_vars, collect_written_vars_in_expr, collect_written_vars_in_stmt,
-    overlaps_any_span, unwrap_parens, ByteSpan, TextEdit,
+    SpanSet, unwrap_parens, ByteSpan, TextEdit,
 };
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, BindingPattern, Expression, Function,
@@ -40,7 +40,7 @@ pub struct LetFloatOutput {
 pub fn run_let_float_pass(program: &Program<'_>, source: &str) -> LetFloatOutput {
     let mut visitor = LetFloatVisitor {
         source,
-        occupied: Vec::new(),
+        occupied: SpanSet::new(),
         out: LetFloatOutput::default(),
     };
     visitor.visit_program(program);
@@ -49,7 +49,7 @@ pub fn run_let_float_pass(program: &Program<'_>, source: &str) -> LetFloatOutput
 
 struct LetFloatVisitor<'s> {
     source: &'s str,
-    occupied: Vec<ByteSpan>,
+    occupied: SpanSet,
     out: LetFloatOutput,
 }
 
@@ -89,7 +89,7 @@ impl<'a> LetFloatVisitor<'_> {
                 start: if_stmt.span.start as usize,
                 end: if_stmt.span.end as usize,
             };
-            if overlaps_any_span(&self.occupied, vd_bs) || overlaps_any_span(&self.occupied, if_bs) {
+            if self.occupied.overlaps(vd_bs) || self.occupied.overlaps(if_bs) {
                 continue;
             }
 
@@ -278,13 +278,13 @@ impl<'a> LetFloatVisitor<'_> {
                 start: insert_edit.start,
                 end: insert_edit.end,
             };
-            if overlaps_any_span(&self.occupied, rem_span)
-                || overlaps_any_span(&self.occupied, ins_span)
+            if self.occupied.overlaps(rem_span)
+                || self.occupied.overlaps(ins_span)
             {
                 continue;
             }
-            self.occupied.push(vd_bs);
-            self.occupied.push(if_bs);
+            self.occupied.try_insert(vd_bs);
+            self.occupied.try_insert(if_bs);
             self.out.edits.push(remove_edit);
             self.out.edits.push(insert_edit);
             self.out.floated_in_sites += 1;

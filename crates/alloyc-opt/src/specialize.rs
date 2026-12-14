@@ -24,7 +24,7 @@
 
 use alloyc_air::{OptimizePreset, TargetProfile, CLOUDFLARE_WORKERD_V8};
 use alloyc_mir::{
-    overlaps_any_span, pick_safe_prefix, push_binding_names, unwrap_parens, ByteSpan, ScopeStack,
+    SpanSet, pick_safe_prefix, push_binding_names, unwrap_parens, ByteSpan, ScopeStack,
     TextEdit,
 };
 use oxc_ast::ast::{
@@ -157,14 +157,14 @@ pub fn run_specialize_pass_for_target(
     let mut clone_map: FxHashMap<String, (String, usize, String)> = FxHashMap::default(); // key -> (helper_name, stmt_end, helper_code)
     let mut helper_order: Vec<String> = Vec::new();
     let mut edits: Vec<TextEdit> = Vec::new();
-    let mut occupied: Vec<ByteSpan> = Vec::new();
+    let mut occupied = SpanSet::new();
     let mut rewritten_calls = 0usize;
 
     for call in collector.calls {
         if collector.reassigned.contains(&call.fn_name) {
             continue;
         }
-        if overlaps_any_span(&occupied, call.span) {
+        if occupied.overlaps(call.span) {
             continue;
         }
         let Some(cand) = cands.get(&call.fn_name) else {
@@ -209,7 +209,7 @@ pub fn run_specialize_pass_for_target(
             hname
         };
 
-        occupied.push(call.span);
+        occupied.try_insert(call.span);
         edits.push(TextEdit {
             start: call.span.start,
             end: call.span.end,

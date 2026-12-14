@@ -11,7 +11,7 @@
 //! avoiding per-iteration detached/resizable TypedArray length reloads.
 
 use alloyc_mir::{
-    overlaps_any_span, pick_safe_prefix, push_binding_names, push_stmt_decl_names, unwrap_parens,
+    SpanSet, pick_safe_prefix, push_binding_names, push_stmt_decl_names, unwrap_parens,
     ByteSpan, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
@@ -265,7 +265,7 @@ struct ForOfVisitor<'a> {
     /// `const xs = new Set(...)` ALWAYS shadows outer `const xs = [1]` (Audit #17 Round 3).
     proven_arrays: Vec<FxHashMap<String, bool>>,
     edits: Vec<TextEdit>,
-    occupied: Vec<ByteSpan>,
+    occupied: SpanSet,
     lowered_loops: usize,
     uid: usize,
 }
@@ -418,7 +418,7 @@ impl<'a> ForOfVisitor<'a> {
         let target_span = labeled
             .map(|l| ByteSpan::from_oxc(l.span))
             .unwrap_or_else(|| ByteSpan::from_oxc(fo.span));
-        if overlaps_any_span(&self.occupied, target_span) {
+        if self.occupied.overlaps(target_span) {
             return false;
         }
 
@@ -492,7 +492,7 @@ impl<'a> ForOfVisitor<'a> {
             "{preamble}{label_prefix}for(let {idx}=0,{len}={arr_ident}.length;{idx}<{len};{idx}++){{{kind_kw} {decl_pat_src}={arr_ident}[{idx}];{body_inner}}}"
         );
 
-        self.occupied.push(target_span);
+        self.occupied.try_insert(target_span);
         self.edits.push(TextEdit {
             start: target_span.start,
             end: target_span.end,
@@ -807,7 +807,7 @@ pub fn run_for_of_pass(program: &Program<'_>, source: &str) -> ForOfOutput {
         scope: ScopeStack::new(),
         proven_arrays: Vec::new(),
         edits: Vec::new(),
-        occupied: Vec::new(),
+        occupied: SpanSet::new(),
         lowered_loops: 0,
         uid: 0,
     };

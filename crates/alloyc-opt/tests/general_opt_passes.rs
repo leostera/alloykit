@@ -173,7 +173,7 @@ console.log(JSON.stringify({ res, calls: getCalls() }));
 
 #[test]
 fn dispatch_handles_minified_no_space_case_literals() {
-    let src = r#"export function f(k){switch(k){case`a`:return 1;case"b":return 2;case"c":return 3;case"d":return 4;case"e":return 5;case"f":return 6;case"g":return 7;case"h":return 8;case"i":return 9;case"j":return 10;case"k":return 11;case"l":return 12;default:return 0}}"#;
+    let src = r#"export function f(k){switch(k){case`a`:return 1;case"b":return 2;case"c":return 3;case"d":return 4;case"e":return 5;case"f":return 6;case"g":return 7;case"h":return 8;case"i":return 9;case"j":return 10;case"k":return 11;case"l":return 12;case"m":return 13;case"n":return 14;case"o":return 15;case"p":return 16;default:return 0}}"#;
     let (out, sites) = parse_and_dispatch(src, &CLOUDFLARE_WORKERD_V8);
     assert_eq!(sites, 1);
     assert!(!out.contains("case0:"), "must keep space between case and int:\n{out}");

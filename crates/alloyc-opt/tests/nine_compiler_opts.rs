@@ -52,7 +52,7 @@ fn assert_parses(code: &str) {
 fn tti_profiles_match_four_engine_calibration() {
     let wd = std::hint::black_box(CLOUDFLARE_WORKERD_V8);
     assert_eq!(wd.string_dispatch_mode, StringDispatchMode::MapIntSwitch);
-    assert_eq!(wd.string_dispatch_threshold, 12);
+    assert_eq!(wd.string_dispatch_threshold, 16);
     assert_eq!(wd.object_entries_loop, ObjectEntriesLoop::KeysIndexed);
     assert!(wd.prefer_new_array_collect);
     assert!(wd.fuse_join);
@@ -120,6 +120,10 @@ export function classify(k) {
   else if (k === "j") return 10;
   else if (k === "k") return 11;
   else if (k === "l") return 12;
+  else if (k === "m") return 13;
+  else if (k === "n") return 14;
+  else if (k === "o") return 15;
+  else if (k === "p") return 16;
   else return 0;
 }
 "#;

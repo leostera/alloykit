@@ -16,7 +16,7 @@
 
 use alloyc_air::{StringDispatchMode, TargetProfile, OVEN_BUN_JSC};
 use alloyc_mir::{
-    compute_hoist_insert_pos, emit_js_string, overlaps_any_span, pick_safe_prefix,
+    compute_hoist_insert_pos, emit_js_string, SpanSet, pick_safe_prefix,
     push_binding_names, unwrap_parens, ByteSpan, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
@@ -226,17 +226,17 @@ pub fn run_devirt_pass_for_target(
     }
 
     let mut edits = Vec::new();
-    let mut occupied = Vec::new();
+    let mut occupied = SpanSet::new();
     let mut devirtualized_calls = 0usize;
 
     for (tname, callee_span, target_fn) in analyzer.static_calls {
         if analyzer.escaped_tables.contains(&tname) || analyzer.reassigned_fns.contains(&target_fn) {
             continue;
         }
-        if overlaps_any_span(&occupied, callee_span) {
+        if occupied.overlaps(callee_span) {
             continue;
         }
-        occupied.push(callee_span);
+        occupied.try_insert(callee_span);
         edits.push(TextEdit {
             start: callee_span.start,
             end: callee_span.end,
@@ -272,7 +272,7 @@ pub fn run_devirt_pass_for_target(
         {
             continue;
         }
-        if overlaps_any_span(&occupied, dcall.call_span) {
+        if occupied.overlaps(dcall.call_span) {
             continue;
         }
         let hkey = (dcall.tname.clone(), dcall.arg_srcs.len());
@@ -311,7 +311,7 @@ pub fn run_devirt_pass_for_target(
         } else {
             format!("{},{}", dcall.key_src, dcall.arg_srcs.join(","))
         };
-        occupied.push(dcall.call_span);
+        occupied.try_insert(dcall.call_span);
         edits.push(TextEdit {
             start: dcall.call_span.start,
             end: dcall.call_span.end,

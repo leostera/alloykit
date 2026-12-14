@@ -1,6 +1,6 @@
 use alloyc_air::TargetProfile;
 use alloyc_mir::{
-    overlaps_any_span, push_binding_names, push_stmt_decl_names, unwrap_parens, ByteSpan,
+    SpanSet, push_binding_names, push_stmt_decl_names, unwrap_parens, ByteSpan,
     ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
@@ -34,7 +34,7 @@ pub fn run_shape_opt_pass(
     }
     let mut visitor = ShapeOptVisitor {
         edits: Vec::new(),
-        claimed: Vec::new(),
+        claimed: SpanSet::new(),
         deletes_eliminated: 0,
     };
     visitor.visit_program(program);
@@ -46,17 +46,17 @@ pub fn run_shape_opt_pass(
 
 struct ShapeOptVisitor {
     edits: Vec<TextEdit>,
-    claimed: Vec<ByteSpan>,
+    claimed: SpanSet,
     deletes_eliminated: usize,
 }
 
 impl ShapeOptVisitor {
     fn try_claim(&mut self, start: usize, end: usize) -> bool {
         let span = ByteSpan::new(start, end);
-        if overlaps_any_span(&self.claimed, span) {
+        if self.claimed.overlaps(span) {
             return false;
         }
-        self.claimed.push(span);
+        self.claimed.try_insert(span);
         true
     }
 

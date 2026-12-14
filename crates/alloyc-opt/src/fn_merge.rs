@@ -17,7 +17,7 @@
 
 use alloyc_air::{OptimizePreset, TargetProfile, CLOUDFLARE_WORKERD_V8};
 use alloyc_mir::{
-    compute_hoist_insert_pos, overlaps_any_span, pick_safe_prefix, push_binding_names, ByteSpan,
+    compute_hoist_insert_pos, SpanSet, pick_safe_prefix, push_binding_names, ByteSpan,
     ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
@@ -95,7 +95,7 @@ pub fn run_fn_merge_pass_for_target(
     let insert_pos = compute_hoist_insert_pos(program);
     let mut helpers: Vec<String> = Vec::new();
     let mut edits: Vec<TextEdit> = Vec::new();
-    let mut occupied: Vec<ByteSpan> = Vec::new();
+    let mut occupied = SpanSet::new();
     let mut merged_functions = 0usize;
     let mut estimated_bytes_saved = 0usize;
 
@@ -157,7 +157,7 @@ pub fn run_fn_merge_pass_for_target(
 
         for &idx in &group {
             let c = &candidates[idx];
-            if overlaps_any_span(&occupied, c.body_span) {
+            if occupied.overlaps(c.body_span) {
                 has_overlap = true;
                 break;
             }
@@ -189,7 +189,7 @@ pub fn run_fn_merge_pass_for_target(
         merged_functions += planned.len();
         helpers.push(helper_decl);
         for (span, wrapper) in planned {
-            occupied.push(span);
+            occupied.try_insert(span);
             edits.push(TextEdit {
                 start: span.start,
                 end: span.end,

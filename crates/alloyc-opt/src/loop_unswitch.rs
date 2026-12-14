@@ -26,7 +26,7 @@
 use alloyc_air::{OptimizePreset, TargetProfile};
 use alloyc_mir::{
     analyze_higher_order_vars, apply_text_edits, collect_written_vars_in_stmt,
-    has_hoisted_decl_in_stmt, overlaps_any_span, unwrap_parens, ByteSpan, TextEdit,
+    has_hoisted_decl_in_stmt, SpanSet, unwrap_parens, ByteSpan, TextEdit,
 };
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, BinaryOperator, BindingPattern,
@@ -56,7 +56,7 @@ pub fn run_loop_unswitch_pass(
     }
     let mut visitor = ProgramUnswitchVisitor {
         source,
-        occupied: Vec::new(),
+        occupied: SpanSet::new(),
         out: LoopUnswitchOutput::default(),
     };
     visitor.visit_program(program);
@@ -65,7 +65,7 @@ pub fn run_loop_unswitch_pass(
 
 struct ProgramUnswitchVisitor<'s> {
     source: &'s str,
-    occupied: Vec<ByteSpan>,
+    occupied: SpanSet,
     out: LoopUnswitchOutput,
 }
 
@@ -123,7 +123,7 @@ impl<'a> ProgramUnswitchVisitor<'_> {
         if loop_len == 0 || loop_len > MAX_HIGH_VALUE_LOOP_BYTES {
             return;
         }
-        if overlaps_any_span(&self.occupied, bs) {
+        if self.occupied.overlaps(bs) {
             return;
         }
         if has_hoisted_decl_in_stmt(loop_stmt) {
@@ -183,7 +183,7 @@ impl<'a> ProgramUnswitchVisitor<'_> {
         let loop_src = &self.source[bs.start..bs.end];
         let mut true_edits: Vec<TextEdit> = Vec::with_capacity(cand.occurrences.len());
         let mut false_edits: Vec<TextEdit> = Vec::with_capacity(cand.occurrences.len());
-        let mut seen_occ: Vec<ByteSpan> = Vec::new();
+        let mut seen_occ = SpanSet::new();
         for (occ_span, negated) in &cand.occurrences {
             if occ_span.start < bs.start || occ_span.end > bs.end {
                 continue;
@@ -192,10 +192,10 @@ impl<'a> ProgramUnswitchVisitor<'_> {
                 start: occ_span.start - bs.start,
                 end: occ_span.end - bs.start,
             };
-            if overlaps_any_span(&seen_occ, rel) {
+            if seen_occ.overlaps(rel) {
                 continue;
             }
-            seen_occ.push(rel);
+            seen_occ.try_insert(rel);
             true_edits.push(TextEdit {
                 start: rel.start,
                 end: rel.end,
@@ -215,7 +215,7 @@ impl<'a> ProgramUnswitchVisitor<'_> {
         let loop_false = apply_text_edits(loop_src, &false_edits);
         let replacement = format!("if({}){{{loop_true}}}else{{{loop_false}}}", cand.canonical);
 
-        self.occupied.push(bs);
+        self.occupied.try_insert(bs);
         self.out.edits.push(TextEdit {
             start: bs.start,
             end: bs.end,

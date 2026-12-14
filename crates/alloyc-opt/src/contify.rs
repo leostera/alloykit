@@ -14,7 +14,7 @@
 
 use alloyc_air::{TargetProfile, OVEN_BUN_JSC};
 use alloyc_mir::{
-    overlaps_any_span, push_binding_names, unwrap_parens, ByteSpan, ScopeStack, TextEdit,
+    SpanSet, push_binding_names, unwrap_parens, ByteSpan, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, AssignmentTarget, BindingPattern, CallExpression,
@@ -58,7 +58,7 @@ pub fn run_contify_pass_for_target(
     let mut visitor = ContifyProgramVisitor {
         source,
         edits: Vec::new(),
-        occupied: Vec::new(),
+        occupied: SpanSet::new(),
         eliminated_closures: 0,
         inlined_calls: 0,
     };
@@ -73,7 +73,7 @@ pub fn run_contify_pass_for_target(
 struct ContifyProgramVisitor<'s> {
     source: &'s str,
     edits: Vec<TextEdit>,
-    occupied: Vec<ByteSpan>,
+    occupied: SpanSet,
     eliminated_closures: usize,
     inlined_calls: usize,
 }
@@ -182,7 +182,7 @@ impl ContifyProgramVisitor<'_> {
         }
 
         for cand in cands {
-            if overlaps_any_span(&self.occupied, cand.decl_span) {
+            if self.occupied.overlaps(cand.decl_span) {
                 continue;
             }
             let mut analyzer = ClosureUseAnalyzer {
@@ -214,7 +214,7 @@ impl ContifyProgramVisitor<'_> {
             // Check no overlapping edits among calls or existing occupied spans.
             let mut valid = true;
             for (cspan, _) in &analyzer.calls {
-                if overlaps_any_span(&self.occupied, *cspan) {
+                if self.occupied.overlaps(*cspan) {
                     valid = false;
                     break;
                 }
@@ -239,7 +239,7 @@ impl ContifyProgramVisitor<'_> {
 
             // Emit call replacements + erase closure declaration.
             for (cspan, repl) in analyzer.calls {
-                self.occupied.push(cspan);
+                self.occupied.try_insert(cspan);
                 self.edits.push(TextEdit {
                     start: cspan.start,
                     end: cspan.end,
@@ -248,7 +248,7 @@ impl ContifyProgramVisitor<'_> {
                 self.inlined_calls += 1;
             }
             if cand.decl_stmt_only {
-                self.occupied.push(cand.decl_span);
+                self.occupied.try_insert(cand.decl_span);
                 self.edits.push(TextEdit {
                     start: cand.decl_span.start,
                     end: cand.decl_span.end,

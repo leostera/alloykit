@@ -16,7 +16,7 @@
 
 use alloyc_air::{TargetProfile, OVEN_BUN_JSC};
 use alloyc_mir::{
-    overlaps_any_span, push_binding_names, push_stmt_decl_names, unwrap_parens, ByteSpan,
+    SpanSet, push_binding_names, push_stmt_decl_names, unwrap_parens, ByteSpan,
     ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
@@ -232,7 +232,7 @@ pub fn run_uncurry_pass_for_target(
     };
 
     let mut edits = Vec::new();
-    let mut occupied = Vec::new();
+    let mut occupied = SpanSet::new();
     let mut uncurried_functions = 0usize;
     let mut rewritten_calls = 0usize;
 
@@ -240,14 +240,14 @@ pub fn run_uncurry_pass_for_target(
         if unsafe_cands[idx] || all_call_edits[idx].is_empty() {
             continue;
         }
-        if overlaps_any_span(&occupied, cand.decl_replace_span) {
+        if occupied.overlaps(cand.decl_replace_span) {
             continue;
         }
         let call_edits = std::mem::take(&mut all_call_edits[idx]);
         // Reject overlapping call spans.
         let mut ok = true;
         for (cspan, _) in &call_edits {
-            if overlaps_any_span(&occupied, *cspan) {
+            if occupied.overlaps(*cspan) {
                 ok = false;
                 break;
             }
@@ -269,14 +269,14 @@ pub fn run_uncurry_pass_for_target(
             continue;
         }
 
-        occupied.push(cand.decl_replace_span);
+        occupied.try_insert(cand.decl_replace_span);
         edits.push(TextEdit {
             start: cand.decl_replace_span.start,
             end: cand.decl_replace_span.end,
             replacement: cand.new_decl_src,
         });
         for (cspan, repl) in call_edits {
-            occupied.push(cspan);
+            occupied.try_insert(cspan);
             edits.push(TextEdit {
                 start: cspan.start,
                 end: cspan.end,
