@@ -1339,4 +1339,65 @@ export function renderDynamicCard(input: CardInput) {
       await pair.cleanup();
     }
   });
+
+  test("React.forwardRef (with ...props rest, ref stripping, ref defaults) & React.memo SSR byte-for-byte parity", async () => {
+    const src = `
+import React from "react";
+import { renderToString, renderToStaticMarkup } from "react-dom/server";
+
+const EmailButton = React.forwardRef<
+  HTMLAnchorElement,
+  React.AnchorHTMLAttributes<HTMLAnchorElement> & { target?: string }
+>(({ children, target = "_blank", ...props }, ref) => (
+  <a {...props} ref={ref} target={target}>{children}</a>
+));
+
+const RefProbe = React.forwardRef<HTMLSpanElement, { label: string }>((props, ref) => (
+  <span ref={ref} data-ref={String(ref === null ? "null" : typeof ref)} data-has-ref={String("ref" in props)}>
+    {props.label}
+  </span>
+));
+
+const RefDefault = React.forwardRef<HTMLSpanElement, { label: string }>((props, ref = "DEF" as any) => (
+  <span data-ref={String(ref)}>{props.label}</span>
+));
+
+const MemoCard = React.memo(
+  React.forwardRef<HTMLDivElement, { title: string; id?: string }>(({ title, ...rest }, ref) => (
+    <div {...rest} ref={ref}><h2>{title}</h2></div>
+  )),
+  () => { throw new Error("compare must never run on SSR"); },
+);
+
+export function runForwardRefMemoSsr(href: string, label: string) {
+  const myRef = { current: null };
+  return {
+    btnStatic: renderToStaticMarkup(
+      <EmailButton href={href} className="cta" data-track="hero">{label}</EmailButton>
+    ),
+    btnHydrated: renderToString(
+      <EmailButton href={href} id="btn-1">{label}</EmailButton>
+    ),
+    probeNoRef: renderToString(<RefProbe label={label} />),
+    probeWithRef: renderToString(<RefProbe label={label} ref={myRef} />),
+    refDefault: renderToStaticMarkup(<RefDefault label={label} />),
+    memoCard: renderToString(<MemoCard title={label} id="card-9" />),
+  };
+}
+`;
+    const pair = await buildReactPair<{
+      runForwardRefMemoSsr: (href: string, label: string) => Record<string, string>;
+    }>(src);
+    try {
+      assertZeroEval(pair.compiledCode);
+      const nat = pair.nativeMod.runForwardRefMemoSsr("https://alloykit.dev?a=1&b=2", "Hello <World>");
+      const cmp = pair.compiledMod.runForwardRefMemoSsr("https://alloykit.dev?a=1&b=2", "Hello <World>");
+      expect(cmp).toEqual(nat);
+      if (ASSERT_REACT_OPT || pair.opt.nativeStats.adapter_sites > 0) {
+        expect(pair.compiledCode).not.toContain("react-dom/server");
+      }
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });

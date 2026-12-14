@@ -883,3 +883,112 @@ console.log("LEX_STYLE_OK");
     assert_eq!(check.trim(), "LEX_STYLE_OK");
 }
 
+#[test]
+fn ssr_compiles_react_forward_ref_rest_props_and_memo_wrappers_with_parity() {
+    let src = r#"
+import React from "react";
+import { jsx, jsxs } from "react/jsx-runtime";
+import { renderToString, renderToStaticMarkup } from "react-dom/server";
+
+// Exact resend/react-email component pattern: React.forwardRef with rest-prop forwarding!
+export const Button = React.forwardRef(({ children, target = "_blank", ...props }, ref) =>
+  jsx("a", { ...props, ref, target, children })
+);
+
+// Override precedence check: explicit prop before vs after rest spread.
+const OverrideAfter = React.forwardRef(({ children, ...props }, ref) =>
+  jsx("a", { ...props, ref, target: "_self", children })
+);
+const OverrideBefore = React.forwardRef(({ children, ...props }, ref) =>
+  jsx("a", { target: "_self", ...props, ref, children })
+);
+
+// React.memo(React.forwardRef(...), throwingCompare) — compare must NOT run in SSR!
+const MemoBtn = React.memo(
+  React.forwardRef((props, ref) =>
+    jsxs("button", {
+      ref,
+      "data-ref": String(ref),
+      "data-has-ref": String("ref" in props),
+      children: props.label,
+    })
+  ),
+  () => { throw new Error("compare must not run during SSR"); }
+);
+
+export function renderEmailButton() {
+  return renderToStaticMarkup(
+    jsx(Button, { href: "https://alloykit.dev", className: "cta", children: "Launch" })
+  );
+}
+
+export function renderOverrides() {
+  return renderToStaticMarkup(
+    jsxs("div", {
+      children: [
+        jsx(OverrideAfter, { target: "_blank", id: "a", children: "A" }),
+        jsx(OverrideBefore, { target: "_blank", id: "b", children: "B" }),
+      ],
+    })
+  );
+}
+
+export function renderMemoFwd(refObj) {
+  return [
+    renderToString(jsx(MemoBtn, { label: "NoRef" })),
+    renderToString(jsx(MemoBtn, { label: "WithRef", ref: refObj })),
+  ];
+}
+"#;
+    let (out, res) = transform_only(src, None);
+    let ssr_count = res
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "react.ssr.compiled")
+        .count();
+    assert_eq!(ssr_count, 4, "expected all 4 SSR sites compiled: {:?}\n{out}", res.diagnostics);
+    assert!(
+        res.erased_packages.contains("react-dom"),
+        "expected react-dom erasure when all forwardRef/memo SSR sites compile:\n{out}"
+    );
+    // Fully static React.forwardRef Button with ...props collapses to a constant HTML string!
+    assert!(
+        out.contains(
+            r#""<a href=\"https://alloykit.dev\" class=\"cta\" target=\"_blank\">Launch</a>""#
+        ),
+        "expected constant-folded static HTML for forwardRef Button:\n{out}"
+    );
+
+    let runnable = out
+        .replace(
+            r#"import React from "react";"#,
+            r#"const React = { forwardRef: (fn) => ({ $$typeof: Symbol.for("react.forward_ref"), render: fn }), memo: (t, c) => ({ $$typeof: Symbol.for("react.memo"), type: t, compare: c || null }) };"#,
+        )
+        .replace(
+            r#"import { jsx, jsxs } from "react/jsx-runtime";"#,
+            "const jsx = (t, p) => ({ type: t, props: p }), jsxs = jsx;",
+        );
+    let check = eval_node_esm(
+        &runnable,
+        r#"
+const btn = renderEmailButton();
+if (btn !== '<a href="https://alloykit.dev" class="cta" target="_blank">Launch</a>') {
+  throw new Error("button mismatch: " + btn);
+}
+const ov = renderOverrides();
+if (ov !== '<div><a target="_self" id="a">A</a><a target="_blank" id="b">B</a></div>') {
+  throw new Error("override mismatch: " + ov);
+}
+const [m1, m2] = renderMemoFwd({ current: null });
+if (m1 !== '<button data-ref="null" data-has-ref="false">NoRef</button>') {
+  throw new Error("memo no-ref mismatch: " + m1);
+}
+if (m2 !== '<button data-ref="[object Object]" data-has-ref="false">WithRef</button>') {
+  throw new Error("memo with-ref mismatch: " + m2);
+}
+console.log("FORWARD_REF_MEMO_OK");
+"#,
+    );
+    assert_eq!(check.trim(), "FORWARD_REF_MEMO_OK");
+}
+

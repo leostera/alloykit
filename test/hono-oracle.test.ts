@@ -895,4 +895,61 @@ describe("@alloykit/hono differential oracle", () => {
       await pair.cleanup();
     }
   });
+
+  test("Multi-file default-exported sub-app aliases (var posts_default = app) & inline route(new Hono()) strip hono 100%", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "alloykit-hono-subalias-"));
+    try {
+      await writeFile(
+        join(dir, "posts.ts"),
+        `
+        import { Hono } from "hono";
+        const app = new Hono();
+        app.get("/", (c) => c.json({ posts: ["a", "b"] }));
+        app.get("/:slug", (c) => c.json({ slug: c.req.param("slug") }));
+        export default app;
+        `,
+        "utf8",
+      );
+      await writeFile(
+        join(dir, "entry.ts"),
+        `
+        import { Hono } from "hono";
+        import posts from "./posts.ts";
+        const app = new Hono();
+        app.route("/posts", posts);
+        app.route("/meta", new Hono().get("/ping", (c) => c.text("pong")));
+        export default app;
+        `,
+        "utf8",
+      );
+      const natOut = join(dir, "nat.mjs");
+      const cmpOut = join(dir, "cmp.mjs");
+      await esbuild.build({
+        entryPoints: [join(dir, "entry.ts")],
+        bundle: true,
+        format: "esm",
+        platform: "neutral",
+        sourcemap: true,
+        outfile: natOut,
+        nodePaths: [join(process.cwd(), "node_modules")],
+      });
+      const opt = await compileNativeBundleWithOracle(await readFile(natOut, "utf8"), {
+        filePath: natOut,
+        sourceMap: await readFile(`${natOut}.map`, "utf8"),
+        minify: true,
+      });
+      await writeFile(cmpOut, opt.code, "utf8");
+      assertHonoStrippedAndSafe(opt.code);
+      const natMod = (await import(pathToFileURL(natOut).href)) as { default: { fetch: (r: Request) => Promise<Response> | Response } };
+      const cmpMod = (await import(pathToFileURL(cmpOut).href)) as { default: { fetch: (r: Request) => Promise<Response> | Response } };
+      for (const path of ["/posts", "/posts/hello-world", "/meta/ping", "/missing"]) {
+        const nRes = await natMod.default.fetch(new Request(`http://localhost${path}`));
+        const cRes = await cmpMod.default.fetch(new Request(`http://localhost${path}`));
+        expect(cRes.status).toBe(nRes.status);
+        expect(await cRes.text()).toBe(await nRes.text());
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

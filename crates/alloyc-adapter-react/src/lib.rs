@@ -79,6 +79,8 @@ impl BundleAdapter for ReactAdapter {
                 ReactBindingKind::JsxDev => Some(("react/jsx-dev-runtime", Some("jsxDEV"), false)),
                 ReactBindingKind::CreateElement => Some(("react", Some("createElement"), false)),
                 ReactBindingKind::Fragment => Some(("react", Some("Fragment"), false)),
+                ReactBindingKind::ForwardRef => Some(("react", Some("forwardRef"), false)),
+                ReactBindingKind::Memo => Some(("react", Some("memo"), false)),
                 ReactBindingKind::RenderToString => {
                     Some(("react-dom", Some("renderToString"), false))
                 }

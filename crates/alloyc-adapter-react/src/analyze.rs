@@ -33,6 +33,8 @@ pub enum ReactBindingKind {
     JsxDev,
     CreateElement,
     Fragment,
+    ForwardRef,
+    Memo,
     RenderToString,
     RenderToStaticMarkup,
     ReactNamespace,
@@ -489,6 +491,16 @@ fn apply_cross_chunk_origin(
                     .insert(local.to_string(), ReactBindingKind::Fragment);
                 return;
             }
+            "forwardRef" => {
+                info.bindings
+                    .insert(local.to_string(), ReactBindingKind::ForwardRef);
+                return;
+            }
+            "memo" => {
+                info.bindings
+                    .insert(local.to_string(), ReactBindingKind::Memo);
+                return;
+            }
             "renderToString" => {
                 info.bindings
                     .insert(local.to_string(), ReactBindingKind::RenderToString);
@@ -656,9 +668,14 @@ fn collect_esm_import(
                             "Fragment" => {
                                 info.bindings.insert(local, ReactBindingKind::Fragment);
                             }
+                            "forwardRef" => {
+                                info.bindings.insert(local, ReactBindingKind::ForwardRef);
+                            }
+                            "memo" => {
+                                info.bindings.insert(local, ReactBindingKind::Memo);
+                            }
                             "Suspense" | "StrictMode" | "Profiler" | "Component"
-                            | "PureComponent" | "createContext" | "lazy" | "forwardRef"
-                            | "memo" => {
+                            | "PureComponent" | "createContext" | "lazy" => {
                                 info.bindings
                                     .insert(local, ReactBindingKind::UnsupportedReactSpecial);
                             }
@@ -1024,6 +1041,8 @@ fn lookup_namespace_member(ns_kind: ReactBindingKind, prop: &str) -> Option<Reac
             Some(ReactBindingKind::CreateElement)
         }
         (ReactBindingKind::ReactNamespace, "Fragment") => Some(ReactBindingKind::Fragment),
+        (ReactBindingKind::ReactNamespace, "forwardRef") => Some(ReactBindingKind::ForwardRef),
+        (ReactBindingKind::ReactNamespace, "memo") => Some(ReactBindingKind::Memo),
         (ReactBindingKind::ReactDomServerNamespace, "renderToString") => {
             Some(ReactBindingKind::RenderToString)
         }
@@ -1435,6 +1454,9 @@ struct PureFnComp<'a> {
     is_async_or_gen: bool,
     is_closed: bool,
     has_hooks: bool,
+    /// True when wrapped in `React.forwardRef(render)`: SSR strips `ref` from props
+    /// and passes `ref` (or `null` if omitted) as the 2nd parameter.
+    is_forward_ref: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1452,6 +1474,7 @@ fn collect_top_level_components<'a>(
         alloyc_mir::collect_written_vars_in_stmt(s, &mut written_top_vars);
     }
     let mut map = FxHashMap::default();
+    let mut deferred_wrappers: Vec<(String, &'a CallExpression<'a>)> = Vec::new();
     for stmt in &ctx.program.body {
         let stmt_span = span_to_byte(stmt.span());
         if info.is_in_library_stmt(stmt_span) {
@@ -1460,7 +1483,7 @@ fn collect_top_level_components<'a>(
         match stmt {
             Statement::FunctionDeclaration(f) => {
                 if let Some(id) = &f.id
-                    && let Some(c) = build_fn_component(id.name.as_str(), f, info)
+                    && let Some(c) = build_fn_component(id.name.as_str(), f, info, false)
                 {
                     map.insert(id.name.to_string(), ComponentKind::PureFn(c));
                 }
@@ -1476,12 +1499,18 @@ fn collect_top_level_components<'a>(
                 }
             }
             Statement::VariableDeclaration(vd) => {
-                collect_var_components(vd, &written_top_vars, info, &mut map);
+                collect_var_components(
+                    vd,
+                    &written_top_vars,
+                    info,
+                    &mut map,
+                    &mut deferred_wrappers,
+                );
             }
             Statement::ExportDeclaration(exp) => match &exp.declaration {
                 Declaration::FunctionDeclaration(f) => {
                     if let Some(id) = &f.id
-                        && let Some(c) = build_fn_component(id.name.as_str(), f, info)
+                        && let Some(c) = build_fn_component(id.name.as_str(), f, info, false)
                     {
                         map.insert(id.name.to_string(), ComponentKind::PureFn(c));
                     }
@@ -1497,14 +1526,20 @@ fn collect_top_level_components<'a>(
                     }
                 }
                 Declaration::VariableDeclaration(vd) => {
-                    collect_var_components(vd, &written_top_vars, info, &mut map);
+                    collect_var_components(
+                        vd,
+                        &written_top_vars,
+                        info,
+                        &mut map,
+                        &mut deferred_wrappers,
+                    );
                 }
                 _ => {}
             },
             Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
                 ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
                     if let Some(id) = &f.id
-                        && let Some(c) = build_fn_component(id.name.as_str(), f, info)
+                        && let Some(c) = build_fn_component(id.name.as_str(), f, info, false)
                     {
                         map.insert(id.name.to_string(), ComponentKind::PureFn(c));
                     }
@@ -1522,6 +1557,33 @@ fn collect_top_level_components<'a>(
                 _ => {}
             },
             _ => {}
+        }
+    }
+
+    // Resolve wrapped components (`React.forwardRef(Comp)`, `React.memo(Comp)`, nested
+    // `React.memo(React.forwardRef(...))`) up to a small fixpoint so order of declarations
+    // never prevents unwrapping.
+    for _ in 0..4 {
+        let mut resolved_any = false;
+        let mut remaining = Vec::new();
+        for (name, call) in deferred_wrappers {
+            if let Some(kind) = classify_wrapper_call(&name, call, info, &map) {
+                if !matches!(kind, ComponentKind::UnsupportedWrapper(_)) {
+                    resolved_any = true;
+                }
+                map.insert(name, kind);
+            } else {
+                remaining.push((name, call));
+            }
+        }
+        deferred_wrappers = remaining;
+        if !resolved_any || deferred_wrappers.is_empty() {
+            break;
+        }
+    }
+    for (name, call) in deferred_wrappers {
+        if let Some(kind) = classify_wrapper_call(&name, call, info, &map) {
+            map.insert(name, kind);
         }
     }
 
@@ -1574,11 +1636,36 @@ fn check_comp_closed_with_peers(
     chk.safe
 }
 
+fn build_arrow_component<'a>(
+    name: &str,
+    arrow: &'a oxc_ast::ast::ArrowFunctionExpression<'a>,
+    arrow_expr: &'a Expression<'a>,
+    info: &ReactModuleInfo,
+    is_forward_ref: bool,
+) -> Option<PureFnComp<'a>> {
+    let body = match &arrow.body {
+        ArrowFunctionBody::FunctionBody(fb) => CompBody::Block(fb),
+        other => CompBody::Expr(other.as_expression()?),
+    };
+    let is_closed = check_arrow_component_closed(arrow, info);
+    let has_hooks = expr_contains_react_hook(arrow_expr);
+    Some(PureFnComp {
+        name: name.to_string(),
+        params: &arrow.params,
+        body,
+        is_async_or_gen: arrow.r#async,
+        is_closed,
+        has_hooks,
+        is_forward_ref,
+    })
+}
+
 fn collect_var_components<'a>(
     vd: &'a oxc_ast::ast::VariableDeclaration<'a>,
     written_top_vars: &FxHashSet<String>,
     info: &ReactModuleInfo,
     map: &mut FxHashMap<String, ComponentKind<'a>>,
+    deferred_wrappers: &mut Vec<(String, &'a CallExpression<'a>)>,
 ) {
     for decl in &vd.declarations {
         let BindingPattern::BindingIdentifier(id) = &decl.id else {
@@ -1593,31 +1680,13 @@ fn collect_var_components<'a>(
         let init_u = unwrap_parens(init);
         match init_u {
             Expression::ArrowFunctionExpression(arrow) => {
-                let body = match &arrow.body {
-                    ArrowFunctionBody::FunctionBody(fb) => CompBody::Block(fb),
-                    other => {
-                        let Some(e) = other.as_expression() else {
-                            continue;
-                        };
-                        CompBody::Expr(e)
-                    }
-                };
-                let is_closed = check_arrow_component_closed(arrow, info);
-                let has_hooks = expr_contains_react_hook(init_u);
-                map.insert(
-                    id.name.to_string(),
-                    ComponentKind::PureFn(PureFnComp {
-                        name: id.name.to_string(),
-                        params: &arrow.params,
-                        body,
-                        is_async_or_gen: arrow.r#async,
-                        is_closed,
-                        has_hooks,
-                    }),
-                );
+                if let Some(c) = build_arrow_component(id.name.as_str(), arrow, init_u, info, false)
+                {
+                    map.insert(id.name.to_string(), ComponentKind::PureFn(c));
+                }
             }
             Expression::FunctionExpression(f) => {
-                if let Some(c) = build_fn_component(id.name.as_str(), f, info) {
+                if let Some(c) = build_fn_component(id.name.as_str(), f, info, false) {
                     map.insert(id.name.to_string(), ComponentKind::PureFn(c));
                 }
             }
@@ -1630,8 +1699,14 @@ fn collect_var_components<'a>(
                 );
             }
             Expression::CallExpression(call) => {
-                if let Some(kind) = classify_wrapper_call(call, info) {
-                    map.insert(id.name.to_string(), kind);
+                if let Some(kind) = classify_wrapper_call(id.name.as_str(), call, info, map) {
+                    if matches!(kind, ComponentKind::UnsupportedWrapper(_)) {
+                        // Retry after all top-level components are collected in case the wrapped
+                        // identifier was declared later in the file.
+                        deferred_wrappers.push((id.name.to_string(), call));
+                    } else {
+                        map.insert(id.name.to_string(), kind);
+                    }
                 }
             }
             _ => {}
@@ -1643,6 +1718,7 @@ fn build_fn_component<'a>(
     name: &str,
     func: &'a Function<'a>,
     info: &ReactModuleInfo,
+    is_forward_ref: bool,
 ) -> Option<PureFnComp<'a>> {
     let body = func.body.as_ref()?;
     let mut hook_chk = HookDetector { found: false };
@@ -1655,6 +1731,7 @@ fn build_fn_component<'a>(
         is_async_or_gen: func.r#async || func.generator,
         is_closed,
         has_hooks: hook_chk.found,
+        is_forward_ref,
     })
 }
 
@@ -1784,28 +1861,126 @@ fn class_has_error_boundary(cls: &oxc_ast::ast::Class<'_>) -> bool {
     })
 }
 
-fn classify_wrapper_call<'a>(
-    call: &CallExpression<'_>,
+fn is_react_namespace_expr(expr: &Expression<'_>, info: &ReactModuleInfo) -> bool {
+    match unwrap_parens(expr) {
+        Expression::Identifier(obj) => {
+            info.bindings.get(obj.name.as_str()) == Some(&ReactBindingKind::ReactNamespace)
+        }
+        // Esbuild CJS interop: `import_react.default.forwardRef(...)`
+        Expression::StaticMemberExpression(inner)
+            if inner.property.name.as_str() == "default" =>
+        {
+            matches!(
+                unwrap_parens(&inner.object),
+                Expression::Identifier(obj)
+                    if info.bindings.get(obj.name.as_str()) == Some(&ReactBindingKind::ReactNamespace)
+            )
+        }
+        _ => false,
+    }
+}
+
+fn unwrap_wrapper_callee<'a>(
+    call: &'a CallExpression<'a>,
     info: &ReactModuleInfo,
-) -> Option<ComponentKind<'a>> {
-    let callee_name = match unwrap_parens(&call.callee) {
-        Expression::Identifier(id) => Some(id.name.as_str()),
-        Expression::StaticMemberExpression(m) => {
-            if let Expression::Identifier(obj) = unwrap_parens(&m.object)
-                && info.bindings.get(obj.name.as_str()) == Some(&ReactBindingKind::ReactNamespace)
-            {
-                Some(m.property.name.as_str())
-            } else {
-                None
+) -> Option<&'static str> {
+    match unwrap_parens(&call.callee) {
+        Expression::Identifier(id) => match info.bindings.get(id.name.as_str()) {
+            Some(ReactBindingKind::ForwardRef) => Some("forwardRef"),
+            Some(ReactBindingKind::Memo) => Some("memo"),
+            _ => match id.name.as_str() {
+                "createContext" => Some("createContext"),
+                "lazy" => Some("lazy"),
+                "forwardRef" => Some("forwardRef"),
+                "memo" => Some("memo"),
+                _ => None,
+            },
+        },
+        Expression::StaticMemberExpression(m) if is_react_namespace_expr(&m.object, info) => {
+            match m.property.name.as_str() {
+                "createContext" => Some("createContext"),
+                "lazy" => Some("lazy"),
+                "forwardRef" => Some("forwardRef"),
+                "memo" => Some("memo"),
+                _ => None,
             }
         }
         _ => None,
-    }?;
+    }
+}
+
+fn classify_wrapper_call<'a>(
+    name: &str,
+    call: &'a CallExpression<'a>,
+    info: &ReactModuleInfo,
+    existing: &FxHashMap<String, ComponentKind<'a>>,
+) -> Option<ComponentKind<'a>> {
+    let callee_name = unwrap_wrapper_callee(call, info)?;
     match callee_name {
         "createContext" => Some(ComponentKind::ContextObject),
         "lazy" => Some(ComponentKind::UnsupportedWrapper("React.lazy")),
-        "forwardRef" => Some(ComponentKind::UnsupportedWrapper("React.forwardRef")),
-        "memo" => Some(ComponentKind::UnsupportedWrapper("React.memo")),
+        "forwardRef" => {
+            let arg0 = call.arguments.first().and_then(|a| a.as_expression())?;
+            let inner = unwrap_parens(arg0);
+            match inner {
+                Expression::ArrowFunctionExpression(arrow) => {
+                    if let Some(c) = build_arrow_component(name, arrow, inner, info, true) {
+                        return Some(ComponentKind::PureFn(c));
+                    }
+                }
+                Expression::FunctionExpression(f) => {
+                    if let Some(c) = build_fn_component(name, f, info, true) {
+                        return Some(ComponentKind::PureFn(c));
+                    }
+                }
+                Expression::Identifier(id) => {
+                    if let Some(ComponentKind::PureFn(c)) = existing.get(id.name.as_str())
+                        && !c.is_forward_ref
+                    {
+                        let mut cloned = c.clone();
+                        cloned.name = name.to_string();
+                        cloned.is_forward_ref = true;
+                        return Some(ComponentKind::PureFn(cloned));
+                    }
+                }
+                _ => {}
+            }
+            Some(ComponentKind::UnsupportedWrapper("React.forwardRef"))
+        }
+        "memo" => {
+            // On SSR (`renderToString` / `renderToStaticMarkup`), React never invokes `compare`
+            // and delegates directly to `type.type`.
+            let arg0 = call.arguments.first().and_then(|a| a.as_expression())?;
+            let inner = unwrap_parens(arg0);
+            match inner {
+                Expression::ArrowFunctionExpression(arrow) => {
+                    if let Some(c) = build_arrow_component(name, arrow, inner, info, false) {
+                        return Some(ComponentKind::PureFn(c));
+                    }
+                }
+                Expression::FunctionExpression(f) => {
+                    if let Some(c) = build_fn_component(name, f, info, false) {
+                        return Some(ComponentKind::PureFn(c));
+                    }
+                }
+                Expression::CallExpression(nested_call) => {
+                    if let Some(kind) = classify_wrapper_call(name, nested_call, info, existing) {
+                        return Some(kind);
+                    }
+                }
+                Expression::Identifier(id) => {
+                    if let Some(kind) = existing.get(id.name.as_str()) {
+                        let mut cloned = kind.clone();
+                        if let ComponentKind::PureFn(c) = &mut cloned {
+                            c.name = name.to_string();
+                        }
+                        return Some(cloned);
+                    }
+                }
+                _ => {}
+            }
+            Some(ComponentKind::UnsupportedWrapper("React.memo"))
+        }
         _ => None,
     }
 }
@@ -2264,6 +2439,7 @@ impl<'a> Visit<'a> for SsrProgramWalker<'a, '_> {
                 scope: &self.scope,
                 active_components: FxHashSet::default(),
                 prop_subst: FxHashMap::default(),
+                rest_prop_subst: FxHashMap::default(),
                 ssr_helpers: self.ssr_helpers,
                 helper_cache: &mut self.helper_cache,
             };
@@ -2341,6 +2517,19 @@ fn is_opaque_ssr_root(node: &SsrNodeIr) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PropSubstVal<'a> {
+    Expr(&'a Expression<'a>),
+    Null,
+}
+
+#[derive(Clone)]
+struct PassedProp<'a> {
+    key: String,
+    val: PropSubstVal<'a>,
+    from_rest: bool,
+}
+
 struct SsrLowerer<'a, 'b> {
     ctx: &'b AdapterContext<'a>,
     info: &'b ReactModuleInfo,
@@ -2349,7 +2538,8 @@ struct SsrLowerer<'a, 'b> {
     mode: SsrMode,
     scope: &'b ScopeStack<'a>,
     active_components: FxHashSet<String>,
-    prop_subst: FxHashMap<String, &'a Expression<'a>>,
+    prop_subst: FxHashMap<String, PropSubstVal<'a>>,
+    rest_prop_subst: FxHashMap<String, Vec<(String, PropSubstVal<'a>)>>,
     ssr_helpers: &'b mut Vec<SsrHelperFnIr>,
     helper_cache: &'b mut FxHashMap<(String, SsrMode), usize>,
 }
@@ -2425,10 +2615,17 @@ impl<'a> SsrLowerer<'a, '_> {
             // Evaluate caller's argument expression in the caller's scope (NOT the callee's
             // `prop_subst`), preventing self-referential recursion on `<Page title={title} />`
             // and swapped-prop capture on `<Comp a={b} b={a} />`.
-            let saved = std::mem::take(&mut self.prop_subst);
-            let res = self.lower_expr(subst);
-            self.prop_subst = saved;
-            return res;
+            match subst {
+                PropSubstVal::Null => return Ok(SsrNodeIr::Empty),
+                PropSubstVal::Expr(e) => {
+                    let saved = std::mem::take(&mut self.prop_subst);
+                    let saved_rest = std::mem::take(&mut self.rest_prop_subst);
+                    let res = self.lower_expr(e);
+                    self.prop_subst = saved;
+                    self.rest_prop_subst = saved_rest;
+                    return res;
+                }
+            }
         }
         // Never stringify a local `const` whose initializer produces JSX elements or arrays of elements!
         if self.local_jsx_vars.contains_key(name) {
@@ -2744,52 +2941,131 @@ impl<'a> SsrLowerer<'a, '_> {
                 Expression::NullLiteral(_) => {}
                 Expression::Identifier(id) if id.name.as_str() == "undefined" => {}
                 Expression::ObjectExpression(obj) => {
+                    // Expand static rest-prop spreads (`<a {...props} ref={ref}>`) in exact
+                    // left-to-right last-wins property order. Entries from `rest_prop_subst`
+                    // evaluate in caller scope (not the callee's `prop_subst`).
+                    let mut expanded: Vec<(String, PropSubstVal<'a>, bool)> =
+                        Vec::with_capacity(obj.properties.len());
                     for prop in &obj.properties {
-                        let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                            return Err(ReactError::fallback(
-                                "react.ssr.spread_props",
-                                "spread props on JSX element falls back to runtime SSR",
-                                Some(call_span),
-                            ));
-                        };
-                        let Some(prop_name) = static_prop_key_name(&p.key) else {
-                            return Err(ReactError::fallback(
-                                "react.ssr.computed_prop",
-                                "computed property key on JSX element falls back to runtime SSR",
-                                Some(call_span),
-                            ));
-                        };
-                        if prop_name == "children" {
-                            if extra_children.is_empty() {
-                                has_children_prop = true;
-                                children.push(self.lower_child_for_tag(tag, &p.value, call_span)?);
+                        match prop {
+                            ObjectPropertyKind::ObjectProperty(p) => {
+                                let Some(prop_name) = static_prop_key_name(&p.key) else {
+                                    return Err(ReactError::fallback(
+                                        "react.ssr.computed_prop",
+                                        "computed property key on JSX element falls back to runtime SSR",
+                                        Some(call_span),
+                                    ));
+                                };
+                                expanded.push((prop_name, PropSubstVal::Expr(&p.value), false));
                             }
-                            continue;
-                        }
-                        if prop_name == "dangerouslySetInnerHTML" {
-                            has_dangerous_html = true;
-                            children.push(self.lower_dangerous_html(&p.value, call_span)?);
-                            continue;
-                        }
-                        if prop_name == "style" {
-                            if let Some(style_attr) = self.lower_style_prop(&p.value)? {
-                                attrs.push(style_attr);
+                            ObjectPropertyKind::SpreadProperty(sp) => {
+                                if let Expression::Identifier(id) = unwrap_parens(&sp.argument)
+                                    && let Some(rest_entries) =
+                                        self.rest_prop_subst.get(id.name.as_str())
+                                {
+                                    for (rk, rv) in rest_entries {
+                                        expanded.push((rk.clone(), *rv, true));
+                                    }
+                                } else {
+                                    return Err(ReactError::fallback(
+                                        "react.ssr.spread_props",
+                                        "spread props on JSX element falls back to runtime SSR",
+                                        Some(call_span),
+                                    ));
+                                }
                             }
-                            continue;
-                        }
-                        match map_react_prop_to_html(tag, &prop_name) {
-                            PropHtmlMapping::Ignored => {}
-                            PropHtmlMapping::Unsupported { reason } => {
+                            ObjectPropertyKind::MethodProperty(_) => {
                                 return Err(ReactError::fallback(
-                                    "react.ssr.unsupported_prop",
-                                    reason,
+                                    "react.ssr.spread_props",
+                                    "method property on JSX element falls back to runtime SSR",
                                     Some(call_span),
                                 ));
                             }
-                            PropHtmlMapping::Mapped { html_name, kind } => {
-                                attrs.push(self.lower_attr(html_name, kind, &p.value));
-                            }
                         }
+                    }
+
+                    // Deduplicate keys preserving JS object-spread property order:
+                    // first occurrence determines position, last occurrence determines value.
+                    let mut merged: Vec<(String, PropSubstVal<'a>, bool)> =
+                        Vec::with_capacity(expanded.len());
+                    for (k, v, from_rest) in expanded {
+                        if let Some(slot) = merged.iter_mut().find(|(ek, _, _)| *ek == k) {
+                            slot.1 = v;
+                            slot.2 = from_rest;
+                        } else {
+                            merged.push((k, v, from_rest));
+                        }
+                    }
+
+                    for (prop_name, prop_val, from_rest) in merged {
+                        let saved_subst = if from_rest {
+                            Some((
+                                std::mem::take(&mut self.prop_subst),
+                                std::mem::take(&mut self.rest_prop_subst),
+                            ))
+                        } else {
+                            None
+                        };
+                        let step_res: Result<(), ReactError> = (|| {
+                            if prop_name == "children" {
+                                if extra_children.is_empty() {
+                                    has_children_prop = true;
+                                    match prop_val {
+                                        PropSubstVal::Null => {}
+                                        PropSubstVal::Expr(e) => {
+                                            children.push(
+                                                self.lower_child_for_tag(tag, e, call_span)?,
+                                            );
+                                        }
+                                    }
+                                }
+                                return Ok(());
+                            }
+                            if prop_name == "dangerouslySetInnerHTML" {
+                                has_dangerous_html = true;
+                                if let PropSubstVal::Expr(e) = prop_val {
+                                    children.push(self.lower_dangerous_html(e, call_span)?);
+                                }
+                                return Ok(());
+                            }
+                            if prop_name == "style" {
+                                if let PropSubstVal::Expr(e) = prop_val
+                                    && let Some(style_attr) = self.lower_style_prop(e)?
+                                {
+                                    attrs.push(style_attr);
+                                }
+                                return Ok(());
+                            }
+                            match map_react_prop_to_html(tag, &prop_name) {
+                                PropHtmlMapping::Ignored => {}
+                                PropHtmlMapping::Unsupported { reason } => {
+                                    return Err(ReactError::fallback(
+                                        "react.ssr.unsupported_prop",
+                                        reason,
+                                        Some(call_span),
+                                    ));
+                                }
+                                PropHtmlMapping::Mapped { html_name, kind } => {
+                                    let attr = match prop_val {
+                                        PropSubstVal::Null => SsrAttrIr::Static {
+                                            html_name,
+                                            kind,
+                                            value: StaticAttrVal::Nullish,
+                                        },
+                                        PropSubstVal::Expr(e) => {
+                                            self.lower_attr(html_name, kind, e)
+                                        }
+                                    };
+                                    attrs.push(attr);
+                                }
+                            }
+                            Ok(())
+                        })();
+                        if let Some((prev_p, prev_r)) = saved_subst {
+                            self.prop_subst = prev_p;
+                            self.rest_prop_subst = prev_r;
+                        }
+                        step_res?;
                     }
                 }
                 _ => {
@@ -2955,10 +3231,14 @@ impl<'a> SsrLowerer<'a, '_> {
                 if id.name.as_str() == "undefined" {
                     return Some(StaticAttrVal::Nullish);
                 }
-                if let Some(&subst) = self.prop_subst.get(id.name.as_str())
-                    && !matches!(unwrap_parens(subst), Expression::Identifier(_))
-                {
-                    return self.eval_static_attr_val(subst);
+                match self.prop_subst.get(id.name.as_str()) {
+                    Some(PropSubstVal::Null) => return Some(StaticAttrVal::Nullish),
+                    Some(&PropSubstVal::Expr(subst))
+                        if !matches!(unwrap_parens(subst), Expression::Identifier(_)) =>
+                    {
+                        return self.eval_static_attr_val(subst);
+                    }
+                    _ => {}
                 }
                 None
             }
@@ -2982,7 +3262,7 @@ impl<'a> SsrLowerer<'a, '_> {
             return Some(s);
         }
         if let Expression::Identifier(id) = unwrap_parens(expr)
-            && let Some(&subst) = self.prop_subst.get(id.name.as_str())
+            && let Some(&PropSubstVal::Expr(subst)) = self.prop_subst.get(id.name.as_str())
             && !matches!(unwrap_parens(subst), Expression::Identifier(_))
         {
             return self.eval_static_string_with_subst(subst);
@@ -3000,11 +3280,16 @@ impl<'a> SsrLowerer<'a, '_> {
         {
             return Ok(None);
         }
-        if let Expression::Identifier(id) = u
-            && let Some(&subst) = self.prop_subst.get(id.name.as_str())
-            && !matches!(unwrap_parens(subst), Expression::Identifier(_))
-        {
-            return self.lower_style_prop(subst);
+        if let Expression::Identifier(id) = u {
+            match self.prop_subst.get(id.name.as_str()) {
+                Some(PropSubstVal::Null) => return Ok(None),
+                Some(&PropSubstVal::Expr(subst))
+                    if !matches!(unwrap_parens(subst), Expression::Identifier(_)) =>
+                {
+                    return self.lower_style_prop(subst);
+                }
+                _ => {}
+            }
         }
         let Expression::ObjectExpression(obj) = u else {
             return Ok(Some(SsrAttrIr::StyleExpr(self.render_expr_js(u))));
@@ -3205,7 +3490,8 @@ impl<'a> SsrLowerer<'a, '_> {
         extra_children: &[&'a Expression<'a>],
         call_span: ByteSpan,
     ) -> Result<SsrNodeIr, ReactError> {
-        if comp.params.rest.is_some() || comp.params.items.len() > 1 {
+        let max_params = if comp.is_forward_ref { 2 } else { 1 };
+        if comp.params.rest.is_some() || comp.params.items.len() > max_params {
             return Err(ReactError::fallback(
                 "react.ssr.complex_component",
                 format!("component `{}` has unsupported parameter signature", comp.name),
@@ -3213,39 +3499,114 @@ impl<'a> SsrLowerer<'a, '_> {
             ));
         }
 
-        // Extract static map of passed props from the call site.
-        let passed_props = extract_passed_props(props_expr, extra_children, call_span)?;
+        // Extract ordered static props from the call site (expanding any inlined rest-props).
+        let (mut passed_ordered, has_rest_spread) =
+            self.extract_passed_props_ordered(props_expr, extra_children, call_span)?;
 
-        // Check if component can be directly inlined & partially evaluated (closed, single return expr,
-        // no complex local statements, and every passed dynamic prop is pure/simple).
-        if let Some(inlined) = self.try_inline_pure_component(comp, &passed_props)? {
+        // For `React.forwardRef(render)`: React strips `ref` from `props` and passes it as the
+        // 2nd argument (`null` when omitted).
+        let passed_ref: Option<(PropSubstVal<'a>, bool)> = if comp.is_forward_ref {
+            let mut ref_found = None;
+            passed_ordered.retain(|p| {
+                if p.key == "ref" {
+                    ref_found = Some((p.val, p.from_rest));
+                    false
+                } else {
+                    true
+                }
+            });
+            ref_found
+        } else {
+            None
+        };
+
+        // Check if component can be directly inlined & partially evaluated (closed, single return
+        // expr, no complex local statements, and every passed dynamic prop is pure/simple).
+        if let Some(inlined) =
+            self.try_inline_pure_component(comp, &passed_ordered, passed_ref)?
+        {
             return Ok(inlined);
         }
 
         // Otherwise compile into a module-scope SSR helper function preserving exact lexical scope!
         let helper_id = self.compile_component_helper(comp, call_span)?;
-        let arg_js = match props_expr {
-            None | Some(Expression::NullLiteral(_)) => "{}".to_string(),
-            Some(Expression::Identifier(id)) if id.name.as_str() == "undefined" => "{}".to_string(),
-            Some(pe) => self.render_expr_js(pe),
-        };
         if !extra_children.is_empty() {
             return Err(ReactError::fallback(
                 "react.ssr.complex_component",
-                format!("createElement extra children on helper component `{}` falls back", comp.name),
+                format!(
+                    "createElement extra children on helper component `{}` falls back",
+                    comp.name
+                ),
                 Some(call_span),
             ));
         }
-        Ok(SsrNodeIr::HelperCall {
-            helper_id,
-            args_js: vec![arg_js],
-        })
+        let arg_js = if has_rest_spread || (comp.is_forward_ref && passed_ref.is_some()) {
+            self.render_props_object_js(&passed_ordered)
+        } else {
+            match props_expr {
+                None | Some(Expression::NullLiteral(_)) => "{}".to_string(),
+                Some(Expression::Identifier(id)) if id.name.as_str() == "undefined" => {
+                    "{}".to_string()
+                }
+                Some(pe) => self.render_expr_js(pe),
+            }
+        };
+        let mut args_js = vec![arg_js];
+        if comp.is_forward_ref && comp.params.items.len() >= 2 {
+            let ref_js = match passed_ref {
+                None | Some((PropSubstVal::Null, _)) => "null".to_string(),
+                Some((PropSubstVal::Expr(e), from_rest)) => {
+                    if from_rest {
+                        let sp = e.span();
+                        self.ctx.source[sp.start as usize..sp.end as usize].to_string()
+                    } else {
+                        self.render_expr_js(e)
+                    }
+                }
+            };
+            args_js.push(ref_js);
+        }
+        Ok(SsrNodeIr::HelperCall { helper_id, args_js })
+    }
+
+    fn resolve_prop_subst_val(
+        &self,
+        val: PropSubstVal<'a>,
+        from_rest: bool,
+    ) -> Option<PropSubstVal<'a>> {
+        if from_rest {
+            return Some(val);
+        }
+        match val {
+            PropSubstVal::Null => Some(PropSubstVal::Null),
+            PropSubstVal::Expr(e) => {
+                if !is_safe_inline_subst_expr(e) {
+                    return None;
+                }
+                if self.prop_subst.is_empty() {
+                    return Some(PropSubstVal::Expr(e));
+                }
+                if let Expression::Identifier(id) = unwrap_parens(e) {
+                    if let Some(&mapped) = self.prop_subst.get(id.name.as_str()) {
+                        return Some(mapped);
+                    }
+                    return Some(PropSubstVal::Expr(e));
+                }
+                // Complex expression passed from inside an already-inlined component: only inline
+                // if it does not reference any of the outer component's substituted props.
+                if expr_references_any_key(e, &self.prop_subst) {
+                    return None;
+                }
+                Some(PropSubstVal::Expr(e))
+            }
+        }
     }
 
     fn try_inline_pure_component(
         &mut self,
         comp: &PureFnComp<'a>,
-        passed_props: &FxHashMap<String, &'a Expression<'a>>,
+        passed_ordered: &[PassedProp<'a>],
+        passed_ref: Option<(PropSubstVal<'a>, bool)>,
     ) -> Result<Option<SsrNodeIr>, ReactError> {
         if !comp.is_closed {
             return Ok(None);
@@ -3264,17 +3625,24 @@ impl<'a> SsrLowerer<'a, '_> {
             }
         };
 
-        let mut new_subst: FxHashMap<String, &'a Expression<'a>> = FxHashMap::default();
+        let mut passed_map: FxHashMap<&str, (PropSubstVal<'a>, bool)> = FxHashMap::default();
+        for p in passed_ordered {
+            passed_map.insert(p.key.as_str(), (p.val, p.from_rest));
+        }
+
+        let mut new_subst: FxHashMap<String, PropSubstVal<'a>> = FxHashMap::default();
+        let mut new_rest_subst: FxHashMap<String, Vec<(String, PropSubstVal<'a>)>> =
+            FxHashMap::default();
+
         if let Some(param) = comp.params.items.first() {
             match &param.pattern {
                 BindingPattern::ObjectPattern(obj_pat) => {
-                    if obj_pat.rest.is_some() {
-                        return Ok(None);
-                    }
+                    let mut consumed_keys: FxHashSet<String> = FxHashSet::default();
                     for prop in &obj_pat.properties {
                         let Some(key_name) = static_prop_key_name(&prop.key) else {
                             return Ok(None);
                         };
+                        consumed_keys.insert(key_name.clone());
                         let (bind_name, default_expr) = match &prop.value {
                             BindingPattern::BindingIdentifier(id) => (id.name.as_str(), None),
                             BindingPattern::AssignmentPattern(ap) => {
@@ -3285,20 +3653,42 @@ impl<'a> SsrLowerer<'a, '_> {
                             }
                             _ => return Ok(None),
                         };
-                        if let Some(&val_expr) = passed_props.get(&key_name) {
-                            if !is_safe_inline_subst_expr(val_expr) {
+                        if let Some(&(val, from_rest)) = passed_map.get(key_name.as_str()) {
+                            let Some(resolved) = self.resolve_prop_subst_val(val, from_rest) else {
                                 return Ok(None);
-                            }
-                            new_subst.insert(bind_name.to_string(), val_expr);
+                            };
+                            new_subst.insert(bind_name.to_string(), resolved);
                         } else if let Some(def) = default_expr {
                             if !is_safe_inline_subst_expr(def) {
                                 return Ok(None);
                             }
-                            new_subst.insert(bind_name.to_string(), def);
+                            new_subst.insert(bind_name.to_string(), PropSubstVal::Expr(def));
                         } else {
                             // Missing prop without default -> can't safely omit unless handled by helper
                             return Ok(None);
                         }
+                    }
+
+                    if let Some(rest_el) = &obj_pat.rest {
+                        let BindingPattern::BindingIdentifier(rest_id) = &rest_el.argument else {
+                            return Ok(None);
+                        };
+                        let rest_name = rest_id.name.as_str();
+                        if !rest_ident_only_spread_in_jsx_props(ret_expr, rest_name) {
+                            return Ok(None);
+                        }
+                        let mut rest_entries = Vec::new();
+                        for p in passed_ordered {
+                            if consumed_keys.contains(p.key.as_str()) {
+                                continue;
+                            }
+                            let Some(resolved) = self.resolve_prop_subst_val(p.val, p.from_rest)
+                            else {
+                                return Ok(None);
+                            };
+                            rest_entries.push((p.key.clone(), resolved));
+                        }
+                        new_rest_subst.insert(rest_name.to_string(), rest_entries);
                     }
                 }
                 BindingPattern::BindingIdentifier(_) => {
@@ -3309,10 +3699,127 @@ impl<'a> SsrLowerer<'a, '_> {
             }
         }
 
+        // Bind 2nd `ref` parameter for `React.forwardRef((props, ref) => ...)`.
+        if comp.is_forward_ref
+            && let Some(ref_param) = comp.params.items.get(1)
+        {
+            match &ref_param.pattern {
+                BindingPattern::BindingIdentifier(ref_id) => {
+                    let ref_val = match passed_ref {
+                        None => PropSubstVal::Null,
+                        Some((v, from_rest)) => {
+                            let Some(resolved) = self.resolve_prop_subst_val(v, from_rest) else {
+                                return Ok(None);
+                            };
+                            resolved
+                        }
+                    };
+                    new_subst.insert(ref_id.name.to_string(), ref_val);
+                }
+                // Default-initialized `ref = ...` or destructured ref -> compile as helper so JS
+                // handles `null` vs `undefined` default semantics identically to React 19.
+                _ => return Ok(None),
+            }
+        }
+
         let prev_subst = std::mem::replace(&mut self.prop_subst, new_subst);
+        let prev_rest = std::mem::replace(&mut self.rest_prop_subst, new_rest_subst);
         let lowered = self.lower_expr(ret_expr);
         self.prop_subst = prev_subst;
+        self.rest_prop_subst = prev_rest;
         Ok(Some(lowered?))
+    }
+
+    fn render_props_object_js(&self, passed_ordered: &[PassedProp<'a>]) -> String {
+        let mut parts = Vec::with_capacity(passed_ordered.len());
+        for p in passed_ordered {
+            let key_js = alloyc_codegen_js::js_string_literal(&p.key);
+            let val_js = match p.val {
+                PropSubstVal::Null => "null".to_string(),
+                PropSubstVal::Expr(e) => {
+                    if p.from_rest {
+                        let sp = e.span();
+                        self.ctx.source[sp.start as usize..sp.end as usize].to_string()
+                    } else {
+                        self.render_expr_js(e)
+                    }
+                }
+            };
+            parts.push(format!("{key_js}:{val_js}"));
+        }
+        format!("{{{}}}", parts.join(","))
+    }
+
+    fn extract_passed_props_ordered(
+        &self,
+        props_expr: Option<&'a Expression<'a>>,
+        extra_children: &[&'a Expression<'a>],
+        call_span: ByteSpan,
+    ) -> Result<(Vec<PassedProp<'a>>, bool), ReactError> {
+        let mut entries: Vec<PassedProp<'a>> = Vec::new();
+        let mut has_rest_spread = false;
+        if let Some(pe) = props_expr {
+            match pe {
+                Expression::NullLiteral(_) => {}
+                Expression::Identifier(id) if id.name.as_str() == "undefined" => {}
+                Expression::ObjectExpression(obj) => {
+                    for prop in &obj.properties {
+                        match prop {
+                            ObjectPropertyKind::ObjectProperty(p) => {
+                                let Some(k) = static_prop_key_name(&p.key) else {
+                                    return Err(ReactError::fallback(
+                                        "react.ssr.computed_prop",
+                                        "computed prop passed to component falls back to runtime SSR",
+                                        Some(call_span),
+                                    ));
+                                };
+                                push_or_replace_prop(&mut entries, k, PropSubstVal::Expr(&p.value), false);
+                            }
+                            ObjectPropertyKind::SpreadProperty(sp) => {
+                                if let Expression::Identifier(id) = unwrap_parens(&sp.argument)
+                                    && let Some(rest_entries) =
+                                        self.rest_prop_subst.get(id.name.as_str())
+                                {
+                                    has_rest_spread = true;
+                                    for (rk, rv) in rest_entries {
+                                        push_or_replace_prop(&mut entries, rk.clone(), *rv, true);
+                                    }
+                                } else {
+                                    return Err(ReactError::fallback(
+                                        "react.ssr.spread_props",
+                                        "spread props passed to component falls back to runtime SSR",
+                                        Some(call_span),
+                                    ));
+                                }
+                            }
+                            ObjectPropertyKind::MethodProperty(_) => {
+                                return Err(ReactError::fallback(
+                                    "react.ssr.spread_props",
+                                    "method prop passed to component falls back to runtime SSR",
+                                    Some(call_span),
+                                ));
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    return Err(ReactError::fallback(
+                        "react.ssr.dynamic_props",
+                        "non-object props passed to component falls back to runtime SSR",
+                        Some(call_span),
+                    ));
+                }
+            }
+        }
+        if extra_children.len() == 1 {
+            push_or_replace_prop(
+                &mut entries,
+                "children".to_string(),
+                PropSubstVal::Expr(extra_children[0]),
+                false,
+            );
+        }
+        Ok((entries, has_rest_spread))
     }
 
     fn compile_component_helper(
@@ -3334,8 +3841,10 @@ impl<'a> SsrLowerer<'a, '_> {
             .collect();
 
         let prev_subst = std::mem::take(&mut self.prop_subst);
+        let prev_rest = std::mem::take(&mut self.rest_prop_subst);
         let body_res = self.lower_helper_return(helper_ret);
         self.prop_subst = prev_subst;
+        self.rest_prop_subst = prev_rest;
         let body = body_res?;
 
         // Ensure helper cannot produce bare text in renderToString (so parent hydration state stays exact).
@@ -3443,7 +3952,7 @@ impl<'a> SsrLowerer<'a, '_> {
 
 struct SubstEditCollector<'a, 'b> {
     base_offset: usize,
-    prop_subst: &'b FxHashMap<String, &'a Expression<'a>>,
+    prop_subst: &'b FxHashMap<String, PropSubstVal<'a>>,
     source: &'b str,
     scope: ScopeStack<'a>,
     edits: Vec<TextEdit>,
@@ -3484,8 +3993,13 @@ impl<'a> Visit<'a> for SubstEditCollector<'a, '_> {
             return;
         }
         if let Some(&subst) = self.prop_subst.get(name) {
-            let sp = subst.span();
-            let repl = format!("({})", &self.source[sp.start as usize..sp.end as usize]);
+            let repl = match subst {
+                PropSubstVal::Null => "null".to_string(),
+                PropSubstVal::Expr(e) => {
+                    let sp = e.span();
+                    format!("({})", &self.source[sp.start as usize..sp.end as usize])
+                }
+            };
             let rel_start = (id.span.start as usize).saturating_sub(self.base_offset);
             let rel_end = (id.span.end as usize).saturating_sub(self.base_offset);
             self.edits.push(TextEdit::new(rel_start, rel_end, repl));
@@ -3493,48 +4007,137 @@ impl<'a> Visit<'a> for SubstEditCollector<'a, '_> {
     }
 }
 
-fn extract_passed_props<'a>(
-    props_expr: Option<&'a Expression<'a>>,
-    extra_children: &[&'a Expression<'a>],
-    call_span: ByteSpan,
-) -> Result<FxHashMap<String, &'a Expression<'a>>, ReactError> {
-    let mut map = FxHashMap::default();
-    if let Some(pe) = props_expr {
-        match pe {
-            Expression::NullLiteral(_) => {}
-            Expression::Identifier(id) if id.name.as_str() == "undefined" => {}
-            Expression::ObjectExpression(obj) => {
-                for prop in &obj.properties {
-                    let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                        return Err(ReactError::fallback(
-                            "react.ssr.spread_props",
-                            "spread props passed to component falls back to runtime SSR",
-                            Some(call_span),
-                        ));
-                    };
-                    let Some(k) = static_prop_key_name(&p.key) else {
-                        return Err(ReactError::fallback(
-                            "react.ssr.computed_prop",
-                            "computed prop passed to component falls back to runtime SSR",
-                            Some(call_span),
-                        ));
-                    };
-                    map.insert(k, &p.value);
-                }
+fn push_or_replace_prop<'a>(
+    entries: &mut Vec<PassedProp<'a>>,
+    key: String,
+    val: PropSubstVal<'a>,
+    from_rest: bool,
+) {
+    if let Some(slot) = entries.iter_mut().find(|p| p.key == key) {
+        slot.val = val;
+        slot.from_rest = from_rest;
+    } else {
+        entries.push(PassedProp {
+            key,
+            val,
+            from_rest,
+        });
+    }
+}
+
+/// Verify that `rest_name` is ONLY referenced in object-spread position (`{ ...rest_name }`)
+/// within `expr` (respecting inner shadowing scopes), so inlining `{ ...rest_name }` can never
+/// leave an unbound `rest_name` reference in any emitted JS expression.
+fn rest_ident_only_spread_in_jsx_props(expr: &Expression<'_>, rest_name: &str) -> bool {
+    struct RestUseValidator<'a> {
+        rest_name: &'a str,
+        scope: ScopeStack<'a>,
+        valid: bool,
+    }
+    impl<'a> Visit<'a> for RestUseValidator<'a> {
+        fn visit_function(
+            &mut self,
+            func: &Function<'a>,
+            flags: oxc_syntax::scope::ScopeFlags,
+        ) {
+            let mark = self.scope.mark();
+            if let Some(id) = &func.id {
+                self.scope.push(id.name.as_str());
             }
-            _ => {
-                return Err(ReactError::fallback(
-                    "react.ssr.dynamic_props",
-                    "non-object props passed to component falls back to runtime SSR",
-                    Some(call_span),
-                ));
+            for p in &func.params.items {
+                push_binding_names(&p.pattern, &mut self.scope);
+            }
+            walk::walk_function(self, func, flags);
+            self.scope.pop_to(mark);
+        }
+        fn visit_arrow_function_expression(
+            &mut self,
+            arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+            let mark = self.scope.mark();
+            for p in &arrow.params.items {
+                push_binding_names(&p.pattern, &mut self.scope);
+            }
+            walk::walk_arrow_function_expression(self, arrow);
+            self.scope.pop_to(mark);
+        }
+        fn visit_object_expression(&mut self, obj: &ObjectExpression<'a>) {
+            for prop in &obj.properties {
+                if let ObjectPropertyKind::SpreadProperty(sp) = prop
+                    && let Expression::Identifier(id) = unwrap_parens(&sp.argument)
+                    && id.name.as_str() == self.rest_name
+                    && !self.scope.is_shadowed(self.rest_name)
+                {
+                    continue;
+                }
+                self.visit_object_property_kind(prop);
+            }
+        }
+        fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
+            if id.name.as_str() == self.rest_name && !self.scope.is_shadowed(self.rest_name) {
+                self.valid = false;
             }
         }
     }
-    if extra_children.len() == 1 {
-        map.insert("children".to_string(), extra_children[0]);
+    let mut v = RestUseValidator {
+        rest_name,
+        scope: ScopeStack::new(),
+        valid: true,
+    };
+    v.visit_expression(expr);
+    v.valid
+}
+
+fn expr_references_any_key(
+    expr: &Expression<'_>,
+    keys: &FxHashMap<String, PropSubstVal<'_>>,
+) -> bool {
+    struct KeyRefFinder<'a, 'b> {
+        keys: &'b FxHashMap<String, PropSubstVal<'a>>,
+        scope: ScopeStack<'a>,
+        found: bool,
     }
-    Ok(map)
+    impl<'a> Visit<'a> for KeyRefFinder<'a, '_> {
+        fn visit_function(
+            &mut self,
+            func: &Function<'a>,
+            flags: oxc_syntax::scope::ScopeFlags,
+        ) {
+            let mark = self.scope.mark();
+            if let Some(id) = &func.id {
+                self.scope.push(id.name.as_str());
+            }
+            for p in &func.params.items {
+                push_binding_names(&p.pattern, &mut self.scope);
+            }
+            walk::walk_function(self, func, flags);
+            self.scope.pop_to(mark);
+        }
+        fn visit_arrow_function_expression(
+            &mut self,
+            arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+            let mark = self.scope.mark();
+            for p in &arrow.params.items {
+                push_binding_names(&p.pattern, &mut self.scope);
+            }
+            walk::walk_arrow_function_expression(self, arrow);
+            self.scope.pop_to(mark);
+        }
+        fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
+            let name = id.name.as_str();
+            if !self.scope.is_shadowed(name) && self.keys.contains_key(name) {
+                self.found = true;
+            }
+        }
+    }
+    let mut finder = KeyRefFinder {
+        keys,
+        scope: ScopeStack::new(),
+        found: false,
+    };
+    finder.visit_expression(expr);
+    finder.found
 }
 
 enum HelperReturn<'a> {

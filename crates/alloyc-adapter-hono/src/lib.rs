@@ -1071,6 +1071,9 @@ struct SubAppSnapshot {
     routes: Vec<RouteEntryIr>,
     on_error_handler: Option<String>,
     used_runtime: BTreeSet<&'static str>,
+    /// Underlying aliased app names (e.g. `var posts_default = app;` -> `["app"]`) so
+    /// compiling a parent that mounts `posts_default` also marks `app` as mounted.
+    alias_targets: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -1300,6 +1303,7 @@ fn compile_handler_arg(
 struct CallApplyEnv<'a> {
     source: &'a str,
     rt: &'a HonoRuntimeRefs,
+    hono_classes: &'a FxHashSet<String>,
     hono_wrapper_fns: &'a FxHashSet<String>,
     factory_info: &'a HonoFactoryInfo,
     factory_vars: &'a FxHashSet<String>,
@@ -1309,6 +1313,7 @@ struct CallApplyEnv<'a> {
     factory_sub_apps: &'a FxHashMap<String, FactorySubAppIr>,
 }
 
+#[derive(Default)]
 struct CallApplyTarget {
     routes: Vec<RouteEntryIr>,
     on_error: Option<String>,
@@ -1531,11 +1536,14 @@ fn apply_hono_calls<'a>(
             };
             let joined_prefix = join_hono_paths(&cur_prefix, &sub_prefix);
 
-            // Case 1: `app.route("/prefix", subVar)`
+            // Case 1: `app.route("/prefix", subVar)` (including pure esbuild default-export aliases)
             if let Expression::Identifier(sub_id) = unwrap_parens(sub_arg) {
                 let sname = sub_id.name.as_str();
                 if let Some(sub) = env.known_sub_apps.get(sname) {
                     target.mounted_subs.push(sname.to_string());
+                    target
+                        .mounted_subs
+                        .extend(sub.alias_targets.iter().cloned());
                     target
                         .mounted_arg_spans
                         .push((sub_id.span.start as usize, sub_id.span.end as usize));
@@ -1554,18 +1562,44 @@ fn apply_hono_calls<'a>(
             // Case 2: `app.route("/prefix", createSub())` (zero-arg factory call!)
             if let Expression::CallExpression(fc) = unwrap_parens(sub_arg)
                 && fc.arguments.is_empty()
-                    && let Expression::Identifier(fid) = unwrap_parens(&fc.callee)
-                        && let Some(fac) = env.factory_sub_apps.get(fid.name.as_str()) {
-                            mount_sub_routes(
-                                &joined_prefix,
-                                &fac.routes,
-                                &fac.on_error_handler,
-                                &fac.used_runtime,
-                                eval_span,
-                                target,
-                            );
-                            continue;
-                        }
+                && let Expression::Identifier(fid) = unwrap_parens(&fc.callee)
+                && let Some(fac) = env.factory_sub_apps.get(fid.name.as_str())
+            {
+                mount_sub_routes(
+                    &joined_prefix,
+                    &fac.routes,
+                    &fac.on_error_handler,
+                    &fac.used_runtime,
+                    eval_span,
+                    target,
+                );
+                continue;
+            }
+
+            // Case 3: `app.route("/prefix", new Hono().get(...))` (inline sub-app chain!)
+            if let Some(unwound) =
+                unwind_new_hono_chain(sub_arg, env.hono_classes, env.factory_vars)
+            {
+                let mut inline_target = CallApplyTarget::default();
+                apply_hono_calls(&unwound.calls, env, "", eval_span, &mut inline_target)?;
+                if inline_target.not_found.is_some() {
+                    return Err(HonoFallbackError::UnrecognizedSubApp);
+                }
+                target.mounted_subs.extend(inline_target.mounted_subs);
+                target
+                    .mounted_arg_spans
+                    .extend(inline_target.mounted_arg_spans);
+                target.elided_openapi |= inline_target.elided_openapi;
+                mount_sub_routes(
+                    &joined_prefix,
+                    &inline_target.routes,
+                    &inline_target.on_error,
+                    &inline_target.used_runtime,
+                    eval_span,
+                    target,
+                );
+                continue;
+            }
             return Err(HonoFallbackError::UnrecognizedSubApp);
         }
 
@@ -1911,6 +1945,7 @@ fn extract_factory_sub_apps<'a>(
                 let apply_env = CallApplyEnv {
                     source: ctx.source,
                     rt,
+                    hono_classes,
                     hono_wrapper_fns,
                     factory_info,
                     factory_vars: top_factory_vars,
@@ -2261,6 +2296,9 @@ struct AppState {
     used_runtime: BTreeSet<&'static str>,
     fallback_reason: Option<HonoFallbackError>,
     is_factory_alias: bool,
+    /// For pure sub-app aliases (`var posts_default = app;`), stores `(target_name, rhs_span)`.
+    /// `rhs_span` is only permitted in `EscapeChecker` while THIS alias remains supported!
+    alias_target: Option<(String, (usize, usize))>,
     elided_openapi: bool,
 }
 
@@ -2268,6 +2306,69 @@ impl AppState {
     fn is_supported(&self) -> bool {
         self.fallback_reason.is_none()
     }
+}
+
+/// Build a snapshot of all currently supported sub-apps (resolving pure alias chains like
+/// `var posts_default = app;`), including outer-scope snapshots.
+fn build_sub_snapshot_from_apps(
+    apps: &FxHashMap<String, AppState>,
+    outer_sub_apps: &FxHashMap<String, SubAppSnapshot>,
+    skip_name: Option<&str>,
+) -> FxHashMap<String, SubAppSnapshot> {
+    let mut snap = outer_sub_apps.clone();
+    for (k, a) in apps {
+        if skip_name == Some(k.as_str()) || !a.is_supported() {
+            continue;
+        }
+        if a.alias_target.is_none() {
+            snap.insert(
+                k.clone(),
+                SubAppSnapshot {
+                    routes: a.routes.clone(),
+                    on_error_handler: a.on_error_handler.clone(),
+                    used_runtime: a.used_runtime.clone(),
+                    alias_targets: Vec::new(),
+                },
+            );
+            continue;
+        }
+        // Follow alias chain cycle-safely (max 16 hops), verifying every hop is supported.
+        let mut targets = Vec::new();
+        let mut cur_name = k.as_str();
+        let mut resolved: Option<SubAppSnapshot> = None;
+        for _ in 0..16 {
+            let Some(cur_app) = apps.get(cur_name) else {
+                if let Some(outer) = outer_sub_apps.get(cur_name) {
+                    let mut out = outer.clone();
+                    out.alias_targets.extend(targets);
+                    resolved = Some(out);
+                }
+                break;
+            };
+            if !cur_app.is_supported() {
+                break;
+            }
+            if let Some((next_name, _)) = &cur_app.alias_target {
+                if skip_name == Some(next_name.as_str()) || targets.contains(next_name) {
+                    break;
+                }
+                targets.push(next_name.clone());
+                cur_name = next_name.as_str();
+            } else {
+                resolved = Some(SubAppSnapshot {
+                    routes: cur_app.routes.clone(),
+                    on_error_handler: cur_app.on_error_handler.clone(),
+                    used_runtime: cur_app.used_runtime.clone(),
+                    alias_targets: targets,
+                });
+                break;
+            }
+        }
+        if let Some(s) = resolved {
+            snap.insert(k.clone(), s);
+        }
+    }
+    snap
 }
 
 struct ScopePass1<'a> {
@@ -2290,33 +2391,23 @@ fn pass1_collect_scope<'a>(
     openapi: &OpenApiInfo,
     outer_sub_apps: &FxHashMap<String, SubAppSnapshot>,
     factory_sub_apps: &FxHashMap<String, FactorySubAppIr>,
+    export_default_aliases: &FxHashSet<String>,
 ) -> ScopePass1<'a> {
     let mut apps: FxHashMap<String, AppState> = FxHashMap::default();
     let mut order: Vec<String> = Vec::new();
     let mut factory_vars = outer_factory_vars.clone();
     let mut handler_arrays = outer_handler_arrays.clone();
 
-    let build_sub_snapshot =
-        |apps: &FxHashMap<String, AppState>, skip_name: Option<&str>| -> FxHashMap<String, SubAppSnapshot> {
-            let mut snap = outer_sub_apps.clone();
-            for (k, a) in apps {
-                if skip_name == Some(k.as_str()) || !a.is_supported() {
-                    continue;
-                }
-                snap.insert(
-                    k.clone(),
-                    SubAppSnapshot {
-                        routes: a.routes.clone(),
-                        on_error_handler: a.on_error_handler.clone(),
-                        used_runtime: a.used_runtime.clone(),
-                    },
-                );
-            }
-            snap
-        };
-
     for stmt in stmts {
-        if let Statement::VariableDeclaration(decl) = stmt {
+        let var_decl = match stmt {
+            Statement::VariableDeclaration(decl) => Some(decl.as_ref()),
+            Statement::ExportDeclaration(exp) => match &exp.declaration {
+                oxc_ast::ast::Declaration::VariableDeclaration(decl) => Some(decl.as_ref()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(decl) = var_decl {
             let is_const = matches!(decl.kind, VariableDeclarationKind::Const);
             for d in &decl.declarations {
                 if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
@@ -2368,6 +2459,7 @@ fn pass1_collect_scope<'a>(
                                 used_runtime: fac.used_runtime.clone(),
                                 fallback_reason: None,
                                 is_factory_alias: true,
+                                alias_target: None,
                                 elided_openapi: false,
                             },
                         );
@@ -2380,10 +2472,12 @@ fn pass1_collect_scope<'a>(
                     {
                         let span = init.span();
                         let init_span = (span.start as usize, span.end as usize);
-                        let sub_snapshot = build_sub_snapshot(&apps, None);
+                        let sub_snapshot =
+                            build_sub_snapshot_from_apps(&apps, outer_sub_apps, None);
                         let apply_env = CallApplyEnv {
                             source,
                             rt,
+                            hono_classes,
                             hono_wrapper_fns,
                             factory_info,
                             factory_vars: &factory_vars,
@@ -2392,18 +2486,7 @@ fn pass1_collect_scope<'a>(
                             known_sub_apps: &sub_snapshot,
                             factory_sub_apps,
                         };
-                        let mut target = CallApplyTarget {
-                            routes: Vec::new(),
-                            on_error: None,
-                            on_error_span: None,
-                            not_found: None,
-                            not_found_span: None,
-                            used_runtime: BTreeSet::new(),
-                            mounted_subs: Vec::new(),
-                            mounted_arg_spans: Vec::new(),
-                            elided_openapi: false,
-                            final_prefix: String::new(),
-                        };
+                        let mut target = CallApplyTarget::default();
                         let fallback_reason = if unwound.calls.is_empty() {
                             None
                         } else {
@@ -2438,7 +2521,49 @@ fn pass1_collect_scope<'a>(
                                 used_runtime: target.used_runtime,
                                 fallback_reason,
                                 is_factory_alias: false,
+                                alias_target: None,
                                 elided_openapi: target.elided_openapi,
+                            },
+                        );
+                        continue;
+                    }
+
+                    // Check pure sub-app alias (`var posts_default = app;` from esbuild/Rolldown
+                    // multi-file default exports) when NOT an entry `export default` alias.
+                    if let Expression::Identifier(rhs_id) = unwrap_parens(init)
+                        && !export_default_aliases.contains(var_name.as_str())
+                        && !apps.contains_key(var_name.as_str())
+                        && (apps
+                            .get(rhs_id.name.as_str())
+                            .is_some_and(AppState::is_supported)
+                            || outer_sub_apps.contains_key(rhs_id.name.as_str()))
+                    {
+                        let span = init.span();
+                        let rhs_span = (rhs_id.span.start as usize, rhs_id.span.end as usize);
+                        order.push(var_name.clone());
+                        apps.insert(
+                            var_name.clone(),
+                            AppState {
+                                var_name,
+                                is_const_decl: is_const,
+                                init_start: span.start as usize,
+                                init_end: span.end as usize,
+                                strict_trailing_slash: true,
+                                base_path: String::new(),
+                                routes: Vec::new(),
+                                on_error_handler: None,
+                                on_error_span: None,
+                                not_found_handler: None,
+                                not_found_span: None,
+                                reg_spans: Vec::new(),
+                                reg_receiver_spans: FxHashSet::default(),
+                                mounted_arg_spans: Vec::new(),
+                                mounted_subs: Vec::new(),
+                                used_runtime: BTreeSet::new(),
+                                fallback_reason: None,
+                                is_factory_alias: true,
+                                alias_target: Some((rhs_id.name.to_string(), rhs_span)),
+                                elided_openapi: false,
                             },
                         );
                     }
@@ -2506,10 +2631,12 @@ fn pass1_collect_scope<'a>(
                         }
                         continue;
                     }
-                    let sub_snapshot = build_sub_snapshot(&apps, Some(root_name));
+                    let sub_snapshot =
+                        build_sub_snapshot_from_apps(&apps, outer_sub_apps, Some(root_name));
                     let apply_env = CallApplyEnv {
                         source,
                         rt,
+                        hono_classes,
                         hono_wrapper_fns,
                         factory_info,
                         factory_vars: &factory_vars,
@@ -2643,10 +2770,12 @@ fn run_fixpoint_escape_check(
                 } else {
                     &[]
                 };
+                let alias_rhs = a.alias_target.as_ref().map(|(_, sp)| *sp);
                 a.reg_receiver_spans
                     .iter()
                     .copied()
                     .chain(mounts.iter().copied())
+                    .chain(alias_rhs)
             })
             .collect();
         non_route_refs.clear();
@@ -2975,6 +3104,7 @@ impl<'a, 'b> Visit<'a> for NestedScopeAnalyzer<'a, 'b> {
                 self.openapi,
                 self.top_sub_snapshot,
                 self.factory_sub_apps,
+                self.export_default_aliases,
             );
 
             let non_route_refs = run_fixpoint_escape_check(
@@ -3331,23 +3461,11 @@ fn analyze_hono_apps(
         openapi,
         &empty_outer_subs,
         &factory_sub_apps,
+        &export_default_aliases,
     );
 
-    let top_sub_snapshot: FxHashMap<String, SubAppSnapshot> = top_pass1
-        .apps
-        .iter()
-        .filter(|(_, a)| a.is_supported())
-        .map(|(k, a)| {
-            (
-                k.clone(),
-                SubAppSnapshot {
-                    routes: a.routes.clone(),
-                    on_error_handler: a.on_error_handler.clone(),
-                    used_runtime: a.used_runtime.clone(),
-                },
-            )
-        })
-        .collect();
+    let top_sub_snapshot =
+        build_sub_snapshot_from_apps(&top_pass1.apps, &empty_outer_subs, None);
 
     // Pass 1b (Nested function scopes): Analyze `function createApp(...) { const app = new Hono(); ... return Sentry.withSentry(opts, app); }` etc.
     let mut nested = NestedScopeAnalyzer {

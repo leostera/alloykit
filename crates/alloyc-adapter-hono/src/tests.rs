@@ -585,3 +585,69 @@ export default app;
     );
 }
 
+#[test]
+fn route_mounts_esbuild_default_export_subapp_aliases_and_inline_new_hono() {
+    // Pattern 1 (honojs/examples/blog): esbuild bundles `export default app` from a sub-router
+    // file as `var posts_default = app;` then mounts `parent.route("/posts", posts_default)`.
+    // Pattern 2: inline `parent.route("/inline", new Hono().get("/ping", ...))`.
+    let (out, res) = run_adapter(
+        r#"
+        const sub = new Hono();
+        sub.get("/", (c) => c.json({ list: true }));
+        sub.get("/:id", (c) => c.json({ id: c.req.param("id") }));
+        var posts_default = sub;
+        var posts_reexport = posts_default;
+
+        const parent = new Hono();
+        parent.route("/posts", posts_reexport);
+        parent.route("/inline", new Hono().get("/ping", (c) => c.text("pong")));
+        export default parent;
+        "#,
+    );
+    assert_eq!(res.compiled_sites, 1, "expected parent to compile:\n{out}");
+    assert!(
+        res.erased_packages.contains("hono"),
+        "expected 100% hono erasure across aliased + inline sub-apps:\n{out}"
+    );
+    assert!(out.contains("/posts"));
+    assert!(out.contains("/inline/ping"));
+
+    // Soundness guard A: if the alias escapes (`console.log(posts_default)`), BOTH alias AND
+    // underlying `sub` must bail soundly and keep `hono` intact.
+    let (esc_out, esc_res) = run_adapter(
+        r#"
+        const sub = new Hono();
+        sub.get("/", (c) => c.text("ok"));
+        const posts_default = sub;
+        console.log(posts_default);
+        const parent = new Hono();
+        parent.route("/posts", posts_default);
+        export default parent;
+        "#,
+    );
+    assert!(
+        !esc_res.erased_packages.contains("hono"),
+        "escaping sub-app alias must preserve hono runtime:\n{esc_out}"
+    );
+    assert!(
+        esc_out.contains("const sub = new Hono()"),
+        "underlying sub-app must not be erased when its alias escapes:\n{esc_out}"
+    );
+
+    // Soundness guard B: if the parent fails, BOTH alias AND underlying `sub` must fall back.
+    let (fail_out, fail_res) = run_adapter(
+        r#"
+        const sub = new Hono();
+        sub.get("/", (c) => c.text("ok"));
+        const posts_default = sub;
+        const parent = new Hono();
+        parent.route("/posts", posts_default);
+        parent.get(globalThis.dynamicRoute, (c) => c.text("dyn"));
+        export default parent;
+        "#,
+    );
+    assert_eq!(fail_res.compiled_sites, 0);
+    assert!(!fail_res.erased_packages.contains("hono"));
+    assert!(fail_out.contains("const sub = new Hono()"));
+}
+

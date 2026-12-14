@@ -867,12 +867,20 @@ fn is_erased_pkg_constructor_expr<'a>(
                 && is_erased_pkg_constructor_expr(&me.expression, erased_bindings, seen_erased_call)
         }
         Expression::CallExpression(call) => {
+            let is_to_esm_wrapper = matches!(
+                call.callee.without_parentheses(),
+                Expression::Identifier(id) if id.name.as_str() == "__toESM"
+            );
             let callee_is_erased = is_callee_rooted_in_erased(&call.callee, erased_bindings);
-            if !callee_is_erased {
+            if !callee_is_erased && !is_to_esm_wrapper {
                 return false;
             }
-            *seen_erased_call = true;
-            is_erased_pkg_constructor_expr(&call.callee, erased_bindings, seen_erased_call)
+            if callee_is_erased {
+                *seen_erased_call = true;
+            }
+            let callee_ok = is_to_esm_wrapper
+                || is_erased_pkg_constructor_expr(&call.callee, erased_bindings, seen_erased_call);
+            callee_ok
                 && call.arguments.iter().all(|a| match a {
                     oxc_ast::ast::Argument::SpreadElement(s) => {
                         is_erased_pkg_constructor_expr(&s.argument, erased_bindings, seen_erased_call)
@@ -1150,6 +1158,25 @@ pub fn compute_dead_library_erase_with_chain<'a>(
         stmt_decls.push(ds);
     }
 
+    // Classify esbuild `__esm({ "<path>"() ... })` / `__commonJS` wrappers by their exact embedded
+    // module path so:
+    //  (a) erased CJS/ESM wrappers (whose `var` keyword sits in `<unmapped>` bundler glue) are
+    //      seeded into `erased_pkg_bindings` even when a SourceMap V3 is present, AND
+    //  (b) non-erased packages (e.g. `@standard-community/standard-openapi/dist/valibot-*.js`)
+    //      are NEVER misclassified as erased `valibot` even when provenance is absent!
+    let mut erased_esm_inits: FxHashSet<&'a str> = FxHashSet::default();
+    let mut non_erased_esm_inits: FxHashSet<&'a str> = FxHashSet::default();
+    for stmt in &program.body {
+        if let Some((var_name, path_key)) = extract_esm_or_cjs_wrapper_path(stmt) {
+            let pkg = classify_source_path(path_key);
+            if erased_pkgs.contains(&pkg) {
+                erased_esm_inits.insert(var_name);
+            } else {
+                non_erased_esm_inits.insert(var_name);
+            }
+        }
+    }
+
     // With provenance, precompute top-level bindings belonging to erased packages (and
     // transitively `<user>` schema/table-constructor bindings like `const Base = z.object(...)`
     // or `const users = sqliteTable(...)` that only call into erased-package bindings with zero
@@ -1159,6 +1186,7 @@ pub fn compute_dead_library_erase_with_chain<'a>(
     let mut erased_pkg_bindings: FxHashSet<&'a str> = FxHashSet::default();
     let mut lazy_refs = LazyStmtRefs::new(&program.body, &defs_by_name);
     if provenance.is_some() {
+        erased_pkg_bindings.extend(erased_esm_inits.iter().copied());
         for (idx, stmt) in program.body.iter().enumerate() {
             let sp = stmt.span();
             let start = sp.start as usize;
@@ -1254,21 +1282,6 @@ pub fn compute_dead_library_erase_with_chain<'a>(
     let mut queue = Vec::with_capacity(n / 4 + 8);
     // Track `__export(ns, ...)` and `ns || (ns = {})` statements so if `ns` stays live, they stay live too!
     let mut export_init_for_ns: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
-    // Classify esbuild `__esm({ "<path>"() ... })` / `__commonJS` wrappers by their exact embedded
-    // module path so non-erased packages (e.g. `@standard-community/standard-openapi/dist/valibot-*.js`)
-    // are NEVER misclassified as erased `valibot` even when provenance is absent!
-    let mut erased_esm_inits: FxHashSet<&'a str> = FxHashSet::default();
-    let mut non_erased_esm_inits: FxHashSet<&'a str> = FxHashSet::default();
-    for stmt in &program.body {
-        if let Some((var_name, path_key)) = extract_esm_or_cjs_wrapper_path(stmt) {
-            let pkg = classify_source_path(path_key);
-            if erased_pkgs.contains(&pkg) {
-                erased_esm_inits.insert(var_name);
-            } else {
-                non_erased_esm_inits.insert(var_name);
-            }
-        }
-    }
 
     for (idx, stmt) in program.body.iter().enumerate() {
         let span = stmt.span();
