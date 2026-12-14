@@ -325,3 +325,27 @@ console.log(JSON.stringify(["a","b","c","d","e","f","g","h","z"].map(k => comput
         run_node_mjs(&format!("{}{driver}", compiled.code))
     );
 }
+
+#[test]
+fn hashbang_cannot_swallow_lifted_callbacks() {
+    // Node CLIs such as JSON Server retain their hashbang after bundling.
+    let hashbang = "#!/usr/bin/env node";
+    for ending in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+        let prefix = format!("{hashbang}{ending}");
+        let src = format!(
+            "{prefix}export function lower(xs){{return xs.map(x=>x.toLowerCase())}}console.log(lower(['JSON'])[0]);"
+        );
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, &src, SourceType::mjs()).parse();
+        assert!(parsed.diagnostics.is_empty());
+        assert_eq!(alloyc_mir::compute_hoist_insert_pos(&parsed.program), prefix.len());
+        let out = alloyc_opt::lambda_lift::run_lambda_lift_pass(&parsed.program, &src);
+        assert!(out.hoisted_closures > 0);
+        let rewritten = alloyc_mir::apply_text_edits(&src, &out.edits);
+        assert!(rewritten.starts_with(&prefix));
+        assert_eq!(run_node_mjs(&rewritten), "json");
+    }
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, hashbang, SourceType::mjs()).parse();
+    assert_eq!(alloyc_mir::compute_hoist_insert_pos(&parsed.program), hashbang.len());
+}

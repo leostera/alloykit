@@ -13,7 +13,15 @@ use rustc_hash::FxHashSet;
 pub fn compute_hoist_insert_pos(program: &Program<'_>) -> usize {
     let mut pos = 0usize;
     if let Some(hb) = &program.hashbang {
-        pos = pos.max(hb.span.end as usize);
+        // Oxc excludes the line terminator from the hashbang. Inserting
+        // there would turn the entire hoisted declaration into a comment.
+        let end = hb.span.end as usize;
+        let rest = &program.source_text[end..];
+        pos = end + match rest.chars().next() {
+            Some('\r') if rest.starts_with("\r\n") => 2,
+            Some(c @ ('\n' | '\r' | '\u{2028}' | '\u{2029}')) => c.len_utf8(),
+            _ => 0,
+        };
     }
     for dir in &program.directives {
         pos = pos.max(dir.span.end as usize);
