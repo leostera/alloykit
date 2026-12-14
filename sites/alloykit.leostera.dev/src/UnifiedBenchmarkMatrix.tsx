@@ -319,12 +319,16 @@ function MemoryPlotView({ plot }: { plot: MatrixMemoryPlot }) {
 
 interface UnifiedBenchmarkMatrixProps {
   syncUrl?: boolean;
+  previewSlugs?: readonly string[];
+  hideRuntimeTabs?: boolean;
   onOpenPlaygroundExample?: (e: MouseEvent<HTMLAnchorElement>, exampleId: string) => void;
   onCopy?: (text: string, message: string) => void;
 }
 
 export function UnifiedBenchmarkMatrix({
   syncUrl = false,
+  previewSlugs,
+  hideRuntimeTabs = false,
   onOpenPlaygroundExample,
   onCopy,
 }: UnifiedBenchmarkMatrixProps) {
@@ -402,27 +406,33 @@ export function UnifiedBenchmarkMatrix({
   }
 
   const rtDef = MATRIX.runtimes.find((r) => r.id === runtime) ?? MATRIX.runtimes[0]!;
-  const visibleRows = MATRIX.suts.filter((row) => Boolean(row.runtimes[runtime]));
+  const visibleRows = previewSlugs
+    ? previewSlugs
+        .map((slug) => MATRIX.suts.find((row) => row.slug === slug))
+        .filter((row): row is MatrixSut => Boolean(row && row.runtimes[runtime]))
+    : MATRIX.suts.filter((row) => Boolean(row.runtimes[runtime]));
 
   return (
     <div className="umatrix-shell">
-      <div className="umatrix-toolbar">
-        <div className="umatrix-runtime-seg" role="tablist" aria-label="Benchmark runtime">
-          {MATRIX.runtimes.map((rt) => (
-            <button
-              key={rt.id}
-              type="button"
-              role="tab"
-              aria-selected={runtime === rt.id}
-              className="umatrix-rt-btn"
-              onClick={() => selectRuntime(rt.id)}
-            >
-              <BrandIcon id={rt.icon as BrandIconId} size={15} />
-              <span>{rt.label}</span>
-            </button>
-          ))}
+      {!hideRuntimeTabs && (
+        <div className="umatrix-toolbar">
+          <div className="umatrix-runtime-seg" role="tablist" aria-label="Benchmark runtime">
+            {MATRIX.runtimes.map((rt) => (
+              <button
+                key={rt.id}
+                type="button"
+                role="tab"
+                aria-selected={runtime === rt.id}
+                className="umatrix-rt-btn"
+                onClick={() => selectRuntime(rt.id)}
+              >
+                <BrandIcon id={rt.icon as BrandIconId} size={15} />
+                <span>{rt.label}</span>
+              </button>
+            ))}
+          </div>
         </div>
-      </div>
+      )}
 
       <div className="umatrix-table-wrap">
         <table className="umatrix-table">

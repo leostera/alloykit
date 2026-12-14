@@ -316,15 +316,16 @@ export default function App() {
                         className="band-title-link"
                         onClick={(e) => handleNavClick(e, "benchmarks")}
                       >
-                        Benchmarks
+                        Real-world benchmarks
                         <span className="band-title-arrow" aria-hidden="true">
                           →
                         </span>
                       </a>
                     </h2>
                     <p>
-                      Switch runtimes to compare correctness, bundle size, speed, memory, and cold
-                      boot across real GitHub apps, libraries, and plain TypeScript.
+                      Measured on unmodified open-source apps in Cloudflare&apos;s{" "}
+                      <code>workerd</code> runtime. Click any row to inspect latency percentiles and
+                      live memory.
                     </p>
                   </div>
                   <a
@@ -332,14 +333,81 @@ export default function App() {
                     className="band-cta-link"
                     onClick={(e) => handleNavClick(e, "benchmarks")}
                   >
-                    Full benchmarks page →
+                    See all 27 benchmarks →
                   </a>
                 </div>
 
                 <UnifiedBenchmarkMatrix
+                  previewSlugs={["cloudflare-vite-react", "trpc-worker", "hono-basic"]}
+                  hideRuntimeTabs
                   onOpenPlaygroundExample={handleOpenPlaygroundExample}
                   onCopy={copyAndAnnounce}
                 />
+              </div>
+            </section>
+
+            <section id="onboard" className="band cta-band" aria-labelledby="onboard-title">
+              <div className="container">
+                <div className="cta-card">
+                  <div className="cta-copy">
+                    <span className="cta-eyebrow">Zero-config agent setup</span>
+                    <h2 id="onboard-title">Onboard your agent to AlloyKit</h2>
+                    <p>
+                      Paste one prompt into your coding agent. It reads{" "}
+                      <a href="/llms.txt" target="_blank" rel="noreferrer">
+                        <code>/llms.txt</code>
+                      </a>
+                      , wires in the plugin for your bundler, and verifies output parity
+                      automatically.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="cta-prompt"
+                    onClick={() => copyAndAnnounce(onboardPrompt, "Agent setup prompt copied")}
+                    title="Copy agent onboarding prompt"
+                  >
+                    <code>{onboardPrompt}</code>
+                    <span className="cta-prompt-copy" aria-hidden="true">
+                      <CopyIcon />
+                    </span>
+                  </button>
+
+                  <div className="cta-actions">
+                    <button
+                      type="button"
+                      className="onboard-btn cta-primary-btn"
+                      onClick={() => copyAndAnnounce(onboardPrompt, "Agent setup prompt copied")}
+                    >
+                      <span>Onboard your agent</span>
+                      <AgentMarks />
+                    </button>
+
+                    <button
+                      type="button"
+                      className="install-cmd"
+                      onClick={() => copyAndAnnounce(activeInstall, `Copied ${activeInstall}`)}
+                      title="Copy install command"
+                    >
+                      <span className="cmd-prompt" aria-hidden="true">
+                        $
+                      </span>
+                      <code>{activeInstall}</code>
+                      <span className="cmd-copy-icon">
+                        <CopyIcon />
+                      </span>
+                    </button>
+
+                    <a
+                      href="/play"
+                      className="cta-text-link"
+                      onClick={(e) => handleNavClick(e, "play")}
+                    >
+                      Try in playground →
+                    </a>
+                  </div>
+                </div>
               </div>
             </section>
           </>
