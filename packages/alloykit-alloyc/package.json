@@ -1,6 +1,6 @@
 {
   "name": "@alloykit/alloyc",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "Native Rust post-bundle optimizing compiler CLI & N-API library for AlloyKit — keep the library, delete the runtime.",
   "type": "module",
   "main": "./dist/index.js",

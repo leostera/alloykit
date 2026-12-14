@@ -10,7 +10,7 @@ authors:
 repository-code: "https://github.com/leostera/alloykit"
 url: "https://alloykit.leostera.dev"
 license: MIT
-version: "0.0.2"
+version: "0.0.3"
 date-released: "2026-12-14"
 keywords:
   - compilers
