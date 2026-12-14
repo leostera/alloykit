@@ -980,13 +980,16 @@ fn finish_from_parsed<'a>(
 /// the ENTIRE incoming batch is disjoint from `acc` (including same-offset point insertions).
 /// Rejecting the whole incoming batch on any conflict guarantees multi-edit passes (e.g. a
 /// hoisted declaration + multiple reference rewrites) are never partially applied!
-fn merge_non_overlapping_edits(acc: &mut Vec<TextEdit>, incoming: Vec<TextEdit>) {
+/// Atomically merge `incoming` edits into `acc` ONLY if zero edits in `incoming` overlap
+/// or share an insertion point with `acc`. Returns `true` iff `incoming` was accepted so
+/// callers only attribute statistics for accepted pass batches (Audit #17 C10).
+fn merge_non_overlapping_edits(acc: &mut Vec<TextEdit>, incoming: Vec<TextEdit>) -> bool {
     if incoming.is_empty() {
-        return;
+        return false;
     }
     if acc.is_empty() {
         *acc = incoming;
-        return;
+        return true;
     }
     let any_conflict = incoming.iter().any(|edit| {
         acc.iter().any(|existing| {
@@ -1003,6 +1006,9 @@ fn merge_non_overlapping_edits(acc: &mut Vec<TextEdit>, incoming: Vec<TextEdit>)
     });
     if !any_conflict {
         acc.extend(incoming);
+        true
+    } else {
+        false
     }
 }
 
@@ -1192,6 +1198,73 @@ pub fn compile_bundle_with_hints(
 
     let mut ad_state = AdapterPhaseState::new();
     let mut prov_valid = provenance.is_some();
+
+    // Audit #17 C11: Classic script detection — if input is a non-.mjs file that either fails
+    // ESM parsing while parsing cleanly as a classic script (e.g. `var await = 5;`) OR contains
+    // top-level classic global `var`/`function` declarations with zero ESM/CJS syntax, bypass
+    // module-mode optimization/erasure so global script bindings are never dropped or lost!
+    if !options.file_path.ends_with(".mjs") && !options.file_path.ends_with(".mts") {
+        let alloc_cs = Allocator::default();
+        let mjs_parsed = Parser::new(&alloc_cs, &cur_code, SourceType::mjs()).parse();
+        let bypass_reason = if !mjs_parsed.diagnostics.is_empty() {
+            let alloc_sc = Allocator::default();
+            let script_parsed = Parser::new(&alloc_sc, &cur_code, SourceType::script()).parse();
+            if script_parsed.diagnostics.is_empty() {
+                Some("classic script syntax (non-ESM); bypassing module optimizer")
+            } else {
+                None
+            }
+        } else {
+            let has_esm = mjs_parsed.program.body.iter().any(|s| {
+                matches!(
+                    s,
+                    oxc_ast::ast::Statement::ImportDeclaration(_)
+                        | oxc_ast::ast::Statement::ExportNamedDeclaration(_)
+                        | oxc_ast::ast::Statement::ExportDefaultDeclaration(_)
+                        | oxc_ast::ast::Statement::ExportAllDeclaration(_)
+                )
+            });
+            let has_cjs = cur_code.contains("module.exports")
+                || cur_code.contains("exports.")
+                || cur_code.contains("require(");
+            let has_classic_globals = mjs_parsed.program.body.iter().any(|s| match s {
+                oxc_ast::ast::Statement::FunctionDeclaration(_) => true,
+                oxc_ast::ast::Statement::VariableDeclaration(vd) => {
+                    vd.kind == oxc_ast::ast::VariableDeclarationKind::Var
+                }
+                _ => false,
+            });
+            if !has_esm && !has_cjs && has_classic_globals {
+                Some("classic script globals; bypassing module-mode optimizer")
+            } else {
+                None
+            }
+        };
+        if let Some(reason) = bypass_reason {
+            ad_state.diagnostics.push(Diagnostic::fallback(
+                "alloyc",
+                "classic-script",
+                reason,
+                None,
+            ));
+            return Ok(build_compile_result(
+                bundle_code,
+                options,
+                t_total,
+                provenance_ms,
+                ad_state,
+                0,
+                0.0,
+                FinishOutput {
+                    code: bundle_code.to_string(),
+                    source_map: None,
+                    const_fold_sites: 0,
+                    const_fold_ms: 0.0,
+                    minify_ms: 0.0,
+                },
+            ));
+        }
+    }
 
     // Pass 3 pre-step: strip exports proven dead across the directory so downstream dead-library
     // erasure on this producer chunk can drop unreachable library declarations.

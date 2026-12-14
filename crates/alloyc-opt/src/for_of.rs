@@ -217,6 +217,15 @@ impl<'a> Visit<'a> for LoopMutationCheck<'a> {
         walk::walk_block_statement(self, block);
         self.shadowed.pop_to(mark);
     }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.shadowed.mark();
+        if let Some(p) = &clause.param {
+            push_binding_names(&p.pattern, &mut self.shadowed);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.shadowed.pop_to(mark);
+    }
 }
 
 /// True only for syntactic numeric index expressions (never string keys like `"push"` or dynamic keys).
@@ -546,6 +555,14 @@ fn is_unaliased_unmutated_array<'a>(target: &'a str, rest_stmts: &[Statement<'a>
             walk::walk_block_statement(self, b);
             self.scope.pop_to(mark);
         }
+        fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+            let mark = self.scope.mark();
+            if let Some(p) = &clause.param {
+                push_binding_names(&p.pattern, &mut self.scope);
+            }
+            walk::walk_catch_clause(self, clause);
+            self.scope.pop_to(mark);
+        }
         fn visit_for_of_statement(&mut self, fo: &ForOfStatement<'a>) {
             if self.is_target(&fo.right) {
                 let mark = self.scope.mark();
@@ -718,6 +735,21 @@ impl<'a> Visit<'a> for ForOfVisitor<'a> {
 
     fn visit_block_statement(&mut self, block: &BlockStatement<'a>) {
         self.process_stmt_list(&block.body);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        self.proven_arrays.push(FxHashMap::default());
+        if let Some(p) = &clause.param {
+            let mut names = FxHashSet::default();
+            collect_pat_names(&p.pattern, &mut names);
+            for n in names {
+                self.mark_shadowed_non_array(n);
+            }
+        }
+        walk::walk_catch_clause(self, clause);
+        self.proven_arrays.pop();
+        self.scope.pop_to(mark);
     }
 
     fn visit_function(&mut self, func: &Function<'a>, _flags: oxc_syntax::scope::ScopeFlags) {

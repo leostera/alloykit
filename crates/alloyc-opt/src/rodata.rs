@@ -18,8 +18,8 @@
 
 use alloyc_air::{TargetEngine, TargetProfile};
 use alloyc_mir::{
-    compute_hoist_insert_pos, emit_js_string, overlaps_any_span, pick_safe_prefix,
-    push_binding_names, push_stmt_decl_names, unwrap_parens, ByteSpan, ScopeStack, TextEdit,
+    compute_hoist_insert_pos, emit_js_string, pick_safe_prefix, push_binding_names,
+    push_stmt_decl_names, unwrap_parens, ByteSpan, ScopeStack, SpanSet, TextEdit,
 };
 use oxc_ast::ast::{
     ArrayExpression, ArrayExpressionElement, AssignmentExpression, AssignmentTarget,
@@ -119,7 +119,7 @@ pub fn run_rodata_pass(
         scope: ScopeStack::new(),
         fn_depth: 0,
         loop_depth: 0,
-        occupied: Vec::new(),
+        occupied: SpanSet::new(),
         hoist_decls: Vec::new(),
         hoist_dedup: FxHashMap::default(),
         out: RodataOutput::default(),
@@ -387,7 +387,7 @@ struct RodataVisitor<'a, 's, 't> {
     scope: ScopeStack<'a>,
     fn_depth: usize,
     loop_depth: usize,
-    occupied: Vec<ByteSpan>,
+    occupied: SpanSet,
     hoist_decls: Vec<String>,
     hoist_dedup: FxHashMap<String, String>,
     out: RodataOutput,
@@ -403,7 +403,7 @@ impl<'a> RodataVisitor<'a, '_, '_> {
             start: span.start as usize,
             end: span.end as usize,
         };
-        if overlaps_any_span(&self.occupied, bs) {
+        if self.occupied.overlaps(bs) {
             return false;
         }
         let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
@@ -427,10 +427,9 @@ impl<'a> RodataVisitor<'a, '_, '_> {
         {
             replacement.push(' ');
         }
-        if self.source[bs.start..bs.end] == replacement {
+        if self.source[bs.start..bs.end] == replacement || !self.occupied.try_insert(bs) {
             return false;
         }
-        self.occupied.push(bs);
         self.out.edits.push(TextEdit {
             start: bs.start,
             end: bs.end,
@@ -648,6 +647,15 @@ impl<'a> Visit<'a> for RodataVisitor<'a, '_, '_> {
         let mark = self.scope.mark();
         push_stmt_decl_names(&block.body, &mut self.scope);
         walk::walk_block_statement(self, block);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        if let Some(p) = &clause.param {
+            push_binding_names(&p.pattern, &mut self.scope);
+        }
+        walk::walk_catch_clause(self, clause);
         self.scope.pop_to(mark);
     }
 

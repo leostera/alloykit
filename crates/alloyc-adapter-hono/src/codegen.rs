@@ -359,7 +359,7 @@ get render(){{return(x,...a)=>this._rnd?this._rnd(x,...a):this.html(x)}}}}\
             "function {rc}(c,hs,nf,oe,mr){{\
 if(mr)c.req._mr=mr;\
 let i=-1,reachedEnd=false;\
-function handleErr(rawE){{const e={c}_E(rawE);c._h=null;c.error=e;const er=oe(e,c);if(er&&typeof er.then===\"function\")return er.then(r=>{{if(r instanceof Response){{c._res=r;c.finalized=true}}}});if(er instanceof Response){{c._res=er;c.finalized=true}}return {c}_RV}}\
+function handleErr(rawE){{const e={c}_E(rawE);c.error=e;const er=oe(e,c);if(er&&typeof er.then===\"function\")return er.then(r=>{{if(r instanceof Response){{c._res=r;c.finalized=true}}}});if(er instanceof Response){{c._res=er;c.finalized=true}}return {c}_RV}}\
 function runNf(){{try{{const nfr=nf(c);if(nfr&&typeof nfr.then===\"function\")return nfr.then(r=>{{if(r instanceof Response){{c.res=r}}}},handleErr);if(nfr instanceof Response){{c.res=nfr}}return {c}_RV}}catch(e){{return handleErr(e)}}}}\
 function step(k){{\
 if(k<=i)return Promise.reject(new Error(\"next() called multiple times\"));\

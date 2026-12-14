@@ -17,8 +17,8 @@
 //! - Rejects writes (`ns.k = ...`), updates (`ns.k++`), `delete ns.k`, and non-own keys (`toString`, etc.).
 
 use alloyc_mir::{
-    overlaps_any_span, push_binding_names, push_stmt_decl_names, unwrap_parens, ByteSpan,
-    ScopeStack, TextEdit,
+    collect_written_vars_in_stmt, push_binding_names, push_stmt_decl_names, unwrap_parens,
+    ByteSpan, ScopeStack, SpanSet, TextEdit,
 };
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
@@ -49,9 +49,11 @@ struct NamespaceInfo {
 
 pub fn run_collapse_ns_pass(program: &Program<'_>, source: &str) -> CollapseNsOutput {
     let top_decls = collect_top_level_decls(program);
+    let immutable_top_decls = collect_immutable_top_level_decls(program);
     let this_free_fns = collect_this_free_top_fns(program);
     let export_helpers = collect_export_helper_names(program, source);
-    let mut namespaces = collect_candidate_namespaces(program, &top_decls, &export_helpers);
+    let mut namespaces =
+        collect_candidate_namespaces(program, &top_decls, &immutable_top_decls, &export_helpers);
     if namespaces.is_empty() {
         return CollapseNsOutput::default();
     }
@@ -68,7 +70,7 @@ pub fn run_collapse_ns_pass(program: &Program<'_>, source: &str) -> CollapseNsOu
         namespaces: &namespaces,
         this_free_fns: &this_free_fns,
         scope: ScopeStack::new(),
-        occupied: Vec::new(),
+        occupied: SpanSet::new(),
         used_ns: FxHashSet::default(),
         edits: Vec::new(),
         collapsed_sites: 0,
@@ -293,9 +295,69 @@ fn collect_export_helper_names<'a>(program: &'a Program<'a>, source: &str) -> Fx
     helpers
 }
 
+/// Audit #17 C4: Collect top-level bindings whose value NEVER changes after initialization
+/// (`const`, `import`, or never-reassigned `function`/`class` declarations). Value-snapshot data
+/// properties like `const ns = { count }` may ONLY collapse when `count` is immutable (whereas
+/// live getters `get count() { return count }` / `__export` track mutable `let`/`var` live!).
+fn collect_immutable_top_level_decls(program: &Program<'_>) -> FxHashSet<String> {
+    let mut imm = FxHashSet::default();
+    let mut written = FxHashSet::default();
+    for stmt in &program.body {
+        collect_written_vars_in_stmt(stmt, &mut written);
+        match stmt {
+            Statement::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const => {
+                for d in &vd.declarations {
+                    collect_binding_names_into(&d.id, &mut imm);
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    imm.insert(id.name.as_str().to_string());
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    imm.insert(id.name.as_str().to_string());
+                }
+            }
+            Statement::ImportDeclaration(imp) => {
+                if let Some(specs) = &imp.specifiers {
+                    for s in specs {
+                        imm.insert(s.local().name.as_str().to_string());
+                    }
+                }
+            }
+            Statement::ExportDeclaration(exp) => match &exp.declaration {
+                oxc_ast::ast::Declaration::VariableDeclaration(vd)
+                    if vd.kind == VariableDeclarationKind::Const =>
+                {
+                    for d in &vd.declarations {
+                        collect_binding_names_into(&d.id, &mut imm);
+                    }
+                }
+                oxc_ast::ast::Declaration::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        imm.insert(id.name.as_str().to_string());
+                    }
+                }
+                oxc_ast::ast::Declaration::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        imm.insert(id.name.as_str().to_string());
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    imm.retain(|name| !written.contains(name));
+    imm
+}
+
 fn collect_candidate_namespaces(
     program: &Program<'_>,
     top_decls: &FxHashSet<String>,
+    immutable_top_decls: &FxHashSet<String>,
     export_helpers: &FxHashSet<&str>,
 ) -> FxHashMap<String, NamespaceInfo> {
     let object_shadowed = top_decls.contains("Object");
@@ -318,7 +380,8 @@ fn collect_candidate_namespaces(
                     // Pattern 1: Rollup `Object.freeze(Object.defineProperty({ __proto__: null, ... }, ...))`
                     // or `Object.freeze({ ... })`.
                     if !object_shadowed
-                        && let Some(members) = match_rollup_frozen_ns(u, top_decls)
+                        && let Some(members) =
+                            match_rollup_frozen_ns(u, top_decls, immutable_top_decls)
                         && !members.is_empty()
                     {
                         out.insert(
@@ -336,7 +399,12 @@ fn collect_candidate_namespaces(
                         if obj.properties.is_empty() {
                             empty_obj_vars.insert(name);
                         } else if vd.kind == VariableDeclarationKind::Const
-                            && let Some(members) = extract_plain_ident_ns(obj, top_decls, false)
+                            && let Some(members) = extract_plain_ident_ns(
+                                obj,
+                                top_decls,
+                                immutable_top_decls,
+                                false,
+                            )
                             && !members.is_empty()
                         {
                             // Pattern 3: Sealed plain `const ns = { a: fnA, b: fnB }`
@@ -390,6 +458,7 @@ fn collect_candidate_namespaces(
 fn match_rollup_frozen_ns(
     expr: &Expression<'_>,
     top_decls: &FxHashSet<String>,
+    immutable_top_decls: &FxHashSet<String>,
 ) -> Option<FxHashMap<String, String>> {
     let Expression::CallExpression(freeze_call) = expr else {
         return None;
@@ -437,12 +506,13 @@ fn match_rollup_frozen_ns(
         return None;
     };
 
-    extract_plain_ident_ns(obj_expr, top_decls, true)
+    extract_plain_ident_ns(obj_expr, top_decls, immutable_top_decls, true)
 }
 
 fn extract_plain_ident_ns(
     obj: &ObjectExpression<'_>,
     top_decls: &FxHashSet<String>,
+    immutable_top_decls: &FxHashSet<String>,
     allow_null_proto_and_getters: bool,
 ) -> Option<FxHashMap<String, String>> {
     let mut members = FxHashMap::default();
@@ -460,7 +530,9 @@ fn extract_plain_ident_ns(
                 }
                 if let Expression::Identifier(val_id) = unwrap_parens(&p.value) {
                     let target = val_id.name.as_str();
-                    if top_decls.contains(target) {
+                    // Audit #17 C4: data properties snapshot `target` at object creation time;
+                    // only collapse to a direct `target` reference when `target` is immutable!
+                    if immutable_top_decls.contains(target) {
                         members.insert(key, target.to_string());
                     }
                 }
@@ -725,7 +797,7 @@ struct CollapseVisitor<'a, 's, 'n> {
     namespaces: &'n FxHashMap<String, NamespaceInfo>,
     this_free_fns: &'n FxHashSet<String>,
     scope: ScopeStack<'a>,
-    occupied: Vec<ByteSpan>,
+    occupied: SpanSet,
     used_ns: FxHashSet<String>,
     edits: Vec<TextEdit>,
     collapsed_sites: usize,
@@ -761,10 +833,9 @@ impl<'a> CollapseVisitor<'a, '_, '_> {
             start: me.span.start as usize,
             end: me.span.end as usize,
         };
-        if overlaps_any_span(&self.occupied, bs) || &self.source[bs.start..bs.end] == target {
+        if &self.source[bs.start..bs.end] == target || !self.occupied.try_insert(bs) {
             return false;
         }
-        self.occupied.push(bs);
         self.used_ns.insert(ns_name.to_string());
         self.edits.push(TextEdit {
             start: bs.start,

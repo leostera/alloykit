@@ -62,6 +62,50 @@ pub fn overlaps_any_span(spans: &[ByteSpan], span: ByteSpan) -> bool {
     spans.iter().any(|s| s.overlaps(span))
 }
 
+/// Sorted, non-overlapping `ByteSpan` index with O(1) append fast-path (for in-order AST
+/// traversals) and O(log N) overlap check / insertion via binary search. Eliminates O(N^2)
+/// edit-tracking overhead on large bundles (Audit #17 P1).
+#[derive(Debug, Default, Clone)]
+pub struct SpanSet {
+    spans: Vec<ByteSpan>,
+}
+
+impl SpanSet {
+    #[inline]
+    pub fn new() -> Self {
+        Self { spans: Vec::new() }
+    }
+
+    /// Returns `true` if `span` overlaps any already-inserted span.
+    #[inline]
+    pub fn overlaps(&self, span: ByteSpan) -> bool {
+        if let Some(&last) = self.spans.last()
+            && span.start >= last.end
+        {
+            return false;
+        }
+        let idx = self.spans.partition_point(|s| s.end <= span.start);
+        self.spans.get(idx).is_some_and(|s| s.overlaps(span))
+    }
+
+    /// Inserts `span` if it does not overlap any existing span, returning `true` on insert.
+    #[inline]
+    pub fn try_insert(&mut self, span: ByteSpan) -> bool {
+        if let Some(&last) = self.spans.last()
+            && span.start >= last.end
+        {
+            self.spans.push(span);
+            return true;
+        }
+        let idx = self.spans.partition_point(|s| s.end <= span.start);
+        if self.spans.get(idx).is_some_and(|s| s.overlaps(span)) {
+            return false;
+        }
+        self.spans.insert(idx, span);
+        true
+    }
+}
+
 /// Non-overlapping byte-offset edit into UTF-8 JS source text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextEdit {

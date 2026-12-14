@@ -587,3 +587,105 @@ fn audit17_p0_7_and_8_memory_numeric_tdz_and_url() {
     );
 }
 
+#[test]
+fn audit17_c1_through_c11_compiler_soundness_regressions() {
+    // C1: const_fold Number::toString must use ECMA-262 formatting (1e+21, 1e-7)
+    assert_node_equiv(
+        "c1_const_fold_num_to_js_string",
+        "const o={v:''+1e21,w:`${1e-7}`};console.log(o.v,o.w);\n",
+    );
+    // C2: const_pool must not share escaping regex literals
+    assert_node_equiv(
+        "c2_const_pool_regex_identity",
+        "function a(){return /zz/}function b(){return /zz/}const r1=a();r1.custom=1;console.log(a()===a(),a().custom,b().custom);\n",
+    );
+    // C3: lazy_rodata must respect catch(DATA) parameter shadowing
+    let mut big_items = String::new();
+    for i in 0..300 {
+        if i > 0 {
+            big_items.push(',');
+        }
+        big_items.push_str(&format!("\"item-{i:04}\""));
+    }
+    let c3_src = format!(
+        "const DATA=[{big_items}];export function read(){{return DATA.length}}export function k(){{try{{throw [9]}}catch(DATA){{return DATA.length}}}}console.log(read(),k());\n"
+    );
+    assert_node_equiv("c3_lazy_rodata_catch_shadow", &c3_src);
+    // C4: collapse_ns must not treat value-snapshot data properties on mutable let/fn as live bindings
+    assert_node_equiv(
+        "c4_collapse_ns_mutable_let_snapshot",
+        "let count=0;const ns={count};count=5;console.log(ns.count);\n",
+    );
+    assert_node_equiv(
+        "c4_collapse_ns_reassigned_fn_snapshot",
+        "function fn1(){return 1}const ns={fn1};fn1=()=>2;console.log(ns.fn1());\n",
+    );
+    // C9: const_fold numeric literal before `.` must parenthesize `(5).foo` (never `5.foo`)
+    assert_node_equiv(
+        "c9_const_fold_numeric_member_parens",
+        "const o={n:5};export function f(k){return [o.n.foo,k].join()}console.log(f(1));console.log('after');\n",
+    );
+    // C10: edit group at byte 0 (regexp_specialize vs rodata hoist) must never drop hoist declaration
+    let c10_src = "/^abc$/.test(s)||console.log('start');var s='x';export function f(y){return ['a','b','c','d','e','f'].includes(y)}\n";
+    let res_c10 = compile_bundle(
+        c10_src,
+        &[],
+        &CompileOptions {
+            file_path: "c10.mjs",
+            target: CLOUDFLARE_WORKERD_V8,
+            enable_adapters: false,
+            enable_const_fold: true,
+            minify: true,
+            source_map_json: None,
+            compute_gzip_stats: false,
+        },
+    )
+    .expect("c10 compiles cleanly");
+    assert!(
+        !res_c10.code.contains("__ak_ro0.has") || res_c10.code.contains("const __ak_ro0="),
+        "C10: rodata site must never reference undeclared __ak_ro0:\n{}",
+        res_c10.code
+    );
+    // C11: classic scripts (non-.mjs) must preserve global var/function & non-ESM `var await = 5;`
+    let c11_globals = "function onLoad(){return 1}var CONFIG={a:1};\n";
+    let res_c11a = compile_bundle(
+        c11_globals,
+        &[],
+        &CompileOptions {
+            file_path: "script.js",
+            target: CLOUDFLARE_WORKERD_V8,
+            enable_adapters: false,
+            enable_const_fold: true,
+            minify: true,
+            source_map_json: None,
+            compute_gzip_stats: false,
+        },
+    )
+    .expect("classic script globals compile");
+    assert!(
+        res_c11a.code.contains("onLoad") && res_c11a.code.contains("CONFIG"),
+        "C11: classic script globals must be preserved:\n{}",
+        res_c11a.code
+    );
+    let c11_await = "var await=5;console.log(await);\n";
+    let res_c11b = compile_bundle(
+        c11_await,
+        &[],
+        &CompileOptions {
+            file_path: "legacy.js",
+            target: CLOUDFLARE_WORKERD_V8,
+            enable_adapters: false,
+            enable_const_fold: true,
+            minify: true,
+            source_map_json: None,
+            compute_gzip_stats: false,
+        },
+    )
+    .expect("classic script var await must not fail or emit empty");
+    assert!(
+        res_c11b.code.contains("var await=5") && res_c11b.code.contains("console.log(await)"),
+        "C11: classic script with var await must pass through intact:\n{}",
+        res_c11b.code
+    );
+}
+

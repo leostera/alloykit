@@ -1,4 +1,4 @@
-use alloyc_mir::{overlaps_any_span, pick_safe_prefix, ByteSpan, TextEdit};
+use alloyc_mir::{pick_safe_prefix, ByteSpan, SpanSet, TextEdit};
 use oxc_ast::ast::{
     Expression, Program, RegExpFlags,
 };
@@ -44,7 +44,7 @@ pub fn run_const_pool_pass(program: &Program<'_>, source: &str) -> ConstPoolOutp
 
     let mut decls: Vec<String> = Vec::new();
     let mut edits: Vec<TextEdit> = Vec::new();
-    let mut claimed: Vec<ByteSpan> = Vec::new();
+    let mut claimed = SpanSet::new();
     let mut pooled_regexes = 0usize;
     let mut pooled_strings = 0usize;
     let mut rewritten_sites = 0usize;
@@ -62,10 +62,9 @@ pub fn run_const_pool_pass(program: &Program<'_>, source: &str) -> ConstPoolOutp
         let mut applied = 0usize;
         for (s, e) in spans {
             let sp = ByteSpan::new(s, e);
-            if overlaps_any_span(&claimed, sp) {
+            if !claimed.try_insert(sp) {
                 continue;
             }
-            claimed.push(sp);
             edits.push(TextEdit::new(s, e, pad_ident_replacement(source, s, e, &var)));
             applied += 1;
         }
@@ -97,10 +96,9 @@ pub fn run_const_pool_pass(program: &Program<'_>, source: &str) -> ConstPoolOutp
         let mut applied = 0usize;
         for (s, e) in spans {
             let sp = ByteSpan::new(s, e);
-            if overlaps_any_span(&claimed, sp) {
+            if !claimed.try_insert(sp) {
                 continue;
             }
-            claimed.push(sp);
             edits.push(TextEdit::new(s, e, pad_ident_replacement(source, s, e, &var)));
             applied += 1;
         }

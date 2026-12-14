@@ -98,7 +98,7 @@ struct EmitCtx<'a> {
 pub const VALIBOT_SHARED_HELPERS: &str = "\nfunction __ak_vpath(p){if(!p||!p.length)return undefined;return p.map(k=>({type:typeof k===\"number\"?\"array\":\"object\",origin:\"value\",key:k}))}\nfunction __ak_vfiss(v,a,m,p){if(!a||!a.length)return[{kind:\"validation\",type:\"custom\",input:v,expected:\"valid\",received:typeof v,message:m,path:__ak_vpath(p)}];for(let i=0;i<a.length;i++){a[i].input=v;a[i].received=typeof v;a[i].path=__ak_vpath(a[i].path)}return a}\n";
 
 /// Shared Zod error constructor hoisted once per bundle when >= 2 Zod schemas compile AOT.
-pub const ZOD_SHARED_HELPERS: &str = "\nfunction __ak_zerr(a,m,p){const iss=(a&&a.length)?a:[{code:\"custom\",path:p||[],message:m}];const e=new Error(JSON.stringify(iss));e.name=\"ZodError\";e.issues=iss;return e}\n";
+pub const ZOD_SHARED_HELPERS: &str = "\nfunction __ak_zerr(a,m,p){const iss=(a&&a.length)?a:[{code:\"custom\",path:p||[],message:m}];const e=new Error(JSON.stringify(iss));e.name=\"ZodError\";e.issues=iss;e.flatten=function(mp){const fe=[],fl={};for(let i=0;i<iss.length;i++){const x=iss[i],v=mp?mp(x):x.message;if(x.path&&x.path.length){const k=x.path[0];(fl[k]||(fl[k]=[])).push(v)}else fe.push(v)}return{formErrors:fe,fieldErrors:fl}};e.format=function(mp){const f={_errors:[]};for(let i=0;i<iss.length;i++){const x=iss[i],v=mp?mp(x):x.message;let cur=f;const pt=x.path||[];for(let j=0;j<pt.length;j++){const k=pt[j];if(!cur[k])cur[k]={_errors:[]};cur=cur[k]}cur._errors.push(v)}return f};return e}\n";
 
 /// Emit a zero-eval, monomorphic, V8/JSC-optimized Zod-compatible parser object expression
 /// supporting `.parse`, `.safeParse`, `.parseAsync`, `.safeParseAsync`, `.is`, and Standard Schema v1 (`~standard`).
@@ -439,7 +439,7 @@ fn emit_parser_core(
             format!("__ak_zerr({err_issues},{err_msg},{err_path})")
         } else {
             out.push_str(&format!(
-                "function _mkErr(){{const iss=({err_issues}&&{err_issues}.length)?{err_issues}:[{{code:\"custom\",path:{err_path}||[],message:{err_msg}}}];const e=new Error(JSON.stringify(iss));e.name=\"ZodError\";e.issues=iss;return e}}\n"
+                "function _mkErr(){{const iss=({err_issues}&&{err_issues}.length)?{err_issues}:[{{code:\"custom\",path:{err_path}||[],message:{err_msg}}}];const e=new Error(JSON.stringify(iss));e.name=\"ZodError\";e.issues=iss;e.flatten=function(mp){{const fe=[],fl={{}};for(let i=0;i<iss.length;i++){{const x=iss[i],v=mp?mp(x):x.message;if(x.path&&x.path.length){{const k=x.path[0];(fl[k]||(fl[k]=[])).push(v)}}else fe.push(v)}}return{{formErrors:fe,fieldErrors:fl}}}};e.format=function(mp){{const f={{_errors:[]}};for(let i=0;i<iss.length;i++){{const x=iss[i],v=mp?mp(x):x.message;let cur=f;const pt=x.path||[];for(let j=0;j<pt.length;j++){{const k=pt[j];if(!cur[k])cur[k]={{_errors:[]}};cur=cur[k]}}cur._errors.push(v)}}return f}};return e}}\n"
             ));
             "_mkErr()".to_string()
         };
@@ -472,15 +472,38 @@ fn emit_string_steps(
             StringStep::ToUpper => b.push_str("v=v.toUpperCase();"),
             StringStep::Min { n, msg } => {
                 let m = js_str(msg.as_deref().unwrap_or("Too small"));
-                b.push_str(&format!("if(v.length<{n})return {fail_fn}({m});"));
+                if ectx.vendor == "zod" && *n > 0 {
+                    // Audit #17 C13: Zod 4.6+ measures Unicode code points (fast-path: UTF-16 < n always fails,
+                    // UTF-16 >= 2*n always passes, surrogate-pair count only in [n, 2*n)!).
+                    let n2 = n.saturating_mul(2);
+                    b.push_str(&format!(
+                        "if(v.length<{n}||(v.length<{n2}&&[...v].length<{n}))return {fail_fn}({m});"
+                    ));
+                } else {
+                    b.push_str(&format!("if(v.length<{n})return {fail_fn}({m});"));
+                }
             }
             StringStep::Max { n, msg } => {
                 let m = js_str(msg.as_deref().unwrap_or("Too big"));
-                b.push_str(&format!("if(v.length>{n})return {fail_fn}({m});"));
+                if ectx.vendor == "zod" {
+                    // Fast-path: UTF-16 <= n guarantees codePointLength <= n!
+                    b.push_str(&format!(
+                        "if(v.length>{n}&&[...v].length>{n})return {fail_fn}({m});"
+                    ));
+                } else {
+                    b.push_str(&format!("if(v.length>{n})return {fail_fn}({m});"));
+                }
             }
             StringStep::Length { n, msg } => {
                 let m = js_str(msg.as_deref().unwrap_or("Invalid length"));
-                b.push_str(&format!("if(v.length!=={n})return {fail_fn}({m});"));
+                if ectx.vendor == "zod" {
+                    let n2 = n.saturating_mul(2);
+                    b.push_str(&format!(
+                        "if(v.length<{n}||v.length>{n2}||[...v].length!=={n})return {fail_fn}({m});"
+                    ));
+                } else {
+                    b.push_str(&format!("if(v.length!=={n})return {fail_fn}({m});"));
+                }
             }
             StringStep::StartsWith { prefix, msg } => {
                 let m = js_str(msg.as_deref().unwrap_or("Invalid string"));
@@ -1670,4 +1693,90 @@ fn emit_yup_cast_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> St
     st.decls
         .push_str(&format!("function {fn_name}(v){{{body}}}\n"));
     fn_name
+}
+
+#[cfg(test)]
+mod audit17_codegen_tests {
+    use super::*;
+    use crate::ir::{ObjectFieldIr, ObjectMode, SchemaIr, StringStep};
+
+    #[test]
+    fn zod_string_length_uses_unicode_code_points_and_error_has_format_flatten() {
+        let ir = SchemaIr::Object {
+            fields: vec![
+                ObjectFieldIr {
+                    key: "min2".to_string(),
+                    schema: SchemaIr::String {
+                        coerce: false,
+                        steps: vec![StringStep::Min { n: 2, msg: None }],
+                        msg: None,
+                        min: None,
+                        max: None,
+                        email: false,
+                        url: false,
+                        uuid: false,
+                        trim: false,
+                        to_lower: false,
+                        to_upper: false,
+                        regex: None,
+                    },
+                },
+                ObjectFieldIr {
+                    key: "len2".to_string(),
+                    schema: SchemaIr::String {
+                        coerce: false,
+                        steps: vec![StringStep::Length { n: 2, msg: None }],
+                        msg: None,
+                        min: None,
+                        max: None,
+                        email: false,
+                        url: false,
+                        uuid: false,
+                        trim: false,
+                        to_lower: false,
+                        to_upper: false,
+                        regex: None,
+                    },
+                },
+            ],
+            strict: false,
+            mode: ObjectMode::Strip,
+            catchall: None,
+            preserve_descriptors: false,
+        };
+        let js = emit_zod_parser(&ir, "__ak_t");
+        assert!(
+            js.contains("[...v].length<2") && js.contains("[...v].length!==2"),
+            "C13: Zod min/length must check Unicode code-point length:\n{js}"
+        );
+        assert!(
+            js.contains("e.flatten=function") && js.contains("e.format=function"),
+            "C15: ZodError must expose .flatten() and .format():\n{js}"
+        );
+
+        let script = format!(
+            "const s = {js};\n\
+             const rEmojiFail = s.safeParse({{ min2: '😀', len2: '😀😀' }});\n\
+             const rEmojiOk = s.safeParse({{ min2: '😀😀', len2: '😀😀' }});\n\
+             const rMulti = s.safeParse({{ min2: 123, len2: 456 }});\n\
+             if (rEmojiFail.success !== false) throw new Error('expected min(2) to reject 1 emoji');\n\
+             if (rEmojiOk.success !== true) throw new Error('expected min(2)+length(2) to accept 2 emoji');\n\
+             if (rMulti.error.issues.length !== 2) throw new Error('expected 2 issues');\n\
+             const fl = rMulti.error.flatten();\n\
+             const fm = rMulti.error.format();\n\
+             if (!fl.fieldErrors.min2?.length || !fl.fieldErrors.len2?.length) throw new Error('flatten missing fields');\n\
+             if (!fm.min2?._errors?.length || !fm.len2?._errors?.length) throw new Error('format missing fields');\n\
+             console.log('OK');\n"
+        );
+        let out = std::process::Command::new("node")
+            .args(["-e", &script])
+            .output()
+            .expect("node");
+        assert!(
+            out.status.success(),
+            "node failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

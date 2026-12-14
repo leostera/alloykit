@@ -767,4 +767,25 @@ fn query_first_write_wins_fragment_strip_and_parse_body_all() {
     );
 }
 
+#[test]
+fn on_error_preserves_middleware_headers_set_before_next() {
+    let (out, res) = run_adapter(
+        r#"
+        const app = new Hono();
+        app.use("*", async (c, next) => {
+            c.header("x-mw", "before");
+            await next();
+        });
+        app.get("/boom", () => { throw new Error("kaboom"); });
+        app.onError((err, c) => c.text(err.message, 502));
+        export default app;
+        "#,
+    );
+    assert_eq!(res.compiled_sites, 1, "{out}");
+    assert!(
+        !out.contains("c._h=null;c.error=e"),
+        "C17: handleErr must not wipe middleware c._h headers before calling onError:\n{out}"
+    );
+}
+
 

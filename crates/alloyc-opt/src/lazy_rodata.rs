@@ -376,6 +376,9 @@ impl<'a> Visit<'a> for LazyUseScan<'a> {
         if let Some(r) = &func.params.rest {
             push_binding_names(&r.rest.argument, &mut self.scope);
         }
+        if let Some(body) = &func.body {
+            push_stmt_decl_names(&body.statements, &mut self.scope);
+        }
         self.fn_depth += 1;
         walk::walk_function(self, func, flags);
         self.fn_depth -= 1;
@@ -390,9 +393,54 @@ impl<'a> Visit<'a> for LazyUseScan<'a> {
         if let Some(r) = &arrow.params.rest {
             push_binding_names(&r.rest.argument, &mut self.scope);
         }
+        if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &arrow.body {
+            push_stmt_decl_names(&body.statements, &mut self.scope);
+        }
         self.fn_depth += 1;
         walk::walk_arrow_function_expression(self, arrow);
         self.fn_depth -= 1;
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        if let Some(p) = &clause.param {
+            push_binding_names(&p.pattern, &mut self.scope);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
+        let mark = self.scope.mark();
+        if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.scope);
+            }
+        }
+        walk::walk_for_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
+        let mark = self.scope.mark();
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.scope);
+            }
+        }
+        walk::walk_for_in_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
+        let mark = self.scope.mark();
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.scope);
+            }
+        }
+        walk::walk_for_of_statement(self, stmt);
         self.scope.pop_to(mark);
     }
 

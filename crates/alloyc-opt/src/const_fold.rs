@@ -1,4 +1,5 @@
-use alloyc_mir::{push_binding_names_filtered, unwrap_parens, ScopeStack, TextEdit};
+use alloyc_mir::{push_binding_names_filtered, unwrap_parens, ByteSpan, ScopeStack, SpanSet, TextEdit};
+use oxc_syntax::number::ToJsString;
 use oxc_ast::ast::{
     AssignmentTarget, BindingPattern, CallExpression, Expression, ForStatementInit,
     ForStatementLeft, ObjectPropertyKind, Program, PropertyKey, SimpleAssignmentTarget, Statement,
@@ -83,23 +84,8 @@ impl ConstPrim {
     fn to_js_string(&self) -> String {
         match self {
             ConstPrim::Str(s) => s.clone(),
-            ConstPrim::Num(n) => {
-                if n.is_nan() {
-                    "NaN".to_string()
-                } else if n.is_infinite() {
-                    if n.is_sign_positive() {
-                        "Infinity".to_string()
-                    } else {
-                        "-Infinity".to_string()
-                    }
-                } else if *n == 0.0 {
-                    "0".to_string()
-                } else if n.fract() == 0.0 && n.abs() < 1e15 {
-                    format!("{}", *n as i64)
-                } else {
-                    format!("{n}")
-                }
-            }
+            // Audit #17 C1: exact ECMA-262 Number::toString (1e21 -> "1e+21", 1e-7 -> "1e-7").
+            ConstPrim::Num(n) => n.to_js_string(),
             ConstPrim::Bool(b) => if *b { "true" } else { "false" }.to_string(),
             ConstPrim::Null => "null".to_string(),
             ConstPrim::Undef => "undefined".to_string(),
@@ -1112,6 +1098,7 @@ struct Folder<'a, 'b> {
     source: &'a str,
     env: &'b FxHashMap<&'a str, ConstValue>,
     scope: ScopeStack<'a>,
+    occupied: SpanSet,
     edits: Vec<TextEdit>,
     uid: usize,
     /// Set to true if any `if` branch or `?:` ternary was simplified, which may expose new
@@ -1120,9 +1107,19 @@ struct Folder<'a, 'b> {
 }
 
 impl<'a> Folder<'a, '_> {
-    fn emit_edit(&mut self, start: usize, end: usize, replacement: String) {
-        if self.edits.iter().any(|e| start >= e.start && end <= e.end) {
+    fn emit_edit(&mut self, start: usize, end: usize, mut replacement: String) {
+        let bs = ByteSpan::new(start, end);
+        if !self.occupied.try_insert(bs) {
             return;
+        }
+        // Audit #17 C9: parenthesize bare numeric literals before `.` (e.g. `o.n.foo` -> `(5).foo`,
+        // never invalid syntax `5.foo`!).
+        if !replacement.is_empty()
+            && replacement.as_bytes()[0].is_ascii_digit()
+            && !replacement.starts_with('(')
+            && self.source[end..].trim_start().starts_with('.')
+        {
+            replacement = format!("({replacement})");
         }
         self.edits.push(TextEdit::new(start, end, replacement));
     }
@@ -1836,6 +1833,7 @@ pub fn run_const_fold_pass(program: &Program<'_>, source: &str) -> ConstFoldOutp
         source,
         env: &env,
         scope: ScopeStack::new(),
+        occupied: SpanSet::new(),
         edits: Vec::new(),
         uid: 0,
         simplified_branch: false,

@@ -621,6 +621,18 @@ impl<'a> Visit<'a> for ObjectSpreadVisitor<'a, '_, '_> {
         self.scope.pop_to(mark);
     }
 
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        let bmark = self.block_shadowed.mark();
+        if let Some(p) = &clause.param {
+            push_binding_names(&p.pattern, &mut self.scope);
+            push_binding_names(&p.pattern, &mut self.block_shadowed);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.block_shadowed.pop_to(bmark);
+        self.scope.pop_to(mark);
+    }
+
     fn visit_object_expression(&mut self, obj: &ObjectExpression<'a>) {
         if self.try_rewrite_object_expr(obj) {
             return;
@@ -879,6 +891,14 @@ fn batch_check_readonly_non_escaping_objects<'a>(
             let mark = self.scope.mark();
             push_stmt_decl_names(&b.body, &mut self.scope);
             walk::walk_block_statement(self, b);
+            self.scope.pop_to(mark);
+        }
+        fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+            let mark = self.scope.mark();
+            if let Some(p) = &clause.param {
+                push_binding_names(&p.pattern, &mut self.scope);
+            }
+            walk::walk_catch_clause(self, clause);
             self.scope.pop_to(mark);
         }
         fn visit_assignment_expression(&mut self, a: &AssignmentExpression<'a>) {

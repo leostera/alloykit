@@ -16,7 +16,7 @@ pub use ast_util::{
 pub use const_lattice::{ConstPrim, ConstValue};
 pub use edits::{
     apply_text_edits, normalize_token_boundary_edits, overlaps_any_span, pick_safe_prefix,
-    ByteSpan, TextEdit,
+    ByteSpan, SpanSet, TextEdit,
 };
 pub use escape::{
     analyze_binding_in_stmts, AccessKey, EscapeOptions, EscapeReport, MemberAccess,

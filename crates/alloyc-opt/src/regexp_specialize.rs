@@ -18,8 +18,8 @@
 
 use alloyc_air::{TargetEngine, TargetProfile};
 use alloyc_mir::{
-    emit_js_string, overlaps_any_span, push_binding_names, push_stmt_decl_names, unwrap_parens,
-    ByteSpan, ScopeStack, TextEdit,
+    emit_js_string, push_binding_names, push_stmt_decl_names, unwrap_parens, ByteSpan, ScopeStack,
+    SpanSet, TextEdit,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -75,7 +75,7 @@ pub fn run_regexp_specialize_pass(
         string_shadowed,
         const_regexes,
         scope: ScopeStack::new(),
-        occupied: Vec::new(),
+        occupied: SpanSet::new(),
         out: RegExpSpecializeOutput::default(),
     };
     visitor.visit_program(program);
@@ -240,7 +240,7 @@ struct RegExpVisitor<'a, 's> {
     string_shadowed: bool,
     const_regexes: FxHashMap<String, SimpleRegex>,
     scope: ScopeStack<'a>,
-    occupied: Vec<ByteSpan>,
+    occupied: SpanSet,
     out: RegExpSpecializeOutput,
 }
 
@@ -254,13 +254,9 @@ impl<'a> RegExpVisitor<'a, '_> {
             start: span.start as usize,
             end: span.end as usize,
         };
-        if overlaps_any_span(&self.occupied, bs) {
+        if self.source[bs.start..bs.end] == replacement || !self.occupied.try_insert(bs) {
             return false;
         }
-        if self.source[bs.start..bs.end] == replacement {
-            return false;
-        }
-        self.occupied.push(bs);
         self.out.edits.push(TextEdit {
             start: bs.start,
             end: bs.end,
@@ -462,6 +458,15 @@ impl<'a> Visit<'a> for RegExpVisitor<'a, '_> {
         let mark = self.scope.mark();
         push_stmt_decl_names(&block.body, &mut self.scope);
         walk::walk_block_statement(self, block);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        if let Some(p) = &clause.param {
+            push_binding_names(&p.pattern, &mut self.scope);
+        }
+        walk::walk_catch_clause(self, clause);
         self.scope.pop_to(mark);
     }
 
