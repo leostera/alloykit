@@ -340,9 +340,9 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
                         self.used_runtime.insert("json_hdrs");
                         let lit = serde_json::to_string(&json_text).unwrap();
                         let repl = if st == 200 {
-                            format!("new Response({lit},{}_JI)", self.rt.json)
+                            format!("new Response({lit},{}_GI())", self.rt.json)
                         } else {
-                            format!("new Response({lit},{{status:{st},headers:{}_JH}})", self.rt.json)
+                            format!("new Response({lit},{{status:{st},headers:{}_GH()}})", self.rt.json)
                         };
                         self.edits.push(TextEdit::new(
                             call.span.start as usize,

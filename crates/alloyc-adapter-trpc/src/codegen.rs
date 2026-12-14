@@ -620,13 +620,26 @@ s=e+1;\
 }}\
 return null;\
 }}\
+function {prefix}_getAc(h){{const ta=h.get(\"trpc-accept\");if(ta!==null)return ta;const a=h.get(\"accept\");return a!==null&&a.split(\",\").some(t=>t.trim()===\"application/jsonl\")?\"application/jsonl\":null}}\
+function {prefix}_jsonlStream(items,onErr,fmtErr){{\
+let cnt=0,active=0,closed=false,ctrl=null;const enc=new TextEncoder();\
+function isPlain(v){{if(typeof v!==\"object\"||v===null)return false;const p=Object.getPrototypeOf(v);return p===null||p===Object.prototype}}\
+function isAIter(v){{return typeof v===\"object\"&&v!==null&&Symbol.asyncIterator in v}}\
+function maybeClose(){{if(!closed&&active===0){{closed=true;ctrl.close()}}}}\
+function emitLine(build){{const pend=[];const s=JSON.stringify(build(pend))+\"\\n\";if(!closed)ctrl.enqueue(enc.encode(s));for(const fn of pend){{active++;fn()}}}}\
+function regProm(p,pth,pend){{const id=cnt++;pend.push(async()=>{{try{{const v=await p;emitLine(ch=>[id,0,encode(v,pth,ch)])}}catch(e){{onErr(e,pth);emitLine(()=>[id,1,fmtErr(e,pth)])}}finally{{active--;maybeClose()}}}});return id}}\
+function regAIter(itb,pth,pend){{const id=cnt++;pend.push(async()=>{{const it=itb[Symbol.asyncIterator]();try{{while(true){{const n=await it.next();if(n.done){{emitLine(ch=>[id,0,encode(n.value,pth,ch)]);break}}emitLine(ch=>[id,1,encode(n.value,pth,ch)])}}}}catch(e){{onErr(e,pth);emitLine(()=>[id,2,fmtErr(e,pth)])}}finally{{try{{if(it.return)await it.return()}}catch{{}}active--;maybeClose()}}}});return id}}\
+function encAsync(v,pth,pend){{if({prefix}_isThen(v))return[0,regProm(v,pth,pend)];if(isAIter(v))return[1,regAIter(v,pth,pend)];return null}}\
+function encode(v,pth,pend){{if(v===undefined)return[[]];const r=encAsync(v,pth,pend);if(r)return[[0],[null,...r]];if(!isPlain(v))return[[v]];const o=Object.create(null),av=[];for(const[k,x]of Object.entries(v)){{const tr=encAsync(x,[...pth,k],pend);if(!tr)o[k]=x;else{{o[k]=0;av.push([k,...tr])}}}}return[[o],...av]}}\
+return new ReadableStream({{start(c){{ctrl=c;emitLine(ch=>{{const head=Object.create(null);for(let i=0;i<items.length;i++)head[String(i)]=encode(items[i],[i],ch);return head}});maybeClose()}}}});\
+}}\
 class {prefix}_CtxOpts{{\
-constructor(req,ib,rp,ps,m){{this.req=req;this._resHeaders=null;this._info=null;this._ib=ib;this._rp=rp;this._ps=ps;this._m=m}}\
+constructor(req,ib,rp,ps,m,ac){{this.req=req;this._resHeaders=null;this._info=null;this._ib=ib;this._rp=rp;this._ps=ps;this._m=m;this._ac=ac}}\
 get resHeaders(){{return this._resHeaders??(this._resHeaders=new Headers())}}\
 get info(){{\
 if(!this._info){{\
 const req=this.req;let cu=null;\
-this._info={{isBatchCall:this._ib,calls:this._ps??[this._rp],accept:\"application/jsonl\",type:this._m===\"GET\"?\"query\":this._m===\"POST\"?\"mutation\":\"unknown\",connectionParams:null,signal:req.signal,get url(){{if(!cu)cu=new URL(req.url);return cu}}}};\
+this._info={{isBatchCall:this._ib,calls:this._ps??[this._rp],accept:this._ac,type:this._m===\"GET\"?\"query\":this._m===\"POST\"?\"mutation\":\"unknown\",connectionParams:null,signal:req.signal,get url(){{if(!cu)cu=new URL(req.url);return cu}}}};\
 }}\
 return this._info;\
 }}\
@@ -643,8 +656,15 @@ if(ps!==-1&&ps<ue){{const qi=ru.indexOf(\"?\",ps);if(qi===-1||qi>=ue)pn=ru.slice
 const rp={prefix}_extPath(pn,opts.endpoint);\
 const ib=q.length>0&&{prefix}_qp(q,\"batch\")===\"1\";\
 const isDev={prefix}_isDev(isDevMode);\
+const ac={prefix}_getAc(req.headers),isStream=ac===\"application/jsonl\";\
 if(ib&&opts.batching?.enabled===false){{\
 const e=new {err}({{code:\"BAD_REQUEST\",message:\"Batching is not enabled on the server\"}});\
+opts.onError?.({{error:e,type:\"unknown\",path:undefined,input:undefined,ctx:undefined,req}});\
+const f={prefix}_fmtErr(e,undefined,isDev);\
+return {prefix}_jsonRes(f.payload,f.httpStatus,null);\
+}}\
+if(isStream&&!ib){{\
+const e=new {err}({{code:\"BAD_REQUEST\",message:\"Streaming requests must be batched (you can do a batch of 1)\"}});\
 opts.onError?.({{error:e,type:\"unknown\",path:undefined,input:undefined,ctx:undefined,req}});\
 const f={prefix}_fmtErr(e,undefined,isDev);\
 return {prefix}_jsonRes(f.payload,f.httpStatus,null);\
@@ -667,7 +687,7 @@ return {prefix}_jsonRes(f.payload,f.httpStatus,null);\
 const paths=ib?rp.split(\",\"):null;\
 let co=null,ctx={{}};\
 if(opts.createContext){{\
-co=new {prefix}_CtxOpts(req,ib,rp,paths,method);\
+co=new {prefix}_CtxOpts(req,ib,rp,paths,method,ac);\
 try{{const mc=opts.createContext(co);ctx={prefix}_isThen(mc)?await mc:mc}}catch(e){{\
 const te={to}(e);\
 opts.onError?.({{error:te,type:\"unknown\",path:undefined,input:undefined,ctx,req}});\
@@ -695,16 +715,32 @@ const f={prefix}_fmtErr(te,rp,isDev);\
 return {prefix}_jsonRes(f.payload,f.httpStatus,rh,te._allow);\
 }}\
 }}\
-let ah=undefined;\
-const results=await Promise.all(paths.map(async(pp,idx)=>{{\
-const gci=async()=>{{\
+const mkGci=(idx)=>async()=>{{\
 const c=await loadBody();\
 if(c===undefined)return undefined;\
 if(c===null||typeof c!==\"object\"||Array.isArray(c))throw new {err}({{code:\"BAD_REQUEST\",message:'\"input\" needs to be an object when doing a batch call'}});\
 const k=String(idx);\
 return Object.hasOwn(c,k)?c[k]:undefined;\
 }};\
-try{{const data=await dispatch(pp,ctx,gci,method);return{{httpStatus:200,payload:{{result:{{data}}}}}}}}catch(e){{\
+if(isStream){{\
+const defType=method===\"GET\"?\"query\":method===\"POST\"?\"mutation\":\"unknown\";\
+const items=paths.map(async(pp,idx)=>{{\
+try{{const data=await dispatch(pp,ctx,mkGci(idx),method);return{{result:Promise.resolve({{data:Promise.resolve(data)}})}}}}catch(e){{\
+const te={to}(e);\
+opts.onError?.({{error:te,type:te._procType??defType,path:pp,input:undefined,ctx,req}});\
+return {prefix}_fmtErr(te,pp,isDev).payload;\
+}}\
+}});\
+const strm={prefix}_jsonlStream(items,(e,pth)=>{{const te={to}(e),pp=paths[pth[0]];opts.onError?.({{error:te,type:te._procType??defType,path:pp,input:undefined,ctx,req}})}},(e,pth)=>{{const te={to}(e),pp=paths[pth[0]];return {prefix}_fmtErr(te,pp,isDev).payload.error}});\
+const h=rh?new Headers(rh):new Headers();\
+if(!h.has(\"content-type\"))h.set(\"content-type\",\"application/json\");\
+h.set(\"transfer-encoding\",\"chunked\");\
+if(!h.has(\"vary\"))h.set(\"vary\",\"trpc-accept, accept\");\
+return new Response(strm,{{status:200,headers:h}});\
+}}\
+let ah=undefined;\
+const results=await Promise.all(paths.map(async(pp,idx)=>{{\
+try{{const data=await dispatch(pp,ctx,mkGci(idx),method);return{{httpStatus:200,payload:{{result:{{data}}}}}}}}catch(e){{\
 const te={to}(e);\
 if(te._allow&&!ah)ah=te._allow;\
 opts.onError?.({{error:te,type:te._procType??(method===\"GET\"?\"query\":method===\"POST\"?\"mutation\":\"unknown\"),path:pp,input:undefined,ctx,req}});\

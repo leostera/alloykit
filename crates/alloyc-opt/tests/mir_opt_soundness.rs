@@ -325,3 +325,31 @@ fn minify_preserves_string_literal_in_dynamic_import() {
     );
 }
 
+#[test]
+fn minify_tdz_hoisted_fn_reachability_skips_barrier_when_called_after_const() {
+    let no_hazard = r#"
+const M = new Map([["a", 1]]);
+function helper(k) { return M.get(k) ?? FALLBACK; }
+const FALLBACK = { status: 404 };
+export function run(k) { return helper(k); }
+"#;
+    let clean = minify_js(no_hazard, true).expect("minify should succeed");
+    assert!(
+        !clean.contains("++"),
+        "private hoisted function referenced only after FALLBACK must not emit __ak_tdz counter barrier:\n{clean}"
+    );
+
+    let real_hazard = r#"
+let caught = false;
+try { early(); } catch { caught = true; }
+function early() { return LATER; }
+const LATER = 42;
+export { caught, LATER };
+"#;
+    let guarded = minify_js(real_hazard, true).expect("minify should succeed");
+    assert!(
+        guarded.contains("try{") && guarded.contains("catch"),
+        "genuine pre-init call to hoisted function reading later const must preserve TDZ try/catch:\n{guarded}"
+    );
+}
+

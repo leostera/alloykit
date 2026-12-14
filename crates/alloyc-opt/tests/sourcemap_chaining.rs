@@ -479,3 +479,42 @@ export default { fetch: app.fetch };
         "exported shared object must survive"
     );
 }
+
+#[test]
+fn sourcemap_preserves_mangled_names_and_folded_if_branch_lines() {
+    let ts_bundle = "function computeAnswer(x) {\n  if (x === 42) {\n    throw new Error(\"boom\");\n  }\n  return x * 2;\n}\nexport function run() {\n  return computeAnswer(42);\n}\n";
+    let in_map = serde_json::json!({
+        "version": 3,
+        "sources": ["worker.ts"],
+        "sourcesContent": [ts_bundle],
+        "names": [],
+        "mappings": "AAAA;AACA;AACA,IAAI,MAAM,IAAI,MAAM;AACpB;AACA;AACA;AACA;AACA"
+    }).to_string();
+    let res = compile_bundle(
+        ts_bundle,
+        &[],
+        &CompileOptions {
+            file_path: "worker.mjs",
+            source_map_json: Some(&in_map),
+            target: CLOUDFLARE_WORKERD_V8,
+            enable_adapters: false,
+            enable_const_fold: true,
+            minify: true,
+            compute_gzip_stats: false,
+        },
+    )
+    .expect("compile should succeed");
+    let map_json = res.source_map.expect("must emit chained source map");
+    assert!(
+        map_json.contains("\"computeAnswer\""),
+        "composed sourcemap must intern pre-mangle identifier names from gen_map when input map had empty names:\n{map_json}"
+    );
+    let parsed_map = oxc_sourcemap::SourceMap::from_json_string(&map_json).expect("valid map");
+    let has_line_3_throw = parsed_map
+        .get_tokens()
+        .any(|t| t.get_src_line() == 2);
+    assert!(
+        has_line_3_throw,
+        "folded if-branch must preserve line 3 (0-indexed 2) mapping on throw statement:\n{map_json}"
+    );
+}

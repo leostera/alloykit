@@ -841,4 +841,29 @@ fn on_error_preserves_middleware_headers_set_before_next() {
     );
 }
 
+#[test]
+fn head_requests_strip_body_on_404_and_500_and_lazy_headers_skip_top_level_alloc() {
+    let (out, res) = run_adapter(
+        r#"
+        const app = new Hono();
+        app.post("/only-post", (c) => c.json({ ok: true }));
+        app.get("/boom", () => { throw new Error("kaboom"); });
+        export default app;
+        "#,
+    );
+    assert_eq!(res.compiled_sites, 1, "{out}");
+    assert!(
+        out.contains("__ak_isHead ? __ak_rh_head(__ak_rh_nf()) : __ak_rh_nf()"),
+        "unmatched 404 fallback must strip body on HEAD:\n{out}"
+    );
+    assert!(
+        out.contains("const __ak_er = __ak_rh_err(__ak_e); return __ak_isHead ? __ak_rh_head(__ak_er) : __ak_er;"),
+        "sync catch 500 fallback must strip body on HEAD:\n{out}"
+    );
+    assert!(
+        !out.contains("const __ak_rh_nf_I=") && !out.contains("const __ak_rh_json_JH="),
+        "Headers/ResponseInit caches must initialize lazily via ??= instead of eager top-level new Headers:\n{out}"
+    );
+}
+
 

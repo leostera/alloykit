@@ -170,19 +170,19 @@ fn emit_inline_runtime(
     if used.contains("json") || used.contains("json_hdrs") {
         let jh = emit_hoisted_headers_for_profile(&[("content-type", "application/json")], target);
         parts.push(format!(
-            "const {j}_JH={jh},{j}_JI={{status:200,headers:{j}_JH}};",
+            "let {j}_JH,{j}_JI;function {j}_GH(){{return {j}_JH??=({jh})}}function {j}_GI(){{return {j}_JI??=({{status:200,headers:{j}_GH()}})}}",
             j = rt.json
         ));
     }
     if used.contains("json") {
         if target.use_fast_json_response {
             let fast_default =
-                emit_default_json_response_for_profile("d", &format!("{}_JI", rt.json), target);
+                emit_default_json_response_for_profile("d", &format!("{}_GI()", rt.json), target);
             let fast_status = emit_json_response_for_profile(
                 &JsonResponseSpec {
                     payload_js: "d".to_string(),
                     status_js: Some("s".to_string()),
-                    headers_js: Some(format!("{}_JH", rt.json)),
+                    headers_js: Some(format!("{}_GH()", rt.json)),
                 },
                 target,
             );
@@ -196,19 +196,19 @@ fn emit_inline_runtime(
             );
             let default_branch = if target.engine == TargetEngine::V8 {
                 format!(
-                    "if(!s&&!h){{const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");return new Response(b,{j}_JI)}}",
+                    "if(!s&&!h){{const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");return new Response(b,{j}_GI())}}",
                     j = rt.json
                 )
             } else {
                 String::new()
             };
             parts.push(format!(
-                "function {j}(d,s,h){{{default_branch}if(d===undefined||typeof d===\"function\"||typeof d===\"symbol\")throw new TypeError(\"Value is not JSON serializable\");if(d&&typeof d===\"object\"&&typeof d.toJSON===\"function\"){{const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");if(!s&&!h)return new Response(b,{j}_JI);const st=typeof s===\"number\"?s:(s&&s.status)||200;const eh=h||(s&&s.headers);if(!eh)return new Response(b,{{status:st,headers:{j}_JH}});const hd=new Headers(eh);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"application/json\");return new Response(b,{{status:st,headers:hd}})}}if(!s&&!h)return {fast_default};if(typeof s===\"number\"&&!h)return {fast_status};const st=typeof s===\"number\"?s:(s&&s.status)||200;const eh=h||(s&&s.headers);if(!eh)return Response.json(d,{{status:st,headers:{j}_JH}});const hd=new Headers(eh);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"application/json\");return {fast_custom}}}",
+                "function {j}(d,s,h){{{default_branch}if(d===undefined||typeof d===\"function\"||typeof d===\"symbol\")throw new TypeError(\"Value is not JSON serializable\");if(d&&typeof d===\"object\"&&typeof d.toJSON===\"function\"){{const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");if(!s&&!h)return new Response(b,{j}_GI());const st=typeof s===\"number\"?s:(s&&s.status)||200;const eh=h||(s&&s.headers);if(!eh)return new Response(b,{{status:st,headers:{j}_GH()}});const hd=new Headers(eh);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"application/json\");return new Response(b,{{status:st,headers:hd}})}}if(!s&&!h)return {fast_default};if(typeof s===\"number\"&&!h)return {fast_status};const st=typeof s===\"number\"?s:(s&&s.status)||200;const eh=h||(s&&s.headers);if(!eh)return Response.json(d,{{status:st,headers:{j}_GH()}});const hd=new Headers(eh);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"application/json\");return {fast_custom}}}",
                 j = rt.json
             ));
         } else {
             parts.push(format!(
-                "function {j}(d,s,h){{const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");if(!s&&!h)return new Response(b,{j}_JI);const st=typeof s===\"number\"?s:(s&&s.status)||200;const eh=h||(s&&s.headers);if(!eh)return new Response(b,{{status:st,headers:{j}_JH}});const hd=new Headers(eh);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"application/json\");return new Response(b,{{status:st,headers:hd}})}}",
+                "function {j}(d,s,h){{const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");if(!s&&!h)return new Response(b,{j}_GI());const st=typeof s===\"number\"?s:(s&&s.status)||200;const eh=h||(s&&s.headers);if(!eh)return new Response(b,{{status:st,headers:{j}_GH()}});const hd=new Headers(eh);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"application/json\");return new Response(b,{{status:st,headers:hd}})}}",
                 j = rt.json
             ));
         }
@@ -219,7 +219,7 @@ fn emit_inline_runtime(
             target,
         );
         parts.push(format!(
-            "const {t}_TH={th};function {t}(t,s,h){{if(!s&&!h)return new Response(t);if(typeof s===\"object\"){{const hd=new Headers(s.headers);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"text/plain; charset=UTF-8\");return new Response(t,{{...s,headers:hd}})}}if(h){{const hd=new Headers(h);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"text/plain; charset=UTF-8\");return new Response(t,{{status:s||200,headers:hd}})}}return new Response(t,{{status:s||200,headers:{t}_TH}})}}",
+            "let {t}_TH;function {t}(t,s,h){{if(!s&&!h)return new Response(t);if(typeof s===\"object\"){{const hd=new Headers(s.headers);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"text/plain; charset=UTF-8\");return new Response(t,{{...s,headers:hd}})}}if(h){{const hd=new Headers(h);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"text/plain; charset=UTF-8\");return new Response(t,{{status:s||200,headers:hd}})}}return new Response(t,{{status:s||200,headers:({t}_TH??=({th}))}})}}",
             t = rt.text
         ));
     }
@@ -244,7 +244,7 @@ fn emit_inline_runtime(
     if used.contains("async_fin") {
         if used.contains("head") {
             parts.push(format!(
-                "function {af}(p,h){{return p.then(v=>{{const x=v==null?{nf}():v;return h?{hd}(x):x}}).catch({oe})}}",
+                "function {af}(p,h){{return p.then(v=>{{const x=v==null?{nf}():v;return h?{hd}(x):x}}).catch(e=>{{const r={oe}(e);return h?{hd}(r):r}})}}",
                 af = rt.async_fin,
                 nf = rt.not_found,
                 hd = rt.head,
@@ -265,7 +265,7 @@ fn emit_inline_runtime(
             target,
         );
         parts.push(format!(
-            "const {nf}_I={{status:404,headers:{nfh}}};function {nf}(){{return new Response(\"404 Not Found\",{nf}_I)}}",
+            "let {nf}_I;function {nf}(){{return new Response(\"404 Not Found\",{nf}_I??=({{status:404,headers:{nfh}}}))}}",
             nf = rt.not_found
         ));
     }
@@ -275,15 +275,17 @@ fn emit_inline_runtime(
             target,
         );
         parts.push(format!(
-            "const {oe}_I={{status:500,headers:{oeh}}};function {oe}(e){{if(e&&typeof e.getResponse===\"function\")return e.getResponse();return new Response(\"Internal Server Error\",{oe}_I)}}",
+            "let {oe}_I;function {oe}(e){{if(e&&typeof e.getResponse===\"function\")return e.getResponse();return new Response(\"Internal Server Error\",{oe}_I??=({{status:500,headers:{oeh}}}))}}",
             oe = rt.on_error
         ));
     }
     if used.contains("ctx_class") {
         let ctx_json_fast = if target.use_fast_json_response {
+            let jh =
+                emit_hoisted_headers_for_profile(&[("content-type", "application/json")], target);
             let fast_resp = emit_default_json_response_for_profile(
                 "d",
-                &format!("{}_JI", rt.ctx_class),
+                &format!("({c}_JI??=({{status:200,headers:{jh}}}))", c = rt.ctx_class),
                 target,
             );
             format!(
@@ -293,12 +295,7 @@ fn emit_inline_runtime(
             String::new()
         };
         let ctx_ji_decl = if target.use_fast_json_response {
-            let jh =
-                emit_hoisted_headers_for_profile(&[("content-type", "application/json")], target);
-            format!(
-                "const {c}_JI={{status:200,headers:{jh}}};",
-                c = rt.ctx_class
-            )
+            format!("let {}_JI;", rt.ctx_class)
         } else {
             String::new()
         };
@@ -466,13 +463,9 @@ pub fn emit_hono_fetch_with_hoist(
     used.insert("path");
     used.insert("make_app");
 
-    let has_get = app
-        .routes
-        .iter()
-        .any(|r| !r.is_middleware && matches!(r.method, HttpMethod::Get | HttpMethod::All));
-    if has_get {
-        used.insert("head");
-    }
+    // Native Hono strips the response body on EVERY HEAD request (including unmatched 404 and
+    // error 500 responses, even when an app defines zero GET routes).
+    used.insert("head");
 
     let needs_full_pipeline = app.track_route_meta
         || app.on_error_handler.is_some()
@@ -870,12 +863,10 @@ pub fn emit_hono_fetch_with_hoist(
         rt.run_chain,
         if app.track_route_meta { ", __ak_mr" } else { "" }
     ));
-    if has_get {
-        body.push_str(&format!(
-            "if (__ak_isHead) return (__ak_out && typeof __ak_out.then === \"function\") ? __ak_out.then({}) : {}(__ak_out);\n",
-            rt.head, rt.head
-        ));
-    }
+    body.push_str(&format!(
+        "if (__ak_isHead) return (__ak_out && typeof __ak_out.then === \"function\") ? __ak_out.then({}) : {}(__ak_out);\n",
+        rt.head, rt.head
+    ));
     body.push_str("return __ak_out;\n");
 
     let fetch_fn_decl = format!("function {fn_name}(__ak_req, __ak_env, __ak_ctx) {{\n{body}}}");
@@ -955,13 +946,14 @@ fn emit_scalar_fast_path(
 ) -> EmitHonoResult {
     used.insert("not_found");
     used.insert("on_error");
+    used.insert("head");
     if !app.routes.is_empty() {
         used.insert("async_fin");
     }
 
     let mut body = String::new();
     let mut hoisted_decls: Vec<String> = Vec::new();
-    let has_head = used.contains("head");
+    let has_head = true;
     let path_init = if app.strict_trailing_slash {
         format!("const __ak_p = {}(__ak_req.url);\n", rt.path)
     } else {
@@ -1057,8 +1049,8 @@ fn emit_scalar_fast_path(
                         StringDispatchArm {
                             key: r.path.raw.clone(),
                             body_js: format!(
-                                "try {{ {ret} }} catch (__ak_e) {{ return {}(__ak_e); }}",
-                                rt.on_error
+                                "try {{ {ret} }} catch (__ak_e) {{ const __ak_er = {}(__ak_e); return __ak_isHead ? {}(__ak_er) : __ak_er; }}",
+                                rt.on_error, rt.head
                             ),
                         }
                     })
@@ -1113,8 +1105,8 @@ fn emit_scalar_fast_path(
         if route.path.is_static {
             let path_lit = serde_json::to_string(&route.path.raw).unwrap();
             body.push_str(&format!(
-                "if ({method_cond} && __ak_p === {path_lit}) {{\n  try {{ {ret} }} catch (__ak_e) {{ return {}(__ak_e); }}\n}}\n",
-                rt.on_error
+                "if ({method_cond} && __ak_p === {path_lit}) {{\n  try {{ {ret} }} catch (__ak_e) {{ const __ak_er = {}(__ak_e); return __ak_isHead ? {}(__ak_er) : __ak_er; }}\n}}\n",
+                rt.on_error, rt.head
             ));
         } else {
             let needs_regex = route.path.has_wildcard
@@ -1144,8 +1136,8 @@ fn emit_scalar_fast_path(
                     ));
                 }
                 body.push_str(&format!(
-                    "if ({method_cond}) {{\n  const {m_var} = {re_var}.exec(__ak_p);\n  if ({m_var}) {{\n    {param_binds}try {{ {ret} }} catch (__ak_e) {{ return {}(__ak_e); }}\n  }}\n}}\n",
-                    rt.on_error
+                    "if ({method_cond}) {{\n  const {m_var} = {re_var}.exec(__ak_p);\n  if ({m_var}) {{\n    {param_binds}try {{ {ret} }} catch (__ak_e) {{ const __ak_er = {}(__ak_e); return __ak_isHead ? {}(__ak_er) : __ak_er; }}\n  }}\n}}\n",
+                    rt.on_error, rt.head
                 ));
             } else {
                 let segs = &route.path.segments;
@@ -1175,16 +1167,20 @@ fn emit_scalar_fast_path(
                 }
 
                 body.push_str(&format!(
-                    "if (__ak_p.charCodeAt(0) === 47) {{\n  const {parts_var} = __ak_p.slice(1).split(\"/\");\n  if ({parts_var}.length === {seg_count} && {}) {{\n    {param_binds}try {{ {ret} }} catch (__ak_e) {{ return {}(__ak_e); }}\n  }}\n}}\n",
+                    "if (__ak_p.charCodeAt(0) === 47) {{\n  const {parts_var} = __ak_p.slice(1).split(\"/\");\n  if ({parts_var}.length === {seg_count} && {}) {{\n    {param_binds}try {{ {ret} }} catch (__ak_e) {{ const __ak_er = {}(__ak_e); return __ak_isHead ? {}(__ak_er) : __ak_er; }}\n  }}\n}}\n",
                     conds.join(" && "),
-                    rt.on_error
+                    rt.on_error,
+                    rt.head
                 ));
             }
         }
         idx += 1;
     }
 
-    body.push_str(&format!("return {}();\n", rt.not_found));
+    body.push_str(&format!(
+        "return __ak_isHead ? {}({}()) : {}();\n",
+        rt.head, rt.not_found, rt.not_found
+    ));
 
     let fetch_fn_decl = format!("function {fn_name}(__ak_req, __ak_env, __ak_ctx) {{\n{body}}}");
     let runtime_decls = emit_inline_runtime(rt, &used, target);

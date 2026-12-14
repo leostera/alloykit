@@ -392,3 +392,40 @@ const /* , */b=g("third");"#
         );
     }
 }
+
+#[test]
+fn emits_jsonl_batch_streaming_and_unbatched_400_guard() {
+    let src = r#"
+import { initTRPC } from "@trpc/server";
+import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
+const t = initTRPC.create();
+const appRouter = t.router({
+  hello: t.procedure.query(() => "world"),
+});
+export default {
+  fetch(req) {
+    return fetchRequestHandler({ endpoint: "/trpc", req, router: appRouter, createContext: () => ({}) });
+  }
+};
+"#;
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, src, SourceType::mjs()).parse();
+    let ctx = AdapterContext {
+        source: src,
+        program: &parsed.program,
+        provenance: None,
+        target: &CLOUDFLARE_WORKERD_V8,
+    };
+    let res = TrpcAdapter.transform(&ctx);
+    assert_eq!(res.compiled_sites, 1);
+    assert!(res.erased_packages.contains("@trpc/server"));
+    let out = apply_text_edits(src, &res.edits);
+    assert!(
+        out.contains("Streaming requests must be batched (you can do a batch of 1)"),
+        "must reject unbatched application/jsonl requests with 400:\n{out}"
+    );
+    assert!(
+        out.contains("_jsonlStream(") && out.contains("transfer-encoding"),
+        "must emit native JSONL batch stream producer:\n{out}"
+    );
+}

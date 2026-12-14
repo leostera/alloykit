@@ -451,6 +451,13 @@ pub fn compose_source_maps(
         )
     });
 
+    let mut names: Vec<Cow<'_, str>> = input.get_names().map(Cow::Borrowed).collect();
+    let mut extra_name_ids: FxHashMap<&str, u32> = input
+        .get_names()
+        .enumerate()
+        .map(|(i, n)| (n, i as u32))
+        .collect();
+
     for tok in gen_map.get_tokens() {
         let dst_line = tok.get_dst_line();
         let dst_col = tok.get_dst_col();
@@ -474,15 +481,34 @@ pub fn compose_source_maps(
         };
 
         // Dropping a gap would extend the preceding segment across generated code.
+        // If `input` was unminified, `orig.get_name_id()` is `None`; fall back to
+        // `gen_map`'s pre-mangle identifier name so stack traces recover original symbol names!
         let token = match cursor.lookup_token(lookup_pos.line, lookup_pos.col) {
-            Some(orig) if orig.get_source_id().is_some() => Token::new(
-                dst_line,
-                dst_col,
-                orig.get_src_line(),
-                orig.get_src_col(),
-                orig.get_source_id(),
-                orig.get_name_id(),
-            ),
+            Some(orig) if orig.get_source_id().is_some() => {
+                let name_id = orig.get_name_id().or_else(|| {
+                    let gen_nid = tok.get_name_id()?;
+                    let gen_name = gen_map.get_name(gen_nid)?;
+                    if gen_name.starts_with("__ak_") {
+                        return None;
+                    }
+                    if let Some(&id) = extra_name_ids.get(gen_name) {
+                        Some(id)
+                    } else {
+                        let id = names.len() as u32;
+                        names.push(Cow::Borrowed(gen_name));
+                        extra_name_ids.insert(gen_name, id);
+                        Some(id)
+                    }
+                });
+                Token::new(
+                    dst_line,
+                    dst_col,
+                    orig.get_src_line(),
+                    orig.get_src_col(),
+                    orig.get_source_id(),
+                    name_id,
+                )
+            }
             _ => Token::unmapped(dst_line, dst_col),
         };
         tokens.push(token);
@@ -492,7 +518,7 @@ pub fn compose_source_maps(
     // Interning just the URLs can associate a different file's content or ignore flag.
     let mut sm = SourceMap::new(
         Some(Cow::Borrowed(file_path)),
-        input.get_names().map(Cow::Borrowed).collect(),
+        names,
         input.get_source_root().map(Cow::Borrowed),
         input.get_sources().map(|v| v.map(Cow::Borrowed)).collect(),
         input

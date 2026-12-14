@@ -651,6 +651,9 @@ struct TdzBinding {
 struct FnFrame {
     start: u32,
     is_hoisted_decl: bool,
+    /// Earliest textual offset in the declaring scope at which this hoisted function can
+    /// possibly be reached/invoked (0 when exported, `eval` is present, or non-top-of-scope).
+    avail_start: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -680,18 +683,22 @@ impl<'a> Visit<'a> for SyncCallCollector {
     }
 
     fn visit_call_expression(&mut self, it: &oxc_ast::ast::CallExpression<'a>) {
-        self.calls.push(SyncCallSpan {
-            start: it.span.start,
-            end: it.span.end,
-        });
+        if !self.is_zero_callback_builtin_call(it) {
+            self.calls.push(SyncCallSpan {
+                start: it.span.start,
+                end: it.span.end,
+            });
+        }
         walk::walk_call_expression(self, it);
     }
 
     fn visit_new_expression(&mut self, it: &oxc_ast::ast::NewExpression<'a>) {
-        self.calls.push(SyncCallSpan {
-            start: it.span.start,
-            end: it.span.end,
-        });
+        if !self.is_zero_callback_builtin_new(it) {
+            self.calls.push(SyncCallSpan {
+                start: it.span.start,
+                end: it.span.end,
+            });
+        }
         walk::walk_new_expression(self, it);
     }
 
@@ -707,6 +714,61 @@ impl<'a> Visit<'a> for SyncCallCollector {
     }
 }
 
+impl SyncCallCollector {
+    fn is_zero_callback_builtin_call(&self, it: &oxc_ast::ast::CallExpression<'_>) -> bool {
+        match &it.callee {
+            Expression::Identifier(id) if id.name == "Symbol" => {
+                it.arguments.len() <= 1
+                    && it
+                        .arguments
+                        .iter()
+                        .all(|a| matches!(a.as_expression(), Some(Expression::StringLiteral(_))))
+            }
+            Expression::StaticMemberExpression(me) => {
+                if let Expression::Identifier(obj) = &me.object {
+                    if obj.name == "Symbol" && me.property.name == "for" && it.arguments.len() == 1
+                    {
+                        return matches!(
+                            it.arguments[0].as_expression(),
+                            Some(Expression::StringLiteral(_))
+                        );
+                    }
+                    if obj.name == "Object"
+                        && me.property.name == "create"
+                        && it.arguments.len() == 1
+                    {
+                        return matches!(
+                            it.arguments[0].as_expression(),
+                            Some(Expression::NullLiteral(_))
+                        );
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn is_zero_callback_builtin_new(&self, it: &oxc_ast::ast::NewExpression<'_>) -> bool {
+        let Expression::Identifier(id) = &it.callee else {
+            return false;
+        };
+        match id.name.as_str() {
+            "Map" | "Set" | "WeakMap" | "WeakSet" | "TextEncoder" | "TextDecoder" => {
+                it.arguments.is_empty()
+            }
+            "RegExp" => {
+                it.arguments.len() <= 2
+                    && it
+                        .arguments
+                        .iter()
+                        .all(|a| matches!(a.as_expression(), Some(Expression::StringLiteral(_))))
+            }
+            _ => false,
+        }
+    }
+}
+
 fn collect_sync_calls_in_stmts(stmts: &[Statement<'_>]) -> Vec<SyncCallSpan> {
     let mut collector = SyncCallCollector { calls: Vec::new() };
     for s in stmts {
@@ -715,12 +777,163 @@ fn collect_sync_calls_in_stmts(stmts: &[Statement<'_>]) -> Vec<SyncCallSpan> {
     collector.calls
 }
 
+/// Precompute the earliest textual offset at which each direct hoisted `FunctionDeclaration`
+/// in `stmts` can become reachable during synchronous execution of `stmts`.
+///
+/// Soundness:
+/// - Exported functions (`export function f`, `export default function f`, `export { f }`)
+///   or any scope mentioning `eval` receive `avail = 0`.
+/// - For private `function f() { ... }`, before any statement or closure at textual offset
+///   `pos` mentions the identifier `f` (propagated transitively along `g -> f` call/reference
+///   edges between hoisted function bodies in `stmts`), `f` does not exist in any reachable
+///   variable, closure, or argument, so it cannot execute before `avail(f)`.
+fn compute_hoisted_fn_avail(stmts: &[Statement<'_>]) -> FxHashMap<u32, u32> {
+    struct RefCollector<'a> {
+        hoisted_names: &'a FxHashMap<&'a str, u32>,
+        in_hoisted_fn: Option<u32>,
+        outer_closure_start: Option<u32>,
+        avail: FxHashMap<u32, u32>,
+        edges: Vec<(u32, u32)>,
+        saw_eval: bool,
+    }
+
+    impl<'a> Visit<'a> for RefCollector<'a> {
+        fn visit_function(
+            &mut self,
+            func: &oxc_ast::ast::Function<'a>,
+            flags: oxc_syntax::scope::ScopeFlags,
+        ) {
+            if self.in_hoisted_fn.is_none() && self.outer_closure_start.is_none() {
+                self.outer_closure_start = Some(func.span.start);
+                walk::walk_function(self, func, flags);
+                self.outer_closure_start = None;
+            } else {
+                walk::walk_function(self, func, flags);
+            }
+        }
+
+        fn visit_arrow_function_expression(
+            &mut self,
+            arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+            if self.in_hoisted_fn.is_none() && self.outer_closure_start.is_none() {
+                self.outer_closure_start = Some(arrow.span.start);
+                walk::walk_arrow_function_expression(self, arrow);
+                self.outer_closure_start = None;
+            } else {
+                walk::walk_arrow_function_expression(self, arrow);
+            }
+        }
+
+        fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
+            let name = id.name.as_str();
+            if name == "eval" {
+                self.saw_eval = true;
+            }
+            if let Some(&target_span) = self.hoisted_names.get(name) {
+                if let Some(src_span) = self.in_hoisted_fn {
+                    if src_span != target_span {
+                        self.edges.push((src_span, target_span));
+                    }
+                } else {
+                    let pos = self
+                        .outer_closure_start
+                        .map_or(id.span.start, |cs| cs.min(id.span.start));
+                    let entry = self.avail.entry(target_span).or_insert(u32::MAX);
+                    if pos < *entry {
+                        *entry = pos;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut hoisted_names: FxHashMap<&str, u32> = FxHashMap::default();
+    let mut duplicate_names: FxHashSet<&str> = FxHashSet::default();
+    for s in stmts {
+        if let Statement::FunctionDeclaration(f) = s
+            && let Some(id) = &f.id
+        {
+            let name = id.name.as_str();
+            if hoisted_names.insert(name, f.span.start).is_some() {
+                duplicate_names.insert(name);
+            }
+        }
+    }
+    for dup in duplicate_names {
+        hoisted_names.remove(dup);
+    }
+    if hoisted_names.is_empty() {
+        return FxHashMap::default();
+    }
+
+    let mut avail: FxHashMap<u32, u32> = hoisted_names.values().map(|&sp| (sp, u32::MAX)).collect();
+    for s in stmts {
+        if let Statement::ExportNamedDeclaration(exp) = s {
+            for spec in &exp.specifiers {
+                if let Some(local) = alloyc_adapter::module_export_name_str(&spec.local)
+                    && let Some(&sp) = hoisted_names.get(local)
+                {
+                    avail.insert(sp, 0);
+                }
+            }
+        }
+    }
+
+    let mut collector = RefCollector {
+        hoisted_names: &hoisted_names,
+        in_hoisted_fn: None,
+        outer_closure_start: None,
+        avail,
+        edges: Vec::new(),
+        saw_eval: false,
+    };
+
+    for s in stmts {
+        if let Statement::FunctionDeclaration(f) = s
+            && let Some(id) = &f.id
+            && let Some(&sp) = hoisted_names.get(id.name.as_str())
+        {
+            collector.in_hoisted_fn = Some(sp);
+            if let Some(body) = &f.body {
+                collector.visit_function_body(body);
+            }
+            collector.in_hoisted_fn = None;
+        } else {
+            collector.visit_statement(s);
+        }
+    }
+
+    if collector.saw_eval {
+        return FxHashMap::default();
+    }
+
+    // Bellman-Ford / fixpoint min-propagation along `src -> dst` call/reference edges.
+    loop {
+        let mut changed = false;
+        for &(src, dst) in &collector.edges {
+            let src_av = collector.avail.get(&src).copied().unwrap_or(0);
+            let dst_entry = collector.avail.entry(dst).or_insert(u32::MAX);
+            if src_av < *dst_entry {
+                *dst_entry = src_av;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    collector.avail
+}
+
 struct TdzHazardScan<'a> {
     bindings: FxHashMap<&'a str, Vec<TdzBinding>>,
     undo: Vec<&'a str>,
     /// Per-scope sorted sync-call intervals with prefix-max `end` for O(log N) TDZ queries
     /// (eliminates O(N^2) slowdown on large 10-20 MB single-file bundles).
     scope_calls: Vec<ScopeCallIndex>,
+    /// Precomputed `func.span.start -> earliest_avail_offset` for direct hoisted function decls.
+    hoisted_fn_avail: FxHashMap<u32, u32>,
     fn_frames: Vec<FnFrame>,
     hazards: Vec<TdzHazard>,
     hazard_inits: Vec<(usize, usize)>,
@@ -766,6 +979,7 @@ impl<'a> TdzHazardScan<'a> {
             bindings: FxHashMap::default(),
             undo: Vec::new(),
             scope_calls: Vec::new(),
+            hoisted_fn_avail: FxHashMap::default(),
             fn_frames: Vec::new(),
             hazards: Vec::new(),
             hazard_inits: Vec::new(),
@@ -894,10 +1108,16 @@ impl<'a> TdzHazardScan<'a> {
             if !frame.is_hoisted_decl && ref_start >= decl_end {
                 false
             } else {
-                let earliest = if frame.is_hoisted_decl { 0 } else { frame.start };
-                self.scope_calls
-                    .get(binding.scope_idx)
-                    .is_some_and(|calls| calls.has_overlapping_call(earliest, decl_end))
+                let earliest = if frame.is_hoisted_decl {
+                    frame.avail_start
+                } else {
+                    frame.start
+                };
+                earliest < decl_end
+                    && self
+                        .scope_calls
+                        .get(binding.scope_idx)
+                        .is_some_and(|calls| calls.has_overlapping_call(earliest, decl_end))
             }
         } else {
             false
@@ -912,6 +1132,7 @@ impl<'a> TdzHazardScan<'a> {
         let scope_idx = self.scope_calls.len();
         self.scope_calls
             .push(ScopeCallIndex::from_calls(collect_sync_calls_in_stmts(stmts)));
+        self.hoisted_fn_avail.extend(compute_hoisted_fn_avail(stmts));
         let mark = self.mark();
         self.push_stmts_decls(stmts, scope_idx);
         for s in stmts {
@@ -958,9 +1179,18 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
         flags: oxc_syntax::scope::ScopeFlags,
     ) {
         let is_hoisted_decl = func.is_declaration();
+        let avail_start = if is_hoisted_decl {
+            self.hoisted_fn_avail
+                .get(&func.span.start)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            func.span.start
+        };
         self.fn_frames.push(FnFrame {
             start: func.span.start,
             is_hoisted_decl,
+            avail_start,
         });
         let mark = self.mark();
         let fn_depth = self.fn_frames.len();
@@ -992,6 +1222,7 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
         self.fn_frames.push(FnFrame {
             start: arrow.span.start,
             is_hoisted_decl: false,
+            avail_start: arrow.span.start,
         });
         let mark = self.mark();
         let fn_depth = self.fn_frames.len();

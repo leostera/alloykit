@@ -1276,30 +1276,34 @@ impl<'a> Visit<'a> for Folder<'a, '_> {
             };
             // R10-8: Do NOT delete an untaken branch containing hoisted `var`/`function`!
             if untaken.is_none_or(|s| !has_hoisted_var_or_func(s)) {
-                let replacement = if test_val.is_truthy() {
-                    let c = stmt.consequent.span();
-                    let raw = &self.source[c.start as usize..c.end as usize];
-                    // Wrap open `if` without `else` in `{...}` to prevent dangling-`else` capture!
-                    if matches!(&stmt.consequent, Statement::IfStatement(inner) if inner.alternate.is_none()) {
-                        format!("{{{raw}}}")
+                let live_opt = if test_val.is_truthy() {
+                    Some(&stmt.consequent)
+                } else {
+                    stmt.alternate.as_ref()
+                };
+                self.simplified_branch = true;
+                if let Some(live) = live_opt {
+                    let ls = live.span();
+                    let needs_braces =
+                        matches!(live, Statement::IfStatement(inner) if inner.alternate.is_none());
+                    if needs_braces {
+                        let raw = &self.source[ls.start as usize..ls.end as usize];
+                        self.emit_edit(sp.start as usize, sp.end as usize, format!("{{{raw}}}"));
                     } else {
-                        raw.to_string()
-                    }
-                } else if let Some(alt) = &stmt.alternate {
-                    let a = alt.span();
-                    let raw = &self.source[a.start as usize..a.end as usize];
-                    if matches!(alt, Statement::IfStatement(inner) if inner.alternate.is_none()) {
-                        format!("{{{raw}}}")
-                    } else {
-                        raw.to_string()
+                        // Trim only the prefix `if (...) ` and optional trailing ` else ...`,
+                        // leaving the surviving branch untouched in-place so SourceMap tokens
+                        // remain exact AND inner expressions can fold in the same pass!
+                        self.emit_edit(sp.start as usize, ls.start as usize, String::new());
+                        if ls.end < sp.end {
+                            self.emit_edit(ls.end as usize, sp.end as usize, String::new());
+                        }
+                        self.visit_statement(live);
                     }
                 } else {
                     // Emit `;` (empty statement), never `""`, so `if (x) if (false) foo(); bar();`
                     // becomes `if (x) ; bar();` instead of `if (x) bar();`!
-                    ";".to_string()
-                };
-                self.simplified_branch = true;
-                self.emit_edit(sp.start as usize, sp.end as usize, replacement);
+                    self.emit_edit(sp.start as usize, sp.end as usize, ";".to_string());
+                }
                 return;
             }
         }
