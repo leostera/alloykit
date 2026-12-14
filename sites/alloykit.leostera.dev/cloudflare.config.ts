@@ -12,6 +12,7 @@ export default defineConfig(({ isPreview }) => ({
     assets: {
       runWorkerFirst: [
         "/llms.txt",
+        "/setup.md",
         "/changelog",
         "/changelog/*",
         "/benchmarks",
