@@ -207,3 +207,26 @@ fn r2_string_build_skips_small_const_loops_and_lazy_rodata_skips_json_parse_for_
         "flat numeric array should still be lazily initialized:\n{jsc_out}"
     );
 }
+
+#[test]
+fn deforest_guards_own_overridden_array_methods() {
+    let src = r#"export function f(a){return a.map(x=>x+1).filter(x=>x>1)}"#;
+    let out = opt_for(src, CLOUDFLARE_WORKERD_V8);
+    assert!(
+        out.contains(r#"getOwnPropertyDescriptor"#) && out.contains(r#""map""#),
+        "deforest must guard against own overridden .map property:
+{out}"
+    );
+    let driver = r#"
+const a = [1, 2];
+a.map = () => [10];
+const b = [1, 2];
+console.log(JSON.stringify([f(a), f(b)]));
+"#;
+    assert_eq!(
+        run_node_mjs(&format!("{src}
+{driver}")),
+        run_node_mjs(&format!("{out}
+{driver}"))
+    );
+}

@@ -817,13 +817,24 @@ fn emit_ensuring(inner: &EffectIr, finalizer: &EffectIr, ctx: &mut CodegenContex
     let threw_var = ctx.fresh_var("_th");
     let err_var = ctx.fresh_var("_err");
     let fin_var = ctx.fresh_var("_fin");
+    let fe_var = ctx.fresh_var("_fe");
+    let frs_var = ctx.fresh_var("_frs");
+    let brs_var = ctx.fresh_var("_brs");
+    let is_fail = ctx.use_rt(RuntimeKey::IsFail);
+    // Ensure _Die class is emitted even when body/finalizer only throw raw JS errors.
+    let _ = ctx.use_rt(RuntimeKey::UnwrapDie);
+    let die_cls = ctx.rt.die_cls.clone();
+    let fin_res_var = ctx.fresh_var("_fr");
     let fin_eval = emit_eval_into(finalizer, &fin_var, ctx);
+    let fin_catch = format!(
+        "let {fin_res_var};\ntry {{\n{fin_eval}\n  {fin_res_var} = {fin_var};\n}} catch ({fe_var}) {{\n  const {frs_var} = {fe_var} instanceof {die_cls} ? ({fe_var}.rs || [{{ _tag: \"Die\", defect: {fe_var}.d }}]) : [{{ _tag: \"Die\", defect: {fe_var} }}];\n  if ({threw_var}) {{\n    const {brs_var} = {err_var} instanceof {die_cls} ? ({err_var}.rs || [{{ _tag: \"Die\", defect: {err_var}.d }}]) : [{{ _tag: \"Die\", defect: {err_var} }}];\n    throw new {die_cls}({err_var} instanceof {die_cls} ? {err_var}.d : {err_var}, {brs_var}.concat({frs_var}));\n  }}\n  if ({is_fail}({res_var})) {{\n    const {brs_var} = ({res_var}.rs || [{{ _tag: \"Fail\", error: {res_var}.e }}]).map(_x => _x._tag === \"Fail\" ? {{ _tag: \"Die\", defect: _x.error }} : _x);\n    throw new {die_cls}({res_var}.e, {brs_var}.concat({frs_var}));\n  }}\n  throw {fe_var};\n}}\nif ({is_fail}({fin_res_var})) {{\n  if ({threw_var}) {{\n    const {brs_var} = {err_var} instanceof {die_cls} ? ({err_var}.rs || [{{ _tag: \"Die\", defect: {err_var}.d }}]) : [{{ _tag: \"Die\", defect: {err_var} }}];\n    const {frs_var} = ({fin_res_var}.rs || [{{ _tag: \"Fail\", error: {fin_res_var}.e }}]).map(_x => _x._tag === \"Fail\" ? {{ _tag: \"Die\", defect: _x.error }} : _x);\n    throw new {die_cls}({err_var} instanceof {die_cls} ? {err_var}.d : {err_var}, {brs_var}.concat({frs_var}));\n  }}\n  if ({is_fail}({res_var})) {{\n    {res_var}.rs = ({res_var}.rs || [{{ _tag: \"Fail\", error: {res_var}.e }}]).concat({fin_res_var}.rs || [{{ _tag: \"Fail\", error: {fin_res_var}.e }}]);\n    return {res_var};\n  }}\n  return {fin_res_var};\n}}"
+    );
     if !inner.caps.is_async {
         let inner_tmp = ctx.fresh_var("_er");
         let flat_eval = emit_eval_into(inner, &inner_tmp, ctx);
         if !contains_return_word(&flat_eval) {
             return format!(
-                "let {res_var}, {threw_var} = false, {err_var};\ntry {{\n{flat_eval}\n  {res_var} = {inner_tmp};\n}} catch (_e) {{ {threw_var} = true; {err_var} = _e; }}\n{fin_eval}\nif ({threw_var}) throw {err_var};\nreturn {res_var};"
+                "let {res_var}, {threw_var} = false, {err_var};\ntry {{\n{flat_eval}\n  {res_var} = {inner_tmp};\n}} catch (_e) {{ {threw_var} = true; {err_var} = _e; }}\n{fin_catch}\nif ({threw_var}) throw {err_var};\nreturn {res_var};"
             );
         }
     }
@@ -831,7 +842,7 @@ fn emit_ensuring(inner: &EffectIr, finalizer: &EffectIr, ctx: &mut CodegenContex
     let inner_await = if inner.caps.is_async { "await " } else { "" };
     let inner_body = emit_return(inner, ctx);
     format!(
-        "let {res_var}, {threw_var} = false, {err_var};\ntry {{\n  {res_var} = {inner_await}({inner_async}() => {{\n{inner_body}\n  }})();\n}} catch (_e) {{ {threw_var} = true; {err_var} = _e; }}\n{fin_eval}\nif ({threw_var}) throw {err_var};\nreturn {res_var};"
+        "let {res_var}, {threw_var} = false, {err_var};\ntry {{\n  {res_var} = {inner_await}({inner_async}() => {{\n{inner_body}\n  }})();\n}} catch (_e) {{ {threw_var} = true; {err_var} = _e; }}\n{fin_catch}\nif ({threw_var}) throw {err_var};\nreturn {res_var};"
     )
 }
 
@@ -1571,7 +1582,7 @@ pub fn emit_inline_runtime_decls(rt: &RuntimeNames, used: &BTreeSet<RuntimeKey>)
     }
     if need_die_cls {
         out.push(format!(
-            "class {} {{ constructor(d) {{ this.d = d; }} }}",
+            "class {} {{ constructor(d, rs) {{ this.d = d; this.rs = rs; }} }}",
             rt.die_cls
         ));
     }
@@ -1608,8 +1619,8 @@ fn emit_runner_runtime_decls(
     }
     if used.contains(&RuntimeKey::RunSyncExit) {
         out.push(format!(
-            "function {}(t) {{ let r; try {{ r = t(); }} catch (e) {{ const d = e instanceof {} ? e.d : e; return {{ _tag: \"Failure\", cause: {{ _tag: \"Die\", defect: d, reasons: [{{ _tag: \"Die\", defect: d }}] }} }}; }} if (r instanceof {}) return {{ _tag: \"Failure\", cause: {{ _tag: \"Fail\", error: r.e, reasons: [{{ _tag: \"Fail\", error: r.e }}] }} }}; return {{ _tag: \"Success\", value: r }}; }}",
-            rt.run_sync_exit, rt.die_cls, rt.fail_cls
+            "function {}(t) {{ let r; try {{ r = t(); }} catch (e) {{ if (e instanceof {die} && e.rs) return {{ _tag: \"Failure\", cause: {{ _tag: \"Die\", defect: e.d, reasons: e.rs }} }}; const d = e instanceof {die} ? e.d : e; return {{ _tag: \"Failure\", cause: {{ _tag: \"Die\", defect: d, reasons: [{{ _tag: \"Die\", defect: d }}] }} }}; }} if (r instanceof {fail}) return {{ _tag: \"Failure\", cause: {{ _tag: \"Fail\", error: r.e, reasons: r.rs || [{{ _tag: \"Fail\", error: r.e }}] }} }}; return {{ _tag: \"Success\", value: r }}; }}",
+            rt.run_sync_exit, die = rt.die_cls, fail = rt.fail_cls
         ));
     }
     if used.contains(&RuntimeKey::RunPromise) {
@@ -1620,8 +1631,8 @@ fn emit_runner_runtime_decls(
     }
     if used.contains(&RuntimeKey::RunPromiseExit) {
         out.push(format!(
-            "async function {}(t) {{ let r; try {{ r = await t(); }} catch (e) {{ const d = e instanceof {} ? e.d : e; return {{ _tag: \"Failure\", cause: {{ _tag: \"Die\", defect: d, reasons: [{{ _tag: \"Die\", defect: d }}] }} }}; }} if (r instanceof {}) return {{ _tag: \"Failure\", cause: {{ _tag: \"Fail\", error: r.e, reasons: [{{ _tag: \"Fail\", error: r.e }}] }} }}; return {{ _tag: \"Success\", value: r }}; }}",
-            rt.run_promise_exit, rt.die_cls, rt.fail_cls
+            "async function {}(t) {{ let r; try {{ r = await t(); }} catch (e) {{ if (e instanceof {die} && e.rs) return {{ _tag: \"Failure\", cause: {{ _tag: \"Die\", defect: e.d, reasons: e.rs }} }}; const d = e instanceof {die} ? e.d : e; return {{ _tag: \"Failure\", cause: {{ _tag: \"Die\", defect: d, reasons: [{{ _tag: \"Die\", defect: d }}] }} }}; }} if (r instanceof {fail}) return {{ _tag: \"Failure\", cause: {{ _tag: \"Fail\", error: r.e, reasons: r.rs || [{{ _tag: \"Fail\", error: r.e }}] }} }}; return {{ _tag: \"Success\", value: r }}; }}",
+            rt.run_promise_exit, die = rt.die_cls, fail = rt.fail_cls
         ));
     }
     if used.contains(&RuntimeKey::ExitIsSuccess) {

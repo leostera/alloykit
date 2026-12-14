@@ -691,6 +691,35 @@ export function make() { return new Local({}); }
         !res6.erased_packages.contains("effect"),
         "effect must NOT be erased when native Data.TaggedError survives"
     );
+
+    // (7) Effect.ensuring with both body & cleanup defects must preserve BOTH Die reasons
+    let src7 = r#"
+import { Effect } from "effect";
+export function run() {
+  return Effect.runSyncExit(Effect.die("body").pipe(Effect.ensuring(Effect.die("cleanup"))));
+}
+"#;
+    let (_, _, out7) = run_effect_adapter(src7);
+    assert!(
+        out7.contains(".concat(") && out7.contains("e.rs"),
+        "Effect.ensuring must combine body and cleanup defect causes:
+{out7}"
+    );
+
+    // (8) Generator inline yield* hoisting must NOT reorder observable A before yield* B
+    let src8 = r#"
+import { Effect } from "effect";
+export function run(log) {
+  return Effect.runSync(Effect.gen(function* () {
+    return (log("A"), 1) + (yield* Effect.sync(() => { log("B"); return 2; }));
+  }));
+}
+"#;
+    let (_, res8, _) = run_effect_adapter(src8);
+    assert!(
+        res8.compiled_sites == 0,
+        "Effect.gen with observable expression before inline yield* must bail out instead of reordering A and B"
+    );
 }
 
 #[test]

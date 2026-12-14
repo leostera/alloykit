@@ -1136,15 +1136,42 @@ fn emit_array_pipeline(
     // For non-literal bases, guard with `Object.getOwnPropertyDescriptor(a, "constructor") !== void 0
     // || Object.getPrototypeOf(a) !== Array.prototype` (getter-free inspection!) so any custom
     // `constructor` descriptor or `Array` subclass falls straight back to the native chain.
-    let needs_species_guard =
-        !matches!(unwrap_parens(pipe.base), Expression::ArrayExpression(_))
-            && (!pipe.stages.is_empty()
-                || matches!(
-                    pipe.terminal,
-                    ArrayTerminal::ToArray | ArrayTerminal::SliceTake(_)
-                ));
+    let is_literal_base = matches!(unwrap_parens(pipe.base), Expression::ArrayExpression(_));
+    let first_method = match pipe.stages.first() {
+        Some(ArrayStage::Map(_)) => "map",
+        Some(ArrayStage::Filter(_)) => "filter",
+        Some(ArrayStage::FlatMap(_)) => "flatMap",
+        None => match &pipe.terminal {
+            ArrayTerminal::ToArray => "map",
+            ArrayTerminal::Reduce(_) => "reduce",
+            ArrayTerminal::Some(_) => "some",
+            ArrayTerminal::Every(_) => "every",
+            ArrayTerminal::Find(_) => "find",
+            ArrayTerminal::FindIndex(_) => "findIndex",
+            ArrayTerminal::ForEach(_) => "forEach",
+            ArrayTerminal::SliceTake(_) => "slice",
+            ArrayTerminal::Join(_) => "join",
+            ArrayTerminal::Length => "filter",
+        },
+    };
+    let needs_species_guard = !is_literal_base
+        && (!pipe.stages.is_empty()
+            || matches!(
+                pipe.terminal,
+                ArrayTerminal::ToArray | ArrayTerminal::SliceTake(_)
+            ));
     if needs_species_guard {
-        write!(js.code, "(({a})=>{{if(!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},\"constructor\")!==void 0||Object.getPrototypeOf({a})!==Array.prototype)return {a}").unwrap();
+        write!(
+            js.code,
+            "(({a})=>{{if(!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},\"{first_method}\")!==void 0||Object.getOwnPropertyDescriptor({a},\"constructor\")!==void 0||Object.getPrototypeOf({a})!==Array.prototype)return {a}"
+        )
+        .unwrap();
+    } else if !is_literal_base {
+        write!(
+            js.code,
+            "(({a})=>{{if(!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},\"{first_method}\")!==void 0||Object.getPrototypeOf({a})!==Array.prototype)return {a}"
+        )
+        .unwrap();
     } else {
         write!(js.code, "(({a})=>{{if(!Array.isArray({a}))return {a}").unwrap();
     }
@@ -1548,8 +1575,14 @@ fn try_emit_math_minmax_spread(
             "!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},Symbol.iterator)!==void 0||Object.getPrototypeOf({a})!==Array.prototype"
         )
     } else {
+        let first_method = match rev_stages.last() {
+            Some(ArrayStage::Map(_)) => "map",
+            Some(ArrayStage::Filter(_)) => "filter",
+            Some(ArrayStage::FlatMap(_)) => "flatMap",
+            None => "map",
+        };
         format!(
-            "!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},\"constructor\")!==void 0||Object.getPrototypeOf({a})!==Array.prototype"
+            "!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},\"{first_method}\")!==void 0||Object.getOwnPropertyDescriptor({a},\"constructor\")!==void 0||Object.getPrototypeOf({a})!==Array.prototype"
         )
     };
 
@@ -2179,8 +2212,14 @@ fn emit_pair_pipeline(
     let guard = if matches!(unwrap_parens(pipe.base), Expression::ArrayExpression(_)) {
         format!("!Array.isArray({a})")
     } else {
+        let first_method = match stages.first() {
+            Some(ArrayStage::Map(_)) => "map",
+            Some(ArrayStage::Filter(_)) => "filter",
+            Some(ArrayStage::FlatMap(_)) => "flatMap",
+            None => "map",
+        };
         format!(
-            "!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},\"constructor\")!==void 0||Object.getPrototypeOf({a})!==Array.prototype"
+            "!Array.isArray({a})||Object.getOwnPropertyDescriptor({a},\"{first_method}\")!==void 0||Object.getOwnPropertyDescriptor({a},\"constructor\")!==void 0||Object.getPrototypeOf({a})!==Array.prototype"
         )
     };
     let fallback = if is_map { "new Map" } else { "Object.fromEntries" };

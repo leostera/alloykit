@@ -3331,7 +3331,8 @@ fn hoist_inline_yields<'b, 'a>(
     out_steps: &mut Vec<GenStep>,
 ) -> Result<(String, EffectCaps), UnsupportedEffect> {
     let mut nodes: Vec<(Span, &'b Expression<'a>)> = Vec::new();
-    collect_inline_yields_rec(root, false, &mut nodes)?;
+    let mut saw_impure_prefix = false;
+    collect_inline_yields_rec(root, false, &mut saw_impure_prefix, &mut nodes)?;
     if nodes.is_empty() {
         return Ok((env.slice(root.span()).to_string(), EffectCaps::pure()));
     }
@@ -3367,11 +3368,54 @@ fn hoist_inline_yields<'b, 'a>(
     Ok((rebuilt, caps))
 }
 
+/// True when an expression evaluated before a hoisted inline `yield*` cannot have
+/// observable side effects or observe mutations performed by the yielded Effect.
+fn is_pure_hoist_prefix_expr(expr: &Expression<'_>) -> bool {
+    match unwrap_parens(expr) {
+        Expression::NumericLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::FunctionExpression(_)
+        | Expression::ArrowFunctionExpression(_) => true,
+        Expression::UnaryExpression(u) => {
+            matches!(
+                u.operator,
+                UnaryOperator::LogicalNot
+                    | UnaryOperator::Void
+                    | UnaryOperator::UnaryPlus
+                    | UnaryOperator::UnaryNegation
+                    | UnaryOperator::BitwiseNot
+            ) && is_pure_hoist_prefix_expr(&u.argument)
+        }
+        Expression::ArrayExpression(a) => a
+            .elements
+            .iter()
+            .all(|el| el.as_expression().is_some_and(is_pure_hoist_prefix_expr)),
+        Expression::ObjectExpression(o) => o.properties.iter().all(|pk| match pk {
+            ObjectPropertyKind::ObjectProperty(p) => {
+                !p.key.is_expression() && is_pure_hoist_prefix_expr(&p.value)
+            }
+            ObjectPropertyKind::SpreadProperty(_) | ObjectPropertyKind::MethodProperty(_) => false,
+        }),
+        _ => false,
+    }
+}
+
 fn collect_inline_yields_rec<'b, 'a>(
     expr: &'b Expression<'a>,
     conditional: bool,
+    saw_impure_prefix: &mut bool,
     out: &mut Vec<(Span, &'b Expression<'a>)>,
 ) -> Result<(), UnsupportedEffect> {
+    if !contains_yield_expr(expr) {
+        if !is_pure_hoist_prefix_expr(expr) {
+            *saw_impure_prefix = true;
+        }
+        return Ok(());
+    }
     match expr {
         Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_) => Ok(()),
         Expression::YieldExpression(y) => {
@@ -3383,6 +3427,11 @@ fn collect_inline_yields_rec<'b, 'a>(
                     "Conditional or non-delegating yield inside expression unsupported",
                 ));
             }
+            if *saw_impure_prefix {
+                return Err(UnsupportedEffect::new(
+                    "Cannot hoist inline yield* past preceding observable expression",
+                ));
+            }
             if contains_yield_expr(inner) {
                 return Err(UnsupportedEffect::new(
                     "Nested yield* inside yield* argument unsupported",
@@ -3392,60 +3441,71 @@ fn collect_inline_yields_rec<'b, 'a>(
             Ok(())
         }
         Expression::ParenthesizedExpression(p) => {
-            collect_inline_yields_rec(&p.expression, conditional, out)
+            collect_inline_yields_rec(&p.expression, conditional, saw_impure_prefix, out)
         }
         Expression::ConditionalExpression(c) => {
-            collect_inline_yields_rec(&c.test, conditional, out)?;
-            collect_inline_yields_rec(&c.consequent, true, out)?;
-            collect_inline_yields_rec(&c.alternate, true, out)
+            collect_inline_yields_rec(&c.test, conditional, saw_impure_prefix, out)?;
+            collect_inline_yields_rec(&c.consequent, true, saw_impure_prefix, out)?;
+            collect_inline_yields_rec(&c.alternate, true, saw_impure_prefix, out)
         }
         Expression::LogicalExpression(l) => {
-            collect_inline_yields_rec(&l.left, conditional, out)?;
+            collect_inline_yields_rec(&l.left, conditional, saw_impure_prefix, out)?;
             let rhs_cond = conditional
                 || matches!(
                     l.operator,
                     LogicalOperator::And | LogicalOperator::Or | LogicalOperator::Coalesce
                 );
-            collect_inline_yields_rec(&l.right, rhs_cond, out)
+            collect_inline_yields_rec(&l.right, rhs_cond, saw_impure_prefix, out)
         }
         Expression::BinaryExpression(b) => {
-            collect_inline_yields_rec(&b.left, conditional, out)?;
-            collect_inline_yields_rec(&b.right, conditional, out)
+            collect_inline_yields_rec(&b.left, conditional, saw_impure_prefix, out)?;
+            collect_inline_yields_rec(&b.right, conditional, saw_impure_prefix, out)
         }
-        Expression::UnaryExpression(u) => collect_inline_yields_rec(&u.argument, conditional, out),
+        Expression::UnaryExpression(u) => {
+            collect_inline_yields_rec(&u.argument, conditional, saw_impure_prefix, out)
+        }
         Expression::CallExpression(c) => {
-            collect_inline_yields_rec(&c.callee, conditional, out)?;
+            collect_inline_yields_rec(&c.callee, conditional, saw_impure_prefix, out)?;
             for a in &c.arguments {
                 if let Some(e) = a.as_expression() {
-                    collect_inline_yields_rec(e, conditional, out)?;
+                    collect_inline_yields_rec(e, conditional, saw_impure_prefix, out)?;
+                } else {
+                    *saw_impure_prefix = true;
                 }
             }
             Ok(())
         }
         Expression::NewExpression(n) => {
-            collect_inline_yields_rec(&n.callee, conditional, out)?;
+            collect_inline_yields_rec(&n.callee, conditional, saw_impure_prefix, out)?;
             for a in &n.arguments {
                 if let Some(e) = a.as_expression() {
-                    collect_inline_yields_rec(e, conditional, out)?;
+                    collect_inline_yields_rec(e, conditional, saw_impure_prefix, out)?;
+                } else {
+                    *saw_impure_prefix = true;
                 }
             }
             Ok(())
         }
         Expression::StaticMemberExpression(m) => {
-            collect_inline_yields_rec(&m.object, conditional, out)
+            collect_inline_yields_rec(&m.object, conditional, saw_impure_prefix, out)
         }
         Expression::ComputedMemberExpression(m) => {
-            collect_inline_yields_rec(&m.object, conditional, out)?;
-            collect_inline_yields_rec(&m.expression, conditional, out)
+            collect_inline_yields_rec(&m.object, conditional, saw_impure_prefix, out)?;
+            collect_inline_yields_rec(&m.expression, conditional, saw_impure_prefix, out)
         }
         Expression::ObjectExpression(o) => {
             for pk in &o.properties {
                 match pk {
                     ObjectPropertyKind::ObjectProperty(p) => {
-                        collect_inline_yields_rec(&p.value, conditional, out)?;
+                        if let Some(ke) = p.key.as_expression() {
+                            collect_inline_yields_rec(ke, conditional, saw_impure_prefix, out)?;
+                        }
+                        collect_inline_yields_rec(&p.value, conditional, saw_impure_prefix, out)?;
                     }
                     ObjectPropertyKind::SpreadProperty(s) => {
-                        collect_inline_yields_rec(&s.argument, conditional, out)?;
+                        collect_inline_yields_rec(&s.argument, conditional, saw_impure_prefix, out)?;
+                        // Spread copies enumerable props before subsequent properties evaluate.
+                        *saw_impure_prefix = true;
                     }
                     ObjectPropertyKind::MethodProperty(_) => {}
                 }
@@ -3455,34 +3515,81 @@ fn collect_inline_yields_rec<'b, 'a>(
         Expression::ArrayExpression(a) => {
             for el in &a.elements {
                 if let Some(e) = el.as_expression() {
-                    collect_inline_yields_rec(e, conditional, out)?;
+                    collect_inline_yields_rec(e, conditional, saw_impure_prefix, out)?;
+                } else {
+                    *saw_impure_prefix = true;
                 }
             }
             Ok(())
         }
         Expression::TemplateLiteral(t) => {
             for e in &t.expressions {
-                collect_inline_yields_rec(e, conditional, out)?;
+                collect_inline_yields_rec(e, conditional, saw_impure_prefix, out)?;
             }
             Ok(())
         }
         Expression::SequenceExpression(s) => {
             for e in &s.expressions {
-                collect_inline_yields_rec(e, conditional, out)?;
+                collect_inline_yields_rec(e, conditional, saw_impure_prefix, out)?;
             }
             Ok(())
         }
         Expression::AssignmentExpression(a) => {
-            collect_inline_yields_rec(&a.right, conditional, out)
-        }
-        _ => {
-            if contains_yield_expr(expr) {
-                return Err(UnsupportedEffect::new(
-                    "Unsupported inline yield* inside expression",
-                ));
+            // Simple identifier assignment (`x = yield* e` or `sum += yield* e`):
+            // member/destructuring LHS evaluates target references before RHS, so mark impure.
+            match &a.left {
+                oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(_) => {
+                    if a.operator != oxc_ast::ast::AssignmentOperator::Assign {
+                        // Compound assignment reads LHS before evaluating RHS; safe only when
+                        // RHS is a pure Effect.succeed/literal that cannot mutate LHS.
+                        if let Expression::YieldExpression(y) = unwrap_parens(&a.right) {
+                            if let Some(arg) = &y.argument
+                                && !is_simple_succeed_expr(arg)
+                            {
+                                *saw_impure_prefix = true;
+                            }
+                        } else {
+                            *saw_impure_prefix = true;
+                        }
+                    }
+                }
+                _ => {
+                    *saw_impure_prefix = true;
+                }
             }
-            Ok(())
+            collect_inline_yields_rec(&a.right, conditional, saw_impure_prefix, out)
         }
+        _ => Err(UnsupportedEffect::new(
+            "Unsupported inline yield* inside expression",
+        )),
+    }
+}
+
+fn is_simple_succeed_expr(expr: &Expression<'_>) -> bool {
+    let Expression::CallExpression(call) = unwrap_parens(expr) else {
+        return false;
+    };
+    let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) else {
+        return false;
+    };
+    me.property.name.as_str() == "succeed"
+        && call.arguments.len() == 1
+        && call.arguments[0].as_expression().is_some_and(|e| !expr_has_call_or_assign(e))
+}
+
+fn expr_has_call_or_assign(expr: &Expression<'_>) -> bool {
+    match unwrap_parens(expr) {
+        Expression::NumericLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::Identifier(_) => false,
+        Expression::BinaryExpression(b) => {
+            expr_has_call_or_assign(&b.left) || expr_has_call_or_assign(&b.right)
+        }
+        Expression::UnaryExpression(u) => expr_has_call_or_assign(&u.argument),
+        _ => true,
     }
 }
 
