@@ -103,7 +103,10 @@ export async function sourceGuard(tag: string, source: string, runner: Runner = 
   requireThat(await git("rev-parse", "HEAD") === source, "HEAD differs from release source");
   requireThat(await git("cat-file", "-t", `refs/tags/${tag}`) === "tag", "release tag must be annotated");
   requireThat(await git("rev-parse", `refs/tags/${tag}^{commit}`) === source, "tag source differs");
-  requireThat(await git("rev-parse", "refs/remotes/origin/main") === source, "upstream main differs; release freeze broken");
+  requireThat(
+    await git("merge-base", source, "refs/remotes/origin/main") === source,
+    "release source is not on upstream main",
+  );
   requireThat(await git("status", "--porcelain", "--untracked-files=all") === "", "release source is dirty");
 }
 

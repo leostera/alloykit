@@ -185,7 +185,7 @@ describe("source lease", () => {
     "rev-parse HEAD": source,
     ["cat-file -t refs/tags/" + tag]: "tag",
     ["rev-parse refs/tags/" + tag + "^{commit}"]: source,
-    "rev-parse refs/remotes/origin/main": source,
+    [`merge-base ${source} refs/remotes/origin/main`]: source,
     "status --porcelain --untracked-files=all": "",
     "remote get-url origin": `https://github.com/${REPO}`,
     [`fetch --force --no-tags origin +refs/tags/${tag}:refs/tags/${tag} +refs/heads/main:refs/remotes/origin/main`]: "",
@@ -205,7 +205,7 @@ describe("source lease", () => {
     ["rev-parse HEAD", "b".repeat(40)],
     ["cat-file -t refs/tags/" + tag, "commit"],
     ["rev-parse refs/tags/" + tag + "^{commit}", "b".repeat(40)],
-    ["rev-parse refs/remotes/origin/main", "b".repeat(40)],
+    [`merge-base ${source} refs/remotes/origin/main`, "b".repeat(40)],
     ["status --porcelain --untracked-files=all", "?? pending"],
     ["remote get-url origin", "https://github.com/other/alloykit"],
   ]) {

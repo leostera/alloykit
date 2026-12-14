@@ -248,10 +248,10 @@ jobs:
       actions: read
       deployments: read
     steps:
-      # The publishing checkout is main, still required to equal the immutable tag source.
+      # Check out the immutable tagged release commit; sourceGuard still verifies it is on main.
       - uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
