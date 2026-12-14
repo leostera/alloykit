@@ -1126,6 +1126,29 @@ impl<'a> Folder<'a, '_> {
         }
         self.edits.push(TextEdit::new(start, end, replacement));
     }
+
+    /// Walk statements in a function body or block, pruning unreachable statements after an
+    /// unconditional `return` or `throw` whenever the dead tail contains no hoisted `var`
+    /// or `function` declarations. Unlocks single-return inlining after `ipsccp` + `const_fold`.
+    fn walk_stmts_pruning_dead_tail(&mut self, stmts: &[Statement<'a>]) {
+        for (idx, stmt) in stmts.iter().enumerate() {
+            self.visit_statement(stmt);
+            if matches!(
+                stmt,
+                Statement::ReturnStatement(_) | Statement::ThrowStatement(_)
+            ) && idx + 1 < stmts.len()
+            {
+                let tail = &stmts[idx + 1..];
+                if !tail.iter().any(has_hoisted_var_or_func) {
+                    let start = tail[0].span().start as usize;
+                    let end = tail[tail.len() - 1].span().end as usize;
+                    self.emit_edit(start, end, String::new());
+                    self.simplified_branch = true;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 impl<'a> Visit<'a> for Folder<'a, '_> {
@@ -1171,7 +1194,7 @@ impl<'a> Visit<'a> for Folder<'a, '_> {
         for s in &body.statements {
             push_stmt_local_names_filtered(s, &mut self.scope, &pred);
         }
-        walk::walk_function_body(self, body);
+        self.walk_stmts_pruning_dead_tail(&body.statements);
         self.scope.pop_to(mark);
     }
 
@@ -1181,7 +1204,7 @@ impl<'a> Visit<'a> for Folder<'a, '_> {
         for s in &block.body {
             push_stmt_local_names_filtered(s, &mut self.scope, &pred);
         }
-        walk::walk_block_statement(self, block);
+        self.walk_stmts_pruning_dead_tail(&block.body);
         self.scope.pop_to(mark);
     }
 

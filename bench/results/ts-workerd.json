@@ -1,93 +1,93 @@
 {
   "runtime": "workerd-v8",
-  "timestamp": "2026-12-13T05:53:30.813Z",
+  "timestamp": "2026-12-14T05:21:07.159Z",
   "zeroEval": true,
   "bundle": {
     "nativeMinBytes": 3498,
-    "compiledMinBytes": 3776,
+    "compiledMinBytes": 4533,
     "nativeGzBytes": 1450,
-    "compiledGzBytes": 1608
+    "compiledGzBytes": 1861
   },
   "ops": {
     "pipelineScore": {
-      "nativeNs": 1070.8,
-      "compiledNs": 593.7,
-      "speedup": 1.8
+      "nativeNs": 1066.9,
+      "compiledNs": 828.5,
+      "speedup": 1.29
     },
     "indexById": {
-      "nativeNs": 1882.1,
-      "compiledNs": 2367.8,
-      "speedup": 0.79
+      "nativeNs": 1885.7,
+      "compiledNs": 1180.7,
+      "speedup": 1.6
     },
     "buildMapById": {
-      "nativeNs": 1617.1,
-      "compiledNs": 1130.5,
-      "speedup": 1.43
+      "nativeNs": 1615.1,
+      "compiledNs": 810.6,
+      "speedup": 1.99
     },
     "guardRequest": {
-      "nativeNs": 110.1,
-      "compiledNs": 74.6,
-      "speedup": 1.48
+      "nativeNs": 110.7,
+      "compiledNs": 69.8,
+      "speedup": 1.59
     },
     "makeRequestMeta": {
-      "nativeNs": 40.9,
-      "compiledNs": 37.1,
-      "speedup": 1.1
+      "nativeNs": 38,
+      "compiledNs": 40.1,
+      "speedup": 0.95
     },
     "healthJson": {
-      "nativeNs": 78.4,
+      "nativeNs": 70.2,
       "compiledNs": 76.6,
-      "speedup": 1.02
+      "speedup": 0.92
     },
     "statusLookup": {
-      "nativeNs": 133,
+      "nativeNs": 132.8,
       "compiledNs": 3.4,
-      "speedup": 38.93
+      "speedup": 39.01
     },
     "roleScore": {
-      "nativeNs": 8.4,
-      "compiledNs": 8.9,
-      "speedup": 0.94
+      "nativeNs": 8.5,
+      "compiledNs": 7.9,
+      "speedup": 1.08
     },
     "sumReduce": {
-      "nativeNs": 23.6,
-      "compiledNs": 26.2,
-      "speedup": 0.9
+      "nativeNs": 24,
+      "compiledNs": 25.6,
+      "speedup": 0.94
     },
     "countActive": {
-      "nativeNs": 100.5,
-      "compiledNs": 62.3,
-      "speedup": 1.61
+      "nativeNs": 102.1,
+      "compiledNs": 64.4,
+      "speedup": 1.59
     },
     "firstActivePrice": {
-      "nativeNs": 140.8,
-      "compiledNs": 135.9,
-      "speedup": 1.04
+      "nativeNs": 138.5,
+      "compiledNs": 570.3,
+      "speedup": 0.24
     },
     "top3ActivePrices": {
-      "nativeNs": 297.7,
-      "compiledNs": 152.3,
-      "speedup": 1.95
+      "nativeNs": 298.3,
+      "compiledNs": 167,
+      "speedup": 1.79
     },
     "maxPrice": {
-      "nativeNs": 137.9,
-      "compiledNs": 257.4,
-      "speedup": 0.54
+      "nativeNs": 140.1,
+      "compiledNs": 48.2,
+      "speedup": 2.91
     },
     "cleanEntries": {
-      "nativeNs": 429.9,
-      "compiledNs": 403.9,
-      "speedup": 1.06
+      "nativeNs": 437.6,
+      "compiledNs": 261.4,
+      "speedup": 1.67
     },
     "encodeSseChunk": {
-      "nativeNs": 450.6,
-      "compiledNs": 347.4,
-      "speedup": 1.3
+      "nativeNs": 461.2,
+      "compiledNs": 275.8,
+      "speedup": 1.67
     },
     "filterTruthySum": {
-      "nativeNs": 835.1,
-      "compiledNs": 583.3,
-      "speedup": 1.43
+      "nativeNs": 839,
+      "compiledNs": 829.8,
+      "speedup": 1.01
     }
   }
 }

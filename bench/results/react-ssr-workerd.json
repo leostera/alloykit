@@ -1,7 +1,7 @@
 {
   "benchmark": "React 19 SSR (`renderToString` & `renderToStaticMarkup`): native vs alloyc",
   "runtime": "Cloudflare workerd (V8)",
-  "timestamp": "2026-12-12T22:56:28.009Z",
+  "timestamp": "2026-12-14T05:20:53.949Z",
   "environment": {
     "platform": "darwin-arm64",
     "cpu": "Apple M4 Pro",
@@ -39,60 +39,60 @@
   },
   "bundle": {
     "nativeMinKb": 222.5,
-    "compiledMinKb": 9.69,
+    "compiledMinKb": 8.9,
     "nativeGzKb": 68.68,
-    "compiledGzKb": 2.41,
-    "gzReductionPct": 96.5
+    "compiledGzKb": 2.72,
+    "gzReductionPct": 96
   },
   "workloads": {
     "staticString": {
-      "nativeUs": 50,
+      "nativeUs": 7.5,
       "compiledUs": 0.5,
-      "speedupX": 100,
-      "nativeRendersPerSec": 20000,
+      "speedupX": 15,
+      "nativeRendersPerSec": 133333,
       "compiledRendersPerSec": 2000000
     },
     "staticMarkup": {
-      "nativeUs": 50.5,
+      "nativeUs": 7.5,
       "compiledUs": 0.5,
-      "speedupX": 101,
-      "nativeRendersPerSec": 19802,
+      "speedupX": 15,
+      "nativeRendersPerSec": 133333,
       "compiledRendersPerSec": 2000000
     },
     "catalogString": {
-      "nativeUs": 275,
-      "compiledUs": 26.67,
-      "speedupX": 10.31,
-      "nativeRendersPerSec": 3636,
-      "compiledRendersPerSec": 37495
+      "nativeUs": 65,
+      "compiledUs": 10,
+      "speedupX": 6.5,
+      "nativeRendersPerSec": 15385,
+      "compiledRendersPerSec": 100000
     },
     "catalogMarkup": {
-      "nativeUs": 215,
-      "compiledUs": 38.33,
-      "speedupX": 5.61,
-      "nativeRendersPerSec": 4651,
-      "compiledRendersPerSec": 26089
+      "nativeUs": 61.67,
+      "compiledUs": 10,
+      "speedupX": 6.17,
+      "nativeRendersPerSec": 16215,
+      "compiledRendersPerSec": 100000
     },
     "mixedString": {
-      "nativeUs": 14.5,
+      "nativeUs": 4,
       "compiledUs": 0.5,
-      "speedupX": 29,
-      "nativeRendersPerSec": 68966,
+      "speedupX": 8,
+      "nativeRendersPerSec": 250000,
       "compiledRendersPerSec": 2000000
     },
     "mixedMarkup": {
-      "nativeUs": 10,
+      "nativeUs": 4,
       "compiledUs": 0.5,
-      "speedupX": 20,
-      "nativeRendersPerSec": 100000,
+      "speedupX": 8,
+      "nativeRendersPerSec": 250000,
       "compiledRendersPerSec": 2000000
     }
   },
   "isolateFootprint": {
-    "emptyRssKb": 52960,
-    "nativeRssDeltaPerIsoKb": 2833,
-    "compiledRssDeltaPerIsoKb": 42,
-    "nativeBootMs": 12.56,
-    "compiledBootMs": 0.31
+    "emptyRssKb": 53072,
+    "nativeRssDeltaPerIsoKb": 2820,
+    "compiledRssDeltaPerIsoKb": 34,
+    "nativeBootMs": 2.63,
+    "compiledBootMs": 0.06
   }
 }

@@ -1,6 +1,6 @@
 {
   "benchmark": "AlloyKit Generic JS/TS Optimizer (2026 arXiv + 9-Compiler Passes + 4-Engine TTI)",
-  "timestamp": "2026-12-13T05:52:26.050Z",
+  "timestamp": "2026-12-14T05:05:47.051Z",
   "machine": {
     "platform": "darwin",
     "arch": "arm64",
@@ -11,12 +11,12 @@
   "bundle": {
     "baselineMinBytes": 2334,
     "baselineGzBytes": 1037,
-    "workerdMinBytes": 3118,
-    "workerdGzBytes": 1323,
-    "bunMinBytes": 3164,
-    "bunGzBytes": 1281,
-    "workerdFoldSites": 30,
-    "bunFoldSites": 38
+    "workerdMinBytes": 3157,
+    "workerdGzBytes": 1354,
+    "bunMinBytes": 3214,
+    "bunGzBytes": 1323,
+    "workerdFoldSites": 40,
+    "bunFoldSites": 47
   },
   "opsMeta": [
     {
@@ -85,64 +85,64 @@
       "version": "workerd 2026-10-06",
       "ops": {
         "flatMapPipeline": {
-          "nativeNs": 2714.8,
-          "compiledNs": 105.2,
-          "speedup": 25.79
+          "nativeNs": 2670.9,
+          "compiledNs": 116.2,
+          "speedup": 22.99
         },
         "joinPipeline": {
-          "nativeNs": 1870,
-          "compiledNs": 479.5,
-          "speedup": 3.9
+          "nativeNs": 1837,
+          "compiledNs": 470.4,
+          "speedup": 3.91
         },
         "mapPrealloc": {
-          "nativeNs": 686.5,
-          "compiledNs": 74.9,
-          "speedup": 9.16
+          "nativeNs": 672.1,
+          "compiledNs": 70.4,
+          "speedup": 9.54
         },
         "entriesClean": {
-          "nativeNs": 3412.8,
-          "compiledNs": 622.6,
-          "speedup": 5.48
+          "nativeNs": 3361,
+          "compiledNs": 590.8,
+          "speedup": 5.69
         },
         "handlerMapDispatch": {
-          "nativeNs": 202.8,
+          "nativeNs": 200.5,
           "compiledNs": 203,
-          "speedup": 1
+          "speedup": 0.99
         },
         "ifChainDispatch": {
-          "nativeNs": 339.6,
-          "compiledNs": 105.4,
-          "speedup": 3.22
+          "nativeNs": 311.3,
+          "compiledNs": 105.9,
+          "speedup": 2.94
         },
         "strPrefixScan": {
-          "nativeNs": 290.2,
-          "compiledNs": 91.3,
-          "speedup": 3.18
+          "nativeNs": 271.9,
+          "compiledNs": 86.6,
+          "speedup": 3.14
         },
         "boolIntEgraph": {
-          "nativeNs": 80.4,
-          "compiledNs": 37.5,
-          "speedup": 2.14
+          "nativeNs": 86.7,
+          "compiledNs": 33.6,
+          "speedup": 2.58
         },
         "sccpMutableConfig": {
-          "nativeNs": 24.8,
-          "compiledNs": 25.2,
-          "speedup": 0.98
+          "nativeNs": 22.6,
+          "compiledNs": 23.4,
+          "speedup": 0.97
         },
         "specializeHotMode": {
-          "nativeNs": 84.8,
-          "compiledNs": 84.3,
-          "speedup": 1.01
+          "nativeNs": 80.1,
+          "compiledNs": 137.3,
+          "speedup": 0.58
         },
         "contifyAndUncurry": {
-          "nativeNs": 55.6,
-          "compiledNs": 54.2,
-          "speedup": 1.02
+          "nativeNs": 62.8,
+          "compiledNs": 56.1,
+          "speedup": 1.12
         },
         "hoistedHofAndCse": {
-          "nativeNs": 240.6,
-          "compiledNs": 236,
-          "speedup": 1.02
+          "nativeNs": 236.2,
+          "compiledNs": 235.3,
+          "speedup": 1
         }
       }
     },
@@ -150,64 +150,64 @@
       "version": "Node v26.14.0",
       "ops": {
         "flatMapPipeline": {
-          "nativeNs": 3241.5,
-          "compiledNs": 131,
-          "speedup": 24.74
+          "nativeNs": 3172.9,
+          "compiledNs": 111.7,
+          "speedup": 28.41
         },
         "joinPipeline": {
-          "nativeNs": 733.4,
-          "compiledNs": 593,
-          "speedup": 1.24
+          "nativeNs": 776.3,
+          "compiledNs": 590.5,
+          "speedup": 1.31
         },
         "mapPrealloc": {
-          "nativeNs": 166.4,
-          "compiledNs": 95.8,
-          "speedup": 1.74
+          "nativeNs": 185.4,
+          "compiledNs": 96.4,
+          "speedup": 1.92
         },
         "entriesClean": {
-          "nativeNs": 3224.8,
-          "compiledNs": 698.3,
-          "speedup": 4.62
+          "nativeNs": 3247.2,
+          "compiledNs": 710.4,
+          "speedup": 4.57
         },
         "handlerMapDispatch": {
-          "nativeNs": 199.3,
-          "compiledNs": 205.2,
-          "speedup": 0.97
+          "nativeNs": 206.8,
+          "compiledNs": 195.1,
+          "speedup": 1.06
         },
         "ifChainDispatch": {
-          "nativeNs": 320.8,
-          "compiledNs": 115.1,
-          "speedup": 2.79
+          "nativeNs": 317.2,
+          "compiledNs": 127.2,
+          "speedup": 2.49
         },
         "strPrefixScan": {
-          "nativeNs": 307.3,
-          "compiledNs": 117,
-          "speedup": 2.63
+          "nativeNs": 286.6,
+          "compiledNs": 123.5,
+          "speedup": 2.32
         },
         "boolIntEgraph": {
-          "nativeNs": 107.2,
-          "compiledNs": 40.4,
-          "speedup": 2.65
+          "nativeNs": 65.4,
+          "compiledNs": 40.7,
+          "speedup": 1.61
         },
         "sccpMutableConfig": {
-          "nativeNs": 23.8,
-          "compiledNs": 23.6,
-          "speedup": 1.01
+          "nativeNs": 23.2,
+          "compiledNs": 25.6,
+          "speedup": 0.91
         },
         "specializeHotMode": {
-          "nativeNs": 91.1,
-          "compiledNs": 86.6,
-          "speedup": 1.05
+          "nativeNs": 100.2,
+          "compiledNs": 100.8,
+          "speedup": 0.99
         },
         "contifyAndUncurry": {
-          "nativeNs": 74.5,
-          "compiledNs": 64.1,
-          "speedup": 1.16
+          "nativeNs": 87.9,
+          "compiledNs": 96.2,
+          "speedup": 0.91
         },
         "hoistedHofAndCse": {
-          "nativeNs": 519.2,
-          "compiledNs": 422.3,
-          "speedup": 1.23
+          "nativeNs": 436.4,
+          "compiledNs": 434.8,
+          "speedup": 1
         }
       }
     },
@@ -215,64 +215,64 @@
       "version": "Bun 1.4.5",
       "ops": {
         "flatMapPipeline": {
-          "nativeNs": 1091.5,
-          "compiledNs": 102.2,
-          "speedup": 10.68
+          "nativeNs": 1116.1,
+          "compiledNs": 142.3,
+          "speedup": 7.84
         },
         "joinPipeline": {
-          "nativeNs": 490.2,
-          "compiledNs": 400,
-          "speedup": 1.23
+          "nativeNs": 549.6,
+          "compiledNs": 419.7,
+          "speedup": 1.31
         },
         "mapPrealloc": {
-          "nativeNs": 353.6,
-          "compiledNs": 92.7,
-          "speedup": 3.81
+          "nativeNs": 375.3,
+          "compiledNs": 91.3,
+          "speedup": 4.11
         },
         "entriesClean": {
-          "nativeNs": 1049,
-          "compiledNs": 67.4,
-          "speedup": 15.56
+          "nativeNs": 1067.1,
+          "compiledNs": 76.7,
+          "speedup": 13.91
         },
         "handlerMapDispatch": {
-          "nativeNs": 84.7,
-          "compiledNs": 57.4,
-          "speedup": 1.48
+          "nativeNs": 80.8,
+          "compiledNs": 73.3,
+          "speedup": 1.1
         },
         "ifChainDispatch": {
-          "nativeNs": 54.7,
-          "compiledNs": 49,
-          "speedup": 1.12
+          "nativeNs": 50.5,
+          "compiledNs": 116.5,
+          "speedup": 0.43
         },
         "strPrefixScan": {
-          "nativeNs": 214.1,
-          "compiledNs": 38.7,
-          "speedup": 5.53
+          "nativeNs": 240.6,
+          "compiledNs": 73.4,
+          "speedup": 3.28
         },
         "boolIntEgraph": {
-          "nativeNs": 110.9,
-          "compiledNs": 54.3,
-          "speedup": 2.04
+          "nativeNs": 112.4,
+          "compiledNs": 150.8,
+          "speedup": 0.75
         },
         "sccpMutableConfig": {
-          "nativeNs": 40.7,
-          "compiledNs": 32.1,
-          "speedup": 1.27
+          "nativeNs": 42.1,
+          "compiledNs": 69.9,
+          "speedup": 0.6
         },
         "specializeHotMode": {
-          "nativeNs": 105.8,
-          "compiledNs": 88,
-          "speedup": 1.2
+          "nativeNs": 120.2,
+          "compiledNs": 265,
+          "speedup": 0.45
         },
         "contifyAndUncurry": {
-          "nativeNs": 310.9,
-          "compiledNs": 64.5,
-          "speedup": 4.82
+          "nativeNs": 350.4,
+          "compiledNs": 314.8,
+          "speedup": 1.11
         },
         "hoistedHofAndCse": {
-          "nativeNs": 407.3,
-          "compiledNs": 483.5,
-          "speedup": 0.84
+          "nativeNs": 491.6,
+          "compiledNs": 1087.1,
+          "speedup": 0.45
         }
       }
     }

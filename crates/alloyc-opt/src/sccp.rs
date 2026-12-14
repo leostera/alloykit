@@ -32,6 +32,11 @@ pub struct SccpOutput {
 }
 
 /// Run flow-sensitive region-based SCCP over all function bodies in `program`.
+#[inline]
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
 pub fn run_sccp_pass(program: &Program<'_>, source: &str) -> SccpOutput {
     let mut shadowed_globals = FxHashSet::default();
     for g in ["Array", "Number", "String", "Boolean", "Math", "Object"] {
@@ -636,6 +641,9 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 state.reachable = false;
             }
             Statement::IfStatement(ifs) => {
+                let edits_mark = self.edits.len();
+                let occ_mark = self.occupied.len();
+                let sites_mark = *self.compiled_sites;
                 let test_val = self.eval_and_rewrite_expr(&ifs.test, state, false);
 
                 // Conditional executability (JSIR §5.1): if condition is statically known,
@@ -648,18 +656,55 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                     };
                     let dead_has_hoisted = dead_stmt.is_some_and(has_hoisted_decl_in_stmt);
                     if !dead_has_hoisted && is_pure_local_expr(&ifs.test, &state.env) {
-                        if truthy {
-                            let cons_src =
-                                &self.source[ifs.consequent.span().start as usize
-                                    ..ifs.consequent.span().end as usize];
-                            self.emit_edit(ifs.span.start, ifs.span.end, cons_src.to_string());
-                            self.analyze_stmt(&ifs.consequent, state);
-                            return;
-                        } else if let Some(alt) = &ifs.alternate {
-                            let alt_src =
-                                &self.source[alt.span().start as usize..alt.span().end as usize];
-                            self.emit_edit(ifs.span.start, ifs.span.end, alt_src.to_string());
-                            self.analyze_stmt(alt, state);
+                        // Roll back any edits emitted inside `ifs.test` so deleting the dead
+                        // `if (...)` wrapper never conflicts with test edits, and delete only
+                        // the prefix/suffix around the live branch so `analyze_stmt(live)` can
+                        // recursively fold nested `else if` chains and constants in one pass!
+                        self.edits.truncate(edits_mark);
+                        self.occupied.truncate(occ_mark);
+                        *self.compiled_sites = sites_mark;
+                        let live_opt = if truthy {
+                            Some(&ifs.consequent)
+                        } else {
+                            ifs.alternate.as_ref()
+                        };
+                        if let Some(live) = live_opt {
+                            let live_span = live.span();
+                            // Wrap an open `if (...)` without `else` in braces to prevent
+                            // dangling-`else` capture when nested inside an outer `if`.
+                            let needs_braces = matches!(
+                                live,
+                                Statement::IfStatement(inner) if inner.alternate.is_none()
+                            );
+                            let needs_space = !needs_braces
+                                && ifs.span.start > 0
+                                && is_ident_byte(
+                                    self.source.as_bytes()[(ifs.span.start as usize) - 1],
+                                )
+                                && is_ident_byte(self.source.as_bytes()[live_span.start as usize]);
+                            let prefix_repl = if needs_braces {
+                                "{"
+                            } else if needs_space {
+                                " "
+                            } else {
+                                ""
+                            };
+                            let suffix_repl = if needs_braces { "}" } else { "" };
+                            if live_span.start > ifs.span.start {
+                                self.emit_edit(
+                                    ifs.span.start,
+                                    live_span.start,
+                                    prefix_repl.to_string(),
+                                );
+                            }
+                            if ifs.span.end > live_span.end || needs_braces {
+                                self.emit_edit(
+                                    live_span.end,
+                                    ifs.span.end,
+                                    suffix_repl.to_string(),
+                                );
+                            }
+                            self.analyze_stmt(live, state);
                             return;
                         } else {
                             self.emit_edit(ifs.span.start, ifs.span.end, ";".to_string());

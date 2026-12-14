@@ -111,7 +111,7 @@ fn emit_child_static_fn(refs: &ReactRuntimeRefs) -> String {
 
 fn emit_child_hydrate_fn(refs: &ReactRuntimeRefs) -> String {
     format!(
-        "function {ch}(v,st){{if(v==null||typeof v===\"boolean\")return\"\";if(typeof v===\"string\"){{const p=st.t?\"<!-- -->\":\"\";st.t=1;return p+{esc}(v)}}if(typeof v===\"number\"||typeof v===\"bigint\"){{const p=st.t?\"<!-- -->\":\"\";st.t=1;return p+v}}if(Array.isArray(v)){{let o=\"\";for(let i=0;i<v.length;i++)o+={ch}(v[i],st);return o}}const p=st.t?\"<!-- -->\":\"\";st.t=1;return p+{esc}(v)}}",
+        "function {ch}(v,st){{if(v==null||typeof v===\"boolean\")return\"\";if(typeof st===\"number\"){{if(typeof v===\"string\")return st?\"<!-- -->\"+{esc}(v):{esc}(v);if(typeof v===\"number\"||typeof v===\"bigint\")return st?\"<!-- -->\"+v:\"\"+v;if(Array.isArray(v))st={{t:st}};else return st?\"<!-- -->\"+{esc}(v):{esc}(v)}}if(typeof v===\"string\"){{const p=st.t?\"<!-- -->\":\"\";st.t=1;return p+{esc}(v)}}if(typeof v===\"number\"||typeof v===\"bigint\"){{const p=st.t?\"<!-- -->\":\"\";st.t=1;return p+v}}if(Array.isArray(v)){{let o=\"\";for(let i=0;i<v.length;i++)o+={ch}(v[i],st);return o}}const p=st.t?\"<!-- -->\":\"\";st.t=1;return p+{esc}(v)}}",
         ch = refs.child_hydrate,
         esc = refs.esc,
     )
@@ -360,11 +360,17 @@ impl<'a> SsrEmitter<'a> {
                 definitely_text,
             } => {
                 if *definitely_text {
-                    self.used.insert(ReactRuntimeFeature::EscapeHtml);
-                    buf.push_dynamic(format!(
-                        "(({st}.t?\"<!-- -->\":\"\")+({st}.t=1,{}({expr_js})))",
-                        self.refs.esc
-                    ));
+                    if is_html_safe_text_expr(expr_js) {
+                        buf.push_dynamic(format!(
+                            "(({st}.t?\"<!-- -->\":\"\")+({st}.t=1,\"\"+({expr_js})))"
+                        ));
+                    } else {
+                        self.used.insert(ReactRuntimeFeature::EscapeHtml);
+                        buf.push_dynamic(format!(
+                            "(({st}.t?\"<!-- -->\":\"\")+({st}.t=1,{}({expr_js})))",
+                            self.refs.esc
+                        ));
+                    }
                 } else {
                     self.used.insert(ReactRuntimeFeature::ChildHydrate);
                     buf.push_dynamic(format!("{}({expr_js},{st})", self.refs.child_hydrate));
@@ -457,12 +463,17 @@ impl<'a> SsrEmitter<'a> {
                     if self.mode == SsrMode::RenderToString && *prev_was_text {
                         buf.push_static("<!-- -->");
                     }
-                    self.used.insert(ReactRuntimeFeature::EscapeHtml);
-                    buf.push_dynamic(format!("{}({expr_js})", self.refs.esc));
+                    if is_html_safe_text_expr(expr_js) {
+                        buf.push_dynamic(format!("(\"\"+({expr_js}))"));
+                    } else {
+                        self.used.insert(ReactRuntimeFeature::EscapeHtml);
+                        buf.push_dynamic(format!("{}({expr_js})", self.refs.esc));
+                    }
                     *prev_was_text = true;
                 } else if self.mode == SsrMode::RenderToString {
                     self.used.insert(ReactRuntimeFeature::ChildHydrate);
-                    buf.push_dynamic(format!("{}({expr_js},{{t:0}})", self.refs.child_hydrate));
+                    let init_t = if *prev_was_text { 1 } else { 0 };
+                    buf.push_dynamic(format!("{}({expr_js},{init_t})", self.refs.child_hydrate));
                     *prev_was_text = false;
                 } else {
                     self.used.insert(ReactRuntimeFeature::ChildStatic);
@@ -543,7 +554,7 @@ impl<'a> SsrEmitter<'a> {
             None => String::new(),
         };
         format!(
-            "(({arr})=>{{if(!Array.isArray({arr}))return {arr}.map(({cb_params})=>{body_js}).join(\"\");let {out}=\"\";for(let {idx}=0;{idx}<{arr}.length;{idx}++){{if(!({idx} in {arr}))continue;const {item_param}={arr}[{idx}];{idx_bind}{out}+={body_js}}}return {out}}})({iterable_js})"
+            "(({arr})=>{{if(!Array.isArray({arr}))return {arr}.map(({cb_params})=>{body_js}).join(\"\");let {out}=\"\";for(let {idx}=0;{idx}<{arr}.length;{idx}++){{const {item_param}={arr}[{idx}];if({item_param}===void 0&&!({idx} in {arr}))continue;{idx_bind}{out}+={body_js}}}return {out}}})({iterable_js})"
         )
     }
 
@@ -634,6 +645,40 @@ impl<'a> SsrEmitter<'a> {
     }
 
     fn emit_dynamic_style_entries(&mut self, entries: &[StyleEntryIr]) -> String {
+        // Fast path: when every style entry is either a static CSS pair or a provably numeric
+        // unitless/custom-prop expression (e.g. `style={{ fontWeight: 600, opacity: ok ? 1 : 0.5 }}`),
+        // emit a flat string concatenation with zero IIFE, zero typeof checks, and zero HTML escaping!
+        if !entries.is_empty()
+            && entries.iter().all(|e| {
+                is_safe_css_name(&e.css_name)
+                    && match &e.value {
+                        StyleValueIr::Static(_) => true,
+                        StyleValueIr::Dynamic {
+                            expr_js,
+                            unitless,
+                            is_custom_prop,
+                        } => (*unitless || *is_custom_prop) && is_proven_numeric_style_expr(expr_js),
+                    }
+            })
+        {
+            let mut sbuf = HtmlBuf::new();
+            sbuf.push_static(" style=\"");
+            for (idx, entry) in entries.iter().enumerate() {
+                if idx > 0 {
+                    sbuf.push_static(";");
+                }
+                sbuf.push_static(&entry.css_name);
+                sbuf.push_static(":");
+                match &entry.value {
+                    StyleValueIr::Static(v) => sbuf.push_static(&escape_html(v)),
+                    StyleValueIr::Dynamic { expr_js, .. } => {
+                        sbuf.push_dynamic(format!("({expr_js})"));
+                    }
+                }
+            }
+            sbuf.push_static("\"");
+            return sbuf.finish();
+        }
         self.used.insert(ReactRuntimeFeature::EscapeHtml);
         let out = self.next_tmp("s");
         let mut stmts = format!("let {out}=\"\";");
@@ -680,7 +725,134 @@ fn flatten_node_list(nodes: &[SsrNodeIr]) -> Vec<&SsrNodeIr> {
     out
 }
 
+/// Return true when a CSS property name contains only safe ASCII identifier/hyphen characters.
+fn is_safe_css_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Conservatively check whether an emitted JS expression is guaranteed to evaluate to a
+/// finite/numeric `number` (never `null`, `undefined`, `boolean`, `""`, or HTML special chars).
+fn is_proven_numeric_style_expr(expr_js: &str) -> bool {
+    let s = strip_outer_parens(expr_js.trim());
+    if is_numeric_lit_token(s) {
+        return true;
+    }
+    // Simple ternary `cond ? numLit1 : numLit2` (e.g. `inStock ? 1 : 0.5`).
+    if let Some((_cond, rest)) = split_top_level_char(s, b'?')
+        && let Some((lhs, rhs)) = split_top_level_char(rest, b':')
+    {
+        return is_proven_numeric_style_expr(lhs) && is_proven_numeric_style_expr(rhs);
+    }
+    false
+}
+
+/// Conservatively check whether a `definitely_text` JS expression can NEVER contain HTML
+/// metacharacters (`&`, `<`, `>`, `"`, `'`): e.g. `.toFixed(...)` or numeric literals/ternaries.
+fn is_html_safe_text_expr(expr_js: &str) -> bool {
+    let s = strip_outer_parens(expr_js.trim());
+    if is_proven_numeric_style_expr(s) {
+        return true;
+    }
+    // `(...).toFixed(N)` always formats digits, `.`, `-`, `NaN`, `Infinity`, `e+`.
+    if let Some(idx) = s.rfind(".toFixed(")
+        && s.ends_with(')')
+    {
+        let arg = s[idx + 9..s.len() - 1].trim();
+        if arg.is_empty() || arg.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    while s.starts_with('(') && s.ends_with(')') {
+        let bytes = s.as_bytes();
+        let mut depth = 0i32;
+        let mut encloses_all = true;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 && i + 1 < bytes.len() {
+                    encloses_all = false;
+                    break;
+                }
+            }
+        }
+        if encloses_all && depth == 0 {
+            s = s[1..s.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn is_numeric_lit_token(s: &str) -> bool {
+    let s = s.strip_prefix('-').unwrap_or(s);
+    if s.is_empty() {
+        return false;
+    }
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    for b in s.bytes() {
+        if b.is_ascii_digit() {
+            saw_digit = true;
+        } else if b == b'.' && !saw_dot {
+            saw_dot = true;
+        } else {
+            return false;
+        }
+    }
+    saw_digit
+}
+
+fn split_top_level_char(s: &str, target: u8) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut paren = 0i32;
+    let mut brack = 0i32;
+    let mut brace = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' | b'`' => quote = Some(b),
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'[' => brack += 1,
+            b']' => brack -= 1,
+            b'{' => brace += 1,
+            b'}' => brace -= 1,
+            _ if b == target && paren == 0 && brack == 0 && brace == 0 => {
+                return Some((s[..i].trim(), s[i + 1..].trim()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Determine whether a sibling sequence in `renderToString` requires runtime `prev_was_text` tracking.
+///
+/// Key optimization: if an ambiguous `DynamicText` is the LAST text-capable sibling (e.g.
+/// `<span>SKU: {item.sku}</span>`), the incoming `prev_was_text` is statically known (`1`)
+/// and its outgoing `t` is dead — so `emit_static_tracked_node` emits `__ak_rx_ch(expr, 1)`
+/// directly with zero `{t:0}` allocation and zero IIFE!
 fn needs_dynamic_hydrate_state(nodes: &[&SsrNodeIr]) -> bool {
     if nodes.iter().any(|n| map_list_can_produce_text(n)) {
         return true;
@@ -688,17 +860,29 @@ fn needs_dynamic_hydrate_state(nodes: &[&SsrNodeIr]) -> bool {
     if nodes.len() <= 1 {
         return false;
     }
-    let has_ambiguous = nodes.iter().any(|n| is_ambiguous_text_node(n));
-    if !has_ambiguous {
+    let last_text_idx = nodes.iter().rposition(|n| can_produce_text(n));
+    let Some(last_idx) = last_text_idx else {
         return false;
-    }
-    let mut text_capable_count = 0usize;
-    for &n in nodes {
-        if can_produce_text(n) {
-            text_capable_count += 1;
+    };
+    let mut saw_text_before = false;
+    for (idx, &n) in nodes.iter().enumerate() {
+        let is_text = can_produce_text(n);
+        if is_ambiguous_text_node(n) {
+            if idx < last_idx {
+                // An ambiguous node followed by another text-capable node needs mutable `st.t`.
+                return true;
+            }
+            // At `last_idx`, `DynamicText` handles incoming `prev_was_text` via `__ak_rx_ch(v, 0|1)`,
+            // whereas `Conditional`/`LogicalAnd` still need dynamic state if preceded by text.
+            if saw_text_before && !matches!(n, SsrNodeIr::DynamicText { .. }) {
+                return true;
+            }
+        }
+        if is_text {
+            saw_text_before = true;
         }
     }
-    text_capable_count >= 2
+    false
 }
 
 fn map_list_can_produce_text(node: &SsrNodeIr) -> bool {

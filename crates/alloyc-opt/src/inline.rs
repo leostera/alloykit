@@ -1,5 +1,5 @@
 use alloyc_air::{OptimizePreset, TargetProfile, CLOUDFLARE_WORKERD_V8};
-use alloyc_mir::{pick_safe_prefix, push_binding_names, push_binding_names_filtered, push_stmt_decl_names as push_stmt_decls, push_stmt_decl_names_filtered as push_stmt_decls_filtered, unwrap_parens, ScopeStack, TextEdit};
+use alloyc_mir::{has_hoisted_decl_in_stmt, pick_safe_prefix, push_binding_names, push_binding_names_filtered, push_stmt_decl_names as push_stmt_decls, push_stmt_decl_names_filtered as push_stmt_decls_filtered, unwrap_parens, ScopeStack, TextEdit};
 use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentTarget, AssignmentTargetMaybeDefault,
     AssignmentTargetProperty, BindingPattern, CallExpression, Declaration, Expression,
@@ -782,7 +782,8 @@ fn collect_inline_candidates<'a>(
                     let name = id.name.as_str();
                     if !f.r#async && !f.generator
                         && let Some(body) = &f.body
-                            && body.statements.len() == 1
+                            && !body.statements.is_empty()
+                                && body.statements[1..].iter().all(|s| !has_hoisted_decl_in_stmt(s))
                                 && let Statement::ReturnStatement(ret) = &body.statements[0]
                                     && let Some(expr) = &ret.argument
                                         && let Some(c) =
@@ -811,7 +812,8 @@ fn collect_inline_candidates<'a>(
                             }
                             Expression::FunctionExpression(f) if !f.r#async && !f.generator => {
                                 if let Some(body) = &f.body
-                                    && body.statements.len() == 1
+                                    && !body.statements.is_empty()
+                                        && body.statements[1..].iter().all(|s| !has_hoisted_decl_in_stmt(s))
                                         && let Statement::ReturnStatement(ret) =
                                             &body.statements[0]
                                             && let Some(expr) = &ret.argument

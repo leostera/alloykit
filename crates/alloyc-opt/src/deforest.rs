@@ -921,29 +921,30 @@ fn emit_array_pipeline(
 
     if use_prealloc {
         // `new Array(n)` starts sparse, so skipping holes preserves exact sparse indices!
-        body.push_str(&format!("if(!({i} in {a}))continue;let {cur}={a}[{i}];"));
+        // Fast-path: check `cur === void 0` before `!(i in a)` to avoid HasProperty IC on dense arrays.
+        body.push_str(&format!("let {cur}={a}[{i}];if({cur}===void 0&&!({i} in {a}))continue;"));
     } else if let ArrayTerminal::Join(sep) = &pipe.terminal
         && !has_filter_or_flatmap
     {
         // `.map(f).join(sep)`: holes left by `.map` become `""` in `.join` while still emitting separators!
         body.push_str(&format!(
-            "if(!({i} in {a})){{if({prefix}f{id}){prefix}f{id}=false;else {out}+={sep};continue;}}let {cur}={a}[{i}];"
+            "let {cur}={a}[{i}];if({cur}===void 0&&!({i} in {a})){{if({prefix}f{id}){prefix}f{id}=false;else {out}+={sep};continue;}}"
         ));
     } else if sparse_preserving_map_only {
         if matches!(pipe.terminal, ArrayTerminal::SliceTake(_)) {
             body.push_str(&format!(
-                "if(!({i} in {a})){{{out}.length++;if({out}.length>={prefix}k{id})break;continue;}}let {cur}={a}[{i}];"
+                "let {cur}={a}[{i}];if({cur}===void 0&&!({i} in {a})){{{out}.length++;if({out}.length>={prefix}k{id})break;continue;}}"
             ));
         } else {
             body.push_str(&format!(
-                "if(!({i} in {a})){{{out}.length++;continue;}}let {cur}={a}[{i}];"
+                "let {cur}={a}[{i}];if({cur}===void 0&&!({i} in {a})){{{out}.length++;continue;}}"
             ));
         }
     } else if sparse_find_on_map_only {
         // `.map(f).find(p)` visits holes left by `.map` as `undefined` without calling `f`!
-        body.push_str(&format!("let {cur};if({i} in {a}){{{cur}={a}[{i}];"));
+        body.push_str(&format!("let {cur}={a}[{i}];if({cur}!==void 0||({i} in {a})){{"));
     } else {
-        body.push_str(&format!("if(!({i} in {a}))continue;let {cur}={a}[{i}];"));
+        body.push_str(&format!("let {cur}={a}[{i}];if({cur}===void 0&&!({i} in {a}))continue;"));
     }
 
     // Pipeline stages (CBV lexical block per stage to prevent param name collisions!)
@@ -1336,9 +1337,14 @@ fn try_emit_math_minmax_spread(
     if is_generated_fallback_ident(cur) {
         return None;
     }
-    // R12-12: If fusing .map()/.filter() stages into Math.max/min, callbacks must be pure
-    // (otherwise ToNumber TypeError on BigInt/Symbol interleaves with stage side effects!).
-    if !rev_stages.is_empty() && !rev_stages.iter().all(ArrayStage::is_pure) {
+    // R12-12: Multi-stage pipelines require pure callbacks so stage side effects never
+    // interleave; a single `.map(cb)` stage (e.g. `Math.max(...items.map(x => x.price))`)
+    // is ALWAYS sound with a zero-alloc deferred-ToNumber cold buffer (`fb`) that runs all
+    // `cb(el_i)` strictly before coercing any non-number (BigInt/Symbol/valueOf) element!
+    let all_pure = rev_stages.iter().all(ArrayStage::is_pure);
+    let single_impure_map =
+        !all_pure && rev_stages.len() == 1 && matches!(rev_stages[0], ArrayStage::Map(_));
+    if !rev_stages.is_empty() && !all_pure && !single_impure_map {
         return None;
     }
     rev_stages.reverse();
@@ -1358,14 +1364,32 @@ fn try_emit_math_minmax_spread(
     let cmp = if is_max { ">" } else { "<" };
     let has_filter = rev_stages.iter().any(|s| matches!(s, ArrayStage::Filter(_)));
 
+    if single_impure_map {
+        let fb = format!("{prefix}b{id}");
+        let j = format!("{prefix}j{id}");
+        let ArrayStage::Map(cb) = &rev_stages[0] else {
+            return None;
+        };
+        // Fast path: all mapped values are `number` -> zero array allocation, zero spread!
+        // Cold path: first non-number switches to `fb` so remaining `cb` calls run strictly
+        // before any `ToNumber` coercion or `BigInt`/`Symbol` TypeError.
+        return Some(format!(
+            "(({a})=>{{if(!Array.isArray({a}))return Math.{op}(...{a}{tail_src});let {acc}={init},{fb}=null;for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{let {v}={a}[{i}];if({v}===void 0&&!({i} in {a})){{if({fb}){fb}.push(void 0);else {acc}=NaN;continue;}}{{const {p}={v};{v}=({b});}}if({fb}){{{fb}.push({v});continue;}}if(typeof {v}!==\"number\"){{{fb}=[{v}];continue;}}if({v}!=={v}){acc}=NaN;else if({v}{cmp}{acc}||({v}===0&&{acc}===0&&1/{v}{cmp}1/{acc})){acc}={v};}}if({fb}){{for(let {j}=0;{j}<{fb}.length;{j}++){{const {x}=+{fb}[{j}];if({x}!=={x}){acc}=NaN;else if({x}{cmp}{acc}||({x}===0&&{acc}===0&&1/{x}{cmp}1/{acc})){acc}={x};}}}}return {acc};}})({base_src})",
+            p = cb.param,
+            b = cb.body_src,
+        ));
+    }
+
     let mut loop_body = String::new();
     if has_filter {
-        loop_body.push_str(&format!("if(!({i} in {a}))continue;let {v}={a}[{i}];"));
+        loop_body.push_str(&format!(
+            "let {v}={a}[{i}];if({v}===void 0&&!({i} in {a}))continue;"
+        ));
     } else {
         // R12-13: ECMA-262 Math.max/min MUST coerce ALL elements with ToNumber before returning
         // NaN (e.g. Math.max(...[, 1n]) must throw TypeError, never early-return NaN!).
         loop_body.push_str(&format!(
-            "if(!({i} in {a})){{{acc}=NaN;continue;}}let {v}={a}[{i}];"
+            "let {v}={a}[{i}];if({v}===void 0&&!({i} in {a})){{{acc}=NaN;continue;}}"
         ));
     }
 
@@ -1950,7 +1974,7 @@ fn emit_pair_pipeline(
         "throw new TypeError(\"Iterator value undefined is not an entry object\");"
     };
 
-    let mut body = format!("if(!({i} in {a})){hole_handler}let {v}={a}[{i}];");
+    let mut body = format!("let {v}={a}[{i}];if({v}===void 0&&!({i} in {a})){hole_handler}");
     for stage in stages {
         match stage {
             ArrayStage::Map(cb) => {

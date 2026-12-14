@@ -398,13 +398,34 @@ impl<'a> RodataVisitor<'a, '_, '_> {
         &self.source[span.start as usize..span.end as usize]
     }
 
-    fn record_edit(&mut self, span: oxc_span::Span, replacement: String) -> bool {
+    fn record_edit(&mut self, span: oxc_span::Span, mut replacement: String) -> bool {
         let bs = ByteSpan {
             start: span.start as usize,
             end: span.end as usize,
         };
         if overlaps_any_span(&self.occupied, bs) {
             return false;
+        }
+        let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+        if bs.start > 0
+            && is_ident_byte(self.source.as_bytes()[bs.start - 1])
+            && replacement
+                .as_bytes()
+                .first()
+                .copied()
+                .is_some_and(is_ident_byte)
+        {
+            replacement.insert(0, ' ');
+        }
+        if bs.end < self.source.len()
+            && is_ident_byte(self.source.as_bytes()[bs.end])
+            && replacement
+                .as_bytes()
+                .last()
+                .copied()
+                .is_some_and(is_ident_byte)
+        {
+            replacement.push(' ');
         }
         if self.source[bs.start..bs.end] == replacement {
             return false;
