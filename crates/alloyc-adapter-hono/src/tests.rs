@@ -651,3 +651,37 @@ fn route_mounts_esbuild_default_export_subapp_aliases_and_inline_new_hono() {
     assert!(fail_out.contains("const sub = new Hono()"));
 }
 
+#[test]
+fn compiles_hono_app_exported_as_default_specifier_and_bails_named_export() {
+    // Vite 8 / Rolldown emit `export { app as default };` directly instead of `export default app;`.
+    let (out, res) = run_adapter(
+        r#"
+        const app = new Hono();
+        app.get("/health", (c) => c.json({ ok: true }));
+        export { app as default };
+        "#,
+    );
+    assert_eq!(res.compiled_sites, 1, "expected Hono app to compile:\n{out}");
+    assert!(
+        res.erased_packages.contains("hono"),
+        "expected Hono runtime to be erased for `export {{ app as default }}`:\n{out}"
+    );
+    assert!(out.contains("export { app as default }") || out.contains("export {app as default}"));
+
+    // Soundness guard: named exports (`export { app }`) still escape because external callers
+    // may call arbitrary Hono methods on the exported binding.
+    let (named_out, named_res) = run_adapter(
+        r#"
+        const app = new Hono();
+        app.get("/health", (c) => c.json({ ok: true }));
+        export { app };
+        "#,
+    );
+    assert_eq!(
+        named_res.compiled_sites, 0,
+        "named export of Hono app must bail soundly:\n{named_out}"
+    );
+    assert!(!named_res.erased_packages.contains("hono"));
+}
+
+

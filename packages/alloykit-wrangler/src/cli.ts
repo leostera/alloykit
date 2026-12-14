@@ -9,7 +9,7 @@ import { optimizeWranglerOutdir, wranglerDeployWithAlloyc } from "./index.js";
 const HELP = `alloykit-wrangler — Post-bundle Cloudflare Workers optimizer powered by native Rust alloyc
 
 Usage:
-  alloykit-wrangler optimize <outdir> [--all-chunks]
+  alloykit-wrangler optimize [--outdir] <outdir> [--all-chunks]
   alloykit-wrangler deploy [--dry-run] [--outdir <dir>] [-- <wrangler args...>]
 `;
 
@@ -45,7 +45,7 @@ async function main(argv: ReadonlyArray<string>): Promise<number> {
   }
 
   if (cmd === "optimize") {
-    const dir = positional[0];
+    const dir = positional[0] ?? outDir;
     if (!dir) throw new Error("alloykit-wrangler optimize requires an <outdir> path");
     const res = await optimizeWranglerOutdir(dir, { allChunks });
     for (const f of res.files) {

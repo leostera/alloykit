@@ -3735,6 +3735,27 @@ impl<'a> Visit<'a> for EscapeChecker<'a> {
         walk::walk_return_statement(self, ret);
     }
 
+    fn visit_export_named_declaration(
+        &mut self,
+        it: &oxc_ast::ast::ExportNamedDeclaration<'a>,
+    ) {
+        // Vite 8 / Rolldown emit `export { app as default }` directly instead of
+        // `var _default = app; export { _default as default }`. Treat a default export
+        // specifier identically to `export default app`, while keeping named exports
+        // (`export { app }`, `export { app as foo }`) as escapes.
+        for spec in &it.specifiers {
+            let local_name = spec.local.name().as_str();
+            if spec.exported.name().as_str() == "default"
+                && self.active_app_names.contains(local_name)
+                && !self.scope.is_shadowed(local_name)
+            {
+                self.safe_fetch_used.insert(local_name.to_string());
+                continue;
+            }
+            walk::walk_export_specifier(self, spec);
+        }
+    }
+
     fn visit_export_default_declaration(
         &mut self,
         it: &oxc_ast::ast::ExportDefaultDeclaration<'a>,
