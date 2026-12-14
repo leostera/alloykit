@@ -26,6 +26,7 @@ export const FOOTER_NAV_ITEMS: readonly SiteNavItem[] = [
   { label: "Playground", href: "/play", route: "play" },
   { label: "Changelog", href: "/changelog" },
   { label: "Research", href: "/research", route: "research" },
+  { label: "setup.md", href: "/setup.md" },
   { label: "llms.txt", href: "/llms.txt" },
   { label: "GitHub", href: SITE_REPO_URL, external: true },
 ];

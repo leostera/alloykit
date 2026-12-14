@@ -373,7 +373,7 @@ const res = await compileBundle(bundledJs, {
           items: [
             { label: "Try AlloyKit live in the Playground", href: "/play" },
             { label: "Read the 16-page Technical Report", href: "/research" },
-            { label: "Agent onboarding guide (/llms.txt)", href: "/llms.txt" },
+            { label: "Agent setup guide (/setup.md)", href: "/setup.md" },
             { label: "Browse source on GitHub", href: "https://github.com/leostera/alloykit" },
           ],
         },

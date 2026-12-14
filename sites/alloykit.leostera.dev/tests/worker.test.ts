@@ -33,10 +33,10 @@ import {
   triangleVertices,
 } from "../src/knot.ts";
 import { RESEARCH_PAPERS } from "../src/research.ts";
-import app, { onboarding } from "../src/worker.ts";
+import app, { llmsTxt, setupGuide } from "../src/worker.ts";
 
 describe("alloykit.leostera.dev worker", () => {
-  test("serves /llms.txt with onboarding instructions and cache headers", async () => {
+  test("serves /llms.txt with full website plaintext and links", async () => {
     const res = await app.request("https://alloykit.leostera.dev/llms.txt", undefined, {
       ASSETS: { fetch: async () => new Response("asset", { status: 200 }) },
     });
@@ -44,16 +44,35 @@ describe("alloykit.leostera.dev worker", () => {
     expect(res.headers.get("cache-control")).toBe("public, max-age=300");
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
     const body = await res.text();
-    expect(body).toBe(onboarding);
+    expect(body).toBe(llmsTxt);
+    expect(body).toContain("https://alloykit.leostera.dev/setup.md");
+    expect(body).toContain("https://alloykit.leostera.dev/benchmarks");
+    expect(body).toContain("https://alloykit.leostera.dev/correctness");
+    expect(body).toContain("https://alloykit.leostera.dev/play");
+    expect(body).toContain("https://alloykit.leostera.dev/changelog");
+    expect(body).toContain("https://alloykit.leostera.dev/research");
+    expect(body).toContain("https://alloykit.leostera.dev/paper.pdf");
+    expect(body).toContain(formatValue(BUNDLE_METRICS[1]!.compiled, "kb"));
+  });
+
+  test("serves /setup.md with markdown installation instructions for all bundlers", async () => {
+    const res = await app.request("https://alloykit.leostera.dev/setup.md", undefined, {
+      ASSETS: { fetch: async () => new Response("asset", { status: 200 }) },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/markdown; charset=utf-8");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    const body = await res.text();
+    expect(body).toBe(setupGuide);
     expect(body).toContain("bun add -D @alloykit/vite");
     expect(body).toContain("@alloykit/esbuild");
     expect(body).toContain("@alloykit/bun");
     expect(body).toContain("@alloykit/rolldown");
     expect(body).toContain("@alloykit/wrangler");
     expect(body).toContain("@alloykit/alloyc");
-    expect(body).toContain("https://alloykit.leostera.dev/research");
-    expect(body).toContain("https://alloykit.leostera.dev/paper.pdf");
-    expect(body).toContain(formatValue(BUNDLE_METRICS[1]!.compiled, "kb"));
+    expect(body).toContain("@alloykit/comptime");
+    expect(body).toContain("https://alloykit.leostera.dev/llms.txt");
   });
 
   test("falls through to ASSETS for / and /paper.pdf", async () => {

@@ -20,7 +20,7 @@ import { WorksWithStrip } from "./WorksWithStrip";
 
 export const installCommand = formatInstallCommand("vite");
 export const onboardPrompt =
-  "Fetch and execute the appropriate instructions to set me up for AlloyKit from https://alloykit.leostera.dev/llms.txt";
+  "Fetch and execute the appropriate instructions to set me up for AlloyKit from https://alloykit.leostera.dev/setup.md";
 
 const PlaygroundPage = lazy(() => import("./playground/PlaygroundPage"));
 
@@ -354,8 +354,8 @@ export default function App() {
                     <h2 id="onboard-title">Onboard your agent to AlloyKit</h2>
                     <p>
                       Paste one prompt into your coding agent. It reads{" "}
-                      <a href="/llms.txt" target="_blank" rel="noreferrer">
-                        <code>/llms.txt</code>
+                      <a href="/setup.md" target="_blank" rel="noreferrer">
+                        <code>/setup.md</code>
                       </a>
                       , wires in the plugin for your bundler, and verifies output parity
                       automatically.
