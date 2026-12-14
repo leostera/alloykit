@@ -80,6 +80,7 @@ describe("alloykit.leostera.dev worker", () => {
     for (const og of [
       "og.png",
       "og-benchmarks.png",
+      "og-correctness.png",
       "og-play.png",
       "og-research.png",
       "og-changelog.png",
@@ -106,6 +107,7 @@ describe("alloykit.leostera.dev worker", () => {
     const cases = [
       ["/", "https://alloykit.leostera.dev/og.png"],
       ["/benchmarks", "https://alloykit.leostera.dev/og-benchmarks.png"],
+      ["/correctness", "https://alloykit.leostera.dev/og-correctness.png"],
       ["/play", "https://alloykit.leostera.dev/og-play.png"],
       ["/research", "https://alloykit.leostera.dev/og-research.png"],
       ["/changelog", "https://alloykit.leostera.dev/og-changelog.png"],

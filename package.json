@@ -21,6 +21,7 @@
     "bench:stacks": "bun bench/stacks-multi-runtime.ts && bun bench/build-matrix.ts",
     "bench:real-apps": "bun bench/real-apps.ts && bun bench/build-matrix.ts",
     "bench:matrix": "bun bench/build-matrix.ts",
+    "bench:correctness": "bun bench/build-correctness.ts",
     "bench:browser": "bun bench/frontend-browser.ts",
     "test:upstream": "bun scripts/upstream-oracle.ts",
     "test:upstream:rust": "bun scripts/upstream-oracle.ts",

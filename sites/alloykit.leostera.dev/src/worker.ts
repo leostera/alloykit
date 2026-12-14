@@ -184,6 +184,13 @@ const PAGE_OG_META: Record<string, PageOgMeta> = {
     url: "https://alloykit.leostera.dev/benchmarks",
     image: "https://alloykit.leostera.dev/og-benchmarks.png",
   },
+  "/correctness": {
+    title: "Correctness — AlloyKit",
+    description:
+      "Every upstream test suite, differential oracle, fuzzer, real app parity check, and soundness proof run against AlloyKit.",
+    url: "https://alloykit.leostera.dev/correctness",
+    image: "https://alloykit.leostera.dev/og-correctness.png",
+  },
   "/play": {
     title: "Live Playground — AlloyKit",
     description: "Try AlloyKit live on your own TypeScript code right in the browser.",
@@ -247,7 +254,11 @@ app.all("*", async (c) => {
   const normalized = pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
   const meta =
     PAGE_OG_META[normalized] ??
-    (normalized.startsWith("/benchmarks/") ? PAGE_OG_META["/benchmarks"] : undefined);
+    (normalized.startsWith("/benchmarks/")
+      ? PAGE_OG_META["/benchmarks"]
+      : normalized.startsWith("/correctness/")
+        ? PAGE_OG_META["/correctness"]
+        : undefined);
   const contentType = res.headers.get("content-type") ?? "";
   if (meta && contentType.includes("text/html") && c.req.method === "GET") {
     const html = await res.text();

@@ -39,6 +39,15 @@ const PAGES = [
     ],
   },
   {
+    file: "og-correctness.png",
+    headline: `Correctness`,
+    subtitle: `Every test suite, fuzzer &amp; parity check.`,
+    pills: [
+      { value: "25,179", label: "passing" },
+      { value: "0", label: "regressions" },
+    ],
+  },
+  {
     file: "og-play.png",
     headline: `Live Playground`,
     subtitle: `Try AlloyKit on your TypeScript.`,

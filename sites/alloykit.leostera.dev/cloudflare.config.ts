@@ -16,6 +16,8 @@ export default defineConfig(({ isPreview }) => ({
         "/changelog/*",
         "/benchmarks",
         "/benchmarks/*",
+        "/correctness",
+        "/correctness/*",
         "/play",
         "/try",
         "/research",

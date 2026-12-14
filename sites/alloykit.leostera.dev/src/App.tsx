@@ -8,6 +8,7 @@ import {
   type BundlerId,
 } from "./benchmarks";
 import { copyText } from "./clipboard";
+import { CorrectnessPage } from "./CorrectnessPage";
 import { HeroBenchChart } from "./HeroBenchChart";
 import { ResearchPage } from "./ResearchPage";
 import { TransformationTimeline } from "./TransformationTimeline";
@@ -20,7 +21,7 @@ export const onboardPrompt =
 
 const PlaygroundPage = lazy(() => import("./playground/PlaygroundPage"));
 
-type Route = "home" | "benchmarks" | "research" | "play";
+type Route = "home" | "benchmarks" | "correctness" | "research" | "play";
 
 const HERO_PHRASES = [
   "154× smaller",
@@ -34,6 +35,7 @@ function readRoute(): Route {
   const path = window.location.pathname;
   if (path.startsWith("/play") || path.startsWith("/try")) return "play";
   if (path.startsWith("/benchmarks")) return "benchmarks";
+  if (path.startsWith("/correctness")) return "correctness";
   if (path.startsWith("/research")) return "research";
   return "home";
 }
@@ -128,9 +130,11 @@ export default function App() {
         ? "Playground — AlloyKit"
         : route === "benchmarks"
           ? "Benchmarks — AlloyKit"
-          : route === "research"
-            ? "Research — AlloyKit"
-            : "AlloyKit — Make your bundles faster, smaller, leaner for free.";
+          : route === "correctness"
+            ? "Correctness — AlloyKit"
+            : route === "research"
+              ? "Research — AlloyKit"
+              : "AlloyKit — Make your bundles faster, smaller, leaner for free.";
   }, [route]);
 
   useEffect(() => {
@@ -155,11 +159,13 @@ export default function App() {
         ? "/play"
         : next === "benchmarks"
           ? "/benchmarks"
-          : next === "research"
-            ? "/research"
-            : hash
-              ? `/${hash}`
-              : "/";
+          : next === "correctness"
+            ? "/correctness"
+            : next === "research"
+              ? "/research"
+              : hash
+                ? `/${hash}`
+                : "/";
     if (window.location.pathname + window.location.hash !== target) {
       window.history.pushState({}, "", target);
     }
@@ -236,6 +242,13 @@ export default function App() {
             >
               Benchmarks
             </a>
+            <a
+              href="/correctness"
+              aria-current={route === "correctness" ? "page" : undefined}
+              onClick={(e) => handleNavClick(e, "correctness")}
+            >
+              Correctness
+            </a>
             <a href="/play" onClick={(e) => handleNavClick(e, "play")}>
               Playground
             </a>
@@ -303,6 +316,13 @@ export default function App() {
               >
                 Benchmarks
               </a>
+              <a
+                href="/correctness"
+                aria-current={route === "correctness" ? "page" : undefined}
+                onClick={(e) => handleNavClick(e, "correctness")}
+              >
+                Correctness
+              </a>
               <a href="/play" onClick={(e) => handleNavClick(e, "play")}>
                 Playground
               </a>
@@ -332,6 +352,8 @@ export default function App() {
             onOpenPlaygroundExample={handleOpenPlaygroundExample}
             onCopy={copyAndAnnounce}
           />
+        ) : route === "correctness" ? (
+          <CorrectnessPage onCopy={copyAndAnnounce} />
         ) : (
           <>
             <section className="hero" aria-labelledby="hero-title">
@@ -477,6 +499,9 @@ export default function App() {
           <div className="footer-links">
             <a href="/benchmarks" onClick={(e) => handleNavClick(e, "benchmarks")}>
               Benchmarks
+            </a>
+            <a href="/correctness" onClick={(e) => handleNavClick(e, "correctness")}>
+              Correctness
             </a>
             <a href="/play" onClick={(e) => handleNavClick(e, "play")}>
               Playground
