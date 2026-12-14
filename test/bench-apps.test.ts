@@ -28,6 +28,38 @@ test("only numeric elapsed time is normalized, only when requested", () => {
   expect(differences([head], [row("0ms")], [row("broken")], true)).toHaveLength(1);
 });
 
+test("rejected tRPC mutations leave the known list unchanged on both sides", () => {
+  const probes = probesFor(WORKERS.find(spec => spec.id === "trpcCloudflare")!);
+  const rejected = probes.flatMap((probe, i) =>
+    probe.method === "POST" && probe.status >= 400 ? [i] : []);
+  expect(rejected).toHaveLength(5);
+  expect(rejected.some(i => probes[i]?.headers?.accept === "application/jsonl")).toBeTrue();
+  for (const i of rejected) {
+    const read = probes[i + 1]!;
+    expect(read).toMatchObject({ method: "GET", path: "/trpc/post.listPosts", status: 200 });
+    const body = read.expectedBody!;
+    const posts = [{ id: 1, title: "hello" }, { id: 2, title: "café & 茶" }];
+    expect(JSON.parse(body)).toEqual({ result: { data: posts } });
+    const ok = { ...base, status: 200, body };
+    const extra = { ...ok, body: JSON.stringify({ result: { data: [...posts, { id: 3, title: "extra" }] } }) };
+    expect(differences([read], [ok], [ok])).toEqual([]);
+    expect(differences([read], [ok], [extra])[0]?.fields).toEqual(["invalid compiled", "body"]);
+    expect(differences([read], [extra], [extra])[0]?.fields).toEqual(["invalid baseline", "invalid compiled"]);
+  }
+});
+
+test("error headers must be present or absent as specified, even when outputs agree", () => {
+  const trpc = probesFor(WORKERS.find(spec => spec.id === "trpcCloudflare")!);
+  const methodError = trpc.find(p => p.expectedHeaders?.allow === "POST")!;
+  const row = { ...base, status: 200, body: "METHOD_NOT_SUPPORTED" };
+  expect(differences([methodError], [row], [row])[0]?.fields).toEqual(["invalid baseline", "invalid compiled"]);
+  const hono = probesFor(WORKERS.find(spec => spec.id === "honoBasic")!);
+  const error = hono.find(p => p.path === "/type-error" && p.method === "HEAD")!;
+  const original = { ...base, status: 500 };
+  const extra: Observation = { ...original, headers: [...base.headers, ["x-response-time", "1ms"]] };
+  expect(differences([error], [original], [extra], true)[0]?.fields).toEqual(["invalid compiled", "headers"]);
+});
+
 test("the timed GET has an independent expectation, and known regressions stay covered", () => {
   for (const spec of WORKERS) {
     const checks = probesFor(spec);

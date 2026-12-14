@@ -6,6 +6,8 @@ export interface Probe {
   method: string;
   status: number;
   contains?: string;
+  expectedBody?: string;
+  expectedHeaders?: Record<string, string | null>;
   headers?: Record<string, string>;
   body?: string;
 }
@@ -33,6 +35,12 @@ export function probesFor(spec: WorkerFixture): Probe[] {
   switch (spec.id) {
     case "trpcCloudflare": {
       const stream = { accept: "application/jsonl" };
+      // Only the first valid mutation may extend the fixture's initial list.
+      const unchanged = {
+        ...get(path),
+        expectedBody: '{"result":{"data":[{"id":1,"title":"hello"},{"id":2,"title":"café & 茶"}]}}',
+      };
+      const mixed = post("/trpc/post.createPost,hello?batch=1", 400, '{"0":{"title":"mixed"},"1":"x"}');
       return [
         get(path, 200, '"title":"hello"'),
         get("/trpc/hello", 200, "hello world"),
@@ -46,8 +54,21 @@ export function probesFor(spec: WorkerFixture): Probe[] {
         { ...get(path + "?batch=1", 200, "\n"), headers: stream },
         { ...get("/trpc/hello,hello?batch=1&input=%7B%221%22%3A%22Leo%22%7D", 200, "\n"), headers: stream },
         post("/trpc/post.createPost", 400, '{"title":false}'),
-        get(path, 200, "café & 茶"),
+        unchanged,
         get("/trpc/missing", 404),
+        get("/trpc/%68ello", 200, "hello world"),
+        get("/trpc/hello?%69nput=%22Leo%22", 200, "hello Leo"),
+        { ...get("/trpc/post.createPost?batch=1", 200, "METHOD_NOT_SUPPORTED"),
+          headers: stream, expectedHeaders: { allow: "POST" } },
+        { ...post("/trpc/post.createPost", 415, '{"title":"wrong media type"}'),
+          headers: { "content-type": "application/jsonx" } },
+        unchanged,
+        post("/trpc/post.createPost?connectionParams=x", 400, '{"title":"invalid metadata"}'),
+        unchanged,
+        mixed,
+        unchanged,
+        { ...mixed, headers: { ...mixed.headers, ...stream } },
+        unchanged,
       ];
     }
     case "honoJsxSsr":
@@ -63,13 +84,18 @@ export function probesFor(spec: WorkerFixture): Probe[] {
         get(path, 200, '{"name":"Cloudflare"}'), head(path, 200), get(path + "?debug=1"),
         get("/api", 404), get("/missing", 404), head("/missing", 404), post(path, 404, "{}"),
       ];
-    case "honoBasic":
+    case "honoBasic": {
+      const expectedHeaders = { "x-powered-by": null, "x-response-time": null };
       return [
         get(path, 200, "Get Book: 42"), get("/book/", 404), get("/book/a%20b", 200, "Get Book: a b"),
         head(path, 200), head("/missing", 404), post("/book", 200, "{}"),
         get("/entry/word", 200, "Your ID is word"), get("/api/posts", 200, "Good Night"),
         get("/api/posts?pretty"), get("/missing", 404),
+        get("/error", 500, "Custom Error Message"), head("/error", 500),
+        { ...get("/type-error", 500, "Custom Error Message"), expectedHeaders },
+        { ...head("/type-error", 500), expectedHeaders },
       ];
+    }
     case "honoBlogApi":
       return [
         get(path, 200, '{"message":"Hello"}'), get(path + "?pretty", 200, "Hello"),
@@ -85,6 +111,14 @@ function headers(row: Observation, timing: boolean) {
   return row.headers.map(([name, value]) => [
     name, timing && name === "x-response-time" && /^\d+ms$/.test(value) ? "<elapsed>" : value,
   ]).sort(([a], [b]) => a!.localeCompare(b!));
+}
+
+function matchesExpectedResponse(probe: Probe, row: Observation) {
+  if (probe.expectedBody !== undefined && row.body !== probe.expectedBody) return false;
+  return Object.entries(probe.expectedHeaders ?? {}).every(([name, expected]) => {
+    const values = row.headers.filter(([key]) => key === name);
+    return expected === null ? values.length === 0 : values.length === 1 && values[0]?.[1] === expected;
+  });
 }
 
 // Preserve both raw sequences in the run file. Do not normalize error bodies,
@@ -104,9 +138,10 @@ export function differences(
       if ("threw" in after) fields.push("compiled threw");
       return [{ index, fields }];
     }
-    if (before.status !== probe.status ||
+    if (!matchesExpectedResponse(probe, before) || before.status !== probe.status ||
         (probe.method === "HEAD" && before.body !== "") ||
         (probe.contains !== undefined && !before.body.includes(probe.contains))) fields.push("invalid baseline");
+    if (!matchesExpectedResponse(probe, after)) fields.push("invalid compiled");
     if (before.status !== after.status) fields.push("status");
     if (!isDeepStrictEqual(headers(before, timing), headers(after, timing))) fields.push("headers");
     if (before.body !== after.body) fields.push("body");
