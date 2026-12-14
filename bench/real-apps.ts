@@ -38,7 +38,12 @@ if (!existsSync(ALLOYC_BIN)) {
 }
 
 interface RealAppSpec {
-  readonly id: "trpcCloudflare" | "honoJsxSsr" | "cloudflareViteReact";
+  readonly id:
+    | "trpcCloudflare"
+    | "honoJsxSsr"
+    | "cloudflareViteReact"
+    | "honoBasic"
+    | "honoBlogApi";
   readonly name: string;
   readonly repo: string;
   readonly repoUrl: string;
@@ -141,7 +146,7 @@ const APPS: readonly RealAppSpec[] = [
 ];
 
 function runSync(cmd: string[], cwd?: string): string {
-  const res = Bun.spawnSync(cmd, { cwd });
+  const res = Bun.spawnSync(cmd, cwd !== undefined ? { cwd } : {});
   if (res.exitCode !== 0) {
     throw new Error(`Command failed (${cmd.join(" ")}): ${res.stderr.toString()}`);
   }

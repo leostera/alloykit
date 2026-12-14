@@ -439,21 +439,21 @@ export function buildMatrix(): BenchmarkMatrix {
     const makeNodeBun = (rt: "node" | "bun"): MatrixRuntimeEntry => {
       const r = stack[rt];
       return {
-        bundle: gzCell,
+        ...(gzCell !== undefined ? { bundle: gzCell } : {}),
         speed: ratioCell(opsParts(r.nsPerOp.native, r.nsPerOp.compiled), r.nsPerOp.speedup),
-        memory: isPlainTs
-          ? undefined
-          : pctCell(
-              kbParts(r.coldHeapDeltaKb.native, r.coldHeapDeltaKb.compiled),
-              r.coldHeapDeltaKb.native,
-              r.coldHeapDeltaKb.compiled,
-            ),
-        boot: isPlainTs
-          ? undefined
-          : ratioCell(
-              msParts(r.coldStartupDeltaMs.native, r.coldStartupDeltaMs.compiled),
-              r.coldStartupDeltaMs.speedup,
-            ),
+        ...(!isPlainTs
+          ? {
+              memory: pctCell(
+                kbParts(r.coldHeapDeltaKb.native, r.coldHeapDeltaKb.compiled),
+                r.coldHeapDeltaKb.native,
+                r.coldHeapDeltaKb.compiled,
+              ),
+              boot: ratioCell(
+                msParts(r.coldStartupDeltaMs.native, r.coldStartupDeltaMs.compiled),
+                r.coldStartupDeltaMs.speedup,
+              ),
+            }
+          : {}),
         telemetry: {
           volume: `${fmtInt(r.telemetry.totalOps)} ops`,
           errorRate: "0.00% (0 errors · parity verified)",
@@ -483,27 +483,27 @@ export function buildMatrix(): BenchmarkMatrix {
       ...(wd
         ? {
             workerd: {
-              bundle: gzCell,
+              ...(gzCell !== undefined ? { bundle: gzCell } : {}),
               speed: ratioCell(
                 opsParts(wd.nsPerOp.native, wd.nsPerOp.compiled),
                 wd.nsPerOp.speedup,
               ),
-              memory: isPlainTs
-                ? undefined
-                : pctCell(
-                    kbParts(wd.rssDeltaPerIsolateKb.native, wd.rssDeltaPerIsolateKb.compiled),
-                    wd.rssDeltaPerIsolateKb.native,
-                    wd.rssDeltaPerIsolateKb.compiled,
-                  ),
-              boot: isPlainTs
-                ? undefined
-                : ratioCell(
-                    msParts(
-                      wd.coldBootDeltaPerIsolateMs.native,
-                      wd.coldBootDeltaPerIsolateMs.compiled,
+              ...(!isPlainTs
+                ? {
+                    memory: pctCell(
+                      kbParts(wd.rssDeltaPerIsolateKb.native, wd.rssDeltaPerIsolateKb.compiled),
+                      wd.rssDeltaPerIsolateKb.native,
+                      wd.rssDeltaPerIsolateKb.compiled,
                     ),
-                    wd.coldBootDeltaPerIsolateMs.speedup,
-                  ),
+                    boot: ratioCell(
+                      msParts(
+                        wd.coldBootDeltaPerIsolateMs.native,
+                        wd.coldBootDeltaPerIsolateMs.compiled,
+                      ),
+                      wd.coldBootDeltaPerIsolateMs.speedup,
+                    ),
+                  }
+                : {}),
               telemetry: {
                 volume: `${fmtInt(wd.telemetry.totalOps)} ops`,
                 errorRate: "0.00% (0 errors · parity verified)",
@@ -533,24 +533,24 @@ export function buildMatrix(): BenchmarkMatrix {
       ...(jsc
         ? {
             jsc: {
-              bundle: gzCell,
+              ...(gzCell !== undefined ? { bundle: gzCell } : {}),
               speed: ratioCell(
                 opsParts(jsc.nsPerOp.native, jsc.nsPerOp.compiled),
                 jsc.nsPerOp.speedup,
               ),
-              memory: isPlainTs
-                ? undefined
-                : pctCell(
-                    kbParts(jsc.coldRssDeltaKb.native, jsc.coldRssDeltaKb.compiled),
-                    jsc.coldRssDeltaKb.native,
-                    jsc.coldRssDeltaKb.compiled,
-                  ),
-              boot: isPlainTs
-                ? undefined
-                : ratioCell(
-                    msParts(jsc.coldStartupDeltaMs.native, jsc.coldStartupDeltaMs.compiled),
-                    jsc.coldStartupDeltaMs.speedup,
-                  ),
+              ...(!isPlainTs
+                ? {
+                    memory: pctCell(
+                      kbParts(jsc.coldRssDeltaKb.native, jsc.coldRssDeltaKb.compiled),
+                      jsc.coldRssDeltaKb.native,
+                      jsc.coldRssDeltaKb.compiled,
+                    ),
+                    boot: ratioCell(
+                      msParts(jsc.coldStartupDeltaMs.native, jsc.coldStartupDeltaMs.compiled),
+                      jsc.coldStartupDeltaMs.speedup,
+                    ),
+                  }
+                : {}),
               telemetry: {
                 volume: `${fmtInt(jsc.telemetry.totalOps)} ops`,
                 errorRate: "0.00% (0 errors · parity verified)",
