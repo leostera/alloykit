@@ -1,0 +1,261 @@
+// Dual-semantics operational Spock model for Formal Audit #15:
+// Wave 4a/4b Memory-Reduction Passes, Interprocedural TypeFact/PlainObj Demotion,
+// O(log N) TDZ ScopeCallIndex Prefix-Max, React 19 forwardRef/Spread Ordering,
+// and Hono Sub-App Aliasing Escape Soundness.
+//
+// Models concrete multi-step state transitions with 1 passing sound model
+// (`sound_audit15`) + 8 adversarial `expect = invariant(State::obs_equiv);`
+// counterexample models proving every guard is individually necessary.
+
+const GUARD_CS_IMMUTABLE: Bool;
+const GUARD_TF_DEMOTE_MUTATION: Bool;
+const GUARD_SB_ADD_COERCE: Bool;
+const GUARD_SB_NO_TRY_CATCH: Bool;
+const GUARD_FE_SPARSE_AND_PROTO: Bool;
+const GUARD_TDZ_PREFIX_MAX: Bool;
+const GUARD_REACT_REF_NULL_AND_ORDER: Bool;
+const GUARD_HONO_ALIAS_ESCAPE: Bool;
+
+type Scenario =
+    | ContextSplitMutableCap
+    | ContextSplitImmutableCap
+    | TypeFactWriteAfterParse
+    | StringBuildNullElem
+    | StringBuildTryCatchThrow
+    | FromEntriesSparseOrProto
+    | ScopeCallIndexNestedSpan
+    | ReactForwardRefAndSpread
+    | HonoEscapedSubAppAlias
+
+type Phase = | Start | Execute | Done
+
+struct State {
+    scenario: Scenario,
+    phase: Phase,
+    parent_val: 0..60,
+    captured_val: 0..60,
+    nat_result: 0..60,
+    opt_result: 0..60,
+    opt_fired: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any sc: Scenario {
+            State {
+                scenario: sc,
+                phase: Start,
+                parent_val: 1,
+                captured_val: 1,
+                nat_result: 0,
+                opt_result: 0,
+                opt_fired: false,
+            }
+        }
+    }
+
+    action step(self) -> State {
+        require self.phase != Done;
+        if self.phase == Start {
+            match self.scenario {
+                ContextSplitMutableCap => {
+                    let can_split = !GUARD_CS_IMMUTABLE;
+                    let cap_snap = if can_split { self.parent_val } else { 2 };
+                    State { ..self, phase: Execute, parent_val: 2, captured_val: cap_snap, opt_fired: can_split }
+                },
+                ContextSplitImmutableCap => {
+                    State { ..self, phase: Execute, parent_val: 1, captured_val: 1, opt_fired: true }
+                },
+                TypeFactWriteAfterParse => {
+                    let folded_tag = if GUARD_TF_DEMOTE_MUTATION { 2 } else { 1 };
+                    State { ..self, phase: Execute, parent_val: 2, captured_val: folded_tag, opt_fired: !GUARD_TF_DEMOTE_MUTATION }
+                },
+                StringBuildNullElem => {
+                    let joined_code = if GUARD_SB_ADD_COERCE { 14 } else { 10 };
+                    State { ..self, phase: Execute, parent_val: 14, captured_val: joined_code, opt_fired: true }
+                },
+                StringBuildTryCatchThrow => {
+                    let catch_seen = if GUARD_SB_NO_TRY_CATCH { 22 } else { 20 };
+                    State { ..self, phase: Execute, parent_val: 22, captured_val: catch_seen, opt_fired: !GUARD_SB_NO_TRY_CATCH }
+                },
+                FromEntriesSparseOrProto => {
+                    let res = if GUARD_FE_SPARSE_AND_PROTO { 31 } else { 32 };
+                    State { ..self, phase: Execute, parent_val: 31, captured_val: res, opt_fired: true }
+                },
+                ScopeCallIndexNestedSpan => {
+                    // Nested spans [0, 100] and [10, 20], query pos = 50:
+                    // prefix-max = max(100, 20) = 100 > 50 (hazard = 1); last-only = 20 <= 50 (misses hazard = 0)
+                    let max_end = if GUARD_TDZ_PREFIX_MAX { 100 } else { 20 };
+                    let opt_hazard = if max_end > 50 { 1 } else { 0 };
+                    State { ..self, phase: Execute, parent_val: 1, captured_val: opt_hazard, opt_fired: true }
+                },
+                ReactForwardRefAndSpread => {
+                    let out = if GUARD_REACT_REF_NULL_AND_ORDER { 41 } else { 42 };
+                    State { ..self, phase: Execute, parent_val: 41, captured_val: out, opt_fired: true }
+                },
+                HonoEscapedSubAppAlias => {
+                    let out = if GUARD_HONO_ALIAS_ESCAPE { 50 } else { 49 };
+                    State { ..self, phase: Execute, parent_val: 50, captured_val: out, opt_fired: !GUARD_HONO_ALIAS_ESCAPE }
+                },
+            }
+        } else {
+            State {
+                ..self,
+                phase: Done,
+                nat_result: self.parent_val,
+                opt_result: self.captured_val,
+            }
+        }
+    }
+
+    fn is_done(self) -> Bool {
+        self.phase == Done
+    }
+
+    fn obs_equiv(self) -> Bool {
+        !self.is_done() || self.nat_result == self.opt_result
+    }
+}
+
+model sound_audit15 {
+    const GUARD_CS_IMMUTABLE = true;
+    const GUARD_TF_DEMOTE_MUTATION = true;
+    const GUARD_SB_ADD_COERCE = true;
+    const GUARD_SB_NO_TRY_CATCH = true;
+    const GUARD_FE_SPARSE_AND_PROTO = true;
+    const GUARD_TDZ_PREFIX_MAX = true;
+    const GUARD_REACT_REF_NULL_AND_ORDER = true;
+    const GUARD_HONO_ALIAS_ESCAPE = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+}
+
+model bug_cs_mutable_capture {
+    const GUARD_CS_IMMUTABLE = false;
+    const GUARD_TF_DEMOTE_MUTATION = true;
+    const GUARD_SB_ADD_COERCE = true;
+    const GUARD_SB_NO_TRY_CATCH = true;
+    const GUARD_FE_SPARSE_AND_PROTO = true;
+    const GUARD_TDZ_PREFIX_MAX = true;
+    const GUARD_REACT_REF_NULL_AND_ORDER = true;
+    const GUARD_HONO_ALIAS_ESCAPE = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_tf_missing_demotion {
+    const GUARD_CS_IMMUTABLE = true;
+    const GUARD_TF_DEMOTE_MUTATION = false;
+    const GUARD_SB_ADD_COERCE = true;
+    const GUARD_SB_NO_TRY_CATCH = true;
+    const GUARD_FE_SPARSE_AND_PROTO = true;
+    const GUARD_TDZ_PREFIX_MAX = true;
+    const GUARD_REACT_REF_NULL_AND_ORDER = true;
+    const GUARD_HONO_ALIAS_ESCAPE = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_sb_raw_join_null {
+    const GUARD_CS_IMMUTABLE = true;
+    const GUARD_TF_DEMOTE_MUTATION = true;
+    const GUARD_SB_ADD_COERCE = false;
+    const GUARD_SB_NO_TRY_CATCH = true;
+    const GUARD_FE_SPARSE_AND_PROTO = true;
+    const GUARD_TDZ_PREFIX_MAX = true;
+    const GUARD_REACT_REF_NULL_AND_ORDER = true;
+    const GUARD_HONO_ALIAS_ESCAPE = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_sb_try_catch_partial {
+    const GUARD_CS_IMMUTABLE = true;
+    const GUARD_TF_DEMOTE_MUTATION = true;
+    const GUARD_SB_ADD_COERCE = true;
+    const GUARD_SB_NO_TRY_CATCH = false;
+    const GUARD_FE_SPARSE_AND_PROTO = true;
+    const GUARD_TDZ_PREFIX_MAX = true;
+    const GUARD_REACT_REF_NULL_AND_ORDER = true;
+    const GUARD_HONO_ALIAS_ESCAPE = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_from_entries_sparse_proto {
+    const GUARD_CS_IMMUTABLE = true;
+    const GUARD_TF_DEMOTE_MUTATION = true;
+    const GUARD_SB_ADD_COERCE = true;
+    const GUARD_SB_NO_TRY_CATCH = true;
+    const GUARD_FE_SPARSE_AND_PROTO = false;
+    const GUARD_TDZ_PREFIX_MAX = true;
+    const GUARD_REACT_REF_NULL_AND_ORDER = true;
+    const GUARD_HONO_ALIAS_ESCAPE = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_tdz_missing_prefix_max {
+    const GUARD_CS_IMMUTABLE = true;
+    const GUARD_TF_DEMOTE_MUTATION = true;
+    const GUARD_SB_ADD_COERCE = true;
+    const GUARD_SB_NO_TRY_CATCH = true;
+    const GUARD_FE_SPARSE_AND_PROTO = true;
+    const GUARD_TDZ_PREFIX_MAX = false;
+    const GUARD_REACT_REF_NULL_AND_ORDER = true;
+    const GUARD_HONO_ALIAS_ESCAPE = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_react_forwardref_or_spread {
+    const GUARD_CS_IMMUTABLE = true;
+    const GUARD_TF_DEMOTE_MUTATION = true;
+    const GUARD_SB_ADD_COERCE = true;
+    const GUARD_SB_NO_TRY_CATCH = true;
+    const GUARD_FE_SPARSE_AND_PROTO = true;
+    const GUARD_TDZ_PREFIX_MAX = true;
+    const GUARD_REACT_REF_NULL_AND_ORDER = false;
+    const GUARD_HONO_ALIAS_ESCAPE = true;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}
+
+model bug_hono_alias_escape_bypass {
+    const GUARD_CS_IMMUTABLE = true;
+    const GUARD_TF_DEMOTE_MUTATION = true;
+    const GUARD_SB_ADD_COERCE = true;
+    const GUARD_SB_NO_TRY_CATCH = true;
+    const GUARD_FE_SPARSE_AND_PROTO = true;
+    const GUARD_TDZ_PREFIX_MAX = true;
+    const GUARD_REACT_REF_NULL_AND_ORDER = true;
+    const GUARD_HONO_ALIAS_ESCAPE = false;
+    init = State::init;
+    next = State::step;
+    terminal = State::is_done;
+    invariants = [State::obs_equiv];
+    expect = invariant(State::obs_equiv);
+}

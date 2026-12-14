@@ -10,3 +10,4 @@ import AlloyKit.DrizzleSql
 import AlloyKit.TrpcRouting
 import AlloyKit.XStateFsm
 import AlloyKit.PostBundleAlloyc
+import AlloyKit.Wave4MemoryAndAdapters
