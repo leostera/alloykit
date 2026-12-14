@@ -403,6 +403,41 @@ impl StaticZodEnv {
         let mut zod_core_helpers: FxHashMap<&str, &'static str> = FxHashMap::default();
         let mut cross_chunk_v4 = false;
 
+        // Recognize direct ESM imports (`import { z } from "zod"`, `import * as z from "zod/v4"`, etc.)
+        for stmt in &program.body {
+            if let Statement::ImportDeclaration(imp) = stmt {
+                let Some(src) = imp.source.value.as_str() else {
+                    continue;
+                };
+                if src == "zod" || src.starts_with("zod/") {
+                    if src.contains("/v4") {
+                        cross_chunk_v4 = true;
+                    }
+                    if let Some(specs) = &imp.specifiers {
+                        for spec in specs {
+                            match spec {
+                                oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                                    namespaces.insert(d.local.name.as_str().to_string());
+                                }
+                                oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(n) => {
+                                    namespaces.insert(n.local.name.as_str().to_string());
+                                }
+                                oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                                    let orig = s.imported.name().as_str();
+                                    let local = s.local.name.as_str();
+                                    if orig == "z" || orig == "default" {
+                                        namespaces.insert(local.to_string());
+                                    } else if let Some(canon) = canonical_zod_ctor(orig) {
+                                        direct_factories.insert(local.to_string(), canon);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(prov) = provenance {
             let imports = prov.cross_chunk_imports();
             for (local, origin) in &imports.symbols {

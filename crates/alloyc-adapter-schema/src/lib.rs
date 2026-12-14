@@ -20,25 +20,37 @@ use oxc_ast::ast::{
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
 use oxc_syntax::operator::BinaryOperator;
+#[cfg(feature = "quickjs")]
 use rquickjs::{Context, Runtime};
 use rustc_hash::{FxHashMap, FxHashSet};
+#[cfg(feature = "quickjs")]
 use std::cell::RefCell;
+#[cfg(feature = "quickjs")]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "quickjs")]
 use std::sync::{Arc, OnceLock};
+#[cfg(feature = "quickjs")]
 use std::time::Instant;
 use thiserror::Error;
 
 /// Typed errors emitted while sandboxing and decoding schema definitions inside QuickJS.
 #[derive(Debug, Error)]
 pub enum SchemaEvalError {
+    #[cfg(feature = "quickjs")]
     #[error("quickjs runtime init failed: {0}")]
     RuntimeInit(#[source] rquickjs::Error),
+    #[cfg(feature = "quickjs")]
     #[error("quickjs context init failed: {0}")]
     ContextInit(#[source] rquickjs::Error),
+    #[cfg(feature = "quickjs")]
     #[error("quickjs inspector bootstrap failed: {0}")]
     Bootstrap(#[source] rquickjs::Error),
+    #[cfg(feature = "quickjs")]
     #[error("quickjs eval failed: {0}")]
     Eval(#[source] rquickjs::Error),
+    #[cfg(not(feature = "quickjs"))]
+    #[error("quickjs sandbox unavailable in this build (pure-Rust static extractors active)")]
+    Unavailable,
     #[error("schema IR decode failed: {0}")]
     IrDecode(#[from] serde_json::Error),
 }
@@ -4986,18 +4998,26 @@ impl<'a> BundleSliceIndex<'a> {
     }
 }
 
+#[cfg(feature = "quickjs")]
 fn monotonic_nanos() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     let epoch = EPOCH.get_or_init(Instant::now);
     epoch.elapsed().as_nanos() as u64
 }
 
+#[cfg(not(feature = "quickjs"))]
+fn monotonic_nanos() -> u64 {
+    0
+}
+
+#[cfg(feature = "quickjs")]
 const QJS_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const QJS_EVAL_TIMEOUT_NS: u64 = 1_500_000_000;
 const QJS_PER_ITEM_TIMEOUT_NS: u64 = 250_000_000;
 
 /// Thread-local pooled QuickJS runtime + context with `SCHEMA_INSPECTOR_JS` pre-evaluated
 /// once per thread and automatic `globalThis` key isolation between invocations.
+#[cfg(feature = "quickjs")]
 struct PooledQuickJs {
     rt: Runtime,
     ctx: Context,
@@ -5005,6 +5025,7 @@ struct PooledQuickJs {
     evals: u32,
 }
 
+#[cfg(feature = "quickjs")]
 impl PooledQuickJs {
     fn new() -> Result<Self, SchemaEvalError> {
         let rt = Runtime::new().map_err(SchemaEvalError::RuntimeInit)?;
@@ -5057,6 +5078,7 @@ impl PooledQuickJs {
     }
 }
 
+#[cfg(feature = "quickjs")]
 thread_local! {
     static QJS_POOL: RefCell<Option<PooledQuickJs>> = const { RefCell::new(None) };
 }
@@ -5064,7 +5086,7 @@ thread_local! {
 /// Execute the sliced bundle JS inside a pooled sandboxed QuickJS runtime (64 MB RAM cap,
 /// bounded CPU timeout, pre-evaluated inspector, isolated `globalThis`) and extract canonical
 /// `SchemaIr` + vendor (or structured fallback reason) + static JSON Schemas.
-#[cfg(test)]
+#[cfg(all(test, feature = "quickjs"))]
 fn eval_schemas_in_quickjs(
     slice_js: &str,
     target_vars: &[String],
@@ -5078,6 +5100,17 @@ fn eval_schemas_in_quickjs(
     )
 }
 
+#[cfg(not(feature = "quickjs"))]
+fn eval_schemas_in_quickjs_with_timeout(
+    _slice_js: &str,
+    _target_vars: &[String],
+    _json_schema_evals: &[(String, String)],
+    _timeout_ns: u64,
+) -> Result<QuickJsInspection, SchemaEvalError> {
+    Err(SchemaEvalError::Unavailable)
+}
+
+#[cfg(feature = "quickjs")]
 fn eval_schemas_in_quickjs_with_timeout(
     slice_js: &str,
     target_vars: &[String],

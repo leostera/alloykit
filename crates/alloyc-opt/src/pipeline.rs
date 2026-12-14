@@ -54,7 +54,20 @@ use oxc_span::SourceType;
 use rustc_hash::FxHashSet;
 use serde::Serialize;
 use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+#[derive(Copy, Clone)]
+struct Instant;
+#[cfg(target_arch = "wasm32")]
+impl Instant {
+    fn now() -> Self {
+        Self
+    }
+    fn elapsed(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CompileOptions<'a> {

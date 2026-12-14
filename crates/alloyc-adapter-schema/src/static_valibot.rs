@@ -431,6 +431,34 @@ impl StaticValibotEnv {
         let mut namespaces = FxHashSet::default();
         let mut direct_fns: FxHashMap<String, &'static str> = FxHashMap::default();
 
+        // Recognize direct ESM imports (`import * as v from "valibot"`, `import { object, string } from "valibot"`)
+        for stmt in &program.body {
+            if let Statement::ImportDeclaration(imp) = stmt {
+                let Some(src) = imp.source.value.as_str() else {
+                    continue;
+                };
+                if src == "valibot" || src.starts_with("valibot/") {
+                    if let Some(specs) = &imp.specifiers {
+                        for spec in specs {
+                            match spec {
+                                oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(n) => {
+                                    namespaces.insert(n.local.name.as_str().to_string());
+                                }
+                                oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                                    let orig = s.imported.name().as_str();
+                                    let local = s.local.name.as_str();
+                                    if let Some(canon) = canonical_valibot_fn(orig) {
+                                        direct_fns.insert(local.to_string(), canon);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(prov) = provenance {
             let imports = prov.cross_chunk_imports();
             for (local, origin) in &imports.symbols {

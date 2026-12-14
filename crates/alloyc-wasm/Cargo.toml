@@ -1,0 +1,34 @@
+[package]
+name = "alloyc-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WebAssembly build of the AlloyKit post-bundle optimizing compiler (alloyc) for browser playgrounds and edge runtimes."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+alloyc-adapter = { path = "../alloyc-adapter" }
+alloyc-adapter-angular = { path = "../alloyc-adapter-angular" }
+alloyc-adapter-drizzle = { path = "../alloyc-adapter-drizzle" }
+alloyc-adapter-effect = { path = "../alloyc-adapter-effect" }
+alloyc-adapter-hono = { path = "../alloyc-adapter-hono" }
+alloyc-adapter-nextjs = { path = "../alloyc-adapter-nextjs" }
+alloyc-adapter-react = { path = "../alloyc-adapter-react" }
+alloyc-adapter-schema = { path = "../alloyc-adapter-schema", default-features = false }
+alloyc-adapter-solid = { path = "../alloyc-adapter-solid" }
+alloyc-adapter-svelte = { path = "../alloyc-adapter-svelte" }
+alloyc-adapter-trpc = { path = "../alloyc-adapter-trpc" }
+alloyc-adapter-vue = { path = "../alloyc-adapter-vue" }
+alloyc-adapter-xstate = { path = "../alloyc-adapter-xstate" }
+alloyc-air = { path = "../alloyc-air" }
+alloyc-opt = { path = "../alloyc-opt" }
+oxc_allocator = "0.162"
+oxc_codegen = "0.162"
+oxc_parser = "0.162"
+oxc_semantic = "0.162"
+oxc_span = "0.162"
+oxc_transformer = "0.162"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
