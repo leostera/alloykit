@@ -1222,6 +1222,7 @@ fn fingerprint_jsx_arrow(
         returns_react_element: false,
         uses_arguments: false,
         has_is_static_children: false,
+        freezes_element: false,
     };
     match &arrow.body {
         ArrowFunctionBody::FunctionBody(fb) => fp.visit_function_body(fb),
@@ -1237,7 +1238,7 @@ fn fingerprint_jsx_arrow(
     if !fp.returns_react_element {
         return None;
     }
-    if arrow.params.items.len() >= 5 || fp.has_is_static_children {
+    if arrow.params.items.len() >= 5 || fp.has_is_static_children || fp.freezes_element {
         return Some(ReactBindingKind::JsxDev);
     }
     if arrow.params.rest.is_some() {
@@ -1257,12 +1258,16 @@ fn fingerprint_jsx_function(
         returns_react_element: false,
         uses_arguments: false,
         has_is_static_children: false,
+        freezes_element: false,
     };
     fp.visit_function_body(body);
     if !fp.returns_react_element {
         return None;
     }
-    if func.params.items.len() >= 5 || fp.has_is_static_children {
+    // Audit #17 P0.9 (`re2`): React development runtimes freeze returned elements via
+    // `Object.freeze(element)` (observable via `Object.isFrozen(jsx(...))`). Keep as JsxDev
+    // so fast-path unfrozen literal lowering does not violate dev-mode immutability!
+    if func.params.items.len() >= 5 || fp.has_is_static_children || fp.freezes_element {
         return Some(ReactBindingKind::JsxDev);
     }
     if fp.uses_arguments || func.params.rest.is_some() {
@@ -1276,6 +1281,7 @@ struct JsxFnFingerprintVisitor<'a> {
     returns_react_element: bool,
     uses_arguments: bool,
     has_is_static_children: bool,
+    freezes_element: bool,
 }
 
 impl<'a> Visit<'a> for JsxFnFingerprintVisitor<'_> {
@@ -1287,6 +1293,16 @@ impl<'a> Visit<'a> for JsxFnFingerprintVisitor<'_> {
             self.returns_react_element = true;
         }
         walk::walk_return_statement(self, stmt);
+    }
+
+    fn visit_static_member_expression(&mut self, me: &oxc_ast::ast::StaticMemberExpression<'a>) {
+        if let Expression::Identifier(id) = unwrap_parens(&me.object)
+            && id.name.as_str() == "Object"
+            && me.property.name.as_str() == "freeze"
+        {
+            self.freezes_element = true;
+        }
+        walk::walk_static_member_expression(self, me);
     }
 
     fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
@@ -4524,7 +4540,14 @@ impl<'a> JsxOptVisitor<'a, '_> {
     fn handle_jsx_call(&mut self, call: &CallExpression<'a>, kind: ReactBindingKind) {
         let call_span = span_to_byte(call.span);
 
-        if kind == ReactBindingKind::JsxDev {
+        // Audit #17 P0.9 (`re2`): React development bundles (`react-jsx-runtime.development.js` /
+        // `react.development.js`) call `Object.freeze(element)` inside `ReactElement`, so
+        // `Object.isFrozen(jsx(...))` is `true`! Preserve native calls when dev runtime is detected.
+        let is_dev_runtime = kind == ReactBindingKind::JsxDev
+            || self.ctx.source.contains("react-jsx-runtime.development")
+            || self.ctx.source.contains("react.development.js")
+            || self.ctx.source.contains("Object.freeze(element");
+        if is_dev_runtime {
             self.diagnostics.push(Diagnostic::fallback(
                 "react",
                 "react.jsx_dev.skipped",

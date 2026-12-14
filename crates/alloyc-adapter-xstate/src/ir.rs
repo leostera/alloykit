@@ -740,6 +740,14 @@ pub fn lower_machine_to_flat_fsm(machine: &MachineIr) -> Result<FlatFsmIr, XStat
         let mut seen_events: FxHashSet<&str> = FxHashSet::default();
         for &anc in arena.nodes[leaf].ancestors_top_down.iter().rev() {
             for grp in &arena.nodes[anc].ir.on {
+                // Audit #17 Round 3: Partial wildcard event descriptors like `"order.*"` are NOT
+                // exact string switch keys in XState v5! Fall back cleanly to native XState.
+                if grp.event_type != "*" && grp.event_type.contains('*') {
+                    return Err(XStateUnsupportedError::new(format!(
+                        "Partial wildcard event descriptor \"{}\" requires native XState matching",
+                        grp.event_type
+                    )));
+                }
                 if grp.event_type != "*" && seen_events.insert(grp.event_type.as_str()) {
                     specific_event_order.push(grp.event_type.as_str());
                 }

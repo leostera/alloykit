@@ -1626,7 +1626,8 @@ fn parse_state_node<'a>(
                     states_by_key.insert(child_key, child_node);
                 }
             }
-            "context" | "types" | "description" | "meta" => {}
+            // Audit #17 Round 3: `meta` is observable via `snapshot.getMeta()`; do NOT silently drop it!
+            "context" | "types" | "description" => {}
             other => {
                 return Err(XStateUnsupportedError::new(format!(
                     "Unsupported state property \"{other}\""

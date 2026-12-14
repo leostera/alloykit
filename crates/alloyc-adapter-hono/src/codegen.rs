@@ -163,7 +163,7 @@ fn emit_inline_runtime(
     }
     if used.contains("queries") {
         parts.push(format!(
-            "function {}(u,k){{const q=u.indexOf(\"?\");if(q===-1)return k===undefined?{{}}:undefined;const p=new URLSearchParams(u.slice(q+1));if(k!==undefined){{const a=p.getAll(k);return a.length?a:undefined}}const o={{}};for(const[x,y]of p.entries())(o[x]||(o[x]=[])).push(y);return o}}",
+            "function {}(u,k){{const h=u.indexOf(\"#\"),q=u.indexOf(\"?\");if(q===-1||(h!==-1&&h<q))return k===undefined?{{}}:undefined;const p=new URLSearchParams(u.slice(q+1,h===-1?u.length:h));if(k!==undefined){{const a=p.getAll(k);return a.length?a:undefined}}const o={{}};for(const[x,y]of p.entries())(o[x]||(o[x]=[])).push(y);return o}}",
             rt.queries
         ));
     }
@@ -313,8 +313,8 @@ get method(){{return this.raw.method}}\
 get matchedRoutes(){{return this._mr}}\
 get routePath(){{return this._mr[this._lri]?.path??\"\"}}\
 param(k){{return k===undefined?this._p:this._p[k]}}\
-query(k){{const u=this.raw.url,q=u.indexOf(\"?\");if(q===-1)return k===undefined?{{}}:undefined;const sp=new URLSearchParams(u.slice(q+1));return k===undefined?Object.fromEntries(sp.entries()):(sp.has(k)?sp.get(k):undefined)}}\
-queries(k){{const u=this.raw.url,q=u.indexOf(\"?\");if(q===-1)return k===undefined?{{}}:undefined;const sp=new URLSearchParams(u.slice(q+1));if(k!==undefined){{const a=sp.getAll(k);return a.length?a:undefined}}const o={{}};for(const[x,y]of sp.entries())(o[x]||(o[x]=[])).push(y);return o}}\
+query(k){{const u=this.raw.url,h=u.indexOf(\"#\"),q=u.indexOf(\"?\");if(q===-1||(h!==-1&&h<q))return k===undefined?{{}}:undefined;const sp=new URLSearchParams(u.slice(q+1,h===-1?u.length:h));if(k!==undefined)return sp.has(k)?sp.get(k):undefined;const o={{}};for(const[x,y]of sp.entries())if(!Object.prototype.hasOwnProperty.call(o,x))o[x]=y;return o}}\
+queries(k){{const u=this.raw.url,h=u.indexOf(\"#\"),q=u.indexOf(\"?\");if(q===-1||(h!==-1&&h<q))return k===undefined?{{}}:undefined;const sp=new URLSearchParams(u.slice(q+1,h===-1?u.length:h));if(k!==undefined){{const a=sp.getAll(k);return a.length?a:undefined}}const o={{}};for(const[x,y]of sp.entries())(o[x]||(o[x]=[])).push(y);return o}}\
 header(k){{if(k===undefined){{const o={{}};this.raw.headers.forEach((v,n)=>{{o[n.toLowerCase()]=v}});return o}}return this.raw.headers.get(k)??undefined}}\
 json(){{return this._bcJ??(this._bcJ=this.raw.json())}}\
 text(){{return this._bcT??(this._bcT=this.raw.text())}}\
@@ -322,7 +322,7 @@ arrayBuffer(){{return this._bcA??(this._bcA=this.raw.arrayBuffer())}}\
 bytes(){{return this.arrayBuffer().then(b=>new Uint8Array(b))}}\
 blob(){{return this._bcB??(this._bcB=this.raw.blob())}}\
 formData(){{return this._bcF??(this._bcF=this.raw.formData())}}\
-async parseBody(){{const ct=this.raw.headers.get(\"content-type\")||\"\";if(ct.includes(\"multipart/form-data\")||ct.includes(\"application/x-www-form-urlencoded\")){{const fd=await this.formData();const o={{}};fd.forEach((v,k)=>{{o[k]=v}});return o}}return{{}}}}\
+async parseBody(opts){{const ct=this.raw.headers.get(\"content-type\")||\"\";if(ct.includes(\"multipart/form-data\")||ct.includes(\"application/x-www-form-urlencoded\")){{const fd=await this.formData();const all=!!(opts&&opts.all);const o={{}};fd.forEach((v,k)=>{{if(all||k.endsWith(\"[]\")){{if(Object.prototype.hasOwnProperty.call(o,k)){{if(Array.isArray(o[k]))o[k].push(v);else o[k]=[o[k],v]}}else o[k]=v}}else o[k]=v}});return o}}return{{}}}}\
 addValidatedData(t,d){{if(!this._v)this._v={{}};this._v[t]=d}}\
 valid(t){{return this._v?this._v[t]:undefined}}\
 }}\

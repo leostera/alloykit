@@ -16,6 +16,38 @@ fn is_optional_like(schema: &SchemaIr) -> bool {
     }
 }
 
+/// Audit #17 P0.9 (`z15`, `v5`): True when a required object field's validator would accept
+/// `undefined`, so we MUST explicitly enforce `key in v` (otherwise missing `{}` passes!).
+fn schema_can_accept_undefined(schema: &SchemaIr) -> bool {
+    match schema {
+        SchemaIr::Any | SchemaIr::Undefined => true,
+        SchemaIr::Optional { .. } | SchemaIr::ExactOptional { .. } | SchemaIr::Default { .. } => {
+            true
+        }
+        SchemaIr::Nullable { inner }
+        | SchemaIr::Readonly { inner }
+        | SchemaIr::NonOptional { inner }
+        | SchemaIr::CustomCheck { inner, .. }
+        | SchemaIr::CustomTransform { inner, .. }
+        | SchemaIr::NotOneOf { inner, .. }
+        | SchemaIr::YupCoerce { inner, .. } => schema_can_accept_undefined(inner),
+        SchemaIr::Pipe { input, .. } => schema_can_accept_undefined(input),
+        SchemaIr::Union { options, .. } => options.iter().any(schema_can_accept_undefined),
+        SchemaIr::Rec { body, .. } => schema_can_accept_undefined(body),
+        _ => false,
+    }
+}
+
+fn type_err_code(vendor: &str, valibot_type: &'static str) -> &'static str {
+    if vendor == "valibot" {
+        valibot_type
+    } else if vendor == "zod" {
+        "invalid_type"
+    } else {
+        "custom"
+    }
+}
+
 fn prop_access(obj: &str, key: &str) -> String {
     if is_valid_js_ident(key) {
         format!("{obj}.{key}")
@@ -66,7 +98,7 @@ struct EmitCtx<'a> {
 pub const VALIBOT_SHARED_HELPERS: &str = "\nfunction __ak_vpath(p){if(!p||!p.length)return undefined;return p.map(k=>({type:typeof k===\"number\"?\"array\":\"object\",origin:\"value\",key:k}))}\nfunction __ak_vfiss(v,a,m,p){if(!a||!a.length)return[{kind:\"validation\",type:\"custom\",input:v,expected:\"valid\",received:typeof v,message:m,path:__ak_vpath(p)}];for(let i=0;i<a.length;i++){a[i].input=v;a[i].received=typeof v;a[i].path=__ak_vpath(a[i].path)}return a}\n";
 
 /// Shared Zod error constructor hoisted once per bundle when >= 2 Zod schemas compile AOT.
-pub const ZOD_SHARED_HELPERS: &str = "\nfunction __ak_zerr(m,p){const iss=[{code:\"custom\",path:p||[],message:m}];const e=new Error(JSON.stringify(iss));e.name=\"ZodError\";e.issues=iss;return e}\n";
+pub const ZOD_SHARED_HELPERS: &str = "\nfunction __ak_zerr(a,m,p){const iss=(a&&a.length)?a:[{code:\"custom\",path:p||[],message:m}];const e=new Error(JSON.stringify(iss));e.name=\"ZodError\";e.issues=iss;return e}\n";
 
 /// Emit a zero-eval, monomorphic, V8/JSC-optimized Zod-compatible parser object expression
 /// supporting `.parse`, `.safeParse`, `.parseAsync`, `.safeParseAsync`, `.is`, and Standard Schema v1 (`~standard`).
@@ -234,7 +266,8 @@ fn emit_parser_core(
     let pre_fn = format!("{prefix}_pre");
     let email_re_var = format!("{prefix}_EMAIL_RE");
     let uuid_re_var = format!("{prefix}_UUID_RE");
-    let collect_all_issues = vendor == "valibot";
+    // Audit #17 P0.9 (`z6`, `z7`, `v3`): collect all issues for BOTH Valibot AND Zod!
+    let collect_all_issues = vendor == "valibot" || vendor == "zod";
 
     let ectx = EmitCtx {
         prefix,
@@ -262,9 +295,15 @@ fn emit_parser_core(
         out.push_str(&format!(
             "const {err_sym}=Symbol();let {err_msg}=\"\",{err_path}=null,{err_issues}=null;\n"
         ));
-        out.push_str(&format!(
-            "function {fail_fn}(m,p){{const cp=p?p.slice():[];if(!{err_issues}){{{err_msg}=m;{err_path}=cp.length?cp:null;{err_issues}=[]}}{err_issues}.push({{kind:\"validation\",type:\"custom\",input:undefined,expected:\"valid\",received:\"unknown\",message:m,path:cp}});return {err_sym}}}\n"
-        ));
+        if vendor == "valibot" {
+            out.push_str(&format!(
+                "function {fail_fn}(m,p,c){{const cp=p?p.slice():[];if(!{err_issues}){{{err_msg}=m;{err_path}=cp.length?cp:null;{err_issues}=[]}}{err_issues}.push({{kind:\"validation\",type:c||\"custom\",input:undefined,expected:\"valid\",received:\"unknown\",message:m,path:cp}});return {err_sym}}}\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "function {fail_fn}(m,p,c){{const cp=p?p.slice():[];if(!{err_issues}){{{err_msg}=m;{err_path}=cp.length?cp:null;{err_issues}=[]}}{err_issues}.push({{code:c||\"custom\",path:cp,message:m}});return {err_sym}}}\n"
+            ));
+        }
         out.push_str(&format!(
             "function {pre_fn}(i0,k){{if({err_issues}){{for(let j=i0;j<{err_issues}.length;j++){err_issues}[j].path.unshift(k);{err_path}={err_issues}[0].path}}}}\n"
         ));
@@ -277,13 +316,21 @@ fn emit_parser_core(
         ));
     }
     if st.uses_email {
-        out.push_str(&format!(
-            "const {email_re_var}=/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;\n"
-        ));
+        // Audit #17 P0.9 (`z9`, `v8`): exact vendor email regexes matching Zod 4.6.7 & Valibot 1.6.0.
+        if vendor == "valibot" {
+            out.push_str(&format!(
+                "const {email_re_var}=/^[\\w+-]+(?:\\.[\\w+-]+)*@[\\da-zA-Z]+(?:[.-][\\da-zA-Z]+)*\\.[a-zA-Z]{{2,}}$/u;\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "const {email_re_var}=/^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{{2,}}$/;\n"
+            ));
+        }
     }
     if st.uses_uuid {
+        // Exact RFC 9562/4122 + nil + max UUID pattern matching Zod v4 & Valibot v1.
         out.push_str(&format!(
-            "const {uuid_re_var}=/^[0-9a-fA-F]{{8}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{12}}$/;\n"
+            "const {uuid_re_var}=/^([0-9a-fA-F]{{8}}-[0-9a-fA-F]{{4}}-[1-8][0-9a-fA-F]{{3}}-[89abAB][0-9a-fA-F]{{3}}-[0-9a-fA-F]{{12}}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/;\n"
         ));
     }
     for rb in &st.regexes {
@@ -389,21 +436,21 @@ fn emit_parser_core(
         ));
     } else {
         let mk_err_call = if shared_helpers {
-            format!("__ak_zerr({err_msg},{err_path})")
+            format!("__ak_zerr({err_issues},{err_msg},{err_path})")
         } else {
             out.push_str(&format!(
-                "function _mkErr(){{const iss=[{{code:\"custom\",path:{err_path}||[],message:{err_msg}}}];const e=new Error(JSON.stringify(iss));e.name=\"ZodError\";e.issues=iss;return e}}\n"
+                "function _mkErr(){{const iss=({err_issues}&&{err_issues}.length)?{err_issues}:[{{code:\"custom\",path:{err_path}||[],message:{err_msg}}}];const e=new Error(JSON.stringify(iss));e.name=\"ZodError\";e.issues=iss;return e}}\n"
             ));
             "_mkErr()".to_string()
         };
         out.push_str(&format!(
-            "function _p(v){{const r={root_fn}(v);if(r==={err_sym})throw {mk_err_call};return r}}\n"
+            "function _p(v){{{err_issues}=null;const r={root_fn}(v);if(r==={err_sym})throw {mk_err_call};return r}}\n"
         ));
         out.push_str(&format!(
-            "function _sp(v){{const r={root_fn}(v);return r==={err_sym}?{{success:false,error:{mk_err_call}}}:{{success:true,data:r}}}}\n"
+            "function _sp(v){{{err_issues}=null;const r={root_fn}(v);return r==={err_sym}?{{success:false,error:{mk_err_call}}}:{{success:true,data:r}}}}\n"
         ));
         out.push_str(&format!(
-            "return{{\n  parse:_p,\n  safeParse:_sp,\n  parseAsync(v){{try{{return Promise.resolve(_p(v))}}catch(e){{return Promise.reject(e)}}}},\n  safeParseAsync(v){{return Promise.resolve(_sp(v))}},\n  is(v){{return {root_fn}(v)!=={err_sym}}},\n  \"~standard\":{{version:1,vendor:\"zod\",validate(v){{const r={root_fn}(v);return r==={err_sym}?{{issues:[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}:{{value:r}}}}}}\n}};\n}})()"
+            "return{{\n  parse:_p,\n  safeParse:_sp,\n  parseAsync(v){{try{{return Promise.resolve(_p(v))}}catch(e){{return Promise.reject(e)}}}},\n  safeParseAsync(v){{return Promise.resolve(_sp(v))}},\n  is(v){{{err_issues}=null;return {root_fn}(v)!=={err_sym}}},\n  \"~standard\":{{version:1,vendor:\"zod\",validate(v){{{err_issues}=null;const r={root_fn}(v);if(r==={err_sym}){{const a={err_issues};return{{issues:(a&&a.length)?a.map(x=>({{message:x.message,path:(x.path&&x.path.length)?x.path:undefined}})):[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}}}return{{value:r}}}}}}\n}};\n}})()"
         ));
     }
     out
@@ -540,9 +587,18 @@ fn emit_object_body(spec: ObjectEmitSpec<'_>, ectx: &EmitCtx<'_>, st: &mut EmitS
     let err_path = ectx.err_path;
     let effective_mode = if strict { ObjectMode::Strict } else { mode };
 
-    let mut b = format!(
-        "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");"
-    );
+    let obj_err_code = type_err_code(ectx.vendor, "object");
+    // Audit #17 P0.9 (`v4`): Valibot `v.object` / `v.strictObject` / `v.looseObject` accept
+    // Arrays (checking only `typeof v === "object" && v !== null`), whereas Zod/ArkType/Yup reject Arrays!
+    let mut b = if ectx.vendor == "valibot" {
+        format!(
+            "if(typeof v!==\"object\"||v===null)return {fail_fn}(\"Expected object\",null,\"{obj_err_code}\");"
+        )
+    } else {
+        format!(
+            "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\",null,\"{obj_err_code}\");"
+        )
+    };
 
     if preserve_descriptors {
         if effective_mode == ObjectMode::Strict && !skip_strict_check {
@@ -623,13 +679,15 @@ fn emit_object_body(spec: ObjectEmitSpec<'_>, ectx: &EmitCtx<'_>, st: &mut EmitS
             .iter()
             .map(|f| format!("k!=={}", js_str(&f.key)))
             .collect();
+        // Audit #17 P0.9 (`z17`): BOTH Zod `z.strictObject` and Valibot `v.strictObject` reject
+        // inherited enumerable keys (`for (const k in v)` without `hasOwnProperty` filtering)!
         if allowed.is_empty() {
             b.push_str(&format!(
-                "for(const k in v)if(Object.prototype.hasOwnProperty.call(v,k))return {fail_fn}(\"Unrecognized key\",[k]);"
+                "for(const k in v)return {fail_fn}(\"Unrecognized key\",[k],\"unrecognized_keys\");"
             ));
         } else {
             b.push_str(&format!(
-                "for(const k in v)if(Object.prototype.hasOwnProperty.call(v,k)&&{})return {fail_fn}(\"Unrecognized key\",[k]);",
+                "for(const k in v)if({})return {fail_fn}(\"Unrecognized key\",[k],\"unrecognized_keys\");",
                 allowed.join("&&")
             ));
         }
@@ -654,9 +712,21 @@ fn emit_object_body(spec: ObjectEmitSpec<'_>, ectx: &EmitCtx<'_>, st: &mut EmitS
             let fv = format!("_f{fi}");
             let read = prop_access("v", &f.key);
             let key_js = js_str(&f.key);
+            let needs_key_in_check = !matches!(f.schema, SchemaIr::Default { .. })
+                && schema_can_accept_undefined(&f.schema);
             if collect_all {
+                if needs_key_in_check {
+                    b.push_str(&format!(
+                        "let {fv};if(!({key_js} in v)){{_ok=0;{fail_fn}(\"Required\",[{key_js}],\"{obj_err_code}\")}}else{{const _i{fi}={err_issues}?{err_issues}.length:0;{fv}={f_fn}({read});if({fv}==={err_sym}){{_ok=0;{pre_fn}(_i{fi},{key_js})}}}}"
+                    ));
+                } else {
+                    b.push_str(&format!(
+                        "const _i{fi}={err_issues}?{err_issues}.length:0;const {fv}={f_fn}({read});if({fv}==={err_sym}){{_ok=0;{pre_fn}(_i{fi},{key_js})}}"
+                    ));
+                }
+            } else if needs_key_in_check {
                 b.push_str(&format!(
-                    "const _i{fi}={err_issues}?{err_issues}.length:0;const {fv}={f_fn}({read});if({fv}==={err_sym}){{_ok=0;{pre_fn}(_i{fi},{key_js})}}"
+                    "if(!({key_js} in v))return {fail_fn}(\"Required\",[{key_js}],\"{obj_err_code}\");const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}"
                 ));
             } else {
                 b.push_str(&format!(
@@ -686,19 +756,34 @@ fn emit_object_body(spec: ObjectEmitSpec<'_>, ectx: &EmitCtx<'_>, st: &mut EmitS
             } else {
                 format!("{}={fv}", prop_access("_o", &f.key))
             };
+            let needs_key_in_check = !is_optional_like(&f.schema)
+                && !matches!(f.schema, SchemaIr::Default { .. })
+                && schema_can_accept_undefined(&f.schema);
             if is_optional_like(&f.schema) {
+                // Audit #17 P0.9 (`z8`): BOTH Zod and Valibot check `key in v` (preserving
+                // inherited properties like `Object.create({ x: "a" })`!), NOT `hasOwnProperty`!
                 if collect_all {
                     b.push_str(&format!(
-                        "if(Object.prototype.hasOwnProperty.call(v,{key_js})){{const _i{fi}={err_issues}?{err_issues}.length:0;const {fv}={f_fn}({read});if({fv}==={err_sym}){{_ok=0;{pre_fn}(_i{fi},{key_js})}}else{{{set_expr}}}}}"
+                        "if({key_js} in v){{const _i{fi}={err_issues}?{err_issues}.length:0;const {fv}={f_fn}({read});if({fv}==={err_sym}){{_ok=0;{pre_fn}(_i{fi},{key_js})}}else{{{set_expr}}}}}"
                     ));
                 } else {
                     b.push_str(&format!(
-                        "if(Object.prototype.hasOwnProperty.call(v,{key_js})){{const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}{set_expr};}}"
+                        "if({key_js} in v){{const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}{set_expr};}}"
                     ));
                 }
             } else if collect_all {
+                if needs_key_in_check {
+                    b.push_str(&format!(
+                        "if(!({key_js} in v)){{_ok=0;{fail_fn}(\"Required\",[{key_js}],\"{obj_err_code}\")}}else{{const _i{fi}={err_issues}?{err_issues}.length:0;const {fv}={f_fn}({read});if({fv}==={err_sym}){{_ok=0;{pre_fn}(_i{fi},{key_js})}}else{{{set_expr}}}}}"
+                    ));
+                } else {
+                    b.push_str(&format!(
+                        "const _i{fi}={err_issues}?{err_issues}.length:0;const {fv}={f_fn}({read});if({fv}==={err_sym}){{_ok=0;{pre_fn}(_i{fi},{key_js})}}else{{{set_expr}}}"
+                    ));
+                }
+            } else if needs_key_in_check {
                 b.push_str(&format!(
-                    "const _i{fi}={err_issues}?{err_issues}.length:0;const {fv}={f_fn}({read});if({fv}==={err_sym}){{_ok=0;{pre_fn}(_i{fi},{key_js})}}else{{{set_expr}}}"
+                    "if(!({key_js} in v))return {fail_fn}(\"Required\",[{key_js}],\"{obj_err_code}\");const {fv}={f_fn}({read});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}{set_expr};"
                 ));
             } else {
                 b.push_str(&format!(
@@ -778,10 +863,11 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
             regex,
         } => {
             let exp_msg = js_str(msg.as_deref().unwrap_or("Expected string"));
+            let str_code = type_err_code(ectx.vendor, "string");
             let mut b = if *coerce {
-                format!("if(typeof v!==\"string\"){{try{{v=String(v)}}catch(_){{return {fail_fn}({exp_msg})}}}}")
+                format!("if(typeof v!==\"string\"){{try{{v=String(v)}}catch(_){{return {fail_fn}({exp_msg},null,\"{str_code}\")}}}}")
             } else {
-                format!("if(typeof v!==\"string\")return {fail_fn}({exp_msg});")
+                format!("if(typeof v!==\"string\")return {fail_fn}({exp_msg},null,\"{str_code}\");")
             };
             if !steps.is_empty() {
                 emit_string_steps(steps, ectx, st, &mut b);
@@ -836,17 +922,18 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
             msg,
         } => {
             let exp_msg = js_str(msg.as_deref().unwrap_or("Expected number"));
+            let num_code = type_err_code(ectx.vendor, "number");
             let mut b = String::new();
             if *coerce {
-                b.push_str(&format!("if(typeof v!==\"number\"){{try{{v=Number(v)}}catch(_){{return {fail_fn}({exp_msg})}}}}"));
+                b.push_str(&format!("if(typeof v!==\"number\"){{try{{v=Number(v)}}catch(_){{return {fail_fn}({exp_msg},null,\"{num_code}\")}}}}"));
             }
             if *finite {
                 b.push_str(&format!(
-                    "if(typeof v!==\"number\"||!Number.isFinite(v))return {fail_fn}({exp_msg});"
+                    "if(typeof v!==\"number\"||!Number.isFinite(v))return {fail_fn}({exp_msg},null,\"{num_code}\");"
                 ));
             } else {
                 b.push_str(&format!(
-                    "if(typeof v!==\"number\"||Number.isNaN(v))return {fail_fn}({exp_msg});"
+                    "if(typeof v!==\"number\"||Number.isNaN(v))return {fail_fn}({exp_msg},null,\"{num_code}\");"
                 ));
             }
             if *int {
@@ -904,10 +991,11 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
         }
         SchemaIr::Boolean { coerce, msg } => {
             let exp_msg = js_str(msg.as_deref().unwrap_or("Expected boolean"));
+            let bool_code = type_err_code(ectx.vendor, "boolean");
             if *coerce {
                 "return Boolean(v);".to_string()
             } else {
-                format!("if(typeof v!==\"boolean\")return {fail_fn}({exp_msg});return v;")
+                format!("if(typeof v!==\"boolean\")return {fail_fn}({exp_msg},null,\"{bool_code}\");return v;")
             }
         }
         SchemaIr::Date {
@@ -1137,6 +1225,13 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
             exhaustive,
         } => {
             let val_fn = emit_node_fn(value, ectx, st);
+            let rec_code = type_err_code(ectx.vendor, "record");
+            // Audit #17 P0.9 (`z22`): reject `new Date()`, `new Map()`, `new Set()`, `[]` etc.
+            // via `Object.prototype.toString.call(v) !== "[object Object]"`, while accepting
+            // plain `{}` / `Object.create(null)` / `Object.create({ a: 1 })`.
+            let rec_guard = format!(
+                "if(typeof v!==\"object\"||v===null||Object.prototype.toString.call(v)!==\"[object Object]\")return {fail_fn}(\"Expected object\",null,\"{rec_code}\");"
+            );
             if *exhaustive
                 && let Some(SchemaIr::Enum { values, .. }) = key.as_deref()
             {
@@ -1149,12 +1244,10 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                         unique_keys.push(ev.as_str());
                     }
                 }
-                let mut b = format!(
-                    "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");"
-                );
+                let mut b = rec_guard;
                 if unique_keys.is_empty() {
                     b.push_str(&format!(
-                        "for(const k of Object.keys(v))return {fail_fn}(\"Unrecognized key\",[k]);return{{}};"
+                        "for(const k of Object.keys(v))return {fail_fn}(\"Unrecognized key\",[k],\"unrecognized_keys\");return{{}};"
                     ));
                 } else {
                     let allowed: Vec<String> = unique_keys
@@ -1162,7 +1255,7 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                         .map(|k| format!("k!=={}", js_str(k)))
                         .collect();
                     b.push_str(&format!(
-                        "for(const k of Object.keys(v))if({})return {fail_fn}(\"Unrecognized key\",[k]);const o={{}};",
+                        "for(const k of Object.keys(v))if({})return {fail_fn}(\"Unrecognized key\",[k],\"unrecognized_keys\");const o={{}};",
                         allowed.join("&&")
                     ));
                     for (ki, ev) in unique_keys.iter().enumerate() {
@@ -1188,22 +1281,22 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                     let err_issues = ectx.err_issues;
                     let pre_fn = ectx.pre_fn;
                     format!(
-                        "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");let _ok=1;const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const _ik={err_issues}?{err_issues}.length:0;const kr={key_fn}(k);if(kr==={err_sym}){{_ok=0;{pre_fn}(_ik,k);continue}}if(kr===\"__proto__\")continue;const _iv={err_issues}?{err_issues}.length:0;const r={val_fn}(v[k]);if(r==={err_sym}){{_ok=0;{pre_fn}(_iv,k)}}else o[kr]=r}}if(!_ok)return {err_sym};return o;"
+                        "{rec_guard}let _ok=1;const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const _ik={err_issues}?{err_issues}.length:0;const kr={key_fn}(k);if(kr==={err_sym}){{_ok=0;{pre_fn}(_ik,k);continue}}if(kr===\"__proto__\")continue;const _iv={err_issues}?{err_issues}.length:0;const r={val_fn}(v[k]);if(r==={err_sym}){{_ok=0;{pre_fn}(_iv,k)}}else o[kr]=r}}if(!_ok)return {err_sym};return o;"
                     )
                 } else {
                     format!(
-                        "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const kr={key_fn}(k);if(kr==={err_sym}){{{err_path}=[k];return {err_sym}}}if(kr===\"__proto__\")continue;const r={val_fn}(v[k]);if(r==={err_sym}){{{err_path}={err_path}?[k,...{err_path}]:[k];return {err_sym}}}o[kr]=r}}return o;"
+                        "{rec_guard}const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const kr={key_fn}(k);if(kr==={err_sym}){{{err_path}=[k];return {err_sym}}}if(kr===\"__proto__\")continue;const r={val_fn}(v[k]);if(r==={err_sym}){{{err_path}={err_path}?[k,...{err_path}]:[k];return {err_sym}}}o[kr]=r}}return o;"
                     )
                 }
             } else if ectx.collect_all_issues {
                 let err_issues = ectx.err_issues;
                 let pre_fn = ectx.pre_fn;
                 format!(
-                    "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");let _ok=1;const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const _iv={err_issues}?{err_issues}.length:0;const r={val_fn}(v[k]);if(r==={err_sym}){{_ok=0;{pre_fn}(_iv,k)}}else o[k]=r}}if(!_ok)return {err_sym};return o;"
+                    "{rec_guard}let _ok=1;const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const _iv={err_issues}?{err_issues}.length:0;const r={val_fn}(v[k]);if(r==={err_sym}){{_ok=0;{pre_fn}(_iv,k)}}else o[k]=r}}if(!_ok)return {err_sym};return o;"
                 )
             } else {
                 format!(
-                    "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const r={val_fn}(v[k]);if(r==={err_sym}){{{err_path}={err_path}?[k,...{err_path}]:[k];return {err_sym}}}o[k]=r}}return o;"
+                    "{rec_guard}const o={{}};for(const k of Object.keys(v)){{if(k===\"__proto__\")continue;const r={val_fn}(v[k]);if(r==={err_sym}){{{err_path}={err_path}?[k,...{err_path}]:[k];return {err_sym}}}o[k]=r}}return o;"
                 )
             }
         }

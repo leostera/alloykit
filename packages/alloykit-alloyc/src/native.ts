@@ -68,6 +68,8 @@ export interface CompileBundleOptions {
   readonly sourceMap?: string | SourceMapV3 | null;
   /** Target triple or short alias (default: "cloudflare-workerd-v8"). */
   readonly target?: AlloyKitTargetInput;
+  /** Optimization preset ("balanced" | "speed" | "size", default: "balanced"). */
+  readonly optimize?: "balanced" | "speed" | "size";
   /** Enable framework AOT adapters (default: true). */
   readonly frameworks?: boolean;
   /** Enable whole-program JS/TS optimization passes (default: true). */
@@ -129,6 +131,7 @@ interface LoadedNapiAddon {
       filePath?: string;
       sourceMapJson?: string;
       target?: string;
+      optimize?: string;
       enableAdapters?: boolean;
       enableConstFold?: boolean;
       minify?: boolean;
@@ -311,6 +314,9 @@ function buildNativeArgs(
   }
   if (options.target !== undefined) {
     args.push("--target", resolveTargetTriple(options.target));
+  }
+  if (options.optimize !== undefined) {
+    args.push("--optimize", options.optimize);
   }
   if (options.frameworks === false) {
     args.push("--no-adapters");
@@ -534,6 +540,7 @@ export function compileBundleNapi(
     ...(options.filePath !== undefined ? { filePath: options.filePath } : {}),
     ...(mapJson !== undefined ? { sourceMapJson: mapJson } : {}),
     ...(options.target !== undefined ? { target: resolveTargetTriple(options.target) } : {}),
+    ...(options.optimize !== undefined ? { optimize: options.optimize } : {}),
     ...(options.frameworks !== undefined ? { enableAdapters: options.frameworks } : {}),
     ...(options.tsOptimize !== undefined ? { enableConstFold: options.tsOptimize } : {}),
     ...(options.minify !== undefined ? { minify: options.minify } : {}),

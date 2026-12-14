@@ -684,4 +684,87 @@ fn compiles_hono_app_exported_as_default_specifier_and_bails_named_export() {
     assert!(!named_res.erased_packages.contains("hono"));
 }
 
+#[test]
+fn embedded_wildcard_routes_fall_back_soundly() {
+    // Audit #17 P0.9: `/changelog*`, `/api/*.json`, and mounted sub-apps with embedded
+    // wildcards MUST fall back to native Hono instead of compiling as literal static strings!
+    for path in ["/changelog*", "/api/*.json", "/foo*bar"] {
+        let src = format!(
+            r#"
+            const app = new Hono();
+            app.all({path:?}, (c) => c.text("ok"));
+            export default app;
+            "#
+        );
+        let (out, res) = run_adapter(&src);
+        assert_eq!(
+            res.compiled_sites, 0,
+            "embedded wildcard {path} must fall back, got:\n{out}"
+        );
+        assert!(
+            !res.erased_packages.contains("hono"),
+            "embedded wildcard {path} must preserve hono runtime"
+        );
+        assert!(
+            res.diagnostics
+                .iter()
+                .any(|d| d.message.contains("embedded wildcard")),
+            "expected embedded wildcard fallback diagnostic for {path}, got: {:?}",
+            res.diagnostics
+        );
+    }
+
+    // Standalone wildcard segment `/changelog/*` still compiles cleanly!
+    let (ok_out, ok_res) = run_adapter(
+        r#"
+        const app = new Hono();
+        app.all("/changelog/*", (c) => c.text("ok"));
+        export default app;
+        "#,
+    );
+    assert_eq!(
+        ok_res.compiled_sites, 1,
+        "standalone `/changelog/*` should still compile:\n{ok_out}"
+    );
+
+    // Regex param quantifier `/:id{[0-9]*}` still compiles cleanly!
+    let (re_out, re_res) = run_adapter(
+        r#"
+        const app = new Hono();
+        app.get("/:id{[0-9]*}", (c) => c.text(c.req.param("id")));
+        export default app;
+        "#,
+    );
+    assert_eq!(
+        re_res.compiled_sites, 1,
+        "regex quantifier `/:id{{[0-9]*}}` should still compile:\n{re_out}"
+    );
+}
+
+#[test]
+fn query_first_write_wins_fragment_strip_and_parse_body_all() {
+    let (out, res) = run_adapter(
+        r#"
+        const app = new Hono();
+        app.get("/q", (c) => c.json(c.req.query()));
+        app.post("/f", async (c) => c.json(await c.req.parseBody({ all: true })));
+        export default app;
+        "#,
+    );
+    assert_eq!(res.compiled_sites, 1, "{out}");
+    assert!(
+        !out.contains("Object.fromEntries(p.entries())")
+            && !out.contains("Object.fromEntries(sp.entries())"),
+        "query() must use first-write-wins instead of Object.fromEntries:\n{out}"
+    );
+    assert!(
+        out.contains("h!==-1&&h<q"),
+        "query() must strip fragments appearing before '?':\n{out}"
+    );
+    assert!(
+        out.contains("opts&&opts.all"),
+        "parseBody() must support {{ all: true }}:\n{out}"
+    );
+}
+
 

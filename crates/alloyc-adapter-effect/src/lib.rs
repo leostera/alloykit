@@ -726,12 +726,16 @@ fn try_analyze_helper_init<'a>(
     }
 
     // 5c. Lazy Effect thunk (`const inc = Effect.sync(...)`)
+    // Audit #17 P0.9 (`e8`): `const a = Effect.succeed(++n)` evaluates `++n` EAGERLY ONCE at
+    // declaration time in native Effect! Never lower a top-level value into a lazy re-evaluated
+    // thunk if its IR contains non-literal eager `Succeed`/`Fail`/`Die` expressions.
     let extra = AnalyzeExtra {
         disallow_self_name: Some(name.to_string()),
         ..AnalyzeExtra::default()
     };
     if let Ok(body_ir) =
         analyze_effect_expr(init_u, env, cg, shadowed, &FxHashMap::default(), &extra)
+        && !ir_has_non_literal_eager_value(&body_ir)
     {
         return Some(CompiledHelper {
             name: name.to_string(),
@@ -743,6 +747,58 @@ fn try_analyze_helper_init<'a>(
     }
 
     None
+}
+
+fn is_pure_literal_js(s: &str) -> bool {
+    let t = s.trim();
+    if matches!(t, "undefined" | "null" | "true" | "false" | "void 0") {
+        return true;
+    }
+    if t.parse::<f64>().is_ok() {
+        return true;
+    }
+    t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+        && !t[1..t.len() - 1].contains('\n')
+}
+
+fn ir_has_non_literal_eager_value(ir: &EffectIr) -> bool {
+    use crate::ir::EffectKind;
+    match &ir.kind {
+        EffectKind::Succeed { expr }
+        | EffectKind::Fail { expr }
+        | EffectKind::Die { expr } => !is_pure_literal_js(expr),
+        EffectKind::Map { inner, .. }
+        | EffectKind::FlatMap { inner, .. }
+        | EffectKind::Tap { inner, .. }
+        | EffectKind::MapError { inner, .. }
+        | EffectKind::MapBoth { inner, .. }
+        | EffectKind::Match { inner, .. }
+        | EffectKind::MatchEffect { inner, .. }
+        | EffectKind::As { inner, .. }
+        | EffectKind::Ignore { inner }
+        | EffectKind::Flip { inner }
+        | EffectKind::OrDie { inner, .. }
+        | EffectKind::CatchAll { inner, .. }
+        | EffectKind::CatchTag { inner, .. }
+        | EffectKind::CatchTags { inner, .. }
+        | EffectKind::CatchDefect { inner, .. }
+        | EffectKind::CatchIf { inner, .. }
+        | EffectKind::TapError { inner, .. }
+        | EffectKind::Ensuring { inner, .. }
+        | EffectKind::ExitWrap { inner }
+        | EffectKind::Scoped { body: inner }
+        | EffectKind::ProvideService { inner, .. }
+        | EffectKind::ProvideLayer { inner, .. } => ir_has_non_literal_eager_value(inner),
+        EffectKind::Zip { left, right, .. } => {
+            ir_has_non_literal_eager_value(left) || ir_has_non_literal_eager_value(right)
+        }
+        EffectKind::All { items, .. } => items.iter().any(ir_has_non_literal_eager_value),
+        EffectKind::AllRecord { entries, .. } => {
+            entries.iter().any(|e| ir_has_non_literal_eager_value(&e.effect))
+        }
+        _ => false,
+    }
 }
 
 fn extract_effect_fn_gen<'a>(
@@ -1781,9 +1837,17 @@ fn lower_effect_runner<'c, 'a>(
         _ => unreachable!(),
     };
     let thunk_js = emit_effect_thunk(&eff_ir, cg, false);
-    let direct_safe = matches!(kind, BoundaryKind::RunSync | BoundaryKind::RunPromise)
-        && !eff_ir.caps.can_fail
-        && !user_may_construct_die;
+    // Audit #17 P0.9 (`e7`, `e5`): `Effect.runPromise(eff)` MUST ALWAYS return a `Promise`!
+    // Only invoke `thunk_js()` directly for `RunPromise` when `eff_ir.caps.is_async` is true
+    // (so `thunk_js` is an `async () => ...` returning a Promise); sync effects inside `runPromise`
+    // must go through the `RunPromise` runner helper!
+    let direct_safe = match kind {
+        BoundaryKind::RunSync => !eff_ir.caps.can_fail && !user_may_construct_die,
+        BoundaryKind::RunPromise => {
+            eff_ir.caps.is_async && !eff_ir.caps.can_fail && !user_may_construct_die
+        }
+        _ => false,
+    };
     let replacement = if direct_safe {
         format!("{thunk_js}()")
     } else {

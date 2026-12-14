@@ -110,8 +110,9 @@ fn emit_child_static_fn(refs: &ReactRuntimeRefs) -> String {
 }
 
 fn emit_child_hydrate_fn(refs: &ReactRuntimeRefs) -> String {
+    // Audit #17: empty string `""` does NOT emit `<!-- -->` or advance `st.t` in React SSR!
     format!(
-        "function {ch}(v,st){{if(v==null||typeof v===\"boolean\")return\"\";if(typeof st===\"number\"){{if(typeof v===\"string\")return st?\"<!-- -->\"+{esc}(v):{esc}(v);if(typeof v===\"number\"||typeof v===\"bigint\")return st?\"<!-- -->\"+v:\"\"+v;if(Array.isArray(v))st={{t:st}};else return st?\"<!-- -->\"+{esc}(v):{esc}(v)}}if(typeof v===\"string\"){{const p=st.t?\"<!-- -->\":\"\";st.t=1;return p+{esc}(v)}}if(typeof v===\"number\"||typeof v===\"bigint\"){{const p=st.t?\"<!-- -->\":\"\";st.t=1;return p+v}}if(Array.isArray(v)){{let o=\"\";for(let i=0;i<v.length;i++)o+={ch}(v[i],st);return o}}const p=st.t?\"<!-- -->\":\"\";st.t=1;return p+{esc}(v)}}",
+        "function {ch}(v,st){{if(v==null||typeof v===\"boolean\"||v===\"\")return\"\";if(typeof st===\"number\"){{if(typeof v===\"string\")return st?\"<!-- -->\"+{esc}(v):{esc}(v);if(typeof v===\"number\"||typeof v===\"bigint\")return st?\"<!-- -->\"+v:\"\"+v;if(Array.isArray(v))st={{t:st}};else return st?\"<!-- -->\"+{esc}(v):{esc}(v)}}if(typeof v===\"string\"){{const p=st.t?\"<!-- -->\":\"\";st.t=1;return p+{esc}(v)}}if(typeof v===\"number\"||typeof v===\"bigint\"){{const p=st.t?\"<!-- -->\":\"\";st.t=1;return p+v}}if(Array.isArray(v)){{let o=\"\";for(let i=0;i<v.length;i++)o+={ch}(v[i],st);return o}}const p=st.t?\"<!-- -->\":\"\";st.t=1;return p+{esc}(v)}}",
         ch = refs.child_hydrate,
         esc = refs.esc,
     )

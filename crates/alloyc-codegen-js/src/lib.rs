@@ -521,25 +521,25 @@ pub fn emit_fast_query_get_for_profile(
     let u = js_arg_expr(url_expr);
     let k = js_arg_expr(key_expr);
     format!(
-        "((__u,__k)=>{{const __q=__u.indexOf(\"?\");if(__q===-1)return undefined;const __h=__u.indexOf(\"#\",__q+1),__e=__h===-1?__u.length:__h;if(typeof __k!==\"string\")__k=String(__k);const __kl=__k.length;let __i=__q+1;while(__i<=__e){{let __a=__u.indexOf(\"&\",__i);if(__a===-1||__a>__e)__a=__e;if(__a>__i){{const __eq=__u.indexOf(\"=\",__i),__ke=__eq===-1||__eq>__a?__a:__eq;const __pi=__u.indexOf(\"%\",__i),__pl=__u.indexOf(\"+\",__i);if((__pi!==-1&&__pi<__ke)||(__pl!==-1&&__pl<__ke)){{const __p=new URLSearchParams(__u.slice(__q+1,__e));return __p.has(__k)?__p.get(__k):undefined}}if(__ke-__i===__kl&&__u.startsWith(__k,__i)){{const __rv=__ke===__a?\"\":__u.slice(__ke+1,__a);if(__rv.indexOf(\"%\")===-1&&__rv.indexOf(\"+\")===-1)return __rv;try{{return decodeURIComponent(__rv.indexOf(\"+\")===-1?__rv:__rv.replace(/\\+/g,\" \"))}}catch(_){{const __p=new URLSearchParams(__u.slice(__q+1,__e));return __p.has(__k)?__p.get(__k):undefined}}}}}}__i=__a+1}}return undefined}})({u},{k})"
+        "((__u,__k)=>{{const __h=__u.indexOf(\"#\"),__q=__u.indexOf(\"?\");if(__q===-1||(__h!==-1&&__h<__q))return undefined;const __e=__h===-1?__u.length:__h;if(typeof __k!==\"string\")__k=String(__k);const __kl=__k.length;let __i=__q+1;while(__i<=__e){{let __a=__u.indexOf(\"&\",__i);if(__a===-1||__a>__e)__a=__e;if(__a>__i){{const __eq=__u.indexOf(\"=\",__i),__ke=__eq===-1||__eq>__a?__a:__eq;const __pi=__u.indexOf(\"%\",__i),__pl=__u.indexOf(\"+\",__i);if((__pi!==-1&&__pi<__ke)||(__pl!==-1&&__pl<__ke)){{const __p=new URLSearchParams(__u.slice(__q+1,__e));return __p.has(__k)?__p.get(__k):undefined}}if(__ke-__i===__kl&&__u.startsWith(__k,__i)){{const __rv=__ke===__a?\"\":__u.slice(__ke+1,__a);if(__rv.indexOf(\"%\")===-1&&__rv.indexOf(\"+\")===-1)return __rv;try{{return decodeURIComponent(__rv.indexOf(\"+\")===-1?__rv:__rv.replace(/\\+/g,\" \"))}}catch(_){{const __p=new URLSearchParams(__u.slice(__q+1,__e));return __p.has(__k)?__p.get(__k):undefined}}}}}}__i=__a+1}}return undefined}})({u},{k})"
     )
 }
 
 /// Default `TargetProfile`-driven reusable URL query extractor function declaration
 /// `function {fn_name}(u, k) { ... }`.
 ///
-/// - When `k === undefined`: returns `Object.fromEntries(new URLSearchParams(qs).entries())`
-///   (or `{}` when no `?` is present).
+/// - When `k === undefined`: returns a first-write-wins plain object matching Hono v5
+///   (`?a=1&a=2` -> `{"a":"1"}`, stripping `#...` fragments even before `?`).
 /// - When `k !== undefined`: scans `u` directly in JS without constructing `URLSearchParams`
 ///   unless an encoded key (`%`/`+`) or malformed percent-escape is encountered.
 pub fn emit_fast_query_get_fn_for_profile(fn_name: &str, profile: &TargetProfile) -> String {
     if !profile.prefer_native_web_fast_paths {
         return format!(
-            "function {fn_name}(u,k){{const q=u.indexOf(\"?\");if(q===-1)return k===undefined?{{}}:undefined;const h=u.indexOf(\"#\",q+1),e=h===-1?u.length:h;const p=new URLSearchParams(u.slice(q+1,e));return k===undefined?Object.fromEntries(p.entries()):(p.has(k)?p.get(k):undefined)}}"
+            "function {fn_name}(u,k){{const h=u.indexOf(\"#\"),q=u.indexOf(\"?\");if(q===-1||(h!==-1&&h<q))return k===undefined?{{}}:undefined;const e=h===-1?u.length:h;const p=new URLSearchParams(u.slice(q+1,e));if(k!==undefined)return p.has(k)?p.get(k):undefined;const o={{}};for(const[x,y]of p.entries())if(!Object.prototype.hasOwnProperty.call(o,x))o[x]=y;return o}}"
         );
     }
     format!(
-        "function {fn_name}(u,k){{const q=u.indexOf(\"?\");if(q===-1)return k===undefined?{{}}:undefined;const h=u.indexOf(\"#\",q+1),e=h===-1?u.length:h;if(k===undefined)return Object.fromEntries(new URLSearchParams(u.slice(q+1,e)).entries());if(typeof k!==\"string\")k=String(k);const kl=k.length;let i=q+1;while(i<=e){{let a=u.indexOf(\"&\",i);if(a===-1||a>e)a=e;if(a>i){{const eq=u.indexOf(\"=\",i),ke=eq===-1||eq>a?a:eq;const pi=u.indexOf(\"%\",i),pl=u.indexOf(\"+\",i);if((pi!==-1&&pi<ke)||(pl!==-1&&pl<ke)){{const p=new URLSearchParams(u.slice(q+1,e));return p.has(k)?p.get(k):undefined}}if(ke-i===kl&&u.startsWith(k,i)){{const rv=ke===a?\"\":u.slice(ke+1,a);if(rv.indexOf(\"%\")===-1&&rv.indexOf(\"+\")===-1)return rv;try{{return decodeURIComponent(rv.indexOf(\"+\")===-1?rv:rv.replace(/\\+/g,\" \"))}}catch(_){{const p=new URLSearchParams(u.slice(q+1,e));return p.has(k)?p.get(k):undefined}}}}}}i=a+1}}return undefined}}"
+        "function {fn_name}(u,k){{const h=u.indexOf(\"#\"),q=u.indexOf(\"?\");if(q===-1||(h!==-1&&h<q))return k===undefined?{{}}:undefined;const e=h===-1?u.length:h;if(k===undefined){{const p=new URLSearchParams(u.slice(q+1,e)),o={{}};for(const[x,y]of p.entries())if(!Object.prototype.hasOwnProperty.call(o,x))o[x]=y;return o}}if(typeof k!==\"string\")k=String(k);const kl=k.length;let i=q+1;while(i<=e){{let a=u.indexOf(\"&\",i);if(a===-1||a>e)a=e;if(a>i){{const eq=u.indexOf(\"=\",i),ke=eq===-1||eq>a?a:eq;const pi=u.indexOf(\"%\",i),pl=u.indexOf(\"+\",i);if((pi!==-1&&pi<ke)||(pl!==-1&&pl<ke)){{const p=new URLSearchParams(u.slice(q+1,e));return p.has(k)?p.get(k):undefined}}if(ke-i===kl&&u.startsWith(k,i)){{const rv=ke===a?\"\":u.slice(ke+1,a);if(rv.indexOf(\"%\")===-1&&rv.indexOf(\"+\")===-1)return rv;try{{return decodeURIComponent(rv.indexOf(\"+\")===-1?rv:rv.replace(/\\+/g,\" \"))}}catch(_){{const p=new URLSearchParams(u.slice(q+1,e));return p.has(k)?p.get(k):undefined}}}}}}i=a+1}}return undefined}}"
     )
 }
 

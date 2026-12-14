@@ -68,13 +68,18 @@ export async function findWranglerEntryFiles(outDir: string, allChunks = false):
     throw new Error(`No .js/.mjs Worker bundle found in Wrangler outdir: ${absDir}`);
   }
 
-  if (allChunks) {
-    return jsFiles.sort((a, b) => b.size - a.size).map((f) => f.path);
-  }
-
   const preferred =
     jsFiles.find((f) => f.name === "index.js" || f.name === "index.mjs") ??
-    jsFiles.sort((a, b) => b.size - a.size)[0]!;
+    [...jsFiles].sort((a, b) => b.size - a.size)[0]!;
+
+  if (allChunks) {
+    const rest = jsFiles
+      .filter((f) => f.path !== preferred.path)
+      .sort((a, b) => b.size - a.size)
+      .map((f) => f.path);
+    return [preferred.path, ...rest];
+  }
+
   return [preferred.path];
 }
 
@@ -101,6 +106,7 @@ export async function optimizeWranglerOutdir(
       filePath: jsPath,
       ...(inputMap !== undefined ? { sourceMap: inputMap } : {}),
       target: options.target ?? "cloudflare-workerd-v8",
+      ...(options.optimize !== undefined ? { optimize: options.optimize } : {}),
       ...(options.binaryPath !== undefined ? { binaryPath: options.binaryPath } : {}),
       ...(options.nativeBinary !== undefined ? { nativeBinary: options.nativeBinary } : {}),
       ...(options.addonPath !== undefined ? { addonPath: options.addonPath } : {}),

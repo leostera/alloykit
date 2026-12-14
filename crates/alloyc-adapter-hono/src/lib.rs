@@ -60,6 +60,8 @@ pub enum HonoFallbackError {
     UnsupportedHttpMethod { method: String },
     #[error("unsupported Hono method `.{method}()`")]
     UnsupportedHonoMethod { method: String },
+    #[error("unsupported embedded wildcard route path `{path}`")]
+    UnsupportedWildcardPath { path: String },
     #[error("named-exported Hono app may be mounted via parent.route()")]
     NamedExportedApp,
     #[error("Hono app variable is reassigned")]
@@ -1334,7 +1336,7 @@ fn mount_sub_routes(
     sub_rt: &BTreeSet<&'static str>,
     mount_eval_span: Option<(usize, usize)>,
     target: &mut CallApplyTarget,
-) {
+) -> Result<(), HonoFallbackError> {
     target.used_runtime.extend(sub_rt.iter().copied());
     for r in sub_routes {
         let mut cloned = r.clone();
@@ -1351,6 +1353,11 @@ fn mount_sub_routes(
             join_hono_paths(joined_prefix, &cloned.path.raw)
         };
         cloned.path = parse_hono_path(&np);
+        if cloned.path.has_embedded_wildcard {
+            return Err(HonoFallbackError::UnsupportedWildcardPath {
+                path: cloned.path.raw,
+            });
+        }
         if cloned.path.param_names != r.path.param_names {
             for h in &mut cloned.handlers {
                 h.scalar_body_js = None;
@@ -1363,6 +1370,7 @@ fn mount_sub_routes(
         }
         target.routes.push(cloned);
     }
+    Ok(())
 }
 
 /// Apply a sequence of chained calls (`app.get(...).post(...).route(...)`) to an app's route list.
@@ -1501,9 +1509,15 @@ fn apply_hono_calls<'a>(
                     )
                 })
                 .collect();
+            let parsed_path = parse_hono_path(&full_path);
+            if parsed_path.has_embedded_wildcard {
+                return Err(HonoFallbackError::UnsupportedWildcardPath {
+                    path: parsed_path.raw,
+                });
+            }
             target.routes.push(RouteEntryIr {
                 method: HttpMethod::All,
-                path: parse_hono_path(&full_path),
+                path: parsed_path,
                 handlers,
                 is_middleware: true,
                 sub_on_error: None,
@@ -1554,7 +1568,7 @@ fn apply_hono_calls<'a>(
                         &sub.used_runtime,
                         eval_span,
                         target,
-                    );
+                    )?;
                     continue;
                 }
             }
@@ -1572,7 +1586,7 @@ fn apply_hono_calls<'a>(
                     &fac.used_runtime,
                     eval_span,
                     target,
-                );
+                )?;
                 continue;
             }
 
@@ -1597,7 +1611,7 @@ fn apply_hono_calls<'a>(
                     &inline_target.used_runtime,
                     eval_span,
                     target,
-                );
+                )?;
                 continue;
             }
             return Err(HonoFallbackError::UnrecognizedSubApp);
@@ -1682,10 +1696,16 @@ fn apply_hono_calls<'a>(
                     )
                 })
                 .collect();
+            let parsed_path = parse_hono_path(&full_path);
+            if parsed_path.has_embedded_wildcard {
+                return Err(HonoFallbackError::UnsupportedWildcardPath {
+                    path: parsed_path.raw,
+                });
+            }
             for hm in methods {
                 target.routes.push(RouteEntryIr {
                     method: hm,
-                    path: parse_hono_path(&full_path),
+                    path: parsed_path.clone(),
                     handlers: handlers.clone(),
                     is_middleware: false,
                     sub_on_error: None,
@@ -1752,6 +1772,11 @@ fn apply_hono_calls<'a>(
             });
         }
         let parsed_path = parse_hono_path(&full_path);
+        if parsed_path.has_embedded_wildcard {
+            return Err(HonoFallbackError::UnsupportedWildcardPath {
+                path: parsed_path.raw,
+            });
+        }
         let Some(exprs) = expand_handler_args(
             handler_slice,
             env.factory_info,

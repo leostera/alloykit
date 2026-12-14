@@ -99,19 +99,22 @@ pub fn normalize_chunk_path(path: &str) -> String {
 /// Resolve an ESM import/export specifier relative to `from_chunk` (POSIX relative path).
 /// Returns `None` for bare package specifiers (e.g. `"zod"`, `"@trpc/server"`, `"node:fs"`).
 pub fn resolve_relative_specifier(from_chunk: &str, specifier: &str) -> Option<String> {
-    if specifier.starts_with("./") || specifier.starts_with("../") {
+    // Audit #17 (`cross_chunk.rs`): strip URL query/hash suffixes (`import("./lazy.js?v=1")`)
+    // so relative chunk resolution finds the actual chunk on disk.
+    let clean = specifier.split(['?', '#']).next().unwrap_or(specifier);
+    if clean.starts_with("./") || clean.starts_with("../") {
         let base_dir = match from_chunk.rfind('/') {
             Some(idx) => &from_chunk[..idx],
             None => "",
         };
         let combined = if base_dir.is_empty() {
-            specifier.to_string()
+            clean.to_string()
         } else {
-            format!("{base_dir}/{specifier}")
+            format!("{base_dir}/{clean}")
         };
         return Some(normalize_chunk_path(&combined));
     }
-    if let Some(stripped) = specifier.strip_prefix('/') {
+    if let Some(stripped) = clean.strip_prefix('/') {
         return Some(normalize_chunk_path(stripped));
     }
     None
@@ -1013,6 +1016,9 @@ pub struct CrossChunkGraph {
     export_origins: FxHashMap<String, FxHashMap<String, ExportOrigin>>,
     /// Namespace re-exports (`export * as ns from "./vendor.js"`): `(chunk, export_name) -> target_chunk`
     namespace_reexports: FxHashMap<(String, String), String>,
+    /// Tracks exports introduced by explicit declarations/re-exports (so `export * from` never
+    /// overrides explicit exports, while explicit `export { x }` always overrides `export * from`).
+    explicit_exports: FxHashSet<(String, String)>,
     originally_imported_names: FxHashMap<String, FxHashSet<String>>,
     originally_namespace_targets: FxHashSet<String>,
     dynamic_import_targets: FxHashSet<String>,
@@ -1027,10 +1033,25 @@ impl CrossChunkGraph {
     pub fn add_chunk(&mut self, info: ChunkModuleInfo) {
         let path = info.chunk_path.clone();
         if !info.direct_origins.is_empty() {
+            for k in info.direct_origins.keys() {
+                self.explicit_exports.insert((path.clone(), k.clone()));
+            }
             self.export_origins
                 .entry(path.clone())
                 .or_default()
                 .extend(info.direct_origins.clone());
+        }
+        for exp in &info.exports {
+            match exp {
+                ChunkExport::Local { exported_name, .. }
+                | ChunkExport::DirectOrigin { exported_name, .. }
+                | ChunkExport::ReExport { exported_name, .. }
+                | ChunkExport::ReExportNamespace { exported_name, .. } => {
+                    self.explicit_exports
+                        .insert((path.clone(), exported_name.clone()));
+                }
+                ChunkExport::ReExportAll { .. } => {}
+            }
         }
         self.chunks.insert(path, info);
     }
@@ -1119,6 +1140,18 @@ impl CrossChunkGraph {
                 from_chunk,
                 imported_name,
             } => {
+                let mut changed = false;
+                if let Some(ns_target) = self
+                    .namespace_reexports
+                    .get(&(from_chunk.clone(), imported_name.clone()))
+                    .cloned()
+                {
+                    let key = (chunk_path.to_string(), exported_name.clone());
+                    if self.namespace_reexports.get(&key) != Some(&ns_target) {
+                        self.namespace_reexports.insert(key, ns_target);
+                        changed = true;
+                    }
+                }
                 if let Some(origin) = self
                     .export_origins
                     .get(from_chunk)
@@ -1129,22 +1162,12 @@ impl CrossChunkGraph {
                         .export_origins
                         .entry(chunk_path.to_string())
                         .or_default();
-                    if !entry.contains_key(exported_name) {
+                    if entry.get(exported_name) != Some(&origin) {
                         entry.insert(exported_name.clone(), origin);
-                        if let Some(ns_target) = self
-                            .namespace_reexports
-                            .get(&(from_chunk.clone(), imported_name.clone()))
-                            .cloned()
-                        {
-                            self.namespace_reexports.insert(
-                                (chunk_path.to_string(), exported_name.clone()),
-                                ns_target,
-                            );
-                        }
-                        return true;
+                        changed = true;
                     }
                 }
-                false
+                changed
             }
             ChunkExport::ReExportAll { from_chunk } => {
                 let Some(upstream) = self.export_origins.get(from_chunk).cloned() else {
@@ -1159,6 +1182,14 @@ impl CrossChunkGraph {
                     if name == "default" {
                         continue;
                     }
+                    // Audit #17 (`cross_chunk.rs:1149`): explicit exports ALWAYS take precedence
+                    // over `export * from` (ECMA-262 ResolveExport).
+                    if self
+                        .explicit_exports
+                        .contains(&(chunk_path.to_string(), name.clone()))
+                    {
+                        continue;
+                    }
                     if let Entry::Vacant(slot) = entry.entry(name) {
                         slot.insert(origin);
                         added = true;
@@ -1170,30 +1201,29 @@ impl CrossChunkGraph {
                 exported_name,
                 from_chunk,
             } => {
-                self.namespace_reexports.insert(
-                    (chunk_path.to_string(), exported_name.clone()),
-                    from_chunk.clone(),
-                );
+                let key = (chunk_path.to_string(), exported_name.clone());
+                let mut changed = self.namespace_reexports.get(&key) != Some(from_chunk);
+                if changed {
+                    self.namespace_reexports.insert(key, from_chunk.clone());
+                }
                 let Some(sole_pkg) = self.sole_package_of_chunk(from_chunk) else {
-                    return false;
+                    return changed;
                 };
                 let entry = self
                     .export_origins
                     .entry(chunk_path.to_string())
                     .or_default();
-                if !entry.contains_key(exported_name) {
-                    entry.insert(
-                        exported_name.clone(),
-                        ExportOrigin {
-                            package: sole_pkg,
-                            original_name: None,
-                            source_path: Some(from_chunk.clone()),
-                            is_namespace: true,
-                        },
-                    );
-                    return true;
+                let new_origin = ExportOrigin {
+                    package: sole_pkg,
+                    original_name: None,
+                    source_path: Some(from_chunk.clone()),
+                    is_namespace: true,
+                };
+                if entry.get(exported_name) != Some(&new_origin) {
+                    entry.insert(exported_name.clone(), new_origin);
+                    changed = true;
                 }
-                false
+                changed
             }
             ChunkExport::Local { .. } | ChunkExport::DirectOrigin { .. } => false,
         }

@@ -723,6 +723,8 @@ return {prefix}_jsonRes(pls,fs,rh,ah);\
 }
 
 fn emit_caller_factory_runtime(parts: &mut Vec<String>, refs: &TrpcRuntimeRefs) {
+    // Audit #17 P0.9 (`tr4`): native tRPC v11 `createCaller(ctx)` returns a recursive Proxy
+    // where unknown paths (`caller.missing`) are callable functions that reject with NOT_FOUND!
     parts.push(format!(
         "function {mc}(dispatch,pathList){{\
 return(ctx)=>{{\
@@ -738,10 +740,14 @@ cur=nx;\
 const leaf=segs[segs.length-1],fp=segs.join(\".\");\
 cur[leaf]=(raw)=>{{try{{return Promise.resolve(dispatch(fp,ctx,()=>Promise.resolve(raw),null)).catch(e=>{{throw {to}(e)}})}}catch(e){{return Promise.reject({to}(e))}}}};\
 }}\
-return root;\
+const wrap=(node,pfx)=>new Proxy(typeof node===\"function\"?node:Object.assign((raw)=>Promise.reject(new {err}({{code:\"NOT_FOUND\",message:`No procedure found on path \"${{pfx}}\"`}})),node),{{\
+get(t,k){{if(k===\"then\"||typeof k===\"symbol\")return undefined;if(Object.hasOwn(t,k)){{const v=t[k];return typeof v===\"object\"&&v!==null?wrap(v,pfx?pfx+\".\"+k:k):v}}return wrap(Object.create(null),pfx?pfx+\".\"+k:k)}}\
+}});\
+return wrap(root,\"\");\
 }};\
 }}",
         mc = refs.make_caller_factory,
-        to = refs.to_trpc_error
+        to = refs.to_trpc_error,
+        err = refs.trpc_error,
     ));
 }

@@ -1122,7 +1122,12 @@ fn eval_clsx_input(
                     return None;
                 }
                 let val = eval_static_prim(&p.value, bindings, env)?;
-                entries.push((key, val));
+                // Audit #17 P0.9 (`sve`): JS object literals use last-definition-wins for duplicate keys!
+                if let Some(slot) = entries.iter_mut().find(|(k, _)| k == &key) {
+                    slot.1 = val;
+                } else {
+                    entries.push((key, val));
+                }
             }
             Some(ClsxInput::Object(entries))
         }
@@ -1324,18 +1329,30 @@ fn eval_static_prim(
                 BinaryOperator::StrictInequality => {
                     Some(SveltePrim::Bool(!strict_eq(&lhs, &rhs)))
                 }
-                BinaryOperator::LessThan => {
-                    eval_relational(&lhs, &rhs, |a, b| a < b, |a, b| a < b)
-                }
-                BinaryOperator::LessEqualThan => {
-                    eval_relational(&lhs, &rhs, |a, b| a <= b, |a, b| a <= b)
-                }
-                BinaryOperator::GreaterThan => {
-                    eval_relational(&lhs, &rhs, |a, b| a > b, |a, b| a > b)
-                }
-                BinaryOperator::GreaterEqualThan => {
-                    eval_relational(&lhs, &rhs, |a, b| a >= b, |a, b| a >= b)
-                }
+                BinaryOperator::LessThan => eval_relational(
+                    &lhs,
+                    &rhs,
+                    |a, b| a.encode_utf16().cmp(b.encode_utf16()).is_lt(),
+                    |a, b| a < b,
+                ),
+                BinaryOperator::LessEqualThan => eval_relational(
+                    &lhs,
+                    &rhs,
+                    |a, b| a.encode_utf16().cmp(b.encode_utf16()).is_le(),
+                    |a, b| a <= b,
+                ),
+                BinaryOperator::GreaterThan => eval_relational(
+                    &lhs,
+                    &rhs,
+                    |a, b| a.encode_utf16().cmp(b.encode_utf16()).is_gt(),
+                    |a, b| a > b,
+                ),
+                BinaryOperator::GreaterEqualThan => eval_relational(
+                    &lhs,
+                    &rhs,
+                    |a, b| a.encode_utf16().cmp(b.encode_utf16()).is_ge(),
+                    |a, b| a >= b,
+                ),
                 _ => None,
             }
         }

@@ -220,6 +220,10 @@ pub struct BundleProvenanceIndex {
     map: Option<OwnedSourceMap>,
     source_pkgs: Vec<String>,
     line_starts: Vec<usize>,
+    /// Audit #17 (`provenance.rs:336`): store raw UTF-8 line text ONLY for lines containing
+    /// non-ASCII characters so `offset_to_line_col` returns exact SourceMap V3 UTF-16 code-unit
+    /// columns with zero overhead on ASCII lines.
+    non_ascii_lines: FxHashMap<usize, String>,
     csr: OnceLock<CsrTokens>,
     cross_chunk: ChunkImportProvenance,
 }
@@ -242,10 +246,21 @@ impl BundleProvenanceIndex {
             line_starts.push(pos + 1);
         }
 
+        let mut non_ascii_lines = FxHashMap::default();
+        for line_idx in 0..line_starts.len() {
+            let start = line_starts[line_idx];
+            let end = line_starts.get(line_idx + 1).copied().unwrap_or(code.len());
+            let slice = &code[start..end];
+            if !slice.is_ascii() {
+                non_ascii_lines.insert(line_idx, slice.to_string());
+            }
+        }
+
         Ok(Self {
             map: Some(map),
             source_pkgs,
             line_starts,
+            non_ascii_lines,
             csr: OnceLock::new(),
             cross_chunk: ChunkImportProvenance::default(),
         })
@@ -258,6 +273,7 @@ impl BundleProvenanceIndex {
             map: None,
             source_pkgs: Vec::new(),
             line_starts: Vec::new(),
+            non_ascii_lines: FxHashMap::default(),
             csr: OnceLock::new(),
             cross_chunk,
         }
@@ -341,7 +357,16 @@ impl BundleProvenanceIndex {
             Ok(i) => i,
             Err(i) => i.saturating_sub(1),
         };
-        let col = offset.saturating_sub(self.line_starts[line]) as u32;
+        let rel_byte = offset.saturating_sub(self.line_starts[line]);
+        let col = if let Some(line_str) = self.non_ascii_lines.get(&line) {
+            let mut end = rel_byte.min(line_str.len());
+            while end > 0 && !line_str.is_char_boundary(end) {
+                end -= 1;
+            }
+            line_str[..end].encode_utf16().count() as u32
+        } else {
+            rel_byte as u32
+        };
         (line, col)
     }
 

@@ -777,7 +777,129 @@ fn build_const_json_env(stmts: &[Statement<'_>]) -> ConstJsonEnv {
 /// Evaluate an expression to a static JSON value using `alloyc_mir::try_eval_static_json`
 /// plus module-level `const` bindings, static template strings, static spreads, and string `+`.
 /// Returns `(value, simplified)` where `simplified` is true if evaluating resolved at least
-/// one non-literal construct (const ref, spread, template interpolation, binary `+`, ternary).
+/// Audit #17 P0.9 (`nextj0`): serialize static JSON preserving exact ECMA-262 own-property
+/// order (ascending array-index keys first, then string keys in insertion order with
+/// last-definition-wins) instead of `serde_json::Map`'s alphabetical `BTreeMap` sort!
+fn eval_static_json_preserving_order(
+    expr: &Expression<'_>,
+    env: &ConstJsonEnv,
+) -> Option<String> {
+    let u = unwrap_parens_and_ts(expr);
+    match u {
+        Expression::ObjectExpression(obj) => {
+            let mut entries: Vec<(String, String)> = Vec::with_capacity(obj.properties.len());
+            for prop in &obj.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                    return None;
+                };
+                if p.key.is_expression() {
+                    return None;
+                }
+                let key = match &p.key {
+                    PropertyKey::StaticIdentifier(id) => id.name.as_str().to_string(),
+                    PropertyKey::StringLiteral(s) => s.value.as_str()?.to_string(),
+                    PropertyKey::NumericLiteral(n) => {
+                        if !n.value.is_finite() {
+                            return None;
+                        }
+                        if n.value == 0.0 {
+                            "0".to_string()
+                        } else if n.value.fract() == 0.0
+                            && n.value >= 0.0
+                            && n.value <= u32::MAX as f64
+                        {
+                            (n.value as u32).to_string()
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                };
+                if key == "__proto__" {
+                    return None;
+                }
+                let val_json = eval_static_json_preserving_order(&p.value, env)?;
+                if let Some(slot) = entries.iter_mut().find(|(k, _)| k == &key) {
+                    slot.1 = val_json;
+                } else {
+                    entries.push((key, val_json));
+                }
+            }
+            // ECMA-262 OrdinaryOwnPropertyKeys: ascending canonical uint32 array indices first,
+            // followed by remaining string keys in insertion order.
+            let mut idx_entries: Vec<(u32, String, String)> = Vec::new();
+            let mut str_entries: Vec<(String, String)> = Vec::new();
+            for (k, v) in entries {
+                if let Ok(idx) = k.parse::<u32>()
+                    && idx < u32::MAX
+                    && idx.to_string() == k
+                {
+                    idx_entries.push((idx, k, v));
+                } else {
+                    str_entries.push((k, v));
+                }
+            }
+            idx_entries.sort_by_key(|(idx, _, _)| *idx);
+            let mut out = String::from("{");
+            let mut first = true;
+            for (_, k, v) in idx_entries {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push_str(&serde_json::to_string(&k).ok()?);
+                out.push(':');
+                out.push_str(&v);
+            }
+            for (k, v) in str_entries {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push_str(&serde_json::to_string(&k).ok()?);
+                out.push(':');
+                out.push_str(&v);
+            }
+            out.push('}');
+            Some(out)
+        }
+        Expression::ArrayExpression(arr) => {
+            let mut out = String::from("[");
+            for (i, el) in arr.elements.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let e = el.as_expression()?;
+                out.push_str(&eval_static_json_preserving_order(e, env)?);
+            }
+            out.push(']');
+            Some(out)
+        }
+        _ => {
+            // Non-object/array leaf (string, number, bool, null, const ref, template, etc.):
+            // only fall back to `eval_static_json_with_env` when the result is NOT an Object
+            // (since `serde_json::Value::Object` sorts keys alphabetically!).
+            let (val, _) = eval_static_json_with_env(u, env)?;
+            if value_contains_multi_key_object(&val) {
+                return None;
+            }
+            serde_json::to_string(&val).ok()
+        }
+    }
+}
+
+fn value_contains_multi_key_object(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Object(m) => {
+            m.len() > 1 || m.values().any(value_contains_multi_key_object)
+        }
+        serde_json::Value::Array(a) => a.iter().any(value_contains_multi_key_object),
+        _ => false,
+    }
+}
+
+/// Evaluate an expression to a static JSON value using `ConstJsonEnv`, returning `(value, simplified)`
+/// where `simplified` is `true` iff evaluation collapsed at least one non-literal construct.
 fn eval_static_json_with_env(
     expr: &Expression<'_>,
     env: &ConstJsonEnv,
@@ -1994,8 +2116,7 @@ impl<'a> ModuleSiteAnalyzer<'a, '_> {
             [body_expr.span().start as usize..body_expr.span().end as usize]
             .to_string();
 
-        let static_json = eval_static_json_with_env(body_expr, self.const_env)
-            .and_then(|(val, _)| serde_json::to_string(&val).ok());
+        let static_json = eval_static_json_preserving_order(body_expr, self.const_env);
 
         let init = if let Some(init_arg) = call.arguments.get(1).and_then(Argument::as_expression) {
             Some(self.parse_response_init(init_arg, false, span)?)

@@ -1245,7 +1245,7 @@ function __ak_inspect_yup(s, ctx, parentStrict) {
       else if (nm === "required") { /* handled by optional: false */ }
       else { setReason("yup_num_test_" + String(nm)); return null; }
     }
-    ir = { kind: "number", coerce: false, int, finite: true, min, min_exclusive, max, max_exclusive, multiple_of: null };
+    ir = { kind: "number", coerce: false, int, finite: false, min, min_exclusive, max, max_exclusive, multiple_of: null };
   } else if (s.type === "boolean") {
     const transforms = Array.isArray(s.transforms) ? s.transforms : [];
     for (let i = 0; i < transforms.length; i++) {

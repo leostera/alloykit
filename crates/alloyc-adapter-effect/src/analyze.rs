@@ -2308,9 +2308,10 @@ fn analyze_all_call<'b, 'a>(
 }
 
 fn parse_concurrency_opt(val: &Expression<'_>) -> Result<bool, UnsupportedEffect> {
+    // Audit #17 P0.9: Finite numeric concurrency limits (e.g. `{ concurrency: 2 }`) MUST NOT
+    // be silently promoted to unbounded `Promise.all`! Only allow `"unbounded"` or `1`.
     match unwrap_parens(val) {
         Expression::StringLiteral(s) if s.value.as_str() == Some("unbounded") => Ok(true),
-        Expression::NumericLiteral(n) if n.value > 1.0 => Ok(true),
         Expression::NumericLiteral(n) if n.value == 1.0 => Ok(false),
         _ => Err(UnsupportedEffect::new("Unsupported concurrency option")),
     }
@@ -4109,6 +4110,39 @@ fn analyze_gen_loop_stmt<'b, 'a>(
     Ok(caps)
 }
 
+fn gen_steps_contain_yield(steps: &[GenStep]) -> bool {
+    steps.iter().any(|s| match s {
+        GenStep::YieldBind { .. }
+        | GenStep::YieldAssign { .. }
+        | GenStep::YieldExpr { .. }
+        | GenStep::YieldReturn { .. } => true,
+        GenStep::If {
+            then_steps,
+            else_steps,
+            ..
+        } => {
+            gen_steps_contain_yield(then_steps)
+                || else_steps
+                    .as_ref()
+                    .is_some_and(|es| gen_steps_contain_yield(es))
+        }
+        GenStep::Loop { body_steps, .. } => gen_steps_contain_yield(body_steps),
+        GenStep::TryBlock {
+            try_steps,
+            catch_steps,
+            finally_steps,
+            ..
+        } => {
+            gen_steps_contain_yield(try_steps)
+                || catch_steps.as_ref().is_some_and(|c| gen_steps_contain_yield(c))
+                || finally_steps
+                    .as_ref()
+                    .is_some_and(|f| gen_steps_contain_yield(f))
+        }
+        _ => false,
+    })
+}
+
 fn analyze_gen_try_stmt<'b, 'a>(
     ts: &'b oxc_ast::ast::TryStatement<'a>,
     env: &mut AnalysisEnv<'a>,
@@ -4122,6 +4156,16 @@ fn analyze_gen_try_stmt<'b, 'a>(
     let mut try_svcs = local_svc_vars.clone();
     let (try_steps, mut caps) =
         analyze_gen_stmts(&ts.block.body, env, cg, &try_sh, &mut try_svcs, extra)?;
+
+    // Audit #17 Round 3: In native `Effect.gen`, a defect thrown inside `yield* Effect.sync(...)`
+    // (or any yielded effect) aborts the Effect fiber WITHOUT entering the generator's JS `catch`
+    // or `finally` block! Inlining a yielded effect inside a JS `try/catch/finally` would catch
+    // defects or run `finally` contrary to native Effect semantics.
+    if gen_steps_contain_yield(&try_steps) {
+        return Err(UnsupportedEffect::new(
+            "try/catch/finally containing yield* requires native Effect.gen fiber suspension",
+        ));
+    }
 
     let mut catch_param = None;
     let mut catch_steps = None;

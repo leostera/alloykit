@@ -173,7 +173,10 @@ fn emit_eval_into(ir: &EffectIr, out_var: &str, ctx: &mut CodegenContext) -> Str
             format!("{d}({expr});")
         }
         EffectKind::Sync { thunk_expr } => format!("const {out_var} = ({thunk_expr})();"),
-        EffectKind::Promise { thunk_expr } => format!("const {out_var} = await ({thunk_expr})();"),
+        // Audit #17 Round 3: `Effect.promise(fn)` passes an `AbortSignal` as its 1st argument!
+        EffectKind::Promise { thunk_expr } => {
+            format!("const {out_var} = await ({thunk_expr})(new AbortController().signal);")
+        }
         EffectKind::Service { tag } => format!("const {out_var} = {}[{}];", ctx.env_var, js_str(tag)),
         EffectKind::SchemaDecode {
             validator_code,
@@ -266,8 +269,13 @@ fn emit_try_into(
             format!("{fail}({unk}({err_var}, \"{msg}\"))")
         }
     };
+    let call_args = if is_async {
+        "new AbortController().signal"
+    } else {
+        ""
+    };
     format!(
-        "let {out_var};\ntry {{ {out_var} = {await_kw}({try_expr})(); }} catch ({err_var}) {{ {out_var} = {catch_val}; }}"
+        "let {out_var};\ntry {{ {out_var} = {await_kw}({try_expr})({call_args}); }} catch ({err_var}) {{ {out_var} = {catch_val}; }}"
     )
 }
 
@@ -363,7 +371,9 @@ fn emit_return(ir: &EffectIr, ctx: &mut CodegenContext) -> String {
             format!("{d}({expr});")
         }
         EffectKind::Sync { thunk_expr } => format!("return ({thunk_expr})();"),
-        EffectKind::Promise { thunk_expr } => format!("return await ({thunk_expr})();"),
+        EffectKind::Promise { thunk_expr } => {
+            format!("return await ({thunk_expr})(new AbortController().signal);")
+        }
         EffectKind::Service { tag } => format!("return {}[{}];", ctx.env_var, js_str(tag)),
         EffectKind::SchemaDecode {
             validator_code,
@@ -470,7 +480,14 @@ fn emit_try_return(
             format!("{fail}({unk}({err_var}, \"{msg}\"))")
         }
     };
-    format!("try {{ return {await_kw}({try_expr})(); }} catch ({err_var}) {{ return {catch_val}; }}")
+    let call_args = if is_async {
+        "new AbortController().signal"
+    } else {
+        ""
+    };
+    format!(
+        "try {{ return {await_kw}({try_expr})({call_args}); }} catch ({err_var}) {{ return {catch_val}; }}"
+    )
 }
 
 fn emit_return_combinator(ir: &EffectIr, ctx: &mut CodegenContext) -> String {

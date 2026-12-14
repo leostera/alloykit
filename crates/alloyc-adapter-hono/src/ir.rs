@@ -56,6 +56,7 @@ pub struct ParsedPath {
     pub segments: Vec<PathSegment>,
     pub is_static: bool,
     pub has_wildcard: bool,
+    pub has_embedded_wildcard: bool,
     pub has_optional: bool,
     pub param_names: Vec<String>,
 }
@@ -94,6 +95,7 @@ pub fn parse_hono_path(raw: &str) -> ParsedPath {
             segments: Vec::new(),
             is_static: true,
             has_wildcard: false,
+            has_embedded_wildcard: false,
             has_optional: false,
             param_names: Vec::new(),
         };
@@ -104,6 +106,7 @@ pub fn parse_hono_path(raw: &str) -> ParsedPath {
     let mut param_names = Vec::new();
     let mut is_static = true;
     let mut has_wildcard = false;
+    let mut has_embedded_wildcard = false;
     let mut has_optional = false;
 
     for part in trimmed.split('/') {
@@ -122,6 +125,9 @@ pub fn parse_hono_path(raw: &str) -> ParsedPath {
             if let Some(brace_idx) = base.find('{')
                 && base.ends_with('}') {
                     let name = base[..brace_idx].to_string();
+                    if name.contains('*') {
+                        has_embedded_wildcard = true;
+                    }
                     let regex = base[brace_idx + 1..base.len() - 1].to_string();
                     param_names.push(name.clone());
                     segments.push(PathSegment::Param {
@@ -131,6 +137,9 @@ pub fn parse_hono_path(raw: &str) -> ParsedPath {
                     });
                     continue;
                 }
+            if base.contains('*') {
+                has_embedded_wildcard = true;
+            }
             let name = base.to_string();
             param_names.push(name.clone());
             segments.push(PathSegment::Param {
@@ -139,6 +148,13 @@ pub fn parse_hono_path(raw: &str) -> ParsedPath {
                 optional,
             });
         } else {
+            // Audit #17 P0.9: embedded wildcards inside a segment (e.g. `/changelog*`,
+            // `/foo*bar`, `/api/*.json`) are NOT static literals in Hono's router!
+            if part.contains('*') {
+                is_static = false;
+                has_wildcard = true;
+                has_embedded_wildcard = true;
+            }
             segments.push(PathSegment::Static(part.to_string()));
         }
     }
@@ -148,6 +164,7 @@ pub fn parse_hono_path(raw: &str) -> ParsedPath {
         segments,
         is_static,
         has_wildcard,
+        has_embedded_wildcard,
         has_optional,
         param_names,
     }

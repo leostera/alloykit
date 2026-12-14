@@ -45,7 +45,7 @@ pub struct EmittedFsm {
 pub fn emit_inline_xstate_runtime(rt: &XStateRuntimeRefs, include_create_actor: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "const {st}=[\"active\",\"done\",\"stopped\"];\
+        "const {st}=[\"active\",\"done\",\"stopped\",\"error\"];\
 function {ms}(v,q){{\
 if(typeof q===\"string\"){{if(typeof v===\"string\")return v===q;if(v!==null&&typeof v===\"object\")return Object.prototype.hasOwnProperty.call(v,q);return false;}}\
 if(q===null||typeof q!==\"object\"||v===null||typeof v!==\"object\")return false;\
@@ -54,22 +54,23 @@ for(let i=0;i<ks.length;i++){{const k=ks[i];if(!Object.prototype.hasOwnProperty.
 return true;\
 }}\
 class {snap}{{\
-constructor(m,s,c,st,o){{this._m=m;this._s=s;this.value=m.values[s];this.context=c;this.status={st}[st]??\"active\";this.output=o;this._tc=null;}}\
+constructor(m,s,c,st,o,err){{this._m=m;this._s=s;this.value=m.values[s];this.context=c;this.status={st}[st]??\"active\";this.output=o;this.error=err;this._tc=null;}}\
 get tags(){{if(this._tc===null)this._tc=new Set(this._m.tagSets[this._s]??[]);return this._tc;}}\
 matches(v){{const p=this._m.matchSets[this._s];if(!p)return false;if(typeof v===\"string\")return p.includes(v);return {ms}(this.value,v);}}\
 can(e){{if(this.status!==\"active\")return false;return this._m.can(this._s,this.context,e);}}\
 hasTag(t){{const ts=this._m.tagSets[this._s];return ts!==undefined&&ts.includes(t);}}\
 }}\
 class {actor}{{\
-constructor(m,inp){{this.__ak_actor=1;this._m=m;this._s=0;this._c=undefined;this._st=0;this._out=undefined;this._started=false;this._pending=null;this._subs=null;this._busy=false;this._q=null;this._snap=null;this._snapS=-1;this._snapC=undefined;this._snapSt=-1;m.init(this,inp);}}\
+constructor(m,inp){{this.__ak_actor=1;this._m=m;this._s=0;this._c=undefined;this._st=0;this._out=undefined;this._err=undefined;this._started=false;this._pending=null;this._subs=null;this._busy=false;this._q=null;this._snap=null;this._snapS=-1;this._snapC=undefined;this._snapSt=-1;m.init(this,inp);}}\
 _defer(fn){{if(this._started){{fn();}}else{{if(this._pending===null)this._pending=[];this._pending.push(fn);}}}}\
-start(){{if(this._started||this._st===2)return this;this._started=true;const p=this._pending;if(p!==null){{this._pending=null;for(let i=0;i<p.length;i++)p[i]();}}if(this._subs!==null){{this._busy=true;try{{this._notify();}}finally{{this._busy=false;}}this._drainQueue();}}return this;}}\
-send(e){{if(!this._started||this._st!==0)return;if(this._busy){{if(this._q===null)this._q=[];this._q.push(e);return;}}if(this._subs===null){{this._m.step(this,e);return;}}this._busy=true;try{{this._m.step(this,e);this._notify();}}finally{{this._busy=false;}}this._drainQueue();}}\
-_drainQueue(){{while(this._q!==null&&this._q.length>0&&this._st===0){{const ne=this._q.shift();if(!ne)break;this._busy=true;try{{this._m.step(this,ne);if(this._subs!==null)this._notify();}}finally{{this._busy=false;}}}}}}\
-stop(){{if(this._st===0){{this._st=2;this._snap=null;}}return this;}}\
-getSnapshot(){{if(this._snap!==null&&this._snapS===this._s&&this._snapC===this._c&&this._snapSt===this._st)return this._snap;const s=new {snap}(this._m,this._s,this._c,this._st,this._out);this._snap=s;this._snapS=this._s;this._snapC=this._c;this._snapSt=this._st;return s;}}\
-subscribe(sub){{if(this._st===1){{if(typeof sub!==\"function\")sub.complete?.();return{{unsubscribe(){{}}}};}}if(this._subs===null)this._subs=new Set();this._subs.add(sub);return{{unsubscribe:()=>{{this._subs?.delete(sub);}}}};}}\
-_notify(){{if(this._subs===null||this._subs.size===0)return;const s=this.getSnapshot();const done=this._st===1;for(const sub of this._subs){{if(typeof sub===\"function\"){{sub(s);}}else{{sub.next?.(s);if(done)sub.complete?.();}}}}}}\
+_fail(err){{this._st=3;this._err=err;this._snap=null;this._q=null;const subs=this._subs;this._subs=null;if(subs!==null){{for(let i=0;i<subs.length;i++){{const o=subs[i].o;if(typeof o!==\"function\")o.error?.(err);}}}}}}\
+start(){{if(this._started||this._st===2||this._st===3)return this;this._started=true;const p=this._pending;if(p!==null){{this._pending=null;try{{for(let i=0;i<p.length;i++)p[i]();}}catch(err){{this._fail(err);return this;}}}}if(this._subs!==null){{this._busy=true;try{{this._notify();}}finally{{this._busy=false;}}}}this._drainQueue();return this;}}\
+send(e){{if(this._st!==0)return;if(!this._started||this._busy){{if(this._q===null)this._q=[];this._q.push(e);return;}}this._busy=true;try{{this._m.step(this,e);}}catch(err){{this._busy=false;this._fail(err);return;}}try{{if(this._subs!==null)this._notify();}}finally{{this._busy=false;}}this._drainQueue();}}\
+_drainQueue(){{while(this._q!==null&&this._q.length>0&&this._st===0){{const ne=this._q.shift();if(!ne)break;this._busy=true;try{{this._m.step(this,ne);}}catch(err){{this._busy=false;this._fail(err);return;}}try{{if(this._subs!==null)this._notify();}}finally{{this._busy=false;}}}}}}\
+stop(){{if(this._st===0){{this._st=2;this._snap=null;this._q=null;const subs=this._subs;this._subs=null;if(subs!==null){{for(let i=0;i<subs.length;i++){{const o=subs[i].o;if(typeof o!==\"function\")o.complete?.();}}}}}}return this;}}\
+getSnapshot(){{if(this._snap!==null&&this._snapS===this._s&&this._snapC===this._c&&this._snapSt===this._st)return this._snap;const s=new {snap}(this._m,this._s,this._c,this._st,this._out,this._err);this._snap=s;this._snapS=this._s;this._snapC=this._c;this._snapSt=this._st;return s;}}\
+subscribe(sub){{if(this._started&&this._st===1){{if(typeof sub!==\"function\")sub.complete?.();return{{unsubscribe(){{}}}};}}if(this._st===2){{if(typeof sub!==\"function\")sub.complete?.();return{{unsubscribe(){{}}}};}}if(this._st===3){{if(typeof sub!==\"function\")sub.error?.(this._err);return{{unsubscribe(){{}}}};}}if(this._subs===null)this._subs=[];const entry={{o:sub}};this._subs.push(entry);return{{unsubscribe:()=>{{if(!this._subs)return;const idx=this._subs.indexOf(entry);if(idx!==-1)this._subs.splice(idx,1);}}}};}}\
+_notify(){{if(this._subs===null||this._subs.length===0)return;const s=this.getSnapshot();const done=this._st===1;const subs=this._subs.slice();if(done)this._subs=null;for(let i=0;i<subs.length;i++){{const sub=subs[i].o;if(typeof sub===\"function\")sub(s);else sub.next?.(s);}}if(done){{for(let i=0;i<subs.length;i++){{const sub=subs[i].o;if(typeof sub!==\"function\")sub.complete?.();}}}}}}\
 }}\
 function {mm}(d){{return{{__ak_fsm:1,...d}};}}",
         st = rt.status_names,
@@ -670,20 +671,32 @@ pub fn emit_flat_fsm(fsm: &FlatFsmIr, prefix: &str, rt: &XStateRuntimeRefs) -> E
     }
 
     // 2. Initial transition function `init(a, input)`
+    // Audit #17 Round 3:
+    // - Omitted `context` defaults to `{}` in XState v5 (NOT `undefined`!).
+    // - Literal `context: { tick: ++tick }` (`ContextInitIr::Expr`) is evaluated ONCE at
+    //   `createMachine(...)` time (`a._m.ctx`), NOT re-evaluated per actor creation!
     let mut init_lines = Vec::new();
     init_lines.push("  const ev = { type: \"xstate.init\", input };".to_string());
-    match &fsm.context_init {
-        ContextInitIr::None => init_lines.push("  let ctx = undefined;".to_string()),
-        ContextInitIr::Expr(expr_js) => init_lines.push(format!("  let ctx = ({expr_js});")),
+    let machine_ctx_field = match &fsm.context_init {
+        ContextInitIr::None => {
+            init_lines.push("  let ctx = {};".to_string());
+            None
+        }
+        ContextInitIr::Expr(expr_js) => {
+            init_lines.push("  let ctx = a._m.ctx;".to_string());
+            Some(expr_js.clone())
+        }
         ContextInitIr::Factory(fn_js) => {
             init_lines.push(format!("  let ctx = ({fn_js})({{ input }});"));
+            None
         }
         ContextInitIr::Dynamic(expr_js) => {
-            init_lines.push(format!(
-                "  const __ci = ({expr_js});\n  let ctx = typeof __ci === \"function\" ? __ci({{ input }}) : __ci;"
-            ));
+            init_lines.push(
+                "  const __ci = a._m.ctx;\n  let ctx = typeof __ci === \"function\" ? __ci({ input }) : __ci;".to_string(),
+            );
+            Some(expr_js.clone())
         }
-    }
+    };
     init_lines.push(format!("  a._s = {};", fsm.initial_state_id));
     init_lines.push("  a._c = ctx;".to_string());
     for l in emit_action_stmts(
@@ -846,8 +859,12 @@ pub fn emit_flat_fsm(fsm: &FlatFsmIr, prefix: &str, rt: &XStateRuntimeRefs) -> E
         .collect::<Vec<_>>()
         .join("\n");
 
+    let ctx_prop = match machine_ctx_field {
+        Some(expr_js) => format!("\n  ctx: ({expr_js}),"),
+        None => String::new(),
+    };
     let machine_expr = format!(
-        "{}({{\n  id: {},\n  values: {values_json},\n  matchSets: {match_sets_json},\n  tagSets: {tag_sets_json},\n  finals: {finals_json},\n  init: {init_name},\n  step: {step_name},\n  can: {can_name},\n}})",
+        "{}({{\n  id: {},{ctx_prop}\n  values: {values_json},\n  matchSets: {match_sets_json},\n  tagSets: {tag_sets_json},\n  finals: {finals_json},\n  init: {init_name},\n  step: {step_name},\n  can: {can_name},\n}})",
         rt.make_machine,
         json_str(&fsm.id),
     );

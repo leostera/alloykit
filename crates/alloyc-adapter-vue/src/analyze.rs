@@ -1076,6 +1076,11 @@ pub fn eval_normalize_class_expr<'a>(
         let mut segments: Vec<ClassSegmentIr> = Vec::new();
         let mut needs_outer_trim = false;
 
+        // Audit #17 P0.9 (`vue2`): JS object literals use last-definition-wins for duplicate keys
+        // (`{ a: true, a: false, b: true }` -> `"b"`). Deduplicate keys while keeping first-seen
+        // property order; bail out if an overwritten earlier duplicate has a non-static value
+        // (preserving side effects).
+        let mut dedup_props: Vec<(String, &Expression<'_>)> = Vec::with_capacity(obj.properties.len());
         for prop in &obj.properties {
             let ObjectPropertyKind::ObjectProperty(p) = prop else {
                 return Err(VueFallbackError::DynamicPropsSpread);
@@ -1083,7 +1088,18 @@ pub fn eval_normalize_class_expr<'a>(
             let Some(key) = get_property_key_name(&p.key) else {
                 return Err(VueFallbackError::DynamicPropsSpread);
             };
-            if let Some(sc) = eval_static_scalar(&p.value, scope) {
+            if let Some(existing) = dedup_props.iter_mut().find(|(k, _)| k == &key) {
+                if eval_static_scalar(existing.1, scope).is_none() {
+                    return Err(VueFallbackError::DynamicPropsSpread);
+                }
+                existing.1 = &p.value;
+            } else {
+                dedup_props.push((key, &p.value));
+            }
+        }
+
+        for (key, value_expr) in dedup_props {
+            if let Some(sc) = eval_static_scalar(value_expr, scope) {
                 if sc.is_truthy() {
                     if !has_dynamic {
                         raw_static.push_str(&key);
@@ -1111,7 +1127,7 @@ pub fn eval_normalize_class_expr<'a>(
                     needs_outer_trim = true;
                 }
                 segments.push(ClassSegmentIr::CondFlag {
-                    cond_src: expr_src(&p.value, source).to_string(),
+                    cond_src: expr_src(value_expr, source).to_string(),
                     class_name: key,
                 });
             }

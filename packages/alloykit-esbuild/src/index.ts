@@ -8,7 +8,7 @@
 
 import { existsSync } from "node:fs";
 import { readdir, readFile, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import type { Plugin } from "esbuild";
 import {
   compileBundle,
@@ -50,6 +50,11 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
     setup(build) {
       const emitMap = options.sourcemap ?? Boolean(build.initialOptions.sourcemap);
       const enc = new TextEncoder();
+      // Audit #17 (`esbuild/index.ts`): enable esbuild metafile when writing to disk so
+      // `onEnd` only compiles files produced by THIS build and never touches stale `.js` files.
+      if (build.initialOptions.write !== false && build.initialOptions.metafile === undefined) {
+        build.initialOptions.metafile = true;
+      }
 
       build.onEnd(async (result) => {
         if (result.errors.length > 0) return;
@@ -68,6 +73,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
                 filePath: logicalPath,
                 ...(inputMap !== undefined ? { sourceMap: inputMap } : {}),
                 ...(options.target !== undefined ? { target: options.target } : {}),
+                ...(options.optimize !== undefined ? { optimize: options.optimize } : {}),
                 ...(options.binaryPath !== undefined ? { binaryPath: options.binaryPath } : {}),
                 ...(options.nativeBinary !== undefined ? { nativeBinary: options.nativeBinary } : {}),
                 ...(options.addonPath !== undefined ? { addonPath: options.addonPath } : {}),
@@ -77,13 +83,11 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
                 tsOptimize: options.tsOptimize ?? true,
                 emitSourceMap: options.emitSourceMap ?? (emitMap && inputMap !== undefined),
               });
-              file.contents = enc.encode(res.code);
-              Object.defineProperty(file, "text", {
-                value: res.code,
-                configurable: true,
-                enumerable: true,
-              });
+              let outCode = res.code;
               if (res.map && mapFile) {
+                if (!outCode.includes("sourceMappingURL=") && !isStdout) {
+                  outCode = `${outCode}\n//# sourceMappingURL=${basename(mapFile.path)}\n`;
+                }
                 const mapJson = JSON.stringify(res.map);
                 mapFile.contents = enc.encode(mapJson);
                 Object.defineProperty(mapFile, "text", {
@@ -92,6 +96,12 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
                   enumerable: true,
                 });
               }
+              file.contents = enc.encode(outCode);
+              Object.defineProperty(file, "text", {
+                value: outCode,
+                configurable: true,
+                enumerable: true,
+              });
               forwardNativeDiagnostics(res, file.path, options.onDiagnostic);
             } catch (err) {
               if (options.onUnsupported === "error") throw err;
@@ -139,6 +149,7 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
               filePath: jsPath,
               ...(inputMap !== undefined ? { sourceMap: inputMap } : {}),
               ...(options.target !== undefined ? { target: options.target } : {}),
+              ...(options.optimize !== undefined ? { optimize: options.optimize } : {}),
               ...(options.binaryPath !== undefined ? { binaryPath: options.binaryPath } : {}),
               ...(options.nativeBinary !== undefined ? { nativeBinary: options.nativeBinary } : {}),
               ...(options.addonPath !== undefined ? { addonPath: options.addonPath } : {}),
@@ -148,10 +159,14 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
               tsOptimize: options.tsOptimize ?? true,
               emitSourceMap: options.emitSourceMap ?? (emitMap && inputMap !== undefined),
             });
-            await writeFile(jsPath, res.code, "utf8");
+            let outCode = res.code;
             if (res.map && hasMap) {
+              if (!outCode.includes("sourceMappingURL=")) {
+                outCode = `${outCode}\n//# sourceMappingURL=${basename(mapPath)}\n`;
+              }
               await writeFile(mapPath, JSON.stringify(res.map), "utf8");
             }
+            await writeFile(jsPath, outCode, "utf8");
             forwardNativeDiagnostics(res, jsPath, options.onDiagnostic);
           } catch (err) {
             if (options.onUnsupported === "error") throw err;
