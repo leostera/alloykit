@@ -233,11 +233,14 @@ impl BundleAdapter for ReactAdapter {
             };
         }
 
+        let use_bun_escape_html =
+            ctx.target.triple == "oven-bun-jsc" && !ctx.source.contains("Bun");
         let runtime_js = emit_react_runtime(
             &refs,
             analysis.info.version,
             analysis.info.jsx_probe_callee.as_deref(),
             &used_runtime,
+            use_bun_escape_html,
         );
 
         alloyc_mir::normalize_token_boundary_edits(ctx.source, &mut edits);

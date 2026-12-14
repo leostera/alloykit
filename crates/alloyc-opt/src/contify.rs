@@ -603,6 +603,15 @@ impl<'a> Visit<'a> for ClosureUseAnalyzer<'_, '_, 'a> {
         self.shadowed.pop_to(mark);
     }
 
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.shadowed.mark();
+        if let Some(param) = &clause.param {
+            push_binding_names(&param.pattern, &mut self.shadowed);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.shadowed.pop_to(mark);
+    }
+
     fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
         let mark = self.shadowed.mark();
         if let Some(id) = &func.id {

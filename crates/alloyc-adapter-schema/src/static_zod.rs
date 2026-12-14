@@ -463,7 +463,7 @@ impl StaticZodEnv {
                 if ns.sole_package.as_deref() == Some("zod") {
                     namespaces.insert(ns_name.clone());
                 }
-                for (member_name, origin) in &ns.members {
+                for (member_name, origin) in ns.members.iter() {
                     if origin.package != "zod" {
                         continue;
                     }

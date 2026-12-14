@@ -831,8 +831,19 @@ describe("@alloykit/schema differential oracle", () => {
       const cmpArk = pair.compiledMod.parseArk!(nonEnum) as Record<string, unknown>;
       const natArk = pair.nativeMod.parseArk!(nonEnum) as Record<string, unknown>;
       expect(Object.keys(cmpArk).sort()).toEqual(Object.keys(natArk).sort());
-      expect(Object.getOwnPropertyDescriptor(cmpArk, "b")?.enumerable).toBe(false);
+      expect(Object.getOwnPropertyDescriptor(cmpArk, "b")?.enumerable).toBe(
+        Object.getOwnPropertyDescriptor(natArk, "b")?.enumerable,
+      );
       expect(Object.getOwnPropertyDescriptor(cmpArk, "b")?.value).toBe(1);
+
+      // When default `c` is already present, BOTH ArkType v2 and v3 preserve non-enumerable `b`.
+      const nonEnumWithC: Record<string, unknown> = { a: "hi", c: "given" };
+      Object.defineProperty(nonEnumWithC, "b", { value: 1, enumerable: false });
+      const cmpArk2 = pair.compiledMod.parseArk!(nonEnumWithC) as Record<string, unknown>;
+      const natArk2 = pair.nativeMod.parseArk!(nonEnumWithC) as Record<string, unknown>;
+      expect(Object.keys(cmpArk2).sort()).toEqual(Object.keys(natArk2).sort());
+      expect(Object.getOwnPropertyDescriptor(cmpArk2, "b")?.enumerable).toBe(false);
+      expect(Object.getOwnPropertyDescriptor(cmpArk2, "b")?.value).toBe(1);
     } finally {
       await pair.cleanup();
     }
@@ -876,12 +887,19 @@ describe("@alloykit/schema differential oracle", () => {
       expect(Object.keys(cmpDel)).toEqual(Object.keys(natDel));
       expect("extra" in cmpDel).toBe(false);
 
-      // Non-enumerable own declared property in "+": "delete" mode preserves enumerable: false in ArkType v2!
-      const nonEnumIn = { b: "ok", extra: 1 } as Record<string, unknown>;
-      Object.defineProperty(nonEnumIn, "a", { value: 7, enumerable: false, writable: true, configurable: true });
-      const cmpNonEnum = delPair.compiledMod.strip!(nonEnumIn) as Record<string, unknown>;
+      // Non-enumerable own declared property in "+": "delete" mode matches native descriptor semantics
+      // (ArkType v2 preserves enumerable: false; ArkType v3 promotes declared own keys to enumerable when stripping).
+      const makeNonEnumIn = () => {
+        const obj = { b: "ok", extra: 1 } as Record<string, unknown>;
+        Object.defineProperty(obj, "a", { value: 7, enumerable: false, writable: true, configurable: true });
+        return obj;
+      };
+      const natNonEnum = delPair.nativeMod.strip!(makeNonEnumIn()) as Record<string, unknown>;
+      const cmpNonEnum = delPair.compiledMod.strip!(makeNonEnumIn()) as Record<string, unknown>;
       expect(cmpNonEnum.a).toBe(7);
-      expect(Object.getOwnPropertyDescriptor(cmpNonEnum, "a")?.enumerable).toBe(false);
+      expect(Object.getOwnPropertyDescriptor(cmpNonEnum, "a")?.enumerable).toBe(
+        Object.getOwnPropertyDescriptor(natNonEnum, "a")?.enumerable,
+      );
       expect("extra" in cmpNonEnum).toBe(false);
 
       // ArkType v3 parity (root node_modules/arktype): strips undeclared own symbols & promotes non-enum declared keys to enumerable: true!

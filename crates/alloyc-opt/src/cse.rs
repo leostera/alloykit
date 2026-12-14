@@ -89,6 +89,15 @@ impl<'a> Visit<'a> for CseVisitor<'_, 'a> {
         self.top_shadowed.pop_to(mark);
     }
 
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.top_shadowed.mark();
+        if let Some(param) = &clause.param {
+            push_binding_names(&param.pattern, &mut self.top_shadowed);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.top_shadowed.pop_to(mark);
+    }
+
     fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
         let mark = self.top_shadowed.mark();
         let mut locals: FxHashSet<String> = FxHashSet::default();

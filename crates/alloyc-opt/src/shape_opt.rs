@@ -1,6 +1,7 @@
 use alloyc_air::TargetProfile;
 use alloyc_mir::{
-    overlaps_any_span, push_stmt_decl_names, unwrap_parens, ByteSpan, ScopeStack, TextEdit,
+    overlaps_any_span, push_binding_names, push_stmt_decl_names, unwrap_parens, ByteSpan,
+    ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, AssignmentTarget, BindingPattern, BlockStatement,
@@ -203,6 +204,15 @@ impl<'a, 'b> Visit<'a> for LocalObjDeleteScan<'a, 'b> {
         let mark = self.scope.mark();
         push_stmt_decl_names(&block.body, &mut self.scope);
         walk::walk_block_statement(self, block);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        if let Some(param) = &clause.param {
+            push_binding_names(&param.pattern, &mut self.scope);
+        }
+        walk::walk_catch_clause(self, clause);
         self.scope.pop_to(mark);
     }
 

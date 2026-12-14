@@ -1,7 +1,7 @@
 use alloyc_air::TargetProfile;
 use alloyc_mir::{
-    analyze_higher_order_vars, overlaps_any_span, pick_safe_prefix, push_stmt_decl_names,
-    unwrap_parens, ByteSpan, ScopeStack, TextEdit,
+    analyze_higher_order_vars, overlaps_any_span, pick_safe_prefix, push_binding_names,
+    push_stmt_decl_names, unwrap_parens, ByteSpan, ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
     AssignmentExpression, AssignmentTarget, BindingPattern, CallExpression, ComputedMemberExpression,
@@ -402,6 +402,15 @@ impl<'a, 'b> Visit<'a> for StringSinkFinder<'a, 'b> {
         self.scope.pop_to(mark);
     }
 
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        if let Some(param) = &clause.param {
+            push_binding_names(&param.pattern, &mut self.scope);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.scope.pop_to(mark);
+    }
+
     fn visit_return_statement(&mut self, stmt: &ReturnStatement<'a>) {
         if let Some(arg) = &stmt.argument {
             self.check_sink_expr(arg);
@@ -512,6 +521,15 @@ impl<'a, 'b> Visit<'a> for SubarrayUseScanner<'a, 'b> {
         let mark = self.scope.mark();
         push_stmt_decl_names(&block.body, &mut self.scope);
         walk::walk_block_statement(self, block);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        if let Some(param) = &clause.param {
+            push_binding_names(&param.pattern, &mut self.scope);
+        }
+        walk::walk_catch_clause(self, clause);
         self.scope.pop_to(mark);
     }
 

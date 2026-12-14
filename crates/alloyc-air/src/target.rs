@@ -108,6 +108,9 @@ pub struct TargetProfile {
     pub string_slice_pin_min_len: usize,
     /// Lower `TextEncoder.encode(s)` to hoisted scratch `.encodeInto(s, buf)` (workerd & Bun ONLY; 2.0-2.6x regression on Node/Deno!).
     pub prefer_text_encoder_encode_into: bool,
+    /// Coalesce repeated optional-chain properties inside object/array literals into a ternary
+    /// (V8 neutral/win; 1.90x slower on JSC/Bun per Audit #17 R2).
+    pub coalesce_opt_chain_literals: bool,
 }
 
 pub const CLOUDFLARE_WORKERD_V8: TargetProfile = TargetProfile {
@@ -142,6 +145,7 @@ pub const CLOUDFLARE_WORKERD_V8: TargetProfile = TargetProfile {
     enable_delete_to_undef: true,
     string_slice_pin_min_len: 13,
     prefer_text_encoder_encode_into: true,
+    coalesce_opt_chain_literals: true,
 };
 
 pub const GOOGLE_CHROMIUM_V8: TargetProfile = TargetProfile {
@@ -176,6 +180,7 @@ pub const GOOGLE_CHROMIUM_V8: TargetProfile = TargetProfile {
     enable_delete_to_undef: true,
     string_slice_pin_min_len: 13,
     prefer_text_encoder_encode_into: false,
+    coalesce_opt_chain_literals: true,
 };
 
 pub const NODEJS_NODE_V8: TargetProfile = TargetProfile {
@@ -210,6 +215,7 @@ pub const NODEJS_NODE_V8: TargetProfile = TargetProfile {
     enable_delete_to_undef: true,
     string_slice_pin_min_len: 13,
     prefer_text_encoder_encode_into: false,
+    coalesce_opt_chain_literals: true,
 };
 
 pub const OVEN_BUN_JSC: TargetProfile = TargetProfile {
@@ -244,6 +250,7 @@ pub const OVEN_BUN_JSC: TargetProfile = TargetProfile {
     enable_delete_to_undef: false,
     string_slice_pin_min_len: 3,
     prefer_text_encoder_encode_into: true,
+    coalesce_opt_chain_literals: false,
 };
 
 pub const APPLE_WEBKIT_JSC: TargetProfile = TargetProfile {
@@ -278,6 +285,7 @@ pub const APPLE_WEBKIT_JSC: TargetProfile = TargetProfile {
     enable_delete_to_undef: false,
     string_slice_pin_min_len: 3,
     prefer_text_encoder_encode_into: false,
+    coalesce_opt_chain_literals: false,
 };
 
 pub const MOZILLA_FIREFOX_SPIDERMONKEY: TargetProfile = TargetProfile {
@@ -312,6 +320,7 @@ pub const MOZILLA_FIREFOX_SPIDERMONKEY: TargetProfile = TargetProfile {
     enable_delete_to_undef: false,
     string_slice_pin_min_len: 13,
     prefer_text_encoder_encode_into: false,
+    coalesce_opt_chain_literals: false,
 };
 
 pub const ORACLE_GRAALJS: TargetProfile = TargetProfile {
@@ -346,6 +355,7 @@ pub const ORACLE_GRAALJS: TargetProfile = TargetProfile {
     enable_delete_to_undef: false,
     string_slice_pin_min_len: 13,
     prefer_text_encoder_encode_into: false,
+    coalesce_opt_chain_literals: false,
 };
 
 pub const GENERIC_ES_ANY: TargetProfile = TargetProfile {
@@ -380,6 +390,7 @@ pub const GENERIC_ES_ANY: TargetProfile = TargetProfile {
     enable_delete_to_undef: false,
     string_slice_pin_min_len: 13,
     prefer_text_encoder_encode_into: false,
+    coalesce_opt_chain_literals: false,
 };
 
 impl TargetProfile {

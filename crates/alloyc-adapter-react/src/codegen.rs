@@ -16,6 +16,7 @@ pub fn emit_react_runtime(
     version: ReactVersion,
     jsx_probe_callee: Option<&str>,
     used: &BTreeSet<ReactRuntimeFeature>,
+    use_bun_escape_html: bool,
 ) -> String {
     if used.is_empty() {
         return String::new();
@@ -35,7 +36,7 @@ pub fn emit_react_runtime(
         parts.push(emit_element_symbol_decl(refs, version, jsx_probe_callee));
     }
     if effective.contains(&ReactRuntimeFeature::EscapeHtml) {
-        parts.push(emit_escape_html_fn(refs));
+        parts.push(emit_escape_html_fn(refs, use_bun_escape_html));
     }
     if effective.contains(&ReactRuntimeFeature::AttrHelper) {
         parts.push(emit_attr_helper_fn(refs));
@@ -76,7 +77,13 @@ fn emit_element_symbol_decl(
     }
 }
 
-fn emit_escape_html_fn(refs: &ReactRuntimeRefs) -> String {
+fn emit_escape_html_fn(refs: &ReactRuntimeRefs, use_bun_escape_html: bool) -> String {
+    if use_bun_escape_html {
+        return format!(
+            "function {esc}(v){{return Bun.escapeHTML(\"\"+v)}}",
+            esc = refs.esc,
+        );
+    }
     format!(
         "function {esc}(v){{const s=\"\"+v;let i=0,l=s.length,o=\"\",a=0;for(;i<l;i++){{const c=s.charCodeAt(i);let e;if(c===38)e=\"&amp;\";else if(c===60)e=\"&lt;\";else if(c===62)e=\"&gt;\";else if(c===34)e=\"&quot;\";else if(c===39)e=\"&#x27;\";else continue;if(a!==i)o+=s.slice(a,i);o+=e;a=i+1}}return a===0?s:a!==l?o+s.slice(a):o}}",
         esc = refs.esc,
@@ -954,5 +961,37 @@ pub(crate) fn can_produce_text(node: &SsrNodeIr) -> bool {
         | SsrNodeIr::DynamicRawHtml(_)
         | SsrNodeIr::Element { .. }
         | SsrNodeIr::HelperCall { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bun_target_emits_bun_escape_html_helper() {
+        let refs = ReactRuntimeRefs {
+            prefix: "__ak".to_string(),
+            el_sym: "__ak_el".to_string(),
+            esc: "__ak_esc".to_string(),
+            attr: "__ak_attr".to_string(),
+            style: "__ak_style".to_string(),
+            child_static: "__ak_cs".to_string(),
+            child_hydrate: "__ak_ch".to_string(),
+        };
+        let mut used = BTreeSet::new();
+        used.insert(ReactRuntimeFeature::EscapeHtml);
+
+        let bun_rt = emit_react_runtime(&refs, ReactVersion::React19, None, &used, true);
+        assert!(
+            bun_rt.contains("Bun.escapeHTML(\"\"+v)"),
+            "Bun target should emit Bun.escapeHTML wrapper:\n{bun_rt}"
+        );
+
+        let generic_rt = emit_react_runtime(&refs, ReactVersion::React19, None, &used, false);
+        assert!(
+            !generic_rt.contains("Bun.escapeHTML") && generic_rt.contains("charCodeAt"),
+            "Non-Bun targets should emit JS charCode escape loop:\n{generic_rt}"
+        );
     }
 }

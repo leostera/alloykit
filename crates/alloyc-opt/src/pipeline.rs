@@ -18,7 +18,7 @@ use crate::esm_sweep::{compute_dead_export_edits, compute_dead_import_edits};
 use crate::fn_merge::run_fn_merge_pass_for_target;
 use crate::for_of::run_for_of_pass;
 use crate::fuel_eval::run_fuel_eval_pass;
-use crate::guard_merge::run_guard_merge_pass;
+use crate::guard_merge::run_guard_merge_pass_for_target;
 use crate::inline::run_inline_mapped;
 use crate::ipsccp::run_ipsccp_pass;
 use crate::lambda_lift::run_lambda_lift_mapped;
@@ -317,38 +317,34 @@ fn finish_from_parsed<'a>(
             first_dirty = Some((next_stage, cf0.edits));
         }
     }
+    let is_size_preset = options.target.optimize == OptimizePreset::Size;
     if first_dirty.is_none() {
         let mut batch_edits: Vec<TextEdit> = Vec::new();
         let cn0 = run_collapse_ns_pass(&program, code);
-        if !cn0.edits.is_empty() {
+        if !cn0.edits.is_empty() && merge_non_overlapping_edits(&mut batch_edits, cn0.edits) {
             const_fold_sites += cn0.collapsed_sites;
-            merge_non_overlapping_edits(&mut batch_edits, cn0.edits);
         }
         let dv0 = run_devirt_pass_for_target(&program, code, &options.target);
-        if !dv0.edits.is_empty() {
+        if !dv0.edits.is_empty() && merge_non_overlapping_edits(&mut batch_edits, dv0.edits) {
             const_fold_sites += dv0.devirtualized_calls;
-            merge_non_overlapping_edits(&mut batch_edits, dv0.edits);
         }
         let uc0 = run_uncurry_pass_for_target(&program, code, &options.target);
-        if !uc0.edits.is_empty() {
+        if !uc0.edits.is_empty() && merge_non_overlapping_edits(&mut batch_edits, uc0.edits) {
             const_fold_sites += uc0.uncurried_functions;
-            merge_non_overlapping_edits(&mut batch_edits, uc0.edits);
         }
         if !batch_edits.is_empty() {
             first_dirty = Some((4, batch_edits));
         }
     }
-    if first_dirty.is_none() {
+    if first_dirty.is_none() && !is_size_preset {
         let mut batch_edits: Vec<TextEdit> = Vec::new();
         let df0 = run_deforest_mapped(&program, code, &options.target, &mut origins);
-        if !df0.edits.is_empty() {
+        if !df0.edits.is_empty() && merge_non_overlapping_edits(&mut batch_edits, df0.edits) {
             const_fold_sites += df0.compiled_sites;
-            merge_non_overlapping_edits(&mut batch_edits, df0.edits);
         }
         let fo0 = run_for_of_pass(&program, code);
-        if !fo0.edits.is_empty() {
+        if !fo0.edits.is_empty() && merge_non_overlapping_edits(&mut batch_edits, fo0.edits) {
             const_fold_sites += fo0.lowered_loops;
-            merge_non_overlapping_edits(&mut batch_edits, fo0.edits);
         }
         if !batch_edits.is_empty() {
             first_dirty = Some((5, batch_edits));
@@ -368,14 +364,14 @@ fn finish_from_parsed<'a>(
             first_dirty = Some((7, ap0.edits));
         }
     }
-    if first_dirty.is_none() {
+    if first_dirty.is_none() && !is_size_preset {
         let bs0 = run_bag_specialize_pass(&program, code, &options.target);
         if !bs0.edits.is_empty() {
             const_fold_sites += bs0.specialized_clones + bs0.rewritten_calls;
             first_dirty = Some((9, bs0.edits));
         }
     }
-    if first_dirty.is_none() {
+    if first_dirty.is_none() && !is_size_preset {
         let sp0 = run_specialize_pass_for_target(&program, code, &options.target);
         if !sp0.edits.is_empty() {
             const_fold_sites += sp0.specialized_clones;
@@ -419,10 +415,11 @@ fn finish_from_parsed<'a>(
             const_fold_sites += sr0.scalarized_sites;
             merge_non_overlapping_edits(&mut batch_edits, sr0.edits);
         }
-        let tc0 = run_trmc_mapped(&program, code, &mut origins);
-        if !tc0.edits.is_empty() {
-            const_fold_sites += tc0.compiled_sites;
-            merge_non_overlapping_edits(&mut batch_edits, tc0.edits);
+        if !is_size_preset {
+            let tc0 = run_trmc_mapped(&program, code, &mut origins);
+            if !tc0.edits.is_empty() && merge_non_overlapping_edits(&mut batch_edits, tc0.edits) {
+                const_fold_sites += tc0.compiled_sites;
+            }
         }
         if !batch_edits.is_empty() {
             first_dirty = Some((13, batch_edits));
@@ -502,20 +499,20 @@ fn finish_from_parsed<'a>(
     }
     if first_dirty.is_none() {
         let mut batch_edits: Vec<TextEdit> = Vec::new();
-        let lu0 = run_loop_unswitch_pass(&program, code, &options.target);
-        if !lu0.edits.is_empty() {
-            const_fold_sites += lu0.unswitched_loops;
-            merge_non_overlapping_edits(&mut batch_edits, lu0.edits);
+        if !is_size_preset {
+            let lu0 = run_loop_unswitch_pass(&program, code, &options.target);
+            if !lu0.edits.is_empty() && merge_non_overlapping_edits(&mut batch_edits, lu0.edits) {
+                const_fold_sites += lu0.unswitched_loops;
+            }
+            let dt0 = run_dispatch_pass(&program, code, &options.target);
+            if !dt0.edits.is_empty() && merge_non_overlapping_edits(&mut batch_edits, dt0.edits) {
+                const_fold_sites += dt0.lowered_sites;
+            }
         }
-        let dt0 = run_dispatch_pass(&program, code, &options.target);
-        if !dt0.edits.is_empty() {
-            const_fold_sites += dt0.lowered_sites;
-            merge_non_overlapping_edits(&mut batch_edits, dt0.edits);
-        }
-        let gm0 = run_guard_merge_pass(&program, code);
-        if !gm0.edits.is_empty() {
-            const_fold_sites += gm0.total_sites();
-            merge_non_overlapping_edits(&mut batch_edits, gm0.edits);
+        let gm0 = run_guard_merge_pass_for_target(&program, code, &options.target);
+        let gm0_sites = gm0.total_sites();
+        if !gm0.edits.is_empty() && merge_non_overlapping_edits(&mut batch_edits, gm0.edits) {
+            const_fold_sites += gm0_sites;
         }
         if !batch_edits.is_empty() {
             first_dirty = Some((21, batch_edits));
@@ -698,15 +695,21 @@ fn finish_from_parsed<'a>(
                     batch
                 }
                 4 => {
-                    let mut batch = Vec::new();
-                    let df = run_deforest_mapped(&parsed.program, &cur_code, &options.target, &mut origins);
-                    const_fold_sites += df.compiled_sites;
-                    merge_non_overlapping_edits(&mut batch, df.edits);
-                    let fo = run_for_of_pass(&parsed.program, &cur_code);
-                    const_fold_sites += fo.lowered_loops;
-                    merge_non_overlapping_edits(&mut batch, fo.edits);
                     stage = 5;
-                    batch
+                    if is_size_preset {
+                        Vec::new()
+                    } else {
+                        let mut batch = Vec::new();
+                        let df = run_deforest_mapped(&parsed.program, &cur_code, &options.target, &mut origins);
+                        if !df.edits.is_empty() && merge_non_overlapping_edits(&mut batch, df.edits) {
+                            const_fold_sites += df.compiled_sites;
+                        }
+                        let fo = run_for_of_pass(&parsed.program, &cur_code);
+                        if !fo.edits.is_empty() && merge_non_overlapping_edits(&mut batch, fo.edits) {
+                            const_fold_sites += fo.lowered_loops;
+                        }
+                        batch
+                    }
                 }
                 5 => {
                     let ip = run_ipsccp_pass(&parsed.program, &cur_code);
@@ -727,16 +730,24 @@ fn finish_from_parsed<'a>(
                     cf.edits
                 }
                 8 => {
-                    let bs = run_bag_specialize_pass(&parsed.program, &cur_code, &options.target);
-                    const_fold_sites += bs.specialized_clones + bs.rewritten_calls;
                     stage = 9;
-                    bs.edits
+                    if is_size_preset {
+                        Vec::new()
+                    } else {
+                        let bs = run_bag_specialize_pass(&parsed.program, &cur_code, &options.target);
+                        const_fold_sites += bs.specialized_clones + bs.rewritten_calls;
+                        bs.edits
+                    }
                 }
                 9 => {
-                    let sp = run_specialize_pass_for_target(&parsed.program, &cur_code, &options.target);
-                    const_fold_sites += sp.specialized_clones;
                     stage = 10;
-                    sp.edits
+                    if is_size_preset {
+                        Vec::new()
+                    } else {
+                        let sp = run_specialize_pass_for_target(&parsed.program, &cur_code, &options.target);
+                        const_fold_sites += sp.specialized_clones;
+                        sp.edits
+                    }
                 }
                 10 => {
                     let inl = run_inline_mapped(&parsed.program, &cur_code, &options.target, &mut origins);
@@ -761,11 +772,15 @@ fn finish_from_parsed<'a>(
                 12 => {
                     let mut batch = Vec::new();
                     let sr = run_sroa_pass(&parsed.program, &cur_code);
-                    const_fold_sites += sr.scalarized_sites;
-                    merge_non_overlapping_edits(&mut batch, sr.edits);
-                    let tc = run_trmc_mapped(&parsed.program, &cur_code, &mut origins);
-                    const_fold_sites += tc.compiled_sites;
-                    merge_non_overlapping_edits(&mut batch, tc.edits);
+                    if !sr.edits.is_empty() && merge_non_overlapping_edits(&mut batch, sr.edits) {
+                        const_fold_sites += sr.scalarized_sites;
+                    }
+                    if !is_size_preset {
+                        let tc = run_trmc_mapped(&parsed.program, &cur_code, &mut origins);
+                        if !tc.edits.is_empty() && merge_non_overlapping_edits(&mut batch, tc.edits) {
+                            const_fold_sites += tc.compiled_sites;
+                        }
+                    }
                     stage = 13;
                     batch
                 }
@@ -834,15 +849,21 @@ fn finish_from_parsed<'a>(
                 }
                 20 => {
                     let mut batch = Vec::new();
-                    let lu = run_loop_unswitch_pass(&parsed.program, &cur_code, &options.target);
-                    const_fold_sites += lu.unswitched_loops;
-                    merge_non_overlapping_edits(&mut batch, lu.edits);
-                    let dt = run_dispatch_pass(&parsed.program, &cur_code, &options.target);
-                    const_fold_sites += dt.lowered_sites;
-                    merge_non_overlapping_edits(&mut batch, dt.edits);
-                    let gm = run_guard_merge_pass(&parsed.program, &cur_code);
-                    const_fold_sites += gm.total_sites();
-                    merge_non_overlapping_edits(&mut batch, gm.edits);
+                    if !is_size_preset {
+                        let lu = run_loop_unswitch_pass(&parsed.program, &cur_code, &options.target);
+                        if !lu.edits.is_empty() && merge_non_overlapping_edits(&mut batch, lu.edits) {
+                            const_fold_sites += lu.unswitched_loops;
+                        }
+                        let dt = run_dispatch_pass(&parsed.program, &cur_code, &options.target);
+                        if !dt.edits.is_empty() && merge_non_overlapping_edits(&mut batch, dt.edits) {
+                            const_fold_sites += dt.lowered_sites;
+                        }
+                    }
+                    let gm = run_guard_merge_pass_for_target(&parsed.program, &cur_code, &options.target);
+                    let gm_sites = gm.total_sites();
+                    if !gm.edits.is_empty() && merge_non_overlapping_edits(&mut batch, gm.edits) {
+                        const_fold_sites += gm_sites;
+                    }
                     stage = 21;
                     batch
                 }

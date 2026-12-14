@@ -1,5 +1,6 @@
 use alloyc_mir::{
-    overlaps_any_span, push_stmt_decl_names, unwrap_parens, ByteSpan, ScopeStack, TextEdit,
+    overlaps_any_span, push_binding_names, push_stmt_decl_names, unwrap_parens, ByteSpan,
+    ScopeStack, TextEdit,
 };
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, AssignmentOperator, AssignmentTarget,
@@ -521,6 +522,15 @@ impl<'a> Visit<'a> for TypedArrayVisitor<'a> {
         walk::walk_block_statement(self, block);
         self.scope.pop_to(mark);
     }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        if let Some(param) = &clause.param {
+            push_binding_names(&param.pattern, &mut self.scope);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.scope.pop_to(mark);
+    }
 }
 
 enum LoopBound<'a> {
@@ -639,6 +649,15 @@ impl<'a> Visit<'a> for ReadonlyViewScan<'a> {
         let mark = self.scope.mark();
         push_stmt_decl_names(&block.body, &mut self.scope);
         walk::walk_block_statement(self, block);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        if let Some(param) = &clause.param {
+            push_binding_names(&param.pattern, &mut self.scope);
+        }
+        walk::walk_catch_clause(self, clause);
         self.scope.pop_to(mark);
     }
 
@@ -775,6 +794,15 @@ impl<'a> Visit<'a> for TaEscapeOrDetachScan<'a> {
         self.scope.pop_to(mark);
     }
 
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        if let Some(param) = &clause.param {
+            push_binding_names(&param.pattern, &mut self.scope);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.scope.pop_to(mark);
+    }
+
     fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
         let mark = self.scope.mark();
         if let Some(id) = &func.id {
@@ -865,6 +893,15 @@ impl<'a> Visit<'a> for TaMutationScan<'a> {
         let mark = self.scope.mark();
         push_stmt_decl_names(&block.body, &mut self.scope);
         walk::walk_block_statement(self, block);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        if let Some(param) = &clause.param {
+            push_binding_names(&param.pattern, &mut self.scope);
+        }
+        walk::walk_catch_clause(self, clause);
         self.scope.pop_to(mark);
     }
 

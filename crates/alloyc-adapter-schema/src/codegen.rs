@@ -98,7 +98,10 @@ struct EmitCtx<'a> {
 pub const VALIBOT_SHARED_HELPERS: &str = "\nfunction __ak_vpath(p){if(!p||!p.length)return undefined;return p.map(k=>({type:typeof k===\"number\"?\"array\":\"object\",origin:\"value\",key:k}))}\nfunction __ak_vfiss(v,a,m,p){if(!a||!a.length)return[{kind:\"validation\",type:\"custom\",input:v,expected:\"valid\",received:typeof v,message:m,path:__ak_vpath(p)}];for(let i=0;i<a.length;i++){a[i].input=v;a[i].received=typeof v;a[i].path=__ak_vpath(a[i].path)}return a}\n";
 
 /// Shared Zod error constructor hoisted once per bundle when >= 2 Zod schemas compile AOT.
-pub const ZOD_SHARED_HELPERS: &str = "\nfunction __ak_zerr(a,m,p){const iss=(a&&a.length)?a:[{code:\"custom\",path:p||[],message:m}];const e=new Error(JSON.stringify(iss));e.name=\"ZodError\";e.issues=iss;e.flatten=function(mp){const fe=[],fl={};for(let i=0;i<iss.length;i++){const x=iss[i],v=mp?mp(x):x.message;if(x.path&&x.path.length){const k=x.path[0];(fl[k]||(fl[k]=[])).push(v)}else fe.push(v)}return{formErrors:fe,fieldErrors:fl}};e.format=function(mp){const f={_errors:[]};for(let i=0;i<iss.length;i++){const x=iss[i],v=mp?mp(x):x.message;let cur=f;const pt=x.path||[];for(let j=0;j<pt.length;j++){const k=pt[j];if(!cur[k])cur[k]={_errors:[]};cur=cur[k]}cur._errors.push(v)}return f};return e}\n";
+/// Uses a lazily-initialized shared prototype extending `Error.prototype` with lazy `message`
+/// and `stack` getters and prototype `.flatten()`/`.format()` methods (Audit #17 P5: ~6 ns/op
+/// on invalid `safeParse` vs ~1845 ns/op eager `new Error(JSON.stringify(iss))`).
+pub const ZOD_SHARED_HELPERS: &str = "\nfunction __ak_zerr(a,m,p){let z=__ak_zerr._p;if(!z){z=Object.create(Error.prototype);Object.defineProperties(z,{name:{value:\"ZodError\",writable:true,configurable:true},message:{get(){return JSON.stringify(this.issues)},set(v){Object.defineProperty(this,\"message\",{value:v,writable:true,enumerable:true,configurable:true})},enumerable:true,configurable:true},stack:{get(){const s=new Error(this.message).stack;Object.defineProperty(this,\"stack\",{value:s,writable:true,configurable:true});return s},set(v){Object.defineProperty(this,\"stack\",{value:v,writable:true,configurable:true})},configurable:true},flatten:{value(mp){const fe=[],fl={},iss=this.issues;for(let i=0;i<iss.length;i++){const x=iss[i],v=mp?mp(x):x.message;if(x.path&&x.path.length){const k=x.path[0];(fl[k]||(fl[k]=[])).push(v)}else fe.push(v)}return{formErrors:fe,fieldErrors:fl}},writable:true,configurable:true},format:{value(mp){const f={_errors:[]},iss=this.issues;for(let i=0;i<iss.length;i++){const x=iss[i],v=mp?mp(x):x.message;let cur=f;const pt=x.path||[];for(let j=0;j<pt.length;j++){const k=pt[j];if(!cur[k])cur[k]={_errors:[]};cur=cur[k]}cur._errors.push(v)}return f},writable:true,configurable:true}});__ak_zerr._p=z}const e=Object.create(z);e.issues=(a&&a.length)?a:[{code:\"custom\",path:p||[],message:m}];return e}\n";
 
 /// Emit a zero-eval, monomorphic, V8/JSC-optimized Zod-compatible parser object expression
 /// supporting `.parse`, `.safeParse`, `.parseAsync`, `.safeParseAsync`, `.is`, and Standard Schema v1 (`~standard`).
@@ -439,7 +442,7 @@ fn emit_parser_core(
             format!("__ak_zerr({err_issues},{err_msg},{err_path})")
         } else {
             out.push_str(&format!(
-                "function _mkErr(){{const iss=({err_issues}&&{err_issues}.length)?{err_issues}:[{{code:\"custom\",path:{err_path}||[],message:{err_msg}}}];const e=new Error(JSON.stringify(iss));e.name=\"ZodError\";e.issues=iss;e.flatten=function(mp){{const fe=[],fl={{}};for(let i=0;i<iss.length;i++){{const x=iss[i],v=mp?mp(x):x.message;if(x.path&&x.path.length){{const k=x.path[0];(fl[k]||(fl[k]=[])).push(v)}}else fe.push(v)}}return{{formErrors:fe,fieldErrors:fl}}}};e.format=function(mp){{const f={{_errors:[]}};for(let i=0;i<iss.length;i++){{const x=iss[i],v=mp?mp(x):x.message;let cur=f;const pt=x.path||[];for(let j=0;j<pt.length;j++){{const k=pt[j];if(!cur[k])cur[k]={{_errors:[]}};cur=cur[k]}}cur._errors.push(v)}}return f}};return e}}\n"
+                "function _mkErr(){{let z=_mkErr._p;if(!z){{z=Object.create(Error.prototype);Object.defineProperties(z,{{name:{{value:\"ZodError\",writable:true,configurable:true}},message:{{get(){{return JSON.stringify(this.issues)}},set(v){{Object.defineProperty(this,\"message\",{{value:v,writable:true,enumerable:true,configurable:true}})}},enumerable:true,configurable:true}},stack:{{get(){{const s=new Error(this.message).stack;Object.defineProperty(this,\"stack\",{{value:s,writable:true,configurable:true}});return s}},set(v){{Object.defineProperty(this,\"stack\",{{value:v,writable:true,configurable:true}})}},configurable:true}},flatten:{{value(mp){{const fe=[],fl={{}},iss=this.issues;for(let i=0;i<iss.length;i++){{const x=iss[i],v=mp?mp(x):x.message;if(x.path&&x.path.length){{const k=x.path[0];(fl[k]||(fl[k]=[])).push(v)}}else fe.push(v)}}return{{formErrors:fe,fieldErrors:fl}}}},writable:true,configurable:true}},format:{{value(mp){{const f={{_errors:[]}},iss=this.issues;for(let i=0;i<iss.length;i++){{const x=iss[i],v=mp?mp(x):x.message;let cur=f;const pt=x.path||[];for(let j=0;j<pt.length;j++){{const k=pt[j];if(!cur[k])cur[k]={{_errors:[]}};cur=cur[k]}}cur._errors.push(v)}}return f}},writable:true,configurable:true}}}});_mkErr._p=z}}const e=Object.create(z);e.issues=({err_issues}&&{err_issues}.length)?{err_issues}:[{{code:\"custom\",path:{err_path}||[],message:{err_msg}}}];return e}}\n"
             ));
             "_mkErr()".to_string()
         };
@@ -608,7 +611,11 @@ fn emit_object_body(spec: ObjectEmitSpec<'_>, ectx: &EmitCtx<'_>, st: &mut EmitS
     let err_sym = ectx.err_sym;
     let fail_fn = ectx.fail_fn;
     let err_path = ectx.err_path;
-    let effective_mode = if strict { ObjectMode::Strict } else { mode };
+    let effective_mode = if strict && mode != ObjectMode::ArkStrictV3 {
+        ObjectMode::Strict
+    } else {
+        mode
+    };
 
     let obj_err_code = type_err_code(ectx.vendor, "object");
     // Audit #17 P0.9 (`v4`): Valibot `v.object` / `v.strictObject` / `v.looseObject` accept
@@ -624,7 +631,7 @@ fn emit_object_body(spec: ObjectEmitSpec<'_>, ectx: &EmitCtx<'_>, st: &mut EmitS
     };
 
     if preserve_descriptors {
-        if effective_mode == ObjectMode::Strict && !skip_strict_check {
+        if matches!(effective_mode, ObjectMode::Strict | ObjectMode::ArkStrictV3) && !skip_strict_check {
             let allowed: Vec<String> = fields
                 .iter()
                 .map(|f| format!("k!=={}", js_str(&f.key)))
@@ -639,6 +646,64 @@ fn emit_object_body(spec: ObjectEmitSpec<'_>, ectx: &EmitCtx<'_>, st: &mut EmitS
                     allowed.join("&&")
                 ));
             }
+        }
+        if matches!(effective_mode, ObjectMode::ArkStrictV3 | ObjectMode::ArkPassthroughV3) {
+            b.push_str("let _m=0;");
+            for (fi, f) in fields.iter().enumerate() {
+                let f_fn = emit_node_fn(&f.schema, ectx, st);
+                let fv = format!("_f{fi}");
+                let hv = format!("_h{fi}");
+                let read = prop_access("v", &f.key);
+                let key_js = js_str(&f.key);
+                if is_optional_like(&f.schema) {
+                    b.push_str(&format!(
+                        "const {hv}=Object.prototype.hasOwnProperty.call(v,{key_js});let {fv};if({hv}){{const _r={read};{fv}={f_fn}(_r);if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}if({fv}!==_r)_m=1}}"
+                    ));
+                } else if matches!(f.schema, SchemaIr::Default { .. }) {
+                    b.push_str(&format!(
+                        "const {hv}=Object.prototype.hasOwnProperty.call(v,{key_js});const _r{fi}={hv}?{read}:undefined;const {fv}={f_fn}(_r{fi});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}if(!{hv}||{fv}!==_r{fi})_m=1;"
+                    ));
+                } else {
+                    b.push_str(&format!(
+                        "const _r{fi}={read};const {fv}={f_fn}(_r{fi});if({fv}==={err_sym}){{{err_path}={err_path}?[{key_js},...{err_path}]:[{key_js}];return {err_sym}}}if({fv}!==_r{fi})_m=1;"
+                    ));
+                }
+            }
+            b.push_str("if(!_m)return v;const _o=Object.create(Object.getPrototypeOf(v));");
+            if effective_mode == ObjectMode::ArkStrictV3 {
+                b.push_str(
+                    "for(const _k of Object.getOwnPropertySymbols(v))if(Object.prototype.propertyIsEnumerable.call(v,_k))Object.defineProperty(_o,_k,{value:v[_k],enumerable:true,writable:true,configurable:true});",
+                );
+            } else {
+                let known: Vec<String> = fields
+                    .iter()
+                    .map(|f| format!("_k!=={}", js_str(&f.key)))
+                    .collect();
+                let skip_known = if known.is_empty() {
+                    String::new()
+                } else {
+                    format!("&&({})", known.join("&&"))
+                };
+                b.push_str(&format!(
+                    "for(const _k of Reflect.ownKeys(v))if(Object.prototype.propertyIsEnumerable.call(v,_k){skip_known})Object.defineProperty(_o,_k,{{value:v[_k],enumerable:true,writable:true,configurable:true}});"
+                ));
+            }
+            for (fi, f) in fields.iter().enumerate() {
+                let fv = format!("_f{fi}");
+                let hv = format!("_h{fi}");
+                let key_js = js_str(&f.key);
+                if is_optional_like(&f.schema) {
+                    b.push_str(&format!(
+                        "if({hv})Object.defineProperty(_o,{key_js},{{value:{fv},enumerable:true,writable:true,configurable:true}});"
+                    ));
+                } else {
+                    b.push_str(&format!(
+                        "Object.defineProperty(_o,{key_js},{{value:{fv},enumerable:true,writable:true,configurable:true}});"
+                    ));
+                }
+            }
+            b.push_str("return _o;");
+            return b;
         }
         if effective_mode == ObjectMode::ArkDeleteV3 {
             b.push_str("const _o=Object.create(Object.getPrototypeOf(v));");
@@ -1407,8 +1472,8 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                     },
                 ) = (left.as_ref(), right.as_ref())
             {
-                let l_strict = *ls || *lm == ObjectMode::Strict;
-                let r_strict = *rs || *rm == ObjectMode::Strict;
+                let l_strict = *ls || matches!(*lm, ObjectMode::Strict | ObjectMode::ArkStrictV3);
+                let r_strict = *rs || matches!(*rm, ObjectMode::Strict | ObjectMode::ArkStrictV3);
                 let mut b = format!(
                     "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(\"Expected object\");"
                 );
@@ -1671,7 +1736,7 @@ fn emit_yup_cast_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> St
                     b.push_str(&set_stmt);
                 }
             }
-            if !*strict && *mode == ObjectMode::Passthrough {
+            if !*strict && matches!(*mode, ObjectMode::Passthrough | ObjectMode::ArkPassthroughV3) {
                 let known: Vec<String> = fields
                     .iter()
                     .map(|f| format!("k!=={}", js_str(&f.key)))
@@ -1750,8 +1815,8 @@ mod audit17_codegen_tests {
             "C13: Zod min/length must check Unicode code-point length:\n{js}"
         );
         assert!(
-            js.contains("e.flatten=function") && js.contains("e.format=function"),
-            "C15: ZodError must expose .flatten() and .format():\n{js}"
+            js.contains("flatten:{value(mp)") && js.contains("format:{value(mp)"),
+            "C15/P5: ZodError prototype must expose .flatten() and .format():\n{js}"
         );
 
         let script = format!(
@@ -1761,7 +1826,11 @@ mod audit17_codegen_tests {
              const rMulti = s.safeParse({{ min2: 123, len2: 456 }});\n\
              if (rEmojiFail.success !== false) throw new Error('expected min(2) to reject 1 emoji');\n\
              if (rEmojiOk.success !== true) throw new Error('expected min(2)+length(2) to accept 2 emoji');\n\
+             if (!(rMulti.error instanceof Error)) throw new Error('expected Error instance');\n\
+             if (rMulti.error.name !== 'ZodError') throw new Error('expected ZodError name');\n\
              if (rMulti.error.issues.length !== 2) throw new Error('expected 2 issues');\n\
+             if (JSON.parse(rMulti.error.message).length !== 2) throw new Error('lazy message mismatch');\n\
+             if (typeof rMulti.error.stack !== 'string' || !rMulti.error.stack.length) throw new Error('lazy stack missing');\n\
              const fl = rMulti.error.flatten();\n\
              const fm = rMulti.error.format();\n\
              if (!fl.fieldErrors.min2?.length || !fl.fieldErrors.len2?.length) throw new Error('flatten missing fields');\n\

@@ -725,6 +725,18 @@ impl<'a> Visit<'a> for CanonicalBodyVisitor<'_, 'a> {
         self.inner_decls.pop_to(mark);
     }
 
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.inner_decls.mark();
+        self.nested_depth += 1;
+        if let Some(param) = &clause.param {
+            self.check_not_shadowing_param(&param.pattern);
+            push_binding_names(&param.pattern, &mut self.inner_decls);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.nested_depth -= 1;
+        self.inner_decls.pop_to(mark);
+    }
+
     fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
         let mark = self.inner_decls.mark();
         self.nested_depth += 1;

@@ -86,9 +86,11 @@ pub fn sourcemap_path_for(js_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+
 fn collect_recursive(
     root: &Path,
     current: &Path,
+    exclude_dir: Option<&Path>,
     all_files: &mut Vec<PathBuf>,
 ) -> Result<(), CliError> {
     let entries = fs::read_dir(current).map_err(|source| CliError::ReadDir {
@@ -106,8 +108,14 @@ fn collect_recursive(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n == ".git");
-            if !is_git {
-                collect_recursive(root, &path, all_files)?;
+            let is_excluded = exclude_dir.is_some_and(|ex| {
+                path == ex
+                    || fs::canonicalize(&path)
+                        .ok()
+                        .is_some_and(|canon| canon == ex)
+            });
+            if !is_git && !is_excluded {
+                collect_recursive(root, &path, exclude_dir, all_files)?;
             }
         } else if path.is_file()
             && let Ok(rel) = path.strip_prefix(root)
@@ -119,8 +127,33 @@ fn collect_recursive(
 }
 
 pub fn discover_directory_files(root: &Path) -> Result<DiscoveredFiles, CliError> {
+    discover_directory_files_excluding(root, None)
+}
+
+pub fn discover_directory_files_excluding(
+    root: &Path,
+    exclude_output_dir: Option<&Path>,
+) -> Result<DiscoveredFiles, CliError> {
+    let canon_root = fs::canonicalize(root).ok();
+    let canon_exclude = exclude_output_dir.and_then(|ex| {
+        let resolved = fs::canonicalize(ex).unwrap_or_else(|_| {
+            if ex.is_absolute() {
+                ex.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(ex))
+                    .unwrap_or_else(|_| ex.to_path_buf())
+            }
+        });
+        // Never exclude root itself (in-place mode `-o dist` with input `dist`).
+        if canon_root.as_deref() == Some(resolved.as_path()) || root == ex {
+            None
+        } else {
+            Some(resolved)
+        }
+    });
     let mut all_files = Vec::new();
-    collect_recursive(root, root, &mut all_files)?;
+    collect_recursive(root, root, canon_exclude.as_deref(), &mut all_files)?;
     all_files.sort();
 
     let mut js_chunks = Vec::new();
@@ -664,7 +697,7 @@ pub fn compile_directory(
     config: DirCompileConfig,
 ) -> Result<DirectoryReport, CliError> {
     let t_start = Instant::now();
-    let discovered = discover_directory_files(input_dir)?;
+    let discovered = discover_directory_files_excluding(input_dir, Some(output_dir))?;
     if discovered.js_chunks.is_empty() {
         return Err(CliError::NoChunksFound(input_dir.to_path_buf()));
     }
@@ -761,4 +794,37 @@ pub fn compile_directory(
         savings: SavingsSummary::from_counts(total_in, total_out, total_in_gz, total_out_gz),
         chunks,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discover_excludes_nested_output_dir_but_allows_in_place() {
+        let tmp = std::env::temp_dir().join(format!(
+            "alloyc_dir_excl_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let nested_out = tmp.join("opt");
+        fs::create_dir_all(&nested_out).unwrap();
+        fs::write(tmp.join("entry.mjs"), "export const x = 1;\n").unwrap();
+        fs::write(tmp.join("notice.txt"), "hello\n").unwrap();
+        fs::write(nested_out.join("entry.mjs"), "export const x = 1;\n").unwrap();
+        fs::write(nested_out.join("notice.txt"), "hello\n").unwrap();
+
+        let excl = discover_directory_files_excluding(&tmp, Some(&nested_out)).unwrap();
+        assert_eq!(excl.js_chunks, vec![PathBuf::from("entry.mjs")]);
+        assert_eq!(excl.assets, vec![PathBuf::from("notice.txt")]);
+
+        // In-place mode (-o dist with input dist) must not exclude root itself.
+        let in_place = discover_directory_files_excluding(&tmp, Some(&tmp)).unwrap();
+        assert_eq!(in_place.js_chunks.len(), 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

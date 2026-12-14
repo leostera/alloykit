@@ -1,7 +1,7 @@
 use alloyc_air::TargetProfile;
 use alloyc_mir::{
-    overlaps_any_span, pick_safe_prefix, push_binding_names, push_stmt_decl_names, unwrap_parens,
-    ByteSpan, ScopeStack, TextEdit,
+    pick_safe_prefix, push_binding_names, push_stmt_decl_names, unwrap_parens, ByteSpan,
+    ScopeStack, SpanSet, TextEdit,
 };
 use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentTarget, BindingPattern, BlockStatement, Expression,
@@ -160,7 +160,7 @@ pub fn run_lazy_rodata_pass(
     let use_json_parse = target.lazy_rodata_use_json_parse && !json_shadowed;
 
     let mut edits: Vec<TextEdit> = Vec::new();
-    let mut claimed: Vec<ByteSpan> = Vec::new();
+    let mut claimed = SpanSet::new();
     let mut deferred_literals = 0usize;
     let mut rewritten_reads = 0usize;
 
@@ -179,7 +179,7 @@ pub fn run_lazy_rodata_pass(
             continue;
         }
         let decl_span = ByteSpan::new(cand.stmt_start, cand.stmt_end);
-        if overlaps_any_span(&claimed, decl_span) {
+        if claimed.overlaps(decl_span) {
             continue;
         }
 
@@ -199,7 +199,7 @@ pub fn run_lazy_rodata_pass(
 
         let mut all_ok = true;
         for site in read_sites {
-            if overlaps_any_span(&claimed, ByteSpan::new(site.start, site.end)) {
+            if claimed.overlaps(ByteSpan::new(site.start, site.end)) {
                 all_ok = false;
                 break;
             }
@@ -208,14 +208,14 @@ pub fn run_lazy_rodata_pass(
             continue;
         }
 
-        claimed.push(decl_span);
+        claimed.try_insert(decl_span);
         edits.push(TextEdit::new(
             cand.stmt_start,
             cand.stmt_end,
             format!("let {cache_var};function {getter_fn}(){{return {cache_var}??={init_rhs}}}"),
         ));
         for site in read_sites {
-            claimed.push(ByteSpan::new(site.start, site.end));
+            claimed.try_insert(ByteSpan::new(site.start, site.end));
             let repl = if site.is_shorthand_prop {
                 format!("{name}:{getter_fn}()")
             } else {

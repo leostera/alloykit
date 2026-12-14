@@ -11,6 +11,7 @@ use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 
 /// An ESM export item extracted from a single chunk during Pass 1.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1013,7 +1014,7 @@ pub fn scan_chunk_import_usage(chunk_path: &str, program: &Program<'_>) -> Chunk
 #[derive(Debug, Default)]
 pub struct CrossChunkGraph {
     chunks: FxHashMap<String, ChunkModuleInfo>,
-    export_origins: FxHashMap<String, FxHashMap<String, ExportOrigin>>,
+    export_origins: FxHashMap<String, Arc<FxHashMap<String, ExportOrigin>>>,
     /// Namespace re-exports (`export * as ns from "./vendor.js"`): `(chunk, export_name) -> target_chunk`
     namespace_reexports: FxHashMap<(String, String), String>,
     /// Tracks exports introduced by explicit declarations/re-exports (so `export * from` never
@@ -1036,9 +1037,7 @@ impl CrossChunkGraph {
             for k in info.direct_origins.keys() {
                 self.explicit_exports.insert((path.clone(), k.clone()));
             }
-            self.export_origins
-                .entry(path.clone())
-                .or_default()
+            Arc::make_mut(self.export_origins.entry(path.clone()).or_default())
                 .extend(info.direct_origins.clone());
         }
         for exp in &info.exports {
@@ -1158,10 +1157,11 @@ impl CrossChunkGraph {
                     .and_then(|m| m.get(imported_name))
                     .cloned()
                 {
-                    let entry = self
-                        .export_origins
-                        .entry(chunk_path.to_string())
-                        .or_default();
+                    let entry = Arc::make_mut(
+                        self.export_origins
+                            .entry(chunk_path.to_string())
+                            .or_default(),
+                    );
                     if entry.get(exported_name) != Some(&origin) {
                         entry.insert(exported_name.clone(), origin);
                         changed = true;
@@ -1170,15 +1170,16 @@ impl CrossChunkGraph {
                 changed
             }
             ChunkExport::ReExportAll { from_chunk } => {
-                let Some(upstream) = self.export_origins.get(from_chunk).cloned() else {
+                let Some(upstream) = self.export_origins.get(from_chunk).map(Arc::clone) else {
                     return false;
                 };
-                let entry = self
-                    .export_origins
-                    .entry(chunk_path.to_string())
-                    .or_default();
+                let entry = Arc::make_mut(
+                    self.export_origins
+                        .entry(chunk_path.to_string())
+                        .or_default(),
+                );
                 let mut added = false;
-                for (name, origin) in upstream {
+                for (name, origin) in upstream.iter() {
                     if name == "default" {
                         continue;
                     }
@@ -1190,8 +1191,8 @@ impl CrossChunkGraph {
                     {
                         continue;
                     }
-                    if let Entry::Vacant(slot) = entry.entry(name) {
-                        slot.insert(origin);
+                    if let Entry::Vacant(slot) = entry.entry(name.clone()) {
+                        slot.insert(origin.clone());
                         added = true;
                     }
                 }
@@ -1209,10 +1210,11 @@ impl CrossChunkGraph {
                 let Some(sole_pkg) = self.sole_package_of_chunk(from_chunk) else {
                     return changed;
                 };
-                let entry = self
-                    .export_origins
-                    .entry(chunk_path.to_string())
-                    .or_default();
+                let entry = Arc::make_mut(
+                    self.export_origins
+                        .entry(chunk_path.to_string())
+                        .or_default(),
+                );
                 let new_origin = ExportOrigin {
                     package: sole_pkg,
                     original_name: None,
@@ -1243,7 +1245,7 @@ impl CrossChunkGraph {
     }
 
     fn build_namespace_origin(&self, target_chunk: &str) -> Option<NamespaceOrigin> {
-        let members = self.export_origins.get(target_chunk)?.clone();
+        let members = self.export_origins.get(target_chunk).map(Arc::clone)?;
         if members.is_empty() {
             return None;
         }
@@ -1264,7 +1266,7 @@ impl CrossChunkGraph {
 
     pub fn chunk_exports(&self, chunk_path: &str) -> Option<&FxHashMap<String, ExportOrigin>> {
         let norm = normalize_chunk_path(chunk_path);
-        self.export_origins.get(&norm)
+        self.export_origins.get(&norm).map(Arc::as_ref)
     }
 
     /// Resolve Pass 2 cross-chunk import provenance for `chunk_path`.

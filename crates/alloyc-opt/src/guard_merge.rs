@@ -1,7 +1,8 @@
+use alloyc_air::{OptimizePreset, TargetProfile, CLOUDFLARE_WORKERD_V8};
 use alloyc_mir::{
     analyze_higher_order_vars, collect_written_vars_in_expr, collect_written_vars_in_stmt,
-    overlaps_any_span, push_binding_names, push_stmt_decl_names, unwrap_parens, ByteSpan,
-    ScopeStack, TextEdit,
+    push_binding_names, push_stmt_decl_names, unwrap_parens, ByteSpan, ScopeStack, SpanSet,
+    TextEdit,
 };
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, BinaryOperator, BindingPattern, BlockStatement,
@@ -38,16 +39,27 @@ impl GuardMergeOutput {
 ///    `if (C) { A } if (C) { B }` -> `if (C) { A; B }` when `C` is a pure non-throwing guard on
 ///    immutable local(s) not mutated by `A` (and not closure-mutated if `A` calls functions).
 pub fn run_guard_merge_pass(program: &Program<'_>, source: &str) -> GuardMergeOutput {
+    run_guard_merge_pass_for_target(program, source, &CLOUDFLARE_WORKERD_V8)
+}
+
+pub fn run_guard_merge_pass_for_target(
+    program: &Program<'_>,
+    source: &str,
+    target: &TargetProfile,
+) -> GuardMergeOutput {
     let has_opt_chain = source.contains("?.");
     let has_if = source.contains("if");
     if !has_opt_chain && !has_if {
         return GuardMergeOutput::default();
     }
 
+    let coalesce_literals =
+        target.coalesce_opt_chain_literals && target.optimize != OptimizePreset::Size;
     let mut visitor = GuardMergeVisitor {
         source,
+        coalesce_literals,
         edits: Vec::new(),
-        claimed: Vec::new(),
+        claimed: SpanSet::new(),
         merged_if_guards: 0,
         coalesced_opt_chains: 0,
     };
@@ -62,8 +74,9 @@ pub fn run_guard_merge_pass(program: &Program<'_>, source: &str) -> GuardMergeOu
 
 struct GuardMergeVisitor<'a> {
     source: &'a str,
+    coalesce_literals: bool,
     edits: Vec<TextEdit>,
-    claimed: Vec<ByteSpan>,
+    claimed: SpanSet,
     merged_if_guards: usize,
     coalesced_opt_chains: usize,
 }
@@ -94,6 +107,7 @@ impl<'a> GuardMergeVisitor<'a> {
 
         let mut fn_pass = FnGuardPass {
             source: self.source,
+            coalesce_literals: self.coalesce_literals,
             edits: &mut self.edits,
             claimed: &mut self.claimed,
             merged_if_guards: &mut self.merged_if_guards,
@@ -128,6 +142,7 @@ impl<'a> GuardMergeVisitor<'a> {
 
         let mut fn_pass = FnGuardPass {
             source: self.source,
+            coalesce_literals: self.coalesce_literals,
             edits: &mut self.edits,
             claimed: &mut self.claimed,
             merged_if_guards: &mut self.merged_if_guards,
@@ -166,8 +181,9 @@ impl<'a> Visit<'a> for GuardMergeVisitor<'a> {
 
 struct FnGuardPass<'a, 'b> {
     source: &'a str,
+    coalesce_literals: bool,
     edits: &'b mut Vec<TextEdit>,
-    claimed: &'b mut Vec<ByteSpan>,
+    claimed: &'b mut SpanSet,
     merged_if_guards: &'b mut usize,
     coalesced_opt_chains: &'b mut usize,
     init_locals: FxHashSet<String>,
@@ -185,12 +201,7 @@ impl<'a, 'b> FnGuardPass<'a, 'b> {
     }
 
     fn try_claim(&mut self, start: usize, end: usize) -> bool {
-        let span = ByteSpan::new(start, end);
-        if overlaps_any_span(self.claimed, span) {
-            return false;
-        }
-        self.claimed.push(span);
-        true
+        self.claimed.try_insert(ByteSpan::new(start, end))
     }
 
     /// Check if `cond` is a pure, non-throwing guard whose referenced identifiers are all
@@ -513,12 +524,16 @@ impl<'a, 'b> Visit<'a> for FnGuardPass<'a, 'b> {
     }
 
     fn visit_object_expression(&mut self, obj: &oxc_ast::ast::ObjectExpression<'a>) {
-        self.try_coalesce_object_literal(obj);
+        if self.coalesce_literals {
+            self.try_coalesce_object_literal(obj);
+        }
         walk::walk_object_expression(self, obj);
     }
 
     fn visit_array_expression(&mut self, arr: &oxc_ast::ast::ArrayExpression<'a>) {
-        self.try_coalesce_array_literal(arr);
+        if self.coalesce_literals {
+            self.try_coalesce_array_literal(arr);
+        }
         walk::walk_array_expression(self, arr);
     }
 

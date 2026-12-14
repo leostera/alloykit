@@ -1092,9 +1092,9 @@ function __ak_inspect_arktype(s, seen, ctx) {
           const st = inner.structure.inner ? inner.structure.inner : inner.structure;
           if (st.index && st.index.length > 0) { setReason("ark_index"); return null; }
           const undeclared = st.undeclared;
-          let mode = "passthrough";
+          let mode = ctx && ctx.isArkV3 ? "ark_passthrough_v3" : "passthrough";
           let strict = false;
-          if (undeclared === "reject") { mode = "strict"; strict = true; }
+          if (undeclared === "reject") { mode = ctx && ctx.isArkV3 ? "ark_strict_v3" : "strict"; strict = true; }
           else if (undeclared === "delete") { mode = ctx && ctx.isArkV3 ? "ark_delete_v3" : "ark_delete"; }
           else if (undeclared && undeclared !== "ignore") { setReason("ark_undeclared"); return null; }
           const fields = [];

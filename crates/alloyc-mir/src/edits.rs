@@ -1,5 +1,6 @@
 use oxc_span::Span;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Half-open byte span `[start, end)` in UTF-8 JS source text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -62,46 +63,62 @@ pub fn overlaps_any_span(spans: &[ByteSpan], span: ByteSpan) -> bool {
     spans.iter().any(|s| s.overlaps(span))
 }
 
-/// Sorted, non-overlapping `ByteSpan` index with O(1) append fast-path (for in-order AST
-/// traversals) and O(log N) overlap check / insertion via binary search. Eliminates O(N^2)
-/// edit-tracking overhead on large bundles (Audit #17 P1).
+/// Sorted, non-overlapping `ByteSpan` index backed by a `BTreeMap<start, end>` with an
+/// O(1) append fast-path (`max_end`). Guarantees O(log N) overlap lookup AND O(log N)
+/// insertion even for arbitrary interleaved out-of-order spans (e.g. `const_pool` regex/string
+/// groups across 64k sites), eliminating O(N^2) vector shift overhead (Audit #17 R2 P0).
 #[derive(Debug, Default, Clone)]
 pub struct SpanSet {
-    spans: Vec<ByteSpan>,
+    spans: BTreeMap<usize, usize>,
+    max_end: usize,
 }
 
 impl SpanSet {
     #[inline]
     pub fn new() -> Self {
-        Self { spans: Vec::new() }
+        Self {
+            spans: BTreeMap::new(),
+            max_end: 0,
+        }
     }
 
     /// Returns `true` if `span` overlaps any already-inserted span.
     #[inline]
     pub fn overlaps(&self, span: ByteSpan) -> bool {
-        if let Some(&last) = self.spans.last()
-            && span.start >= last.end
-        {
+        if span.is_empty() || self.spans.is_empty() || span.start >= self.max_end {
             return false;
         }
-        let idx = self.spans.partition_point(|s| s.end <= span.start);
-        self.spans.get(idx).is_some_and(|s| s.overlaps(span))
+        if let Some((&prev_start, &prev_end)) = self.spans.range(..=span.start).next_back()
+            && ByteSpan::new(prev_start, prev_end).overlaps(span)
+        {
+            return true;
+        }
+        if let Some((&next_start, &next_end)) = self.spans.range(span.start..).next()
+            && ByteSpan::new(next_start, next_end).overlaps(span)
+        {
+            return true;
+        }
+        false
     }
 
     /// Inserts `span` if it does not overlap any existing span, returning `true` on insert.
     #[inline]
     pub fn try_insert(&mut self, span: ByteSpan) -> bool {
-        if let Some(&last) = self.spans.last()
-            && span.start >= last.end
-        {
-            self.spans.push(span);
-            return true;
-        }
-        let idx = self.spans.partition_point(|s| s.end <= span.start);
-        if self.spans.get(idx).is_some_and(|s| s.overlaps(span)) {
+        if span.is_empty() {
             return false;
         }
-        self.spans.insert(idx, span);
+        if span.start >= self.max_end {
+            self.spans.insert(span.start, span.end);
+            self.max_end = span.end;
+            return true;
+        }
+        if self.overlaps(span) {
+            return false;
+        }
+        self.spans.insert(span.start, span.end);
+        if span.end > self.max_end {
+            self.max_end = span.end;
+        }
         true
     }
 }
@@ -214,5 +231,35 @@ pub fn pick_safe_prefix(source: &str, base: &str) -> String {
             return cand;
         }
         i += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn span_set_handles_interleaved_out_of_order_and_overlaps() {
+        let mut set = SpanSet::new();
+        // Out-of-order interleaved insertions
+        assert!(set.try_insert(ByteSpan::new(100, 110)));
+        assert!(set.try_insert(ByteSpan::new(10, 20)));
+        assert!(set.try_insert(ByteSpan::new(50, 60)));
+        // Exact boundary touches do not overlap (half-open)
+        assert!(set.try_insert(ByteSpan::new(20, 30)));
+        assert!(set.try_insert(ByteSpan::new(110, 120)));
+        // Overlapping cases must be rejected
+        assert!(!set.try_insert(ByteSpan::new(15, 25)));
+        assert!(!set.try_insert(ByteSpan::new(5, 11)));
+        assert!(!set.try_insert(ByteSpan::new(45, 65)));
+        assert!(!set.try_insert(ByteSpan::new(105, 115)));
+        assert!(!set.try_insert(ByteSpan::new(0, 200)));
+        // Empty span is never inserted / never overlaps
+        assert!(!set.overlaps(ByteSpan::new(55, 55)));
+        assert!(!set.try_insert(ByteSpan::new(55, 55)));
+        // Fast-path append past max_end
+        assert!(set.try_insert(ByteSpan::new(200, 210)));
+        assert!(set.overlaps(ByteSpan::new(205, 215)));
+        assert!(!set.overlaps(ByteSpan::new(210, 220)));
     }
 }

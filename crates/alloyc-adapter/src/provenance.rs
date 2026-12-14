@@ -1,7 +1,7 @@
 use oxc_sourcemap::OwnedSourceMap;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 /// Canonical npm package & symbol origin of an exported or imported ESM binding across chunks.
@@ -30,8 +30,10 @@ pub struct DiscoveredSymbol {
 pub struct NamespaceOrigin {
     /// POSIX-normalized relative path of the producer chunk.
     pub source_chunk: String,
-    /// Map from exported member name on `source_chunk` -> resolved `ExportOrigin`.
-    pub members: FxHashMap<String, ExportOrigin>,
+    /// Shared map from exported member name on `source_chunk` -> resolved `ExportOrigin`.
+    /// Wrapped in `Arc` so high fan-out `import * as ns` across hundreds of chunks shares
+    /// export tables in O(1) memory instead of cloning per consumer (Audit #17 R2 P0).
+    pub members: Arc<FxHashMap<String, ExportOrigin>>,
     /// Package name when all known package exports in `members` belong to a single package.
     pub sole_package: Option<String>,
 }

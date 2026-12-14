@@ -689,3 +689,76 @@ fn audit17_c1_through_c11_compiler_soundness_regressions() {
     );
 }
 
+#[test]
+fn audit17_r2_guard_merge_jsc_gate_and_size_preset_gate() {
+    use alloyc_air::{OptimizePreset, NODEJS_NODE_V8, OVEN_BUN_JSC};
+
+    // R2 P1: optional-chain literal coalescing is enabled on V8 and disabled on JSC/Bun
+    let opt_src = "export function pick(u){return {a:u?.a,b:u?.b,c:u?.c}}\n";
+    let v8_res = compile_bundle(
+        opt_src,
+        &[],
+        &CompileOptions {
+            file_path: "opt.mjs",
+            target: NODEJS_NODE_V8,
+            enable_adapters: false,
+            enable_const_fold: true,
+            minify: false,
+            source_map_json: None,
+            compute_gzip_stats: false,
+        },
+    )
+    .expect("v8 compiles");
+    let bun_res = compile_bundle(
+        opt_src,
+        &[],
+        &CompileOptions {
+            file_path: "opt.mjs",
+            target: OVEN_BUN_JSC,
+            enable_adapters: false,
+            enable_const_fold: true,
+            minify: false,
+            source_map_json: None,
+            compute_gzip_stats: false,
+        },
+    )
+    .expect("bun compiles");
+    assert!(
+        v8_res.code.contains("u == null") || v8_res.code.contains("u==null"),
+        "V8 should coalesce optional-chain object literals:\n{}",
+        v8_res.code
+    );
+    assert!(
+        bun_res.code.contains("u?.a") && !bun_res.code.contains("u == null"),
+        "JSC/Bun must not coalesce optional-chain object literals:\n{}",
+        bun_res.code
+    );
+
+    // R2 P1: OptimizePreset::Size must not expand Math.max(...arr.filter().map()) pipelines
+    let pipe_src =
+        "export function mx(a){return Math.max(...a.filter(x=>x>0).map(x=>x*2))}\n";
+    let mut size_target = NODEJS_NODE_V8;
+    size_target.optimize = OptimizePreset::Size;
+    let size_res = compile_bundle(
+        pipe_src,
+        &[],
+        &CompileOptions {
+            file_path: "pipe.mjs",
+            target: size_target,
+            enable_adapters: false,
+            enable_const_fold: true,
+            minify: true,
+            source_map_json: None,
+            compute_gzip_stats: false,
+        },
+    )
+    .expect("size preset compiles");
+    assert!(
+        size_res.code.len() <= pipe_src.len() + 16,
+        "Size preset must not expand deforest pipelines ({} -> {} bytes):\n{}",
+        pipe_src.len(),
+        size_res.code.len(),
+        size_res.code
+    );
+}
+

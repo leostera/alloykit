@@ -78,6 +78,13 @@ pub enum ObjectMode {
     /// ArkType v3 `"+": "delete"`: when any undeclared own key (string or symbol) is present,
     /// clones the object with only declared own keys (promoted to enumerable) and strips undeclared symbols.
     ArkDeleteV3,
+    /// ArkType v3 `"+": "reject"`: validates in-place (preserving descriptors) when no default/morph
+    /// fires; when any field defaults or changes, shallow-clones enumerable own keys/symbols and
+    /// promotes declared own keys to enumerable data properties (matching ArkType 3.0.6).
+    ArkStrictV3,
+    /// ArkType v3 `"+": "ignore"`: same conditional shallow-clone semantics as `ArkStrictV3` without
+    /// rejecting undeclared keys.
+    ArkPassthroughV3,
 }
 
 /// Non-JSON JavaScript special numeric literals (`Infinity`, `-Infinity`) that cannot be

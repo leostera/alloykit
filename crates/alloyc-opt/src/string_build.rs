@@ -1,6 +1,6 @@
 use alloyc_mir::{
-    analyze_higher_order_vars, overlaps_any_span, pick_safe_prefix, push_stmt_decl_names,
-    unwrap_parens, ByteSpan, ScopeStack, TextEdit,
+    analyze_higher_order_vars, pick_safe_prefix, push_stmt_decl_names, unwrap_parens, ByteSpan,
+    ScopeStack, SpanSet, TextEdit,
 };
 use oxc_ast::ast::{
     AssignmentOperator, AssignmentTarget, BinaryOperator, BindingPattern, BlockStatement,
@@ -57,7 +57,7 @@ pub fn run_string_build_pass(program: &Program<'_>, source: &str) -> StringBuild
         uid: 0,
         try_depth: 0,
         edits: Vec::new(),
-        claimed: Vec::new(),
+        claimed: SpanSet::new(),
         rewritten_loops: 0,
     };
     visitor.visit_program(program);
@@ -73,18 +73,13 @@ struct StringBuildVisitor<'a> {
     uid: usize,
     try_depth: usize,
     edits: Vec<TextEdit>,
-    claimed: Vec<ByteSpan>,
+    claimed: SpanSet,
     rewritten_loops: usize,
 }
 
 impl<'a> StringBuildVisitor<'a> {
     fn try_claim(&mut self, start: usize, end: usize) -> bool {
-        let span = ByteSpan::new(start, end);
-        if overlaps_any_span(&self.claimed, span) {
-            return false;
-        }
-        self.claimed.push(span);
-        true
+        self.claimed.try_insert(ByteSpan::new(start, end))
     }
 
     fn scan_stmt_list(&mut self, stmts: &[Statement<'a>]) {
