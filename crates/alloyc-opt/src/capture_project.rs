@@ -58,10 +58,11 @@ pub fn run_capture_project_pass(program: &Program<'_>, source: &str) -> CaptureP
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PlainObjOrigin {
-    /// Fresh getter-free ObjectExpression literal — guaranteed non-nullish without prior deref.
-    Literal,
+    /// Fresh getter-free ObjectExpression literal — guaranteed non-nullish without prior deref,
+    /// carrying its exact set of own property keys so we NEVER snapshot inherited prototype reads (`cp2`).
+    Literal(FxHashSet<String>),
     /// `JSON.parse(...)`, `await *.json()`, or `structuredClone(...)` — plain & getter-free,
     /// requires a prior unconditional property read on the binding to guarantee non-nullishness.
     TrustedPlainNeedsNonNull,
@@ -145,7 +146,7 @@ impl CaptureProjectVisitor {
         // 3. Track which candidates have been unconditionally dereferenced before each stmt index.
         let mut proven_non_null: FxHashSet<&'a str> = candidates
             .iter()
-            .filter_map(|(&name, &(_, orig))| (orig == PlainObjOrigin::Literal).then_some(name))
+            .filter_map(|(&name, (_, orig))| matches!(orig, PlainObjOrigin::Literal(_)).then_some(name))
             .collect();
 
         for (stmt_idx, stmt) in stmts.iter().enumerate() {
@@ -249,20 +250,33 @@ impl<'a> Visit<'a> for CaptureProjectVisitor {
 fn classify_plain_obj_init(expr: &Expression<'_>) -> Option<PlainObjOrigin> {
     match unwrap_parens(expr) {
         Expression::ObjectExpression(obj) => {
-            let pure_plain = obj.properties.iter().all(|p| match p {
-                ObjectPropertyKind::ObjectProperty(prop) => match &prop.key {
+            let mut own_keys = FxHashSet::default();
+            for p in &obj.properties {
+                let ObjectPropertyKind::ObjectProperty(prop) = p else {
+                    return None;
+                };
+                match &prop.key {
                     oxc_ast::ast::PropertyKey::StaticIdentifier(id) => {
-                        id.name.as_str() != "__proto__"
+                        let k = id.name.as_str();
+                        if k == "__proto__" {
+                            return None;
+                        }
+                        own_keys.insert(k.to_string());
                     }
                     oxc_ast::ast::PropertyKey::StringLiteral(s) => {
-                        s.value.as_str() != Some("__proto__")
+                        let k = s.value.as_str()?;
+                        if k == "__proto__" {
+                            return None;
+                        }
+                        own_keys.insert(k.to_string());
                     }
-                    oxc_ast::ast::PropertyKey::NumericLiteral(_) => true,
-                    _ => false,
-                },
-                _ => false,
-            });
-            pure_plain.then_some(PlainObjOrigin::Literal)
+                    oxc_ast::ast::PropertyKey::NumericLiteral(n) => {
+                        own_keys.insert(n.value.to_string());
+                    }
+                    _ => return None,
+                }
+            }
+            Some(PlainObjOrigin::Literal(own_keys))
         }
         Expression::CallExpression(call) => {
             if is_json_parse_or_structured_clone(call) {
@@ -662,10 +676,18 @@ impl<'a, 'b> ClosureFinder<'a, 'b> {
                 continue;
             }
             // Don't project if `obj` is declared in the SAME statement as the closure (can't hoist before decl!).
-            let Some(&(decl_idx, _)) = self.candidates.get(obj_name) else {
+            let Some((decl_idx, origin)) = self.candidates.get(obj_name) else {
                 continue;
             };
-            if decl_idx >= self.stmt_idx {
+            if *decl_idx >= self.stmt_idx {
+                continue;
+            }
+            // Audit #17 P0.6 (`cp2`): for object literals `const o = { ... }`, ONLY snapshot
+            // properties that are explicit OWN keys of `o`! Snapshotting a missing key reads
+            // `Object.prototype.x` at creation time instead of closure invocation time!
+            if let PlainObjOrigin::Literal(own_keys) = origin
+                && !props_map.keys().all(|k| own_keys.contains(*k))
+            {
                 continue;
             }
             let _ = self.stmts;

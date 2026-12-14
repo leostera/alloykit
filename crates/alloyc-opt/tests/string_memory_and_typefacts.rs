@@ -63,12 +63,15 @@ export function extractKey(bigDoc, cache) {
 
 #[test]
 fn string_unpin_rewrites_escaping_dead_parent_subarray_to_slice_but_guards_live_parent() {
+    // Audit #17 P0.7 (`unpin`, `unpin3`): rewriting escaping `buf.subarray(s, e)` to
+    // `buf.slice(s, e)` changes externally observable `.byteOffset` and `.buffer.byteLength`,
+    // so BOTH functions must preserve `.subarray(...)` verbatim!
     let src = r#"
 export function deadParent(n) {
   const buf = new Uint8Array(65536);
   buf[0] = n;
   buf[1] = n + 1;
-  return buf.subarray(0, 16);
+  return buf.subarray(1, 16);
 }
 export function liveParent(n) {
   const buf = new Uint8Array(65536);
@@ -83,16 +86,11 @@ export function liveParent(n) {
     let code = apply_text_edits(src, &res.edits);
     assert_valid_js(&code);
     assert_eq!(
-        res.unpinned_subarrays, 1,
-        "only deadParent should rewrite:\n{code}"
+        res.unpinned_subarrays, 0,
+        "escaping subarray must never be rewritten to slice (preserves byteOffset & buffer.byteLength):\n{code}"
     );
-    let dead_part = code.split("liveParent").next().unwrap();
-    let live_part = code.split("liveParent").nth(1).unwrap();
-    assert!(dead_part.contains("buf.slice(0, 16)"), "{dead_part}");
-    assert!(
-        live_part.contains("buf.subarray(0, 16)"),
-        "live parent must stay subarray:\n{live_part}"
-    );
+    assert!(code.contains("buf.subarray(1, 16)"), "{code}");
+    assert!(code.contains("buf.subarray(0, 16)"), "{code}");
 }
 
 #[test]

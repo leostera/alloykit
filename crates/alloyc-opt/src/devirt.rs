@@ -130,8 +130,8 @@ pub fn run_devirt_pass_for_target(
             Statement::FunctionDeclaration(f) => {
                 if let Some(id) = &f.id
                     && top_decl_counts.get(id.name.as_str()).copied().unwrap_or(0) == 1
-                    && let Some(body) = &f.body
-                    && !fn_uses_this_or_super(body)
+                    && f.body.is_some()
+                    && !fn_uses_this_or_super(f)
                 {
                     safe_top_fns.insert(id.name.to_string());
                 }
@@ -392,7 +392,7 @@ fn extract_static_method_entries(
     Some(entries)
 }
 
-fn fn_uses_this_or_super(body: &oxc_ast::ast::FunctionBody<'_>) -> bool {
+fn fn_uses_this_or_super(func: &Function<'_>) -> bool {
     #[derive(Default)]
     struct ThisFinder(bool);
     impl<'a> Visit<'a> for ThisFinder {
@@ -405,7 +405,11 @@ fn fn_uses_this_or_super(body: &oxc_ast::ast::FunctionBody<'_>) -> bool {
         }
     }
     let mut f = ThisFinder::default();
-    f.visit_function_body(body);
+    // Audit #17 P0.3 (`dv`): inspect BOTH parameter default initializers (`x = this`) AND body!
+    f.visit_formal_parameters(&func.params);
+    if let Some(body) = &func.body {
+        f.visit_function_body(body);
+    }
     f.0
 }
 
@@ -452,6 +456,11 @@ impl<'a> Visit<'a> for DevirtAnalyzer<'_, '_, 'a> {
         if let Some(rest) = &func.params.rest {
             push_binding_names(&rest.rest.argument, &mut self.shadowed);
         }
+        // Audit #17 P0.3 (`dv3`): push function-body local declarations so shadowed target/table
+        // bindings inside `func.body` are never devirtualized to outer top-level functions!
+        if let Some(body) = &func.body {
+            push_body_decl_names(&body.statements, &mut self.shadowed);
+        }
         walk::walk_function(self, func, flags);
         self.shadowed.pop_to(mark);
     }
@@ -464,7 +473,52 @@ impl<'a> Visit<'a> for DevirtAnalyzer<'_, '_, 'a> {
         if let Some(rest) = &func.params.rest {
             push_binding_names(&rest.rest.argument, &mut self.shadowed);
         }
+        if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &func.body {
+            push_body_decl_names(&body.statements, &mut self.shadowed);
+        }
         walk::walk_arrow_function_expression(self, func);
+        self.shadowed.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.shadowed.mark();
+        if let Some(p) = &clause.param {
+            push_binding_names(&p.pattern, &mut self.shadowed);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.shadowed.pop_to(mark);
+    }
+
+    fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
+        let mark = self.shadowed.mark();
+        if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.shadowed);
+            }
+        }
+        walk::walk_for_statement(self, stmt);
+        self.shadowed.pop_to(mark);
+    }
+
+    fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
+        let mark = self.shadowed.mark();
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.shadowed);
+            }
+        }
+        walk::walk_for_in_statement(self, stmt);
+        self.shadowed.pop_to(mark);
+    }
+
+    fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
+        let mark = self.shadowed.mark();
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.shadowed);
+            }
+        }
+        walk::walk_for_of_statement(self, stmt);
         self.shadowed.pop_to(mark);
     }
 
@@ -568,6 +622,29 @@ impl<'a> Visit<'a> for DevirtAnalyzer<'_, '_, 'a> {
         let n = id.name.as_str();
         if self.table_maps.contains_key(n) && !self.shadowed.is_shadowed(n) {
             self.escaped_tables.insert(n.to_string());
+        }
+    }
+}
+
+fn push_body_decl_names<'a>(stmts: &[Statement<'a>], scope: &mut ScopeStack<'a>) {
+    for s in stmts {
+        match s {
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    push_binding_names(&d.id, scope);
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    scope.push(id.name.as_str());
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    scope.push(id.name.as_str());
+                }
+            }
+            _ => {}
         }
     }
 }

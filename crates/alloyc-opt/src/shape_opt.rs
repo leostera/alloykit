@@ -108,6 +108,26 @@ impl ShapeOptVisitor {
                 continue;
             }
             for (start, end, prop) in scan.delete_sites {
+                // Audit #17 P0.6 (`del2`): deleting an own property shadowing `Object.prototype`
+                // (e.g. `delete o.constructor`) exposes the inherited prototype property, whereas
+                // `o.constructor = void 0` keeps it `undefined`! Never rewrite Object.prototype keys.
+                if matches!(
+                    prop,
+                    "constructor"
+                        | "toString"
+                        | "valueOf"
+                        | "hasOwnProperty"
+                        | "isPrototypeOf"
+                        | "propertyIsEnumerable"
+                        | "toLocaleString"
+                        | "__proto__"
+                        | "__defineGetter__"
+                        | "__defineSetter__"
+                        | "__lookupGetter__"
+                        | "__lookupSetter__"
+                ) {
+                    continue;
+                }
                 if self.try_claim(start, end) {
                     self.edits
                         .push(TextEdit::new(start, end, format!("{name}.{prop}=void 0;")));

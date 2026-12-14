@@ -84,28 +84,36 @@ export function a(sideEffect, flag, v) {
 #[test]
 fn object_assign_respects_v8_single_source_clone_ic_vs_jsc() {
     let src = r#"
-export function one(a, v) {
+export function one(x, v) {
+  const a = { k: x };
   return Object.assign({}, a, { b: v });
 }
-export function two(a, b) {
+export function two(x, y) {
+  const a = { k: x };
+  const b = { m: y };
   return Object.assign({}, a, b);
+}
+export function unknownSource(s, v) {
+  return Object.assign({}, s, { b: v });
 }
 "#;
     let alloc = Allocator::default();
     let parsed = Parser::new(&alloc, src, SourceType::mjs()).parse();
 
     let v8 = run_object_spread_pass(&parsed.program, src, &NODEJS_NODE_V8);
-    assert_eq!(v8.lowered_object_assigns, 1, "V8 must only lower 1-dynamic-source Object.assign");
+    assert_eq!(v8.lowered_object_assigns, 1, "V8 lowers 1 proven-plain source Object.assign and rejects unknown/2-source");
     let v8_code = apply_text_edits(src, &v8.edits);
     parse_ok(&v8_code);
     assert!(v8_code.contains("({...(a),b: v})"));
     assert!(v8_code.contains("Object.assign({}, a, b)"));
+    assert!(v8_code.contains("Object.assign({}, s, { b: v })"));
 
     let jsc = run_object_spread_pass(&parsed.program, src, &OVEN_BUN_JSC);
-    assert_eq!(jsc.lowered_object_assigns, 2, "JSC lowers 2-dynamic-source Object.assign too");
+    assert_eq!(jsc.lowered_object_assigns, 2, "JSC lowers 2 proven-plain source Object.assign too");
     let jsc_code = apply_text_edits(src, &jsc.edits);
     parse_ok(&jsc_code);
     assert!(jsc_code.contains("({...(a),...(b)})"));
+    assert!(jsc_code.contains("Object.assign({}, s, { b: v })"));
 }
 
 #[test]

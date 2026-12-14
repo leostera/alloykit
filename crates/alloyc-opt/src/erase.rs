@@ -546,10 +546,13 @@ fn is_pure_initializer_expr(expr: &Expression<'_>) -> bool {
                 .is_none_or(|h| matches!(&h.expression, Expression::Identifier(_)))
                 && is_pure_class_elements(&c.body.body)
         }
-        Expression::ArrayExpression(arr) => arr
-            .elements
-            .iter()
-            .all(|el| el.as_expression().is_none_or(is_pure_initializer_expr)),
+        Expression::ArrayExpression(arr) => arr.elements.iter().all(|el| match el {
+            // Audit #17 (`erase.rs:549`): `SpreadElement` (`[...register("spread")]`) returns
+            // `None` from `as_expression()`! It MUST be treated as impure, never elided!
+            oxc_ast::ast::ArrayExpressionElement::Elision(_) => true,
+            oxc_ast::ast::ArrayExpressionElement::SpreadElement(_) => false,
+            other => other.as_expression().is_some_and(is_pure_initializer_expr),
+        }),
         Expression::ObjectExpression(obj) => obj.properties.iter().all(|prop| match prop {
             ObjectPropertyKind::ObjectProperty(p) => {
                 !p.key.is_expression() && is_pure_initializer_expr(&p.value)
@@ -603,10 +606,12 @@ fn is_pure_top_level_decl_stmt(stmt: &Statement<'_>) -> bool {
                 .is_none_or(|h| matches!(&h.expression, Expression::Identifier(_)))
                 && is_pure_class_elements(&c.body.body)
         }
-        Statement::VariableDeclaration(vd) => vd
-            .declarations
-            .iter()
-            .all(|d| d.init.as_ref().is_none_or(is_pure_initializer_expr)),
+        Statement::VariableDeclaration(vd) => vd.declarations.iter().all(|d| {
+            // Audit #17 (`erase.rs:606`): destructuring patterns may have side-effectful defaults
+            // or computed keys (`const { a = register() } = {}`) — only plain identifiers are pure!
+            matches!(d.id, BindingPattern::BindingIdentifier(_))
+                && d.init.as_ref().is_none_or(is_pure_initializer_expr)
+        }),
         _ => false,
     }
 }
@@ -1386,7 +1391,19 @@ pub fn compute_dead_library_erase_with_chain<'a>(
                 continue;
             };
             let matched_pkg = erased_pkgs.contains(pkg);
+            // Audit #17 (`erase.rs:1388`): NEVER match strict vendor markers against `<user>`
+            // expression statements (e.g. `console.log("registered", "ZodError")`)!
+            // Only fall back to strict marker matching on declaration statements in non-`<user>`
+            // or unmapped chunks (e.g. broken drizzle-orm sourcemaps).
+            let is_decl_stmt = matches!(
+                stmt,
+                Statement::VariableDeclaration(_)
+                    | Statement::FunctionDeclaration(_)
+                    | Statement::ClassDeclaration(_)
+            );
             let matched_strict_marker = !matched_pkg
+                && pkg != "<user>"
+                && is_decl_stmt
                 && (!markers.decl_markers.is_empty() || !markers.init_markers.is_empty())
                 && {
                     let txt = &source[start..end];

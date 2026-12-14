@@ -226,7 +226,7 @@ impl<'a> ForOfVisitor<'a> {
         let mark = self.scope.mark();
         self.proven_arrays.push(FxHashSet::default());
 
-        for stmt in stmts {
+        for (idx, stmt) in stmts.iter().enumerate() {
             if let Statement::VariableDeclaration(vd) = stmt
                 && vd.kind == VariableDeclarationKind::Const
             {
@@ -234,7 +234,12 @@ impl<'a> ForOfVisitor<'a> {
                     if let BindingPattern::BindingIdentifier(id) = &d.id
                         && let Some(init) = &d.init
                     {
-                        if is_proven_array_init(init, &self.scope) {
+                        // Audit #17 P0.6 (`fi`, `fa`): ONLY mark `const a = [...]` as a proven
+                        // fast-iterable array if `a` is NEVER mutated, aliased, escaped, or given
+                        // a custom `[Symbol.iterator]` anywhere in the remainder of this block!
+                        if is_proven_array_init(init, &self.scope)
+                            && is_unaliased_unmutated_array(id.name.as_str(), &stmts[idx + 1..])
+                        {
                             if let Some(frame) = self.proven_arrays.last_mut() {
                                 frame.insert(id.name.to_string());
                             }
@@ -311,7 +316,19 @@ impl<'a> ForOfVisitor<'a> {
                 if chk.unsafe_use {
                     return false;
                 }
-                (String::new(), name.to_string())
+                // Audit #17 P0.6 (`hkey`): if `fo.body` declares a block-local binding with the
+                // same name `name` (`for (const x of a) { const a = 0; }`), emitting
+                // `{ const x = a[i]; const a = 0; }` hits TDZ ReferenceError! Copy `name` to a
+                // fresh temp before the loop when shadowed inside the body.
+                let body_shadows_arr = body_declares_name(&fo.body, name);
+                if body_shadows_arr {
+                    let id_num = self.uid;
+                    self.uid += 1;
+                    let tmp = format!("{}a{id_num}", self.prefix);
+                    (format!("const {tmp}={name};"), tmp)
+                } else {
+                    (String::new(), name.to_string())
+                }
             }
             Expression::CallExpression(_) if is_proven_array_init(&fo.right, &self.scope) => {
                 let id = self.uid;
@@ -362,6 +379,152 @@ impl<'a> ForOfVisitor<'a> {
         self.lowered_loops += 1;
         true
     }
+}
+
+/// Returns true iff `target` is NEVER mutated, aliased, escaped, or given custom properties
+/// (such as `a[Symbol.iterator] = ...` or `const b = a; b.push(2)`) anywhere in `rest_stmts`.
+/// Only allows `for (.. of target)`, `target.length`, and read-only `target[idx]`.
+fn is_unaliased_unmutated_array<'a>(target: &'a str, rest_stmts: &[Statement<'a>]) -> bool {
+    struct ArrayPurityScan<'a> {
+        target: &'a str,
+        scope: ScopeStack<'a>,
+        disqualified: bool,
+    }
+    impl<'a> ArrayPurityScan<'a> {
+        fn is_target(&self, expr: &Expression<'a>) -> bool {
+            matches!(unwrap_parens(expr), Expression::Identifier(id) if id.name.as_str() == self.target && !self.scope.is_shadowed(self.target))
+        }
+    }
+    impl<'a> Visit<'a> for ArrayPurityScan<'a> {
+        fn visit_function(&mut self, f: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+            let mark = self.scope.mark();
+            if let Some(id) = &f.id {
+                self.scope.push(id.name.as_str());
+            }
+            for p in &f.params.items {
+                push_binding_names(&p.pattern, &mut self.scope);
+            }
+            if let Some(r) = &f.params.rest {
+                push_binding_names(&r.rest.argument, &mut self.scope);
+            }
+            if let Some(body) = &f.body {
+                push_stmt_decl_names(&body.statements, &mut self.scope);
+            }
+            walk::walk_function(self, f, flags);
+            self.scope.pop_to(mark);
+        }
+        fn visit_arrow_function_expression(&mut self, a: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
+            let mark = self.scope.mark();
+            for p in &a.params.items {
+                push_binding_names(&p.pattern, &mut self.scope);
+            }
+            if let Some(r) = &a.params.rest {
+                push_binding_names(&r.rest.argument, &mut self.scope);
+            }
+            if let ArrowFunctionBody::FunctionBody(fb) = &a.body {
+                push_stmt_decl_names(&fb.statements, &mut self.scope);
+            }
+            walk::walk_arrow_function_expression(self, a);
+            self.scope.pop_to(mark);
+        }
+        fn visit_block_statement(&mut self, b: &BlockStatement<'a>) {
+            let mark = self.scope.mark();
+            push_stmt_decl_names(&b.body, &mut self.scope);
+            walk::walk_block_statement(self, b);
+            self.scope.pop_to(mark);
+        }
+        fn visit_for_of_statement(&mut self, fo: &ForOfStatement<'a>) {
+            if self.is_target(&fo.right) {
+                let mark = self.scope.mark();
+                if let ForStatementLeft::VariableDeclaration(vd) = &fo.left {
+                    for d in &vd.declarations {
+                        push_binding_names(&d.id, &mut self.scope);
+                    }
+                }
+                self.visit_statement(&fo.body);
+                self.scope.pop_to(mark);
+                return;
+            }
+            walk::walk_for_of_statement(self, fo);
+        }
+        fn visit_assignment_expression(&mut self, a: &oxc_ast::ast::AssignmentExpression<'a>) {
+            match &a.left {
+                AssignmentTarget::AssignmentTargetIdentifier(id)
+                    if id.name.as_str() == self.target && !self.scope.is_shadowed(self.target) =>
+                {
+                    self.disqualified = true;
+                }
+                AssignmentTarget::StaticMemberExpression(me) if self.is_target(&me.object) => {
+                    self.disqualified = true;
+                }
+                AssignmentTarget::ComputedMemberExpression(me) if self.is_target(&me.object) => {
+                    self.disqualified = true;
+                }
+                _ => {}
+            }
+            walk::walk_assignment_expression(self, a);
+        }
+        fn visit_update_expression(&mut self, u: &oxc_ast::ast::UpdateExpression<'a>) {
+            match &u.argument {
+                oxc_ast::ast::SimpleAssignmentTarget::StaticMemberExpression(me)
+                    if self.is_target(&me.object) =>
+                {
+                    self.disqualified = true;
+                }
+                oxc_ast::ast::SimpleAssignmentTarget::ComputedMemberExpression(me)
+                    if self.is_target(&me.object) =>
+                {
+                    self.disqualified = true;
+                }
+                _ => {}
+            }
+            walk::walk_update_expression(self, u);
+        }
+        fn visit_static_member_expression(&mut self, me: &oxc_ast::ast::StaticMemberExpression<'a>) {
+            if self.is_target(&me.object) {
+                if me.property.name.as_str() != "length" {
+                    self.disqualified = true;
+                }
+                return;
+            }
+            walk::walk_static_member_expression(self, me);
+        }
+        fn visit_computed_member_expression(
+            &mut self,
+            me: &oxc_ast::ast::ComputedMemberExpression<'a>,
+        ) {
+            if self.is_target(&me.object) {
+                self.visit_expression(&me.expression);
+                return;
+            }
+            walk::walk_computed_member_expression(self, me);
+        }
+        fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
+            if id.name.as_str() == self.target && !self.scope.is_shadowed(self.target) {
+                self.disqualified = true;
+            }
+        }
+    }
+    let mut scan = ArrayPurityScan {
+        target,
+        scope: ScopeStack::new(),
+        disqualified: false,
+    };
+    for s in rest_stmts {
+        scan.visit_statement(s);
+        if scan.disqualified {
+            return false;
+        }
+    }
+    true
+}
+
+fn body_declares_name<'a>(stmt: &Statement<'a>, name: &str) -> bool {
+    let mut scope = ScopeStack::new();
+    if let Statement::BlockStatement(blk) = stmt {
+        push_stmt_decl_names(&blk.body, &mut scope);
+    }
+    scope.is_shadowed(name)
 }
 
 impl<'a> Visit<'a> for ForOfVisitor<'a> {

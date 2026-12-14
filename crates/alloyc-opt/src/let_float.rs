@@ -106,6 +106,28 @@ impl<'a> LetFloatVisitor<'_> {
             let rest_stmts = &stmts[i + 2..];
             let rest_reads = collect_ident_refs_in_stmts(rest_stmts);
 
+            // Audit #17 P0.8 (`letf`): collect all lexical bindings declared AFTER `vd` in this
+            // block (`stmts[i + 1..]`) so we NEVER sink an initializer that reads a TDZ variable
+            // (`const x = { a: y }; if (b) return 1; let y = 2;`), which would suppress ReferenceError!
+            let mut later_tdz_decls: FxHashSet<String> = FxHashSet::default();
+            for later_stmt in &stmts[i + 1..] {
+                match later_stmt {
+                    Statement::VariableDeclaration(lvd)
+                        if !matches!(lvd.kind, VariableDeclarationKind::Var) =>
+                    {
+                        for d in &lvd.declarations {
+                            collect_binding_names_set(&d.id, &mut later_tdz_decls);
+                        }
+                    }
+                    Statement::ClassDeclaration(c) => {
+                        if let Some(cid) = &c.id {
+                            later_tdz_decls.insert(cid.name.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
             let is_early_exit_guard =
                 if_stmt.alternate.is_none() && stmt_always_exits(&if_stmt.consequent);
 
@@ -150,6 +172,7 @@ impl<'a> LetFloatVisitor<'_> {
                     cond_written.contains(r)
                         || later_written.contains(r)
                         || closure_written.contains(r)
+                        || later_tdz_decls.contains(r)
                 }) {
                     continue;
                 }

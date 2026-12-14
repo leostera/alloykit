@@ -154,8 +154,10 @@ impl<'a> TypedArrayVisitor<'a> {
     }
 
     fn process_block_stmts(&mut self, stmts: &[Statement<'a>]) {
-        // Track fresh local `const ta = new <TypedArray>(...)` bindings declared in this block.
-        let mut fresh_tas: FxHashMap<&'a str, TaKind> = FxHashMap::default();
+        // Track fresh local `const ta = new <TypedArray>(...)` bindings declared in this block
+        // along with their declaration index so we can verify no aliasing or `.buffer` detachment
+        // (`a.buffer.transfer()`, `const b = a`) occurred before optimization sites!
+        let mut fresh_tas: FxHashMap<&'a str, (usize, TaKind)> = FxHashMap::default();
         let mut const_num_locals: FxHashSet<&'a str> = FxHashSet::default();
 
         for (idx, stmt) in stmts.iter().enumerate() {
@@ -177,7 +179,7 @@ impl<'a> TypedArrayVisitor<'a> {
                             .as_expression()
                             .is_some_and(is_fresh_ta_size_arg)
                     {
-                        fresh_tas.insert(id.name.as_str(), kind);
+                        fresh_tas.insert(id.name.as_str(), (idx, kind));
                         continue;
                     }
                     if is_pure_number_literal(uinit) {
@@ -193,11 +195,19 @@ impl<'a> TypedArrayVisitor<'a> {
                         && !me.optional
                         && me.property.name.as_str() == "slice"
                         && let Expression::Identifier(ta_id) = unwrap_parens(&me.object)
-                        && fresh_tas.contains_key(ta_id.name.as_str())
+                        && let Some(&(decl_idx, _)) = fresh_tas.get(ta_id.name.as_str())
                     {
                         let view_name = id.name.as_str();
                         let ta_name = ta_id.name.as_str();
-                        if self.can_lower_slice_to_subarray(view_name, ta_name, &stmts[idx + 1..]) {
+                        // Audit #17 P0.7 (`ta5`): check `ta` NEVER aliased/escaped BEFORE `.slice()`
+                        // (e.g. `const b = a; const c = a.slice(); b[0] = 9`) as well as after!
+                        if self.ta_never_escaped_or_detached(ta_name, &stmts[decl_idx + 1..idx])
+                            && self.can_lower_slice_to_subarray(
+                                view_name,
+                                ta_name,
+                                &stmts[idx + 1..],
+                            )
+                        {
                             let prop_sp = me.property.span();
                             if self.try_claim(prop_sp.start as usize, prop_sp.end as usize) {
                                 self.edits.push(TextEdit::new(
@@ -215,15 +225,32 @@ impl<'a> TypedArrayVisitor<'a> {
 
             // Patterns A & B: canonical `for (let i = 0; i < bound; i++) dst[i] = ...;`
             if let Statement::ForStatement(for_stmt) = stmt {
-                self.try_lower_for_loop(for_stmt, &fresh_tas, &const_num_locals);
+                self.try_lower_for_loop(for_stmt, idx, stmts, &fresh_tas, &const_num_locals);
             }
         }
+    }
+
+    fn ta_never_escaped_or_detached(&self, ta_name: &'a str, prior_stmts: &[Statement<'a>]) -> bool {
+        let mut scan = TaEscapeOrDetachScan {
+            ta_name,
+            escaped_or_detached: false,
+            scope: ScopeStack::new(),
+        };
+        for s in prior_stmts {
+            scan.visit_statement(s);
+            if scan.escaped_or_detached {
+                return false;
+            }
+        }
+        true
     }
 
     fn try_lower_for_loop(
         &mut self,
         for_stmt: &ForStatement<'a>,
-        fresh_tas: &FxHashMap<&'a str, TaKind>,
+        loop_idx: usize,
+        stmts: &[Statement<'a>],
+        fresh_tas: &FxHashMap<&'a str, (usize, TaKind)>,
         const_num_locals: &FxHashSet<&'a str>,
     ) {
         // 1. Require block-scoped `let i = 0` so `i` cannot be read after the loop.
@@ -295,13 +322,25 @@ impl<'a> TypedArrayVisitor<'a> {
             return;
         }
         let dst_name = dst_id.name.as_str();
-        let Some(&dst_kind) = fresh_tas.get(dst_name) else {
+        let Some(&(dst_decl_idx, dst_kind)) = fresh_tas.get(dst_name) else {
             return;
         };
+        // Audit #17 P0.7 (`ta2`, `ta3`): verify `dst` was never escaped or `.buffer`-detached
+        // (e.g. `a.buffer.transfer()`) between its declaration and this loop!
+        if !self.ta_never_escaped_or_detached(dst_name, &stmts[dst_decl_idx + 1..loop_idx]) {
+            return;
+        }
 
         // Classify bound: `dst.length`, `otherTa.length`, or static integer literal >= 64.
         let bound = classify_loop_bound(&test_bin.right, fresh_tas);
         let Some(bound) = bound else { return };
+        if let LoopBound::TaLength(len_ta) = bound
+            && len_ta != dst_name
+            && let Some(&(len_decl_idx, _)) = fresh_tas.get(len_ta)
+            && !self.ta_never_escaped_or_detached(len_ta, &stmts[len_decl_idx + 1..loop_idx])
+        {
+            return;
+        }
 
         let sp = for_stmt.span;
         let orig_loop = &self.source[sp.start as usize..sp.end as usize];
@@ -316,10 +355,13 @@ impl<'a> TypedArrayVisitor<'a> {
             if src_name == dst_name {
                 return;
             }
-            let Some(&src_kind) = fresh_tas.get(src_name) else {
+            let Some(&(src_decl_idx, src_kind)) = fresh_tas.get(src_name) else {
                 return;
             };
             if src_kind.ctor != dst_kind.ctor {
+                return;
+            }
+            if !self.ta_never_escaped_or_detached(src_name, &stmts[src_decl_idx + 1..loop_idx]) {
                 return;
             }
             let replacement = match bound {
@@ -488,7 +530,7 @@ enum LoopBound<'a> {
 
 fn classify_loop_bound<'a>(
     expr: &'a Expression<'a>,
-    fresh_tas: &FxHashMap<&'a str, TaKind>,
+    fresh_tas: &FxHashMap<&'a str, (usize, TaKind)>,
 ) -> Option<LoopBound<'a>> {
     match unwrap_parens(expr) {
         Expression::NumericLiteral(n)
@@ -705,6 +747,99 @@ impl<'a> Visit<'a> for ReadonlyViewScan<'a> {
     fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
         if id.name.as_str() == self.view_name && !self.scope.is_shadowed(self.view_name) {
             self.escaped_or_mutated = true;
+        }
+    }
+}
+
+struct TaEscapeOrDetachScan<'a> {
+    ta_name: &'a str,
+    escaped_or_detached: bool,
+    scope: ScopeStack<'a>,
+}
+
+impl<'a> TaEscapeOrDetachScan<'a> {
+    fn is_ta(&self, expr: &Expression<'_>) -> bool {
+        matches!(
+            unwrap_parens(expr),
+            Expression::Identifier(id)
+                if id.name.as_str() == self.ta_name && !self.scope.is_shadowed(self.ta_name)
+        )
+    }
+}
+
+impl<'a> Visit<'a> for TaEscapeOrDetachScan<'a> {
+    fn visit_block_statement(&mut self, block: &BlockStatement<'a>) {
+        let mark = self.scope.mark();
+        push_stmt_decl_names(&block.body, &mut self.scope);
+        walk::walk_block_statement(self, block);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+        let mark = self.scope.mark();
+        if let Some(id) = &func.id {
+            self.scope.push(id.name.as_str());
+        }
+        for p in &func.params.items {
+            alloyc_mir::push_binding_names(&p.pattern, &mut self.scope);
+        }
+        walk::walk_function(self, func, flags);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
+        let mark = self.scope.mark();
+        for p in &arrow.params.items {
+            alloyc_mir::push_binding_names(&p.pattern, &mut self.scope);
+        }
+        walk::walk_arrow_function_expression(self, arrow);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_static_member_expression(&mut self, me: &oxc_ast::ast::StaticMemberExpression<'a>) {
+        if self.is_ta(&me.object) {
+            // Only `ta.length` / `ta.byteLength` / `ta.byteOffset` are non-escaping, non-detaching!
+            // Accessing `ta.buffer` can call `ta.buffer.transfer()` and detach the backing store!
+            if !matches!(
+                me.property.name.as_str(),
+                "length" | "byteLength" | "byteOffset" | "BYTES_PER_ELEMENT"
+            ) {
+                self.escaped_or_detached = true;
+            }
+            return;
+        }
+        walk::walk_static_member_expression(self, me);
+    }
+
+    fn visit_computed_member_expression(
+        &mut self,
+        me: &oxc_ast::ast::ComputedMemberExpression<'a>,
+    ) {
+        if self.is_ta(&me.object) {
+            self.visit_expression(&me.expression);
+            return;
+        }
+        walk::walk_computed_member_expression(self, me);
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
+            && self.is_ta(&me.object)
+            && matches!(me.property.name.as_str(), "fill" | "set")
+        {
+            for arg in &call.arguments {
+                self.visit_argument(arg);
+            }
+            return;
+        }
+        walk::walk_call_expression(self, call);
+    }
+
+    fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
+        // Any other use of `ta` (`const b = ta`, `fn(ta)`, `return ta`, `ta.subarray()`, etc.)
+        // aliases or escapes `ta`!
+        if id.name.as_str() == self.ta_name && !self.scope.is_shadowed(self.ta_name) {
+            self.escaped_or_detached = true;
         }
     }
 }

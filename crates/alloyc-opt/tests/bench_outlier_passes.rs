@@ -41,8 +41,8 @@ export function maxPrice(items) {
         res.code
     );
     assert!(
-        res.code.contains("===void 0&&!("),
-        "expected fast-path sparse guard, got:\n{}",
+        res.code.contains("if(!(") && res.code.contains(" in "),
+        "expected Proxy-safe HasProperty-first sparse guard, got:\n{}",
         res.code
     );
 }

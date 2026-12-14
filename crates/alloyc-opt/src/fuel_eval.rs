@@ -1530,6 +1530,18 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
         }
     }
 
+    fn assign_member_prop(
+        &mut self,
+        obj: &JsVal<'p, 'a>,
+        key: &str,
+        val: JsVal<'p, 'a>,
+    ) -> EvalResult<()> {
+        let JsVal::Heap(hid) = *obj else {
+            return Err(FuelAbort);
+        };
+        self.set_obj_prop(hid, key.to_string(), val)
+    }
+
     fn assign_target(
         &mut self,
         target: &'p AssignmentTarget<'a>,
@@ -2000,18 +2012,19 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
         env_id: usize,
         yielded: &mut Option<Vec<JsVal<'p, 'a>>>,
     ) -> EvalResult<JsVal<'p, 'a>> {
-        if a.operator == AssignmentOperator::Assign {
-            let val = self.eval_expr(&a.right, env_id, yielded)?;
-            self.assign_target(&a.left, val.clone(), env_id, yielded)?;
-            return Ok(val);
+        // Audit #17 (`fuel_eval.rs:2089`): resolve LHS target reference ONCE BEFORE evaluating RHS,
+        // so `a[i++] += 5` and `a[i++] = v` evaluate `i++` exactly ONCE in strict ECMA-262 order!
+        enum ResolvedTarget<'p, 'a> {
+            Var(&'a str),
+            Member(JsVal<'p, 'a>, String),
         }
-        let cur = match &a.left {
+        let resolved: Option<ResolvedTarget<'p, 'a>> = match &a.left {
             AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                self.lookup(env_id, id.name.as_str()).ok_or(FuelAbort)?
+                Some(ResolvedTarget::Var(id.name.as_str()))
             }
             AssignmentTarget::StaticMemberExpression(me) => {
                 let obj = self.eval_expr(&me.object, env_id, yielded)?;
-                self.eval_member_read(&obj, me.property.name.as_str())?
+                Some(ResolvedTarget::Member(obj, me.property.name.as_str().to_string()))
             }
             AssignmentTarget::ComputedMemberExpression(me) => {
                 let obj = self.eval_expr(&me.object, env_id, yielded)?;
@@ -2019,9 +2032,27 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
                     .eval_expr(&me.expression, env_id, yielded)?
                     .to_js_string()
                     .ok_or(FuelAbort)?;
-                self.eval_member_read(&obj, &k)?
+                Some(ResolvedTarget::Member(obj, k))
             }
-            _ => return Err(FuelAbort),
+            _ => None,
+        };
+
+        if a.operator == AssignmentOperator::Assign {
+            let val = self.eval_expr(&a.right, env_id, yielded)?;
+            match resolved {
+                Some(ResolvedTarget::Var(name)) => self.assign_var(env_id, name, val.clone())?,
+                Some(ResolvedTarget::Member(obj, k)) => {
+                    self.assign_member_prop(&obj, &k, val.clone())?
+                }
+                None => self.assign_target(&a.left, val.clone(), env_id, yielded)?,
+            }
+            return Ok(val);
+        }
+
+        let target = resolved.ok_or(FuelAbort)?;
+        let cur = match &target {
+            ResolvedTarget::Var(name) => self.lookup(env_id, name).ok_or(FuelAbort)?,
+            ResolvedTarget::Member(obj, k) => self.eval_member_read(obj, k)?,
         };
         let rhs = self.eval_expr(&a.right, env_id, yielded)?;
         let next = match a.operator {
@@ -2086,7 +2117,10 @@ impl<'p, 'a, 's> FuelEvaluator<'p, 'a, 's> {
             }
             _ => return Err(FuelAbort),
         };
-        self.assign_target(&a.left, next.clone(), env_id, yielded)?;
+        match target {
+            ResolvedTarget::Var(name) => self.assign_var(env_id, name, next.clone())?,
+            ResolvedTarget::Member(obj, k) => self.assign_member_prop(&obj, &k, next.clone())?,
+        }
         Ok(next)
     }
 
@@ -3696,11 +3730,23 @@ fn eval_math_method<'p, 'a>(method: &str, args: &[JsVal<'p, 'a>]) -> EvalResult<
         "floor" => nums.first().copied().unwrap_or(f64::NAN).floor(),
         "round" => {
             let x = nums.first().copied().unwrap_or(f64::NAN);
-            // JS Math.round(-0.5) === -0, Math.round(x) === floor(x + 0.5)
+            // Audit #17 P0.8 (`rnd`, `rnd2`): exact ECMA-262 §21.3.2.28 Math.round(x):
+            // preserves `-0.0` for `[-0.5, -0.0]` and avoids `(x + 0.5)` rounding error at
+            // `0.5 - ULP/2` (`0.49999999999999994`) and `|x| >= 2^52`!
             if x.is_nan() || x.is_infinite() || x == 0.0 {
                 x
+            } else if (-0.5..0.0).contains(&x) {
+                -0.0
+            } else if x > 0.0 && x < 0.5 {
+                0.0
+            } else if x.abs() >= 4_503_599_627_370_496.0 {
+                x
+            } else if x < 0.0 {
+                let c = x.ceil();
+                if c - x <= 0.5 { c } else { c - 1.0 }
             } else {
-                (x + 0.5).floor()
+                let f = x.floor();
+                if x - f >= 0.5 { f + 1.0 } else { f }
             }
         }
         "trunc" => nums.first().copied().unwrap_or(f64::NAN).trunc(),

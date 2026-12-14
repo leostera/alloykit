@@ -94,6 +94,17 @@ impl<'a> SroaVisitor<'a> {
                     if key == "__proto__" || !seen.insert(key.clone()) {
                         return None;
                     }
+                    // Audit #17 P0.6 (`sro`): anonymous function/arrow/class expressions inside
+                    // an object literal infer `.name` from the property key (`o.a.name === "a"`).
+                    // Scalarizing into `let __ak_sroa0 = (() => {})` destroys inferred `.name`!
+                    if matches!(
+                        unwrap_parens(&p.value),
+                        Expression::ArrowFunctionExpression(_)
+                            | Expression::FunctionExpression(_)
+                            | Expression::ClassExpression(_)
+                    ) {
+                        return None;
+                    }
                     let span = p.value.span();
                     fields.push((key, (span.start as usize, span.end as usize)));
                 }

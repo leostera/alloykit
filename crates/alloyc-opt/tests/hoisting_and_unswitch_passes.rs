@@ -112,7 +112,7 @@ export function render(items, mult) {
     let alloc = Allocator::default();
     let parsed = Parser::new(&alloc, src, SourceType::mjs()).parse();
     let out = run_lambda_lift_pass(&parsed.program, src);
-    assert_eq!(out.hoisted_closures, 3, "2 dup HOF callbacks + 1 JSX prop callback; NOT capturing `mult`");
+    assert_eq!(out.hoisted_closures, 2, "2 dup HOF callbacks hoisted; escaping object prop & capturing `mult` stay inline for identity soundness");
     assert_eq!(out.deduplicated_closures, 1, "2 identical HOF callbacks deduped into 1");
     let code = apply_text_edits(src, &out.edits);
     parse_ok(&code);

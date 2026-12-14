@@ -1464,9 +1464,24 @@ impl<'a> CallInliner<'a, '_> {
         // Apply parameter substitutions into `cand.body_src`
         let mut sub_edits: Vec<TextEdit> = Vec::with_capacity(cand.param_use_spans.len());
         for &(rel_s, rel_e, pidx) in &cand.param_use_spans {
-            let asp = arg_exprs[pidx].span();
+            let arg_expr = arg_exprs[pidx];
+            let asp = arg_expr.span();
             let arg_src = &self.source[asp.start as usize..asp.end as usize];
-            sub_edits.push(TextEdit::new(rel_s, rel_e, format!("({arg_src})")));
+            // Audit #17 P0.3 (`inline`): argument evaluation calls `GetValue`, stripping any
+            // Reference Record! Substituting `o.x` into `x()` as `(o.x)()` would falsely bind
+            // `this = o` instead of `undefined` (and `eval` would become direct eval).
+            let needs_deref = matches!(
+                unwrap_parens(arg_expr),
+                Expression::StaticMemberExpression(_)
+                    | Expression::ComputedMemberExpression(_)
+                    | Expression::PrivateFieldExpression(_)
+            ) || matches!(unwrap_parens(arg_expr), Expression::Identifier(id) if id.name == "eval");
+            let repl = if needs_deref {
+                format!("(0,{arg_src})")
+            } else {
+                format!("({arg_src})")
+            };
+            sub_edits.push(TextEdit::new(rel_s, rel_e, repl));
         }
         let inlined_body = alloyc_mir::apply_text_edits(&cand.body_src, &sub_edits);
         self.edits.push(TextEdit::new(

@@ -26,7 +26,7 @@ use alloyc_mir::{
 };
 use oxc_ast::ast::{
     ArrowFunctionExpression, CallExpression, Expression, Function, IdentifierReference,
-    ObjectExpression, ObjectPropertyKind, Program,
+    ObjectExpression, Program,
 };
 use oxc_ast_visit::{walk, Visit};
 use rustc_hash::FxHashSet;
@@ -331,21 +331,10 @@ impl<'a> Visit<'a> for LambdaLiftVisitor<'a, '_> {
     }
 
     fn visit_object_expression(&mut self, obj: &ObjectExpression<'a>) {
-        // Hoist zero-capture arrow callbacks in object literal props inside functions
-        // (e.g. React/JSX `{ onClick: (e) => ... }`, config callbacks inside render/loops).
-        if self.fn_depth > 0 {
-            for prop in &obj.properties {
-                if let ObjectPropertyKind::ObjectProperty(p) = prop
-                    && !p.shorthand
-                    && matches!(unwrap_parens(&p.value), Expression::ArrowFunctionExpression(_))
-                    && self.try_hoist_closure_expr(&p.value, 10)
-                {
-                    continue;
-                }
-                self.visit_object_property_kind(prop);
-            }
-            return;
-        }
+        // Audit #17 P0.6 (`ll`): Do NOT hoist arrow callbacks out of escaping object literals!
+        // `export function f() { return { cb: x => x + 123456 } }; f().cb === f().cb` observes
+        // fresh function identity (`false` vs `true`). Safe call sinks (`.map`/`.filter`/etc.)
+        // continue to hoist in `visit_call_expression`.
         walk::walk_object_expression(self, obj);
     }
 }

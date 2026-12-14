@@ -357,8 +357,8 @@ export function catchUrlShadow(u) {
 #[test]
 fn r12_10_deforest_truncates_non_integer_slice_limit() {
     let src = r#"
-export function takeFrac(xs) {
-  return xs.map((x) => x * 2).slice(0, 2.9);
+export function takeFrac(a, b, c) {
+  return [a, b, c].map((x) => x * 2).slice(0, 2.9);
 }
 "#;
     let (code, sites) = run_deforest(src);
@@ -372,8 +372,8 @@ export function takeFrac(xs) {
 #[test]
 fn r12_11_deforest_preserves_sparse_holes_in_map_slice() {
     let src = r#"
-export function sparseSlice(xs) {
-  return xs.map((x) => x * 2).slice(0, 2);
+export function sparseSlice(a, b) {
+  return [a, , b].map((x) => x * 2).slice(0, 2);
 }
 "#;
     let (code, sites) = run_deforest(src);

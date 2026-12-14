@@ -596,6 +596,9 @@ fn prune_mutated_or_escaped_namespaces(
             if let Some(r) = &f.params.rest {
                 push_binding_names(&r.rest.argument, &mut self.scope);
             }
+            if let Some(body) = &f.body {
+                push_stmt_decl_names(&body.statements, &mut self.scope);
+            }
             walk::walk_function(self, f, flags);
             self.scope.pop_to(mark);
         }
@@ -607,7 +610,18 @@ fn prune_mutated_or_escaped_namespaces(
             if let Some(r) = &f.params.rest {
                 push_binding_names(&r.rest.argument, &mut self.scope);
             }
+            if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &f.body {
+                push_stmt_decl_names(&body.statements, &mut self.scope);
+            }
             walk::walk_arrow_function_expression(self, f);
+            self.scope.pop_to(mark);
+        }
+        fn visit_catch_clause(&mut self, c: &oxc_ast::ast::CatchClause<'a>) {
+            let mark = self.scope.mark();
+            if let Some(p) = &c.param {
+                push_binding_names(&p.pattern, &mut self.scope);
+            }
+            walk::walk_catch_clause(self, c);
             self.scope.pop_to(mark);
         }
         fn visit_block_statement(&mut self, b: &oxc_ast::ast::BlockStatement<'a>) {
@@ -774,6 +788,11 @@ impl<'a> Visit<'a> for CollapseVisitor<'a, '_, '_> {
         if let Some(r) = &f.params.rest {
             push_binding_names(&r.rest.argument, &mut self.scope);
         }
+        // Audit #17 P0.3 (`dv3`): Oxc FunctionBody is not a BlockStatement, so push body
+        // declarations here so inner `const f = ...` properly shadows outer namespace targets!
+        if let Some(body) = &f.body {
+            push_stmt_decl_names(&body.statements, &mut self.scope);
+        }
         walk::walk_function(self, f, flags);
         self.scope.pop_to(mark);
     }
@@ -786,7 +805,52 @@ impl<'a> Visit<'a> for CollapseVisitor<'a, '_, '_> {
         if let Some(r) = &f.params.rest {
             push_binding_names(&r.rest.argument, &mut self.scope);
         }
+        if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &f.body {
+            push_stmt_decl_names(&body.statements, &mut self.scope);
+        }
         walk::walk_arrow_function_expression(self, f);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, c: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        if let Some(p) = &c.param {
+            push_binding_names(&p.pattern, &mut self.scope);
+        }
+        walk::walk_catch_clause(self, c);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
+        let mark = self.scope.mark();
+        if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.scope);
+            }
+        }
+        walk::walk_for_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
+        let mark = self.scope.mark();
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.scope);
+            }
+        }
+        walk::walk_for_in_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
+        let mark = self.scope.mark();
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.scope);
+            }
+        }
+        walk::walk_for_of_statement(self, stmt);
         self.scope.pop_to(mark);
     }
 

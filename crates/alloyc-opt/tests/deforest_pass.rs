@@ -30,8 +30,8 @@ export function sumPosDoubles(xs) {
 export function countEven(xs) {
   return xs.filter((x) => x % 2 === 0).length;
 }
-export function firstBig(xs) {
-  return xs.map((x) => x + 1).find((x) => x > 10);
+export function firstBig(a, b, c) {
+  return [a, b, c].map((x) => x + 1).find((x) => x > 10);
 }
 "#;
     let (out, sites) = run_df(src);

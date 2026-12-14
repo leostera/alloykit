@@ -53,6 +53,7 @@ pub fn run_object_spread_pass(
         target,
         object_shadowed_top,
         scope: ScopeStack::new(),
+        block_shadowed: ScopeStack::new(),
         known_shapes: Vec::new(),
         occupied: Vec::new(),
         out: ObjectSpreadOutput::default(),
@@ -66,6 +67,8 @@ struct ObjectSpreadVisitor<'a, 's, 't> {
     target: &'t TargetProfile,
     object_shadowed_top: bool,
     scope: ScopeStack<'a>,
+    /// Block-level shadowing inside the current function (reset/marked at function boundaries).
+    block_shadowed: ScopeStack<'a>,
     /// Stack of function-level known-shape local object literals (`name -> ordered keys`).
     known_shapes: Vec<FxHashMap<String, Vec<String>>>,
     occupied: Vec<ByteSpan>,
@@ -98,12 +101,12 @@ impl<'a> ObjectSpreadVisitor<'a, '_, '_> {
     }
 
     fn lookup_known_shape(&self, name: &str) -> Option<&[String]> {
-        for frame in self.known_shapes.iter().rev() {
-            if let Some(keys) = frame.get(name) {
-                return Some(keys.as_slice());
-            }
-        }
-        None
+        // Audit #17 (`object_spread.rs:692`): ONLY look in the innermost function's known_shapes
+        // (never across function boundaries where parameters/locals shadow outer names!).
+        self.known_shapes
+            .last()
+            .and_then(|frame| frame.get(name))
+            .map(Vec::as_slice)
     }
 
     fn collect_known_shapes_in_stmts(&self, stmts: &[Statement<'a>]) -> FxHashMap<String, Vec<String>> {
@@ -355,6 +358,14 @@ impl<'a> ObjectSpreadVisitor<'a, '_, '_> {
             }
         }
 
+        // Audit #17 P0.6 (`cond`): if any `pre_props` precede the conditional spread, lifting
+        // `test_expr` before `pre_props` reorders `test_expr` ahead of reading `pre_props`
+        // (e.g. `{ x, ...(++x ? {a:1} : {}) }`!). Only lift when `pre_props` is empty OR
+        // `test_expr` is strictly pure (no writes, updates, calls, or member getters).
+        if !pre_props.is_empty() && !is_pure_cond_test(test_expr) {
+            return false;
+        }
+
         // Build both object literals.
         let build_obj = |mid: &[&str]| -> String {
             let mut all: Vec<&str> = Vec::with_capacity(pre_props.len() + mid.len() + post_props.len());
@@ -390,7 +401,7 @@ impl<'a> ObjectSpreadVisitor<'a, '_, '_> {
                 ObjectPropertyKind::SpreadProperty(sp) => {
                     if let Expression::Identifier(id) = unwrap_parens(&sp.argument) {
                         let name = id.name.as_str();
-                        if !self.scope.is_shadowed_after_fn(name)
+                        if !self.block_shadowed.is_shadowed(name)
                             && let Some(keys) = self.lookup_known_shape(name)
                         {
                             expanded_any = true;
@@ -465,11 +476,12 @@ impl<'a> ObjectSpreadVisitor<'a, '_, '_> {
             return false;
         }
 
-        // Inspect remaining arguments (`arg[1..]`).
-        // - Reject SpreadElement arguments (`Object.assign({}, ...arr)`).
-        // - On V8 / non-JSC: allow at most 1 dynamic source AND it must be `arg[1]`, followed only
-        //   by plain data object literals (preserves V8 `CloneObjectIC` fast path!).
-        // - On JSC: multiple dynamic sources also win (1.49x).
+        // Audit #17 P0.6 (`order`, `assign`):
+        // `Object.assign({}, s, { y: expr })` evaluates ALL arguments BEFORE reading properties
+        // of `s`, AND assigns via `[[Set]]` (triggering `__proto__` setter on `{}`!).
+        // Only lower `Object.assign({}, ...)` to `{ ... }` when EVERY argument is either:
+        // - a plain data object literal (no `__proto__`, pure values when preceded by a dynamic source), OR
+        // - a proven local known-shape plain object (guaranteed no `__proto__` and no getters!).
         let is_jsc = self.target.engine == TargetEngine::Jsc;
         let mut parts: Vec<String> = Vec::new();
         let mut seen_lit_keys: FxHashSet<String> = FxHashSet::default();
@@ -487,18 +499,28 @@ impl<'a> ObjectSpreadVisitor<'a, '_, '_> {
                     let Some(k) = static_prop_key(p) else {
                         return false;
                     };
-                    if !seen_lit_keys.insert(k) {
+                    if k == "__proto__" || !seen_lit_keys.insert(k) {
+                        return false;
+                    }
+                    if dynamic_count > 0
+                        && let ObjectPropertyKind::ObjectProperty(op) = p
+                        && !is_pure_prop_value(&op.value)
+                    {
                         return false;
                     }
                     parts.push(self.slice(p.span()).to_string());
                 }
-            } else {
+            } else if let Expression::Identifier(id) = unwrap_parens(expr)
+                && !self.block_shadowed.is_shadowed(id.name.as_str())
+                && self.lookup_known_shape(id.name.as_str()).is_some()
+            {
                 dynamic_count += 1;
                 if !is_jsc && (dynamic_count > 1 || idx != 1) {
                     return false;
                 }
-                // Spread syntax wraps expression safely.
                 parts.push(format!("...({})", self.slice(expr.span())));
+            } else {
+                return false;
             }
         }
 
@@ -524,6 +546,7 @@ impl<'a> Visit<'a> for ObjectSpreadVisitor<'a, '_, '_> {
         if let Some(rest) = &func.params.rest {
             push_binding_names(&rest.rest.argument, &mut self.scope);
         }
+        let bmark = self.block_shadowed.mark();
         let shapes = func
             .body
             .as_ref()
@@ -532,6 +555,7 @@ impl<'a> Visit<'a> for ObjectSpreadVisitor<'a, '_, '_> {
         self.known_shapes.push(shapes);
         walk::walk_function(self, func, flags);
         self.known_shapes.pop();
+        self.block_shadowed.pop_to(bmark);
         self.scope.pop_to(mark);
     }
 
@@ -540,6 +564,7 @@ impl<'a> Visit<'a> for ObjectSpreadVisitor<'a, '_, '_> {
         func: &oxc_ast::ast::ArrowFunctionExpression<'a>,
     ) {
         let mark = self.scope.mark();
+        let bmark = self.block_shadowed.mark();
         for p in &func.params.items {
             push_binding_names(&p.pattern, &mut self.scope);
         }
@@ -555,13 +580,17 @@ impl<'a> Visit<'a> for ObjectSpreadVisitor<'a, '_, '_> {
         self.known_shapes.push(shapes);
         walk::walk_arrow_function_expression(self, func);
         self.known_shapes.pop();
+        self.block_shadowed.pop_to(bmark);
         self.scope.pop_to(mark);
     }
 
     fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
         let mark = self.scope.mark();
+        let bmark = self.block_shadowed.mark();
         push_stmt_decl_names(&block.body, &mut self.scope);
+        push_stmt_decl_names(&block.body, &mut self.block_shadowed);
         walk::walk_block_statement(self, block);
+        self.block_shadowed.pop_to(bmark);
         self.scope.pop_to(mark);
     }
 
@@ -683,14 +712,32 @@ fn top_level_declares_ident(program: &Program<'_>, name: &str) -> bool {
     false
 }
 
-/// Helper extension on `ScopeStack` to avoid shadowing within the innermost function block.
-trait ScopeShadowExt {
-    fn is_shadowed_after_fn(&self, name: &str) -> bool;
-}
-
-impl ScopeShadowExt for ScopeStack<'_> {
-    fn is_shadowed_after_fn(&self, _name: &str) -> bool {
-        false
+fn is_pure_cond_test(expr: &Expression<'_>) -> bool {
+    match unwrap_parens(expr) {
+        Expression::Identifier(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BigIntLiteral(_) => true,
+        Expression::UnaryExpression(u) => {
+            matches!(
+                u.operator,
+                UnaryOperator::LogicalNot | UnaryOperator::Typeof | UnaryOperator::Void
+            ) && is_pure_cond_test(&u.argument)
+        }
+        Expression::BinaryExpression(b) => {
+            matches!(
+                b.operator,
+                oxc_ast::ast::BinaryOperator::StrictEquality
+                    | oxc_ast::ast::BinaryOperator::StrictInequality
+            ) && is_pure_cond_test(&b.left)
+                && is_pure_cond_test(&b.right)
+        }
+        Expression::LogicalExpression(l) => {
+            is_pure_cond_test(&l.left) && is_pure_cond_test(&l.right)
+        }
+        _ => false,
     }
 }
 
@@ -810,6 +857,62 @@ fn is_readonly_non_escaping_object_for_spread<'a>(
                 }
             }
             walk::walk_unary_expression(self, u);
+        }
+        fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+            // Allow `Object.assign({}, target, ...)` as a non-escaping read-only spread source
+            // (when `Object` isn't shadowed in this scope and `target` is in arg position >= 1).
+            if !call.optional
+                && call.arguments.len() >= 2
+                && let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
+                && !me.optional
+                && me.property.name.as_str() == "assign"
+                && let Expression::Identifier(obj_id) = unwrap_parens(&me.object)
+                && obj_id.name.as_str() == "Object"
+                && !self.scope.is_shadowed("Object")
+                && let Some(first_arg) = call.arguments[0].as_expression()
+                && let Expression::ObjectExpression(first_obj) = unwrap_parens(first_arg)
+                && first_obj.properties.is_empty()
+            {
+                for arg in &call.arguments[1..] {
+                    if let Some(expr) = arg.as_expression()
+                        && self.is_target_ident(expr)
+                    {
+                        if self.nested_fn_depth > 0 {
+                            self.disqualified = true;
+                        }
+                        continue;
+                    }
+                    self.visit_argument(arg);
+                }
+                return;
+            }
+            // Audit #17 (`object_spread.rs:814`): `base.fn()` passes `base` as `this`, which can
+            // mutate `this.c = 3`! Disqualify any method call on `target`.
+            match unwrap_parens(&call.callee) {
+                Expression::StaticMemberExpression(me) if self.is_target_ident(&me.object) => {
+                    self.disqualified = true;
+                }
+                Expression::ComputedMemberExpression(me) if self.is_target_ident(&me.object) => {
+                    self.disqualified = true;
+                }
+                _ => {}
+            }
+            walk::walk_call_expression(self, call);
+        }
+        fn visit_tagged_template_expression(
+            &mut self,
+            tpl: &oxc_ast::ast::TaggedTemplateExpression<'a>,
+        ) {
+            match unwrap_parens(&tpl.tag) {
+                Expression::StaticMemberExpression(me) if self.is_target_ident(&me.object) => {
+                    self.disqualified = true;
+                }
+                Expression::ComputedMemberExpression(me) if self.is_target_ident(&me.object) => {
+                    self.disqualified = true;
+                }
+                _ => {}
+            }
+            walk::walk_tagged_template_expression(self, tpl);
         }
         fn visit_static_member_expression(&mut self, me: &oxc_ast::ast::StaticMemberExpression<'a>) {
             if self.is_target_ident(&me.object) {

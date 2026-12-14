@@ -281,3 +281,176 @@ fn audit17_p1_4_sourcemap_cr_and_u2028_line_terminators() {
         );
     }
 }
+
+#[test]
+fn audit17_p0_3_call_inline_devirt_bag_and_arg_promote() {
+    // `inline`: f(o.x) must preserve `this === undefined`, NOT bind `o`
+    assert_node_equiv(
+        "inline",
+        "function f(x){return x()}const o={x(){return this===o}};console.log(f(o.x));\n",
+    );
+    // `dv`: devirt must inspect default parameter initializers for `this`
+    assert_node_equiv(
+        "dv",
+        "function f(x=this){return typeof x}const t={f};console.log(t.f());\n",
+    );
+    // `dv3`: devirt must respect function-body local shadowing of target function/table
+    assert_node_equiv(
+        "dv3",
+        "function f(){return 42}const t={f};export function g(){const f=()=>2;return [t.f(),f()]}console.log(g());\n",
+    );
+    // `bag`: bag_specialize must inspect callback parameter default initializers for `this`
+    assert_node_equiv(
+        "bag",
+        "function f(x,b){return b.cb()+x}console.log(f(1,{cb:function(o=this){return typeof o}}));\n",
+    );
+    // `arg`: arg_promote must not reorder coercions (`+y` before `+x`)
+    assert_node_equiv(
+        "arg",
+        "function f({a,b}){return a+b}export function g(x,y){return f({b:+y,a:+x})}console.log(g({valueOf(){console.log(1);return 1}},{valueOf(){console.log(2);return 2}}));\n",
+    );
+    // Mac Studio audit (`arg_promote.rs:680`): nested calls must commit atomically or bail
+    assert_node_equiv(
+        "arg_nested",
+        "function f({a}){return a+1}export function g(x){return f({a:f({a:x})})}console.log(g(5));\n",
+    );
+}
+
+#[test]
+fn audit17_p0_6_object_array_and_allocation_soundness() {
+    // `cond`: conditional spread must not lift `++x` ahead of reading `x`
+    assert_node_equiv(
+        "cond",
+        "let x=0;console.log(({x,...(++x?{a:1}:{})}).x);\n",
+    );
+    // `order`: Object.assign evaluates all arguments before invoking source getters
+    assert_node_equiv(
+        "order",
+        "const s={get x(){console.log(1)}};Object.assign({},s,{y:console.log(2)});\n",
+    );
+    // `assign`: Object.assign uses [[Set]] (`__proto__` sets prototype)
+    assert_node_equiv(
+        "assign",
+        "const s=JSON.parse('{\"__proto__\":{\"x\":1}}');console.log(Object.assign({},s).x);\n",
+    );
+    // Mac Studio audit (`object_spread.rs:692`, `814`): nested fn param shadow & `base.fn()` mutating `this`
+    assert_node_equiv(
+        "os_shadow",
+        "export function outer(){const base={a:1};function copy(base){return Object.keys({...base,b:2})}return copy({c:3})}console.log(outer());\n",
+    );
+    assert_node_equiv(
+        "os_this",
+        "export function outer(){const base={a:1,fn:function(){this.c=3}};base.fn();return Object.keys({...base,b:2})}console.log(outer());\n",
+    );
+    // `del2`: delete o.constructor exposes Object.prototype.constructor
+    assert_node_equiv(
+        "del2",
+        "export function f(){const o={constructor:1};delete o.constructor;return typeof o.constructor}console.log(f());\n",
+    );
+    // `cp2`: capture_project must not snapshot missing own key from Object.prototype
+    assert_node_equiv(
+        "cp2",
+        "export function f(){const o={};return ()=>o.x}const g=f();Object.prototype.x=42;console.log(g());delete Object.prototype.x;\n",
+    );
+    // `ll`: lambda_lift must not merge escaping fresh callback identities
+    assert_node_equiv(
+        "ll",
+        "export function f(){return {cb:x=>x+123456}}console.log(f().cb===f().cb);\n",
+    );
+    // `sro`: sroa must preserve inferred function .name from object property key
+    assert_node_equiv(
+        "sro",
+        "export function f(){const o={a:()=>{}};return o.a.name}console.log(JSON.stringify(f()));\n",
+    );
+    // `fi`, `fa`, `hkey`: for_of custom iterator, aliased push, and body-local shadowing TDZ
+    assert_node_equiv(
+        "fi",
+        "const a=[1];a[Symbol.iterator]=function*(){yield 42};for(const x of a)console.log(x);\n",
+    );
+    assert_node_equiv(
+        "fa",
+        "const a=[1];const b=a;for(const x of a){console.log(x);if(x===1)b.push(2)}\n",
+    );
+    assert_node_equiv(
+        "hkey",
+        "export function f(){const a=[1];for(const x of a){const a=0;console.log(x)}}try{f()}catch(e){console.log(e.name)}\n",
+    );
+    // `proxy`, `df2`, `df4`, `df_reduce_init`, `df_await`: deforest soundness
+    assert_node_equiv(
+        "proxy",
+        "const a=new Proxy([1],{has(){console.log(\"has\");return false}});console.log(a.map(x=>x).filter(Boolean));\n",
+    );
+    assert_node_equiv(
+        "df2",
+        "const a=[1,2];Object.defineProperty(a,1,{get(){console.log(2);return 2}});console.log(a.map(x=>x).some(x=>true));\n",
+    );
+    assert_node_equiv(
+        "df4",
+        "const a=[{valueOf(){console.log(\"coerce\");return 1}},2];Object.defineProperty(a,1,{get(){console.log(2);return 2}});console.log(Math.max(...a.map(x=>x)));\n",
+    );
+    assert_node_equiv(
+        "df_reduce_init",
+        "const xs=[1,2,3];console.log(xs.map(x=>x*10).reduce((a,b)=>a+b,xs.pop()));\n",
+    );
+    assert_node_equiv(
+        "df_await",
+        "export async function f(xs){return xs.map(x=>x+1).reduce((a,b)=>a+b,await Promise.resolve(10))}console.log(await f([1,2]));\n",
+    );
+}
+
+#[test]
+fn audit17_p0_7_and_8_memory_numeric_tdz_and_url() {
+    // `ta5`: aliased TypedArray must not lower .slice() -> .subarray()
+    assert_node_equiv(
+        "ta5",
+        "export function f(){const a=new Uint8Array(1);const b=a;const c=a.slice();b[0]=9;return c[0]}console.log(f());\n",
+    );
+    // `ta2`: detached buffer via a.buffer.transfer() must not lower fill loop
+    assert_node_equiv(
+        "ta2",
+        "export function f(){const a=new Uint8Array(4);a.buffer.transfer();for(let i=0;i<a.length;i++)a[i]=1;return 7}try{console.log(f())}catch(e){console.log(e.name)}\n",
+    );
+    // `unpin3`: escaping subarray preserves byteOffset and buffer.byteLength
+    assert_node_equiv(
+        "unpin3",
+        "export function f(){const a=new Uint8Array(8);return a.subarray(1,2)}const b=f();console.log(b.byteOffset,b.buffer.byteLength);\n",
+    );
+    // `br7` & `br2`: buffer_reclaim and pre_await_drop must bail on direct eval
+    assert_node_equiv(
+        "br7",
+        "let b;export function f(){const a=new Uint8Array(4096);a.some(function(v){b=eval(\"arguments[2]\");return true})}f();console.log(b.length);\n",
+    );
+    assert_node_equiv(
+        "br2",
+        "export async function f(x){let y={x};console.log(y.x);await 0;return eval(\"y.x\")}console.log(await f(2));\n",
+    );
+    // `rnd`, `rnd2`, `fuel_compound_lhs`: Math.round(-0.5) / 0.5-ULP/2 & a[i++] += 5
+    assert_node_equiv(
+        "rnd",
+        "function f(){return Math.round(-0.5)}console.log(1/f());\n",
+    );
+    assert_node_equiv(
+        "rnd2",
+        "function f(){return Math.round(0.49999999999999994)}console.log(f());\n",
+    );
+    assert_node_equiv(
+        "fuel_compound_lhs",
+        "function f(){const a=[10,20];let i=0;a[i++]+=5;return [i,a[0],a[1]]}console.log(f());\n",
+    );
+    // `letf`: let_float must not sink initializer past return when it reads a later TDZ var
+    assert_node_equiv(
+        "letf",
+        "export function f(b){const x={a:y};if(b)return 1;let y=2;return x}try{console.log(f(true))}catch(e){console.log(e.name)}\n",
+    );
+    // `min`: minifier TDZ guard must account for hoisted FunctionDeclaration called before const
+    assert_node_equiv(
+        "min",
+        "export function g(){try{console.log(h())}catch(e){console.log(e.name)}const x=2;function h(){return x}}g();\n",
+    );
+    // `url`: WHATWG URL pathname percent-encodes `^` -> `%5E`
+    assert_node_equiv(
+        "url",
+        "export function f(u){return new URL(u).pathname}console.log(f(\"http://a.com/x^y\"));\n",
+    );
+}
+

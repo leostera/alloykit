@@ -563,6 +563,8 @@ fn is_this_free_callback(expr: &Expression<'_>) -> bool {
         Expression::ArrowFunctionExpression(_) => true,
         Expression::FunctionExpression(f) => {
             let mut chk = ThisCheck { found: false };
+            // Audit #17 P0.3 (`bag`): inspect BOTH parameter default initializers (`o = this`) AND body!
+            chk.visit_formal_parameters(&f.params);
             if let Some(body) = &f.body {
                 chk.visit_function_body(body);
             }

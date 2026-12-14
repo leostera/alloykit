@@ -362,8 +362,13 @@ struct ArgumentsCheck {
 }
 impl<'a> Visit<'a> for ArgumentsCheck {
     fn visit_function(&mut self, _f: &Function<'a>, _flags: oxc_syntax::scope::ScopeFlags) {}
+    fn visit_with_statement(&mut self, _w: &oxc_ast::ast::WithStatement<'a>) {
+        self.found = true;
+    }
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
-        if it.name.as_str() == "arguments" {
+        // Audit #17 P0.7 (`br7`): `eval("arguments[2]")` inside a TypedArray callback accesses
+        // the TypedArray via `arguments[2]` and escapes it! Reject `eval` alongside `arguments`.
+        if matches!(it.name.as_str(), "arguments" | "eval") {
             self.found = true;
         }
     }
@@ -1056,6 +1061,11 @@ impl<'a> BufferReclaimVisitor<'a> {
         let slice_start = stmts.first().map_or(0, |s| s.span().start as usize);
         let slice_end = stmts.last().map_or(0, |s| s.span().end as usize);
         if self.overlaps_covered(slice_start, slice_end) {
+            return block_numeric_vars;
+        }
+        // Audit #17 P0.7 (`br2`, `br7`): bail out of BOTH `auto_free_buffer` AND `pre_await_drop`
+        // if direct `eval(...)` (including `(eval)(...)`) or `with (...)` appears anywhere in the block!
+        if alloyc_mir::analyze_higher_order_vars(stmts).has_dynamic_scope {
             return block_numeric_vars;
         }
 

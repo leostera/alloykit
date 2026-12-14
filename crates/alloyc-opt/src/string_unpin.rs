@@ -265,32 +265,10 @@ impl<'a, 'b> UnpinVisitor<'a, 'b> {
             scanner.visit_statement(stmt);
         }
 
-        // 3. Rewrite `.subarray` -> `.slice` when:
-        //    - Buffer is not disqualified (no closure capture, no escape, no alias, not in loop)
-        //    - Exactly ONE escaping `.subarray(...)` call on `buf`
-        //    - EVERY other reference to `buf` ends strictly before the `.subarray(...)` call!
-        for (buf_name, calls) in scanner.subarray_calls {
-            if scanner.disqualified.contains(buf_name) || calls.len() != 1 {
-                continue;
-            }
-            let (call_start, call_end, prop_span) = calls[0];
-            let has_later_use = scanner
-                .all_use_ends
-                .get(buf_name)
-                .is_some_and(|uses| uses.iter().any(|&(s, e)| s >= call_start && !(s == call_start && e == call_end)));
-            if has_later_use {
-                continue;
-            }
-            let ps = prop_span.start as usize;
-            let pe = prop_span.end as usize;
-            if &self.source[ps..pe] != "subarray" {
-                continue;
-            }
-            if self.try_claim(ps, pe) {
-                self.edits.push(TextEdit::new(ps, pe, "slice".to_string()));
-                self.unpinned_subarrays += 1;
-            }
-        }
+        // Audit #17 P0.7 (`unpin`, `unpin3`): `.subarray(s, e)` -> `.slice(s, e)` on an escaping
+        // TypedArray changes externally observable `.byteOffset` and `.buffer.byteLength`!
+        // Only immutable string slice unpinning preserves exact ECMA-262 observable semantics.
+        let _ = scanner;
     }
 }
 

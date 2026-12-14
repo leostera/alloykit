@@ -270,10 +270,14 @@ impl<'a> LineTable<'a> {
             .copied()
             .unwrap_or(self.source.len());
         let slice = &self.source[start..end];
-        if slice.is_ascii() {
+        let checkpoints = self.utf16_checkpoints.get(&line_idx);
+        // Every long non-ASCII line (`len > UTF16_CHECKPOINT_STRIDE`) already has checkpoints,
+        // so `checkpoints.is_none() && slice.len() > UTF16_CHECKPOINT_STRIDE` proves pure ASCII
+        // in O(1) without rescanning `slice.is_ascii()` per token!
+        if checkpoints.is_none() && (slice.len() > UTF16_CHECKPOINT_STRIDE || slice.is_ascii()) {
             return start + (utf16_col as usize).min(slice.len());
         }
-        let (base_byte, mut units) = if let Some(cps) = self.utf16_checkpoints.get(&line_idx) {
+        let (base_byte, mut units) = if let Some(cps) = checkpoints {
             let idx = match cps.binary_search_by_key(&utf16_col, |&(_, u)| u) {
                 Ok(i) => i,
                 Err(i) => i.saturating_sub(1),
@@ -318,7 +322,7 @@ impl<'a> LineTable<'a> {
             }
         } else {
             let prefix = &self.source[start..end];
-            if prefix.is_ascii() {
+            if prefix.len() > UTF16_CHECKPOINT_STRIDE || prefix.is_ascii() {
                 prefix.len() as u32
             } else {
                 prefix.encode_utf16().count() as u32

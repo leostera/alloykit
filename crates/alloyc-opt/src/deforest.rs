@@ -379,7 +379,9 @@ fn extract_reduce_cb(call: &CallExpression<'_>, source: &str) -> Option<ReduceCb
         return None;
     }
     let body_expr = arrow.body.as_expression()?;
-    if !is_safe_inline_expr(body_expr) {
+    // Audit #17 (`deforest.rs:895`): `init_expr` is hoisted into the sync IIFE prologue, so it
+    // MUST pass `is_safe_inline_expr` (no `await`/`yield`/`this`/`arguments`)!
+    if !is_safe_inline_expr(body_expr) || !is_safe_inline_expr(init_expr) {
         return None;
     }
     Some(ReduceCb {
@@ -387,7 +389,9 @@ fn extract_reduce_cb(call: &CallExpression<'_>, source: &str) -> Option<ReduceCb
         val_param: val_id.name.as_str().to_string(),
         body_src: span_text(source, body_expr.span()).to_string(),
         init_src: span_text(source, init_expr.span()).to_string(),
-        is_pure: is_statically_pure_cb_expr(body_expr),
+        // `is_pure` requires BOTH callback AND initialValue to be pure (e.g. `xs.pop()` must NOT
+        // be hoisted ahead of prior `.map()` stages!).
+        is_pure: is_statically_pure_cb_expr(body_expr) && is_statically_pure_cb_expr(init_expr),
     })
 }
 
@@ -670,6 +674,26 @@ fn match_array_pipeline_from_call<'a>(
         return None;
     }
 
+    // Audit #17 P0.6 (`df2`): a short-circuiting terminal (`.some`, `.every`, `.find`,
+    // `.findIndex`, `.slice(0, k)`) following prior stages (`.map`/`.filter`/`.flatMap`) would
+    // skip reading getters on later indices of an arbitrary input array `a` (which native `.map`
+    // eagerly reads before `.some` short-circuits!). Only fuse multi-stage short-circuiting
+    // pipelines when `base` is a fresh getter-free literal/string-split array!
+    let is_short_circuit_terminal = matches!(
+        terminal,
+        ArrayTerminal::Some(_)
+            | ArrayTerminal::Every(_)
+            | ArrayTerminal::Find(_)
+            | ArrayTerminal::FindIndex(_)
+            | ArrayTerminal::SliceTake(_)
+    );
+    if !rev_stages.is_empty()
+        && is_short_circuit_terminal
+        && !matches!(unwrap_parens(cur), Expression::ArrayExpression(_))
+    {
+        return None;
+    }
+
     // R12-12: Only fuse multi-stage pipelines (interleaving or short-circuiting terminals after
     // prior stages) when ALL callbacks are statically proven pure!
     let is_multi_stage_or_short_circuit = rev_stages.len() >= 2
@@ -919,32 +943,32 @@ fn emit_array_pipeline(
     let sparse_find_on_map_only = !has_filter_or_flatmap
         && matches!(pipe.terminal, ArrayTerminal::Find(_) | ArrayTerminal::FindIndex(_));
 
+    // Audit #17 P0.6 (`proxy`): ECMA-262 Array methods check `HasProperty(a, i)` (`i in a`)
+    // BEFORE `Get(a, i)` (`a[i]`)! Checking `cur === void 0` first skipped `Proxy.has` traps
+    // when `Proxy.has` returns `false` for an element whose `Get` returns non-undefined!
     if use_prealloc {
-        // `new Array(n)` starts sparse, so skipping holes preserves exact sparse indices!
-        // Fast-path: check `cur === void 0` before `!(i in a)` to avoid HasProperty IC on dense arrays.
-        body.push_str(&format!("let {cur}={a}[{i}];if({cur}===void 0&&!({i} in {a}))continue;"));
+        body.push_str(&format!("if(!({i} in {a}))continue;let {cur}={a}[{i}];"));
     } else if let ArrayTerminal::Join(sep) = &pipe.terminal
         && !has_filter_or_flatmap
     {
-        // `.map(f).join(sep)`: holes left by `.map` become `""` in `.join` while still emitting separators!
         body.push_str(&format!(
-            "let {cur}={a}[{i}];if({cur}===void 0&&!({i} in {a})){{if({prefix}f{id}){prefix}f{id}=false;else {out}+={sep};continue;}}"
+            "if(!({i} in {a})){{if({prefix}f{id}){prefix}f{id}=false;else {out}+={sep};continue;}}let {cur}={a}[{i}];"
         ));
     } else if sparse_preserving_map_only {
         if matches!(pipe.terminal, ArrayTerminal::SliceTake(_)) {
             body.push_str(&format!(
-                "let {cur}={a}[{i}];if({cur}===void 0&&!({i} in {a})){{{out}.length++;if({out}.length>={prefix}k{id})break;continue;}}"
+                "if(!({i} in {a})){{{out}.length++;if({out}.length>={prefix}k{id})break;continue;}}let {cur}={a}[{i}];"
             ));
         } else {
             body.push_str(&format!(
-                "let {cur}={a}[{i}];if({cur}===void 0&&!({i} in {a})){{{out}.length++;continue;}}"
+                "if(!({i} in {a})){{{out}.length++;continue;}}let {cur}={a}[{i}];"
             ));
         }
     } else if sparse_find_on_map_only {
         // `.map(f).find(p)` visits holes left by `.map` as `undefined` without calling `f`!
-        body.push_str(&format!("let {cur}={a}[{i}];if({cur}!==void 0||({i} in {a})){{"));
+        body.push_str(&format!("let {cur};if({i} in {a}){{{cur}={a}[{i}];"));
     } else {
-        body.push_str(&format!("let {cur}={a}[{i}];if({cur}===void 0&&!({i} in {a}))continue;"));
+        body.push_str(&format!("if(!({i} in {a}))continue;let {cur}={a}[{i}];"));
     }
 
     // Pipeline stages (CBV lexical block per stage to prevent param name collisions!)
@@ -1337,14 +1361,12 @@ fn try_emit_math_minmax_spread(
     if is_generated_fallback_ident(cur) {
         return None;
     }
-    // R12-12: Multi-stage pipelines require pure callbacks so stage side effects never
-    // interleave; a single `.map(cb)` stage (e.g. `Math.max(...items.map(x => x.price))`)
-    // is ALWAYS sound with a zero-alloc deferred-ToNumber cold buffer (`fb`) that runs all
-    // `cb(el_i)` strictly before coercing any non-number (BigInt/Symbol/valueOf) element!
+    // Audit #17 P0.6 (`df4`): ALWAYS use the zero-alloc deferred-ToNumber cold buffer (`fb`)
+    // for single-stage `.map(cb)` (even when `cb` is pure!) so `ToNumber`/`valueOf` on non-number
+    // elements NEVER runs before subsequent array element getters (`Object.defineProperty(a, 1, {get})`)!
     let all_pure = rev_stages.iter().all(ArrayStage::is_pure);
-    let single_impure_map =
-        !all_pure && rev_stages.len() == 1 && matches!(rev_stages[0], ArrayStage::Map(_));
-    if !rev_stages.is_empty() && !all_pure && !single_impure_map {
+    let single_map = rev_stages.len() == 1 && matches!(rev_stages[0], ArrayStage::Map(_));
+    if !rev_stages.is_empty() && !all_pure && !single_map {
         return None;
     }
     rev_stages.reverse();
@@ -1364,17 +1386,17 @@ fn try_emit_math_minmax_spread(
     let cmp = if is_max { ">" } else { "<" };
     let has_filter = rev_stages.iter().any(|s| matches!(s, ArrayStage::Filter(_)));
 
-    if single_impure_map {
+    if single_map {
         let fb = format!("{prefix}b{id}");
         let j = format!("{prefix}j{id}");
         let ArrayStage::Map(cb) = &rev_stages[0] else {
             return None;
         };
         // Fast path: all mapped values are `number` -> zero array allocation, zero spread!
-        // Cold path: first non-number switches to `fb` so remaining `cb` calls run strictly
-        // before any `ToNumber` coercion or `BigInt`/`Symbol` TypeError.
+        // Cold path: first non-number switches to `fb` so remaining `a[i]` getters & `cb` calls
+        // run strictly before any `ToNumber` coercion or `BigInt`/`Symbol` TypeError.
         return Some(format!(
-            "(({a})=>{{if(!Array.isArray({a}))return Math.{op}(...{a}{tail_src});let {acc}={init},{fb}=null;for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{let {v}={a}[{i}];if({v}===void 0&&!({i} in {a})){{if({fb}){fb}.push(void 0);else {acc}=NaN;continue;}}{{const {p}={v};{v}=({b});}}if({fb}){{{fb}.push({v});continue;}}if(typeof {v}!==\"number\"){{{fb}=[{v}];continue;}}if({v}!=={v}){acc}=NaN;else if({v}{cmp}{acc}||({v}===0&&{acc}===0&&1/{v}{cmp}1/{acc})){acc}={v};}}if({fb}){{for(let {j}=0;{j}<{fb}.length;{j}++){{const {x}=+{fb}[{j}];if({x}!=={x}){acc}=NaN;else if({x}{cmp}{acc}||({x}===0&&{acc}===0&&1/{x}{cmp}1/{acc})){acc}={x};}}}}return {acc};}})({base_src})",
+            "(({a})=>{{if(!Array.isArray({a}))return Math.{op}(...{a}{tail_src});let {acc}={init},{fb}=null;for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{if(!({i} in {a})){{if({fb}){fb}.push(void 0);else {acc}=NaN;continue;}}let {v}={a}[{i}];{{const {p}={v};{v}=({b});}}if({fb}){{{fb}.push({v});continue;}}if(typeof {v}!==\"number\"){{{fb}=[{v}];continue;}}if({v}!=={v}){acc}=NaN;else if({v}{cmp}{acc}||({v}===0&&{acc}===0&&1/{v}{cmp}1/{acc})){acc}={v};}}if({fb}){{for(let {j}=0;{j}<{fb}.length;{j}++){{const {x}=+{fb}[{j}];if({x}!=={x}){acc}=NaN;else if({x}{cmp}{acc}||({x}===0&&{acc}===0&&1/{x}{cmp}1/{acc})){acc}={x};}}}}return {acc};}})({base_src})",
             p = cb.param,
             b = cb.body_src,
         ));

@@ -578,16 +578,24 @@ fn guard_tdz_hazards(source: &str, program: &Program<'_>) -> Option<(String, Vec
     }
 
     let helper = pick_safe_prefix(source, "__ak_tdz");
-    let insert_at = program
-        .directives
-        .last()
-        .map_or(0usize, |d| d.span.end as usize);
+    let state = pick_safe_prefix(source, "__ak_tdz_s");
+    let insert_at = alloyc_mir::compute_hoist_insert_pos(program);
 
-    let mut edits = Vec::with_capacity(scan.hazards.len() + 1);
+    // Audit #17 P0.8 (`min`): make the TDZ barrier genuinely opaque to `oxc_minifier` AND wrap
+    // the initializer of every TDZ-hazardous `const`/`let` binding so `oxc_minifier` CANNOT
+    // constant-fold `const x = 2` directly into hoisted closures (suppressing ReferenceError)!
+    let mut edits = Vec::with_capacity(scan.hazards.len() + scan.hazard_inits.len() + 1);
     edits.push(TextEdit::insert(
         insert_at,
-        format!("\nfunction {helper}(v){{0 in arguments;return v;}}\n"),
+        format!("\nlet {state}=0;function {helper}(v){{{state}++;return v;}}\n"),
     ));
+    let mut seen_inits: FxHashSet<(usize, usize)> = FxHashSet::default();
+    for (start, end) in scan.hazard_inits {
+        if seen_inits.insert((start, end)) {
+            let init_src = &source[start..end];
+            edits.push(TextEdit::new(start, end, format!("{helper}({init_src})")));
+        }
+    }
     for hazard in scan.hazards {
         let repl = if hazard.shorthand {
             format!("{}: {helper}({})", hazard.name, hazard.name)
@@ -615,6 +623,7 @@ struct TdzBinding {
     fn_depth: usize,
     scope_idx: usize,
     tdz_end: Option<u32>,
+    init_span: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -693,6 +702,7 @@ struct TdzHazardScan<'a> {
     scope_calls: Vec<ScopeCallIndex>,
     fn_frames: Vec<FnFrame>,
     hazards: Vec<TdzHazard>,
+    hazard_inits: Vec<(usize, usize)>,
 }
 
 struct ScopeCallIndex {
@@ -737,6 +747,7 @@ impl<'a> TdzHazardScan<'a> {
             scope_calls: Vec::new(),
             fn_frames: Vec::new(),
             hazards: Vec::new(),
+            hazard_inits: Vec::new(),
         }
     }
 
@@ -797,12 +808,21 @@ impl<'a> TdzHazardScan<'a> {
                     );
                     for d in &vd.declarations {
                         let tdz_end = is_lexical.then_some(d.span.end);
+                        let init_span = if is_lexical {
+                            d.init.as_ref().map(|e| {
+                                let sp = e.span();
+                                (sp.start as usize, sp.end as usize)
+                            })
+                        } else {
+                            None
+                        };
                         self.push_pattern_bindings(
                             &d.id,
                             TdzBinding {
                                 fn_depth,
                                 scope_idx,
                                 tdz_end,
+                                init_span,
                             },
                         );
                     }
@@ -815,6 +835,7 @@ impl<'a> TdzHazardScan<'a> {
                                 fn_depth,
                                 scope_idx,
                                 tdz_end: Some(c.span.end),
+                                init_span: None,
                             },
                         );
                     }
@@ -827,6 +848,7 @@ impl<'a> TdzHazardScan<'a> {
                                 fn_depth,
                                 scope_idx,
                                 tdz_end: None,
+                                init_span: None,
                             },
                         );
                     }
@@ -836,30 +858,33 @@ impl<'a> TdzHazardScan<'a> {
         }
     }
 
-    fn is_tdz_hazard(&self, name: &str, ref_start: u32) -> bool {
+    fn check_tdz_hazard(&mut self, name: &str, ref_start: u32) -> bool {
         let Some(binding) = self.bindings.get(name).and_then(|s| s.last()).copied() else {
             return false;
         };
         let Some(decl_end) = binding.tdz_end else {
             return false;
         };
-        if ref_start >= decl_end {
-            return false;
-        }
         let cur_depth = self.fn_frames.len();
-        if binding.fn_depth == cur_depth {
+        let is_haz = if binding.fn_depth == cur_depth {
             // Direct synchronous read before declaration finishes initializing!
-            return true;
-        }
-        // Closure read inside a nested function/arrow: hazardous if any synchronous call in the
-        // binding's scope could execute between closure creation and declaration initialization.
-        if let Some(frame) = self.fn_frames.get(binding.fn_depth) {
-            let earliest = if frame.is_hoisted_decl { 0 } else { frame.start };
-            if let Some(calls) = self.scope_calls.get(binding.scope_idx) {
-                return calls.has_overlapping_call(earliest, decl_end);
+            ref_start < decl_end
+        } else if let Some(frame) = self.fn_frames.get(binding.fn_depth) {
+            if !frame.is_hoisted_decl && ref_start >= decl_end {
+                false
+            } else {
+                let earliest = if frame.is_hoisted_decl { 0 } else { frame.start };
+                self.scope_calls
+                    .get(binding.scope_idx)
+                    .is_some_and(|calls| calls.has_overlapping_call(earliest, decl_end))
             }
+        } else {
+            false
+        };
+        if is_haz && let Some(init_sp) = binding.init_span {
+            self.hazard_inits.push(init_sp);
         }
-        false
+        is_haz
     }
 
     fn visit_scoped_stmts(&mut self, stmts: &[Statement<'a>]) {
@@ -923,6 +948,7 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
             fn_depth,
             scope_idx,
             tdz_end: None,
+            init_span: None,
         };
         if let Some(id) = &func.id {
             self.push_binding(id.name.as_str(), param_binding);
@@ -953,6 +979,7 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
             fn_depth,
             scope_idx,
             tdz_end: None,
+            init_span: None,
         };
         for p in &arrow.params.items {
             self.push_pattern_bindings(&p.pattern, param_binding);
@@ -972,6 +999,7 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
                 fn_depth: self.fn_frames.len(),
                 scope_idx: self.scope_calls.len(),
                 tdz_end: None,
+                init_span: None,
             };
             self.push_pattern_bindings(&param.pattern, binding);
         }
@@ -995,6 +1023,7 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
                         fn_depth,
                         scope_idx,
                         tdz_end: is_lexical.then_some(d.span.end),
+                        init_span: None,
                     },
                 );
             }
@@ -1020,6 +1049,7 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
                         fn_depth,
                         scope_idx,
                         tdz_end,
+                        init_span: None,
                     },
                 );
             }
@@ -1045,6 +1075,7 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
                         fn_depth,
                         scope_idx,
                         tdz_end,
+                        init_span: None,
                     },
                 );
             }
@@ -1056,7 +1087,7 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
     fn visit_object_property(&mut self, prop: &ObjectProperty<'a>) {
         if prop.shorthand
             && let Expression::Identifier(id) = &prop.value
-                && self.is_tdz_hazard(id.name.as_str(), id.span.start) {
+                && self.check_tdz_hazard(id.name.as_str(), id.span.start) {
                     self.hazards.push(TdzHazard {
                         start: prop.span.start as usize,
                         end: prop.span.end as usize,
@@ -1096,7 +1127,7 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
         // `new helper(Cls)(args)` which JS parses as `(new helper(Cls))(args)` — calling the
         // class constructor WITHOUT `new`! Parenthesize `new (helper(Cls))(args)` instead.
         if let Expression::Identifier(id) = &it.callee
-            && self.is_tdz_hazard(id.name.as_str(), id.span.start)
+            && self.check_tdz_hazard(id.name.as_str(), id.span.start)
         {
             self.hazards.push(TdzHazard {
                 start: id.span.start as usize,
@@ -1114,7 +1145,7 @@ impl<'a> Visit<'a> for TdzHazardScan<'a> {
     }
 
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
-        if self.is_tdz_hazard(it.name.as_str(), it.span.start) {
+        if self.check_tdz_hazard(it.name.as_str(), it.span.start) {
             self.hazards.push(TdzHazard {
                 start: it.span.start as usize,
                 end: it.span.end as usize,

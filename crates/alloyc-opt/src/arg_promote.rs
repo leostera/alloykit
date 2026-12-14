@@ -58,26 +58,35 @@ fn is_object_proto_key(k: &str) -> bool {
     )
 }
 
+fn is_pure_prim_literal(expr: &Expression<'_>) -> bool {
+    matches!(
+        unwrap_parens(expr),
+        Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::BigIntLiteral(_)
+    )
+}
+
 fn is_effect_free_expr(expr: &Expression<'_>) -> bool {
     match unwrap_parens(expr) {
         Expression::StringLiteral(_)
         | Expression::NumericLiteral(_)
         | Expression::BooleanLiteral(_)
         | Expression::NullLiteral(_)
-        | Expression::Identifier(_) => true,
-        Expression::UnaryExpression(u) => {
-            matches!(
-                u.operator,
-                UnaryOperator::Void
-                    | UnaryOperator::UnaryNegation
-                    | UnaryOperator::UnaryPlus
-                    | UnaryOperator::LogicalNot
-                    | UnaryOperator::Typeof
-            ) && is_effect_free_expr(&u.argument)
-        }
-        Expression::BinaryExpression(b) => {
-            is_effect_free_expr(&b.left) && is_effect_free_expr(&b.right)
-        }
+        | Expression::BigIntLiteral(_) => true,
+        // Audit #17 P0.3 (`arg`): NEVER classify `+y`/`-y`/`BinaryExpression` on identifiers as
+        // effect-free — they invoke user `valueOf`/`Symbol.toPrimitive` and throw on BigInt/Symbol!
+        Expression::UnaryExpression(u) => match u.operator {
+            UnaryOperator::Void | UnaryOperator::LogicalNot | UnaryOperator::Typeof => {
+                is_effect_free_expr(&u.argument)
+            }
+            UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus => {
+                is_pure_prim_literal(&u.argument)
+            }
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -677,11 +686,17 @@ pub fn run_arg_promote_pass(program: &Program<'_>, source: &str) -> ArgPromoteOu
                         continue;
                     }
 
-                    let mut call_spans = Vec::with_capacity(fn_calls.len());
-                    let mut overlap = false;
+                    let mut call_spans: Vec<ByteSpan> = Vec::with_capacity(fn_calls.len());
+                    let mut overlap = overlaps_any_span(&occupied, param.span);
                     for c in fn_calls {
                         if let CallArgShape::Object { span, .. } = &c.args[pi] {
-                            if overlaps_any_span(&occupied, *span) {
+                            // Audit #17 (`arg_promote.rs:680`): reject if ANY call span overlaps
+                            // `occupied`, `param.span`, OR another call span in the same batch
+                            // (e.g. nested `f({ a: f({ a: 1 }) })`) so signature & calls commit atomically!
+                            if overlaps_any_span(&occupied, *span)
+                                || overlaps_any_span(&call_spans, *span)
+                                || (param.span.start < span.end && span.start < param.span.end)
+                            {
                                 overlap = true;
                                 break;
                             }
