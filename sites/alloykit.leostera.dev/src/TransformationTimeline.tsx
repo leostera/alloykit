@@ -6,14 +6,49 @@ interface TransformationTimelineProps {
   onOpenBenchmarks?: (e: MouseEvent<HTMLAnchorElement>) => void;
 }
 
-/** Step 1: Squarified bundle-analyzer treemap (94% framework squares, tiny 6% app square) */
+const TREEMAP_STAGES = [
+  { total: "99.5 KB", badge: null, appSize: "5.9 KB", appName: "app.ts" },
+  { total: "53.7 KB", badge: "−46%", appSize: "5.9 KB", appName: "app.ts" },
+  { total: "19.8 KB", badge: "−80%", appSize: "5.9 KB", appName: "app.ts" },
+  { total: "1.7 KB", badge: "−98.3%", appSize: "1.7 KB", appName: "app.ts (compiled)" },
+] as const;
+
+/** Step 1: Animated bundle-analyzer treemap that erases frameworks and shrinks down to app.ts */
 function VisualBundledInput() {
+  const [stage, setStage] = useState(0);
+  const [paused, setPaused] = useState(false);
+
+  useEffect(() => {
+    if (
+      paused ||
+      typeof window === "undefined" ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      return;
+    }
+    const delays = [2000, 1200, 1200, 2800];
+    const id = window.setTimeout(() => {
+      setStage((s) => (s + 1) % TREEMAP_STAGES.length);
+    }, delays[stage]);
+    return () => window.clearTimeout(id);
+  }, [stage, paused]);
+
+  const cur = TREEMAP_STAGES[stage]!;
+  const zodGone = stage >= 1;
+  const honoGone = stage >= 2;
+  const glueGone = stage >= 3;
+  const shrunk = stage >= 3;
+
   return (
     <div
       className="guide-art art-treemap"
-      aria-label="Bundle size explorer treemap: 46% zod, 34% hono, 14% middleware glue, 6% your app"
+      aria-label="Animated bundle size explorer: zod, hono, and middleware shrink away leaving only compiled app.ts"
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      onClick={() => setStage((s) => (s + 1) % TREEMAP_STAGES.length)}
+      title="Click to step through bundle shrinking"
     >
-      <div className="bexp-window">
+      <div className={`bexp-window is-stage-${stage}`}>
         <div className="bexp-head">
           <div className="bexp-dots" aria-hidden="true">
             <span />
@@ -21,12 +56,19 @@ function VisualBundledInput() {
             <span />
           </div>
           <span className="bexp-title">dist/worker.js</span>
-          <span className="bexp-total">99.5 KB</span>
+          <span className={`bexp-total${shrunk ? " is-win" : ""}`}>
+            {cur.total}
+            {cur.badge && <em className="bexp-badge">{cur.badge}</em>}
+          </span>
         </div>
 
-        <div className="bexp-map">
+        <div className={`bexp-map is-stage-${stage}`}>
           {/* Left 46%: node_modules/zod */}
-          <div className="bexp-group is-zod" style={{ flex: 46 }}>
+          <div
+            className={`bexp-group is-zod${zodGone ? " is-erased" : ""}`}
+            style={{ flex: zodGone ? 0.0001 : 46 }}
+            aria-hidden={zodGone}
+          >
             <div className="bexp-group-head">
               <span>node_modules/zod</span>
               <span>45.8 KB</span>
@@ -55,8 +97,15 @@ function VisualBundledInput() {
           </div>
 
           {/* Right 54%: hono (34%) over glue (14%) + your app (6%) */}
-          <div className="bexp-right-col" style={{ flex: 54 }}>
-            <div className="bexp-group is-hono" style={{ flex: 63 }}>
+          <div
+            className={`bexp-right-col${honoGone ? " is-hono-gone" : ""}`}
+            style={{ flex: zodGone ? 100 : 54 }}
+          >
+            <div
+              className={`bexp-group is-hono${honoGone ? " is-erased" : ""}`}
+              style={{ flex: honoGone ? 0.0001 : 63 }}
+              aria-hidden={honoGone}
+            >
               <div className="bexp-group-head">
                 <span>node_modules/hono</span>
                 <span>33.9 KB</span>
@@ -79,8 +128,15 @@ function VisualBundledInput() {
               </div>
             </div>
 
-            <div className="bexp-bottom-row" style={{ flex: 37 }}>
-              <div className="bexp-group is-glue" style={{ flex: 68 }}>
+            <div
+              className={`bexp-bottom-row${glueGone ? " is-glue-gone" : ""}`}
+              style={{ flex: honoGone ? 100 : 37 }}
+            >
+              <div
+                className={`bexp-group is-glue${glueGone ? " is-erased" : ""}`}
+                style={{ flex: glueGone ? 0.0001 : 68 }}
+                aria-hidden={glueGone}
+              >
                 <div className="bexp-group-head">
                   <span>middleware</span>
                   <span>13.9 KB</span>
@@ -97,13 +153,16 @@ function VisualBundledInput() {
                 </div>
               </div>
 
-              <div className="bexp-group is-app" style={{ flex: 32 }}>
+              <div
+                className={`bexp-group is-app${shrunk ? " is-solo" : ""}`}
+                style={{ flex: glueGone ? 100 : 32 }}
+              >
                 <div className="bexp-group-head">
                   <span>src/</span>
                 </div>
                 <div className="bexp-tile is-app-tile" style={{ flex: 1 }}>
-                  <strong>app.ts</strong>
-                  <span>5.9 KB</span>
+                  <strong>{cur.appName}</strong>
+                  <span>{cur.appSize}</span>
                 </div>
               </div>
             </div>

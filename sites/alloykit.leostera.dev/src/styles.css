@@ -3449,7 +3449,15 @@ pre {
   padding: 12px 6px;
 }
 
-/* Step 1: Squarified Bundle Size Explorer treemap */
+/* Step 1: Squarified Bundle Size Explorer treemap (animated shrink) */
+.art-treemap {
+  min-height: 290px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
 .bexp-window {
   width: 100%;
   max-width: 500px;
@@ -3459,7 +3467,25 @@ pre {
   box-shadow: 0 12px 32px rgba(22, 29, 33, 0.06);
   overflow: hidden;
   transform: perspective(1000px) rotateX(4deg) rotateY(-5deg) rotateZ(-0.8deg);
-  transition: transform 0.28s ease;
+  transition:
+    transform 0.45s cubic-bezier(0.22, 1, 0.36, 1),
+    max-width 0.72s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.45s ease,
+    border-color 0.45s ease;
+}
+
+.bexp-window.is-stage-1 {
+  max-width: 432px;
+}
+
+.bexp-window.is-stage-2 {
+  max-width: 348px;
+}
+
+.bexp-window.is-stage-3 {
+  max-width: 274px;
+  border-color: rgba(21, 122, 70, 0.42);
+  box-shadow: 0 14px 36px rgba(21, 122, 70, 0.14);
 }
 
 .bexp-window:hover {
@@ -3492,14 +3518,34 @@ pre {
   font-size: 11.5px;
   font-weight: 700;
   color: var(--ink);
+  white-space: nowrap;
 }
 
 .bexp-total {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 700;
   color: var(--ink-2);
+  white-space: nowrap;
+  transition: color 0.35s ease;
+}
+
+.bexp-total.is-win {
+  color: #157a46;
+}
+
+.bexp-badge {
+  font-style: normal;
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(21, 122, 70, 0.11);
+  color: #157a46;
 }
 
 .bexp-map {
@@ -3508,6 +3554,22 @@ pre {
   padding: 8px;
   height: 238px;
   background: var(--ground);
+  transition: height 0.72s cubic-bezier(0.22, 1, 0.36, 1), gap 0.55s ease;
+}
+
+.bexp-map.is-stage-1 {
+  height: 214px;
+  gap: 0;
+}
+
+.bexp-map.is-stage-2 {
+  height: 158px;
+  gap: 0;
+}
+
+.bexp-map.is-stage-3 {
+  height: 112px;
+  gap: 0;
 }
 
 .bexp-right-col,
@@ -3518,6 +3580,7 @@ pre {
   min-width: 0;
   min-height: 0;
   flex: 1;
+  transition: flex 0.68s cubic-bezier(0.22, 1, 0.36, 1), gap 0.55s ease;
 }
 
 .bexp-bottom-row,
@@ -3527,6 +3590,7 @@ pre {
   min-width: 0;
   min-height: 0;
   flex: 1;
+  transition: flex 0.68s cubic-bezier(0.22, 1, 0.36, 1), gap 0.55s ease;
 }
 
 .bexp-group {
@@ -3537,7 +3601,26 @@ pre {
   border-radius: 8px;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
   border: 1px solid transparent;
+  transition:
+    flex 0.68s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.42s ease,
+    padding 0.55s ease,
+    margin 0.55s ease,
+    border-width 0.45s ease;
+}
+
+.bexp-group.is-erased {
+  opacity: 0;
+  padding: 0;
+  border-width: 0;
+  pointer-events: none;
+}
+
+.bexp-right-col.is-hono-gone,
+.bexp-bottom-row.is-glue-gone {
+  gap: 0;
 }
 
 .bexp-group.is-zod {
