@@ -39,9 +39,11 @@ pub fn run_sccp_pass(program: &Program<'_>, source: &str) -> SccpOutput {
             shadowed_globals.insert(g);
         }
     }
+    let fn_summaries = collect_interprocedural_return_summaries(program, source, &shadowed_globals);
     let mut visitor = SccpProgramVisitor {
         source,
         shadowed_globals,
+        fn_summaries,
         edits: Vec::new(),
         occupied: Vec::new(),
         compiled_sites: 0,
@@ -196,7 +198,11 @@ enum DenseVal {
     /// Proven JS Array (from array literal or `Array.isArray(x)` guard):
     /// `typeof === "object"`, truthy, non-null, `Array.isArray === true`.
     Array,
-    /// Proven non-null object (from object literal):
+    /// Proven fresh unaliased plain object `{ k: v, ... }` with known static own data property
+    /// types (depth-1, no getters/spreads/mutations). Demoted to `NonNullObj` on any escape,
+    /// alias, closure capture, or property mutation.
+    PlainObj(Box<FxHashMap<String, DenseVal>>),
+    /// Proven non-null object (from object literal or demoted `PlainObj`):
     /// `typeof === "object"`, truthy, non-null.
     NonNullObj,
     /// Proven neither `null` nor `undefined` (from `x != null` / `x !== null && x !== undefined`).
@@ -210,8 +216,17 @@ impl DenseVal {
             DenseVal::Const(SccpPrim::Null | SccpPrim::Undef) => false,
             DenseVal::Const(_) => true,
             DenseVal::TypeOf(t) => !matches!(*t, "undefined" | "object"),
-            DenseVal::Array | DenseVal::NonNullObj | DenseVal::NonNull => true,
+            DenseVal::Array | DenseVal::PlainObj(_) | DenseVal::NonNullObj | DenseVal::NonNull => {
+                true
+            }
             DenseVal::Top => false,
+        }
+    }
+
+    fn strip_plain_obj(self) -> DenseVal {
+        match self {
+            DenseVal::PlainObj(_) => DenseVal::NonNullObj,
+            other => other,
         }
     }
 
@@ -231,7 +246,23 @@ impl DenseVal {
                     DenseVal::Top
                 }
             }
-            (DenseVal::Array, DenseVal::NonNullObj) | (DenseVal::NonNullObj, DenseVal::Array) => {
+            (DenseVal::PlainObj(a), DenseVal::PlainObj(b)) => {
+                let mut merged = FxHashMap::default();
+                for (k, va) in a.iter() {
+                    if let Some(vb) = b.get(k) {
+                        let j = va.join(vb).strip_plain_obj();
+                        if !matches!(j, DenseVal::Top) {
+                            merged.insert(k.clone(), j);
+                        }
+                    }
+                }
+                if merged.is_empty() {
+                    DenseVal::NonNullObj
+                } else {
+                    DenseVal::PlainObj(Box::new(merged))
+                }
+            }
+            (DenseVal::Array | DenseVal::PlainObj(_) | DenseVal::NonNullObj, DenseVal::Array | DenseVal::PlainObj(_) | DenseVal::NonNullObj) => {
                 DenseVal::NonNullObj
             }
             (a, b) => match (a.known_typeof(), b.known_typeof()) {
@@ -246,7 +277,7 @@ impl DenseVal {
         match self {
             DenseVal::Const(c) => Some(c.js_typeof()),
             DenseVal::TypeOf(t) => Some(*t),
-            DenseVal::Array | DenseVal::NonNullObj => Some("object"),
+            DenseVal::Array | DenseVal::PlainObj(_) | DenseVal::NonNullObj => Some("object"),
             DenseVal::NonNull | DenseVal::Top => None,
         }
     }
@@ -255,9 +286,26 @@ impl DenseVal {
         match self {
             DenseVal::Const(c) => Some(c.is_truthy()),
             DenseVal::TypeOf("undefined") => Some(false),
-            DenseVal::TypeOf("function") | DenseVal::Array | DenseVal::NonNullObj => Some(true),
+            DenseVal::TypeOf("function")
+            | DenseVal::Array
+            | DenseVal::PlainObj(_)
+            | DenseVal::NonNullObj => Some(true),
             _ => None,
         }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct InterprocReturnSummaries {
+    /// Top-level immutable function `f(...)` -> proven return `DenseVal`.
+    fns: FxHashMap<String, DenseVal>,
+    /// Top-level immutable object literal `Obj.method(...)` (e.g. compiled `Schema.parse`) -> proven return `DenseVal`.
+    methods: FxHashMap<(String, String), DenseVal>,
+}
+
+impl InterprocReturnSummaries {
+    fn is_empty(&self) -> bool {
+        self.fns.is_empty() && self.methods.is_empty()
     }
 }
 
@@ -302,11 +350,20 @@ impl RegionState {
             }
         }
     }
+
+    fn demote_plain_obj(&mut self, name: &str) {
+        if let Some(slot) = self.env.get_mut(name)
+            && matches!(slot, DenseVal::PlainObj(_))
+        {
+            *slot = DenseVal::NonNullObj;
+        }
+    }
 }
 
 struct SccpProgramVisitor<'s> {
     source: &'s str,
     shadowed_globals: FxHashSet<&'static str>,
+    fn_summaries: InterprocReturnSummaries,
     edits: Vec<TextEdit>,
     occupied: Vec<ByteSpan>,
     compiled_sites: usize,
@@ -323,13 +380,14 @@ impl<'a> SccpProgramVisitor<'_> {
         }
         // Fast O(stmts.len()) pre-filter: skip trivial functions that declare no lexical
         // `let`/`const` bindings and contain no control-flow/branching guards at top level.
-        if !fn_may_benefit_from_sccp(stmts) {
+        if self.fn_summaries.is_empty() && !fn_may_benefit_from_sccp(stmts) {
             return;
         }
         let ho = analyze_higher_order_vars(stmts);
         if ho.has_dynamic_scope {
             return;
         }
+        let closure_referenced = collect_closure_referenced_vars(stmts);
 
         let mut initial = RegionState::new();
         for p in &params.items {
@@ -344,11 +402,15 @@ impl<'a> SccpProgramVisitor<'_> {
         let mut analyzer = FnSccpAnalyzer {
             source: self.source,
             shadowed_globals: &self.shadowed_globals,
+            fn_summaries: &self.fn_summaries,
             blocked_vars: &ho.closure_written_vars,
+            closure_referenced: &closure_referenced,
             hoisted_vars: &ho.hoisted_var_decls,
             edits: &mut self.edits,
             occupied: &mut self.occupied,
             compiled_sites: &mut self.compiled_sites,
+            summary_only: false,
+            return_summary: None,
         };
         analyzer.analyze_stmts(stmts, &mut initial);
     }
@@ -376,11 +438,15 @@ impl<'a> Visit<'a> for SccpProgramVisitor<'_> {
 struct FnSccpAnalyzer<'s, 'b> {
     source: &'s str,
     shadowed_globals: &'b FxHashSet<&'static str>,
+    fn_summaries: &'b InterprocReturnSummaries,
     blocked_vars: &'b FxHashSet<String>,
+    closure_referenced: &'b FxHashSet<String>,
     hoisted_vars: &'b FxHashSet<String>,
     edits: &'b mut Vec<TextEdit>,
     occupied: &'b mut Vec<ByteSpan>,
     compiled_sites: &'b mut usize,
+    summary_only: bool,
+    return_summary: Option<DenseVal>,
 }
 
 impl<'a> FnSccpAnalyzer<'_, '_> {
@@ -399,6 +465,9 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
     }
 
     fn emit_edit(&mut self, start: u32, end: u32, replacement: String) {
+        if self.summary_only {
+            return;
+        }
         let span = ByteSpan {
             start: start as usize,
             end: end as usize,
@@ -486,19 +555,56 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                     VariableDeclarationKind::Let | VariableDeclarationKind::Const
                 );
                 for decl in &vd.declarations {
-                    let val = if let Some(init) = &decl.init {
+                    let is_direct_alias = decl
+                        .init
+                        .as_ref()
+                        .and_then(|e| match unwrap_parens(e) {
+                            Expression::Identifier(id) => Some(id.name.as_str()),
+                            _ => None,
+                        });
+                    let mut val = if let Some(init) = &decl.init {
                         self.eval_and_rewrite_expr(init, state, false)
                     } else if is_lexical {
                         DenseVal::Const(SccpPrim::Undef)
                     } else {
                         DenseVal::Top
                     };
+                    if let Some(src_name) = is_direct_alias
+                        && matches!(val, DenseVal::PlainObj(_))
+                    {
+                        // Aliasing `const b = a` could allow mutations through `b` to affect `a`!
+                        state.demote_plain_obj(src_name);
+                        val = DenseVal::NonNullObj;
+                    }
                     if let BindingPattern::BindingIdentifier(id) = &decl.id {
                         let name = id.name.as_str();
                         if is_lexical && self.is_trackable(name) {
+                            if self.closure_referenced.contains(name) {
+                                val = val.strip_plain_obj();
+                            }
                             state.env.insert(name.to_string(), val);
                         } else {
                             state.env.remove(name);
+                        }
+                    } else if is_lexical
+                        && let BindingPattern::ObjectPattern(op) = &decl.id
+                        && let DenseVal::PlainObj(fields) = &val
+                    {
+                        // Propagate proven field types through destructuring: `const { id, tags } = parseUser(raw);`
+                        self.invalidate_pattern(&decl.id, state);
+                        for prop in &op.properties {
+                            if let Some(key_name) = static_prop_key_name(&prop.key)
+                                && let BindingPattern::BindingIdentifier(bid) = &prop.value
+                                && self.is_trackable(bid.name.as_str())
+                                && let Some(fv) = fields.get(key_name)
+                            {
+                                let fv = if self.closure_referenced.contains(bid.name.as_str()) {
+                                    fv.clone().strip_plain_obj()
+                                } else {
+                                    fv.clone()
+                                };
+                                state.env.insert(bid.name.to_string(), fv);
+                            }
                         }
                     } else {
                         self.invalidate_pattern(&decl.id, state);
@@ -509,8 +615,16 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 self.eval_and_rewrite_expr(&es.expression, state, false);
             }
             Statement::ReturnStatement(ret) => {
-                if let Some(arg) = &ret.argument {
-                    self.eval_and_rewrite_expr(arg, state, false);
+                let rv = if let Some(arg) = &ret.argument {
+                    self.eval_and_rewrite_expr(arg, state, false)
+                } else {
+                    DenseVal::Const(SccpPrim::Undef)
+                };
+                if self.summary_only {
+                    self.return_summary = Some(match &self.return_summary {
+                        Some(prev) => prev.join(&rv),
+                        None => rv,
+                    });
                 }
                 state.reachable = false;
             }
@@ -915,10 +1029,23 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
             }
             Expression::AssignmentExpression(assign) => self.eval_assignment(assign, state),
             Expression::UpdateExpression(upd) => {
-                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &upd.argument
-                    && let Some(slot) = state.env.get_mut(id.name.as_str())
-                {
-                    *slot = DenseVal::TypeOf("number");
+                match &upd.argument {
+                    SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+                        if let Some(slot) = state.env.get_mut(id.name.as_str()) {
+                            *slot = DenseVal::TypeOf("number");
+                        }
+                    }
+                    SimpleAssignmentTarget::StaticMemberExpression(me) => {
+                        if let Expression::Identifier(id) = unwrap_parens(&me.object) {
+                            state.demote_plain_obj(id.name.as_str());
+                        }
+                    }
+                    SimpleAssignmentTarget::ComputedMemberExpression(me) => {
+                        if let Expression::Identifier(id) = unwrap_parens(&me.object) {
+                            state.demote_plain_obj(id.name.as_str());
+                        }
+                    }
+                    _ => {}
                 }
                 DenseVal::TypeOf("number")
             }
@@ -930,7 +1057,8 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 last
             }
             Expression::CallExpression(call) => {
-                // Fold redundant `Array.isArray(x)` -> `true` when `x` is proven `DenseVal::Array`!
+                // Fold redundant `Array.isArray(x)` -> `true` when `x` (or `obj.field` on a
+                // proven PlainObj) is proven `DenseVal::Array`!
                 if !call.optional
                     && call.arguments.len() == 1
                     && let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
@@ -940,38 +1068,82 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                     && me.property.name.as_str() == "isArray"
                     && self.global_unshadowed("Array", state)
                     && let Some(arg) = call.arguments[0].as_expression()
-                    && let Expression::Identifier(id) = unwrap_parens(arg)
-                    && matches!(state.env.get(id.name.as_str()), Some(DenseVal::Array))
                 {
-                    self.emit_edit(call.span.start, call.span.end, "true".to_string());
-                    return DenseVal::Const(SccpPrim::Bool(true));
+                    let proven_arr = match unwrap_parens(arg) {
+                        Expression::Identifier(id) => {
+                            matches!(state.env.get(id.name.as_str()), Some(DenseVal::Array))
+                        }
+                        Expression::StaticMemberExpression(sme) if !sme.optional => {
+                            if let Expression::Identifier(oid) = unwrap_parens(&sme.object)
+                                && let Some(DenseVal::PlainObj(fields)) =
+                                    state.env.get(oid.name.as_str())
+                            {
+                                matches!(
+                                    fields.get(sme.property.name.as_str()),
+                                    Some(DenseVal::Array)
+                                )
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if proven_arr {
+                        self.emit_edit(call.span.start, call.span.end, "true".to_string());
+                        return DenseVal::Const(SccpPrim::Bool(true));
+                    }
+                }
+                // Demote `PlainObj` on method calls `obj.m(...)` and escaped call arguments!
+                if let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
+                    && let Expression::Identifier(id) = unwrap_parens(&me.object)
+                {
+                    state.demote_plain_obj(id.name.as_str());
                 }
                 self.eval_and_rewrite_expr(&call.callee, state, false);
                 for arg in &call.arguments {
                     if let Some(e) = arg.as_expression() {
+                        if let Expression::Identifier(id) = unwrap_parens(e) {
+                            state.demote_plain_obj(id.name.as_str());
+                        }
                         self.eval_and_rewrite_expr(e, state, false);
                     } else if let oxc_ast::ast::Argument::SpreadElement(sp) = arg {
+                        if let Expression::Identifier(id) = unwrap_parens(&sp.argument) {
+                            state.demote_plain_obj(id.name.as_str());
+                        }
                         self.eval_and_rewrite_expr(&sp.argument, state, false);
                     }
                 }
-                // Recognize pure non-nullish standard builtins when unshadowed.
+                // Recognize pure non-nullish standard builtins & interprocedural return summaries!
                 if !call.optional {
                     match unwrap_parens(&call.callee) {
-                        Expression::Identifier(id) => match id.name.as_str() {
-                            "Number" if self.global_unshadowed("Number", state) => {
-                                return DenseVal::TypeOf("number");
+                        Expression::Identifier(id) => {
+                            let name = id.name.as_str();
+                            match name {
+                                "Number" if self.global_unshadowed("Number", state) => {
+                                    return DenseVal::TypeOf("number");
+                                }
+                                "String" if self.global_unshadowed("String", state) => {
+                                    return DenseVal::TypeOf("string");
+                                }
+                                "Boolean" if self.global_unshadowed("Boolean", state) => {
+                                    return DenseVal::TypeOf("boolean");
+                                }
+                                _ => {
+                                    if !state.env.contains_key(name)
+                                        && !self.blocked_vars.contains(name)
+                                        && !self.hoisted_vars.contains(name)
+                                        && let Some(ret_val) = self.fn_summaries.fns.get(name)
+                                    {
+                                        return ret_val.clone();
+                                    }
+                                }
                             }
-                            "String" if self.global_unshadowed("String", state) => {
-                                return DenseVal::TypeOf("string");
-                            }
-                            "Boolean" if self.global_unshadowed("Boolean", state) => {
-                                return DenseVal::TypeOf("boolean");
-                            }
-                            _ => {}
-                        },
+                        }
                         Expression::StaticMemberExpression(me) if !me.optional => {
                             if let Expression::Identifier(obj) = unwrap_parens(&me.object) {
-                                match (obj.name.as_str(), me.property.name.as_str()) {
+                                let obj_name = obj.name.as_str();
+                                let prop_name = me.property.name.as_str();
+                                match (obj_name, prop_name) {
                                     ("Math", _) if self.global_unshadowed("Math", state) => {
                                         return DenseVal::TypeOf("number");
                                     }
@@ -985,7 +1157,18 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                                     {
                                         return DenseVal::Array;
                                     }
-                                    _ => {}
+                                    _ => {
+                                        if !state.env.contains_key(obj_name)
+                                            && !self.blocked_vars.contains(obj_name)
+                                            && !self.hoisted_vars.contains(obj_name)
+                                            && let Some(ret_val) = self
+                                                .fn_summaries
+                                                .methods
+                                                .get(&(obj_name.to_string(), prop_name.to_string()))
+                                        {
+                                            return ret_val.clone();
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -998,15 +1181,27 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 self.eval_and_rewrite_expr(&ne.callee, state, false);
                 for arg in &ne.arguments {
                     if let Some(e) = arg.as_expression() {
+                        if let Expression::Identifier(id) = unwrap_parens(e) {
+                            state.demote_plain_obj(id.name.as_str());
+                        }
                         self.eval_and_rewrite_expr(e, state, false);
                     } else if let oxc_ast::ast::Argument::SpreadElement(sp) = arg {
+                        if let Expression::Identifier(id) = unwrap_parens(&sp.argument) {
+                            state.demote_plain_obj(id.name.as_str());
+                        }
                         self.eval_and_rewrite_expr(&sp.argument, state, false);
                     }
                 }
                 DenseVal::Top
             }
             Expression::StaticMemberExpression(me) => {
-                self.eval_and_rewrite_expr(&me.object, state, false);
+                let obj_val = self.eval_and_rewrite_expr(&me.object, state, false);
+                if !me.optional
+                    && let DenseVal::PlainObj(fields) = &obj_val
+                    && let Some(fv) = fields.get(me.property.name.as_str())
+                {
+                    return fv.clone();
+                }
                 DenseVal::Top
             }
             Expression::ComputedMemberExpression(me) => {
@@ -1018,11 +1213,17 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 for el in &arr.elements {
                     match el {
                         oxc_ast::ast::ArrayExpressionElement::SpreadElement(sp) => {
+                            if let Expression::Identifier(id) = unwrap_parens(&sp.argument) {
+                                state.demote_plain_obj(id.name.as_str());
+                            }
                             self.eval_and_rewrite_expr(&sp.argument, state, false);
                         }
                         oxc_ast::ast::ArrayExpressionElement::Elision(_) => {}
                         _ => {
                             if let Some(e) = el.as_expression() {
+                                if let Expression::Identifier(id) = unwrap_parens(e) {
+                                    state.demote_plain_obj(id.name.as_str());
+                                }
                                 self.eval_and_rewrite_expr(e, state, false);
                             }
                         }
@@ -1031,9 +1232,12 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 DenseVal::Array
             }
             Expression::ObjectExpression(obj) => {
+                let mut plain_ok = obj.properties.len() <= 16;
+                let mut fields: FxHashMap<String, DenseVal> = FxHashMap::default();
                 for prop in &obj.properties {
                     match prop {
                         ObjectPropertyKind::ObjectProperty(p) => {
+                            let key_name = static_prop_key_name(&p.key);
                             if !matches!(
                                 &p.key,
                                 oxc_ast::ast::PropertyKey::StaticIdentifier(_)
@@ -1044,9 +1248,27 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                             {
                                 self.eval_and_rewrite_expr(ke, state, false);
                             }
-                            self.eval_and_rewrite_expr(&p.value, state, p.shorthand);
+                            if let Expression::Identifier(id) = unwrap_parens(&p.value) {
+                                state.demote_plain_obj(id.name.as_str());
+                            }
+                            let val = self.eval_and_rewrite_expr(&p.value, state, p.shorthand);
+                            if plain_ok {
+                                if let Some(kn) = key_name
+                                    && kn != "__proto__"
+                                {
+                                    let flat = val.strip_plain_obj();
+                                    if matches!(flat, DenseVal::Top) {
+                                        fields.remove(kn);
+                                    } else {
+                                        fields.insert(kn.to_string(), flat);
+                                    }
+                                } else {
+                                    plain_ok = false;
+                                }
+                            }
                         }
                         ObjectPropertyKind::MethodProperty(m) => {
+                            plain_ok = false;
                             if !matches!(
                                 &m.key,
                                 oxc_ast::ast::PropertyKey::StaticIdentifier(_)
@@ -1059,11 +1281,19 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                             }
                         }
                         ObjectPropertyKind::SpreadProperty(sp) => {
+                            plain_ok = false;
+                            if let Expression::Identifier(id) = unwrap_parens(&sp.argument) {
+                                state.demote_plain_obj(id.name.as_str());
+                            }
                             self.eval_and_rewrite_expr(&sp.argument, state, false);
                         }
                     }
                 }
-                DenseVal::NonNullObj
+                if plain_ok && !fields.is_empty() {
+                    DenseVal::PlainObj(Box::new(fields))
+                } else {
+                    DenseVal::NonNullObj
+                }
             }
             Expression::TemplateLiteral(tpl) => {
                 for e in &tpl.expressions {
@@ -1096,6 +1326,19 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
 
     fn eval_unary(&mut self, u: &UnaryExpression<'a>, state: &mut RegionState) -> DenseVal {
         if matches!(u.operator, UnaryOperator::Delete) {
+            match unwrap_parens(&u.argument) {
+                Expression::StaticMemberExpression(me) => {
+                    if let Expression::Identifier(id) = unwrap_parens(&me.object) {
+                        state.demote_plain_obj(id.name.as_str());
+                    }
+                }
+                Expression::ComputedMemberExpression(me) => {
+                    if let Expression::Identifier(id) = unwrap_parens(&me.object) {
+                        state.demote_plain_obj(id.name.as_str());
+                    }
+                }
+                _ => {}
+            }
             return DenseVal::TypeOf("boolean");
         }
         if matches!(u.operator, UnaryOperator::Void) {
@@ -1343,9 +1586,20 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 if let Some(true) = lv.known_truthy() {
                     let rv = self.eval_and_rewrite_expr(&log.right, state, false);
                     if is_pure_local_expr(&log.left, &state.env) {
-                        let rsrc = &self.source
-                            [log.right.span().start as usize..log.right.span().end as usize];
-                        self.emit_edit(log.span.start, log.span.end, format!("({rsrc})"));
+                        let right_folded = self.occupied.iter().any(|o| {
+                            o.start == log.right.span().start as usize
+                                && o.end == log.right.span().end as usize
+                        });
+                        if let DenseVal::Const(ref p) = rv
+                            && let Some(lit) = p.to_js_literal()
+                            && (is_pure_local_expr(&log.right, &state.env) || right_folded)
+                        {
+                            self.emit_edit(log.span.start, log.span.end, lit);
+                        } else {
+                            let rsrc = &self.source
+                                [log.right.span().start as usize..log.right.span().end as usize];
+                            self.emit_edit(log.span.start, log.span.end, format!("({rsrc})"));
+                        }
                     }
                     return rv;
                 }
@@ -1368,9 +1622,20 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 if let Some(false) = lv.known_truthy() {
                     let rv = self.eval_and_rewrite_expr(&log.right, state, false);
                     if is_pure_local_expr(&log.left, &state.env) {
-                        let rsrc = &self.source
-                            [log.right.span().start as usize..log.right.span().end as usize];
-                        self.emit_edit(log.span.start, log.span.end, format!("({rsrc})"));
+                        let right_folded = self.occupied.iter().any(|o| {
+                            o.start == log.right.span().start as usize
+                                && o.end == log.right.span().end as usize
+                        });
+                        if let DenseVal::Const(ref p) = rv
+                            && let Some(lit) = p.to_js_literal()
+                            && (is_pure_local_expr(&log.right, &state.env) || right_folded)
+                        {
+                            self.emit_edit(log.span.start, log.span.end, lit);
+                        } else {
+                            let rsrc = &self.source
+                                [log.right.span().start as usize..log.right.span().end as usize];
+                            self.emit_edit(log.span.start, log.span.end, format!("({rsrc})"));
+                        }
                     }
                     return rv;
                 }
@@ -1429,13 +1694,39 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
         assign: &AssignmentExpression<'a>,
         state: &mut RegionState,
     ) -> DenseVal {
-        let rhs_val = self.eval_and_rewrite_expr(&assign.right, state, false);
+        let rhs_alias = match unwrap_parens(&assign.right) {
+            Expression::Identifier(id) => Some(id.name.as_str()),
+            _ => None,
+        };
+        let mut rhs_val = self.eval_and_rewrite_expr(&assign.right, state, false);
+        if let Some(src_name) = rhs_alias
+            && matches!(rhs_val, DenseVal::PlainObj(_))
+        {
+            state.demote_plain_obj(src_name);
+            rhs_val = DenseVal::NonNullObj;
+        }
         match &assign.left {
+            AssignmentTarget::StaticMemberExpression(me) => {
+                if let Expression::Identifier(id) = unwrap_parens(&me.object) {
+                    state.demote_plain_obj(id.name.as_str());
+                }
+                DenseVal::Top
+            }
+            AssignmentTarget::ComputedMemberExpression(me) => {
+                if let Expression::Identifier(id) = unwrap_parens(&me.object) {
+                    state.demote_plain_obj(id.name.as_str());
+                }
+                self.eval_and_rewrite_expr(&me.expression, state, false);
+                DenseVal::Top
+            }
             AssignmentTarget::AssignmentTargetIdentifier(id) => {
                 let name = id.name.as_str();
                 if let Some(slot) = state.env.get_mut(name) {
                     match assign.operator {
                         AssignmentOperator::Assign => {
+                            if self.closure_referenced.contains(name) {
+                                rhs_val = rhs_val.strip_plain_obj();
+                            }
                             *slot = rhs_val.clone();
                             return rhs_val;
                         }
@@ -1682,6 +1973,15 @@ fn is_pure_local_expr(expr: &Expression<'_>, env: &FxHashMap<String, DenseVal>) 
         | Expression::NullLiteral(_)
         | Expression::BigIntLiteral(_) => true,
         Expression::Identifier(id) => env.contains_key(id.name.as_str()),
+        Expression::StaticMemberExpression(me) if !me.optional => {
+            if let Expression::Identifier(id) = unwrap_parens(&me.object)
+                && let Some(DenseVal::PlainObj(fields)) = env.get(id.name.as_str())
+            {
+                fields.contains_key(me.property.name.as_str())
+            } else {
+                false
+            }
+        }
         Expression::UnaryExpression(u) => match u.operator {
             // `typeof x` never throws even on undeclared identifiers!
             UnaryOperator::Typeof => {
@@ -1709,5 +2009,414 @@ fn is_pure_local_expr(expr: &Expression<'_>, env: &FxHashMap<String, DenseVal>) 
                 && is_pure_local_expr(&c.alternate, env)
         }
         _ => false,
+    }
+}
+
+fn static_prop_key_name<'a>(key: &'a oxc_ast::ast::PropertyKey<'a>) -> Option<&'a str> {
+    match key {
+        oxc_ast::ast::PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
+        oxc_ast::ast::PropertyKey::StaticStringLiteral(s) => s.value.as_str(),
+        _ => None,
+    }
+}
+
+/// Collect identifiers referenced inside any nested function/arrow inside `stmts` so `PlainObj`
+/// bindings captured by closures are conservatively demoted to `NonNullObj` (preventing closure
+/// property mutations from invalidating field-type facts).
+fn collect_closure_referenced_vars(stmts: &[Statement<'_>]) -> FxHashSet<String> {
+    struct ClosureRefScan {
+        depth: usize,
+        refs: FxHashSet<String>,
+    }
+    impl<'a> Visit<'a> for ClosureRefScan {
+        fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+            self.depth += 1;
+            walk::walk_function(self, func, flags);
+            self.depth -= 1;
+        }
+        fn visit_arrow_function_expression(
+            &mut self,
+            arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+            self.depth += 1;
+            walk::walk_arrow_function_expression(self, arrow);
+            self.depth -= 1;
+        }
+        fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
+            if self.depth > 0 {
+                self.refs.insert(id.name.to_string());
+            }
+        }
+    }
+    let mut scan = ClosureRefScan {
+        depth: 0,
+        refs: FxHashSet::default(),
+    };
+    for s in stmts {
+        scan.visit_statement(s);
+    }
+    scan.refs
+}
+
+/// Generic 100%-sound interprocedural return-shape & field-type summary inference over top-level
+/// immutable functions and object-literal method tables (e.g. compiled schema validators, helper
+/// constructors, row mappers).
+fn collect_interprocedural_return_summaries(
+    program: &Program<'_>,
+    source: &str,
+    shadowed_globals: &FxHashSet<&'static str>,
+) -> InterprocReturnSummaries {
+    // 1. Collect any top-level bindings that are mutated (`f = ...`, `Obj.prop = ...`, `delete Obj.prop`).
+    struct MutationScan {
+        mutated_vars: FxHashSet<String>,
+        mutated_objs: FxHashSet<String>,
+    }
+    impl<'a> Visit<'a> for MutationScan {
+        fn visit_assignment_expression(&mut self, assign: &AssignmentExpression<'a>) {
+            match &assign.left {
+                AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                    self.mutated_vars.insert(id.name.to_string());
+                }
+                AssignmentTarget::StaticMemberExpression(me) => {
+                    if let Expression::Identifier(id) = unwrap_parens(&me.object) {
+                        self.mutated_objs.insert(id.name.to_string());
+                    }
+                }
+                AssignmentTarget::ComputedMemberExpression(me) => {
+                    if let Expression::Identifier(id) = unwrap_parens(&me.object) {
+                        self.mutated_objs.insert(id.name.to_string());
+                    }
+                }
+                _ => {}
+            }
+            walk::walk_assignment_expression(self, assign);
+        }
+        fn visit_unary_expression(&mut self, u: &UnaryExpression<'a>) {
+            if matches!(u.operator, UnaryOperator::Delete) {
+                match unwrap_parens(&u.argument) {
+                    Expression::StaticMemberExpression(me) => {
+                        if let Expression::Identifier(id) = unwrap_parens(&me.object) {
+                            self.mutated_objs.insert(id.name.to_string());
+                        }
+                    }
+                    Expression::ComputedMemberExpression(me) => {
+                        if let Expression::Identifier(id) = unwrap_parens(&me.object) {
+                            self.mutated_objs.insert(id.name.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            walk::walk_unary_expression(self, u);
+        }
+    }
+    let mut muts = MutationScan {
+        mutated_vars: FxHashSet::default(),
+        mutated_objs: FxHashSet::default(),
+    };
+    muts.visit_program(program);
+
+    // 2. Run 2 passes so thin wrapper functions inherit callee return shapes cleanly.
+    let mut summaries = InterprocReturnSummaries::default();
+    for _round in 0..2 {
+        let prev = summaries.clone();
+        for stmt in &program.body {
+            summarize_top_stmt(
+                stmt,
+                source,
+                shadowed_globals,
+                &muts.mutated_vars,
+                &muts.mutated_objs,
+                &prev,
+                &mut summaries,
+            );
+        }
+        if summaries.fns == prev.fns && summaries.methods == prev.methods {
+            break;
+        }
+    }
+    summaries
+}
+
+fn summarize_top_stmt<'a>(
+    stmt: &Statement<'a>,
+    source: &str,
+    shadowed_globals: &FxHashSet<&'static str>,
+    mutated_vars: &FxHashSet<String>,
+    mutated_objs: &FxHashSet<String>,
+    prev: &InterprocReturnSummaries,
+    out: &mut InterprocReturnSummaries,
+) {
+    match stmt {
+        Statement::FunctionDeclaration(f) => {
+            if let Some(id) = &f.id {
+                let name = id.name.as_str();
+                if !mutated_vars.contains(name)
+                    && let Some(ret) = summarize_function(f, source, shadowed_globals, prev)
+                {
+                    out.fns.insert(name.to_string(), ret);
+                }
+            }
+        }
+        Statement::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const => {
+            for d in &vd.declarations {
+                if let BindingPattern::BindingIdentifier(id) = &d.id
+                    && let Some(init) = &d.init
+                {
+                    let name = id.name.as_str();
+                    if mutated_vars.contains(name) {
+                        continue;
+                    }
+                    match unwrap_parens(init) {
+                        Expression::FunctionExpression(f) => {
+                            if let Some(ret) = summarize_function(f, source, shadowed_globals, prev)
+                            {
+                                out.fns.insert(name.to_string(), ret);
+                            }
+                        }
+                        Expression::ArrowFunctionExpression(arrow) => {
+                            if let Some(ret) = summarize_arrow(arrow, source, shadowed_globals, prev)
+                            {
+                                out.fns.insert(name.to_string(), ret);
+                            }
+                        }
+                        Expression::ObjectExpression(obj) if !mutated_objs.contains(name) => {
+                            for prop in &obj.properties {
+                                match prop {
+                                    ObjectPropertyKind::ObjectProperty(p) => {
+                                        let Some(mname) = static_prop_key_name(&p.key) else {
+                                            continue;
+                                        };
+                                        let ret = match unwrap_parens(&p.value) {
+                                            Expression::Identifier(fn_id) => {
+                                                prev.fns.get(fn_id.name.as_str()).cloned()
+                                                    .or_else(|| out.fns.get(fn_id.name.as_str()).cloned())
+                                            }
+                                            Expression::FunctionExpression(f) => {
+                                                summarize_function(f, source, shadowed_globals, prev)
+                                            }
+                                            Expression::ArrowFunctionExpression(arrow) => {
+                                                summarize_arrow(arrow, source, shadowed_globals, prev)
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some(r) = ret {
+                                            out.methods
+                                                .insert((name.to_string(), mname.to_string()), r);
+                                        }
+                                    }
+                                    ObjectPropertyKind::MethodProperty(m)
+                                        if m.kind == oxc_ast::ast::ObjectMethodKind::Method =>
+                                    {
+                                        if let Some(mname) = static_prop_key_name(&m.key)
+                                            && let Some(r) = summarize_function(
+                                                &m.value,
+                                                source,
+                                                shadowed_globals,
+                                                prev,
+                                            )
+                                        {
+                                            out.methods
+                                                .insert((name.to_string(), mname.to_string()), r);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Statement::ExportDeclaration(exp) => match &exp.declaration {
+            oxc_ast::ast::Declaration::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    let name = id.name.as_str();
+                    if !mutated_vars.contains(name)
+                        && let Some(ret) = summarize_function(f, source, shadowed_globals, prev)
+                    {
+                        out.fns.insert(name.to_string(), ret);
+                    }
+                }
+            }
+            oxc_ast::ast::Declaration::VariableDeclaration(vd)
+                if vd.kind == VariableDeclarationKind::Const =>
+            {
+                for d in &vd.declarations {
+                    if let BindingPattern::BindingIdentifier(id) = &d.id
+                        && let Some(init) = &d.init
+                    {
+                        let name = id.name.as_str();
+                        if mutated_vars.contains(name) {
+                            continue;
+                        }
+                        match unwrap_parens(init) {
+                            Expression::FunctionExpression(f) => {
+                                if let Some(ret) =
+                                    summarize_function(f, source, shadowed_globals, prev)
+                                {
+                                    out.fns.insert(name.to_string(), ret);
+                                }
+                            }
+                            Expression::ArrowFunctionExpression(arrow) => {
+                                if let Some(ret) =
+                                    summarize_arrow(arrow, source, shadowed_globals, prev)
+                                {
+                                    out.fns.insert(name.to_string(), ret);
+                                }
+                            }
+                            Expression::ObjectExpression(obj) if !mutated_objs.contains(name) => {
+                                for prop in &obj.properties {
+                                    if let ObjectPropertyKind::ObjectProperty(p) = prop
+                                        && let Some(mname) = static_prop_key_name(&p.key)
+                                    {
+                                        let ret = match unwrap_parens(&p.value) {
+                                            Expression::Identifier(fn_id) => prev
+                                                .fns
+                                                .get(fn_id.name.as_str())
+                                                .cloned()
+                                                .or_else(|| {
+                                                    out.fns.get(fn_id.name.as_str()).cloned()
+                                                }),
+                                            Expression::FunctionExpression(f) => {
+                                                summarize_function(f, source, shadowed_globals, prev)
+                                            }
+                                            Expression::ArrowFunctionExpression(arrow) => {
+                                                summarize_arrow(
+                                                    arrow,
+                                                    source,
+                                                    shadowed_globals,
+                                                    prev,
+                                                )
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some(r) = ret {
+                                            out.methods
+                                                .insert((name.to_string(), mname.to_string()), r);
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn summarize_function<'a>(
+    func: &Function<'a>,
+    source: &str,
+    shadowed_globals: &FxHashSet<&'static str>,
+    prev: &InterprocReturnSummaries,
+) -> Option<DenseVal> {
+    if func.r#async || func.generator {
+        return None;
+    }
+    let body = func.body.as_ref()?;
+    summarize_body(&func.params, &body.statements, source, shadowed_globals, prev)
+}
+
+fn summarize_arrow<'a>(
+    arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+    source: &str,
+    shadowed_globals: &FxHashSet<&'static str>,
+    prev: &InterprocReturnSummaries,
+) -> Option<DenseVal> {
+    if arrow.r#async {
+        return None;
+    }
+    if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(fb) = &arrow.body {
+        summarize_body(&arrow.params, &fb.statements, source, shadowed_globals, prev)
+    } else if let Some(expr) = arrow.body.as_expression() {
+            let empty = FxHashSet::default();
+            let mut edits = Vec::new();
+            let mut occupied = Vec::new();
+            let mut count = 0;
+            let mut state = RegionState::new();
+            for p in &arrow.params.items {
+                if let BindingPattern::BindingIdentifier(id) = &p.pattern {
+                    state.env.insert(id.name.to_string(), DenseVal::Top);
+                }
+            }
+            let mut analyzer = FnSccpAnalyzer {
+                source,
+                shadowed_globals,
+                fn_summaries: prev,
+                blocked_vars: &empty,
+                closure_referenced: &empty,
+                hoisted_vars: &empty,
+                edits: &mut edits,
+                occupied: &mut occupied,
+                compiled_sites: &mut count,
+                summary_only: true,
+                return_summary: None,
+            };
+            let rv = analyzer.eval_and_rewrite_expr(expr, &mut state, false);
+            if matches!(rv, DenseVal::Top) {
+                None
+            } else {
+                Some(rv)
+            }
+    } else {
+        None
+    }
+}
+
+fn summarize_body<'a>(
+    params: &oxc_ast::ast::FormalParameters<'a>,
+    stmts: &[Statement<'a>],
+    source: &str,
+    shadowed_globals: &FxHashSet<&'static str>,
+    prev: &InterprocReturnSummaries,
+) -> Option<DenseVal> {
+    if stmts.is_empty() || stmts.len() > 256 {
+        return None;
+    }
+    let ho = analyze_higher_order_vars(stmts);
+    if ho.has_dynamic_scope {
+        return None;
+    }
+    let closure_referenced = collect_closure_referenced_vars(stmts);
+    let mut state = RegionState::new();
+    for p in &params.items {
+        if let BindingPattern::BindingIdentifier(id) = &p.pattern {
+            let name = id.name.as_str();
+            if !ho.closure_written_vars.contains(name) && !ho.hoisted_var_decls.contains(name) {
+                state.env.insert(name.to_string(), DenseVal::Top);
+            }
+        }
+    }
+    let mut edits = Vec::new();
+    let mut occupied = Vec::new();
+    let mut count = 0;
+    let mut analyzer = FnSccpAnalyzer {
+        source,
+        shadowed_globals,
+        fn_summaries: prev,
+        blocked_vars: &ho.closure_written_vars,
+        closure_referenced: &closure_referenced,
+        hoisted_vars: &ho.hoisted_var_decls,
+        edits: &mut edits,
+        occupied: &mut occupied,
+        compiled_sites: &mut count,
+        summary_only: true,
+        return_summary: None,
+    };
+    analyzer.analyze_stmts(stmts, &mut state);
+    let mut summary = analyzer.return_summary?;
+    if state.reachable {
+        summary = summary.join(&DenseVal::Const(SccpPrim::Undef));
+    }
+    if matches!(summary, DenseVal::Top) {
+        None
+    } else {
+        Some(summary)
     }
 }

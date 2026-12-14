@@ -36,6 +36,8 @@ pub mod shape_opt;
 pub mod sourcemap;
 pub mod specialize;
 pub mod sroa;
+pub mod string_build;
+pub mod string_unpin;
 pub mod trmc;
 pub mod typed_array;
 pub mod uncurry;

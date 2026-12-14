@@ -34,11 +34,12 @@ pub fn run_deforest_pass_for_target(
     source: &str,
     target: &TargetProfile,
 ) -> DeforestOutput {
-    // Fast-path bailout: every deforest pattern requires `.map`, `.filter`, `.flatMap`, `.entries`, or `Math`.
+    // Fast-path bailout: every deforest pattern requires `.map`, `.filter`, `.flatMap`, `.entries`, `.split`, or `Math`.
     if !source.contains(".map")
         && !source.contains(".filter")
         && !source.contains(".flatMap")
         && !source.contains(".entries")
+        && !source.contains(".split")
         && !source.contains("Math")
     {
         return DeforestOutput {
@@ -64,6 +65,7 @@ pub fn run_deforest_pass_for_target(
         edits: Vec::new(),
         compiled_sites: 0,
         uid: 0,
+        in_labeled_stmt: false,
     };
     visitor.visit_program(program);
     DeforestOutput {
@@ -80,7 +82,10 @@ fn span_text(source: &str, span: oxc_span::Span) -> &str {
 
 #[inline]
 fn is_deforest_tracked_global(name: &str) -> bool {
-    matches!(name, "Array" | "Object" | "Math" | "Boolean" | "Number" | "String")
+    matches!(
+        name,
+        "Array" | "Object" | "Math" | "Boolean" | "Number" | "String" | "Map" | "TypeError"
+    )
 }
 
 fn push_binding_names<'a>(pat: &BindingPattern<'a>, scope: &mut ScopeStack<'a>) {
@@ -1405,6 +1410,7 @@ struct DeforestVisitor<'a> {
     edits: Vec<TextEdit>,
     compiled_sites: usize,
     uid: usize,
+    in_labeled_stmt: bool,
 }
 
 impl<'a> Visit<'a> for DeforestVisitor<'a> {
@@ -1417,6 +1423,16 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
     }
 
     fn visit_static_member_expression(&mut self, me: &oxc_ast::ast::StaticMemberExpression<'a>) {
+        // 0. `s.split(sep)...length` streaming cursor fusion
+        if let Some(code) = try_emit_split_length(me, self.source, &self.scope, &self.prefix, &mut self.uid) {
+            self.edits.push(TextEdit::new(
+                me.span.start as usize,
+                me.span.end as usize,
+                code,
+            ));
+            self.compiled_sites += 1;
+            return;
+        }
         if !self.scope.is_shadowed("Array")
             && let Some(pipe) = match_filter_length(me, self.source, &self.scope) {
                 let code = emit_array_pipeline(&pipe, self.source, &self.prefix, self.prealloc_map, &mut self.uid);
@@ -1431,7 +1447,64 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
         walk::walk_static_member_expression(self, me);
     }
 
+    fn visit_new_expression(&mut self, ne: &oxc_ast::ast::NewExpression<'a>) {
+        if !self.scope.is_shadowed("Map")
+            && !self.scope.is_shadowed("Array")
+            && !self.scope.is_shadowed("TypeError")
+            && let Some(code) = try_emit_new_map_from_array_map(
+                ne,
+                self.source,
+                &self.scope,
+                &self.prefix,
+                &mut self.uid,
+            )
+        {
+            self.edits.push(TextEdit::new(
+                ne.span.start as usize,
+                ne.span.end as usize,
+                code,
+            ));
+            self.compiled_sites += 1;
+            return;
+        }
+        walk::walk_new_expression(self, ne);
+    }
+
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        // 0a. `Object.fromEntries(xs.map(x => [k, v]))` fusion
+        if !self.scope.is_shadowed("Object")
+            && !self.scope.is_shadowed("Array")
+            && !self.scope.is_shadowed("TypeError")
+            && let Some(code) = try_emit_from_entries_from_array_map(
+                call,
+                self.source,
+                &self.scope,
+                &self.prefix,
+                &mut self.uid,
+            )
+        {
+            self.edits.push(TextEdit::new(
+                call.span.start as usize,
+                call.span.end as usize,
+                code,
+            ));
+            self.compiled_sites += 1;
+            return;
+        }
+
+        // 0b. `s.split(sep).filter(...).map(...).reduce/forEach/some/every` streaming cursor loop
+        if let Some(code) =
+            try_emit_split_pipeline_from_call(call, self.source, &self.scope, &self.prefix, &mut self.uid)
+        {
+            self.edits.push(TextEdit::new(
+                call.span.start as usize,
+                call.span.end as usize,
+                code,
+            ));
+            self.compiled_sites += 1;
+            return;
+        }
+
         // 1. Math.max(...arr) / Math.min(...arr) loop fusion
         if let Some(code) =
             try_emit_math_minmax_spread(call, self.source, &self.scope, &self.prefix, &mut self.uid)
@@ -1558,14 +1631,43 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
         self.scope.pop_to(mark);
     }
 
+    fn visit_labeled_statement(&mut self, stmt: &oxc_ast::ast::LabeledStatement<'a>) {
+        let prev = self.in_labeled_stmt;
+        self.in_labeled_stmt = true;
+        walk::walk_labeled_statement(self, stmt);
+        self.in_labeled_stmt = prev;
+    }
+
     fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
+        if !self.in_labeled_stmt
+            && !stmt.r#await
+            && !self.scope.is_shadowed("Object")
+            && let Some(code) = try_emit_for_of_object_entries(
+                stmt,
+                self.source,
+                &self.scope,
+                &self.prefix,
+                &mut self.uid,
+            )
+        {
+            self.edits.push(TextEdit::new(
+                stmt.span.start as usize,
+                stmt.span.end as usize,
+                code,
+            ));
+            self.compiled_sites += 1;
+            return;
+        }
         let mark = self.scope.mark();
         if let ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
             for d in &vd.declarations {
                 push_binding_names(&d.id, &mut self.scope);
             }
         }
+        let prev_lbl = self.in_labeled_stmt;
+        self.in_labeled_stmt = false;
         walk::walk_for_of_statement(self, stmt);
+        self.in_labeled_stmt = prev_lbl;
         self.scope.pop_to(mark);
     }
 
@@ -1587,4 +1689,633 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
         walk::walk_switch_statement(self, stmt);
         self.scope.pop_to(mark);
     }
+}
+
+// ============================================================================
+// Wave 4b Memory-Saving Loop Fusions (Track 03):
+//   1. `for (const/let [k, v] of Object.entries(o))` -> zero-tuple `for..in` + `hasOwnProperty`
+//   2. `new Map(xs.map(x => [k, v]))` / `Object.fromEntries(xs.map(x => [k, v]))`
+//   3. `s.split(sep).filter(...).map(...).reduce/forEach/some/every/length` streaming cursor
+// ============================================================================
+
+fn try_emit_for_of_object_entries(
+    stmt: &oxc_ast::ast::ForOfStatement<'_>,
+    source: &str,
+    scope: &ScopeStack<'_>,
+    prefix: &str,
+    uid: &mut usize,
+) -> Option<String> {
+    let obj_expr = is_object_entries_call(&stmt.right, scope)?;
+    let Expression::Identifier(obj_id) = unwrap_parens(obj_expr) else {
+        return None;
+    };
+    let obj_name = obj_id.name.as_str();
+    if is_generated_fallback_ident(obj_expr) {
+        return None;
+    }
+
+    let ForStatementLeft::VariableDeclaration(vd) = &stmt.left else {
+        return None;
+    };
+    if !matches!(
+        vd.kind,
+        oxc_ast::ast::VariableDeclarationKind::Const | oxc_ast::ast::VariableDeclarationKind::Let
+    ) || vd.declarations.len() != 1
+    {
+        return None;
+    }
+    let BindingPattern::ArrayPattern(ap) = &vd.declarations[0].id else {
+        return None;
+    };
+    if ap.rest.is_some() || ap.elements.len() != 2 {
+        return None;
+    }
+    let k_name = match ap.elements[0].as_binding_pattern()? {
+        BindingPattern::BindingIdentifier(id) => id.name.as_str(),
+        _ => return None,
+    };
+    let v_name = match ap.elements[1].as_binding_pattern()? {
+        BindingPattern::BindingIdentifier(id) => id.name.as_str(),
+        _ => return None,
+    };
+    if k_name == v_name || k_name == obj_name || v_name == obj_name {
+        return None;
+    }
+
+    // Soundness: `Object.entries(o)` snapshots own keys before iteration. Require loop body has
+    // no calls/new/delete/await/yield and no mutations to `obj_name` so `for..in` observes exact
+    // same keys/values as the snapshot!
+    let mut safe_check = ForOfEntriesBodyCheck {
+        obj_name,
+        safe: true,
+    };
+    safe_check.visit_statement(&stmt.body);
+    if !safe_check.safe {
+        return None;
+    }
+
+    let id = *uid;
+    *uid += 1;
+    let o = format!("{prefix}o{id}");
+    let k = format!("{prefix}k{id}");
+    let kind = if vd.kind == oxc_ast::ast::VariableDeclarationKind::Const {
+        "const"
+    } else {
+        "let"
+    };
+    let body_src = span_text(source, stmt.body.span());
+
+    Some(format!(
+        "{{const {o}={obj_name};if(typeof {o}===\"object\"&&{o}!==null){{for(const {k} in {o}){{if(!Object.prototype.hasOwnProperty.call({o},{k}))continue;{kind} {k_name}={k},{v_name}={o}[{k}];{body_src}}}}}else{{for({kind}[{k_name},{v_name}]of Object.entries({o})){body_src}}}}}"
+    ))
+}
+
+struct ForOfEntriesBodyCheck<'a> {
+    obj_name: &'a str,
+    safe: bool,
+}
+
+impl<'a> Visit<'a> for ForOfEntriesBodyCheck<'a> {
+    fn visit_call_expression(&mut self, _call: &CallExpression<'a>) {
+        self.safe = false;
+    }
+    fn visit_new_expression(&mut self, _ne: &oxc_ast::ast::NewExpression<'a>) {
+        self.safe = false;
+    }
+    fn visit_await_expression(&mut self, _aw: &oxc_ast::ast::AwaitExpression<'a>) {
+        self.safe = false;
+    }
+    fn visit_yield_expression(&mut self, _y: &oxc_ast::ast::YieldExpression<'a>) {
+        self.safe = false;
+    }
+    fn visit_unary_expression(&mut self, u: &oxc_ast::ast::UnaryExpression<'a>) {
+        if matches!(u.operator, UnaryOperator::Delete) {
+            self.safe = false;
+            return;
+        }
+        walk::walk_unary_expression(self, u);
+    }
+    fn visit_assignment_expression(&mut self, assign: &oxc_ast::ast::AssignmentExpression<'a>) {
+        match &assign.left {
+            oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(id)
+                if id.name.as_str() == self.obj_name =>
+            {
+                self.safe = false;
+                return;
+            }
+            oxc_ast::ast::AssignmentTarget::StaticMemberExpression(me)
+                if matches!(unwrap_parens(&me.object), Expression::Identifier(id) if id.name.as_str() == self.obj_name) =>
+            {
+                self.safe = false;
+                return;
+            }
+            oxc_ast::ast::AssignmentTarget::ComputedMemberExpression(me)
+                if matches!(unwrap_parens(&me.object), Expression::Identifier(id) if id.name.as_str() == self.obj_name) =>
+            {
+                self.safe = false;
+                return;
+            }
+            _ => {}
+        }
+        walk::walk_assignment_expression(self, assign);
+    }
+}
+
+struct PairMapCb {
+    param: String,
+    key_src: String,
+    val_src: String,
+}
+
+fn extract_pair_map_cb(arg: &Argument<'_>, source: &str) -> Option<PairMapCb> {
+    let expr = arg.as_expression()?;
+    let Expression::ArrowFunctionExpression(arrow) = unwrap_parens(expr) else {
+        return None;
+    };
+    if arrow.r#async || arrow.params.rest.is_some() || arrow.params.items.len() != 1 {
+        return None;
+    }
+    let BindingPattern::BindingIdentifier(pid) = &arrow.params.items[0].pattern else {
+        return None;
+    };
+    let body_expr = unwrap_parens(arrow.body.as_expression()?);
+    let Expression::ArrayExpression(arr) = body_expr else {
+        return None;
+    };
+    if arr.elements.len() != 2 {
+        return None;
+    }
+    let k_expr = arr.elements[0].as_expression()?;
+    let v_expr = arr.elements[1].as_expression()?;
+    if !is_safe_inline_expr(k_expr) || !is_safe_inline_expr(v_expr) {
+        return None;
+    }
+    Some(PairMapCb {
+        param: pid.name.as_str().to_string(),
+        key_src: span_text(source, k_expr.span()).to_string(),
+        val_src: span_text(source, v_expr.span()).to_string(),
+    })
+}
+
+fn match_array_to_pair_pipeline<'a>(
+    arg_expr: &'a Expression<'a>,
+    source: &str,
+    scope: &ScopeStack<'_>,
+) -> Option<(&'a Expression<'a>, Vec<ArrayStage>, PairMapCb, String)> {
+    let Expression::CallExpression(map_call) = unwrap_parens(arg_expr) else {
+        return None;
+    };
+    if map_call.optional || map_call.arguments.len() != 1 {
+        return None;
+    }
+    let Expression::StaticMemberExpression(me) = unwrap_parens(&map_call.callee) else {
+        return None;
+    };
+    if me.optional || me.property.name.as_str() != "map" {
+        return None;
+    }
+    let pair_cb = extract_pair_map_cb(&map_call.arguments[0], source)?;
+
+    let mut rev_stages = Vec::new();
+    let mut cur: &'a Expression<'a> = &me.object;
+    while let Expression::CallExpression(ic) = unwrap_parens(cur) {
+        if ic.optional || ic.arguments.len() != 1 {
+            break;
+        }
+        let Expression::StaticMemberExpression(ime) = unwrap_parens(&ic.callee) else {
+            break;
+        };
+        if ime.optional {
+            break;
+        }
+        match ime.property.name.as_str() {
+            "map" => {
+                let Some(cb) = extract_unary_cb(&ic.arguments[0], source, scope) else {
+                    break;
+                };
+                rev_stages.push(ArrayStage::Map(cb));
+                cur = &ime.object;
+            }
+            "filter" => {
+                let Some(cb) = extract_unary_cb(&ic.arguments[0], source, scope) else {
+                    break;
+                };
+                rev_stages.push(ArrayStage::Filter(cb));
+                cur = &ime.object;
+            }
+            _ => break,
+        }
+    }
+    if is_generated_fallback_ident(cur) {
+        return None;
+    }
+    rev_stages.reverse();
+    let tail_src = source[cur.span().end as usize..arg_expr.span().end as usize].to_string();
+    Some((cur, rev_stages, pair_cb, tail_src))
+}
+
+struct PairPipeline<'a> {
+    base: &'a Expression<'a>,
+    stages: Vec<ArrayStage>,
+    pair_cb: PairMapCb,
+    tail_src: String,
+}
+
+fn emit_pair_pipeline(
+    pipe: &PairPipeline<'_>,
+    is_map: bool,
+    source: &str,
+    prefix: &str,
+    uid: &mut usize,
+) -> String {
+    let base = pipe.base;
+    let stages = &pipe.stages;
+    let pair_cb = &pipe.pair_cb;
+    let tail_src = &pipe.tail_src;
+    let id = *uid;
+    *uid += 1;
+    let a = format!("{prefix}a{id}");
+    let i = format!("{prefix}i{id}");
+    let n = format!("{prefix}n{id}");
+    let v = format!("{prefix}v{id}");
+    let out = format!("{prefix}o{id}");
+    let pk = format!("{prefix}k{id}");
+    let pv = format!("{prefix}w{id}");
+
+    let base_src = span_text(source, base.span());
+    let has_filter = stages.iter().any(|s| matches!(s, ArrayStage::Filter(_)));
+    let hole_handler = if has_filter {
+        "continue;"
+    } else {
+        "throw new TypeError(\"Iterator value undefined is not an entry object\");"
+    };
+
+    let mut body = format!("if(!({i} in {a})){hole_handler}let {v}={a}[{i}];");
+    for stage in stages {
+        match stage {
+            ArrayStage::Map(cb) => {
+                body.push_str(&format!(
+                    "{{const {p}={v};{v}=({b});}}",
+                    p = cb.param,
+                    b = cb.body_src
+                ));
+            }
+            ArrayStage::Filter(cb) => {
+                body.push_str(&format!(
+                    "{{const {p}={v};if(!({b}))continue;}}",
+                    p = cb.param,
+                    b = cb.body_src
+                ));
+            }
+            ArrayStage::FlatMap(_) => {}
+        }
+    }
+    if is_map {
+        body.push_str(&format!(
+            "{{const {p}={v};{out}.set(({k}),({w}));}}",
+            p = pair_cb.param,
+            k = pair_cb.key_src,
+            w = pair_cb.val_src
+        ));
+        format!(
+            "(({a})=>{{if(!Array.isArray({a}))return new Map({a}{tail_src});const {out}=new Map();for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{{body}}}return {out};}})({base_src})"
+        )
+    } else {
+        body.push_str(&format!(
+            "{{const {p}={v}, {pk}=({k}), {pv}=({w});if({pk}===\"__proto__\")Object.defineProperty({out},{pk},{{value:{pv},enumerable:true,writable:true,configurable:true}});else {out}[{pk}]={pv};}}",
+            p = pair_cb.param,
+            k = pair_cb.key_src,
+            w = pair_cb.val_src
+        ));
+        format!(
+            "(({a})=>{{if(!Array.isArray({a}))return Object.fromEntries({a}{tail_src});const {out}={{}};for(let {i}=0,{n}={a}.length;{i}<{n};{i}++){{{body}}}return {out};}})({base_src})"
+        )
+    }
+}
+
+fn try_emit_new_map_from_array_map(
+    ne: &oxc_ast::ast::NewExpression<'_>,
+    source: &str,
+    scope: &ScopeStack<'_>,
+    prefix: &str,
+    uid: &mut usize,
+) -> Option<String> {
+    let Expression::Identifier(id) = unwrap_parens(&ne.callee) else {
+        return None;
+    };
+    if id.name.as_str() != "Map" || ne.arguments.len() != 1 {
+        return None;
+    }
+    let arg_expr = ne.arguments[0].as_expression()?;
+    let (base, stages, pair_cb, tail_src) = match_array_to_pair_pipeline(arg_expr, source, scope)?;
+    let pipe = PairPipeline { base, stages, pair_cb, tail_src };
+    Some(emit_pair_pipeline(&pipe, true, source, prefix, uid))
+}
+
+fn try_emit_from_entries_from_array_map(
+    call: &CallExpression<'_>,
+    source: &str,
+    scope: &ScopeStack<'_>,
+    prefix: &str,
+    uid: &mut usize,
+) -> Option<String> {
+    if call.optional || call.arguments.len() != 1 {
+        return None;
+    }
+    let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) else {
+        return None;
+    };
+    if me.optional || me.property.name.as_str() != "fromEntries" {
+        return None;
+    }
+    let Expression::Identifier(id) = unwrap_parens(&me.object) else {
+        return None;
+    };
+    if id.name.as_str() != "Object" {
+        return None;
+    }
+    let arg_expr = call.arguments[0].as_expression()?;
+    let (base, stages, pair_cb, tail_src) = match_array_to_pair_pipeline(arg_expr, source, scope)?;
+    let pipe = PairPipeline { base, stages, pair_cb, tail_src };
+    Some(emit_pair_pipeline(&pipe, false, source, prefix, uid))
+}
+
+struct SplitPipeline<'a> {
+    str_expr: &'a Expression<'a>,
+    sep_raw: String,
+    sep_utf16_len: usize,
+    stages: Vec<ArrayStage>,
+    terminal: ArrayTerminal,
+    tail_src: String,
+}
+
+fn match_split_base<'a>(
+    expr: &'a Expression<'a>,
+    source: &str,
+) -> Option<(&'a Expression<'a>, String, usize)> {
+    let Expression::CallExpression(call) = unwrap_parens(expr) else {
+        return None;
+    };
+    if call.optional || call.arguments.len() != 1 {
+        return None;
+    }
+    let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) else {
+        return None;
+    };
+    if me.optional || me.property.name.as_str() != "split" {
+        return None;
+    }
+    let arg = call.arguments[0].as_expression()?;
+    let Expression::StringLiteral(sl) = unwrap_parens(arg) else {
+        return None;
+    };
+    let sep = sl.value.as_str()?;
+    if sep.is_empty() {
+        return None;
+    }
+    if is_generated_fallback_ident(&me.object) {
+        return None;
+    }
+    let sep_raw = span_text(source, sl.span).to_string();
+    let sep_utf16_len = sep.encode_utf16().count();
+    Some((&me.object, sep_raw, sep_utf16_len))
+}
+
+fn try_emit_split_length(
+    me: &oxc_ast::ast::StaticMemberExpression<'_>,
+    source: &str,
+    scope: &ScopeStack<'_>,
+    prefix: &str,
+    uid: &mut usize,
+) -> Option<String> {
+    if me.optional || me.property.name.as_str() != "length" {
+        return None;
+    }
+    let mut rev_stages = Vec::new();
+    let mut cur = &me.object;
+    while let Expression::CallExpression(ic) = unwrap_parens(cur) {
+        if ic.optional || ic.arguments.len() != 1 {
+            break;
+        }
+        let Expression::StaticMemberExpression(ime) = unwrap_parens(&ic.callee) else {
+            break;
+        };
+        if ime.optional {
+            break;
+        }
+        match ime.property.name.as_str() {
+            "filter" => {
+                let cb = extract_unary_cb(&ic.arguments[0], source, scope)?;
+                rev_stages.push(ArrayStage::Filter(cb));
+                cur = &ime.object;
+            }
+            "map" => {
+                let cb = extract_unary_cb(&ic.arguments[0], source, scope)?;
+                rev_stages.push(ArrayStage::Map(cb));
+                cur = &ime.object;
+            }
+            _ => break,
+        }
+    }
+    if rev_stages.is_empty() {
+        return None;
+    }
+    let (str_expr, sep_raw, sep_utf16_len) = match_split_base(cur, source)?;
+    rev_stages.reverse();
+    let tail_src = source[str_expr.span().end as usize..me.span.end as usize].to_string();
+    Some(emit_split_pipeline(
+        &SplitPipeline {
+            str_expr,
+            sep_raw,
+            sep_utf16_len,
+            stages: rev_stages,
+            terminal: ArrayTerminal::Length,
+            tail_src,
+        },
+        source,
+        prefix,
+        uid,
+    ))
+}
+
+fn try_emit_split_pipeline_from_call(
+    call: &CallExpression<'_>,
+    source: &str,
+    scope: &ScopeStack<'_>,
+    prefix: &str,
+    uid: &mut usize,
+) -> Option<String> {
+    if call.optional {
+        return None;
+    }
+    let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee) else {
+        return None;
+    };
+    if me.optional {
+        return None;
+    }
+
+    let mut rev_stages = Vec::new();
+    let terminal = match me.property.name.as_str() {
+        "reduce" if call.arguments.len() == 2 => {
+            let rcb = extract_reduce_cb(call, source)?;
+            ArrayTerminal::Reduce(rcb)
+        }
+        "some" if call.arguments.len() == 1 => {
+            ArrayTerminal::Some(extract_unary_cb(&call.arguments[0], source, scope)?)
+        }
+        "every" if call.arguments.len() == 1 => {
+            ArrayTerminal::Every(extract_unary_cb(&call.arguments[0], source, scope)?)
+        }
+        "forEach" if call.arguments.len() == 1 => {
+            ArrayTerminal::ForEach(extract_unary_cb(&call.arguments[0], source, scope)?)
+        }
+        "filter" if call.arguments.len() == 1 => {
+            rev_stages.push(ArrayStage::Filter(extract_unary_cb(
+                &call.arguments[0],
+                source,
+                scope,
+            )?));
+            ArrayTerminal::ToArray
+        }
+        "map" if call.arguments.len() == 1 => {
+            rev_stages.push(ArrayStage::Map(extract_unary_cb(
+                &call.arguments[0],
+                source,
+                scope,
+            )?));
+            ArrayTerminal::ToArray
+        }
+        _ => return None,
+    };
+
+    let mut cur = &me.object;
+    while let Expression::CallExpression(ic) = unwrap_parens(cur) {
+        if ic.optional || ic.arguments.len() != 1 {
+            break;
+        }
+        let Expression::StaticMemberExpression(ime) = unwrap_parens(&ic.callee) else {
+            break;
+        };
+        if ime.optional {
+            break;
+        }
+        match ime.property.name.as_str() {
+            "filter" => {
+                let cb = extract_unary_cb(&ic.arguments[0], source, scope)?;
+                rev_stages.push(ArrayStage::Filter(cb));
+                cur = &ime.object;
+            }
+            "map" => {
+                let cb = extract_unary_cb(&ic.arguments[0], source, scope)?;
+                rev_stages.push(ArrayStage::Map(cb));
+                cur = &ime.object;
+            }
+            _ => break,
+        }
+    }
+
+    let (str_expr, sep_raw, sep_utf16_len) = match_split_base(cur, source)?;
+    rev_stages.reverse();
+    let tail_src = source[str_expr.span().end as usize..call.span.end as usize].to_string();
+    Some(emit_split_pipeline(
+        &SplitPipeline {
+            str_expr,
+            sep_raw,
+            sep_utf16_len,
+            stages: rev_stages,
+            terminal,
+            tail_src,
+        },
+        source,
+        prefix,
+        uid,
+    ))
+}
+
+fn emit_split_pipeline(
+    pipe: &SplitPipeline<'_>,
+    source: &str,
+    prefix: &str,
+    uid: &mut usize,
+) -> String {
+    let id = *uid;
+    *uid += 1;
+    let s = format!("{prefix}s{id}");
+    let pos = format!("{prefix}p{id}");
+    let len = format!("{prefix}l{id}");
+    let done = format!("{prefix}d{id}");
+    let st = format!("{prefix}t{id}");
+    let ix = format!("{prefix}x{id}");
+    let en = format!("{prefix}e{id}");
+    let v = format!("{prefix}v{id}");
+    let out = format!("{prefix}o{id}");
+
+    let str_src = span_text(source, pipe.str_expr.span());
+    let (init_stmt, term_body, ret_stmt) = match &pipe.terminal {
+        ArrayTerminal::ToArray => (
+            format!("const {out}=[];"),
+            format!("{out}.push({v});"),
+            format!("return {out};"),
+        ),
+        ArrayTerminal::Length => (
+            format!("let {out}=0;"),
+            format!("{out}++;"),
+            format!("return {out};"),
+        ),
+        ArrayTerminal::Reduce(rcb) => (
+            format!("let {out}=({});", rcb.init_src),
+            format!(
+                "{{const {ap}={out},{vp}={v};{out}=({b});}}",
+                ap = rcb.acc_param,
+                vp = rcb.val_param,
+                b = rcb.body_src
+            ),
+            format!("return {out};"),
+        ),
+        ArrayTerminal::Some(cb) => (
+            String::new(),
+            format!("{{const {p}={v};if({b})return true;}}", p = cb.param, b = cb.body_src),
+            "return false;".to_string(),
+        ),
+        ArrayTerminal::Every(cb) => (
+            String::new(),
+            format!("{{const {p}={v};if(!({b}))return false;}}", p = cb.param, b = cb.body_src),
+            "return true;".to_string(),
+        ),
+        ArrayTerminal::ForEach(cb) => (
+            String::new(),
+            format!("{{const {p}={v};void({b});}}", p = cb.param, b = cb.body_src),
+            String::new(),
+        ),
+        _ => unreachable!(),
+    };
+
+    let mut stage_body = String::new();
+    for stage in &pipe.stages {
+        match stage {
+            ArrayStage::Map(cb) => {
+                stage_body.push_str(&format!(
+                    "{{const {p}={v};{v}=({b});}}",
+                    p = cb.param,
+                    b = cb.body_src
+                ));
+            }
+            ArrayStage::Filter(cb) => {
+                stage_body.push_str(&format!(
+                    "{{const {p}={v};if(!({b}))continue;}}",
+                    p = cb.param,
+                    b = cb.body_src
+                ));
+            }
+            ArrayStage::FlatMap(_) => {}
+        }
+    }
+
+    format!(
+        "(({s})=>{{if(typeof {s}!==\"string\")return {s}{tail};{init_stmt}for(let {pos}=0,{len}={s}.length,{done}=false;!{done};){{const {st}={pos},{ix}={s}.indexOf({sep},{st}),{en}={ix}===-1?({done}=true,{len}):({pos}={ix}+{slen},{ix});let {v}={s}.slice({st},{en});{stage_body}{term_body}}}{ret_stmt}}})({str_src})",
+        tail = pipe.tail_src,
+        sep = pipe.sep_raw,
+        slen = pipe.sep_utf16_len,
+    )
 }
