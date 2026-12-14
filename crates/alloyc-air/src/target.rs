@@ -95,7 +95,7 @@ pub struct TargetProfile {
     pub small_number_set_inline_max: usize,
     /// Hoist non-escaping read-only pure-const array literals to module RODATA (JSC win; V8 neutral).
     pub prefer_rodata_array_hoist: bool,
-    /// Wave 4 memory-reduction TTI knobs (calibrated across Bun 1.4.5, Node v26, Deno 2.9, workerd):
+    /// Memory-reduction TTI knobs (calibrated across Bun 1.4.5, Node v26, Deno 2.9, workerd):
     /// Null dead `async` function parameters before `await` (UNIVERSAL win: -99% heap even after 3k JIT warmups!).
     pub pre_await_drop_params: bool,
     /// Minimum byte size for lazy memoized top-level static object/array literals (`0` disables).

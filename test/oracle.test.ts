@@ -427,7 +427,7 @@ describe("@alloykit/effect differential oracle", () => {
     }
   });
 
-  test("Wave 2 ops: ManagedRuntime (hoisted Layer), AllRecord, ForEach, Filter, Partition, Flip, Match, AcquireUseRelease, inline yield*", async () => {
+  test("Effect combinators: ManagedRuntime (hoisted Layer), AllRecord, ForEach, Filter, Partition, Flip, Match, AcquireUseRelease, inline yield*", async () => {
     const src = `
       import { Effect, Layer, Context, ManagedRuntime, Data } from "effect";
 
@@ -438,7 +438,7 @@ describe("@alloykit/effect differential oracle", () => {
       const CfgLive = Layer.sync(Cfg, () => { cfgBuilds++; return { mult: 3 }; });
       const rt = ManagedRuntime.make(CfgLive);
 
-      export function runWave2() {
+      export function runCombinators() {
         const log: string[] = [];
 
         // ManagedRuntime reuses hoisted Layer across calls (cfgBuilds === 1!)
@@ -486,8 +486,8 @@ describe("@alloykit/effect differential oracle", () => {
     const pair = await buildAndLoadPair(src);
     try {
       assertEffectStrippedAndSafe(pair.compiledCode);
-      const nRes = pair.nativeMod.runWave2();
-      const cRes = pair.compiledMod.runWave2();
+      const nRes = pair.nativeMod.runCombinators();
+      const cRes = pair.compiledMod.runCombinators();
       expect(cRes).toEqual(nRes);
       expect(cRes.cfgBuilds).toBe(1);
     } finally {

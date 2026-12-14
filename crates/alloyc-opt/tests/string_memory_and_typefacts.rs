@@ -284,7 +284,7 @@ export function handleMutated(raw) {
 }
 
 #[test]
-fn end_to_end_pipeline_runs_wave4b_passes_cleanly() {
+fn end_to_end_pipeline_runs_string_memory_and_typefacts_cleanly() {
     let src = r#"
 export function parseAndBuild(bigStr, lines) {
   const key = bigStr.slice(0, 20);
@@ -299,7 +299,7 @@ export function parseAndBuild(bigStr, lines) {
         src,
         &[],
         &CompileOptions {
-            file_path: "wave4b.mjs",
+            file_path: "string_memory_and_typefacts.mjs",
             source_map_json: None,
             target: CLOUDFLARE_WORKERD_V8,
             enable_adapters: false,

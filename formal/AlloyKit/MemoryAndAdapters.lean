@@ -1,5 +1,5 @@
 /-
-  AlloyKit Formal Verification — Wave 4 Memory Passes, Sound Interprocedural
+  AlloyKit Formal Verification — Memory-Reduction Passes, Sound Interprocedural
   TypeFacts, O(log N) TDZ ScopeCallIndex, React 19 forwardRef/Spread, and
   Hono Sub-App Aliasing.
 
@@ -12,7 +12,7 @@
        load-bearing (dropping any guard causes observable divergence)
 -/
 
-namespace AlloyKit.Wave4MemoryAndAdapters
+namespace AlloyKit.MemoryAndAdapters
 
 -- ============================================================================
 -- 1. Closure Context Splitting (`crates/alloyc-opt/src/context_split.rs`)
@@ -370,7 +370,7 @@ theorem string_build_try_catch_observes_partial_diverges :
   exact absurd hEq (by decide)
 
 -- ============================================================================
--- 4. Wave 4b `Object.fromEntries(xs.map(fn))` Deforestation (`deforest.rs`)
+-- 4. `Object.fromEntries(xs.map(fn))` Deforestation (`deforest.rs`)
 -- ============================================================================
 
 /-- Sparse array element: `none` is a sparse hole (`!(i in xs)`), which
@@ -406,7 +406,7 @@ def evalNativeFromEntries (xs : SparseEntries) : Option JsObj :=
 def evalDeforestFromEntries (checkHole useDefineProp : Bool) (xs : SparseEntries) : Option JsObj :=
   evalFromEntriesLoop checkHole useDefineProp { ownProps := [], protoMutated := false } xs
 
-/-- Universal soundness of Wave 4b `Object.fromEntries(xs.map(fn))` deforestation:
+/-- Universal soundness of `Object.fromEntries(xs.map(fn))` deforestation:
     checking sparse holes (`!(i in xs) -> throw TypeError`) and emitting
     `Object.defineProperty` matches native `Object.fromEntries` on ALL inputs. -/
 theorem from_entries_deforest_sound (xs : SparseEntries) :
@@ -711,4 +711,4 @@ theorem hono_alias_escape_bypass_unsound :
     rootEscapes true false false ≠ rootEscapes true false true := by
   decide
 
-end AlloyKit.Wave4MemoryAndAdapters
+end AlloyKit.MemoryAndAdapters

@@ -10,9 +10,9 @@ import AlloyKit.DrizzleSql
 import AlloyKit.TrpcRouting
 import AlloyKit.XStateFsm
 import AlloyKit.PostBundleAlloyc
-import AlloyKit.Wave4MemoryAndAdapters
+import AlloyKit.MemoryAndAdapters
 import AlloyKit.ProductionSoundness
-import AlloyKit.Wave4AndCompilerPasses
+import AlloyKit.MemoryAndCompilerPasses
 import AlloyKit.RemainingOptAndMir
 import AlloyKit.FrontendAdapters
 import AlloyKit.TargetBackendsAndTti

@@ -156,7 +156,7 @@ theorem primitive_spread_invariant_under_heap_mutation (H H' : Nat → Nat)
   | prim n => rfl
   | ref a => simp [isPrim] at hPrim
 
-/-! ## 4. Wave 3: Static `new Map([[k, v], ...]).get(q)` Last-Writer-Wins Unrolling -/
+/-! ## 4. Static `new Map([[k, v], ...]).get(q)` Last-Writer-Wins Unrolling -/
 
 /-- Reference JS `new Map(entries).get(q)` via left-to-right insertion (last key wins). -/
 def mapGetRef {κ ν : Type} [DecidableEq κ] (entries : List (κ × ν)) (q : κ) : Option ν :=
@@ -186,7 +186,7 @@ private theorem mapGetRef_foldl_some {κ ν : Type} [DecidableEq κ]
     | some v' => rfl
     | none => by_cases hk : k = q <;> simp [hk]
 
-/-- Main Theorem 4 (Wave 3): Static `new Map(entries).get(q)` unrolling matches
+/-- Main Theorem 4: Static `new Map(entries).get(q)` unrolling matches
     left-to-right JS `Map` insertion with last-writer-wins semantics for all keys. -/
 theorem static_map_lookup_last_wins_equiv {κ ν : Type} [DecidableEq κ]
     (entries : List (κ × ν)) (q : κ) :
@@ -195,14 +195,14 @@ theorem static_map_lookup_last_wins_equiv {κ ν : Type} [DecidableEq κ]
   rw [mapGetRef_foldl_some]
   cases mapGetUnrolled entries q <;> rfl
 
-/-! ## 5. Wave 4: Early-Exit `xs.filter(p)[0]` & `xs.filter(p).slice(0, k)` Soundness -/
+/-! ## 5. Early-Exit `xs.filter(p)[0]` & `xs.filter(p).slice(0, k)` Soundness -/
 
 /-- Single-pass early-exit loop for `xs.filter(p)[0]`. -/
 def filterFirst {α : Type} (p : α → Bool) : List α → Option α
   | [] => none
   | x :: xs => if p x then some x else filterFirst p xs
 
-/-- Main Theorem 5 (Wave 4): Early-exiting on the first element satisfying `p`
+/-- Main Theorem 5: Early-exiting on the first element satisfying `p`
     produces the exact same `Option α` as `(xs.filter p).head?`. -/
 theorem filter_first_early_exit_equiv {α : Type} (p : α → Bool) :
     ∀ (xs : List α), filterFirst p xs = (xs.filter p).head?
@@ -219,7 +219,7 @@ def filterTake {α : Type} (p : α → Bool) : Nat → List α → List α
   | _, [] => []
   | k + 1, x :: xs => if p x then x :: filterTake p k xs else filterTake p (k + 1) xs
 
-/-- Main Theorem 6 (Wave 4): Early-exiting `xs.filter(p).slice(0, k)` as soon as `k`
+/-- Main Theorem 6: Early-exiting `xs.filter(p).slice(0, k)` as soon as `k`
     matches are collected equals `(xs.filter p).take k`. -/
 theorem filter_take_k_early_exit_equiv {α : Type} (p : α → Bool) :
     ∀ (k : Nat) (xs : List α), filterTake p k xs = (xs.filter p).take k
@@ -254,7 +254,7 @@ private theorem filterCount_acc {α : Type} (p : α → Bool) :
       simp only [Bool.false_eq_true, ↓reduceIte]
       exact filterCount_acc p xs acc
 
-/-- Main Theorem 7 (Wave 4): Zero-allocation integer counter loop equals `(xs.filter p).length`. -/
+/-- Main Theorem 7: Zero-allocation integer counter loop equals `(xs.filter p).length`. -/
 theorem filter_count_equiv {α : Type} (p : α → Bool) (xs : List α) :
     filterCount p 0 xs = (xs.filter p).length := by
   rw [filterCount_acc]
@@ -266,7 +266,7 @@ def objLookupUnrolled {κ ν : Type} [DecidableEq κ] (tbl : κ → ν) : List (
   | [], q => tbl q
   | (k, v) :: rest, q => if q = k then v else objLookupUnrolled tbl rest q
 
-/-- Main Theorem 8 (Wave 4): Unrolling own static entries before delegating misses to
+/-- Main Theorem 8: Unrolling own static entries before delegating misses to
     `tbl` is 100% equivalent to `tbl q` for ALL keys `q` (own keys AND prototype keys)
     whenever every unrolled entry `(k, v)` satisfies `tbl k = v`. -/
 theorem prototype_safe_obj_lookup_equiv {κ ν : Type} [DecidableEq κ]
@@ -285,7 +285,7 @@ theorem prototype_safe_obj_lookup_equiv {κ ν : Type} [DecidableEq κ]
     · simp only [hq, ↓reduceIte]
       exact ih (fun k' v' hm => hAgree k' v' (by simp [hm]))
 
-/-! ## 6. Wave 5: Zero-Tuple `Object.entries(obj)` Fusion with `hasOwn` Guard -/
+/-! ## 6. Zero-Tuple `Object.entries(obj)` Fusion with `hasOwn` Guard -/
 
 /-- Entry encountered during `for (const k in obj)`: may be an own property
     (`isOwn = true`) or inherited from `Object.prototype` (`isOwn = false`). -/
@@ -310,7 +310,7 @@ def fusedEntriesFilterMap {κ ν ρ : Type} (p : κ → ν → Bool) (f : κ →
     else
       fusedEntriesFilterMap p f rest
 
-/-- Main Theorem 9 (Wave 5): Zero-tuple `for..in` + `hasOwn` fusion over `Object.entries(obj)`
+/-- Main Theorem 9: Zero-tuple `for..in` + `hasOwn` fusion over `Object.entries(obj)`
     produces the exact same result as materializing `Object.entries(obj)` followed by
     `.filter(([k, v]) => p k v).map(([k, v]) => f k v)`. -/
 theorem object_entries_zero_tuple_fusion_equiv {κ ν ρ : Type}
@@ -496,7 +496,7 @@ theorem global_fold_unsound_when_toplevel_shadowed :
     "URL", rfl, by decide, by decide
   ⟩
 
-/-! ## 12. Wave 6 & Fuel-Bounded Pure Partial Evaluation Soundness (`fuel-eval.ts`, `wave6.ts`) -/
+/-! ## 12. Fuel-Bounded Pure Partial Evaluation & IIFE Soundness (`fuel-eval.ts`) -/
 
 /-- Fuel-bounded small-step evaluator modeling `packages/alloykit-ts/src/fuel-eval.ts`.
     Takes a deterministic pure step relation `step : σ → Option σ` (`none` = normal form).
@@ -553,7 +553,7 @@ theorem fuel_eval_partial_on_exhaust_diverges :
     evalFuelBuggyPartial step 2 3 ≠ 0 ∧ evalFuel step 4 3 = some 0 := by
   decide
 
-/-- Reference JavaScript default parameter semantics for IIFE specialization (`wave6.ts`):
+/-- Reference JavaScript default parameter semantics for IIFE specialization:
     `arg = none` (omitted) OR `arg = some none` (explicit `undefined`) BOTH trigger `defaultVal`. -/
 def evalIifeDefaultRef {α : Type} (arg : Option (Option α)) (defaultVal : α) : α :=
   match arg with
@@ -606,7 +606,7 @@ theorem reusable_gen_iter_diverges :
       drainTwiceBuggyReusable it ≠ drainTwiceNative it := by
   refine ⟨{ items := [1, 2], consumed := false }, by decide⟩
 
-/-! ## 13. Wave 7 Unreachable Tail Pruning & Hoisted `var` Soundness (`wave6.ts`) -/
+/-! ## 13. Unreachable Tail Pruning & Hoisted `var` Soundness -/
 
 /-- Minimal statement AST for modeling unreachable tail pruning after `return`
     under ECMAScript function-scope `var` hoisting (including `for (var x ...)`). -/
@@ -1386,7 +1386,7 @@ theorem region_reclaim_borrowed_caller_buffer_diverges :
 
 /-! ## Section 19: Audit #9 — Pre-Await NLL Drop, Const-Block CBV, Hole Check, & Hoisted `var`
 
-Formalizes the AIR target-triple / workerd codegen wave (`e677e40`, `2985c4f`, `445353f`):
+Formalizes the AIR target-triple / workerd codegen passes (`e677e40`, `2985c4f`, `445353f`):
 1. Positive soundness of pre-await NLL `x = undefined` drop when `x` is dead after the `await`,
    uncaptured by any closure, and never reassigned (preserving `const` `TypeError` semantics).
 2. Necessity counterexamples for Audit #9 findings `A9-4` (hoisted function reading `var` before

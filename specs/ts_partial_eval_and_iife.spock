@@ -1,11 +1,11 @@
-// Dual-semantics executable soundness model of @alloykit/ts Wave 6 passes
+// Dual-semantics executable soundness model of @alloykit/ts partial-eval & IIFE passes
 // (optional-chain folding, IIFE CBV specialization, JSON.parse large-literal
 // lowering, dead-writer let promotion, and unused ...rest parameter stripping).
 //
-// Models concrete native JS execution vs. compiled Wave 6 transforms across
+// Models concrete native JS execution vs. compiled partial-eval transforms across
 // normal and adversarial cases, asserting observational equivalence (obs_equiv).
 //
-// Code: packages/alloykit-ts/src/{wave6,const-eval,transform}.ts
+// Code: packages/alloykit-ts/src/{const-eval,transform}.ts
 
 const GUARD_OPT_CHAIN_NULLISH: Bool;
 const GUARD_IIFE_IMPURE_ARG: Bool;
@@ -66,7 +66,7 @@ impl State {
             _ => 0,
         };
 
-        // Concrete compiled Wave 6 semantics:
+        // Concrete compiled partial-eval & IIFE semantics:
         let ov = match self.kind {
             OptChainOnNull => 0,
             OptChainOnMaybeNull => if GUARD_OPT_CHAIN_NULLISH { 0 } else { -1 },

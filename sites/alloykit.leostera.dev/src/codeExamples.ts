@@ -238,7 +238,7 @@ export function sumEvenSquares(nums) {
   return _acc;
 }`,
     footnote:
-      "Enabled by default in Vite, esbuild, and Bun even with zero frameworks (plus standalone @alloykit/comptime). Wave 6 also folds optional chains, IIFEs, dead #private/rest bindings, recursive functions, and function* generators at build time.",
+      "Enabled by default in Vite, esbuild, and Bun even with zero frameworks (plus standalone @alloykit/comptime). Partial evaluation also folds optional chains, IIFEs, dead #private/rest bindings, recursive functions, and function* generators at build time.",
   },
   {
     id: "bundler",

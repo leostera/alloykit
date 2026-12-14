@@ -1,14 +1,14 @@
-// Dual-semantics executable soundness model of @alloykit/ts Wave 7 passes:
+// Dual-semantics executable soundness model of @alloykit/ts dead-code & boolean passes:
 //   - Unreachable statement pruning after return/throw/break/continue, guarded
 //     against hoisted `var`, `function`, AND `for (var x of/in/=)` declarations
 //   - Parenthesized optional-chain boundary (`(null?.a).b` throws vs `null?.a.b` -> undefined)
 //   - Boolean-context simplification (`if (Boolean(x))` respecting shadowed `Boolean`)
 //   - `Object.freeze` const unwrapping with shallow-mutation & escape preservation
 //
-// Models concrete native JS execution (`nat_*`) vs compiled Wave 7 execution (`opt_*`),
+// Models concrete native JS execution (`nat_*`) vs compiled dead-code/bool execution (`opt_*`),
 // asserting strict observational equivalence (`obs_equiv`) across all reachable states.
 //
-// Code: packages/alloykit-ts/src/{wave6,const-eval,transform}.ts
+// Code: packages/alloykit-ts/src/{const-eval,transform}.ts
 
 const GUARD_FOR_VAR_HOIST: Bool;
 const GUARD_PAREN_OPT_CHAIN: Bool;
@@ -58,7 +58,7 @@ impl State {
             ShadowedBoolCond => ValUndef,
         };
 
-        // Concrete compiled Wave 7 semantics:
+        // Concrete compiled dead-code & boolean semantics:
         let oo = match self.kind {
             DeadPureAfterReturn => ValOk,
             DeadForVarAfterReturn => if GUARD_FOR_VAR_HOIST { ValUndef } else { ThrowsRefErr },

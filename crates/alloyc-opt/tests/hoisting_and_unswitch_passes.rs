@@ -155,7 +155,7 @@ export function impureInitNotFloated(obj, fast) {
 }
 
 #[test]
-fn end_to_end_pipeline_runs_wave2b_and_collapses_unswitched_branches() {
+fn end_to_end_pipeline_runs_hoisting_and_collapses_unswitched_branches() {
     let src = r#"
 function doubleVal(v) { return v * 2; }
 const MathNs = Object.freeze(Object.defineProperty({ __proto__: null, doubleVal }, Symbol.toStringTag, { value: "Module" }));
@@ -172,7 +172,7 @@ export function process(arr, flag, out) {
         src,
         &[],
         &CompileOptions {
-            file_path: "wave2b.mjs",
+            file_path: "hoisting_and_unswitch.mjs",
             source_map_json: None,
             minify: true,
             target: CLOUDFLARE_WORKERD_V8,

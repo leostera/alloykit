@@ -674,7 +674,7 @@
           "note": "0 sorry"
         },
         {
-          "name": "Wave4MemoryAndAdapters.lean",
+          "name": "MemoryAndAdapters.lean",
           "target": "formal/AlloyKit",
           "passed": 27,
           "total": 27,
@@ -802,7 +802,7 @@
           "note": "obs_equiv verified"
         },
         {
-          "name": "alloyc_audit15_wave4_memory_and_adapters.spock",
+          "name": "alloyc_audit15_memory_and_adapters.spock",
           "target": "specs/",
           "passed": 9,
           "total": 9,

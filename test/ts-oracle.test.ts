@@ -375,7 +375,7 @@ export function handle(method: string, id: string) {
     }
   });
 
-  test("Wave 3: static JSON.stringify, Math/String folding, Map/Object lookup hoisting (non-aliasing safe!), switch collapse, destructuring, local consts, single-stage reduce", async () => {
+  test("Static JSON.stringify, Math/String folding, Map/Object lookup hoisting (non-aliasing safe!), switch collapse, destructuring, local consts, single-stage reduce", async () => {
     const src = `
       const ENV = { mode: "prod", version: 3 };
 
@@ -593,7 +593,7 @@ export function handle(method: string, id: string) {
     }
   });
 
-  test("Wave 4: filter.length, filter[0]/at(0), slice(0,K) early-exit, Math.max/min spread fusion, TS enum erasure, Object.assign, array spread, encodeURIComponent/btoa", async () => {
+  test("Early-exit terminals: filter.length, filter[0]/at(0), slice(0,K) early-exit, Math.max/min spread fusion, TS enum erasure, Object.assign, array spread, encodeURIComponent/btoa", async () => {
     const src = `
       enum Status { Pending = "PENDING", Active = "ACTIVE" }
       enum Role { User = 0, Admin = 1 }
@@ -602,7 +602,7 @@ export function handle(method: string, id: string) {
       const BASE_ROLES = ["user", "member"];
       const BASE_OPTS = { timeout: 3000, retries: 2 };
 
-      export function wave4Pipelines(items: Array<{ price: number; active: boolean }>) {
+      export function earlyExitPipelines(items: Array<{ price: number; active: boolean }>) {
         return {
           activeCount: items.filter((x) => x.active).length,
           firstPrice: items.filter((x) => x.active).map((x) => x.price)[0],
@@ -657,8 +657,8 @@ export function handle(method: string, id: string) {
         { price: 40, active: true },
         { price: 15, active: false },
       ];
-      expect(pair.compiledMod.wave4Pipelines(items)).toEqual(pair.nativeMod.wave4Pipelines(items));
-      expect(pair.compiledMod.wave4Pipelines([])).toEqual(pair.nativeMod.wave4Pipelines([]));
+      expect(pair.compiledMod.earlyExitPipelines(items)).toEqual(pair.nativeMod.earlyExitPipelines(items));
+      expect(pair.compiledMod.earlyExitPipelines([])).toEqual(pair.nativeMod.earlyExitPipelines([]));
       expect(Number.isNaN(pair.compiledMod.sparseMaxCheck())).toBe(true);
       expect(pair.compiledMod.enumsAndStatics(1, "x")).toEqual(pair.nativeMod.enumsAndStatics(1, "x"));
       expect(pair.compiledMod.enumsAndStatics(0, "y")).toEqual(pair.nativeMod.enumsAndStatics(0, "y"));
@@ -667,7 +667,7 @@ export function handle(method: string, id: string) {
     }
   });
 
-  test("Wave 4: Cross-file closed pure small-function inlining & private-capture soundness guard", async () => {
+  test("Cross-file closed pure small-function inlining & private-capture soundness guard", async () => {
     const dir = await mkdtemp(join(tmpdir(), "alloykit-ts-xffn-"));
     try {
       await writeFile(
@@ -714,7 +714,7 @@ export function process(nums: number[]) {
     }
   });
 
-  test("Wave 5: point-free filter(Boolean)/map(Number), destructured callbacks ({a})/([k,v]), Object.entries fusion, TextEncoder, static URL, JSON.parse consts", async () => {
+  test("Point-free filter(Boolean)/map(Number), destructured callbacks ({a})/([k,v]), Object.entries fusion, TextEncoder, static URL, JSON.parse consts", async () => {
     const src = `
       const CFG_JSON = JSON.parse('{"host":"edge.example.com","retries":4}');
 
@@ -779,7 +779,7 @@ export function process(nums: number[]) {
     }
   });
 
-  test("Wave 6 (Oxc/Rolldown/SWC/Bun AOT) + standalone @alloykit/comptime: opt-chain, IIFE, JSON.parse literals, #private/rest stripping, join/concat/switch, dead-writer let, & fuel-bounded corecursive quicksort", async () => {
+  test("Partial eval & standalone @alloykit/comptime: opt-chain, IIFE, JSON.parse literals, #private/rest stripping, join/concat/switch, dead-writer let, & fuel-bounded corecursive quicksort", async () => {
     const bigPayloadEntries = Array.from({ length: 40 }, (_, i) => `k${i}: "value-number-${i}-padding-for-v8-json-parse"`).join(", ");
     const src = `
       import { comptime } from "@alloykit/comptime";
@@ -945,7 +945,7 @@ export function process(nums: number[]) {
     }
   });
 
-  test("Formal Audit #3 regressions (all 12 live repros across wave6.ts, fuel-eval.ts, and const-eval.ts)", async () => {
+  test("Formal Audit #3 regressions (all 12 live repros across partial-eval, fuel-eval, and const-eval)", async () => {
     const src = `
       // Bug #1: numeric literal optional chain -> (1).toString() (valid JS!)
       export const b1 = (1 as number)?.toString();
@@ -1060,7 +1060,7 @@ export function process(nums: number[]) {
     }
   });
 
-  test("Wave 7: Object.freeze const folding, Array.of, Boolean-context simplification, unreachable dead code after return (with hoisted var/fn guards), full nullish chain collapse, & trailing-comma rest param", async () => {
+  test("Dead-code & boolean passes: Object.freeze const folding, Array.of, Boolean-context simplification, unreachable dead code after return (with hoisted var/fn guards), full nullish chain collapse, & trailing-comma rest param", async () => {
     const src = `
       const ROLES = Object.freeze({ admin: 100, editor: 50, viewer: 10 });
       const ALLOWED = Object.freeze(["GET", "POST", "PUT"]);
@@ -1073,7 +1073,7 @@ export function process(nums: number[]) {
         };
       }
 
-      export function wave7Exprs(x: unknown) {
+      export function deadCodeAndBoolExprs(x: unknown) {
         const arr = Array.of(1, 2, 3);
         let flag = 0;
         if (Boolean(x)) flag += 1;
@@ -1120,8 +1120,8 @@ export function process(nums: number[]) {
 
       expect(pair.compiledMod.checkFrozen("POST")).toEqual(pair.nativeMod.checkFrozen("POST"));
       expect(pair.compiledMod.checkFrozen("DELETE")).toEqual(pair.nativeMod.checkFrozen("DELETE"));
-      expect(pair.compiledMod.wave7Exprs("hi")).toEqual(pair.nativeMod.wave7Exprs("hi"));
-      expect(pair.compiledMod.wave7Exprs(0)).toEqual(pair.nativeMod.wave7Exprs(0));
+      expect(pair.compiledMod.deadCodeAndBoolExprs("hi")).toEqual(pair.nativeMod.deadCodeAndBoolExprs("hi"));
+      expect(pair.compiledMod.deadCodeAndBoolExprs(0)).toEqual(pair.nativeMod.deadCodeAndBoolExprs(0));
       expect(pair.compiledMod.deadAfterReturn()).toBe("FAST_RETURN");
       expect(pair.compiledMod.hoistedVarAfterReturn()).toBe("undefined:HOISTED_OK");
       expect(pair.compiledMod.hoistedForVar()).toBeUndefined();

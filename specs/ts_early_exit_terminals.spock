@@ -1,4 +1,4 @@
-// Dual-semantics soundness of Wave 4 early-exit & numeric spread terminals in @alloykit/ts:
+// Dual-semantics soundness of early-exit & numeric spread terminals in @alloykit/ts:
 //   1. `xs.filter(p).slice(0, k)` for `k in { -1, 0, 2 }`: negative `k = -1` means "all except
 //      last element" in JS (`Array.prototype.slice`), NOT "take 0"!
 //   2. `Math.max(...xs)` on `[]` (native `-Infinity` = -999, NOT `0`) and `[NaN, 5]`

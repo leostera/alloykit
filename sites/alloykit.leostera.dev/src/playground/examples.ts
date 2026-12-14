@@ -125,7 +125,7 @@ export function encodePing() {
   return new TextEncoder().encode("event: ping\\ndata: ok\\n\\n");
 }
 
-// Wave 6 fuel-bounded pure evaluator folds recursive functions at build time
+// Fuel-bounded pure evaluator folds recursive functions at build time
 function factorial(n: number): number {
   return n <= 1 ? 1 : n * factorial(n - 1);
 }

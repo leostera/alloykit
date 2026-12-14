@@ -1,5 +1,5 @@
 /-
-  AlloyKit Formal Verification — Wave 4 Memory Passes & 9-Compiler / LLVM Passes.
+  AlloyKit Formal Verification — Memory-Reduction & Multi-Compiler / LLVM Passes.
 
   Mechanizes with concrete operational semantics, universally quantified
   soundness theorems, non-vacuity `example` witnesses, and adversarial
@@ -20,7 +20,7 @@
    13. `collapse_ns.rs`     — Rollup/esbuild frozen namespace object collapsing
 -/
 
-namespace AlloyKit.Wave4AndCompilerPasses
+namespace AlloyKit.MemoryAndCompilerPasses
 
 -- ============================================================================
 -- 1. `shape_opt.rs` — `delete obj.k` → `obj.k = undefined`
@@ -610,4 +610,4 @@ theorem collapse_ns_live_mutable_binding_diverges :
     evalFrozenNsRead ns "count" ≠ evalLiveMutatedNsRead ns "count" 1 "count" := by
   decide
 
-end AlloyKit.Wave4AndCompilerPasses
+end AlloyKit.MemoryAndCompilerPasses

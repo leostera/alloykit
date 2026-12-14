@@ -1,4 +1,4 @@
-// Dual-semantics soundness of Wave 5 zero-tuple `Object.entries(obj).filter/map(...)` fusion.
+// Dual-semantics soundness of zero-tuple `Object.entries(obj).filter/map(...)` fusion.
 //
 // Models a concrete `obj` that may be:
 //   - `PlainWithProtoProp`: `{ a: 1 }` with inherited `Object.prototype.extra = 99` -> native count = 1

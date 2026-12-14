@@ -1,5 +1,5 @@
 /-
-  Mechanized semantic preservation proofs for Wave 3 of `@alloykit/effect`:
+  Mechanized semantic preservation proofs for scoped resources and Layer DAGs in `@alloykit/effect`:
     1. Lexical `Effect.scoped` lowering (`acquireRelease` + `addFinalizer`)
        - `scoped_lifo_order`: acquired resources and finalizers execute in exact
          LIFO (reverse acquisition) order on `Ok`, `Fail`, AND `Die`.

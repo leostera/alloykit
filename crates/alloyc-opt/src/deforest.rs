@@ -1716,7 +1716,7 @@ impl<'a> Visit<'a> for DeforestVisitor<'a> {
 }
 
 // ============================================================================
-// Wave 4b Memory-Saving Loop Fusions (Track 03):
+// Memory-Saving Loop Fusions (Track 03):
 //   1. `for (const/let [k, v] of Object.entries(o))` -> zero-tuple `for..in` + `hasOwnProperty`
 //   2. `new Map(xs.map(x => [k, v]))` / `Object.fromEntries(xs.map(x => [k, v]))`
 //   3. `s.split(sep).filter(...).map(...).reduce/forEach/some/every/length` streaming cursor

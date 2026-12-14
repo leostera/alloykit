@@ -1,4 +1,4 @@
-// Dual-semantics soundness of Wave 3 static `switch (K)` collapse in @alloykit/ts.
+// Dual-semantics soundness of static `switch (K)` collapse in @alloykit/ts.
 //
 // Models 4 concrete `switch (1)` programs:
 //   1. `CleanMatchBreak`:    `case 1: out = 10; break; case 2: out = 20; break;` -> out=10 (collapsed!)

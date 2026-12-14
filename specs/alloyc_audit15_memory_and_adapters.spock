@@ -1,5 +1,5 @@
 // Dual-semantics operational Spock model for Formal Audit #15:
-// Wave 4a/4b Memory-Reduction Passes, Interprocedural TypeFact/PlainObj Demotion,
+// Memory-Reduction Passes, Interprocedural TypeFact/PlainObj Demotion,
 // O(log N) TDZ ScopeCallIndex Prefix-Max, React 19 forwardRef/Spread Ordering,
 // and Hono Sub-App Aliasing Escape Soundness.
 //

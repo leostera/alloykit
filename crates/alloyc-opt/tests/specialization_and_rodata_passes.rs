@@ -221,7 +221,7 @@ export function compute(raw, x) {
 }
 
 #[test]
-fn end_to_end_pipeline_runs_wave2a_cleanly() {
+fn end_to_end_pipeline_runs_specialization_and_rodata_cleanly() {
     let src = r#"
 export function handler(s, flag, k) {
   const obj = { a: 1, ...(flag ? { b: 2 } : {}) };
@@ -235,7 +235,7 @@ export function handler(s, flag, k) {
         src,
         &[],
         &CompileOptions {
-            file_path: "wave2a.mjs",
+            file_path: "specialization_and_rodata.mjs",
             source_map_json: None,
             minify: true,
             target: CLOUDFLARE_WORKERD_V8,
