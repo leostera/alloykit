@@ -6823,4 +6823,137 @@ export function runQjs(v) { return safeParse(QjsInf, v); }
         assert_eq!(v["qNegInf"], false);
         assert_eq!(v["qNull"], false);
     }
+
+    #[test]
+    fn zod_v4_direct_factory_coerced_helpers_preserve_coerce_and_reject_unknown_keys() {
+        // Tree-shaken Vite/Rollup/Rolldown/Bun Zod v4 bundle shape:
+        // direct factories delegating to `_coercedNumber`, `_coercedString`, `_coercedBoolean`,
+        // `_coercedDate` (including minified `coerce:!0`), inline `{ coerce: true, ...p }`
+        // delegation, and direct `new ZodBoolean({ type: "boolean", coerce: !0 })`.
+        let src = r#"
+function $constructor(name, init) { return function(def) { this._zod = { def }; }; }
+function normalizeParams(p) { return p || {}; }
+function snapshotChecks(d) { return d; }
+const ZodNumber = /* @__PURE__ */ $constructor("ZodNumber", () => {});
+const ZodString = /* @__PURE__ */ $constructor("ZodString", () => {});
+const ZodBoolean = /* @__PURE__ */ $constructor("ZodBoolean", () => {});
+const ZodDate = /* @__PURE__ */ $constructor("ZodDate", () => {});
+const ZodObject = /* @__PURE__ */ $constructor("ZodObject", () => {});
+function _number(Cls, p) { return new Cls(snapshotChecks({ type: "number", checks: [], ...normalizeParams(p) })); }
+function _coercedNumber(Cls, p) { return new Cls(snapshotChecks({ type: "number", coerce: !0, checks: [], ...normalizeParams(p) })); }
+function _coercedString(Cls, p) { return new Cls(snapshotChecks({ type: "string", coerce: true, ...normalizeParams(p) })); }
+function _coercedBoolean(Cls, p) { return new Cls({ type: "boolean", coerce: !0, ...normalizeParams(p) }); }
+function _coercedDate(Cls, p) { return new Cls({ type: "date", coerce: true, ...normalizeParams(p) }); }
+function _mysteryString(Cls, p) { return new Cls({ type: "string", customFormat: "secret", ...normalizeParams(p) }); }
+function _dynCoerceNumber(Cls, p, flag) { return new Cls({ type: "number", coerce: flag, ...normalizeParams(p) }); }
+function coercedNumber(p) { return _coercedNumber(ZodNumber, p); }
+function inlineCoercedNumber(p) { return _number(ZodNumber, { coerce: true, ...p }); }
+function coercedString(p) { return _coercedString(ZodString, p); }
+function coercedBoolean(p) { return _coercedBoolean(ZodBoolean, p); }
+function directCoercedBoolean(p) { return new ZodBoolean({ type: "boolean", coerce: !0, ...p }); }
+function coercedDate(p) { return _coercedDate(ZodDate, p); }
+function mysteryString(p) { return _mysteryString(ZodString, p); }
+function dynCoerceNumber(p) { return _dynCoerceNumber(ZodNumber, p, globalThis.__f); }
+function object(shape) { return new ZodObject({ type: "object", shape }); }
+
+const QuerySchema = object({
+  limit: coercedNumber().int().positive().max(200).default(50),
+  page: inlineCoercedNumber().int().min(1).default(1),
+  tag: coercedString(),
+  flag: coercedBoolean(),
+  flag2: directCoercedBoolean(),
+  since: coercedDate(),
+});
+const MysterySchema = mysteryString();
+const DynCoerceSchema = dynCoerceNumber();
+
+export function runQuery(x) { return QuerySchema.safeParse(x); }
+export function runMystery(x) { return MysterySchema.safeParse(x); }
+export function runDyn(x) { return DynCoerceSchema.safeParse(x); }
+"#;
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, src, SourceType::mjs()).parse();
+        assert!(parsed.diagnostics.is_empty());
+        let empty_ns = FxHashSet::default();
+        let env = crate::static_zod::StaticZodEnv::detect(&parsed.program, src, &empty_ns, None);
+        assert_eq!(
+            env.direct_factories.get("coercedNumber").copied(),
+            Some("coerced_number")
+        );
+        assert_eq!(
+            env.direct_factories.get("inlineCoercedNumber").copied(),
+            Some("coerced_number")
+        );
+        assert_eq!(
+            env.direct_factories.get("coercedString").copied(),
+            Some("coerced_string")
+        );
+        assert_eq!(
+            env.direct_factories.get("coercedBoolean").copied(),
+            Some("coerced_boolean")
+        );
+        assert_eq!(
+            env.direct_factories.get("directCoercedBoolean").copied(),
+            Some("coerced_boolean")
+        );
+        assert_eq!(
+            env.direct_factories.get("coercedDate").copied(),
+            Some("coerced_date")
+        );
+        // Unknown core helper keys & non-static `coerce` MUST bail out (never alias to plain factories!).
+        assert!(!env.direct_factories.contains_key("mysteryString"));
+        assert!(!env.direct_factories.contains_key("dynCoerceNumber"));
+
+        let res = run_adapter(src);
+        assert!(res.compiled_sites >= 1, "QuerySchema must compile");
+        let transformed = alloyc_mir::apply_text_edits(src, &res.edits);
+        assert!(transformed.contains("MysterySchema.safeParse(x)"));
+        assert!(transformed.contains("DynCoerceSchema.safeParse(x)"));
+
+        let rt = rquickjs::Runtime::new().unwrap();
+        let qctx = rquickjs::Context::full(&rt).unwrap();
+        let out_json: String = qctx.with(|ctx| {
+            let runnable = transformed
+                .replace("export function runQuery", "function runQuery")
+                .replace("export function runMystery", "function runMystery")
+                .replace("export function runDyn", "function runDyn");
+            ctx.eval::<String, _>(format!(
+                r#"(() => {{
+                    {runnable}
+                    const ok = runQuery({{ limit: "20", page: "3", tag: 123, flag: 1, flag2: 0, since: "2026-01-02T00:00:00.000Z" }});
+                    const def = runQuery({{ tag: "hi", flag: "", flag2: "x", since: 0 }});
+                    const bad = runQuery({{ limit: "201", tag: "hi", flag: true, flag2: false, since: 0 }});
+                    const badNan = runQuery({{ limit: "abc", tag: "hi", flag: true, flag2: false, since: 0 }});
+                    return JSON.stringify({{
+                      okSuccess: ok.success,
+                      okLimit: ok.data && ok.data.limit,
+                      okPage: ok.data && ok.data.page,
+                      okTag: ok.data && ok.data.tag,
+                      okFlag: ok.data && ok.data.flag,
+                      okFlag2: ok.data && ok.data.flag2,
+                      okSinceMs: ok.data && ok.data.since instanceof Date ? ok.data.since.getTime() : -1,
+                      defSuccess: def.success,
+                      defLimit: def.data && def.data.limit,
+                      defPage: def.data && def.data.page,
+                      badSuccess: bad.success,
+                      badNanSuccess: badNan.success,
+                    }});
+                }})()"#
+            ))
+            .expect("compiled coerced QuerySchema should evaluate cleanly")
+        });
+        let v: serde_json::Value = serde_json::from_str(&out_json).unwrap();
+        assert_eq!(v["okSuccess"], true);
+        assert_eq!(v["okLimit"], 20);
+        assert_eq!(v["okPage"], 3);
+        assert_eq!(v["okTag"], "123");
+        assert_eq!(v["okFlag"], true);
+        assert_eq!(v["okFlag2"], false);
+        assert_eq!(v["okSinceMs"], 1767312000000_i64);
+        assert_eq!(v["defSuccess"], true);
+        assert_eq!(v["defLimit"], 50);
+        assert_eq!(v["defPage"], 1);
+        assert_eq!(v["badSuccess"], false);
+        assert_eq!(v["badNanSuccess"], false);
+    }
 }

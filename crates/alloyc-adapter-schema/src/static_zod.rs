@@ -1023,6 +1023,13 @@ fn extract_zod_ctor(
     };
     match ctor {
         "string" if call.arguments.len() <= 1 && opt_msg_ok(0) => Some(SchemaIr::plain_string()),
+        "coerced_string" if call.arguments.len() <= 1 && opt_msg_ok(0) => {
+            let mut s = SchemaIr::plain_string();
+            if let SchemaIr::String { ref mut coerce, .. } = s {
+                *coerce = true;
+            }
+            Some(s)
+        }
         "email" if call.arguments.len() <= 1 && opt_msg_ok(0) => {
             let mut s = SchemaIr::plain_string();
             if let SchemaIr::String { ref mut steps, .. } = s {
@@ -1045,6 +1052,13 @@ fn extract_zod_ctor(
             Some(s)
         }
         "number" if call.arguments.len() <= 1 && opt_msg_ok(0) => Some(SchemaIr::plain_number()),
+        "coerced_number" if call.arguments.len() <= 1 && opt_msg_ok(0) => {
+            let mut n = SchemaIr::plain_number();
+            if let SchemaIr::Number { ref mut coerce, .. } = n {
+                *coerce = true;
+            }
+            Some(n)
+        }
         "int" if call.arguments.len() <= 1 && opt_msg_ok(0) => Some(SchemaIr::Number {
             coerce: false,
             int: true,
@@ -1084,8 +1098,16 @@ fn extract_zod_ctor(
         "boolean" if call.arguments.len() <= 1 && opt_msg_ok(0) => {
             Some(SchemaIr::Boolean { coerce: false, msg: None })
         }
+        "coerced_boolean" if call.arguments.len() <= 1 && opt_msg_ok(0) => {
+            Some(SchemaIr::Boolean { coerce: true, msg: None })
+        }
         "date" if call.arguments.len() <= 1 && opt_msg_ok(0) => Some(SchemaIr::Date {
             coerce: false,
+            min_ms: None,
+            max_ms: None,
+        }),
+        "coerced_date" if call.arguments.len() <= 1 && opt_msg_ok(0) => Some(SchemaIr::Date {
+            coerce: true,
             min_ms: None,
             max_ms: None,
         }),
@@ -2255,8 +2277,110 @@ fn extract_zod_class_ctor_name(init: &Expression<'_>) -> Option<&'static str> {
     }
 }
 
+/// Classify a Zod v4 constructor descriptor object literal (from `new Class({ ... })` or
+/// `new Class(_params({ ... }))`). Uses a strict key allowlist so specialized/future core
+/// helpers (e.g. `{ coerce: true }`, `{ version: "v4" }`, `{ pattern: ... }`) can NEVER
+/// alias to plain non-coerced factories.
+fn classify_zod_core_def_obj(obj: &oxc_ast::ast::ObjectExpression<'_>) -> Option<&'static str> {
+    let mut def_type: Option<String> = None;
+    let mut format_str: Option<String> = None;
+    let mut has_check = false;
+    let mut has_coerce = false;
+    let mut has_element = false;
+
+    for prop in &obj.properties {
+        match prop {
+            ObjectPropertyKind::SpreadProperty(_) => continue,
+            ObjectPropertyKind::MethodProperty(_) => return None,
+            ObjectPropertyKind::ObjectProperty(op) => {
+                let k = prop_key_name(&op.key)?;
+                match k.as_str() {
+                    "type" => def_type = Some(eval_str(&op.value)?),
+                    "format" => format_str = Some(eval_str(&op.value)?),
+                    "check" => has_check = true,
+                    "coerce" => has_coerce = eval_bool(&op.value)?,
+                    "checks" => {
+                        let Expression::ArrayExpression(arr) = unwrap_parens(&op.value) else {
+                            return None;
+                        };
+                        if !arr.elements.is_empty() {
+                            return None;
+                        }
+                    }
+                    "abort" => {
+                        if eval_bool(&op.value) != Some(false) {
+                            return None;
+                        }
+                    }
+                    "element" => has_element = true,
+                    // Bail on any unknown key so specialized core helpers cannot alias.
+                    _ => return None,
+                }
+            }
+        }
+    }
+
+    match (def_type.as_deref()?, has_coerce) {
+        ("string", false) if !has_check && format_str.is_none() && !has_element => Some("string"),
+        ("string", true) if !has_check && format_str.is_none() && !has_element => {
+            Some("coerced_string")
+        }
+        ("string", false) if format_str.as_deref() == Some("email") && !has_element => {
+            Some("email")
+        }
+        ("string", false) if format_str.as_deref() == Some("url") && !has_element => Some("url"),
+        ("string", false) if format_str.as_deref() == Some("uuid") && !has_element => Some("uuid"),
+        ("date", false) if !has_check && format_str.is_none() && !has_element => Some("date"),
+        ("date", true) if !has_check && format_str.is_none() && !has_element => {
+            Some("coerced_date")
+        }
+        ("number", false) if !has_check && format_str.is_none() && !has_element => Some("number"),
+        ("number", true) if !has_check && format_str.is_none() && !has_element => {
+            Some("coerced_number")
+        }
+        ("number", false) if format_str.as_deref() == Some("safeint") && !has_element => {
+            Some("int")
+        }
+        ("number", false) if format_str.as_deref() == Some("int32") && !has_element => {
+            Some("int32")
+        }
+        ("number", false) if format_str.as_deref() == Some("uint32") && !has_element => {
+            Some("uint32")
+        }
+        ("boolean", false) if !has_check && format_str.is_none() && !has_element => Some("boolean"),
+        ("boolean", true) if !has_check && format_str.is_none() && !has_element => {
+            Some("coerced_boolean")
+        }
+        ("null", false) if !has_check && format_str.is_none() && !has_element => Some("null"),
+        ("array", false) if !has_check && format_str.is_none() => Some("array"),
+        _ => None,
+    }
+}
+
+fn extract_new_def_obj<'a>(
+    ne: &'a oxc_ast::ast::NewExpression<'a>,
+) -> Option<&'a oxc_ast::ast::ObjectExpression<'a>> {
+    if ne.arguments.len() != 1 {
+        return None;
+    }
+    let arg0 = unwrap_parens(ne.arguments[0].as_expression()?);
+    match arg0 {
+        Expression::ObjectExpression(o) => Some(o),
+        Expression::CallExpression(c) if c.arguments.len() == 1 => {
+            if let Expression::ObjectExpression(o) = unwrap_parens(c.arguments[0].as_expression()?)
+            {
+                Some(o)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Match Zod v4 internal core helper functions:
 /// `function _string(Class, params) { return new Class(_params({ type: "string", ... })); }`
+/// `function _coercedNumber(Class, params) { return new Class(_params({ type: "number", coerce: true, ... })); }`
 fn detect_zod_core_helper(
     func: &oxc_ast::ast::Function<'_>,
     body: &oxc_ast::ast::FunctionBody<'_>,
@@ -2276,58 +2400,16 @@ fn detect_zod_core_helper(
     let Expression::Identifier(callee) = unwrap_parens(&ne.callee) else {
         return None;
     };
-    if callee.name.as_str() != cls_param.name.as_str() || ne.arguments.len() != 1 {
+    if callee.name.as_str() != cls_param.name.as_str() {
         return None;
     }
-    let arg0 = unwrap_parens(ne.arguments[0].as_expression()?);
-    let obj = match arg0 {
-        Expression::ObjectExpression(o) => o,
-        Expression::CallExpression(c) if c.arguments.len() == 1 => {
-            if let Expression::ObjectExpression(o) = unwrap_parens(c.arguments[0].as_expression()?)
-            {
-                o
-            } else {
-                return None;
-            }
-        }
-        _ => return None,
-    };
-
-    let mut def_type: Option<String> = None;
-    let mut format_str: Option<String> = None;
-    let mut has_check = false;
-    for prop in &obj.properties {
-        let ObjectPropertyKind::ObjectProperty(op) = prop else {
-            continue;
-        };
-        let Some(k) = prop_key_name(&op.key) else {
-            continue;
-        };
-        match k.as_str() {
-            "type" => def_type = eval_str(&op.value),
-            "format" => format_str = eval_str(&op.value),
-            "check" => has_check = true,
-            _ => {}
-        }
-    }
-
-    match def_type.as_deref()? {
-        "string" if !has_check && format_str.is_none() => Some("string"),
-        "string" if format_str.as_deref() == Some("email") => Some("email"),
-        "string" if format_str.as_deref() == Some("url") => Some("url"),
-        "string" if format_str.as_deref() == Some("uuid") => Some("uuid"),
-        "date" if !has_check => Some("date"),
-        "number" if !has_check && format_str.is_none() => Some("number"),
-        "number" if format_str.as_deref() == Some("safeint") => Some("int"),
-        "boolean" if !has_check => Some("boolean"),
-        "null" if !has_check => Some("null"),
-        "array" if !has_check => Some("array"),
-        _ => None,
-    }
+    let obj = extract_new_def_obj(ne)?;
+    classify_zod_core_def_obj(obj)
 }
 
 /// Match tree-shaken direct Zod v4 factory functions emitted by Rolldown, Bun, and Vite:
 ///   - `function ms(e) { return ia(ps, e); }` -> `"string"`
+///   - `function coercedNumber(e) { return _coercedNumber(ZodNumber, e); }` -> `"coerced_number"`
 ///   - `function Ys(e, t) { let n = { type: "object", shape: e ?? {}, ... }; return new Js(n); }` -> `"object"`
 fn detect_direct_zod_factory(
     func: &oxc_ast::ast::Function<'_>,
@@ -2343,78 +2425,127 @@ fn detect_direct_zod_factory(
     let ret_expr = unwrap_parens(ret.argument.as_ref()?);
 
     // Case A: Single-statement delegation `return _string(ZodString, params);`
+    // or `return _number(ZodNumber, { coerce: true, ...params });`
     if body.statements.len() == 1
         && let Expression::CallExpression(call) = ret_expr
-            && let Expression::Identifier(helper_id) = unwrap_parens(&call.callee)
-                && let Some(&canon) = zod_core_helpers.get(helper_id.name.as_str())
-                    && let Some(Expression::Identifier(cls_id)) =
-                        call.arguments.first().and_then(|a| a.as_expression()).map(unwrap_parens)
-                        && let Some(&cls_name) = zod_classes.get(cls_id.name.as_str()) {
-                            let valid = matches!(
-                                (canon, cls_name),
-                                ("string", "ZodString")
-                                    | ("email", "ZodEmail")
-                                    | ("url", "ZodURL")
-                                    | ("uuid", "ZodUUID")
-                                    | ("date", "ZodDate")
-                                    | ("number", "ZodNumber")
-                                    | ("int", "ZodNumberFormat")
-                                    | ("boolean", "ZodBoolean")
-                                    | ("null", "ZodNull")
-                                    | ("array", "ZodArray")
-                            );
-                            if valid {
-                                return Some(canon);
-                            }
+        && let Expression::Identifier(helper_id) = unwrap_parens(&call.callee)
+        && let Some(&base_canon) = zod_core_helpers.get(helper_id.name.as_str())
+        && let Some(Expression::Identifier(cls_id)) =
+            call.arguments.first().and_then(|a| a.as_expression()).map(unwrap_parens)
+        && let Some(&cls_name) = zod_classes.get(cls_id.name.as_str())
+    {
+        let mut canon = base_canon;
+        if let Some(arg1) = call.arguments.get(1).and_then(|a| a.as_expression())
+            && let Expression::ObjectExpression(opt_obj) = unwrap_parens(arg1)
+        {
+            let mut inline_coerce: Option<bool> = None;
+            for prop in &opt_obj.properties {
+                match prop {
+                    ObjectPropertyKind::SpreadProperty(_) => continue,
+                    ObjectPropertyKind::MethodProperty(_) => return None,
+                    ObjectPropertyKind::ObjectProperty(op) => {
+                        let k = prop_key_name(&op.key)?;
+                        if k == "coerce" {
+                            inline_coerce = Some(eval_bool(&op.value)?);
+                        } else {
+                            // Unknown inline override (e.g. `format`, `checks`, `pattern`) -> bail.
+                            return None;
                         }
+                    }
+                }
+            }
+            if let Some(c) = inline_coerce {
+                canon = match (canon, c) {
+                    ("string", true) | ("coerced_string", true) => "coerced_string",
+                    ("number", true) | ("coerced_number", true) => "coerced_number",
+                    ("boolean", true) | ("coerced_boolean", true) => "coerced_boolean",
+                    ("date", true) | ("coerced_date", true) => "coerced_date",
+                    ("string" | "number" | "boolean" | "date", false) => canon,
+                    _ => return None,
+                };
+            }
+        }
+        let valid = matches!(
+            (canon, cls_name),
+            ("string" | "coerced_string", "ZodString")
+                | ("email", "ZodEmail")
+                | ("url", "ZodURL")
+                | ("uuid", "ZodUUID")
+                | ("date" | "coerced_date", "ZodDate")
+                | ("number" | "coerced_number", "ZodNumber")
+                | ("int" | "int32" | "uint32", "ZodNumberFormat")
+                | ("boolean" | "coerced_boolean", "ZodBoolean")
+                | ("null", "ZodNull")
+                | ("array", "ZodArray")
+        );
+        if valid {
+            return Some(canon);
+        }
+    }
 
     // Case B: Direct `return new <ZodClass>(...)` constructor
     if let Expression::NewExpression(ne) = ret_expr
         && let Expression::Identifier(cls_id) = unwrap_parens(&ne.callee)
-            && let Some(&cls_name) = zod_classes.get(cls_id.name.as_str()) {
-                let sp = func.span();
-                let fn_text = &source[sp.start as usize..sp.end as usize];
-                return match cls_name {
-                    "ZodObject" => {
-                        if !fn_text.contains("catchall") {
-                            Some("object")
-                        } else if fn_text.contains("never") {
-                            Some("strictObject")
-                        } else if fn_text.contains("unknown") {
-                            Some("looseObject")
-                        } else {
-                            None
-                        }
-                    }
-                    "ZodEnum" if fn_text.contains("entries") => Some("enum"),
-                    "ZodUnion"
-                        if fn_text.contains("options") && !fn_text.contains("discriminator") =>
-                    {
-                        Some("union")
-                    }
-                    "ZodDiscriminatedUnion" if fn_text.contains("discriminator") => {
-                        Some("discriminatedUnion")
-                    }
-                    "ZodIntersection" if fn_text.contains("left") && fn_text.contains("right") => {
-                        Some("intersection")
-                    }
-                    "ZodLiteral" if fn_text.contains("literal") => Some("literal"),
-                    "ZodOptional" if fn_text.contains("innerType") => Some("optional"),
-                    "ZodExactOptional" if fn_text.contains("innerType") => Some("exactOptional"),
-                    "ZodNullable" if fn_text.contains("innerType") => Some("nullable"),
-                    "ZodTuple" if fn_text.contains("items") => Some("tuple"),
-                    "ZodRecord" if fn_text.contains("valueType") => Some("record"),
-                    "ZodLazy" if fn_text.contains("getter") => Some("lazy"),
-                    "ZodBoolean" if fn_text.contains("boolean") => Some("boolean"),
-                    "ZodNull" if fn_text.contains("null") => Some("null"),
-                    "ZodUndefined" if fn_text.contains("undefined") => Some("undefined"),
-                    "ZodAny" if fn_text.contains("any") => Some("any"),
-                    "ZodUnknown" if fn_text.contains("unknown") => Some("unknown"),
-                    "ZodNever" if fn_text.contains("never") => Some("never"),
-                    "ZodArray" if fn_text.contains("element") => Some("array"),
-                    _ => None,
-                };
+        && let Some(&cls_name) = zod_classes.get(cls_id.name.as_str())
+    {
+        if matches!(cls_name, "ZodString" | "ZodNumber" | "ZodBoolean" | "ZodDate")
+            && let Some(obj) = extract_new_def_obj(ne)
+            && let Some(canon) = classify_zod_core_def_obj(obj)
+        {
+            let valid = matches!(
+                (canon, cls_name),
+                ("string" | "coerced_string", "ZodString")
+                    | ("number" | "coerced_number", "ZodNumber")
+                    | ("boolean" | "coerced_boolean", "ZodBoolean")
+                    | ("date" | "coerced_date", "ZodDate")
+            );
+            if valid {
+                return Some(canon);
             }
+        }
+        let sp = func.span();
+        let fn_text = &source[sp.start as usize..sp.end as usize];
+        return match cls_name {
+            "ZodObject" => {
+                if !fn_text.contains("catchall") {
+                    Some("object")
+                } else if fn_text.contains("never") {
+                    Some("strictObject")
+                } else if fn_text.contains("unknown") {
+                    Some("looseObject")
+                } else {
+                    None
+                }
+            }
+            "ZodEnum" if fn_text.contains("entries") => Some("enum"),
+            "ZodUnion" if fn_text.contains("options") && !fn_text.contains("discriminator") => {
+                Some("union")
+            }
+            "ZodDiscriminatedUnion" if fn_text.contains("discriminator") => {
+                Some("discriminatedUnion")
+            }
+            "ZodIntersection" if fn_text.contains("left") && fn_text.contains("right") => {
+                Some("intersection")
+            }
+            "ZodLiteral" if fn_text.contains("literal") => Some("literal"),
+            "ZodOptional" if fn_text.contains("innerType") => Some("optional"),
+            "ZodExactOptional" if fn_text.contains("innerType") => Some("exactOptional"),
+            "ZodNullable" if fn_text.contains("innerType") => Some("nullable"),
+            "ZodTuple" if fn_text.contains("items") => Some("tuple"),
+            "ZodRecord" if fn_text.contains("valueType") => Some("record"),
+            "ZodLazy" if fn_text.contains("getter") => Some("lazy"),
+            "ZodBoolean" if fn_text.contains("boolean") && !fn_text.contains("coerce") => {
+                Some("boolean")
+            }
+            "ZodNull" if fn_text.contains("null") => Some("null"),
+            "ZodUndefined" if fn_text.contains("undefined") => Some("undefined"),
+            "ZodAny" if fn_text.contains("any") => Some("any"),
+            "ZodUnknown" if fn_text.contains("unknown") => Some("unknown"),
+            "ZodNever" if fn_text.contains("never") => Some("never"),
+            "ZodArray" if fn_text.contains("element") => Some("array"),
+            _ => None,
+        };
+    }
 
     None
 }

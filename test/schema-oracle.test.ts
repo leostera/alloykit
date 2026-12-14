@@ -1710,4 +1710,42 @@ describe("@alloykit/schema differential oracle", () => {
       await pair.cleanup();
     }
   });
+
+  test("Zod v4 tree-shaken z.coerce.{number,string,boolean,date} direct factories preserve coercion parity", async () => {
+    const pair = await buildPair(`
+      import { z } from "zod";
+      const QuerySchema = z.object({
+        limit: z.coerce.number().int().positive().max(200).default(50),
+        tag: z.coerce.string(),
+        flag: z.coerce.boolean(),
+        since: z.coerce.date(),
+      });
+      export function parseQuery(x: unknown) {
+        const r = QuerySchema.safeParse(x);
+        if (!r.success) return { success: false };
+        return {
+          success: true,
+          limit: r.data.limit,
+          tag: r.data.tag,
+          flag: r.data.flag,
+          sinceMs: r.data.since.getTime(),
+        };
+      }
+    `);
+    try {
+      for (const inp of [
+        { limit: "20", tag: 42, flag: 1, since: "2026-01-02T00:00:00.000Z" },
+        { tag: "a", flag: "", since: 0 },
+        { limit: "200", tag: true, flag: 0, since: 1700000000000 },
+        { limit: "0", tag: "a", flag: true, since: 0 },
+        { limit: "201", tag: "a", flag: true, since: 0 },
+        { limit: "12.5", tag: "a", flag: true, since: 0 },
+        { limit: "abc", tag: "a", flag: true, since: 0 },
+      ]) {
+        expect(pair.compiledMod.parseQuery!(inp)).toEqual(pair.nativeMod.parseQuery!(inp));
+      }
+    } finally {
+      await pair.cleanup();
+    }
+  });
 });
