@@ -166,10 +166,25 @@ impl<'a> LambdaLiftVisitor<'a, '_> {
 }
 
 impl<'a> Visit<'a> for LambdaLiftVisitor<'a, '_> {
+    fn visit_class(&mut self, c: &oxc_ast::ast::Class<'a>) {
+        // Named ClassExpression (`const Box = class _Box { ... }`) and any nested class bind
+        // their inner identifier ONLY inside the class body — never at module top-level!
+        let mark = self.local_scope.mark();
+        if (self.fn_depth > 0 || c.is_expression())
+            && let Some(id) = &c.id
+        {
+            self.local_scope.push(id.name.as_str());
+        }
+        walk::walk_class(self, c);
+        self.local_scope.pop_to(mark);
+    }
+
     fn visit_function(&mut self, f: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
         let is_nested = self.fn_depth > 0;
         let mark = self.local_scope.mark();
-        if is_nested && let Some(id) = &f.id {
+        // Named FunctionExpression (`const fn = function _fn() { ... }`) binds `_fn` ONLY inside
+        // its own body, never at module top-level!
+        if (is_nested || f.is_expression()) && let Some(id) = &f.id {
             self.local_scope.push(id.name.as_str());
         }
         // Parameters and body decls of ANY function (even depth 0) ARE local to that function,
@@ -206,22 +221,34 @@ impl<'a> Visit<'a> for LambdaLiftVisitor<'a, '_> {
         self.local_scope.pop_to(mark);
     }
 
+    fn visit_static_block(&mut self, sb: &oxc_ast::ast::StaticBlock<'a>) {
+        let mark = self.local_scope.mark();
+        push_stmt_decl_names(&sb.body, &mut self.local_scope);
+        walk::walk_static_block(self, sb);
+        self.local_scope.pop_to(mark);
+    }
+
     fn visit_block_statement(&mut self, b: &oxc_ast::ast::BlockStatement<'a>) {
-        if self.fn_depth > 0 {
-            let mark = self.local_scope.mark();
-            push_stmt_decl_names(&b.body, &mut self.local_scope);
-            walk::walk_block_statement(self, b);
-            self.local_scope.pop_to(mark);
-        } else {
-            walk::walk_block_statement(self, b);
+        // Even top-level blocks (`{ const x = 1; ... }`) introduce block-scoped bindings that
+        // do NOT exist at module top-level!
+        let mark = self.local_scope.mark();
+        push_stmt_decl_names(&b.body, &mut self.local_scope);
+        walk::walk_block_statement(self, b);
+        self.local_scope.pop_to(mark);
+    }
+
+    fn visit_switch_statement(&mut self, s: &oxc_ast::ast::SwitchStatement<'a>) {
+        let mark = self.local_scope.mark();
+        for case in &s.cases {
+            push_stmt_decl_names(&case.consequent, &mut self.local_scope);
         }
+        walk::walk_switch_statement(self, s);
+        self.local_scope.pop_to(mark);
     }
 
     fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
         let mark = self.local_scope.mark();
-        if self.fn_depth > 0
-            && let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &stmt.init
-        {
+        if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
             for d in &vd.declarations {
                 push_binding_names(&d.id, &mut self.local_scope);
             }
@@ -234,9 +261,7 @@ impl<'a> Visit<'a> for LambdaLiftVisitor<'a, '_> {
 
     fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
         let mark = self.local_scope.mark();
-        if self.fn_depth > 0
-            && let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left
-        {
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
             for d in &vd.declarations {
                 push_binding_names(&d.id, &mut self.local_scope);
             }
@@ -249,9 +274,7 @@ impl<'a> Visit<'a> for LambdaLiftVisitor<'a, '_> {
 
     fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
         let mark = self.local_scope.mark();
-        if self.fn_depth > 0
-            && let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left
-        {
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
             for d in &vd.declarations {
                 push_binding_names(&d.id, &mut self.local_scope);
             }
@@ -270,9 +293,7 @@ impl<'a> Visit<'a> for LambdaLiftVisitor<'a, '_> {
 
     fn visit_catch_clause(&mut self, c: &oxc_ast::ast::CatchClause<'a>) {
         let mark = self.local_scope.mark();
-        if self.fn_depth > 0
-            && let Some(p) = &c.param
-        {
+        if let Some(p) = &c.param {
             push_binding_names(&p.pattern, &mut self.local_scope);
         }
         walk::walk_catch_clause(self, c);

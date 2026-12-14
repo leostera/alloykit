@@ -188,3 +188,108 @@ export class Box {
         assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "PRIVATE_HOIST_OK");
     }
 }
+
+#[test]
+fn lambda_lift_and_context_split_never_hoist_named_class_or_fn_expr_ids() {
+    // Bug 1 P0 repro: named class expression (`class _Box`) and named function expression
+    // (`function _fn`) inner bindings are lexically scoped ONLY inside their own body.
+    let code = r#"
+export const Box = class _Box {
+  filter(items) {
+    return items.filter((x) => x instanceof _Box);
+  }
+  makeSplit(bigPayload) {
+    const tag = bigPayload.length;
+    const keepBig = () => bigPayload.slice(0, 1);
+    const check = (x) => x instanceof _Box && tag > 0;
+    return [check, keepBig];
+  }
+};
+export const fn = function _fn(items) {
+  return items.map((x) => _fn.tag + x);
+};
+fn.tag = "v:";
+"#;
+    for minify in [false, true] {
+        let out = compile_bundle(code, &[], &opts(minify)).expect("compile_bundle must succeed");
+        let check = std::process::Command::new("node")
+            .arg("--input-type=module")
+            .arg("-e")
+            .arg(format!(
+                "{}\nconst b = new Box();\nconst filtered = b.filter([b, {{}}]);\nif (filtered.length !== 1 || filtered[0] !== b) throw new Error('filter failed');\nconst [chk] = b.makeSplit('hello');\nif (chk(b) !== true || chk({{}}) !== false) throw new Error('split failed');\nconst mapped = fn(['a', 'b']);\nif (mapped.join(',') !== 'v:a,v:b') throw new Error('fn failed: ' + mapped.join(','));\nconsole.log('NAMED_EXPR_OK');\n",
+                out.code.replace("export const ", "const ")
+            ))
+            .output()
+            .expect("node must run");
+        assert!(
+            check.status.success(),
+            "V8/Node failed on named class/fn expr (minify={minify}):\nstdout: {}\nstderr: {}\ncode:\n{}",
+            String::from_utf8_lossy(&check.stdout),
+            String::from_utf8_lossy(&check.stderr),
+            out.code
+        );
+        assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "NAMED_EXPR_OK");
+    }
+}
+
+#[test]
+fn capture_project_never_snapshots_escaping_mutable_objects() {
+    // Bug 2 P0 repro: `ref` and `counter` escape via `return { ref, counter, read, count }`
+    // (as well as array return, alias, external call, and sibling-closure mutation).
+    let code = r#"
+export function makeHolder(initial) {
+  const ref = { current: initial };
+  const counter = { value: 0 };
+  const read = () => ref.current;
+  const count = () => counter.value;
+  return { ref, counter, read, count };
+}
+export function makeArrayEscape(initial) {
+  const box = { v: initial };
+  const get = () => box.v;
+  return [box, get];
+}
+export function makeAliasEscape(initial, register) {
+  const box = { v: initial };
+  register(box);
+  return () => box.v;
+}
+export function makeGetterRead() {
+  let n = 0;
+  const obj = { get current() { return ++n; } };
+  const read = () => obj.current;
+  return { read, bump: () => { n += 10; } };
+}
+export function makeDestructMutate(initial) {
+  const box = { v: initial };
+  const read = () => box.v;
+  const update = (next) => { ([box.v] = [next]); };
+  return { read, update };
+}
+"#;
+    for minify in [false, true] {
+        let out = compile_bundle(code, &[], &opts(minify)).expect("compile_bundle must succeed");
+        assert!(
+            !out.code.contains("__ak_cp"),
+            "capture_project must NEVER snapshot escaping mutable objects (minify={minify}):\n{}",
+            out.code
+        );
+        let check = std::process::Command::new("node")
+            .arg("--input-type=module")
+            .arg("-e")
+            .arg(format!(
+                "{}\nconst h = makeHolder('old');\nh.ref.current = 'new';\nh.counter.value += 1;\nif (h.read() !== 'new' || h.count() !== 1) throw new Error('holder stale: ' + h.read() + ',' + h.count());\nconst [b, get] = makeArrayEscape('a');\nb.v = 'b';\nif (get() !== 'b') throw new Error('arr stale: ' + get());\nlet ext;\nconst g2 = makeAliasEscape(1, (o) => {{ ext = o; }});\next.v = 99;\nif (g2() !== 99) throw new Error('alias stale: ' + g2());\nconst g3 = makeGetterRead();\ng3.bump();\nif (g3.read() !== 11 || g3.read() !== 12) throw new Error('getter stale');\nconst d = makeDestructMutate(1);\nd.update(42);\nif (d.read() !== 42) throw new Error('destruct stale: ' + d.read());\nconsole.log('ESCAPE_CP_OK');\n",
+                out.code.replace("export function ", "function ")
+            ))
+            .output()
+            .expect("node must run");
+        assert!(
+            check.status.success(),
+            "V8/Node failed on escaping capture_project (minify={minify}):\nstdout: {}\nstderr: {}\ncode:\n{}",
+            String::from_utf8_lossy(&check.stdout),
+            String::from_utf8_lossy(&check.stderr),
+            out.code
+        );
+        assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "ESCAPE_CP_OK");
+    }
+}

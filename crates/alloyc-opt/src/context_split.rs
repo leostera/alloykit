@@ -44,6 +44,7 @@ pub fn run_context_split_pass(program: &Program<'_>, source: &str) -> ContextSpl
         claimed: Vec::new(),
         split_closures: 0,
         fn_depth: 0,
+        non_module_locals: ScopeStack::new(),
     };
     visitor.visit_program(program);
 
@@ -65,16 +66,19 @@ pub fn run_context_split_pass(program: &Program<'_>, source: &str) -> ContextSpl
     }
 }
 
-struct ContextSplitVisitor<'a> {
-    source: &'a str,
+struct ContextSplitVisitor<'a, 's> {
+    source: &'s str,
     pool: HoistPool,
     edits: Vec<TextEdit>,
     claimed: Vec<ByteSpan>,
     split_closures: usize,
     fn_depth: usize,
+    /// Bindings lexically scoped to an enclosing named class expression, named function
+    /// expression, or top-level block/for/catch — NEVER visible at module top-level!
+    non_module_locals: ScopeStack<'a>,
 }
 
-impl<'a> ContextSplitVisitor<'a> {
+impl<'a> ContextSplitVisitor<'a, '_> {
     fn try_claim(&mut self, start: usize, end: usize) -> bool {
         let span = ByteSpan::new(start, end);
         if overlaps_any_span(&self.claimed, span) {
@@ -133,6 +137,7 @@ impl<'a> ContextSplitVisitor<'a> {
         // locals so closures capturing `if`/`for`/`catch` block bindings are NEVER hoisted!).
         let mut finder = ChildClosureFinder {
             enclosing_locals: &enclosing_locals,
+            non_module_locals: &self.non_module_locals,
             block_locals: ScopeStack::new(),
             sink_depth: 0,
             closures: Vec::new(),
@@ -225,10 +230,108 @@ impl<'a> ContextSplitVisitor<'a> {
     }
 }
 
-impl<'a> Visit<'a> for ContextSplitVisitor<'a> {
+impl<'a> Visit<'a> for ContextSplitVisitor<'a, '_> {
+    fn visit_class(&mut self, c: &oxc_ast::ast::Class<'a>) {
+        let mark = self.non_module_locals.mark();
+        if (self.fn_depth > 0 || c.is_expression())
+            && let Some(id) = &c.id
+        {
+            self.non_module_locals.push(id.name.as_str());
+        }
+        walk::walk_class(self, c);
+        self.non_module_locals.pop_to(mark);
+    }
+
+    fn visit_static_block(&mut self, sb: &oxc_ast::ast::StaticBlock<'a>) {
+        if self.fn_depth == 0 {
+            let mark = self.non_module_locals.mark();
+            push_stmt_decl_names(&sb.body, &mut self.non_module_locals);
+            walk::walk_static_block(self, sb);
+            self.non_module_locals.pop_to(mark);
+        } else {
+            walk::walk_static_block(self, sb);
+        }
+    }
+
+    fn visit_block_statement(&mut self, block: &BlockStatement<'a>) {
+        if self.fn_depth == 0 {
+            let mark = self.non_module_locals.mark();
+            push_stmt_decl_names(&block.body, &mut self.non_module_locals);
+            walk::walk_block_statement(self, block);
+            self.non_module_locals.pop_to(mark);
+        } else {
+            walk::walk_block_statement(self, block);
+        }
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        if self.fn_depth == 0 {
+            let mark = self.non_module_locals.mark();
+            if let Some(p) = &clause.param {
+                push_binding_names(&p.pattern, &mut self.non_module_locals);
+            }
+            walk::walk_catch_clause(self, clause);
+            self.non_module_locals.pop_to(mark);
+        } else {
+            walk::walk_catch_clause(self, clause);
+        }
+    }
+
+    fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
+        if self.fn_depth == 0 {
+            let mark = self.non_module_locals.mark();
+            if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
+                for d in &vd.declarations {
+                    push_binding_names(&d.id, &mut self.non_module_locals);
+                }
+            }
+            walk::walk_for_statement(self, stmt);
+            self.non_module_locals.pop_to(mark);
+        } else {
+            walk::walk_for_statement(self, stmt);
+        }
+    }
+
+    fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
+        if self.fn_depth == 0 {
+            let mark = self.non_module_locals.mark();
+            if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+                for d in &vd.declarations {
+                    push_binding_names(&d.id, &mut self.non_module_locals);
+                }
+            }
+            walk::walk_for_in_statement(self, stmt);
+            self.non_module_locals.pop_to(mark);
+        } else {
+            walk::walk_for_in_statement(self, stmt);
+        }
+    }
+
+    fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
+        if self.fn_depth == 0 {
+            let mark = self.non_module_locals.mark();
+            if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+                for d in &vd.declarations {
+                    push_binding_names(&d.id, &mut self.non_module_locals);
+                }
+            }
+            walk::walk_for_of_statement(self, stmt);
+            self.non_module_locals.pop_to(mark);
+        } else {
+            walk::walk_for_of_statement(self, stmt);
+        }
+    }
+
     fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
         // Only split closures inside top-level functions (`fn_depth == 0`) so hoisted factories
         // can NEVER orphan a grandparent function's captured local or parameter!
+        // A named FunctionExpression binds its own ID inside its body ONLY (never at module scope).
+        let mark = self.non_module_locals.mark();
+        if func.is_expression()
+            && let Some(id) = &func.id
+        {
+            self.non_module_locals.push(id.name.as_str());
+        }
         if self.fn_depth == 0
             && let Some(body) = &func.body
         {
@@ -237,6 +340,7 @@ impl<'a> Visit<'a> for ContextSplitVisitor<'a> {
         self.fn_depth += 1;
         walk::walk_function(self, func, flags);
         self.fn_depth -= 1;
+        self.non_module_locals.pop_to(mark);
     }
 
     fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
@@ -261,6 +365,7 @@ struct ChildClosure<'a> {
 
 struct ChildClosureFinder<'a, 'b> {
     enclosing_locals: &'b FxHashMap<&'a str, usize>,
+    non_module_locals: &'b ScopeStack<'a>,
     block_locals: ScopeStack<'a>,
     sink_depth: usize,
     closures: Vec<ChildClosure<'a>>,
@@ -283,6 +388,7 @@ impl<'a, 'b> ChildClosureFinder<'a, 'b> {
         }
         let mut scan = SingleClosureCaptureScan {
             enclosing_locals: self.enclosing_locals,
+            non_module_locals: self.non_module_locals,
             outer_block_locals: &self.block_locals,
             scope,
             is_arrow,
@@ -301,6 +407,22 @@ impl<'a, 'b> ChildClosureFinder<'a, 'b> {
 }
 
 impl<'a, 'b> Visit<'a> for ChildClosureFinder<'a, 'b> {
+    fn visit_class(&mut self, c: &oxc_ast::ast::Class<'a>) {
+        let mark = self.block_locals.mark();
+        if let Some(id) = &c.id {
+            self.block_locals.push(id.name.as_str());
+        }
+        walk::walk_class(self, c);
+        self.block_locals.pop_to(mark);
+    }
+
+    fn visit_static_block(&mut self, sb: &oxc_ast::ast::StaticBlock<'a>) {
+        let mark = self.block_locals.mark();
+        push_stmt_decl_names(&sb.body, &mut self.block_locals);
+        walk::walk_static_block(self, sb);
+        self.block_locals.pop_to(mark);
+    }
+
     fn visit_block_statement(&mut self, block: &BlockStatement<'a>) {
         let mark = self.block_locals.mark();
         push_stmt_decl_names(&block.body, &mut self.block_locals);
@@ -451,6 +573,7 @@ impl<'a, 'b> Visit<'a> for ChildClosureFinder<'a, 'b> {
 
 struct SingleClosureCaptureScan<'a, 'c> {
     enclosing_locals: &'c FxHashMap<&'a str, usize>,
+    non_module_locals: &'c ScopeStack<'a>,
     outer_block_locals: &'c ScopeStack<'a>,
     scope: ScopeStack<'a>,
     is_arrow: bool,
@@ -535,12 +658,18 @@ impl<'a, 'c> Visit<'a> for SingleClosureCaptureScan<'a, 'c> {
             return;
         }
         if self.outer_block_locals.is_shadowed(name) {
-            // Capturing a block-local (`if`/`for`/`catch`) cannot be hoisted to module scope!
+            // Capturing a block-local (`if`/`for`/`catch`/nested class) cannot be hoisted to module scope!
             self.uses_lexical_special = true;
             return;
         }
         if self.enclosing_locals.contains_key(name) {
             self.captured.insert(name);
+            return;
+        }
+        if self.non_module_locals.is_shadowed(name) {
+            // Capturing an enclosing named class/function expression ID or top-level block local
+            // cannot be hoisted to module top-level!
+            self.uses_lexical_special = true;
         }
     }
 }

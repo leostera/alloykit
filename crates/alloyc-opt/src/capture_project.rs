@@ -4,8 +4,8 @@ use alloyc_mir::{
 };
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, AssignmentTarget, BindingPattern, BlockStatement,
-    CallExpression, Expression, Function, ObjectPropertyKind, Program, SimpleAssignmentTarget,
-    Statement, UnaryOperator, VariableDeclarationKind,
+    CallExpression, ChainElement, Expression, Function, ObjectPropertyKind, Program,
+    SimpleAssignmentTarget, Statement, UnaryOperator, VariableDeclarationKind,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
@@ -120,16 +120,23 @@ impl CaptureProjectVisitor {
             return;
         }
 
-        // 2. Scan whole block for any property mutation / delete on any candidate binding.
-        let mut prop_mut = PropMutationScan {
+        // 2. Whole-block non-escape & non-mutation audit: a candidate `const obj = <plain>`
+        // is ONLY safe to snapshot into `const __ak_cpN = obj.prop;` if EVERY unshadowed
+        // reference to `obj` across the ENTIRE block (including sibling closures, returns,
+        // object/array literals, calls, and assignments) is strictly a read-only property read
+        // (`obj.p` / `obj[k]`) or pure identity/type check (`typeof obj`, `!obj`, `obj == null`).
+        // Any escape (`return { obj }`, `call(obj)`, `const a = obj`, `obj.m()`, etc.) or
+        // mutation (`obj.p = ...`, `obj.p++`, `delete obj.p`) eliminates `obj` immediately!
+        let mut escape_scan = WholeBlockEscapeAndMutationScan {
             targets: &candidates,
-            mutated: FxHashSet::default(),
+            scope: ScopeStack::new(),
+            tainted: FxHashSet::default(),
         };
         for s in stmts {
-            prop_mut.visit_statement(s);
+            escape_scan.visit_statement(s);
         }
-        for m in prop_mut.mutated {
-            candidates.remove(m);
+        for t in escape_scan.tainted {
+            candidates.remove(t);
         }
         if candidates.is_empty() {
             return;
@@ -163,10 +170,6 @@ impl CaptureProjectVisitor {
                 let mut closures_hit = 0usize;
 
                 for hit in closure_scan.found {
-                    // Verify `obj` is not passed to any call in subsequent statements (post-closure mutation guard).
-                    if has_post_stmt_escape(hit.obj_name, &stmts[stmt_idx + 1..]) {
-                        continue;
-                    }
                     let mut all_claimed = true;
                     let mut staged: Vec<(usize, usize, String)> = Vec::new();
                     for (prop_name, spans) in &hit.prop_spans {
@@ -246,17 +249,18 @@ impl<'a> Visit<'a> for CaptureProjectVisitor {
 fn classify_plain_obj_init(expr: &Expression<'_>) -> Option<PlainObjOrigin> {
     match unwrap_parens(expr) {
         Expression::ObjectExpression(obj) => {
-            let pure_plain = obj.properties.iter().all(|p| {
-                matches!(
-                    p,
-                    ObjectPropertyKind::ObjectProperty(prop)
-                        if matches!(
-                            &prop.key,
-                            oxc_ast::ast::PropertyKey::StaticIdentifier(_)
-                                | oxc_ast::ast::PropertyKey::StringLiteral(_)
-                                | oxc_ast::ast::PropertyKey::NumericLiteral(_)
-                        )
-                )
+            let pure_plain = obj.properties.iter().all(|p| match p {
+                ObjectPropertyKind::ObjectProperty(prop) => match &prop.key {
+                    oxc_ast::ast::PropertyKey::StaticIdentifier(id) => {
+                        id.name.as_str() != "__proto__"
+                    }
+                    oxc_ast::ast::PropertyKey::StringLiteral(s) => {
+                        s.value.as_str() != Some("__proto__")
+                    }
+                    oxc_ast::ast::PropertyKey::NumericLiteral(_) => true,
+                    _ => false,
+                },
+                _ => false,
             });
             pure_plain.then_some(PlainObjOrigin::Literal)
         }
@@ -307,92 +311,239 @@ fn is_loop_stmt(stmt: &Statement<'_>) -> bool {
     )
 }
 
-struct PropMutationScan<'a, 'b> {
+struct WholeBlockEscapeAndMutationScan<'a, 'b> {
     targets: &'b FxHashMap<&'a str, (usize, PlainObjOrigin)>,
-    mutated: FxHashSet<&'a str>,
+    scope: ScopeStack<'a>,
+    tainted: FxHashSet<&'a str>,
 }
 
-impl<'a, 'b> Visit<'a> for PropMutationScan<'a, 'b> {
-    fn visit_assignment_expression(&mut self, expr: &oxc_ast::ast::AssignmentExpression<'a>) {
-        match &expr.left {
-            AssignmentTarget::StaticMemberExpression(me) => {
-                if let Expression::Identifier(id) = unwrap_parens(&me.object)
-                    && self.targets.contains_key(id.name.as_str())
-                {
-                    self.mutated.insert(id.name.as_str());
-                }
+impl<'a> WholeBlockEscapeAndMutationScan<'a, '_> {
+    fn is_unshadowed_target(&self, expr: &Expression<'a>) -> Option<&'a str> {
+        if let Expression::Identifier(id) = unwrap_parens(expr) {
+            let name = id.name.as_str();
+            if self.targets.contains_key(name) && !self.scope.is_shadowed(name) {
+                return Some(name);
             }
-            AssignmentTarget::ComputedMemberExpression(me) => {
-                if let Expression::Identifier(id) = unwrap_parens(&me.object)
-                    && self.targets.contains_key(id.name.as_str())
-                {
-                    self.mutated.insert(id.name.as_str());
-                }
-            }
-            _ => {}
         }
-        walk::walk_assignment_expression(self, expr);
+        None
     }
 
-    fn visit_update_expression(&mut self, expr: &oxc_ast::ast::UpdateExpression<'a>) {
-        match &expr.argument {
-            SimpleAssignmentTarget::StaticMemberExpression(me) => {
-                if let Expression::Identifier(id) = unwrap_parens(&me.object)
-                    && self.targets.contains_key(id.name.as_str())
-                {
-                    self.mutated.insert(id.name.as_str());
-                }
+    fn taint_target_in_expr(&mut self, expr: &Expression<'a>) {
+        if let Some(name) = self.is_unshadowed_target(expr) {
+            self.tainted.insert(name);
+        }
+    }
+
+    fn taint_member_target_expr(&mut self, expr: &Expression<'a>) {
+        match unwrap_parens(expr) {
+            Expression::StaticMemberExpression(me) => self.taint_target_in_expr(&me.object),
+            Expression::ComputedMemberExpression(me) => self.taint_target_in_expr(&me.object),
+            Expression::ChainExpression(ch) => match &ch.expression {
+                ChainElement::StaticMemberExpression(me) => self.taint_target_in_expr(&me.object),
+                ChainElement::ComputedMemberExpression(me) => self.taint_target_in_expr(&me.object),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn is_null_or_undef_lit(expr: &Expression<'a>) -> bool {
+        match unwrap_parens(expr) {
+            Expression::NullLiteral(_) => true,
+            Expression::Identifier(id) if id.name.as_str() == "undefined" => true,
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::Void => true,
+            _ => false,
+        }
+    }
+}
+
+impl<'a> Visit<'a> for WholeBlockEscapeAndMutationScan<'a, '_> {
+    fn visit_block_statement(&mut self, block: &BlockStatement<'a>) {
+        let mark = self.scope.mark();
+        push_stmt_decl_names(&block.body, &mut self.scope);
+        walk::walk_block_statement(self, block);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+        let mark = self.scope.mark();
+        if let Some(id) = &func.id {
+            self.scope.push(id.name.as_str());
+        }
+        for p in &func.params.items {
+            push_binding_names(&p.pattern, &mut self.scope);
+        }
+        if let Some(r) = &func.params.rest {
+            push_binding_names(&r.rest.argument, &mut self.scope);
+        }
+        if let Some(body) = &func.body {
+            push_stmt_decl_names(&body.statements, &mut self.scope);
+        }
+        walk::walk_function(self, func, flags);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
+        let mark = self.scope.mark();
+        for p in &arrow.params.items {
+            push_binding_names(&p.pattern, &mut self.scope);
+        }
+        if let Some(r) = &arrow.params.rest {
+            push_binding_names(&r.rest.argument, &mut self.scope);
+        }
+        if let ArrowFunctionBody::FunctionBody(body) = &arrow.body {
+            push_stmt_decl_names(&body.statements, &mut self.scope);
+        }
+        walk::walk_arrow_function_expression(self, arrow);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mark = self.scope.mark();
+        if let Some(p) = &clause.param {
+            push_binding_names(&p.pattern, &mut self.scope);
+        }
+        walk::walk_catch_clause(self, clause);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_statement(&mut self, stmt: &oxc_ast::ast::ForStatement<'a>) {
+        let mark = self.scope.mark();
+        if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &stmt.init {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.scope);
             }
-            SimpleAssignmentTarget::ComputedMemberExpression(me) => {
-                if let Expression::Identifier(id) = unwrap_parens(&me.object)
-                    && self.targets.contains_key(id.name.as_str())
-                {
-                    self.mutated.insert(id.name.as_str());
-                }
+        }
+        walk::walk_for_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_in_statement(&mut self, stmt: &oxc_ast::ast::ForInStatement<'a>) {
+        let mark = self.scope.mark();
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.scope);
+            }
+        }
+        walk::walk_for_in_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
+        let mark = self.scope.mark();
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &stmt.left {
+            for d in &vd.declarations {
+                push_binding_names(&d.id, &mut self.scope);
+            }
+        }
+        walk::walk_for_of_statement(self, stmt);
+        self.scope.pop_to(mark);
+    }
+
+    fn visit_assignment_target(&mut self, target: &AssignmentTarget<'a>) {
+        match target {
+            AssignmentTarget::StaticMemberExpression(me) => {
+                self.taint_target_in_expr(&me.object);
+            }
+            AssignmentTarget::ComputedMemberExpression(me) => {
+                self.taint_target_in_expr(&me.object);
             }
             _ => {}
         }
-        walk::walk_update_expression(self, expr);
+        walk::walk_assignment_target(self, target);
+    }
+
+    fn visit_simple_assignment_target(&mut self, target: &SimpleAssignmentTarget<'a>) {
+        match target {
+            SimpleAssignmentTarget::StaticMemberExpression(me) => {
+                self.taint_target_in_expr(&me.object);
+            }
+            SimpleAssignmentTarget::ComputedMemberExpression(me) => {
+                self.taint_target_in_expr(&me.object);
+            }
+            _ => {}
+        }
+        walk::walk_simple_assignment_target(self, target);
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        // Method call `obj.method(...)` passes `obj` as `this` (may mutate or escape `this`!).
+        self.taint_member_target_expr(&call.callee);
+        walk::walk_call_expression(self, call);
+    }
+
+    fn visit_tagged_template_expression(
+        &mut self,
+        tpl: &oxc_ast::ast::TaggedTemplateExpression<'a>,
+    ) {
+        self.taint_member_target_expr(&tpl.tag);
+        walk::walk_tagged_template_expression(self, tpl);
     }
 
     fn visit_unary_expression(&mut self, expr: &oxc_ast::ast::UnaryExpression<'a>) {
         if expr.operator == UnaryOperator::Delete {
-            match unwrap_parens(&expr.argument) {
-                Expression::StaticMemberExpression(me) => {
-                    if let Expression::Identifier(id) = unwrap_parens(&me.object)
-                        && self.targets.contains_key(id.name.as_str())
-                    {
-                        self.mutated.insert(id.name.as_str());
-                    }
-                }
-                Expression::ComputedMemberExpression(me) => {
-                    if let Expression::Identifier(id) = unwrap_parens(&me.object)
-                        && self.targets.contains_key(id.name.as_str())
-                    {
-                        self.mutated.insert(id.name.as_str());
-                    }
-                }
-                _ => {}
-            }
+            self.taint_member_target_expr(&expr.argument);
+            walk::walk_unary_expression(self, expr);
+            return;
+        }
+        if matches!(expr.operator, UnaryOperator::Typeof | UnaryOperator::LogicalNot)
+            && self.is_unshadowed_target(&expr.argument).is_some()
+        {
+            // Pure type/truthiness check — never aliases or mutates `obj`.
+            return;
         }
         walk::walk_unary_expression(self, expr);
     }
 
-    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        // Object.assign(obj, ...) or Object.defineProperty(obj, ...) mutates `obj`.
-        if let Expression::StaticMemberExpression(me) = unwrap_parens(&call.callee)
-            && matches!(unwrap_parens(&me.object), Expression::Identifier(id) if id.name.as_str() == "Object")
-            && matches!(
-                me.property.name.as_str(),
-                "assign" | "defineProperty" | "defineProperties" | "setPrototypeOf"
-            )
-            && let Some(first) = call.arguments.first().and_then(|a| a.as_expression())
-            && let Expression::Identifier(id) = unwrap_parens(first)
-            && self.targets.contains_key(id.name.as_str())
-        {
-            self.mutated.insert(id.name.as_str());
+    fn visit_binary_expression(&mut self, expr: &oxc_ast::ast::BinaryExpression<'a>) {
+        if matches!(
+            expr.operator,
+            oxc_ast::ast::BinaryOperator::StrictEquality
+                | oxc_ast::ast::BinaryOperator::StrictInequality
+                | oxc_ast::ast::BinaryOperator::Equality
+                | oxc_ast::ast::BinaryOperator::Inequality
+        ) {
+            if self.is_unshadowed_target(&expr.left).is_some()
+                && Self::is_null_or_undef_lit(&expr.right)
+            {
+                return;
+            }
+            if self.is_unshadowed_target(&expr.right).is_some()
+                && Self::is_null_or_undef_lit(&expr.left)
+            {
+                return;
+            }
         }
-        walk::walk_call_expression(self, call);
+        walk::walk_binary_expression(self, expr);
+    }
+
+    fn visit_static_member_expression(&mut self, me: &oxc_ast::ast::StaticMemberExpression<'a>) {
+        // Safe read-only property access `obj.prop` (writes/deletes/calls were already tainted above!).
+        if self.is_unshadowed_target(&me.object).is_some() {
+            return;
+        }
+        walk::walk_static_member_expression(self, me);
+    }
+
+    fn visit_computed_member_expression(
+        &mut self,
+        me: &oxc_ast::ast::ComputedMemberExpression<'a>,
+    ) {
+        // Safe read-only computed property access `obj[k]` — still visit key expression `k`!
+        if self.is_unshadowed_target(&me.object).is_some() {
+            self.visit_expression(&me.expression);
+            return;
+        }
+        walk::walk_computed_member_expression(self, me);
+    }
+
+    fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
+        // ANY other reference to `obj` (`return { obj }`, `[obj]`, `call(obj)`, `const a = obj`,
+        // `x = obj`, `() => obj`, `throw obj`, etc.) leaks/aliases `obj` -> taint immediately!
+        let name = id.name.as_str();
+        if self.targets.contains_key(name) && !self.scope.is_shadowed(name) {
+            self.tainted.insert(name);
+        }
     }
 }
 
@@ -463,45 +614,7 @@ fn collect_unconditional_derefs_in_expr<'a>(
     }
 }
 
-fn has_post_stmt_escape<'a>(obj_name: &'a str, rest_stmts: &[Statement<'a>]) -> bool {
-    struct PostEscape<'a> {
-        obj_name: &'a str,
-        escaped: bool,
-    }
-    impl<'a> Visit<'a> for PostEscape<'a> {
-        fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-            for arg in &call.arguments {
-                if let Some(e) = arg.as_expression()
-                    && matches!(unwrap_parens(e), Expression::Identifier(id) if id.name.as_str() == self.obj_name)
-                {
-                    self.escaped = true;
-                    return;
-                }
-            }
-            walk::walk_call_expression(self, call);
-        }
-        fn visit_return_statement(&mut self, ret: &oxc_ast::ast::ReturnStatement<'a>) {
-            if let Some(arg) = &ret.argument
-                && matches!(unwrap_parens(arg), Expression::Identifier(id) if id.name.as_str() == self.obj_name)
-            {
-                self.escaped = true;
-                return;
-            }
-            walk::walk_return_statement(self, ret);
-        }
-    }
-    let mut scan = PostEscape {
-        obj_name,
-        escaped: false,
-    };
-    for s in rest_stmts {
-        scan.visit_statement(s);
-        if scan.escaped {
-            return true;
-        }
-    }
-    false
-}
+
 
 struct ProjectionHit<'a> {
     obj_name: &'a str,
