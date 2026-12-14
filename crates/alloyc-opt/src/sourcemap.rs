@@ -372,17 +372,10 @@ pub struct ChainedSourceContext<'a> {
     pub chain: &'a EditOffsetChain,
 }
 
-/// Sparse UTF-16 checkpoint spacing for long non-ASCII lines (avoids O(line_len * tokens)
-/// rescanning while keeping memory overhead tiny: ~3 KB per 100 KB of dense non-ASCII text).
-const UTF16_CHECKPOINT_STRIDE: usize = 256;
-
 struct LineTable<'a> {
-    source: &'a str,
+    len: usize,
     line_starts: Vec<usize>,
-    /// For lines that are non-ASCII and longer than `UTF16_CHECKPOINT_STRIDE`, stores sorted
-    /// `(rel_byte, utf16_col)` checkpoints so both `line_col_to_byte` and `byte_to_line_col`
-    /// run in O(log(line_len / 256) + 256) instead of O(line_len)!
-    utf16_checkpoints: FxHashMap<usize, Vec<(usize, u32)>>,
+    non_ascii: FxHashMap<usize, alloyc_adapter::provenance::Utf16Line<'a>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,108 +387,44 @@ struct Utf16LineCol {
 impl<'a> LineTable<'a> {
     fn new(source: &'a str) -> Self {
         let line_starts = alloyc_adapter::js_line_starts(source);
-        let mut utf16_checkpoints: FxHashMap<usize, Vec<(usize, u32)>> = FxHashMap::default();
-        for line_idx in 0..line_starts.len() {
-            let start = line_starts[line_idx];
-            let end = line_starts
-                .get(line_idx + 1)
-                .copied()
-                .unwrap_or(source.len());
-            if end - start > UTF16_CHECKPOINT_STRIDE {
-                let slice = &source[start..end];
-                if !slice.is_ascii() {
-                    let mut cps = Vec::with_capacity((end - start) / UTF16_CHECKPOINT_STRIDE + 1);
-                    let mut units = 0u32;
-                    let mut next_mark = UTF16_CHECKPOINT_STRIDE;
-                    cps.push((0usize, 0u32));
-                    for (rel_byte, ch) in slice.char_indices() {
-                        if rel_byte >= next_mark {
-                            cps.push((rel_byte, units));
-                            next_mark = rel_byte + UTF16_CHECKPOINT_STRIDE;
-                        }
-                        units += ch.len_utf16() as u32;
-                    }
-                    utf16_checkpoints.insert(line_idx, cps);
-                }
+        let mut non_ascii = FxHashMap::default();
+        for (line, &start) in line_starts.iter().enumerate() {
+            let end = line_starts.get(line + 1).copied().unwrap_or(source.len());
+            let text = &source[start..end];
+            if !text.is_ascii() {
+                non_ascii.insert(
+                    line,
+                    alloyc_adapter::provenance::Utf16Line::new(Cow::Borrowed(text)),
+                );
             }
         }
         Self {
-            source,
+            len: source.len(),
             line_starts,
-            utf16_checkpoints,
+            non_ascii,
         }
     }
 
-    /// Convert 0-based `(line, utf16_col)` to UTF-8 byte offset.
-    fn line_col_to_byte(&self, line: u32, utf16_col: u32) -> usize {
-        let line_idx = (line as usize).min(self.line_starts.len().saturating_sub(1));
-        let start = self.line_starts[line_idx];
-        let end = self
-            .line_starts
-            .get(line_idx + 1)
-            .copied()
-            .unwrap_or(self.source.len());
-        let slice = &self.source[start..end];
-        let checkpoints = self.utf16_checkpoints.get(&line_idx);
-        // Every long non-ASCII line (`len > UTF16_CHECKPOINT_STRIDE`) already has checkpoints,
-        // so `checkpoints.is_none() && slice.len() > UTF16_CHECKPOINT_STRIDE` proves pure ASCII
-        // in O(1) without rescanning `slice.is_ascii()` per token!
-        if checkpoints.is_none() && (slice.len() > UTF16_CHECKPOINT_STRIDE || slice.is_ascii()) {
-            return start + (utf16_col as usize).min(slice.len());
+    fn line_col_to_byte(&self, line: u32, col: u32) -> usize {
+        let i = (line as usize).min(self.line_starts.len() - 1);
+        let start = self.line_starts[i];
+        if let Some(index) = self.non_ascii.get(&i) {
+            return start + index.column_to_byte(col);
         }
-        let (base_byte, mut units) = if let Some(cps) = checkpoints {
-            let idx = match cps.binary_search_by_key(&utf16_col, |&(_, u)| u) {
-                Ok(i) => i,
-                Err(i) => i.saturating_sub(1),
-            };
-            cps[idx]
-        } else {
-            (0usize, 0u32)
-        };
-        for (rel_byte, ch) in slice[base_byte..].char_indices() {
-            if units >= utf16_col {
-                return start + base_byte + rel_byte;
-            }
-            units += ch.len_utf16() as u32;
-        }
-        end
+        let end = self.line_starts.get(i + 1).copied().unwrap_or(self.len);
+        start + (col as usize).min(end - start)
     }
 
-    /// Convert UTF-8 byte offset to 0-based `(line, utf16_col)`.
     fn byte_to_line_col(&self, offset: usize) -> Utf16LineCol {
-        let clamped = offset.min(self.source.len());
-        let line_idx = match self.line_starts.binary_search(&clamped) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        };
-        let start = self.line_starts[line_idx];
-        let mut end = clamped;
-        while end > start && !self.source.is_char_boundary(end) {
-            end -= 1;
-        }
-        let rel_target = end - start;
-        let col = if let Some(cps) = self.utf16_checkpoints.get(&line_idx) {
-            let idx = match cps.binary_search_by_key(&rel_target, |&(b, _)| b) {
-                Ok(i) => i,
-                Err(i) => i.saturating_sub(1),
-            };
-            let (base_byte, base_units) = cps[idx];
-            let tail = &self.source[start + base_byte..end];
-            if tail.is_ascii() {
-                base_units + tail.len() as u32
-            } else {
-                base_units + tail.encode_utf16().count() as u32
-            }
-        } else {
-            let prefix = &self.source[start..end];
-            if prefix.len() > UTF16_CHECKPOINT_STRIDE || prefix.is_ascii() {
-                prefix.len() as u32
-            } else {
-                prefix.encode_utf16().count() as u32
-            }
-        };
+        let byte = offset.min(self.len);
+        let i = self.line_starts.partition_point(|&start| start <= byte) - 1;
+        let rel = byte - self.line_starts[i];
+        let col = self
+            .non_ascii
+            .get(&i)
+            .map_or(rel as u32, |index| index.byte_to_column(rel));
         Utf16LineCol {
-            line: line_idx as u32,
+            line: i as u32,
             col,
         }
     }

@@ -107,6 +107,68 @@ pub fn js_line_starts(source: &str) -> Vec<usize> {
     starts
 }
 
+/// UTF-8 byte and UTF-16 unit offsets for a non-ASCII JavaScript line.
+/// A minified bundle can be a single megabyte-long line. Bound each
+/// lookup to a single block, with direct arithmetic in ASCII blocks.
+#[derive(Debug)]
+pub struct Utf16Line<'a> {
+    text: Cow<'a, str>,
+    checkpoints: Vec<(usize, u32)>,
+}
+
+impl<'a> Utf16Line<'a> {
+    pub fn new(text: Cow<'a, str>) -> Self {
+        const STRIDE: usize = 256;
+        let mut checkpoints = Vec::with_capacity(text.len() / STRIDE + 2);
+        let mut units = 0;
+        let mut at = 0;
+        while at < text.len() {
+            checkpoints.push((at, units));
+            let end = text.ceil_char_boundary((at + STRIDE).min(text.len()));
+            let block = &text[at..end];
+            units += if block.is_ascii() {
+                block.len()
+            } else {
+                block.encode_utf16().count()
+            } as u32;
+            at = end;
+        }
+        checkpoints.push((at, units));
+        Self { text, checkpoints }
+    }
+
+    pub fn byte_to_column(&self, byte: usize) -> u32 {
+        let i = self.checkpoints.partition_point(|&(at, _)| at <= byte);
+        let (start, col) = self.checkpoints[i - 1];
+        let Some(&(end, next)) = self.checkpoints.get(i) else {
+            return col;
+        };
+        if end - start == (next - col) as usize {
+            return col + (byte - start) as u32;
+        }
+        let prefix = &self.text[start..self.text.floor_char_boundary(byte)];
+        col + prefix.encode_utf16().count() as u32
+    }
+
+    pub fn column_to_byte(&self, column: u32) -> usize {
+        let i = self.checkpoints.partition_point(|&(_, col)| col <= column);
+        let (start, mut units) = self.checkpoints[i - 1];
+        let Some(&(end, next)) = self.checkpoints.get(i) else {
+            return start;
+        };
+        if end - start == (next - units) as usize {
+            return start + (column - units) as usize;
+        }
+        for (offset, ch) in self.text[start..end].char_indices() {
+            if units >= column {
+                return start + offset;
+            }
+            units += ch.len_utf16() as u32;
+        }
+        end
+    }
+}
+
 /// Only a complete node_modules path component identifies an npm package.
 pub fn classify_source_path(src: &str) -> String {
     let normalized: Cow<'_, str> = if src.as_bytes().contains(&b'\\') {
@@ -263,7 +325,7 @@ pub struct BundleProvenanceIndex {
     /// Audit #17 (`provenance.rs:336`): store raw UTF-8 line text ONLY for lines containing
     /// non-ASCII characters so `offset_to_line_col` returns exact SourceMap V3 UTF-16 code-unit
     /// columns with zero overhead on ASCII lines.
-    non_ascii_lines: FxHashMap<usize, String>,
+    non_ascii_lines: FxHashMap<usize, Utf16Line<'static>>,
     csr: OnceLock<CsrTokens>,
     cross_chunk: ChunkImportProvenance,
 }
@@ -287,7 +349,7 @@ impl BundleProvenanceIndex {
             let end = line_starts.get(line_idx + 1).copied().unwrap_or(code.len());
             let slice = &code[start..end];
             if !slice.is_ascii() {
-                non_ascii_lines.insert(line_idx, slice.to_string());
+                non_ascii_lines.insert(line_idx, Utf16Line::new(Cow::Owned(slice.to_string())));
             }
         }
 
@@ -394,15 +456,10 @@ impl BundleProvenanceIndex {
             Err(i) => i.saturating_sub(1),
         };
         let rel_byte = offset.saturating_sub(self.line_starts[line]);
-        let col = if let Some(line_str) = self.non_ascii_lines.get(&line) {
-            let mut end = rel_byte.min(line_str.len());
-            while end > 0 && !line_str.is_char_boundary(end) {
-                end -= 1;
-            }
-            line_str[..end].encode_utf16().count() as u32
-        } else {
-            rel_byte as u32
-        };
+        let col = self
+            .non_ascii_lines
+            .get(&line)
+            .map_or(rel_byte as u32, |index| index.byte_to_column(rel_byte));
         (line, col)
     }
 
@@ -506,6 +563,28 @@ mod tests {
         ] {
             assert_eq!(classify_source_path(path), "<user>", "{path}");
         }
+    }
+
+    #[test]
+    fn long_lines_round_trip_utf16_positions_across_checkpoint_boundaries() {
+        let code = format!(
+            "{}🚋{}λ{}€{}",
+            "a".repeat(255),
+            "b".repeat(800),
+            "🚋".repeat(150),
+            "z".repeat(300)
+        );
+        let index = Utf16Line::new(Cow::Borrowed(&code));
+        let mut units = 0;
+        for (byte, ch) in code.char_indices() {
+            assert_eq!(index.column_to_byte(units), byte);
+            for offset in byte..byte + ch.len_utf8() {
+                assert_eq!(index.byte_to_column(offset), units);
+            }
+            units += ch.len_utf16() as u32;
+        }
+        assert_eq!(index.byte_to_column(code.len() + 1), units);
+        assert_eq!(index.column_to_byte(units + 1), code.len());
     }
 
     #[test]
