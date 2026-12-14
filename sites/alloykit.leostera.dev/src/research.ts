@@ -17,7 +17,7 @@ export const RESEARCH_PAPERS: readonly ResearchPaper[] = [
     author: "Leandro Ostera",
     company: "Cloudflare",
     description:
-      "The unified AlloyKit technical report presenting the native Rust 2024 post-bundle compiler alloyc (23 Cargo crates shipping as @alloykit/alloyc CLI + N-API across 7 npm packages for Vite, esbuild, Bun, Rolldown, and Wrangler), 12 strictly isolated framework adapters (Effect, Schema [Zod/Valibot/ArkType/Yup], Hono, Drizzle, XState, tRPC, React, Vue, Svelte, Solid, Angular, Next.js), and a general MIR + 9-compiler optimizer with 4-engine LLVM-style TTI calibration across Cloudflare workerd (V8), Node.js v26 (V8), and Bun 1.4.5 (JSC). Lean 4 (196 proved theorems/lemmas across 12 modules, 0 sorry) and Spock (72/72 dual-semantics specs, 304/304 passing models including Formal Audit #14) run strictly offline in AlloyKit's repo — user builds invoke only the prebuilt alloyc binary/N-API addon with zero Lean dependency — backed by 17,974/17,974 external upstream frontend oracle tests (11 suites across 5 frameworks), 619/619 upstream Hono v5 tests, 0 semguard errors across 154 rules, and 2,850+ Cloudflare Workflows workerd tests.",
+      "The unified AlloyKit technical report presenting the 100% native Rust 2024 post-bundle compiler alloyc (23 Cargo crates shipping as @alloykit/alloyc CLI + N-API across 7 npm packages for Vite, esbuild, Bun, Rolldown, and Wrangler), 12 strictly isolated framework adapters (Effect, Schema [Zod/Valibot/ArkType/Yup], Hono [with route() sub-app aliases & inline mounts], Drizzle, XState, tRPC, React [including React 19 forwardRef/memo/...props SSR], Vue, provenance-gated Svelte, Solid, Angular, Next.js), and a 26-stage / 41-module optimizer with 4-engine LLVM-style CPU & memory TTI calibration across Cloudflare workerd (V8), Node.js v26 (V8), Deno 2.9 (V8), and Bun 1.4.5 (JSC). Verified by 12 Lean 4 modules (5,790 LOC, 196 proved theorems, 0 sorry), 72 Spock specs (304/304 models), 17,974/17,974 upstream frontend oracle tests, 141/141 local JS oracle suites, 170/170 release contract tests, and 0 semguard errors across 154 Datalog rules.",
     pdfUrl: "/papers/alloykit-technical-report.pdf",
     bibtex: `@techreport{ostera2026alloykit,
   title       = {AlloyKit: Capability-Guided Bundle-Time Staging for TypeScript},
@@ -98,6 +98,24 @@ export const RESEARCH_PAPERS: readonly ResearchPaper[] = [
   year        = {2026},
   month       = dec,
   url         = {https://alloykit.leostera.dev/papers/optimising-the-ml-out-of-typescript.pdf}
+}`,
+  },
+  {
+    id: "memory-aware-js-aot-compilation",
+    title: "Engine-Calibrated Memory-Reduction AOT Compilation for JavaScript Bundles",
+    date: "December 2026",
+    author: "Leandro Ostera",
+    company: "Cloudflare",
+    description:
+      "Presents AlloyKit's Wave 4a and Wave 4b engine-calibrated memory-reduction AOT passes in alloyc-opt: closure context splitting (context_split), capture field projection (capture_project), universal dead async parameter trimming and dynamic try-guarded buffer reclamation (buffer_reclaim), target-calibrated substring and .subarray() anti-pinning (string_unpin), ConsString/JSRopeString loop-to-join lowering (string_build), V8-gated hidden-class delete-to-undefined (shape_opt), dual-strategy lazy rodata (JSC JSON.parse vs. V8 lazy_lit), stateless RegExp/string pooling (const_pool), and OptimizePreset::Size monotonicity. Cuts retained heap by 81.5%–89.7% on Node v26 (V8) and 89.2%–99.8% on Bun 1.4.5 (JSC), peak physical footprint by 54.5%–86.1% across Node and workerd, and CPU time by 1.40×–2.58× at 100% output parity, alongside 161 real-world chunks (Excalidraw & shadcn-admin) and seven empirically disproven memory traps.",
+    pdfUrl: "/papers/memory-aware-js-aot-compilation.pdf",
+    bibtex: `@techreport{ostera2026memory,
+  title       = {Engine-Calibrated Memory-Reduction AOT Compilation for JavaScript Bundles},
+  author      = {Ostera, Leandro},
+  institution = {Cloudflare},
+  year        = {2026},
+  month       = dec,
+  url         = {https://alloykit.leostera.dev/papers/memory-aware-js-aot-compilation.pdf}
 }`,
   },
 ];

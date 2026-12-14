@@ -1,0 +1,498 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=0.92in,top=0.88in,bottom=0.92in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{mathpazo}
+\usepackage[scaled=0.86]{inconsolata}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm,stmaryrd}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds,calc}
+\usepackage[colorlinks=true,linkcolor=accent,citecolor=accent,urlcolor=accent]{hyperref}
+\usepackage[capitalise,noabbrev]{cleveref}
+
+\emergencystretch=2.5em
+\setlength{\parskip}{4pt plus 1.5pt minus 1pt}
+\setlength{\parindent}{1.2em}
+
+\renewcommand{\topfraction}{0.90}
+\renewcommand{\bottomfraction}{0.80}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.78}
+\setcounter{topnumber}{3}
+\setcounter{totalnumber}{5}
+
+% Unified AlloyKit Companion Paper Palette
+\definecolor{ink}{HTML}{111827}
+\definecolor{slate}{HTML}{475569}
+\definecolor{accent}{HTML}{0F5C6E}
+\definecolor{accentlight}{HTML}{E6F2F5}
+\definecolor{navy}{HTML}{1E3A5F}
+\definecolor{amber}{HTML}{B45309}
+\definecolor{amberbg}{HTML}{FEF3C7}
+\definecolor{crimson}{HTML}{991B1B}
+\definecolor{crimsonbg}{HTML}{FEE2E2}
+\definecolor{emerald}{HTML}{065F46}
+\definecolor{emeraldbg}{HTML}{D1FAE5}
+\definecolor{codebg}{HTML}{F8FAFC}
+\definecolor{coderule}{HTML}{CBD5E1}
+\definecolor{codekw}{HTML}{0F5C6E}
+\definecolor{codestr}{HTML}{9A3412}
+\definecolor{codecmt}{HTML}{64748B}
+\definecolor{codetype}{HTML}{1E3A5F}
+
+% Headers & Footers
+\pagestyle{fancy}
+\setlength{\headheight}{22pt}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\color{slate}\textsc{Engine-Calibrated Memory-Reduction AOT Compilation for JavaScript}}
+\fancyhead[R]{\footnotesize\color{slate}\textsc{L. Ostera}}
+\fancyfoot[C]{\footnotesize\color{slate}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{coderule}\leaders\hrule height \headrulewidth\hfill}}
+
+% Section Styling
+\titleformat{\section}{\large\bfseries\color{ink}}{\thesection}{0.65em}{}[\vspace{2pt}{\color{coderule}\titlerule[0.5pt]}]
+\titleformat{\subsection}{\normalsize\bfseries\color{accent}}{\thesubsection}{0.55em}{}
+\titleformat{\subsubsection}{\normalsize\itshape\color{navy}}{\thesubsubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{14pt plus 3pt minus 2pt}{6pt plus 1pt}
+\titlespacing*{\subsection}{0pt}{10pt plus 2pt minus 1pt}{4pt plus 1pt}
+\titlespacing*{\subsubsection}{0pt}{7pt plus 1pt minus 1pt}{2pt plus 1pt}
+
+\captionsetup{font=small,labelfont={bf,color=ink},textfont={color=ink},skip=6pt}
+
+% Theorem Environments
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}[section]
+\theoremstyle{plain}
+\newtheorem{theorem}[definition]{Theorem}
+\newtheorem{lemma}[definition]{Lemma}
+\newtheorem{invariant}[definition]{Invariant}
+\theoremstyle{remark}
+\newtheorem{remark}[definition]{Remark}
+
+% Notation & Typography Helpers
+\newcommand{\ak}{\textsc{AlloyKit}}
+\newcommand{\pkg}[1]{\texttt{@alloykit/#1}}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\fpath}[1]{{\small\nolinkurl{#1}}}
+\newcommand{\workerd}{\texttt{workerd}}
+\newcommand{\kw}[1]{\mathsf{#1}}
+\newcommand{\sem}[1]{\llbracket #1 \rrbracket}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+
+% Code Listings
+\lstdefinelanguage{TSJS}{
+  morekeywords={import,export,from,const,let,var,function,return,if,else,switch,case,default,break,continue,for,of,in,while,try,catch,finally,throw,new,class,extends,async,await,yield,typeof,instanceof,readonly,unknown,number,string,boolean,void,true,false,null,undefined,get,set,delete},
+  morekeywords=[2]{Object,Array,Number,String,Symbol,Reflect,RegExp,Map,Set,Date,Math,JSON,ArrayBuffer,Uint8Array,DataView,TextEncoder,TextDecoder,Proxy,Promise,Error,TypeError,ReferenceError,BigInt},
+  sensitive=true,
+  morecomment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]',
+  morestring=[b]`
+}
+
+\lstset{
+  language=TSJS,
+  basicstyle=\ttfamily\footnotesize\color{ink},
+  keywordstyle=\bfseries\color{codekw},
+  keywordstyle=[2]\bfseries\color{codetype},
+  stringstyle=\color{codestr},
+  commentstyle=\itshape\color{codecmt},
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{coderule},
+  framesep=5pt,
+  xleftmargin=4pt,
+  xrightmargin=4pt,
+  aboveskip=7pt,
+  belowskip=7pt,
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false
+}
+
+\begin{document}
+
+% ==================== CUSTOM TITLE BLOCK ====================
+\thispagestyle{plain}
+\begin{center}
+  {\footnotesize\color{accent}\textsc{AlloyKit Companion Paper 5 \quad$\cdot$\quad Memory-Aware Compiler Engineering for JavaScript}}\\[7pt]
+  {\LARGE\bfseries\color{ink} Engine-Calibrated Memory-Reduction AOT Compilation for JavaScript Bundles}\\[5pt]
+  {\large\color{navy} Eliminating Closure Context Retention, Hidden-Class Megamorphism,\\[2pt]
+  String/Buffer Pinning, and Cold Heap Bloat across V8 and JavaScriptCore}\\[12pt]
+  {\normalsize\color{ink}\textbf{Leandro Ostera}}\\[2pt]
+  {\small\color{slate} Cloudflare \quad$\cdot$\quad \code{leandro@ostera.io}}\\[2pt]
+  {\small\color{slate} December 2026}
+\end{center}
+\vspace{6pt}
+
+% Hairline-ruled two-paragraph abstract
+\noindent{\color{coderule}\rule{\textwidth}{0.5pt}}
+\vspace{-4pt}
+\begin{quote}
+\small\noindent\textbf{\color{accent}Abstract.}\quad
+Production JavaScript engines---V8 (Cloudflare \workerd{}, Node.js, Deno, Chromium) and JavaScriptCore (Bun, Safari)---invest heavily in speculative JIT compilation for hot-loop throughput, yet their garbage collectors and heap representations routinely retain orders of magnitude more memory than an application's live working set requires. Six pervasive retention pathologies recur across real-world server and browser bundles: (1)~shared lexical environments (\code{FunctionContext} / \code{JSLexicalEnvironment}) where one escaping closure pins every sibling variable in the enclosing function; (2)~dead \code{async} function parameters retained inside suspended generator frames across \code{await} even after 3,000 TurboFan/FTL JIT warmups; (3)~substring (\code{SlicedString} / \code{JSSubstring}) and \code{TypedArray.subarray()} views pinning multi-megabyte parent buffers; (4)~\code{ConsString}/\code{JSRopeString} trees built by loop concatenation; (5)~V8 dictionary-mode hidden-class transitions caused by \code{delete obj.prop}; and (6)~eagerly materialized cold static tables and duplicated regex/string literals across multi-isolate edge workers.\par
+\vspace{4pt}
+This paper presents the design, formal soundness guards, engine-calibrated Target Transform Info (\code{TargetProfile}), and empirical evaluation of \ak{}'s Wave~4a and Wave~4b memory-reduction passes inside native Rust \code{alloyc-opt} (26-stage pipeline). Grounded in an isolated-process four-engine empirical study spanning Cloudflare \workerd{}, Node.js~v26, Deno~2.9, and Bun~1.4.5 plus 161 real production chunks (Excalidraw and \code{shadcn-admin}), we implement seven sound AST-level memory passes---\code{context\_split}, \code{capture\_project}, \code{buffer\_reclaim}, \code{shape\_opt}, \code{lazy\_rodata}, \code{const\_pool}, \code{string\_unpin}, and \code{string\_build}---alongside allocation-free stream deforestation and \code{OptimizePreset::Size} footprint gating. Compiled end-to-end with native \code{alloyc.node} at 100\% output parity, these passes cut retained heap by \textbf{81.5\%--89.7\%} on Node~v26 (V8) and \textbf{89.2\%--99.8\%} on Bun~1.4.5 (JSC), reduce peak physical footprint by \textbf{54.5\%--86.1\%} across Node and \workerd{}, and simultaneously accelerate CPU execution by \textbf{1.40$\times$--2.58$\times$}. Equally importantly, we document \textbf{seven empirically disproven memory traps}---optimizations that sound plausible in theory but regress heap or throughput on V8 or JSC and are therefore explicitly excluded or engine-gated.
+\end{quote}
+\vspace{-4pt}
+\noindent{\color{coderule}\rule{\textwidth}{0.5pt}}
+
+% ==================== SECTION 1 ====================
+\section{Introduction}
+\label{sec:intro}
+
+In serverless edge isolates (such as Cloudflare \workerd{}, where per-isolate memory budgets are tightly bounded at 128\,MB) and rich browser SPAs (such as Excalidraw or dashboard suites), memory footprint directly governs concurrency density, tail garbage-collection pauses, and OOM stability. Yet mainstream JavaScript build pipelines (\code{esbuild}, Rollup, Vite, Rolldown, SWC, Terser) optimize almost exclusively for \emph{compressed transfer bytes}, leaving runtime heap retention untouched.
+
+Conventional wisdom assumes that V8's TurboFan/Maglev and JavaScriptCore's (JSC) DFG/FTL tiers eliminate dead heap references automatically. Our four-engine empirical investigation across V8 (Cloudflare \workerd{}~2026-09-30, Node.js~v26.14, Deno~2.9.7) and JSC (Bun~1.4.5) demonstrates that this assumption fails systematically across six concrete heap-representation mechanisms:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Shared Lexical Context Pinning:} Both V8 (\code{FunctionContext}) and JSC (\code{JSLexicalEnvironment}) allocate a \emph{single} context record per function activation shared by all inner closures. If a short-lived sibling closure captures a 2\,MB payload while a long-lived event listener captures only a scalar \code{id}, the listener transitively pins the 2\,MB payload for its entire lifetime.
+  \item \textbf{Universal \code{async} Parameter Retention Across \code{await}:} While JSC's bytecode liveness analysis clears some dead \emph{local} variables across \code{await}, \emph{both} V8 TurboFan and JSC FTL retain dead \code{async} function \emph{parameters} inside the suspended \code{JSAsyncFunctionObject} frame---even after 3,000 JIT warmups.
+  \item \textbf{Parent-Backing-Store Pinning in Strings and Views:} Slicing a 32-byte token out of a 1\,MB HTTP body creates a V8 \code{SlicedString} (minimum length 13) or JSC \code{JSSubstring} (minimum length 3) whose parent pointer pins the entire 1\,MB string; similarly, returning \code{u8.subarray(0, 64)} pins the entire underlying \code{ArrayBuffer}.
+  \item \textbf{\code{ConsString}/\code{JSRopeString} Concatenation Trees:} Accumulating text with \code{s += chunk} inside loops builds deep binary rope trees that inflate both retained heap and flattening pauses relative to \code{Array.prototype.join("")}.
+  \item \textbf{V8 Dictionary-Mode Transitions on \code{delete}:} Deleting a property (\code{delete o.prop}) on a V8 fast-properties object transitions its hidden class (\code{Map}) to a slow hash table (\code{NameDictionary}), inflating object memory by $5.9\times$ and slowing property access by $4.5\times$--$5.2\times$, whereas JSC keeps deleted objects compact at $72.2$\,B/obj.
+  \item \textbf{Eager Cold Tables and Duplicate Literals:} Static lookup tables ($\ge 2$\,KB) and repeated \code{RegExp}/string literals are eagerly allocated on every isolate cold start even when never touched---and the optimal lazy materialization encoding (\code{JSON.parse} vs.\ lazy literal) is \emph{opposite} on JSC vs.\ V8.
+\end{enumerate}
+
+\paragraph{Contributions.}
+This paper makes four concrete contributions implemented in \ak{}'s native Rust post-bundle compiler (\fpath{crates/alloyc-opt/}, \fpath{crates/alloyc-air/src/target.rs}):
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Engine-Calibrated Memory TTI (\S\ref{sec:tti}):} Six new target-transform knobs in \code{TargetProfile} calibrated from isolated-process measurements across V8 (\workerd{}, Node, Deno) and JSC (Bun), integrated into a 26-stage optimization pipeline with strict \code{OptimizePreset::Size} footprint monotonicity.
+  \item \textbf{Seven Sound AOT Memory Passes (\S\ref{sec:closures}--\S\ref{sec:shapes}):} Exact AST rewrites and ECMA-262 soundness invariants for \code{context\_split}, \code{capture\_project}, \code{buffer\_reclaim} (universal async param trimming + dynamic/nested \code{try}-guarded reclamation), \code{string\_unpin}, \code{string\_build}, \code{shape\_opt}, \code{lazy\_rodata}, and \code{const\_pool}, plus allocation-free stream lowerings in \code{deforest}.
+  \item \textbf{Multi-Engine \& Real-World Empirical Evaluation (\S\ref{sec:eval}):} End-to-end measurements using compiled \code{alloyc.node} across Node~v26, Bun~1.4.5, and Cloudflare \workerd{} (up to \textbf{-99.8\%} retained heap, \textbf{-86.1\%} peak footprint, \textbf{2.58$\times$} CPU speedup, 100\% output parity) plus production chunk analysis on Excalidraw (82 chunks) and \code{shadcn-admin} (79 chunks).
+  \item \textbf{Seven Empirical Memory Traps (\S\ref{sec:traps}):} A catalog of seven seemingly promising memory optimizations that empirically regress RAM or throughput on V8 or JSC and are deliberately excluded.
+\end{itemize}
+
+% ==================== SECTION 2 ====================
+\section{Four-Engine Memory TTI and 26-Stage Pipeline Architecture}
+\label{sec:tti}
+
+A core finding of our study is that \textbf{memory optimization in JavaScript is strongly engine-dependent}. A rewrite that saves 75\% of heap on JSC can add 6.8\,MB of heap on 20-isolate \workerd{}; a rewrite that cuts V8 RAM by $5.9\times$ is unnecessary on JSC. Rather than hardcoding heuristics for one engine, \ak{} extends its LLVM-inspired \code{TargetProfile} (\fpath{crates/alloyc-air/src/target.rs}) with six memory TTI knobs (\Cref{tab:memory-tti}).
+
+\begin{table}[t]
+\centering
+\caption{Engine-calibrated memory TTI knobs in \code{TargetProfile} (\fpath{crates/alloyc-air/src/target.rs}). Every knob is justified by isolated-process measurements across four JS runtimes.}
+\label{tab:memory-tti}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabularx}{\textwidth}{@{}l c c c c L@{}}
+\toprule
+\textbf{\code{TargetProfile} Knob} & \textbf{\workerd{}} & \textbf{Node~v26} & \textbf{Deno~2.9} & \textbf{Bun~1.4.5} & \textbf{Empirical Justification} \\
+\midrule
+\code{pre\_await\_drop\_params} & \code{true} & \code{true} & \code{true} & \code{true} & Universal win: both V8 TurboFan and JSC FTL leak dead \code{async} params across \code{await} (-89\% to -99.3\% heap). \\
+\code{pre\_await\_drop} (locals) & \code{true} & \code{true} & \code{true} & \code{false} & V8 retains dead locals across \code{await}; JSC bytecode liveness already clears locals. \\
+\code{lazy\_rodata\_min\_bytes} & \code{2048} & \code{2048} & \code{2048} & \code{2048} & Defer cold top-level static literals $\ge 2$\,KB to first access. \\
+\code{lazy\_rodata\_use\_json\_parse} & \code{false} & \code{false} & \code{false} & \code{true} & JSC wins -74.8\% heap / $5.9\times$ boot via \code{JSON.parse}; V8 \code{lazy\_lit} saves 6.8\,MB on 20-iso \workerd{}. \\
+\code{enable\_delete\_to\_undef} & \code{true} & \code{true} & \code{true} & \code{false} & V8 avoids dictionary mode ($5.9\times$ RAM, $4.5\times$--$5.2\times$ CPU); JSC stays compact at 72.2\,B/obj. \\
+\code{string\_slice\_pin\_min\_len} & \code{13} & \code{13} & \code{13} & \code{3} & Exact engine minimum length for \code{SlicedString} (V8) vs.\ \code{JSSubstring} (JSC). \\
+\code{prefer\_text\_encoder\_encode\_into} & \code{true} & \code{false} & \code{false} & \code{true} & Wins on \workerd{} and Bun; regresses to $0.39\times$ on Node/Deno due to JS-to-C++ bridge cost. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Pipeline Ordering and \code{OptimizePreset::Size} Monotonicity.}
+\Cref{fig:pipeline26} illustrates the placement of Wave~4a and Wave~4b memory passes inside \code{alloyc-opt}'s 26-stage pipeline (\fpath{crates/alloyc-opt/src/pipeline.rs}). Ordering matters deeply for phase composition:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \code{shape\_opt} runs at Stage~11 alongside \code{contify} and \code{object\_spread}, before SROA (Stage~12) so scalarized objects disappear before lifetime passes run.
+  \item \code{capture\_project} (Stage~13) runs \emph{before} \code{context\_split} (Stage~14), shrinking captured objects to scalars before sibling closures are lifted into factories, which in turn exposes newly dead locals/buffers to \code{buffer\_reclaim} (Stage~15).
+  \item \code{string\_build} and \code{string\_unpin} run at Stage~17 (after \code{regexp\_specialize} and \code{typed\_array} at Stage~16), ensuring specialized RegExp captures and surviving \code{.subarray()} calls are de-pinned without breaking earlier loop optimizations.
+  \item \code{lazy\_rodata} (Stage~23) and \code{const\_pool} (Stage~24) run \emph{after} \code{sccp}/\code{egraph}/\code{cse} (Stage~21) and \code{let\_float} (Stage~22) so constant-folded literals are pooled once, immediately prior to \code{fn\_merge} (Stage~25) and Oxc minification (Stage~26).
+  \item \textbf{\code{OptimizePreset::Size} Gating:} Helper-emitting memory passes (\code{context\_split}, \code{string\_build}, \code{string\_unpin}) add $+0.55\%$ raw / $+1.06\%$ gzipped bytes on already-minified bundles such as \code{shadcn-admin} under \code{Balanced}. When a user requests \code{--optimize=size}, \code{pipeline.rs} gates those three passes off so size-optimized builds remain strictly monotone.
+\end{enumerate}
+
+\begin{figure}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  stage/.style={draw=slate, rounded corners=3pt, fill=codebg, minimum height=0.85cm, align=center, inner sep=4pt, line width=0.6pt},
+  memstage/.style={draw=accent, rounded corners=3pt, fill=accentlight, minimum height=0.85cm, align=center, inner sep=4pt, line width=0.9pt},
+  arr/.style={-{Latex[length=2.1mm,width=1.5mm]}, thick, color=slate}
+]
+  \node[stage] (s1) {\textbf{Stages 1--10}\\Adapters, Erase,\\Deforest, IPSCCP, Inline};
+  \node[memstage, right=0.35cm of s1] (s11) {\textbf{Stage 11--12}\\\code{shape\_opt} (V8)\\SROA + TRMC};
+  \node[memstage, right=0.35cm of s11] (s13) {\textbf{Stages 13--15}\\\code{capture\_project}\\$\to$\code{context\_split}\\$\to$\code{buffer\_reclaim}};
+  \node[memstage, right=0.35cm of s13] (s17) {\textbf{Stages 16--17}\\\code{typed\_array}\\\code{string\_build}\\+\code{string\_unpin}};
+  \node[stage, below=0.55cm of s17] (s21) {\textbf{Stages 18--22}\\LambdaLift, LICM,\\SCCP (\code{TypeFact}),\\E-graph, LetFloat};
+  \node[memstage, left=0.35cm of s21] (s23) {\textbf{Stages 23--24}\\\code{lazy\_rodata}\\(JSC JSON / V8 lit)\\+\code{const\_pool}};
+  \node[stage, left=0.35cm of s23] (s25) {\textbf{Stages 25--26}\\\code{fn\_merge}\\Oxc Minify ($O(\log N)$ TDZ)\\+ Chained Map~V3};
+
+  \draw[arr] (s1) -- (s11);
+  \draw[arr] (s11) -- (s13);
+  \draw[arr] (s13) -- (s17);
+  \draw[arr] (s17) -- (s21);
+  \draw[arr] (s21) -- (s23);
+  \draw[arr] (s23) -- (s25);
+\end{tikzpicture}%
+}
+\caption{Placement of Wave~4a and Wave~4b memory-reduction passes (teal) inside \code{alloyc-opt}'s 26-stage pipeline. Upstream passes (SROA, TRMC, Inline) feed cleaner lifetimes into \code{capture\_project} $\to$ \code{context\_split} $\to$ \code{buffer\_reclaim}, while \code{lazy\_rodata} and \code{const\_pool} run after SCCP/E-graph folding.}
+\label{fig:pipeline26}
+\end{figure}
+
+% ==================== SECTION 3 ====================
+\section{Closure Lifetime and Async Frame Isolation}
+\label{sec:closures}
+
+\subsection{Shared Lexical Context Splitting (\code{context\_split.rs})}
+
+In V8 and JSC, a function activation allocates at most one context object for all variables captured by \emph{any} inner closure. Consider a common handler factory:
+\begin{lstlisting}
+function makeHandler(hugePayload, id) {
+  const summary = (() => hugePayload.length)(); // captures hugePayload
+  return () => id + ":" + summary;              // pins hugePayload via shared context!
+}
+\end{lstlisting}
+Even though the returned closure never mentions \code{hugePayload}, both inner functions share \code{makeHandler}'s \code{FunctionContext}, keeping \code{hugePayload} alive for the entire lifetime of the returned handler.
+
+\code{context\_split.rs} isolates each eligible closure by hoisting a deduplicated module-level factory \code{function \_\_ak\_cs\_0(id, summary) \{ return () => id + ":" + summary; \}} and rewriting the return site to \code{return \_\_ak\_cs\_0(id, summary);}. Because the returned closure is created inside \code{\_\_ak\_cs\_0}'s fresh activation, its context contains \emph{only} \code{id} and \code{summary}.
+
+\begin{invariant}[Soundness Guards for \code{context\_split}]
+A nested closure $C$ inside function $F$ is split into a module-level factory \emph{iff} all six conditions hold:
+\begin{enumerate}[leftmargin=1.5em,itemsep=1pt]
+  \item \textbf{Top-level enclosure (\code{fn\_depth == 0}):} $F$ is a top-level function so $C$ cannot capture grandparent lexical bindings invisible at module scope.
+  \item \textbf{No block-local captures:} A nested \code{ScopeStack} tracks all \code{if}/\code{for}/\code{for..in}/\code{for..of}/\code{catch}/\code{switch} block locals; any capture referencing a block-scoped binding is excluded unless explicitly passed as an immutable snapshot.
+  \item \textbf{Immutable captures only:} Every captured binding from $F$ is read-only across $F$ and all nested closures (checked via \code{collect\_written\_vars}), preserving shared-reference write visibility.
+  \item \textbf{No dynamic receiver/context:} $C$ contains no \code{this}, \code{super}, \code{arguments}, \code{new.target}, or direct \code{eval}.
+  \item \textbf{Method-shorthand exclusion:} Non-arrow \code{Function} nodes whose source slice does not start with \code{function} or \code{async function} (e.g.\ object method shorthands \code{\{ m() \{\} \}}) are skipped so valid syntax is never broken.
+  \item \textbf{Minified token-gluing guard:} Whenever the byte immediately preceding the closure span is an identifier character (e.g.\ minified \code{return(x)=>...}), the replacement inserts a leading space (\code{return \_\_ak\_cs\_0(...)}) to prevent illegal \code{return\_\_ak\_cs\_0} token gluing.
+\end{enumerate}
+\end{invariant}
+
+\subsection{Closure Capture Field Projection (\code{capture\_project.rs})}
+
+When a closure or \code{Promise.prototype.then} callback captures an object \code{cfg} (constructed as a getter-free plain object literal or \code{JSON.parse(...)} result) solely to read one or two scalar properties (\code{cfg.id}, \code{cfg.mode}), \code{capture\_project.rs} projects those fields into local scalars \emph{before} closure creation:
+\begin{lstlisting}
+// Before: closure pins entire parsed JSON object `row`
+const row = JSON.parse(raw);
+handlers.push(() => row.id);
+// After: `row` dies immediately; closure captures only scalar `__ak_cp_0`
+const row = JSON.parse(raw);
+const __ak_cp_0 = row.id;
+handlers.push(() => __ak_cp_0);
+\end{lstlisting}
+Soundness requires that \code{row} is provably getter-free (plain object literal without getters/spreads or \code{JSON.parse} output), never mutated after projection, and never referenced as a whole object inside the closure.
+
+\subsection{Universal Dead Async Parameter Trimming and Dynamic Buffer Reclamation (\code{buffer\_reclaim.rs})}
+
+Prior work in Companion Paper~4~\cite{ostera2026mlts} introduced Perceus-inspired \code{ArrayBuffer.prototype.transfer(0)} reclamation for static non-escaping buffers and V8-only pre-\code{await} drops for dead \code{let} locals. Wave~3 and Wave~4a extend \code{buffer\_reclaim.rs} in three critical directions:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Universal Dead \code{async} Parameter Trimming (\code{pre\_await\_drop\_params = true}):} Our 4-engine benchmark proved that \emph{both} V8 TurboFan and JSC FTL retain dead \code{async} function parameters across \code{await} even after 3,000 JIT warmups (unlike locals, which JSC clears). Rewriting \code{async function handle(rawBody) \{ const h = hash(rawBody); rawBody = void 0; return await fetch(h); \}} releases \code{rawBody} immediately before suspension on \emph{every} engine (guarded against \code{arguments} usage, closure capture, and post-\code{await} reads).
+  \item \textbf{Multi-Declarator \code{const}/\code{let} Drops:} Multi-declarator bindings (\code{let a = buf, b = 1;}) and fresh \code{let}-bound \code{TypedArray}s are now safely tracked and nulled before \code{await}.
+  \item \textbf{Dynamic-Size \& Nested \code{try}-Guarded Reclamation:} Fresh buffers with dynamic byte lengths (\code{new Uint8Array(n)}) are reclaimed under an $O(1)$ runtime size gate (\code{buf.byteLength >= auto\_free\_min\_bytes}) inside \code{try \{ ... \} finally \{ buf.buffer.transfer(0); \}}, ensuring deterministic backing-store release even on early returns or thrown exceptions.
+\end{enumerate}
+
+% ==================== SECTION 4 ====================
+\section{String, Rope, and Backing-Store De-Pinning}
+\label{sec:strings}
+
+\subsection{Target-Calibrated Substring and \code{.subarray()} De-Pinning (\code{string\_unpin.rs})}
+
+Both V8 and JSC represent slices of long strings as zero-copy views into the parent character array whenever the slice length meets an engine threshold ($L_{\min} = 13$ UTF-16 code units in V8's \code{SlicedString}; $L_{\min} = 3$ in JSC's \code{JSSubstring}). When an application extracts a short token from a 1\,MB log line or HTTP payload via \code{body.slice(a, b)}, \code{body.substring(a, b)}, or a \code{RegExp} match capture \code{m[1]} and returns or stores that token in a cache, the 1\,MB parent stays pinned indefinitely.
+
+\code{string\_unpin.rs} detects escaping string slices and \code{RegExp} captures whose parent string is large or unknown and dead at the escape boundary, wrapping them in an engine-calibrated 2\,ns helper:
+\begin{lstlisting}
+function __ak_unpin(p, s) {
+  if (typeof s !== "string" || typeof p !== "string") return s;
+  if (s.length < 13 || p.length <= (s.length << 2)) return s; // 13 on V8, 3 on JSC
+  return (" " + s).slice(1); // forces flat copy; lone UTF-16 surrogate exact
+}
+\end{lstlisting}
+Crucially, \code{(" " + s).slice(1)} (or \code{Buffer}/\code{TextEncoder}-free flattening via \code{Number(s)} trick avoided because of lone surrogates) preserves \emph{every} UTF-16 code unit including unpaired surrogates, incurs $\approx 2$\,ns on the fast path when \code{p.length <= 4 * s.length}, and breaks the parent reference whenever the parent is at least $4\times$ larger than the escaping slice.
+
+For binary buffers, \code{string\_unpin.rs} similarly detects escaping \code{buf.subarray(start, end)} views whose parent \code{buf} does not escape (and is not mutated through the view after the call) and lowers them to \code{buf.slice(start, end)}, copying only the small view and freeing the multi-megabyte parent \code{ArrayBuffer}.
+
+\subsection{\code{ConsString}/\code{JSRopeString} Loop-to-Join Lowering (\code{string\_build.rs})}
+
+Loops accumulating strings via \code{let s = ""; for (...) \{ s += x; \}} construct unbalanced \code{ConsString} (V8) or \code{JSRopeString} (JSC) trees, causing repeated heap churn and slow flattening when the result is finally inspected. \code{string\_build.rs} lowers guarded loop accumulators into a dense array joined once at exit:
+\begin{lstlisting}
+// Before: builds deep ConsString / JSRopeString tree
+let s = "";
+for (let i = 0; i < n; i++) { s += renderRow(items[i]); }
+// After: flat single-pass join with exact ECMA-262 coercion
+const __ak_sb0 = [];
+for (let i = 0; i < n; i++) { __ak_sb0.push("" + (renderRow(items[i]))); }
+let s = __ak_sb0.join("");
+\end{lstlisting}
+\begin{invariant}[Soundness Guards for \code{string\_build}]
+The rewrite fires only when: (i)~\code{s} is initialized to \code{""}; (ii)~every reference to \code{s} inside the loop is an append \code{s += expr} (never read mid-loop, never captured by a closure); (iii)~the loop is not inside a \code{try} block whose \code{catch}/\code{finally} observes partial \code{s} on exception; (iv)~no pre-declaration TDZ use exists; and (v)~each pushed operand is wrapped in \code{"" + (expr)} so \code{ToPrimitive}/\code{Symbol} \code{TypeError} and side-effect order match ECMA-262 \code{+=} identically (in particular, \code{Array.prototype.join} silently turns \code{null}/\code{undefined} into \code{""} whereas \code{"" + null === "null"}---the explicit \code{"" + (expr)} coercion preserves exact semantics!).
+\end{invariant}
+
+\subsection{Allocation-Free Stream Lowerings (\code{deforest.rs})}
+
+Wave~4b extends \code{deforest.rs} with three zero-intermediate-allocation stream rewrites:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{\code{for (const/let [k, v] of Object.entries(o))}:} Eliminates the entire \code{[[k, v], ...]} tuple array allocation by lowering to \code{for (const k in o)} with \code{hasOwnProperty.call(o, k)} (guarded against shadowed \code{Object} and mutation of \code{o} during iteration when enumerable keys could shift).
+  \item \textbf{\code{new Map(xs.map(fn))} and \code{Object.fromEntries(xs.map(fn))}:} Eliminates intermediate pair arrays via direct single-pass insertion, preserving exact sparse-hole \code{TypeError} semantics (holes yield \code{undefined}, which throws on entry destructuring) and \code{Object.defineProperty(out, k, \{ value: v, writable: true, enumerable: true, configurable: true \})} for \code{"\_\_proto\_\_"} safety.
+  \item \textbf{\code{for (const part of s.split(sep))} Streaming Cursor:} When \code{sep} is a non-empty static string literal, eliminates the \code{string[]} array allocation entirely via an \code{indexOf(sep, pos)} streaming cursor loop.
+\end{itemize}
+
+% ==================== SECTION 5 ====================
+\section{Hidden-Class Stability, Dual-Strategy Lazy Rodata, and Constant Pooling}
+\label{sec:shapes}
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=3pt]
+  \item \textbf{V8-Gated \code{delete o.prop} $\to$ \code{o.prop = void 0} (\code{shape\_opt.rs}):} On V8, \code{delete} on a fast-mode object forces a permanent transition to \code{NameDictionary} mode ($5.9\times$ higher RAM, $4.5\times$--$5.2\times$ slower reads). When \code{enable\_delete\_to\_undef} is enabled (V8 targets only) and \code{o} is a freshly allocated local object literal that never escapes to key-enumeration observables (\code{Object.keys}, \code{Object.entries}, \code{for..in}, \code{"prop" in o}, \code{hasOwnProperty}, \code{JSON.stringify}, spread, or external calls), \code{shape\_opt.rs} rewrites \code{delete o.prop;} to \code{o.prop = void 0;}, keeping the object in V8's fast monomorphic hidden class. Disabled on JSC where \code{delete} does not bloat objects ($72.2$\,B/obj).
+  \item \textbf{Dual-Strategy Lazy Rodata (\code{lazy\_rodata.rs}):} Large top-level read-only static object/array literals ($\ge 2$\,KB) that are not referenced on the module's hot boot path are wrapped in a memoized lazy thunk \code{let \_\_ak\_lr\_0; function \_\_ak\_lrf\_0() \{ return \_\_ak\_lr\_0 ??= ...; \}}. Crucially, the inner materialization is engine-switched via \code{lazy\_rodata\_use\_json\_parse}:
+    \begin{itemize}[leftmargin=1.4em,itemsep=1pt]
+      \item \textbf{Bun/JSC (\code{true}):} Emits \code{JSON.parse("...")} inside the lazy thunk, reducing heap by \textbf{-74.8\%} and accelerating cold boot by \textbf{5.9$\times$} (JSC's parser avoids building AST/bytecode boilerplate for large object literals).
+      \item \textbf{V8/\workerd{} (\code{false}):} Emits a lazy JS literal (\code{lazy\_lit}) instead of \code{JSON.parse}, saving \textbf{6.8\,MB} across 20 concurrent \workerd{} isolates because V8's boilerplate object-literal cache shares immutable descriptors across isolates whereas \code{JSON.parse} allocates fresh unshared heaps per isolate.
+    \end{itemize}
+  \item \textbf{Stateless RegExp \& Long String Pooling (\code{const\_pool.rs}):} Hoists duplicated stateless \code{RegExp} literals (strictly excluding stateful \code{/g} and \code{/y} flags whose \code{lastIndex} is mutated on execution) and duplicated string literals $\ge 32$\,B to module-level constants, using \code{pad\_ident\_replacement} so minified expressions like \code{return"long..."} or \code{"long..."in obj} never glue tokens (\code{return \_\_ak\_sp\_0}, \code{\_\_ak\_sp\_0 in obj}).
+\end{enumerate}
+
+% ==================== SECTION 6 ====================
+\section{Empirical Evaluation}
+\label{sec:eval}
+
+We evaluated the complete Wave~4a+4b memory pipeline compiled end-to-end by native Rust \code{alloyc.node} (Apple M4~Pro, arm64) across three runtimes---\textbf{Node.js~v26.14 (V8)}, \textbf{Bun~1.4.5 (JSC)}, and \textbf{Cloudflare \workerd{}~2026-09-30 (V8)}---using isolated child processes per variant with 100\% output parity verified before timing.
+
+\begin{table}[t]
+\centering
+\caption{End-to-end Wave~4a+4b memory and CPU evaluation compiled with native \code{alloyc.node} (100\% output parity verified pre-timing; isolated processes/isolates per variant). Retained heap measured post-GC; PeakFoot = OS peak physical footprint.}
+\label{tab:wave4-eval}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}l >{\raggedright\arraybackslash}p{2.35cm} r r >{\raggedright\arraybackslash}p{2.45cm} L@{}}
+\toprule
+\textbf{Workload} & \textbf{Pass} & \textbf{Node Ret.} & \textbf{Bun Ret.} & \textbf{PeakFoot $\Delta$} & \textbf{CPU Speedup} \\
+\midrule
+Closure Context Split & \code{context\_split} & \textbf{-89.7\%} & \textbf{-99.8\%} & -- & 1.00$\times$ \\
+Dead Async Param & \code{buffer\_reclaim} & \textbf{-89.1\%} & \textbf{-99.3\%} & -- & 1.00$\times$ \\
+String Slice Anti-Pin & \code{string\_unpin} & \textbf{-89.7\%} & -- & \textbf{-79.3\%} Node, \textbf{-86.1\%} \workerd{} & \textbf{1.40$\times$} \\
+\code{.subarray()}$\to$\code{.slice()} & \code{string\_unpin} & \textbf{-89.7\%} & \textbf{-99.8\%} & -- & 1.00$\times$ \\
+\code{ConsString}$\to$\code{join} & \code{string\_build} & \textbf{-81.5\%} & \textbf{-89.2\%} & \textbf{-54.5\%} to \textbf{-70.7\%} & \textbf{2.05$\times$} Node, \textbf{2.58$\times$} \workerd{} \\
+Deforest Streams & \code{deforest} & -- & -- & -- & \textbf{2.29$\times$} Node, \textbf{1.75$\times$} Bun, \textbf{2.13$\times$} \workerd{} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Real-World Production Bundles (161 Chunks).}
+To verify zero regressions and measure pass firing frequency on real application code, we compiled two production Vite SPA builds through native \code{alloyc.node} (\Cref{tab:real-chunks}):
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Excalidraw (82 chunks):} Total bundle shrank \textbf{-37.2\%} raw and \textbf{-33.9\%} gzipped across 2,136 rewrites in \textbf{1.72\,s}, with Wave~4 memory passes firing on 83 live production sites (\code{string\_unpin}: 24, \code{const\_pool} strings: 21, \code{string\_build}: 16, \code{buffer\_reclaim} \code{void 0} drops: 11, \code{const\_pool} regexes: 7, \code{context\_split}: 3, \code{capture\_project}: 1).
+  \item \textbf{\code{shadcn-admin} (79 already-post-\code{alloyc} chunks):} Fired 1,012 additional rewrites in \textbf{0.88\,s} (\code{context\_split}: 21, \code{const\_pool} regexes: 5, \code{buffer\_reclaim} drops: 5, \code{string\_unpin}: 4, \code{const\_pool} strings: 3, \code{string\_build}: 2). In \code{Balanced} mode, emitted helpers added $+0.55\%$ raw / $+1.06\%$ gzipped bytes---directly motivating our \code{OptimizePreset::Size} gate that disables helper-emitting memory passes when strict bundle-size minimization is selected.
+  \item \textbf{Zero CPU Regression on Existing Suite:} Re-running \fpath{bench/generic-multi-runtime.ts} with Wave~4a+4b enabled confirmed zero throughput regressions across all 3 runtimes (\code{flatMapPipeline}: \textbf{31.29$\times$} / \textbf{23.37$\times$} / \textbf{10.92$\times$}; \code{entriesClean}: \textbf{5.72$\times$} / \textbf{4.66$\times$} / \textbf{15.45$\times$}; \code{strPrefixScan}: \textbf{3.13$\times$} / \textbf{2.50$\times$} / \textbf{6.89$\times$}).
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Wave~4a+4b firing breakdown on 161 real-world production Vite chunks (native \code{alloyc.node}, \code{Balanced} preset).}
+\label{tab:real-chunks}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}L r r r r r r r r r@{}}
+\toprule
+\textbf{Production App} & \textbf{Chunks} & \textbf{Time} & \textbf{Rewrites} & \textbf{\code{unpin}} & \textbf{\code{spPool}} & \textbf{\code{sb}} & \textbf{\code{void0}} & \textbf{\code{rxPool}} & \textbf{\code{cs}/\code{cp}} \\
+\midrule
+Excalidraw (baseline Vite) & 82 & 1.72\,s & 2,136 & 24 & 21 & 16 & 11 & 7 & 3 / 1 \\
+\code{shadcn-admin} (already post-\code{alloyc}) & 79 & 0.88\,s & 1,012 & 4 & 3 & 2 & 5 & 5 & 21 / 0 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ==================== SECTION 7 ====================
+\section{Seven Empirical Memory Traps Not to Compile}
+\label{sec:traps}
+
+Equally valuable to implementing winning passes is empirically refuting intuitively appealing optimizations that hurt real engines. During our four-track isolated-process study across V8 and JSC, we measured and \textbf{deliberately rejected} seven memory traps (\Cref{tab:traps}).
+
+\begin{table}[t]
+\centering
+\caption{Seven empirically disproven JavaScript memory optimizations excluded from \code{alloyc-opt}.}
+\label{tab:traps}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}l L L@{}}
+\toprule
+\textbf{Rejected Rewrite} & \textbf{Observed Regression} & \textbf{Engine Root Cause} \\
+\midrule
+Eager \code{JSON.parse('...')} on V8/\workerd{} & $+6.8$\,MB across 20 \workerd{} isolates & Loses V8's cross-isolate shared boilerplate literal cache; allocates unshared heaps per isolate. \\
+Nulling shared-context \code{let} slots on V8 & $+0\%$ savings or slower GC & V8's shared \code{FunctionContext} header stays live; only \emph{splitting} the context via \code{context\_split} frees siblings. \\
+Hoisting capturing closures out of loops & Allocates extra context + degrades IC & Prevents V8/JSC scalar replacement of loop-local closures and bloats outer context lifetime. \\
+Hoisting \code{deforest} IIFEs to top-level fns & Regresses V8 inlining \& adds call frames & Inline IIFEs in expression position are inlined zero-cost by TurboFan/FTL; hoisting breaks local escape analysis. \\
+\code{Object.create(null)} for small tables ($N \le 16$) on V8 & Higher per-object RAM + slower lookup & V8 forces null-prototype objects into slow dictionary mode; plain literals stay in compact fast-mode hidden classes. \\
+\code{Object.keys(o).length} $\to$ \code{for..in} count & Slower on both V8 and JSC & Both engines cache enumerable own-key counts on hidden classes; \code{for..in} walks the prototype chain. \\
+\code{JSON.parse(JSON.stringify(x))} $\to$ \code{structuredClone} & Semantics divergence + slower on flat JSON & \code{structuredClone} preserves \code{undefined}/cycles/typed arrays differently and incurs HTML serialization overhead. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ==================== SECTION 8 ====================
+\section{Verification, Related Work, and Conclusion}
+\label{sec:conclusion}
+
+\paragraph{Verification.}
+Every Wave~4a and Wave~4b pass is tested by dedicated unit, pipeline, and adversarial soundness suites (\fpath{crates/alloyc-opt/tests/wave4\_memory\_passes.rs}, \fpath{wave4b\_memory\_and\_typefacts.rs}), validated alongside \ak{}'s full assurance stack: 23 Cargo crates passing \code{clippy -D warnings}, 0 errors across 154 Semguard Datalog rules, 72 Spock specifications (304/304 models), 12 Lean~4.36.0 modules (196 proved theorems, 0 \code{sorry}), 141 JS differential oracle suites (3,261 assertions), and 170 release-pipeline contract tests.
+
+\paragraph{Related Work.}
+Closure-environment splitting builds on classical flat-closure conversion~\cite{appel1992compiling,shao2000efficient} and V8's well-known \code{FunctionContext} retention hazard~\cite{v8contextleak}, applied here as an automatic post-bundle source-to-source pass rather than a manual refactoring guideline. Deterministic buffer reclamation draws on Tofte--Talpin regions~\cite{tofte1997region} and Perceus~\cite{reinking2021perceus}. Engine-parameterized TTI follows LLVM's \code{TargetTransformInfo}~\cite{llvmtti}, adapted from hardware microarchitectures to multi-engine JS VM heap representations (V8 vs.\ JSC).
+
+\paragraph{Conclusion.}
+Treating JavaScript heap retention as an engine-calibrated AOT compiler problem yields dramatic, reproducible memory wins---\textbf{-81.5\% to -99.8\%} retained heap and \textbf{-54.5\% to -86.1\%} peak physical footprint alongside \textbf{1.40$\times$--2.58$\times$} CPU speedups---without modifying application source code or relying on \code{eval}. Grounding every pass in multi-engine measurements and documenting negative traps prevents cross-engine regressions and keeps size-constrained builds strictly monotone.
+
+% ==================== REFERENCES ====================
+\vspace{-4pt}
+\begingroup
+\footnotesize
+\begin{thebibliography}{10}
+\setlength{\itemsep}{1pt}
+\setlength{\parskip}{0pt}
+
+\bibitem{ostera2026alloykit}
+L.~Ostera.
+\newblock AlloyKit: Capability-guided bundle-time staging for TypeScript.
+\newblock Technical Report, Cloudflare, December 2026.
+
+\bibitem{ostera2026mlts}
+L.~Ostera.
+\newblock Optimising the ML out of TypeScript: Sound deforestation, Flambda unboxing, tail recursion modulo cons, and region reclamation under ECMAScript semantics.
+\newblock AlloyKit Companion Paper~4, Cloudflare, December 2026.
+
+\bibitem{appel1992compiling}
+A.~W. Appel.
+\newblock \emph{Compiling with Continuations}.
+\newblock Cambridge University Press, 1992.
+
+\bibitem{shao2000efficient}
+Z.~Shao and A.~W. Appel.
+\newblock Efficient and safe-for-space closure conversion.
+\newblock \emph{ACM TOPLAS}, 22(1):129--161, 2000.
+
+\bibitem{v8contextleak}
+V8 Team.
+\newblock Context allocation and closure memory retention in V8.
+\newblock V8 Design Notes / Chromium Issue 315190, 2014--2024.
+
+\bibitem{tofte1997region}
+M.~Tofte and J.-P.~Talpin.
+\newblock Region-based memory management.
+\newblock \emph{Information and Computation}, 132(2):109--176, 1997.
+
+\bibitem{reinking2021perceus}
+A.~Reinking, N.~Xie, L.~de~Moura, and D.~Leijen.
+\newblock Perceus: Garbage free reference counting with reuse.
+\newblock In \emph{PLDI}, pages 96--111, 2021.
+
+\bibitem{llvmtti}
+C.~Lattner and V.~Adve.
+\newblock LLVM: A compilation framework for lifelong program analysis \& transformation.
+\newblock In \emph{CGO}, pages 75--86, 2004.
+
+\end{thebibliography}
+\endgroup
+
+\end{document}

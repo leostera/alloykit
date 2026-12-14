@@ -109,3 +109,15 @@ references:
     institution:
       name: Cloudflare
     url: "https://github.com/leostera/alloykit/blob/main/paper/optimising-the-ml-out-of-typescript.pdf"
+  - type: report
+    title: "Engine-Calibrated Memory-Reduction AOT Compilation for JavaScript Bundles: Eliminating Closure Context Retention, Hidden-Class Megamorphism, String/Buffer Pinning, and Cold Heap Bloat across V8 and JavaScriptCore"
+    authors:
+      - family-names: Ostera
+        given-names: Leandro
+        email: leandro@ostera.io
+        affiliation: Cloudflare
+    year: 2026
+    month: 12
+    institution:
+      name: Cloudflare
+    url: "https://github.com/leostera/alloykit/blob/main/paper/memory-aware-js-aot-compilation.pdf"
