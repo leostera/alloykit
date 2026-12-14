@@ -27,6 +27,7 @@ TARGETS = {
     "aarch64-unknown-linux-musl": "linux-arm64",
     "x86_64-unknown-linux-musl": "linux-x64",
     "x86_64-pc-windows-msvc": "win32-x64",
+    "aarch64-pc-windows-msvc": "win32-arm64",
 }
 ARCHIVES = {f"alloyc-{t}.{'zip' if 'windows' in t else 'tar.gz'}" for t in TARGETS}
 SUMS = "SHA256SUMS.txt"
@@ -180,7 +181,7 @@ def tar_member(blob, name, cap=64 * MIB):
 
 
 def native_binary(target, work):
-    if TARGETS[target] == "win32-x64":
+    if TARGETS[target].startswith("win32-"):
         with zipfile.ZipFile(work / f"alloyc-{target}.zip") as archive:
             files = [i for i in archive.infolist() if not i.is_dir()]
             require(len(files) == 1 and files[0].filename.split("/")[-1] == "alloyc.exe"
@@ -199,13 +200,14 @@ def check_architecture(binary, platform_name):
         matches = binary[:6] == bytes.fromhex("7f454c460201") and int.from_bytes(binary[18:20], "little") == machine
     else:
         pe = int.from_bytes(binary[0x3c:0x40], "little")
-        matches = platform_name == "win32-x64" and binary[:2] == b"MZ" and binary[pe:pe + 6] == b"PE\x00\x00\x64\x86"
+        pe_header = {"win32-x64": b"PE\x00\x00\x64\x86", "win32-arm64": b"PE\x00\x00\x64\xaa"}.get(platform_name)
+        matches = pe_header is not None and binary[:2] == b"MZ" and binary[pe:pe + 6] == pe_header
     require(matches, f"wrong executable architecture: {platform_name}")
 
 
 def verified_host_binary(cli_tarball, work):
     host = None
-    cli_names = {p: f"package/vendor/{p}/" + ("alloyc.exe" if p == "win32-x64" else "alloyc")
+    cli_names = {p: f"package/vendor/{p}/" + ("alloyc.exe" if p.startswith("win32-") else "alloyc")
                  for p in TARGETS.values()}
     napi_names = {p: f"package/vendor/{p}/alloyc.node" for p in TARGETS.values()}
     expected_paths = sorted([*cli_names.values(), *napi_names.values()])
@@ -225,7 +227,7 @@ def verified_host_binary(cli_tarball, work):
             if platform_name == "darwin-arm64":
                 host = binary
     require(host is not None, "macOS ARM64 binary missing")
-    print("All five native binaries and N-API addons match their npm payload and architecture", flush=True)
+    print("All six native binaries and N-API addons match their npm payload and architecture", flush=True)
     return host
 
 

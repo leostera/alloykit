@@ -43,6 +43,12 @@ export const TARGETS = {
     bin: "alloyc.exe",
     napi: "alloyc.node",
   },
+  "aarch64-pc-windows-msvc": {
+    vendorDir: "win32-arm64",
+    os: "win32",
+    bin: "alloyc.exe",
+    napi: "alloyc.node",
+  },
 };
 
 function workspaceVersion() {

@@ -106,9 +106,9 @@ describe("release boundary parsers", () => {
   for (const invalid of ["abc", "A".repeat(40), "a".repeat(39), source + "\n"]) {
     test("reject source " + JSON.stringify(invalid), () => expect(() => parseSha(invalid)).toThrow());
   }
-  test("workspace24, vendor5, npm7 explicit", () => {
+  test("workspace24, vendor6, npm7 explicit", () => {
     expect(WORKSPACE_CRATES).toHaveLength(24);
-    expect(Object.keys(TARGETS)).toHaveLength(5);
+    expect(Object.keys(TARGETS)).toHaveLength(6);
     expect(NPM).toHaveLength(7);
   });
   test("scoped npm URLs match npm registry layout", () => {

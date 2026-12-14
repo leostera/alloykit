@@ -9,6 +9,7 @@ const PLATFORMS = {
   "linux:x64": "linux-x64/alloyc",
   "linux:arm64": "linux-arm64/alloyc",
   "win32:x64": "win32-x64/alloyc.exe",
+  "win32:arm64": "win32-arm64/alloyc.exe",
 };
 
 const NAPI_ADDONS = {
@@ -17,6 +18,7 @@ const NAPI_ADDONS = {
   "linux:x64": "linux-x64/alloyc.node",
   "linux:arm64": "linux-arm64/alloyc.node",
   "win32:x64": "win32-x64/alloyc.node",
+  "win32:arm64": "win32-arm64/alloyc.node",
 };
 
 function findWorkspaceBinary() {

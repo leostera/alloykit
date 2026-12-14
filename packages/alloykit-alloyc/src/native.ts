@@ -172,6 +172,7 @@ const VENDOR_PLATFORMS: Record<string, { readonly bin: string; readonly napi: st
   "linux:x64": { bin: "linux-x64/alloyc", napi: "linux-x64/alloyc.node" },
   "linux:arm64": { bin: "linux-arm64/alloyc", napi: "linux-arm64/alloyc.node" },
   "win32:x64": { bin: "win32-x64/alloyc.exe", napi: "win32-x64/alloyc.node" },
+  "win32:arm64": { bin: "win32-arm64/alloyc.exe", napi: "win32-arm64/alloyc.node" },
 };
 
 const napiCache = new Map<string, LoadedNapiAddon | null>();

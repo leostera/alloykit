@@ -72,7 +72,7 @@ async function inspectPayloads(root: string, manifest: Manifest): Promise<void> 
   }
   const vendor = await tarFiles(localFile(root, manifest.npm["@alloykit/alloyc"]!.path));
   const expectedPaths = Object.values(TARGETS).flatMap(p => [
-    `package/vendor/${p}/${p === "win32-x64" ? "alloyc.exe" : "alloyc"}`,
+    `package/vendor/${p}/${p.startsWith("win32-") ? "alloyc.exe" : "alloyc"}`,
     `package/vendor/${p}/alloyc.node`,
   ]);
   requireThat(sameNames([...vendor.keys()].filter(p => p.startsWith("package/vendor/")), expectedPaths), "unexpected vendor file inventory");
@@ -81,7 +81,7 @@ async function inspectPayloads(root: string, manifest: Manifest): Promise<void> 
     const native = target.includes("windows") ? await zipMember(join(root, path))
       : await tarMember(localFile(root, path), "alloyc");
     requireThat(native.byteLength > 0 && native.byteLength <= 64 * 1024 * 1024, "native binary exceeds verifier size contract");
-    const file = vendor.get(`package/vendor/${platform}/${platform === "win32-x64" ? "alloyc.exe" : "alloyc"}`)!;
+    const file = vendor.get(`package/vendor/${platform}/${platform.startsWith("win32-") ? "alloyc.exe" : "alloyc"}`)!;
     requireThat(hash(new Uint8Array(await file.arrayBuffer())) === hash(native), `vendor/archive differs: ${target}`);
     const napi = vendor.get(`package/vendor/${platform}/alloyc.node`)!;
     const napiBytes = new Uint8Array(await napi.arrayBuffer());

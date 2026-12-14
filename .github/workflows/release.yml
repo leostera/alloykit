@@ -78,6 +78,13 @@ jobs:
             bin: alloyc.exe
             napi_lib: alloyc_napi.dll
             arch: X64
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            napi_target: aarch64-pc-windows-msvc
+            bin: alloyc.exe
+            napi_lib: alloyc_napi.dll
+            arch: ARM64
+            no_gc: true
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
@@ -101,6 +108,7 @@ jobs:
           ACTUAL_ARCH: ${{ runner.arch }}
         run: test "$ACTUAL_ARCH" = "$EXPECTED_ARCH"
       - name: Bootstrap checksum-pinned cargo-gc v0.2
+        if: "!matrix.no_gc"
         run: bun .github/scripts/release-ci.ts bootstrap-gc
       - name: Install musl tools
         if: matrix.musl
@@ -112,11 +120,17 @@ jobs:
           NAPI_TARGET: ${{ matrix.napi_target }}
           BIN: ${{ matrix.bin }}
           NAPI_LIB: ${{ matrix.napi_lib }}
+          NO_GC: ${{ matrix.no_gc }}
           CARGO_PROFILE_RELEASE_DEBUG: "0"
           CARGO_PROFILE_RELEASE_STRIP: symbols
         run: |
-          cargo gc build --release --locked -p alloyc-cli --target "$TARGET"
-          cargo gc build --release --locked -p alloyc-napi --target "$NAPI_TARGET"
+          if [ "$NO_GC" = "true" ]; then
+            cargo build --release --locked -p alloyc-cli --target "$TARGET"
+            cargo build --release --locked -p alloyc-napi --target "$NAPI_TARGET"
+          else
+            cargo gc build --release --locked -p alloyc-cli --target "$TARGET"
+            cargo gc build --release --locked -p alloyc-napi --target "$NAPI_TARGET"
+          fi
           bun .github/scripts/release-ci.ts binary-version --version "${GITHUB_REF_NAME#v}" --binary "./target/$TARGET/release/$BIN"
           printf 'const CFG = { a: 40, b: 2 }; export const n = CFG.a + CFG.b;\n' > "$RUNNER_TEMP/smoke.mjs"
           out=$("./target/$TARGET/release/$BIN" "$RUNNER_TEMP/smoke.mjs")
