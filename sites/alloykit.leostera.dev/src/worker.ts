@@ -343,6 +343,7 @@ interface PageOgMeta {
   readonly description: string;
   readonly url: string;
   readonly image: string;
+  readonly imageAlt: string;
 }
 
 const PAGE_OG_META: Record<string, PageOgMeta> = {
@@ -351,33 +352,43 @@ const PAGE_OG_META: Record<string, PageOgMeta> = {
     description:
       "Verified bundle, throughput, memory, and cold-boot benchmarks across 27 real apps and libraries on Cloudflare workerd, Node v26, Bun, Apple JSC, and Chromium — with zero code changes.",
     url: "https://alloykit.leostera.dev/benchmarks",
-    image: "https://alloykit.leostera.dev/og-benchmarks.png",
+    image: "https://alloykit.leostera.dev/og-v2/benchmarks.png",
+    imageAlt:
+      "A smiling rainbow triangle with speed lines and little stars above Benchmarks — Bundle size, speed, and memory by runtime. alloykit.leostera.dev/benchmarks",
   },
   "/correctness": {
     title: "Correctness — AlloyKit",
     description:
       "25,841 passing checks with 0 regressions across 5 methodologies: upstream test suites, differential oracles & fuzzing, real open-source apps, production edge verification, and Spock + Lean 4 proofs.",
     url: "https://alloykit.leostera.dev/correctness",
-    image: "https://alloykit.leostera.dev/og-correctness.png",
+    image: "https://alloykit.leostera.dev/og-v2/correctness.png",
+    imageAlt:
+      "A smiling rainbow triangle with a green check mark and little stars above Correctness — How we test the compiler. alloykit.leostera.dev/correctness",
   },
   "/play": {
     title: "Live Playground — AlloyKit",
     description: "Try AlloyKit live on your own TypeScript code right in the browser.",
     url: "https://alloykit.leostera.dev/play",
-    image: "https://alloykit.leostera.dev/og-play.png",
+    image: "https://alloykit.leostera.dev/og-v2/play.png",
+    imageAlt:
+      "A smiling rainbow triangle with angle brackets and little stars above Playground — Try AlloyKit in your browser. alloykit.leostera.dev/play",
   },
   "/try": {
     title: "Live Playground — AlloyKit",
     description: "Try AlloyKit live on your own TypeScript code right in the browser.",
     url: "https://alloykit.leostera.dev/play",
-    image: "https://alloykit.leostera.dev/og-play.png",
+    image: "https://alloykit.leostera.dev/og-v2/play.png",
+    imageAlt:
+      "A smiling rainbow triangle with angle brackets and little stars above Playground — Try AlloyKit in your browser. alloykit.leostera.dev/play",
   },
   "/research": {
     title: "Research & Proofs — AlloyKit",
     description:
       "Technical papers and formal verification behind AlloyKit's optimizing TypeScript compiler.",
     url: "https://alloykit.leostera.dev/research",
-    image: "https://alloykit.leostera.dev/og-research.png",
+    image: "https://alloykit.leostera.dev/og-v2/research.png",
+    imageAlt:
+      "A smiling rainbow triangle with round glasses and little stars above Research — Papers and proofs behind AlloyKit. alloykit.leostera.dev/research",
   },
 };
 
@@ -405,6 +416,10 @@ function rewriteHtmlOg(html: string, meta: PageOgMeta): string {
       `<meta property="og:image" content="${meta.image}" />`,
     )
     .replace(
+      /<meta\s+property="og:image:alt"\s+content="[^"]*"\s*\/>/,
+      `<meta property="og:image:alt" content="${meta.imageAlt}" />`,
+    )
+    .replace(
       /<meta\s+name="twitter:title"\s+content="[^"]*"\s*\/>/,
       `<meta name="twitter:title" content="${meta.title}" />`,
     )
@@ -415,6 +430,10 @@ function rewriteHtmlOg(html: string, meta: PageOgMeta): string {
     .replace(
       /<meta\s+name="twitter:image"\s+content="[^"]*"\s*\/>/,
       `<meta name="twitter:image" content="${meta.image}" />`,
+    )
+    .replace(
+      /<meta\s+name="twitter:image:alt"\s+content="[^"]*"\s*\/>/,
+      `<meta name="twitter:image:alt" content="${meta.imageAlt}" />`,
     );
 }
 

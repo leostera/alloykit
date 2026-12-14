@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import ts from "typescript";
 import rawBench from "../../../bench/results/multi-runtime.json";
+import cloudflareConfig from "../cloudflare.config.ts";
 import { evaluateExpressionSlice } from "../src/playground/evalSliceBrowser.ts";
 import { PLAYGROUND_EXAMPLES } from "../src/playground/examples.ts";
 import {
@@ -112,7 +113,23 @@ describe("alloykit.leostera.dev worker", () => {
     }
   });
 
-  test("rewrites per-page Open Graph metadata for /benchmarks, /play, /research, and /changelog", async () => {
+  test("ships 1200×630 PNGs for all six social cards", () => {
+    for (const page of ["home", "benchmarks", "correctness", "play", "research", "changelog"]) {
+      const png = readFileSync(resolve(import.meta.dir, `../public/og-v2/${page}.png`));
+      expect(png.toString("hex", 0, 8)).toBe("89504e470d0a1a0a");
+      expect(png.readUInt32BE(16)).toBe(1200);
+      expect(png.readUInt32BE(20)).toBe(630);
+    }
+  });
+
+  test("routes trailing slashes to the worker before the SPA fallback", () => {
+    const { worker } = cloudflareConfig({ isPreview: false, mode: "production" });
+    for (const path of ["/play/", "/try/", "/research/"]) {
+      expect(worker.assets.runWorkerFirst).toContain(path);
+    }
+  });
+
+  test("serves matching Open Graph and Twitter images for pages, aliases, and deep links", async () => {
     const indexHtml = await Bun.file(resolve(import.meta.dir, "../index.html")).text();
     const env = {
       ASSETS: {
@@ -124,19 +141,36 @@ describe("alloykit.leostera.dev worker", () => {
       },
     };
     const cases = [
-      ["/", "https://alloykit.leostera.dev/og.png"],
-      ["/benchmarks", "https://alloykit.leostera.dev/og-benchmarks.png"],
-      ["/correctness", "https://alloykit.leostera.dev/og-correctness.png"],
-      ["/play", "https://alloykit.leostera.dev/og-play.png"],
-      ["/research", "https://alloykit.leostera.dev/og-research.png"],
-      ["/changelog", "https://alloykit.leostera.dev/og-changelog.png"],
+      ["/", "home", "AlloyKit"],
+      ["/benchmarks", "benchmarks", "Benchmarks"],
+      ["/benchmarks/hono", "benchmarks", "Benchmarks"],
+      ["/correctness", "correctness", "Correctness"],
+      ["/correctness/property-fuzzing", "correctness", "Correctness"],
+      ["/play", "play", "Playground"],
+      ["/play/", "play", "Playground"],
+      ["/try", "play", "Playground"],
+      ["/try/", "play", "Playground"],
+      ["/research", "research", "Research"],
+      ["/research/", "research", "Research"],
+      ["/changelog", "changelog", "Changelog"],
+      ["/changelog/v0.1", "changelog", "Changelog"],
     ] as const;
-    for (const [path, expectedImg] of cases) {
+    for (const [path, image, title] of cases) {
+      const canonical = image === "play" ? "/play" : path.replace(/\/$/, "") || "/";
+      const expectedImg = `https://alloykit.leostera.dev/og-v2/${image}.png`;
       const res = await app.request(`https://alloykit.leostera.dev${path}`, undefined, env);
       expect(res.status).toBe(200);
       const html = await res.text();
+      expect(html).toContain(`property="og:url" content="https://alloykit.leostera.dev${canonical}"`);
       expect(html).toContain(`property="og:image" content="${expectedImg}"`);
+      const alt = html.match(/property="og:image:alt"\s+content="([^"]+)"/)?.[1];
+      expect(alt).toContain(`above ${title} —`);
+      expect(alt).toEndWith(image === "home" ? "alloykit.leostera.dev" : `alloykit.leostera.dev/${image}`);
+      expect(html).toContain('property="og:image:width" content="1200"');
+      expect(html).toContain('property="og:image:height" content="630"');
+      expect(html).toContain('name="twitter:card" content="summary_large_image"');
       expect(html).toContain(`name="twitter:image" content="${expectedImg}"`);
+      expect(html.match(/name="twitter:image:alt"\s+content="([^"]+)"/)?.[1]).toBe(alt);
     }
   });
 

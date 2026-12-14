@@ -13,6 +13,9 @@ import type { PostBlock, PostSection, ReleasePost } from "./types.ts";
 
 export const REPO = SITE_REPO_URL;
 const SITE_ORIGIN = "https://alloykit.leostera.dev";
+const CHANGELOG_IMAGE = `${SITE_ORIGIN}/og-v2/changelog.png`;
+const CHANGELOG_IMAGE_ALT =
+  "A smiling rainbow triangle and little stars above Changelog — What’s new in AlloyKit. alloykit.leostera.dev/changelog";
 
 function esc(s: string): string {
   return s
@@ -514,13 +517,15 @@ function pageShell(opts: {
   <meta property="og:description" content="${esc(opts.description)}" />
   <meta property="og:type" content="${opts.ogType ?? "website"}" />
   <meta property="og:url" content="${esc(opts.ogUrl)}" />
-  <meta property="og:image" content="https://alloykit.leostera.dev/og-changelog.png" />
+  <meta property="og:image" content="${CHANGELOG_IMAGE}" />
+  <meta property="og:image:alt" content="${CHANGELOG_IMAGE_ALT}" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="${esc(opts.ogTitle ?? opts.title)}" />
   <meta name="twitter:description" content="${esc(opts.description)}" />
-  <meta name="twitter:image" content="https://alloykit.leostera.dev/og-changelog.png" />
+  <meta name="twitter:image" content="${CHANGELOG_IMAGE}" />
+  <meta name="twitter:image:alt" content="${CHANGELOG_IMAGE_ALT}" />
   <link rel="icon" type="image/svg+xml" href="/alloykit.svg" />
   <style>${STYLES}</style>
 </head>
