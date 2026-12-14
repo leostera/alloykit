@@ -436,7 +436,7 @@ interface HeroBenchChartProps {
   onOpenBenchmarks?: (e: MouseEvent<HTMLAnchorElement>) => void;
 }
 
-export function HeroBenchChart({ onOpenBenchmarks }: HeroBenchChartProps) {
+export function HeroBenchChart(_props: HeroBenchChartProps) {
   const [runtime, setRuntime] = useState<HeroRuntimeId>("workerd");
   const [activeId, setActiveId] = useState<HeroChartTabId>("bundle");
   const [progress, setProgress] = useState(1);
@@ -580,7 +580,10 @@ export function HeroBenchChart({ onOpenBenchmarks }: HeroBenchChartProps) {
                             {formatRatioShort(row.ratio)}
                           </span>
                         ) : (
-                          <span className="bun-band-ratio is-inside">
+                          <span
+                            className="bun-band-ratio is-inside"
+                            style={{ left: "8px", color: "#ffffff" }}
+                          >
                             {formatRatioShort(row.ratio)}
                           </span>
                         )}
@@ -635,13 +638,6 @@ export function HeroBenchChart({ onOpenBenchmarks }: HeroBenchChartProps) {
                 </span>
                 {replaying ? "replaying…" : "replay in real time"}
               </button>
-              <a
-                href="/benchmarks"
-                className="bun-full-link"
-                onClick={onOpenBenchmarks}
-              >
-                all benchmarks →
-              </a>
             </div>
           </div>
         </div>
