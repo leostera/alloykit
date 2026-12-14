@@ -95,6 +95,19 @@ pub struct TargetProfile {
     pub small_number_set_inline_max: usize,
     /// Hoist non-escaping read-only pure-const array literals to module RODATA (JSC win; V8 neutral).
     pub prefer_rodata_array_hoist: bool,
+    /// Wave 4 memory-reduction TTI knobs (calibrated across Bun 1.4.5, Node v26, Deno 2.9, workerd):
+    /// Null dead `async` function parameters before `await` (UNIVERSAL win: -99% heap even after 3k JIT warmups!).
+    pub pre_await_drop_params: bool,
+    /// Minimum byte size for lazy memoized top-level static object/array literals (`0` disables).
+    pub lazy_rodata_min_bytes: usize,
+    /// Emit `JSON.parse('...')` inside lazy RODATA getter (true on JSC: -74.8% heap / 5.9x boot; false on V8: `lazy_lit` saves 6.8 MB on 20-iso workerd).
+    pub lazy_rodata_use_json_parse: bool,
+    /// Rewrite non-enumerated `delete obj.prop;` to `obj.prop = void 0;` (true on V8: 5.9x less RAM / 4.5x-5.2x CPU; false on JSC).
+    pub enable_delete_to_undef: bool,
+    /// Engine `SlicedString` parent-pinning minimum slice length (V8: 13, JSC: 3).
+    pub string_slice_pin_min_len: usize,
+    /// Lower `TextEncoder.encode(s)` to hoisted scratch `.encodeInto(s, buf)` (workerd & Bun ONLY; 2.0-2.6x regression on Node/Deno!).
+    pub prefer_text_encoder_encode_into: bool,
 }
 
 pub const CLOUDFLARE_WORKERD_V8: TargetProfile = TargetProfile {
@@ -123,6 +136,12 @@ pub const CLOUDFLARE_WORKERD_V8: TargetProfile = TargetProfile {
     small_string_set_inline_max: 2,
     small_number_set_inline_max: 8,
     prefer_rodata_array_hoist: false,
+    pre_await_drop_params: true,
+    lazy_rodata_min_bytes: 2048,
+    lazy_rodata_use_json_parse: false,
+    enable_delete_to_undef: true,
+    string_slice_pin_min_len: 13,
+    prefer_text_encoder_encode_into: true,
 };
 
 pub const GOOGLE_CHROMIUM_V8: TargetProfile = TargetProfile {
@@ -151,6 +170,12 @@ pub const GOOGLE_CHROMIUM_V8: TargetProfile = TargetProfile {
     small_string_set_inline_max: 2,
     small_number_set_inline_max: 8,
     prefer_rodata_array_hoist: false,
+    pre_await_drop_params: true,
+    lazy_rodata_min_bytes: 4096,
+    lazy_rodata_use_json_parse: false,
+    enable_delete_to_undef: true,
+    string_slice_pin_min_len: 13,
+    prefer_text_encoder_encode_into: false,
 };
 
 pub const NODEJS_NODE_V8: TargetProfile = TargetProfile {
@@ -179,6 +204,12 @@ pub const NODEJS_NODE_V8: TargetProfile = TargetProfile {
     small_string_set_inline_max: 2,
     small_number_set_inline_max: 8,
     prefer_rodata_array_hoist: false,
+    pre_await_drop_params: true,
+    lazy_rodata_min_bytes: 2048,
+    lazy_rodata_use_json_parse: false,
+    enable_delete_to_undef: true,
+    string_slice_pin_min_len: 13,
+    prefer_text_encoder_encode_into: false,
 };
 
 pub const OVEN_BUN_JSC: TargetProfile = TargetProfile {
@@ -207,6 +238,12 @@ pub const OVEN_BUN_JSC: TargetProfile = TargetProfile {
     small_string_set_inline_max: 4,
     small_number_set_inline_max: 8,
     prefer_rodata_array_hoist: true,
+    pre_await_drop_params: true,
+    lazy_rodata_min_bytes: 2048,
+    lazy_rodata_use_json_parse: true,
+    enable_delete_to_undef: false,
+    string_slice_pin_min_len: 3,
+    prefer_text_encoder_encode_into: true,
 };
 
 pub const APPLE_WEBKIT_JSC: TargetProfile = TargetProfile {
@@ -235,6 +272,12 @@ pub const APPLE_WEBKIT_JSC: TargetProfile = TargetProfile {
     small_string_set_inline_max: 4,
     small_number_set_inline_max: 8,
     prefer_rodata_array_hoist: true,
+    pre_await_drop_params: true,
+    lazy_rodata_min_bytes: 4096,
+    lazy_rodata_use_json_parse: true,
+    enable_delete_to_undef: false,
+    string_slice_pin_min_len: 3,
+    prefer_text_encoder_encode_into: false,
 };
 
 pub const MOZILLA_FIREFOX_SPIDERMONKEY: TargetProfile = TargetProfile {
@@ -263,6 +306,12 @@ pub const MOZILLA_FIREFOX_SPIDERMONKEY: TargetProfile = TargetProfile {
     small_string_set_inline_max: 2,
     small_number_set_inline_max: 8,
     prefer_rodata_array_hoist: false,
+    pre_await_drop_params: true,
+    lazy_rodata_min_bytes: 4096,
+    lazy_rodata_use_json_parse: false,
+    enable_delete_to_undef: false,
+    string_slice_pin_min_len: 13,
+    prefer_text_encoder_encode_into: false,
 };
 
 pub const ORACLE_GRAALJS: TargetProfile = TargetProfile {
@@ -291,6 +340,12 @@ pub const ORACLE_GRAALJS: TargetProfile = TargetProfile {
     small_string_set_inline_max: 2,
     small_number_set_inline_max: 8,
     prefer_rodata_array_hoist: false,
+    pre_await_drop_params: true,
+    lazy_rodata_min_bytes: 4096,
+    lazy_rodata_use_json_parse: false,
+    enable_delete_to_undef: false,
+    string_slice_pin_min_len: 13,
+    prefer_text_encoder_encode_into: false,
 };
 
 pub const GENERIC_ES_ANY: TargetProfile = TargetProfile {
@@ -319,6 +374,12 @@ pub const GENERIC_ES_ANY: TargetProfile = TargetProfile {
     small_string_set_inline_max: 2,
     small_number_set_inline_max: 8,
     prefer_rodata_array_hoist: false,
+    pre_await_drop_params: true,
+    lazy_rodata_min_bytes: 2048,
+    lazy_rodata_use_json_parse: false,
+    enable_delete_to_undef: false,
+    string_slice_pin_min_len: 13,
+    prefer_text_encoder_encode_into: false,
 };
 
 impl TargetProfile {

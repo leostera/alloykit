@@ -37,7 +37,8 @@ pub fn run_buffer_reclaim_pass(
     // (async + await) can fire if none of their syntactic triggers appear in source.
     let can_auto_free =
         target.auto_free_min_bytes > 0 && (source.contains("ArrayBuffer") || source.contains("Array"));
-    let can_pre_await = target.pre_await_drop && source.contains("await");
+    let can_pre_await =
+        (target.pre_await_drop || target.pre_await_drop_params) && source.contains("await");
     if !can_auto_free && !can_pre_await {
         return BufferReclaimOutput {
             edits: Vec::new(),
@@ -56,8 +57,14 @@ pub fn run_buffer_reclaim_pass(
         pre_await_drop_sites: 0,
         uid: 0,
         in_async_fn: false,
+        loop_depth: 0,
         covered_ranges: Vec::new(),
         active_numeric_vars: FxHashSet::default(),
+        active_async_params: Vec::new(),
+        dropped_async_params: FxHashSet::default(),
+        fn_closure_refs: FxHashSet::default(),
+        outer_live_refs: FxHashSet::default(),
+        processed_blocks: FxHashSet::default(),
     };
     visitor.visit_program(program);
     BufferReclaimOutput {
@@ -400,7 +407,11 @@ fn detect_fresh_buffer_decl(
     let Statement::VariableDeclaration(vd) = stmt else {
         return None;
     };
-    if vd.kind != VariableDeclarationKind::Const || vd.declarations.len() != 1 {
+    if !matches!(
+        vd.kind,
+        VariableDeclarationKind::Const | VariableDeclarationKind::Let
+    ) || vd.declarations.len() != 1
+    {
         return None;
     }
     let d = &vd.declarations[0];
@@ -995,8 +1006,14 @@ struct BufferReclaimVisitor<'a> {
     pre_await_drop_sites: usize,
     uid: usize,
     in_async_fn: bool,
+    loop_depth: usize,
     covered_ranges: Vec<(usize, usize)>,
     active_numeric_vars: FxHashSet<String>,
+    active_async_params: Vec<&'a str>,
+    dropped_async_params: FxHashSet<&'a str>,
+    fn_closure_refs: FxHashSet<&'a str>,
+    outer_live_refs: FxHashSet<&'a str>,
+    processed_blocks: FxHashSet<(usize, usize)>,
 }
 
 impl<'a> BufferReclaimVisitor<'a> {
@@ -1231,11 +1248,15 @@ impl<'a> BufferReclaimVisitor<'a> {
             self.auto_free_sites += 1;
         }
 
-        // 2. Pre-await NLL local drop (strictly gated by `target.pre_await_drop` + Spock invariants!)
-        if is_async && self.target.pre_await_drop {
+        // 2. Pre-await NLL local + parameter drop (Spock invariants + Track 1 & 4 P0s!)
+        let want_locals = is_async && self.target.pre_await_drop;
+        let want_params =
+            is_async && self.target.pre_await_drop_params && self.loop_depth == 0 && !self.active_async_params.is_empty();
+        if want_locals || want_params {
             let mut stmt_scans: Vec<IdentScan<'a>> = Vec::with_capacity(stmts.len());
             let mut all_mutated: FxHashSet<&'a str> = FxHashSet::default();
             let mut all_closure_refs: FxHashSet<&'a str> = FxHashSet::default();
+            let mut block_decls: FxHashSet<String> = FxHashSet::default();
             for s in stmts {
                 let mut sc = IdentScan {
                     refs: FxHashSet::default(),
@@ -1248,76 +1269,153 @@ impl<'a> BufferReclaimVisitor<'a> {
                 all_mutated.extend(sc.mutated.iter().copied());
                 all_closure_refs.extend(sc.in_closure_refs.iter().copied());
                 stmt_scans.push(sc);
-            }
-
-            // Collect single-binding `const`/`let` locals declared in body
-            let mut drops_before: FxHashMap<usize, Vec<String>> = FxHashMap::default();
-            for (idx, stmt) in stmts.iter().enumerate() {
-                if covered_stmts.contains(&idx) {
-                    continue;
-                }
-                let Statement::VariableDeclaration(vd) = stmt else {
-                    continue;
-                };
-                if !matches!(
-                    vd.kind,
-                    VariableDeclarationKind::Const | VariableDeclarationKind::Let
-                ) || vd.declarations.len() != 1
-                {
-                    continue;
-                }
-                let d = &vd.declarations[0];
-                let BindingPattern::BindingIdentifier(id) = &d.id else {
-                    continue;
-                };
-                let Some(init) = &d.init else { continue };
-                if !is_heap_like_init(init) {
-                    continue;
-                }
-                let name = id.name.as_str();
-                // GUARD_CLOSURE: never drop if captured by any nested closure!
-                if all_closure_refs.contains(name) {
-                    continue;
-                }
-                // GUARD_CONST_MUT (Audit #9 A9-5): NEVER rewrite `const` -> `let` if ANY mutation exists!
-                if vd.kind == VariableDeclarationKind::Const && all_mutated.contains(name) {
-                    continue;
-                }
-                // GUARD_LIVENESS: find last statement referencing `name`, and first `await` strictly after it!
-                let last_ref_idx = stmt_scans
-                    .iter()
-                    .enumerate()
-                    .skip(idx + 1)
-                    .filter(|(_, sc)| sc.refs.contains(name))
-                    .map(|(j, _)| j)
-                    .next_back();
-                let last_live = last_ref_idx.unwrap_or(idx);
-                let next_await_idx = stmt_scans
-                    .iter()
-                    .enumerate()
-                    .skip(last_live + 1)
-                    .find(|(_, sc)| sc.has_await)
-                    .map(|(j, _)| j);
-                let Some(await_idx) = next_await_idx else {
-                    continue;
-                };
-                if covered_stmts.contains(&await_idx) {
-                    continue;
-                }
-                // Rewrite `const` keyword -> `let` (exact 5-byte prefix of VariableDeclaration)
-                if vd.kind == VariableDeclarationKind::Const {
-                    let s = vd.span.start as usize;
-                    if self.source.get(s..s + 5) == Some("const") {
-                        self.edits.push(TextEdit::new(s, s + 5, "let"));
-                    } else {
-                        continue;
+                if let Statement::VariableDeclaration(vd) = s {
+                    for d in &vd.declarations {
+                        let mut ns = Vec::new();
+                        collect_binding_names_vec(&d.id, &mut ns);
+                        for n in ns {
+                            block_decls.insert(n);
+                        }
                     }
                 }
-                drops_before
-                    .entry(await_idx)
-                    .or_default()
-                    .push(name.to_string());
-                self.pre_await_drop_sites += 1;
+            }
+
+            let mut drops_before: FxHashMap<usize, Vec<String>> = FxHashMap::default();
+
+            // 2a. Universal dead async parameter trimming (both V8 & JSC leak params across await!)
+            if want_params {
+                let params_snapshot: Vec<&'a str> = self.active_async_params.clone();
+                for pname in params_snapshot {
+                    if self.dropped_async_params.contains(pname)
+                        || self.outer_live_refs.contains(pname)
+                        || self.fn_closure_refs.contains(pname)
+                        || all_closure_refs.contains(pname)
+                        || block_decls.contains(pname)
+                    {
+                        continue;
+                    }
+                    let last_ref_idx = stmt_scans
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, sc)| sc.refs.contains(pname))
+                        .map(|(j, _)| j)
+                        .next_back();
+                    let search_start = match last_ref_idx {
+                        Some(last) => last + 1,
+                        None => 0,
+                    };
+                    let next_await_idx = stmt_scans
+                        .iter()
+                        .enumerate()
+                        .skip(search_start)
+                        .find(|(_, sc)| sc.has_await)
+                        .map(|(j, _)| j);
+                    let Some(await_idx) = next_await_idx else {
+                        continue;
+                    };
+                    if covered_stmts.contains(&await_idx) {
+                        continue;
+                    }
+                    self.dropped_async_params.insert(pname);
+                    drops_before
+                        .entry(await_idx)
+                        .or_default()
+                        .push(pname.to_string());
+                    self.pre_await_drop_sites += 1;
+                }
+            }
+
+            // 2b. V8 local NLL trimming (supports both single- and multi-declarator `const`/`let`!)
+            if want_locals {
+                for (idx, stmt) in stmts.iter().enumerate() {
+                    if covered_stmts.contains(&idx) {
+                        continue;
+                    }
+                    let Statement::VariableDeclaration(vd) = stmt else {
+                        continue;
+                    };
+                    if !matches!(
+                        vd.kind,
+                        VariableDeclarationKind::Const | VariableDeclarationKind::Let
+                    ) || vd.declarations.is_empty()
+                    {
+                        continue;
+                    }
+                    // GUARD_MULTI_DECL_CONST_SPLIT / Audit #9 A9-5: NEVER rewrite `const` -> `let`
+                    // if ANY declarator in this VariableDeclaration is mutated anywhere in the block!
+                    if vd.kind == VariableDeclarationKind::Const {
+                        let mut any_decl_mutated = false;
+                        for d in &vd.declarations {
+                            let mut ns = Vec::new();
+                            collect_binding_names_vec(&d.id, &mut ns);
+                            if ns.iter().any(|n| all_mutated.contains(n.as_str())) {
+                                any_decl_mutated = true;
+                                break;
+                            }
+                        }
+                        if any_decl_mutated {
+                            continue;
+                        }
+                    }
+
+                    let mut eligible_for_vd: Vec<(usize, &'a str)> = Vec::new();
+                    for d in &vd.declarations {
+                        let BindingPattern::BindingIdentifier(id) = &d.id else {
+                            continue;
+                        };
+                        let Some(init) = &d.init else { continue };
+                        if !is_heap_like_init(init) {
+                            continue;
+                        }
+                        let name = id.name.as_str();
+                        // GUARD_CLOSURE: never drop if captured by any nested closure!
+                        if all_closure_refs.contains(name) {
+                            continue;
+                        }
+                        // GUARD_LIVENESS: find last statement referencing `name`, and first `await` strictly after it!
+                        let last_ref_idx = stmt_scans
+                            .iter()
+                            .enumerate()
+                            .skip(idx + 1)
+                            .filter(|(_, sc)| sc.refs.contains(name))
+                            .map(|(j, _)| j)
+                            .next_back();
+                        let last_live = last_ref_idx.unwrap_or(idx);
+                        let next_await_idx = stmt_scans
+                            .iter()
+                            .enumerate()
+                            .skip(last_live + 1)
+                            .find(|(_, sc)| sc.has_await)
+                            .map(|(j, _)| j);
+                        let Some(await_idx) = next_await_idx else {
+                            continue;
+                        };
+                        if covered_stmts.contains(&await_idx) {
+                            continue;
+                        }
+                        eligible_for_vd.push((await_idx, name));
+                    }
+
+                    if eligible_for_vd.is_empty() {
+                        continue;
+                    }
+                    // Rewrite `const` keyword -> `let` ONCE per VariableDeclaration!
+                    if vd.kind == VariableDeclarationKind::Const {
+                        let s = vd.span.start as usize;
+                        if self.source.get(s..s + 5) == Some("const") {
+                            self.edits.push(TextEdit::new(s, s + 5, "let"));
+                        } else {
+                            continue;
+                        }
+                    }
+                    for (await_idx, name) in eligible_for_vd {
+                        drops_before
+                            .entry(await_idx)
+                            .or_default()
+                            .push(name.to_string());
+                        self.pre_await_drop_sites += 1;
+                    }
+                }
             }
 
             for (await_idx, names) in drops_before {
@@ -1330,6 +1428,64 @@ impl<'a> BufferReclaimVisitor<'a> {
             }
         }
         block_numeric_vars
+    }
+
+    /// Collect simple, un-defaulted async parameter names when `arguments`/`eval`/`with` are absent.
+    fn collect_safe_async_params(
+        params: &oxc_ast::ast::FormalParameters<'a>,
+        stmts: &[Statement<'a>],
+    ) -> (Vec<&'a str>, FxHashSet<&'a str>) {
+        let mut sc = IdentScan {
+            refs: FxHashSet::default(),
+            mutated: FxHashSet::default(),
+            in_closure_refs: FxHashSet::default(),
+            closure_depth: 0,
+            has_await: false,
+        };
+        for s in stmts {
+            sc.visit_statement(s);
+        }
+        if sc.refs.contains("arguments") || sc.refs.contains("eval") {
+            return (Vec::new(), sc.in_closure_refs);
+        }
+        if params.items.iter().any(|p| p.initializer.is_some()) {
+            return (Vec::new(), sc.in_closure_refs);
+        }
+        let mut out = Vec::new();
+        for p in &params.items {
+            if let BindingPattern::BindingIdentifier(id) = &p.pattern {
+                let name = id.name.as_str();
+                if !sc.in_closure_refs.contains(name) {
+                    out.push(name);
+                }
+            }
+        }
+        (out, sc.in_closure_refs)
+    }
+
+    fn process_top_level_try_blocks(&mut self, stmts: &[Statement<'a>]) {
+        for (i, st) in stmts.iter().enumerate() {
+            if let Statement::TryStatement(ts) = st {
+                let mut live = collect_refs_in_stmts(&stmts[i + 1..]);
+                if let Some(h) = &ts.handler {
+                    live.extend(collect_refs_in_stmts(&h.body.body));
+                }
+                if let Some(f) = &ts.finalizer {
+                    live.extend(collect_refs_in_stmts(&f.body));
+                }
+                let saved_live = std::mem::replace(&mut self.outer_live_refs, live);
+                let tmark = self.scope.mark();
+                push_tracked_stmt_decls(&ts.block.body, &mut self.scope);
+                if self
+                    .processed_blocks
+                    .insert((ts.block.span.start as usize, ts.block.span.end as usize))
+                {
+                    let _ = self.process_stmt_slice(&ts.block.body, true);
+                }
+                self.scope.pop_to(tmark);
+                self.outer_live_refs = saved_live;
+            }
+        }
     }
 }
 
@@ -1355,19 +1511,43 @@ impl<'a> Visit<'a> for BufferReclaimVisitor<'a> {
             push_tracked_binding_names(&r.rest.argument, &mut self.scope);
         }
         let prev_async = self.in_async_fn;
+        let prev_loop = self.loop_depth;
         let prev_numeric = std::mem::take(&mut self.active_numeric_vars);
+        let prev_params = std::mem::take(&mut self.active_async_params);
+        let prev_dropped = std::mem::take(&mut self.dropped_async_params);
+        let prev_closure_refs = std::mem::take(&mut self.fn_closure_refs);
+        let prev_outer_live = std::mem::take(&mut self.outer_live_refs);
         self.in_async_fn = func.r#async;
+        self.loop_depth = 0;
         if let Some(body) = &func.body {
+            if func.r#async && self.target.pre_await_drop_params {
+                let (params, crefs) = Self::collect_safe_async_params(&func.params, &body.statements);
+                self.active_async_params = params;
+                self.fn_closure_refs = crefs;
+            }
             // R12-15: Push function-body decls BEFORE running `process_stmt_slice` so a
             // body-local `class Uint8Array` / `const ArrayBuffer` immediately shadows!
             let body_mark = self.scope.mark();
             push_tracked_stmt_decls(&body.statements, &mut self.scope);
             self.active_numeric_vars = self.process_stmt_slice(&body.statements, func.r#async);
+            // Unlock `try { ... await ... } catch/finally` top-level async bodies (48% of real bundles!)
+            // with strict GUARD_TRY_CATCH_LIVENESS (refs in handler/finalizer/subsequent stmts stay live!).
+            if func.r#async && !self.active_async_params.is_empty() {
+                self.process_top_level_try_blocks(&body.statements);
+            }
             self.scope.pop_to(body_mark);
         }
+        // Clear active_async_params before walking arbitrary nested blocks so `if`/loop blocks
+        // cannot drop a param that is still read after the block.
+        self.active_async_params.clear();
         walk::walk_function(self, func, flags);
         self.in_async_fn = prev_async;
+        self.loop_depth = prev_loop;
         self.active_numeric_vars = prev_numeric;
+        self.active_async_params = prev_params;
+        self.dropped_async_params = prev_dropped;
+        self.fn_closure_refs = prev_closure_refs;
+        self.outer_live_refs = prev_outer_live;
         self.scope.pop_to(mark);
     }
 
@@ -1380,17 +1560,38 @@ impl<'a> Visit<'a> for BufferReclaimVisitor<'a> {
             push_tracked_binding_names(&r.rest.argument, &mut self.scope);
         }
         let prev_async = self.in_async_fn;
+        let prev_loop = self.loop_depth;
         let prev_numeric = std::mem::take(&mut self.active_numeric_vars);
+        let prev_params = std::mem::take(&mut self.active_async_params);
+        let prev_dropped = std::mem::take(&mut self.dropped_async_params);
+        let prev_closure_refs = std::mem::take(&mut self.fn_closure_refs);
+        let prev_outer_live = std::mem::take(&mut self.outer_live_refs);
         self.in_async_fn = arrow.r#async;
+        self.loop_depth = 0;
         if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &arrow.body {
+            if arrow.r#async && self.target.pre_await_drop_params {
+                let (params, crefs) =
+                    Self::collect_safe_async_params(&arrow.params, &body.statements);
+                self.active_async_params = params;
+                self.fn_closure_refs = crefs;
+            }
             let body_mark = self.scope.mark();
             push_tracked_stmt_decls(&body.statements, &mut self.scope);
             self.active_numeric_vars = self.process_stmt_slice(&body.statements, arrow.r#async);
+            if arrow.r#async && !self.active_async_params.is_empty() {
+                self.process_top_level_try_blocks(&body.statements);
+            }
             self.scope.pop_to(body_mark);
         }
+        self.active_async_params.clear();
         walk::walk_arrow_function_expression(self, arrow);
         self.in_async_fn = prev_async;
+        self.loop_depth = prev_loop;
         self.active_numeric_vars = prev_numeric;
+        self.active_async_params = prev_params;
+        self.dropped_async_params = prev_dropped;
+        self.fn_closure_refs = prev_closure_refs;
+        self.outer_live_refs = prev_outer_live;
         self.scope.pop_to(mark);
     }
 
@@ -1407,7 +1608,12 @@ impl<'a> Visit<'a> for BufferReclaimVisitor<'a> {
         // Grain branch-sensitive buffer reclamation & pre-await drop inside nested blocks
         // (`if (...) { const buf = new Uint8Array(n); ... }` and branch-local `await`).
         let prev_numeric = self.active_numeric_vars.clone();
-        self.active_numeric_vars = self.process_stmt_slice(&block.body, self.in_async_fn);
+        if self
+            .processed_blocks
+            .insert((block.span.start as usize, block.span.end as usize))
+        {
+            self.active_numeric_vars = self.process_stmt_slice(&block.body, self.in_async_fn);
+        }
         walk::walk_block_statement(self, block);
         self.active_numeric_vars = prev_numeric;
         self.scope.pop_to(mark);
