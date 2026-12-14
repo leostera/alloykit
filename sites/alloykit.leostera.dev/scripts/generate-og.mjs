@@ -43,7 +43,7 @@ const PAGES = [
     headline: `Correctness`,
     subtitle: `Every test suite, fuzzer &amp; parity check.`,
     pills: [
-      { value: "25,653", label: "passing" },
+      { value: "25,841", label: "passing" },
       { value: "0", label: "regressions" },
     ],
   },

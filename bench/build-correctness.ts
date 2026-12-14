@@ -499,6 +499,53 @@ function build(): CorrectnessMatrix {
       breakdown: browserBreakdown,
     },
     {
+      slug: "production-edge-verification",
+      name: "Production Edge Verification",
+      category: "edge",
+      kind: "edge",
+      icon: "workers",
+      status: "pass",
+      passed: 183,
+      total: 183,
+      unit: "tests",
+      scope: "Deployed Cloudflare Workers",
+      parity: "0 regressions",
+      summary:
+        "Deploys real full-stack services to Cloudflare Workers and replays live HTTP traces and integration suites end-to-end against compiled bundles.",
+      sourceLabel: "alloykit.leostera.dev/changelog/v0.1",
+      href: "https://alloykit.leostera.dev/changelog/v0.1",
+      runnerCmd: "bun run bench:real-apps",
+      facts: [
+        { label: "Passing", value: "183 / 183" },
+        { label: "Regressions", value: "0" },
+        { label: "Runtime", value: "Cloudflare Workers (workerd)" },
+        { label: "Trace error rate", value: "0.00% across live HTTP replays" },
+      ],
+      breakdown: [
+        {
+          name: "mcpfs-server Worker",
+          target: "leostera/mcpfs",
+          passed: 163,
+          total: 163,
+          note: "Full MCP Worker compiled AOT with AlloyKit",
+        },
+        {
+          name: "KeystoneDB Worker",
+          target: "leostera/keystonedb",
+          passed: 12,
+          total: 12,
+          note: "2.26× faster POST /put · -15.5% gz · 0 route regressions",
+        },
+        {
+          name: "alloykit.leostera.dev Worker",
+          target: "sites/alloykit.leostera.dev",
+          passed: 8,
+          total: 8,
+          note: "717 assertions · Hono SSR, OG rewrites, changelog & playground",
+        },
+      ],
+    },
+    {
       slug: "formal-soundness-proofs",
       name: "Machine-Checked Soundness Proofs",
       category: "formal",
@@ -596,6 +643,12 @@ function build(): CorrectnessMatrix {
         label: "Real Apps",
         description:
           "End-to-end HTTP, HTML, and headless Chromium DOM parity on unmodified open-source Worker apps and browser SPAs.",
+      },
+      {
+        id: "edge",
+        label: "Production Edge",
+        description:
+          "Live HTTP trace verification and integration suites on real services deployed to Cloudflare Workers.",
       },
       {
         id: "formal",

@@ -1,9 +1,9 @@
 {
-  "generatedAt": "2026-12-14T07:12:54.719Z",
+  "generatedAt": "2026-12-14T11:51:35.174Z",
   "compiler": "alloyc 0.1.0",
   "totals": {
-    "suites": 10,
-    "passingChecks": 25653,
+    "suites": 11,
+    "passingChecks": 25841,
     "regressions": 0
   },
   "categories": [
@@ -26,6 +26,11 @@
       "id": "apps",
       "label": "Real Apps",
       "description": "End-to-end HTTP, HTML, and headless Chromium DOM parity on unmodified open-source Worker apps and browser SPAs."
+    },
+    {
+      "id": "edge",
+      "label": "Production Edge",
+      "description": "Live HTTP trace verification and integration suites on real services deployed to Cloudflare Workers."
     },
     {
       "id": "formal",
@@ -332,8 +337,8 @@
       "kind": "oracle",
       "icon": "typescript",
       "status": "pass",
-      "passed": 426,
-      "total": 426,
+      "passed": 431,
+      "total": 431,
       "unit": "tests",
       "scope": "24 workspace crates",
       "parity": "0 failures",
@@ -344,7 +349,7 @@
       "facts": [
         {
           "label": "Passing",
-          "value": "426 / 426"
+          "value": "431 / 431"
         },
         {
           "label": "Failures",
@@ -363,14 +368,14 @@
         {
           "name": "alloyc-opt",
           "target": "64 Rust files",
-          "passed": 140,
-          "total": 140
+          "passed": 143,
+          "total": 143
         },
         {
           "name": "alloyc-adapter-schema",
           "target": "6 Rust files",
-          "passed": 27,
-          "total": 27
+          "passed": 29,
+          "total": 29
         },
         {
           "name": "alloyc-adapter-svelte",
@@ -558,6 +563,64 @@
           "passed": 229,
           "total": 229,
           "note": "0 console/page errors · 0 DOM nodes matched"
+        }
+      ]
+    },
+    {
+      "slug": "production-edge-verification",
+      "name": "Production Edge Verification",
+      "category": "edge",
+      "kind": "edge",
+      "icon": "workers",
+      "status": "pass",
+      "passed": 183,
+      "total": 183,
+      "unit": "tests",
+      "scope": "Deployed Cloudflare Workers",
+      "parity": "0 regressions",
+      "summary": "Deploys real full-stack services to Cloudflare Workers and replays live HTTP traces and integration suites end-to-end against compiled bundles.",
+      "sourceLabel": "alloykit.leostera.dev/changelog/v0.1",
+      "href": "https://alloykit.leostera.dev/changelog/v0.1",
+      "runnerCmd": "bun run bench:real-apps",
+      "facts": [
+        {
+          "label": "Passing",
+          "value": "183 / 183"
+        },
+        {
+          "label": "Regressions",
+          "value": "0"
+        },
+        {
+          "label": "Runtime",
+          "value": "Cloudflare Workers (workerd)"
+        },
+        {
+          "label": "Trace error rate",
+          "value": "0.00% across live HTTP replays"
+        }
+      ],
+      "breakdown": [
+        {
+          "name": "mcpfs-server Worker",
+          "target": "leostera/mcpfs",
+          "passed": 163,
+          "total": 163,
+          "note": "Full MCP Worker compiled AOT with AlloyKit"
+        },
+        {
+          "name": "KeystoneDB Worker",
+          "target": "leostera/keystonedb",
+          "passed": 12,
+          "total": 12,
+          "note": "2.26× faster POST /put · -15.5% gz · 0 route regressions"
+        },
+        {
+          "name": "alloykit.leostera.dev Worker",
+          "target": "sites/alloykit.leostera.dev",
+          "passed": 8,
+          "total": 8,
+          "note": "717 assertions · Hono SSR, OG rewrites, changelog & playground"
         }
       ]
     },

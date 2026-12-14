@@ -15,7 +15,7 @@ export function CorrectnessPage({ onCopy }: CorrectnessPageProps) {
         <div className="benchmarks-page-head correctness-page-head">
           <h1 id="correctness-page-title">Correctness</h1>
           <p>
-            AlloyKit is rigorously tested with 4 independent methodologies, currently passing{" "}
+            AlloyKit is rigorously tested with 5 independent methodologies, currently passing{" "}
             <span className="cmatrix-inline-pill is-win">
               ✓ {MATRIX.totals.passingChecks.toLocaleString("en-US")} checks
             </span>{" "}
@@ -23,9 +23,9 @@ export function CorrectnessPage({ onCopy }: CorrectnessPageProps) {
             <span className="cmatrix-inline-pill">{MATRIX.totals.regressions} regressions</span>. We
             run unmodified upstream test suites to verify libraries still pass their own tests after
             optimization, differential oracles and AST fuzzers to assert behavioral equivalence
-            across every pass, and real open-source Workers and browser apps end-to-end. In
-            addition, our compiler pipeline and rewrite passes are formally verified with Spock and
-            mechanized in Lean 4.
+            across every pass, real open-source Workers and browser apps end-to-end, and production
+            trace verification on services deployed at the edge. In addition, our compiler pipeline
+            and rewrite passes are formally verified with Spock and mechanized in Lean 4.
           </p>
         </div>
 

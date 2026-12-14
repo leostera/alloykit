@@ -16,6 +16,7 @@ const KIND_LABELS: Record<CorrectnessSuite["kind"], string> = {
   oracle: "Oracle",
   fuzz: "Fuzz",
   app: "App",
+  edge: "Edge",
   proof: "Proof",
 };
 
@@ -184,7 +185,7 @@ export function UnifiedCorrectnessMatrix({
                     <td className="umatrix-sut-td">
                       <div className="umatrix-sut">
                         <span
-                          className={`umatrix-kind ${suite.kind === "app" || suite.kind === "upstream" ? "is-app" : "is-lib"}`}
+                          className={`umatrix-kind ${suite.kind === "app" || suite.kind === "upstream" || suite.kind === "edge" ? "is-app" : "is-lib"}`}
                         >
                           {KIND_LABELS[suite.kind]}
                         </span>
@@ -262,22 +263,6 @@ export function UnifiedCorrectnessMatrix({
                                 {copiedLinkSlug === suite.slug ? "✓ Copied" : "Copy link"}
                               </button>
                             </div>
-                          </div>
-
-                          <div className="umatrix-facts">
-                            {suite.facts.map((fact) => (
-                              <div key={fact.label} className="umatrix-fact">
-                                <span>{fact.label}</span>
-                                <strong className={fact.label === "Regressions" || fact.label === "Failures" ? "is-good" : undefined}>
-                                  {fact.value}
-                                </strong>
-                              </div>
-                            ))}
-                          </div>
-
-                          <div className="cmatrix-cmd-bar">
-                            <span className="cmatrix-cmd-prompt">$</span>
-                            <code>{suite.runnerCmd}</code>
                           </div>
 
                           {suite.breakdown.length > 0 && (

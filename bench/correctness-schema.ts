@@ -1,6 +1,6 @@
-export type CorrectnessCategoryId = "all" | "upstream" | "oracles" | "apps" | "formal";
+export type CorrectnessCategoryId = "all" | "upstream" | "oracles" | "apps" | "edge" | "formal";
 
-export type CorrectnessKind = "upstream" | "oracle" | "fuzz" | "app" | "proof";
+export type CorrectnessKind = "upstream" | "oracle" | "fuzz" | "app" | "edge" | "proof";
 
 export interface CorrectnessCategoryMeta {
   readonly id: CorrectnessCategoryId;
