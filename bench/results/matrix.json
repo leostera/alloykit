@@ -1,0 +1,5360 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-14T04:24:42.377Z",
+  "machine": {
+    "cpu": "Apple M4 Pro",
+    "platform": "darwin",
+    "arch": "arm64"
+  },
+  "runtimes": [
+    {
+      "id": "workerd",
+      "label": "workerd",
+      "icon": "workers",
+      "speedCol": "Speed",
+      "memCol": "Memory (RSS)",
+      "bootCol": "Cold Boot"
+    },
+    {
+      "id": "node",
+      "label": "Node v26",
+      "icon": "node",
+      "speedCol": "Speed",
+      "memCol": "Memory (Heap)",
+      "bootCol": "Cold Boot"
+    },
+    {
+      "id": "bun",
+      "label": "Bun 1.4.5",
+      "icon": "bun",
+      "speedCol": "Speed",
+      "memCol": "Memory (Heap)",
+      "bootCol": "Cold Boot"
+    },
+    {
+      "id": "browser",
+      "label": "Chromium",
+      "icon": "react",
+      "speedCol": "Script",
+      "memCol": "JS Heap",
+      "bootCol": "Ready"
+    }
+  ],
+  "suts": [
+    {
+      "slug": "trpc-worker",
+      "name": "tRPC Cloudflare Worker",
+      "summary": "Unmodified upstream tRPC Cloudflare Workers example cloned at a pinned commit and compiled post-bundle.",
+      "kind": "app",
+      "icon": "trpc",
+      "correctness": "HTTP",
+      "reproduceCmd": "bun bench/real-apps.ts",
+      "reproduceNotes": "Clones trpc/trpc at commit 5f78df5dc8 (examples/cloudflare-workers), bundles, compiles with @alloykit/alloyc, verifies parity, and benchmarks workerd, Node, and Bun.",
+      "sourceLabel": "trpc/trpc @5f78df5",
+      "href": "https://github.com/trpc/trpc/tree/5f78df5dc8/examples/cloudflare-workers",
+      "runtimes": {
+        "workerd": {
+          "bundle": {
+            "headline": "-32%",
+            "before": "38.5",
+            "after": "26.1",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "3.2×",
+            "before": "28.6k",
+            "after": "90.9k",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-25%",
+            "before": "4",
+            "after": "3",
+            "unit": "MB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "0.40×",
+            "before": "1.7",
+            "after": "4.6",
+            "unit": "ms",
+            "tone": "neutral"
+          },
+          "telemetry": {
+            "volume": "2,500 requests",
+            "errorRate": "0.00% (0 errors)",
+            "minifiedBundle": "128 → 87.1 KB",
+            "extraLabel": "Compile",
+            "extraValue": "74.76 ms · 130 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 133000,
+                "p90": 262583,
+                "p95": 371584,
+                "p99": 799959,
+                "p999": 2775083
+              },
+              "compiled": {
+                "p50": 85625,
+                "p90": 107959,
+                "p95": 122500,
+                "p99": 153000,
+                "p999": 1648041
+              },
+              "caption": "Live HTTP round-trip latency (2,500 requests to workerd)"
+            },
+            "memoryPlot": {
+              "title": "Live RSS across request run",
+              "xStart": "0 reqs",
+              "xMid": "1,250 reqs",
+              "xEnd": "2,500 reqs",
+              "unit": "MB",
+              "native": [
+                127.265625,
+                128.203125,
+                130.109375,
+                131.140625,
+                132.921875,
+                133.953125,
+                135.5625,
+                136.84375,
+                138.25,
+                139.609375,
+                140.90625,
+                142.46875,
+                143.6875,
+                145.359375,
+                146.4375,
+                148.265625,
+                149.265625,
+                151.140625,
+                152.03125,
+                153.875,
+                154.90625
+              ],
+              "compiled": [
+                90.4375,
+                92.046875,
+                92.703125,
+                93.609375,
+                94.875,
+                96.53125,
+                98.71875,
+                100.921875,
+                103.171875,
+                105.453125,
+                107.359375,
+                108.0625,
+                108.71875,
+                109.515625,
+                110.65625,
+                112.109375,
+                113.6875,
+                115.6875,
+                117.8125,
+                118.546875,
+                119.234375
+              ]
+            }
+          }
+        },
+        "node": {
+          "bundle": {
+            "headline": "-32%",
+            "before": "38.5",
+            "after": "26.1",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "2.4×",
+            "before": "32k",
+            "after": "76.5k",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-33%",
+            "before": "1.3 MB",
+            "after": "859 KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "1.3×",
+            "before": "6.1",
+            "after": "4.8",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "8,000 requests",
+            "errorRate": "0.00% (0 errors)",
+            "minifiedBundle": "128 → 87.1 KB",
+            "extraLabel": "Compile",
+            "extraValue": "74.76 ms · 130 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 28958,
+                "p90": 34541,
+                "p95": 36916,
+                "p99": 46917,
+                "p999": 639125
+              },
+              "compiled": {
+                "p50": 12708,
+                "p90": 14500,
+                "p95": 15834,
+                "p99": 23667,
+                "p999": 204166
+              },
+              "caption": "Per-request handler latency (8,000 calls on Node v26)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across request run",
+              "xStart": "0 reqs",
+              "xMid": "4,000 reqs",
+              "xEnd": "8,000 reqs",
+              "unit": "MB",
+              "native": [
+                17.36484375,
+                32.459765625,
+                32.69892578125,
+                33.94541015625,
+                34.79228515625,
+                35.5712890625,
+                50.12724609375,
+                37.17060546875,
+                51.59453125,
+                38.47099609375,
+                52.84638671875,
+                39.66201171875,
+                53.98955078125,
+                40.7990234375,
+                55.12744140625,
+                41.92724609375,
+                56.25673828125,
+                43.0453125,
+                57.3791015625,
+                44.12275390625,
+                58.44267578125
+              ],
+              "compiled": [
+                8.14931640625,
+                13.48125,
+                11.2296875,
+                9.34501953125,
+                14.64091796875,
+                12.74384765625,
+                10.8333984375,
+                16.13076171875,
+                14.2201171875,
+                12.280859375,
+                17.56171875,
+                15.64638671875,
+                13.6255859375,
+                18.8357421875,
+                16.848828125,
+                14.79267578125,
+                20.00244140625,
+                17.97861328125,
+                15.960546875,
+                21.16923828125,
+                26.3814453125
+              ]
+            }
+          }
+        },
+        "bun": {
+          "bundle": {
+            "headline": "-32%",
+            "before": "38.5",
+            "after": "26.1",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "7.1×",
+            "before": "112k",
+            "after": "792k",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-31%",
+            "before": "777",
+            "after": "535",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "1.5×",
+            "before": "5.8",
+            "after": "4",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "8,000 requests",
+            "errorRate": "0.00% (0 errors)",
+            "minifiedBundle": "128 → 87.1 KB",
+            "extraLabel": "Compile",
+            "extraValue": "74.76 ms · 130 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 6541,
+                "p90": 7625,
+                "p95": 10333,
+                "p99": 48875,
+                "p999": 554125
+              },
+              "compiled": {
+                "p50": 1000,
+                "p90": 1209,
+                "p95": 1375,
+                "p99": 3709,
+                "p999": 8125
+              },
+              "caption": "Per-request handler latency (8,000 calls on Bun 1.4.5)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across request run",
+              "xStart": "0 reqs",
+              "xMid": "4,000 reqs",
+              "xEnd": "8,000 reqs",
+              "unit": "MB",
+              "native": [
+                1.4494140625,
+                1.4494140625,
+                1.532421875,
+                1.5375,
+                1.5375,
+                1.54931640625,
+                1.57158203125,
+                1.57158203125,
+                1.59228515625,
+                1.60009765625,
+                1.6111328125,
+                1.6111328125,
+                1.61806640625,
+                1.6259765625,
+                1.6259765625,
+                1.63359375,
+                1.64013671875,
+                1.64013671875,
+                1.6455078125,
+                1.65205078125,
+                1.65205078125
+              ],
+              "compiled": [
+                0.85302734375,
+                0.85302734375,
+                0.85302734375,
+                0.85302734375,
+                0.85302734375,
+                0.85302734375,
+                0.85302734375,
+                0.85302734375,
+                0.85302734375,
+                0.93173828125,
+                0.93173828125,
+                0.93173828125,
+                0.93173828125,
+                0.93173828125,
+                0.93173828125,
+                0.93173828125,
+                0.93173828125,
+                0.93173828125,
+                0.93701171875,
+                0.93701171875,
+                0.93701171875
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "slug": "hono-jsx-ssr",
+      "name": "Hono JSX SSR Blog",
+      "summary": "Official Hono JSX server-rendered blog example, unmodified from upstream.",
+      "kind": "app",
+      "icon": "hono",
+      "correctness": "HTML",
+      "reproduceCmd": "bun bench/real-apps.ts",
+      "reproduceNotes": "Clones honojs/examples at commit 3b0b62875a (jsx-ssr), bundles, compiles with @alloykit/alloyc, verifies parity, and benchmarks workerd, Node, and Bun.",
+      "sourceLabel": "honojs/examples @3b0b628",
+      "href": "https://github.com/honojs/examples/tree/3b0b62875a/jsx-ssr",
+      "runtimes": {
+        "workerd": {
+          "bundle": {
+            "headline": "-39%",
+            "before": "14.1",
+            "after": "8.6",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "0.69×",
+            "before": "71.4k",
+            "after": "49.4k",
+            "unit": "/s",
+            "tone": "neutral"
+          },
+          "memory": {
+            "headline": "-6.9%",
+            "before": "1.7",
+            "after": "1.6",
+            "unit": "MB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "0.80×",
+            "before": "5.6",
+            "after": "6.9",
+            "unit": "ms",
+            "tone": "neutral"
+          },
+          "telemetry": {
+            "volume": "2,500 requests",
+            "errorRate": "0.00% (0 errors)",
+            "minifiedBundle": "34.8 → 22.3 KB",
+            "extraLabel": "Compile",
+            "extraValue": "29.57 ms · 36 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 133875,
+                "p90": 410000,
+                "p95": 613375,
+                "p99": 1790500,
+                "p999": 7805500
+              },
+              "compiled": {
+                "p50": 102708,
+                "p90": 173459,
+                "p95": 206000,
+                "p99": 397500,
+                "p999": 4440834
+              },
+              "caption": "Live HTTP round-trip latency (2,500 requests to workerd)"
+            },
+            "memoryPlot": {
+              "title": "Live RSS across request run",
+              "xStart": "0 reqs",
+              "xMid": "1,250 reqs",
+              "xEnd": "2,500 reqs",
+              "unit": "MB",
+              "native": [
+                173.53125,
+                175.15625,
+                177.3125,
+                179.4375,
+                181.484375,
+                183.890625,
+                184.546875,
+                185.34375,
+                186.203125,
+                187.203125,
+                188.625,
+                190.265625,
+                192.078125,
+                193.671875,
+                194.453125,
+                195.296875,
+                196.15625,
+                197.46875,
+                199,
+                200.859375,
+                203.234375
+              ],
+              "compiled": [
+                171.859375,
+                174.65625,
+                177.53125,
+                180.359375,
+                183.375,
+                184.09375,
+                184.84375,
+                185.71875,
+                186.609375,
+                187.765625,
+                189.375,
+                191.03125,
+                192.9375,
+                194.640625,
+                195.484375,
+                196.25,
+                197.15625,
+                198.25,
+                199.609375,
+                201.4375,
+                203.21875
+              ]
+            }
+          }
+        },
+        "node": {
+          "bundle": {
+            "headline": "-39%",
+            "before": "14.1",
+            "after": "8.6",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "0.81×",
+            "before": "47.2k",
+            "after": "38k",
+            "unit": "/s",
+            "tone": "neutral"
+          },
+          "memory": {
+            "headline": "-34%",
+            "before": "249",
+            "after": "163",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "1.6×",
+            "before": "1.6",
+            "after": "0.96",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "12,000 requests",
+            "errorRate": "0.00% (0 errors)",
+            "minifiedBundle": "34.8 → 22.3 KB",
+            "extraLabel": "Compile",
+            "extraValue": "29.57 ms · 36 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 16000,
+                "p90": 25916,
+                "p95": 29709,
+                "p99": 75125,
+                "p999": 642208
+              },
+              "compiled": {
+                "p50": 15792,
+                "p90": 28000,
+                "p95": 31292,
+                "p99": 98375,
+                "p999": 2467625
+              },
+              "caption": "Per-request handler latency (12,000 calls on Node v26)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across request run",
+              "xStart": "0 reqs",
+              "xMid": "6,000 reqs",
+              "xEnd": "12,000 reqs",
+              "unit": "MB",
+              "native": [
+                7.96396484375,
+                11.8359375,
+                15.87001953125,
+                12.43701171875,
+                16.41259765625,
+                12.87646484375,
+                16.69111328125,
+                12.991015625,
+                16.7451171875,
+                13.029296875,
+                24.24111328125,
+                20.27626953125,
+                16.45966796875,
+                27.43876953125,
+                23.48447265625,
+                19.448828125,
+                15.420703125,
+                26.2875,
+                22.2119140625,
+                18.1244140625,
+                28.70830078125
+              ],
+              "compiled": [
+                7.8185546875,
+                10.89091796875,
+                14.1392578125,
+                9.9509765625,
+                13.75458984375,
+                16.34482421875,
+                11.98828125,
+                15.00048828125,
+                18.002734375,
+                13.648046875,
+                24.05712890625,
+                19.39482421875,
+                14.86748046875,
+                25.04287109375,
+                20.3900390625,
+                15.7197265625,
+                25.80380859375,
+                21.0330078125,
+                16.615234375,
+                26.12646484375,
+                21.06962890625
+              ]
+            }
+          }
+        },
+        "bun": {
+          "bundle": {
+            "headline": "-39%",
+            "before": "14.1",
+            "after": "8.6",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "0.86×",
+            "before": "329k",
+            "after": "283k",
+            "unit": "/s",
+            "tone": "neutral"
+          },
+          "memory": {
+            "headline": "-20%",
+            "before": "326",
+            "after": "262",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "1.6×",
+            "before": "2.1",
+            "after": "1.4",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "12,000 requests",
+            "errorRate": "0.00% (0 errors)",
+            "minifiedBundle": "34.8 → 22.3 KB",
+            "extraLabel": "Compile",
+            "extraValue": "29.57 ms · 36 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 2042,
+                "p90": 2709,
+                "p95": 3250,
+                "p99": 7167,
+                "p999": 272709
+              },
+              "compiled": {
+                "p50": 2208,
+                "p90": 3167,
+                "p95": 4417,
+                "p99": 15667,
+                "p999": 106042
+              },
+              "caption": "Per-request handler latency (12,000 calls on Bun 1.4.5)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across request run",
+              "xStart": "0 reqs",
+              "xMid": "6,000 reqs",
+              "xEnd": "12,000 reqs",
+              "unit": "MB",
+              "native": [
+                0.93193359375,
+                0.93193359375,
+                1.04560546875,
+                1.04560546875,
+                1.059765625,
+                1.059765625,
+                1.0654296875,
+                1.0654296875,
+                1.0732421875,
+                1.0814453125,
+                1.0814453125,
+                1.09052734375,
+                1.09052734375,
+                1.097265625,
+                1.097265625,
+                1.10341796875,
+                1.10341796875,
+                1.1072265625,
+                1.1072265625,
+                1.11416015625,
+                1.11904296875
+              ],
+              "compiled": [
+                0.73349609375,
+                0.73349609375,
+                0.73349609375,
+                0.848828125,
+                0.848828125,
+                0.8587890625,
+                0.8587890625,
+                0.8677734375,
+                0.8677734375,
+                0.8763671875,
+                0.8763671875,
+                0.8857421875,
+                0.8857421875,
+                0.890234375,
+                0.890234375,
+                0.8958984375,
+                0.8958984375,
+                0.8958984375,
+                0.8990234375,
+                0.8990234375,
+                0.9037109375
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "slug": "cloudflare-vite-react",
+      "name": "Cloudflare Vite + React Worker",
+      "summary": "Official Cloudflare Vite + React Worker template (Hono API backend), unmodified from upstream.",
+      "kind": "app",
+      "icon": "workers",
+      "correctness": "HTTP",
+      "reproduceCmd": "bun bench/real-apps.ts",
+      "reproduceNotes": "Clones cloudflare/templates at commit 9674298a12 (vite-react-template), bundles, compiles with @alloykit/alloyc, verifies parity, and benchmarks workerd, Node, and Bun.",
+      "sourceLabel": "cloudflare/templates @9674298",
+      "href": "https://github.com/cloudflare/templates/tree/9674298a12/vite-react-template",
+      "runtimes": {
+        "workerd": {
+          "bundle": {
+            "headline": "-91%",
+            "before": "7.5",
+            "after": "0.68",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "1.2×",
+            "before": "90.9k",
+            "after": "109k",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-86%",
+            "before": "244",
+            "after": "33",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "8.7×",
+            "before": "0.87",
+            "after": "0.1",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "2,500 requests",
+            "errorRate": "0.00% (0 errors)",
+            "minifiedBundle": "18.6 → 1.4 KB",
+            "extraLabel": "Compile",
+            "extraValue": "4.14 ms · 31 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 116500,
+                "p90": 166500,
+                "p95": 201125,
+                "p99": 318875,
+                "p999": 737417
+              },
+              "compiled": {
+                "p50": 105292,
+                "p90": 149125,
+                "p95": 174750,
+                "p99": 258959,
+                "p999": 744375
+              },
+              "caption": "Live HTTP round-trip latency (2,500 requests to workerd)"
+            },
+            "memoryPlot": {
+              "title": "Live RSS across request run",
+              "xStart": "0 reqs",
+              "xMid": "1,250 reqs",
+              "xEnd": "2,500 reqs",
+              "unit": "MB",
+              "native": [
+                171.828125,
+                173.125,
+                174.46875,
+                175.90625,
+                177.375,
+                179.03125,
+                180.921875,
+                182.828125,
+                184.59375,
+                186.390625,
+                187.015625,
+                187.640625,
+                188.34375,
+                189.15625,
+                190.09375,
+                191.0625,
+                192.28125,
+                193.671875,
+                195.171875,
+                197.078125,
+                197.609375
+              ],
+              "compiled": [
+                169.8125,
+                171.8125,
+                174.015625,
+                174.65625,
+                175.21875,
+                176.125,
+                177.203125,
+                178.359375,
+                179.515625,
+                180.984375,
+                182.453125,
+                183.875,
+                185.328125,
+                186.734375,
+                188.171875,
+                189.59375,
+                191.3125,
+                193.453125,
+                194.109375,
+                194.734375,
+                195.40625
+              ]
+            }
+          }
+        },
+        "node": {
+          "bundle": {
+            "headline": "-91%",
+            "before": "7.5",
+            "after": "0.68",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "1.1×",
+            "before": "70.8k",
+            "after": "77.3k",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-64%",
+            "before": "143",
+            "after": "51.4",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "54.7×",
+            "before": "1.1",
+            "after": "0.02",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "15,000 requests",
+            "errorRate": "0.00% (0 errors)",
+            "minifiedBundle": "18.6 → 1.4 KB",
+            "extraLabel": "Compile",
+            "extraValue": "4.14 ms · 31 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 13291,
+                "p90": 17292,
+                "p95": 18833,
+                "p99": 55834,
+                "p999": 474583
+              },
+              "compiled": {
+                "p50": 11750,
+                "p90": 15250,
+                "p95": 20208,
+                "p99": 77542,
+                "p999": 344000
+              },
+              "caption": "Per-request handler latency (15,000 calls on Node v26)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across request run",
+              "xStart": "0 reqs",
+              "xMid": "7,500 reqs",
+              "xEnd": "15,000 reqs",
+              "unit": "MB",
+              "native": [
+                7.62861328125,
+                9.6806640625,
+                12.00791015625,
+                14.211328125,
+                16.4701171875,
+                11.5328125,
+                13.70322265625,
+                15.90625,
+                25.19853515625,
+                19.69306640625,
+                14.521484375,
+                23.758203125,
+                18.4880859375,
+                27.60908203125,
+                21.99111328125,
+                16.3955078125,
+                25.16171875,
+                19.4158203125,
+                28.14951171875,
+                22.32294921875,
+                30.96669921875
+              ],
+              "compiled": [
+                7.4669921875,
+                15.43427734375,
+                8.77294921875,
+                9.538671875,
+                10.33662109375,
+                11.15146484375,
+                11.9203125,
+                19.71845703125,
+                12.87880859375,
+                20.57158203125,
+                14.18017578125,
+                21.8546875,
+                15.29892578125,
+                22.87646484375,
+                16.0408203125,
+                23.25234375,
+                16.38583984375,
+                23.5916015625,
+                30.46650390625,
+                23.20029296875,
+                30.07490234375
+              ]
+            }
+          }
+        },
+        "bun": {
+          "bundle": {
+            "headline": "-91%",
+            "before": "7.5",
+            "after": "0.68",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "1.8×",
+            "before": "726k",
+            "after": "1.3M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-87%",
+            "before": "130",
+            "after": "17",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "5.4×",
+            "before": "1.3",
+            "after": "0.25",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "15,000 requests",
+            "errorRate": "0.00% (0 errors)",
+            "minifiedBundle": "18.6 → 1.4 KB",
+            "extraLabel": "Compile",
+            "extraValue": "4.14 ms · 31 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 917,
+                "p90": 1250,
+                "p95": 1541,
+                "p99": 5875,
+                "p999": 41959
+              },
+              "compiled": {
+                "p50": 542,
+                "p90": 667,
+                "p95": 875,
+                "p99": 2541,
+                "p999": 17500
+              },
+              "caption": "Per-request handler latency (15,000 calls on Bun 1.4.5)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across request run",
+              "xStart": "0 reqs",
+              "xMid": "7,500 reqs",
+              "xEnd": "15,000 reqs",
+              "unit": "MB",
+              "native": [
+                0.55283203125,
+                0.55283203125,
+                0.55283203125,
+                0.55283203125,
+                0.55283203125,
+                0.6869140625,
+                0.6869140625,
+                0.6869140625,
+                0.6869140625,
+                0.6869140625,
+                0.6966796875,
+                0.6966796875,
+                0.6966796875,
+                0.6966796875,
+                0.6966796875,
+                0.6998046875,
+                0.6998046875,
+                0.6998046875,
+                0.6998046875,
+                0.6998046875,
+                0.6998046875
+              ],
+              "compiled": [
+                0.31142578125,
+                0.31142578125,
+                0.31142578125,
+                0.31142578125,
+                0.31142578125,
+                0.31142578125,
+                0.31142578125,
+                0.31142578125,
+                0.31142578125,
+                0.31142578125,
+                0.31142578125,
+                0.31142578125,
+                0.31142578125,
+                0.31142578125,
+                0.44775390625,
+                0.44775390625,
+                0.44775390625,
+                0.44775390625,
+                0.44775390625,
+                0.44775390625,
+                0.44775390625
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "slug": "shadcn-admin",
+      "name": "shadcn-admin",
+      "summary": "Large client-side React + Radix + TanStack Router dashboard (79 JS chunks) — honest CSR baseline.",
+      "kind": "app",
+      "icon": "react",
+      "correctness": "0 errs",
+      "reproduceCmd": "bun bench/frontend-browser.ts",
+      "reproduceNotes": "Builds shadcn-admin with Vite, compiles all 79 chunks with @alloykit/alloyc, and benchmarks cold load + interactive UI runs in headless Chromium.",
+      "sourceLabel": "satnaing/shadcn-admin",
+      "href": "https://github.com/satnaing/shadcn-admin",
+      "runtimes": {
+        "browser": {
+          "bundle": {
+            "headline": "+0.5%",
+            "before": "620",
+            "after": "623",
+            "unit": "KB",
+            "tone": "neutral"
+          },
+          "speed": {
+            "headline": "0.98×",
+            "before": "92.3",
+            "after": "94.3",
+            "unit": "ms",
+            "tone": "neutral"
+          },
+          "memory": {
+            "headline": "+2.1%",
+            "before": "8.29",
+            "after": "8.46",
+            "unit": "MB",
+            "tone": "neutral"
+          },
+          "boot": {
+            "headline": "0.99×",
+            "before": "948",
+            "after": "961",
+            "unit": "ms",
+            "tone": "neutral"
+          },
+          "telemetry": {
+            "volume": "5 cold + 5 interactive runs",
+            "errorRate": "0.00% (0 console · 0 page errs)",
+            "minifiedBundle": "0.57 → 0.57 MB br · 1.9 → 1.9 MB raw",
+            "extraLabel": "Compile",
+            "extraValue": "79 chunks · 276 const folds (1.2s)",
+            "barPanels": [
+              {
+                "title": "Cold load timeline (median)",
+                "caption": "Chromium cold load · 34 initial JS requests (1227 → 1237 KB transferred)",
+                "rows": [
+                  {
+                    "label": "DOM Interactive",
+                    "nativeVal": 7.5,
+                    "compiledVal": 7.7,
+                    "before": "7.5 ms",
+                    "after": "7.7 ms",
+                    "ratio": "0.97×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "DOMContentLoaded",
+                    "nativeVal": 48.6,
+                    "compiledVal": 50.9,
+                    "before": "48.6 ms",
+                    "after": "50.9 ms",
+                    "ratio": "0.95×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Window Load",
+                    "nativeVal": 49,
+                    "compiledVal": 51.4,
+                    "before": "49 ms",
+                    "after": "51.4 ms",
+                    "ratio": "0.95×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "First Contentful Paint",
+                    "nativeVal": 888,
+                    "compiledVal": 884,
+                    "before": "888 ms",
+                    "after": "884 ms",
+                    "ratio": "1.00×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "App Ready",
+                    "nativeVal": 947.58,
+                    "compiledVal": 961.24,
+                    "before": "948 ms",
+                    "after": "961 ms",
+                    "ratio": "0.99×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Main-thread Script",
+                    "nativeVal": 92.3,
+                    "compiledVal": 94.34,
+                    "before": "92.3 ms",
+                    "after": "94.3 ms",
+                    "ratio": "0.98×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Main-thread Task",
+                    "nativeVal": 869.4,
+                    "compiledVal": 862.31,
+                    "before": "869 ms",
+                    "after": "862 ms",
+                    "ratio": "1.01×",
+                    "tone": "neutral"
+                  }
+                ]
+              },
+              {
+                "title": "Interactive session & memory",
+                "caption": "Automated UI interaction (15 steps) · 724 DOM nodes",
+                "rows": [
+                  {
+                    "label": "Interactive Wall",
+                    "nativeVal": 2720.72,
+                    "compiledVal": 2622.61,
+                    "before": "2721 ms",
+                    "after": "2623 ms",
+                    "ratio": "1.04×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Script",
+                    "nativeVal": 248.36,
+                    "compiledVal": 248.54,
+                    "before": "248 ms",
+                    "after": "249 ms",
+                    "ratio": "1.00×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Task",
+                    "nativeVal": 463.23,
+                    "compiledVal": 466.83,
+                    "before": "463 ms",
+                    "after": "467 ms",
+                    "ratio": "0.99×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Cold JS Heap (med)",
+                    "nativeVal": 8.29,
+                    "compiledVal": 8.46,
+                    "before": "8.3 MB",
+                    "after": "8.5 MB",
+                    "ratio": "0.98×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Cold JS Heap (p95)",
+                    "nativeVal": 8.48,
+                    "compiledVal": 8.53,
+                    "before": "8.5 MB",
+                    "after": "8.5 MB",
+                    "ratio": "0.99×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Heap (med)",
+                    "nativeVal": 21.01,
+                    "compiledVal": 22.24,
+                    "before": "21 MB",
+                    "after": "22.2 MB",
+                    "ratio": "0.94×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Heap (p95)",
+                    "nativeVal": 22.41,
+                    "compiledVal": 22.76,
+                    "before": "22.4 MB",
+                    "after": "22.8 MB",
+                    "ratio": "0.98×",
+                    "tone": "neutral"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "slug": "excalidraw",
+      "name": "Excalidraw",
+      "summary": "Large client-side Canvas SPA (2.5 MB gzipped, 141 JS chunks) — honest baseline where backend framework erasure does not apply.",
+      "kind": "app",
+      "icon": "react",
+      "correctness": "0 errs",
+      "reproduceCmd": "bun bench/frontend-browser.ts",
+      "reproduceNotes": "Builds Excalidraw with Vite, compiles all 141 chunks with @alloykit/alloyc, and benchmarks cold load + interactive UI runs in headless Chromium.",
+      "sourceLabel": "excalidraw/excalidraw",
+      "href": "https://github.com/excalidraw/excalidraw",
+      "runtimes": {
+        "browser": {
+          "bundle": {
+            "headline": "-2.2%",
+            "before": "2.5",
+            "after": "2.4",
+            "unit": "MB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "0.99×",
+            "before": "97.8",
+            "after": "98.7",
+            "unit": "ms",
+            "tone": "neutral"
+          },
+          "memory": {
+            "headline": "-1%",
+            "before": "5.9",
+            "after": "5.84",
+            "unit": "MB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "0.90×",
+            "before": "1017",
+            "after": "1125",
+            "unit": "ms",
+            "tone": "neutral"
+          },
+          "telemetry": {
+            "volume": "5 cold + 5 interactive runs",
+            "errorRate": "0.00% (0 console · 0 page errs)",
+            "minifiedBundle": "2.3 → 2.2 MB br · 6.9 → 6.8 MB raw",
+            "extraLabel": "Compile",
+            "extraValue": "141 chunks · 1,247 const folds (11.3s)",
+            "barPanels": [
+              {
+                "title": "Cold load timeline (median)",
+                "caption": "Chromium cold load · 5 initial JS requests (2001 → 1953 KB transferred)",
+                "rows": [
+                  {
+                    "label": "DOM Interactive",
+                    "nativeVal": 10.1,
+                    "compiledVal": 10.2,
+                    "before": "10.1 ms",
+                    "after": "10.2 ms",
+                    "ratio": "0.99×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "DOMContentLoaded",
+                    "nativeVal": 96.5,
+                    "compiledVal": 98.4,
+                    "before": "96.5 ms",
+                    "after": "98.4 ms",
+                    "ratio": "0.98×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Window Load",
+                    "nativeVal": 991.2,
+                    "compiledVal": 1050.9,
+                    "before": "991 ms",
+                    "after": "1051 ms",
+                    "ratio": "0.94×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "First Contentful Paint",
+                    "nativeVal": 860,
+                    "compiledVal": 916,
+                    "before": "860 ms",
+                    "after": "916 ms",
+                    "ratio": "0.94×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "App Ready",
+                    "nativeVal": 1016.95,
+                    "compiledVal": 1124.57,
+                    "before": "1017 ms",
+                    "after": "1125 ms",
+                    "ratio": "0.90×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Main-thread Script",
+                    "nativeVal": 97.84,
+                    "compiledVal": 98.73,
+                    "before": "97.8 ms",
+                    "after": "98.7 ms",
+                    "ratio": "0.99×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Main-thread Task",
+                    "nativeVal": 825.72,
+                    "compiledVal": 827.97,
+                    "before": "826 ms",
+                    "after": "828 ms",
+                    "ratio": "1.00×",
+                    "tone": "neutral"
+                  }
+                ]
+              },
+              {
+                "title": "Interactive session & memory",
+                "caption": "Automated UI interaction (20 steps) · 456 DOM nodes",
+                "rows": [
+                  {
+                    "label": "Interactive Wall",
+                    "nativeVal": 3019.01,
+                    "compiledVal": 3060.14,
+                    "before": "3019 ms",
+                    "after": "3060 ms",
+                    "ratio": "0.99×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Script",
+                    "nativeVal": 280.08,
+                    "compiledVal": 287.75,
+                    "before": "280 ms",
+                    "after": "288 ms",
+                    "ratio": "0.97×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Task",
+                    "nativeVal": 546.93,
+                    "compiledVal": 550.44,
+                    "before": "547 ms",
+                    "after": "550 ms",
+                    "ratio": "0.99×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Cold JS Heap (med)",
+                    "nativeVal": 5.9,
+                    "compiledVal": 5.84,
+                    "before": "5.9 MB",
+                    "after": "5.8 MB",
+                    "ratio": "1.01×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Cold JS Heap (p95)",
+                    "nativeVal": 5.92,
+                    "compiledVal": 5.87,
+                    "before": "5.9 MB",
+                    "after": "5.9 MB",
+                    "ratio": "1.01×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Heap (med)",
+                    "nativeVal": 8.72,
+                    "compiledVal": 8.75,
+                    "before": "8.7 MB",
+                    "after": "8.8 MB",
+                    "ratio": "1.00×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Heap (p95)",
+                    "nativeVal": 9.25,
+                    "compiledVal": 11.08,
+                    "before": "9.3 MB",
+                    "after": "11.1 MB",
+                    "ratio": "0.83×",
+                    "tone": "neutral"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "slug": "effect",
+      "name": "EffectTS v4",
+      "summary": "Lowers Effect.gen, pipe chains, Layer DAGs, ManagedRuntime, and Effect Schema into direct fiber-free JS and strips the Effect runtime.",
+      "kind": "lib",
+      "icon": "effect",
+      "correctness": "485/485",
+      "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
+      "reproduceNotes": "Benchmarks EffectTS v4 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "playgroundExample": "effect",
+      "runtimes": {
+        "workerd": {
+          "bundle": {
+            "headline": "-99.3%",
+            "before": "122",
+            "after": "0.89",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "17.6×",
+            "before": "524k",
+            "after": "9.2M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-99.6%",
+            "before": "7.3 MB",
+            "after": "29 KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "12.8×",
+            "before": "1.7",
+            "after": "0.13",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "1,177,600 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "365 → 2.1 KB",
+            "extraLabel": "Compile",
+            "extraValue": "37.97 ms · 191 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 1366,
+                "p90": 1913,
+                "p95": 2421,
+                "p99": 6019,
+                "p999": 6019
+              },
+              "compiled": {
+                "p50": 54,
+                "p90": 72,
+                "p95": 107,
+                "p99": 148,
+                "p999": 148
+              },
+              "caption": "Per-operation latency (1,177,600 ops inside workerd V8)"
+            },
+            "memoryPlot": {
+              "title": "Live RSS across workload run",
+              "xStart": "0 ops",
+              "xMid": "588,800 ops",
+              "xEnd": "1,177,600 ops",
+              "unit": "MB",
+              "native": [
+                62.296875,
+                67.015625,
+                71.25,
+                73.328125,
+                75.0625,
+                79.5,
+                86.40625,
+                88.5,
+                90.640625,
+                92.640625,
+                94.734375,
+                96.421875,
+                98.46875,
+                100.859375,
+                110.859375,
+                112.5625,
+                112.578125,
+                112.765625,
+                112.765625,
+                112.765625,
+                112.78125
+              ],
+              "compiled": [
+                36.15625,
+                42.515625,
+                42.53125,
+                42.546875,
+                42.734375,
+                42.734375,
+                42.78125,
+                42.78125,
+                42.8125,
+                42.828125,
+                42.859375,
+                42.90625,
+                42.9375,
+                42.953125,
+                42.96875,
+                43,
+                43,
+                43.03125,
+                43.078125,
+                43.078125,
+                43.109375
+              ]
+            }
+          }
+        },
+        "node": {
+          "bundle": {
+            "headline": "-99.3%",
+            "before": "122",
+            "after": "0.89",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "12.1×",
+            "before": "611k",
+            "after": "7.4M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-98%",
+            "before": "2.5 MB",
+            "after": "57.1 KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "216×",
+            "before": "19.6",
+            "after": "0.09",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "40,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "365 → 2.1 KB",
+            "extraLabel": "Compile",
+            "extraValue": "37.97 ms · 191 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 1458,
+                "p90": 1779,
+                "p95": 1919,
+                "p99": 7371,
+                "p999": 12014
+              },
+              "compiled": {
+                "p50": 107,
+                "p90": 130,
+                "p95": 135,
+                "p99": 1329,
+                "p999": 5123
+              },
+              "caption": "Per-operation latency (40,000 ops on Node v26)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "20,000 ops",
+              "xEnd": "40,000 ops",
+              "unit": "MB",
+              "native": [
+                6.812109375,
+                12.97451171875,
+                11.537890625,
+                10.37294921875,
+                16.45830078125,
+                15.30859375,
+                14.17626953125,
+                20.26171875,
+                19.06162109375,
+                17.8146484375,
+                16.60068359375,
+                22.80517578125,
+                21.526953125,
+                20.29228515625,
+                26.25302734375,
+                25.0341796875,
+                24.1466796875,
+                22.89296875,
+                28.85390625,
+                34.81474609375,
+                25.90830078125
+              ],
+              "compiled": [
+                3.97890625,
+                4.69658203125,
+                4.44326171875,
+                4.15859375,
+                4.87470703125,
+                4.61962890625,
+                4.3669921875,
+                4.1185546875,
+                4.8314453125,
+                4.57685546875,
+                4.26875,
+                4.91416015625,
+                4.61396484375,
+                4.25322265625,
+                4.88984375,
+                4.8365234375,
+                4.24375,
+                4.87822265625,
+                4.51357421875,
+                4.1482421875,
+                4.7830078125
+              ]
+            }
+          }
+        },
+        "bun": {
+          "bundle": {
+            "headline": "-99.3%",
+            "before": "122",
+            "after": "0.89",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "8.8×",
+            "before": "1.2M",
+            "after": "10.5M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-100.0%",
+            "before": "2.3 MB",
+            "after": "1 KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "74.5×",
+            "before": "20.8",
+            "after": "0.28",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "40,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "365 → 2.1 KB",
+            "extraLabel": "Compile",
+            "extraValue": "37.97 ms · 191 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 673,
+                "p90": 778,
+                "p95": 843,
+                "p99": 8832,
+                "p999": 28313
+              },
+              "compiled": {
+                "p50": 75,
+                "p90": 106,
+                "p95": 120,
+                "p99": 200,
+                "p999": 6046
+              },
+              "caption": "Per-operation latency (40,000 ops on Bun 1.4.5)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "20,000 ops",
+              "xEnd": "40,000 ops",
+              "unit": "MB",
+              "native": [
+                2.91767578125,
+                2.91767578125,
+                2.9435546875,
+                2.9466796875,
+                2.9490234375,
+                2.951171875,
+                2.95380859375,
+                2.95380859375,
+                2.9568359375,
+                2.9583984375,
+                2.961328125,
+                2.96357421875,
+                2.9658203125,
+                2.96796875,
+                2.96796875,
+                2.97138671875,
+                2.97333984375,
+                2.98193359375,
+                2.9841796875,
+                2.9857421875,
+                2.9857421875
+              ],
+              "compiled": [
+                0.33203125,
+                0.33203125,
+                0.33203125,
+                0.33203125,
+                0.33203125,
+                0.33203125,
+                0.33203125,
+                0.33203125,
+                0.33203125,
+                0.33203125,
+                0.33203125,
+                0.33203125,
+                0.33203125,
+                0.33203125,
+                0.35888671875,
+                0.35888671875,
+                0.35888671875,
+                0.35888671875,
+                0.35888671875,
+                0.35888671875,
+                0.35888671875
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "slug": "drizzle",
+      "name": "Drizzle ORM",
+      "summary": "Compiles static SQLite / D1 / Postgres query builders into constant parameterized SQL and fast row hydrators.",
+      "kind": "lib",
+      "icon": "drizzle",
+      "correctness": "SQL",
+      "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
+      "reproduceNotes": "Benchmarks Drizzle ORM across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "playgroundExample": "drizzle",
+      "runtimes": {
+        "workerd": {
+          "bundle": {
+            "headline": "-65%",
+            "before": "18.8",
+            "after": "6.5",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "40.6×",
+            "before": "37.6k",
+            "after": "1.5M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-77%",
+            "before": "816",
+            "after": "188",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "8.5×",
+            "before": "1.5",
+            "after": "0.18",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "254,900 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "69.8 → 20.6 KB",
+            "extraLabel": "Compile",
+            "extraValue": "16.85 ms · 93 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 20812,
+                "p90": 22023,
+                "p95": 22380,
+                "p99": 23812,
+                "p999": 23812
+              },
+              "compiled": {
+                "p50": 421,
+                "p90": 479,
+                "p95": 532,
+                "p99": 642,
+                "p999": 642
+              },
+              "caption": "Per-operation latency (254,900 ops inside workerd V8)"
+            },
+            "memoryPlot": {
+              "title": "Live RSS across workload run",
+              "xStart": "0 ops",
+              "xMid": "127,450 ops",
+              "xEnd": "254,900 ops",
+              "unit": "MB",
+              "native": [
+                49.65625,
+                49.796875,
+                49.796875,
+                49.796875,
+                49.84375,
+                49.84375,
+                49.875,
+                49.90625,
+                49.953125,
+                49.953125,
+                50,
+                50.03125,
+                50.0625,
+                50.109375,
+                50.125,
+                50.125,
+                51.0625,
+                51.171875,
+                51.203125,
+                51.234375,
+                51.25
+              ],
+              "compiled": [
+                36.4375,
+                41.734375,
+                41.859375,
+                41.875,
+                41.890625,
+                41.90625,
+                41.953125,
+                41.953125,
+                42.046875,
+                42.078125,
+                42.09375,
+                42.1875,
+                42.25,
+                42.265625,
+                42.34375,
+                42.390625,
+                43.125,
+                43.65625,
+                43.703125,
+                43.734375,
+                43.765625
+              ]
+            }
+          }
+        },
+        "node": {
+          "bundle": {
+            "headline": "-65%",
+            "before": "18.8",
+            "after": "6.5",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "39.5×",
+            "before": "43.3k",
+            "after": "1.7M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-70%",
+            "before": "587",
+            "after": "174",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "3.3×",
+            "before": "2.6",
+            "after": "0.8",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "30,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "69.8 → 20.6 KB",
+            "extraLabel": "Compile",
+            "extraValue": "16.85 ms · 93 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 21662,
+                "p90": 26285,
+                "p95": 31829,
+                "p99": 37471,
+                "p999": 43010
+              },
+              "compiled": {
+                "p50": 438,
+                "p90": 565,
+                "p95": 1886,
+                "p99": 3047,
+                "p999": 6689
+              },
+              "caption": "Per-operation latency (30,000 ops on Node v26)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "15,000 ops",
+              "xEnd": "30,000 ops",
+              "unit": "MB",
+              "native": [
+                4.81162109375,
+                5.344140625,
+                8.63330078125,
+                7.3908203125,
+                5.85126953125,
+                8.31904296875,
+                6.449609375,
+                8.33134765625,
+                6.2484375,
+                8.12939453125,
+                6.06923828125,
+                7.95244140625,
+                6.00146484375,
+                7.83583984375,
+                5.7208984375,
+                7.5171875,
+                5.39990234375,
+                6.93525390625,
+                8.3009765625,
+                5.705859375,
+                7.07216796875
+              ],
+              "compiled": [
+                4.0763671875,
+                4.1265625,
+                4.1359375,
+                4.1287109375,
+                4.12119140625,
+                5.08427734375,
+                4.89169921875,
+                4.65107421875,
+                4.37919921875,
+                5.08271484375,
+                4.813671875,
+                4.5427734375,
+                4.27099609375,
+                4.97568359375,
+                4.773828125,
+                4.5017578125,
+                4.230078125,
+                4.947265625,
+                4.67451171875,
+                4.40107421875,
+                5.09658203125
+              ]
+            }
+          }
+        },
+        "bun": {
+          "bundle": {
+            "headline": "-65%",
+            "before": "18.8",
+            "after": "6.5",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "29.3×",
+            "before": "93.9k",
+            "after": "2.8M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-75%",
+            "before": "449",
+            "after": "113",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "3.8×",
+            "before": "3.1",
+            "after": "0.83",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "30,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "69.8 → 20.6 KB",
+            "extraLabel": "Compile",
+            "extraValue": "16.85 ms · 93 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 9364,
+                "p90": 17817,
+                "p95": 20051,
+                "p99": 24276,
+                "p999": 38053
+              },
+              "compiled": {
+                "p50": 285,
+                "p90": 357,
+                "p95": 425,
+                "p99": 996,
+                "p999": 15474
+              },
+              "caption": "Per-operation latency (30,000 ops on Bun 1.4.5)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "15,000 ops",
+              "xEnd": "30,000 ops",
+              "unit": "MB",
+              "native": [
+                1.5162109375,
+                1.62734375,
+                1.70654296875,
+                1.800390625,
+                1.8787109375,
+                1.9498046875,
+                2.02734375,
+                2.10498046875,
+                2.1921875,
+                2.28017578125,
+                2.3748046875,
+                2.44287109375,
+                2.52197265625,
+                2.59990234375,
+                2.68857421875,
+                2.7646484375,
+                2.851953125,
+                2.93935546875,
+                3.0173828125,
+                3.0947265625,
+                3.18955078125
+              ],
+              "compiled": [
+                0.41015625,
+                0.41015625,
+                0.41015625,
+                0.41015625,
+                0.41015625,
+                0.43779296875,
+                0.43779296875,
+                0.43779296875,
+                0.43779296875,
+                0.43984375,
+                0.43984375,
+                0.43984375,
+                0.43984375,
+                0.44248046875,
+                0.44248046875,
+                0.44248046875,
+                0.44248046875,
+                0.44521484375,
+                0.44521484375,
+                0.44521484375,
+                0.44521484375
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "slug": "hono-effect",
+      "name": "Hono v5 + Effect",
+      "summary": "Fuses Hono HTTP routing, middleware, Effect services, and Schema validation into a single straight-line fetch handler.",
+      "kind": "lib",
+      "icon": "hono",
+      "correctness": "619/619",
+      "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
+      "reproduceNotes": "Benchmarks Hono v5 + Effect across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "playgroundExample": "hono-effect",
+      "runtimes": {
+        "workerd": {
+          "bundle": {
+            "headline": "-98%",
+            "before": "130",
+            "after": "2.2",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "1.3×",
+            "before": "31.2k",
+            "after": "39.2k",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-98%",
+            "before": "7.8 MB",
+            "after": "125 KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "7.2×",
+            "before": "3",
+            "after": "0.42",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "12,300 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "385 → 5.9 KB",
+            "extraLabel": "Compile",
+            "extraValue": "54.86 ms · 452 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 23410,
+                "p90": 30922,
+                "p95": 32304,
+                "p99": 33143,
+                "p999": 33143
+              },
+              "compiled": {
+                "p50": 19813,
+                "p90": 24327,
+                "p95": 26173,
+                "p99": 29563,
+                "p999": 29563
+              },
+              "caption": "Per-operation latency (12,300 ops inside workerd V8)"
+            },
+            "memoryPlot": {
+              "title": "Live RSS across workload run",
+              "xStart": "0 ops",
+              "xMid": "6,150 ops",
+              "xEnd": "12,300 ops",
+              "unit": "MB",
+              "native": [
+                75.9375,
+                79.53125,
+                83.15625,
+                86.640625,
+                91.5,
+                95.75,
+                101.09375,
+                104.671875,
+                108.359375,
+                112.125,
+                115.59375,
+                119.28125,
+                122.75,
+                126.53125,
+                130.1875,
+                133.65625,
+                137.375,
+                141.09375,
+                144.546875,
+                148.890625,
+                154.359375
+              ],
+              "compiled": [
+                52.8125,
+                58.328125,
+                63.6875,
+                68.96875,
+                73.828125,
+                78.640625,
+                83.515625,
+                88.53125,
+                93.3125,
+                98.25,
+                104.078125,
+                109.640625,
+                115.09375,
+                121.28125,
+                125.9375,
+                130.765625,
+                135.65625,
+                140.4375,
+                145.453125,
+                150.171875,
+                155.15625
+              ]
+            }
+          }
+        },
+        "node": {
+          "bundle": {
+            "headline": "-98%",
+            "before": "130",
+            "after": "2.2",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "1.3×",
+            "before": "43k",
+            "after": "56.7k",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-98%",
+            "before": "2.7 MB",
+            "after": "65.7 KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "115×",
+            "before": "21.2",
+            "after": "0.18",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "8,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "385 → 5.9 KB",
+            "extraLabel": "Compile",
+            "extraValue": "54.86 ms · 452 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 22698,
+                "p90": 28938,
+                "p95": 30188,
+                "p99": 71146,
+                "p999": 103687
+              },
+              "compiled": {
+                "p50": 17682,
+                "p90": 21912,
+                "p95": 22984,
+                "p99": 54177,
+                "p999": 71198
+              },
+              "caption": "Per-operation latency (8,000 ops on Node v26)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "4,000 ops",
+              "xEnd": "8,000 ops",
+              "unit": "MB",
+              "native": [
+                10.44951171875,
+                12.44482421875,
+                14.7708984375,
+                23.9814453125,
+                18.80400390625,
+                28.01474609375,
+                23.26572265625,
+                17.9677734375,
+                27.0677734375,
+                21.4009765625,
+                30.4794921875,
+                24.9373046875,
+                19.118359375,
+                27.98759765625,
+                22.1755859375,
+                30.9193359375,
+                25.20380859375,
+                33.63837890625,
+                28.2853515625,
+                36.7060546875,
+                31.16533203125
+              ],
+              "compiled": [
+                7.5357421875,
+                15.25390625,
+                15.4916015625,
+                16.214453125,
+                16.886328125,
+                10.58408203125,
+                11.076953125,
+                18.61875,
+                26.134765625,
+                18.59951171875,
+                26.09404296875,
+                18.728515625,
+                26.04169921875,
+                18.44541015625,
+                25.726171875,
+                18.11416015625,
+                25.0451171875,
+                17.28017578125,
+                24.1314453125,
+                16.92646484375,
+                23.77275390625
+              ]
+            }
+          }
+        },
+        "bun": {
+          "bundle": {
+            "headline": "-98%",
+            "before": "130",
+            "after": "2.2",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "2.2×",
+            "before": "283k",
+            "after": "613k",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-99.3%",
+            "before": "2.4 MB",
+            "after": "17 KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "71.5×",
+            "before": "22.1",
+            "after": "0.31",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "8,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "385 → 5.9 KB",
+            "extraLabel": "Compile",
+            "extraValue": "54.86 ms · 452 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 2833,
+                "p90": 3630,
+                "p95": 4318,
+                "p99": 9167,
+                "p999": 144828
+              },
+              "compiled": {
+                "p50": 1432,
+                "p90": 1781,
+                "p95": 2016,
+                "p99": 3109,
+                "p999": 55797
+              },
+              "caption": "Per-operation latency (8,000 ops on Bun 1.4.5)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "4,000 ops",
+              "xEnd": "8,000 ops",
+              "unit": "MB",
+              "native": [
+                3.2560546875,
+                3.2560546875,
+                3.2560546875,
+                3.2560546875,
+                3.28955078125,
+                3.28955078125,
+                3.28955078125,
+                3.3072265625,
+                3.3072265625,
+                3.3072265625,
+                3.31923828125,
+                3.31923828125,
+                3.31923828125,
+                3.335546875,
+                3.335546875,
+                3.335546875,
+                3.335546875,
+                3.34326171875,
+                3.34326171875,
+                3.34326171875,
+                3.35458984375
+              ],
+              "compiled": [
+                0.4302734375,
+                0.4302734375,
+                0.4302734375,
+                0.4302734375,
+                0.4302734375,
+                0.4302734375,
+                0.4302734375,
+                0.4302734375,
+                0.4302734375,
+                0.4302734375,
+                0.4302734375,
+                0.4626953125,
+                0.4626953125,
+                0.4626953125,
+                0.4626953125,
+                0.4626953125,
+                0.4626953125,
+                0.4626953125,
+                0.4626953125,
+                0.4626953125,
+                0.4626953125
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "slug": "trpc",
+      "name": "tRPC v11",
+      "summary": "Flattens nested tRPC routers, middleware chains, and input validators into O(1) procedure dispatch.",
+      "kind": "lib",
+      "icon": "trpc",
+      "correctness": "RPC",
+      "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
+      "reproduceNotes": "Benchmarks tRPC v11 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "playgroundExample": "trpc",
+      "runtimes": {
+        "workerd": {
+          "bundle": {
+            "headline": "-76%",
+            "before": "16",
+            "after": "3.9",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "3.1×",
+            "before": "21k",
+            "after": "64.6k",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-77%",
+            "before": "725",
+            "after": "166",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "3.4×",
+            "before": "1.2",
+            "after": "0.35",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "22,300 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "47.3 → 11.1 KB",
+            "extraLabel": "Compile",
+            "extraValue": "13.58 ms · 130 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 34902,
+                "p90": 46102,
+                "p95": 53851,
+                "p99": 66889,
+                "p999": 66889
+              },
+              "compiled": {
+                "p50": 11159,
+                "p90": 14906,
+                "p95": 15729,
+                "p99": 16792,
+                "p999": 16792
+              },
+              "caption": "Per-operation latency (22,300 ops inside workerd V8)"
+            },
+            "memoryPlot": {
+              "title": "Live RSS across workload run",
+              "xStart": "0 ops",
+              "xMid": "11,150 ops",
+              "xEnd": "22,300 ops",
+              "unit": "MB",
+              "native": [
+                59.09375,
+                62.046875,
+                63.953125,
+                65.921875,
+                67.96875,
+                70.03125,
+                72.0625,
+                74.03125,
+                75.921875,
+                77.96875,
+                79.96875,
+                82.015625,
+                84.25,
+                86.328125,
+                88.265625,
+                90.234375,
+                92.125,
+                94.15625,
+                96.09375,
+                98.09375,
+                102.875
+              ],
+              "compiled": [
+                44.921875,
+                49.140625,
+                53.515625,
+                59.625,
+                64.703125,
+                69.0625,
+                73.484375,
+                77.765625,
+                82.28125,
+                86.5625,
+                90.875,
+                95.234375,
+                99.6875,
+                105.390625,
+                116.53125,
+                122.546875,
+                127.03125,
+                131.421875,
+                135.71875,
+                140.0625,
+                146.21875
+              ]
+            }
+          }
+        },
+        "node": {
+          "bundle": {
+            "headline": "-76%",
+            "before": "16",
+            "after": "3.9",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "2.4×",
+            "before": "31.7k",
+            "after": "76.9k",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-93%",
+            "before": "1 MB",
+            "after": "75.7 KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "7.7×",
+            "before": "2.1",
+            "after": "0.27",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "8,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "47.3 → 11.1 KB",
+            "extraLabel": "Compile",
+            "extraValue": "13.58 ms · 130 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 29177,
+                "p90": 35823,
+                "p95": 37537,
+                "p99": 109010,
+                "p999": 156922
+              },
+              "compiled": {
+                "p50": 12651,
+                "p90": 14745,
+                "p95": 15974,
+                "p99": 51255,
+                "p999": 71963
+              },
+              "caption": "Per-operation latency (8,000 ops on Node v26)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "4,000 ops",
+              "xEnd": "8,000 ops",
+              "unit": "MB",
+              "native": [
+                16.81328125,
+                31.8142578125,
+                31.92802734375,
+                33.0068359375,
+                33.76513671875,
+                34.26787109375,
+                34.6896484375,
+                36.38291015625,
+                50.6615234375,
+                36.1390625,
+                50.399609375,
+                36.92939453125,
+                51.13505859375,
+                37.5322265625,
+                51.73193359375,
+                38.1279296875,
+                52.33037109375,
+                38.7458984375,
+                52.94951171875,
+                39.34599609375,
+                53.54716796875
+              ],
+              "compiled": [
+                7.57275390625,
+                8.948828125,
+                10.48623046875,
+                15.59267578125,
+                13.35517578125,
+                11.24453125,
+                16.35224609375,
+                14.26240234375,
+                12.17021484375,
+                17.27353515625,
+                15.179296875,
+                13.11416015625,
+                18.16162109375,
+                15.99375,
+                13.8095703125,
+                18.83857421875,
+                16.6466796875,
+                14.54736328125,
+                19.5791015625,
+                17.42080078125,
+                15.26103515625
+              ]
+            }
+          }
+        },
+        "bun": {
+          "bundle": {
+            "headline": "-76%",
+            "before": "16",
+            "after": "3.9",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "7.6×",
+            "before": "112k",
+            "after": "844k",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-90%",
+            "before": "177",
+            "after": "17",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "6.7×",
+            "before": "2.5",
+            "after": "0.37",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "8,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "47.3 → 11.1 KB",
+            "extraLabel": "Compile",
+            "extraValue": "13.58 ms · 130 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 6766,
+                "p90": 10562,
+                "p95": 15427,
+                "p99": 72271,
+                "p999": 174161
+              },
+              "compiled": {
+                "p50": 995,
+                "p90": 1318,
+                "p95": 1557,
+                "p99": 2807,
+                "p999": 55167
+              },
+              "caption": "Per-operation latency (8,000 ops on Bun 1.4.5)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "4,000 ops",
+              "xEnd": "8,000 ops",
+              "unit": "MB",
+              "native": [
+                1.07890625,
+                1.07890625,
+                1.1083984375,
+                1.11259765625,
+                1.11259765625,
+                1.12841796875,
+                1.15546875,
+                1.15546875,
+                1.16416015625,
+                1.16416015625,
+                1.17099609375,
+                1.18515625,
+                1.18515625,
+                1.195703125,
+                1.20361328125,
+                1.20361328125,
+                1.21328125,
+                1.21875,
+                1.21875,
+                1.22470703125,
+                1.2349609375
+              ],
+              "compiled": [
+                0.4482421875,
+                0.4482421875,
+                0.4482421875,
+                0.4482421875,
+                0.4482421875,
+                0.4482421875,
+                0.4482421875,
+                0.4482421875,
+                0.4482421875,
+                0.4482421875,
+                0.4482421875,
+                0.4828125,
+                0.4828125,
+                0.4828125,
+                0.4828125,
+                0.4828125,
+                0.4828125,
+                0.4828125,
+                0.4828125,
+                0.4828125,
+                0.4828125
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "slug": "xstate",
+      "name": "XState v5",
+      "summary": "Compiles flat and hierarchical statecharts with guards, actions, and context updates into direct switch dispatch.",
+      "kind": "lib",
+      "icon": "xstate",
+      "correctness": "SCXML",
+      "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
+      "reproduceNotes": "Benchmarks XState v5 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "playgroundExample": "xstate",
+      "runtimes": {
+        "workerd": {
+          "bundle": {
+            "headline": "-89%",
+            "before": "12.8",
+            "after": "1.4",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "31.7×",
+            "before": "344k",
+            "after": "10.9M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-94%",
+            "before": "834",
+            "after": "52",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "2×",
+            "before": "0.36",
+            "after": "0.18",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "1,297,300 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "38.4 → 3.9 KB",
+            "extraLabel": "Compile",
+            "extraValue": "5.95 ms · 130 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 2153,
+                "p90": 2461,
+                "p95": 2715,
+                "p99": 2837,
+                "p999": 2837
+              },
+              "compiled": {
+                "p50": 50,
+                "p90": 59,
+                "p95": 62,
+                "p99": 125,
+                "p999": 125
+              },
+              "caption": "Per-operation latency (1,297,300 ops inside workerd V8)"
+            },
+            "memoryPlot": {
+              "title": "Live RSS across workload run",
+              "xStart": "0 ops",
+              "xMid": "648,650 ops",
+              "xEnd": "1,297,300 ops",
+              "unit": "MB",
+              "native": [
+                53.1875,
+                53.734375,
+                54.375,
+                54.5625,
+                54.59375,
+                54.609375,
+                54.640625,
+                54.671875,
+                54.71875,
+                54.75,
+                54.8125,
+                54.890625,
+                54.921875,
+                54.96875,
+                55.015625,
+                55.078125,
+                55.125,
+                55.1875,
+                55.21875,
+                55.234375,
+                55.296875
+              ],
+              "compiled": [
+                34.875,
+                40.59375,
+                40.59375,
+                40.59375,
+                41.84375,
+                41.859375,
+                41.875,
+                41.890625,
+                41.90625,
+                41.90625,
+                41.953125,
+                42,
+                42.015625,
+                42.046875,
+                42.0625,
+                42.0625,
+                42.0625,
+                42.09375,
+                42.125,
+                42.125,
+                42.140625
+              ]
+            }
+          }
+        },
+        "node": {
+          "bundle": {
+            "headline": "-89%",
+            "before": "12.8",
+            "after": "1.4",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "18×",
+            "before": "484k",
+            "after": "8.7M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-83%",
+            "before": "381",
+            "after": "63.8",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "12.4×",
+            "before": "1.8",
+            "after": "0.14",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "40,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "38.4 → 3.9 KB",
+            "extraLabel": "Compile",
+            "extraValue": "5.95 ms · 130 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 1947,
+                "p90": 2208,
+                "p95": 3249,
+                "p99": 3690,
+                "p999": 9106
+              },
+              "compiled": {
+                "p50": 104,
+                "p90": 123,
+                "p95": 126,
+                "p99": 351,
+                "p999": 1925
+              },
+              "caption": "Per-operation latency (40,000 ops on Node v26)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "20,000 ops",
+              "xEnd": "40,000 ops",
+              "unit": "MB",
+              "native": [
+                4.55361328125,
+                6.59443359375,
+                8.39130859375,
+                6.2212890625,
+                8.0181640625,
+                5.91123046875,
+                7.81142578125,
+                5.6716796875,
+                7.46875,
+                5.29775390625,
+                7.09453125,
+                4.92421875,
+                6.72119140625,
+                8.37646484375,
+                5.245703125,
+                6.048046875,
+                6.85068359375,
+                7.65498046875,
+                8.45703125,
+                5.2916015625,
+                6.1271484375
+              ],
+              "compiled": [
+                3.98232421875,
+                4.3033203125,
+                4.61962890625,
+                4.94189453125,
+                4.32470703125,
+                4.64384765625,
+                4.95986328125,
+                4.34296875,
+                4.60634765625,
+                4.86142578125,
+                4.149609375,
+                4.4046875,
+                4.659765625,
+                4.91484375,
+                4.20244140625,
+                4.7861328125,
+                4.73037109375,
+                4.98310546875,
+                4.29892578125,
+                4.5517578125,
+                4.80498046875
+              ]
+            }
+          }
+        },
+        "bun": {
+          "bundle": {
+            "headline": "-89%",
+            "before": "12.8",
+            "after": "1.4",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "24.8×",
+            "before": "502k",
+            "after": "12.5M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-75%",
+            "before": "193",
+            "after": "49",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "4.7×",
+            "before": "2.1",
+            "after": "0.44",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "40,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "38.4 → 3.9 KB",
+            "extraLabel": "Compile",
+            "extraValue": "5.95 ms · 130 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 1502,
+                "p90": 1698,
+                "p95": 1982,
+                "p99": 15147,
+                "p999": 61200
+              },
+              "compiled": {
+                "p50": 68,
+                "p90": 94,
+                "p95": 113,
+                "p99": 170,
+                "p999": 616
+              },
+              "caption": "Per-operation latency (40,000 ops on Bun 1.4.5)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "20,000 ops",
+              "xEnd": "40,000 ops",
+              "unit": "MB",
+              "native": [
+                1.09912109375,
+                1.12783203125,
+                1.13603515625,
+                1.144140625,
+                1.15009765625,
+                1.15576171875,
+                1.1619140625,
+                1.1685546875,
+                1.17744140625,
+                1.1837890625,
+                1.1888671875,
+                1.19296875,
+                1.19853515625,
+                1.20390625,
+                1.20712890625,
+                1.21171875,
+                1.22275390625,
+                1.22724609375,
+                1.2314453125,
+                1.2357421875,
+                1.24091796875
+              ],
+              "compiled": [
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125,
+                0.33017578125
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "slug": "zod",
+      "name": "Zod v4",
+      "summary": "Compiles Zod v4 validators into direct zero-eval checks and strips the schema runtime.",
+      "kind": "lib",
+      "icon": "zod",
+      "correctness": "fuzz",
+      "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
+      "reproduceNotes": "Benchmarks Zod v4 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "playgroundExample": "zod",
+      "runtimes": {
+        "workerd": {
+          "bundle": {
+            "headline": "-99.1%",
+            "before": "92",
+            "after": "0.84",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "4.7×",
+            "before": "988k",
+            "after": "4.7M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-98%",
+            "before": "6.5 MB",
+            "after": "106 KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "3.9×",
+            "before": "1.4",
+            "after": "0.35",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "1,338,500 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "443 → 1.9 KB",
+            "extraLabel": "Compile",
+            "extraValue": "31.05 ms · 800 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 728,
+                "p90": 1100,
+                "p95": 1239,
+                "p99": 1586,
+                "p999": 1586
+              },
+              "compiled": {
+                "p50": 127,
+                "p90": 176,
+                "p95": 212,
+                "p99": 249,
+                "p999": 249
+              },
+              "caption": "Per-operation latency (1,338,500 ops inside workerd V8)"
+            },
+            "memoryPlot": {
+              "title": "Live RSS across workload run",
+              "xStart": "0 ops",
+              "xMid": "669,250 ops",
+              "xEnd": "1,338,500 ops",
+              "unit": "MB",
+              "native": [
+                54.09375,
+                54.359375,
+                54.359375,
+                54.375,
+                54.4375,
+                54.453125,
+                54.46875,
+                54.484375,
+                54.53125,
+                54.53125,
+                54.546875,
+                54.609375,
+                54.671875,
+                54.75,
+                54.765625,
+                54.765625,
+                54.765625,
+                54.84375,
+                54.875,
+                54.890625,
+                54.921875
+              ],
+              "compiled": [
+                40.40625,
+                41.546875,
+                41.5625,
+                41.5625,
+                42.296875,
+                42.296875,
+                42.3125,
+                42.328125,
+                42.359375,
+                42.359375,
+                42.375,
+                42.4375,
+                42.46875,
+                42.5,
+                42.515625,
+                42.515625,
+                42.515625,
+                42.578125,
+                42.609375,
+                42.609375,
+                42.625
+              ]
+            }
+          }
+        },
+        "node": {
+          "bundle": {
+            "headline": "-99.1%",
+            "before": "92",
+            "after": "0.84",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "3.1×",
+            "before": "1.7M",
+            "after": "5.2M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-98%",
+            "before": "2.6 MB",
+            "after": "52.3 KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "197×",
+            "before": "14.8",
+            "after": "0.07",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "40,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "443 → 1.9 KB",
+            "extraLabel": "Compile",
+            "extraValue": "31.05 ms · 800 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 528,
+                "p90": 598,
+                "p95": 741,
+                "p99": 2163,
+                "p999": 3035
+              },
+              "compiled": {
+                "p50": 161,
+                "p90": 183,
+                "p95": 191,
+                "p99": 1511,
+                "p999": 7325
+              },
+              "caption": "Per-operation latency (40,000 ops on Node v26)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "20,000 ops",
+              "xEnd": "40,000 ops",
+              "unit": "MB",
+              "native": [
+                5.89169921875,
+                6.890234375,
+                7.84228515625,
+                6.7568359375,
+                7.5767578125,
+                6.43203125,
+                7.2900390625,
+                6.14267578125,
+                6.96279296875,
+                7.78251953125,
+                6.63505859375,
+                7.4548828125,
+                6.3060546875,
+                7.17568359375,
+                6.02529296875,
+                6.81142578125,
+                7.62890625,
+                6.4466796875,
+                7.2640625,
+                6.11298828125,
+                6.93115234375
+              ],
+              "compiled": [
+                3.990625,
+                4.418359375,
+                4.84501953125,
+                4.3025390625,
+                4.72548828125,
+                4.18544921875,
+                4.6083984375,
+                4.9740234375,
+                4.35224609375,
+                4.69892578125,
+                4.11796875,
+                4.46455078125,
+                4.81123046875,
+                4.15869140625,
+                4.50546875,
+                4.87099609375,
+                4.247265625,
+                4.5916015625,
+                4.93603515625,
+                4.2810546875,
+                4.62578125
+              ]
+            }
+          }
+        },
+        "bun": {
+          "bundle": {
+            "headline": "-99.1%",
+            "before": "92",
+            "after": "0.84",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "7.8×",
+            "before": "1M",
+            "after": "8.1M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-99.9%",
+            "before": "1.6 MB",
+            "after": "2 KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "35.6×",
+            "before": "16.5",
+            "after": "0.46",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "40,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "443 → 1.9 KB",
+            "extraLabel": "Compile",
+            "extraValue": "31.05 ms · 800 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 521,
+                "p90": 966,
+                "p95": 1652,
+                "p99": 9789,
+                "p999": 53176
+              },
+              "compiled": {
+                "p50": 102,
+                "p90": 149,
+                "p95": 161,
+                "p99": 230,
+                "p999": 876
+              },
+              "caption": "Per-operation latency (40,000 ops on Bun 1.4.5)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "20,000 ops",
+              "xEnd": "40,000 ops",
+              "unit": "MB",
+              "native": [
+                1.64248046875,
+                1.64248046875,
+                1.6583984375,
+                1.6583984375,
+                1.65986328125,
+                1.65986328125,
+                1.66103515625,
+                1.66103515625,
+                1.66259765625,
+                1.66259765625,
+                1.66318359375,
+                1.66318359375,
+                1.6640625,
+                1.6650390625,
+                1.6650390625,
+                1.66611328125,
+                1.66611328125,
+                1.666796875,
+                1.666796875,
+                1.67373046875,
+                1.67373046875
+              ],
+              "compiled": [
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625,
+                0.3416015625
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "slug": "valibot",
+      "name": "Valibot v1",
+      "summary": "Compiles Valibot v1 pipelines into direct zero-eval checks and strips the library runtime.",
+      "kind": "lib",
+      "icon": "zod",
+      "correctness": "fuzz",
+      "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
+      "reproduceNotes": "Benchmarks Valibot v1 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "playgroundExample": "valibot",
+      "runtimes": {
+        "workerd": {
+          "bundle": {
+            "headline": "-40%",
+            "before": "1.8",
+            "after": "1.1",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "5.1×",
+            "before": "1.2M",
+            "after": "6.1M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-13%",
+            "before": "139",
+            "after": "121",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "1.5×",
+            "before": "0.42",
+            "after": "0.28",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "1,270,500 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "5.5 → 2.6 KB",
+            "extraLabel": "Compile",
+            "extraValue": "7.77 ms · 28 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 548,
+                "p90": 660,
+                "p95": 864,
+                "p99": 2174,
+                "p999": 2174
+              },
+              "compiled": {
+                "p50": 115,
+                "p90": 126,
+                "p95": 134,
+                "p99": 208,
+                "p999": 208
+              },
+              "caption": "Per-operation latency (1,270,500 ops inside workerd V8)"
+            },
+            "memoryPlot": {
+              "title": "Live RSS across workload run",
+              "xStart": "0 ops",
+              "xMid": "635,250 ops",
+              "xEnd": "1,270,500 ops",
+              "unit": "MB",
+              "native": [
+                41.46875,
+                41.953125,
+                41.953125,
+                41.96875,
+                42,
+                42.015625,
+                42.03125,
+                42.046875,
+                42.078125,
+                42.109375,
+                43.15625,
+                43.1875,
+                43.21875,
+                43.234375,
+                43.234375,
+                43.25,
+                43.25,
+                43.28125,
+                43.34375,
+                43.34375,
+                43.375
+              ],
+              "compiled": [
+                36.03125,
+                41.921875,
+                41.953125,
+                41.953125,
+                42,
+                42,
+                42.046875,
+                42.078125,
+                42.09375,
+                42.125,
+                42.171875,
+                42.203125,
+                42.21875,
+                42.21875,
+                42.234375,
+                42.25,
+                42.25,
+                42.328125,
+                42.359375,
+                42.359375,
+                42.375
+              ]
+            }
+          }
+        },
+        "node": {
+          "bundle": {
+            "headline": "-40%",
+            "before": "1.8",
+            "after": "1.1",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "3.1×",
+            "before": "2.2M",
+            "after": "6.9M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-34%",
+            "before": "84.1",
+            "after": "55.4",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "3.4×",
+            "before": "0.32",
+            "after": "0.1",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "40,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "5.5 → 2.6 KB",
+            "extraLabel": "Compile",
+            "extraValue": "7.77 ms · 28 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 402,
+                "p90": 445,
+                "p95": 500,
+                "p99": 1673,
+                "p999": 2416
+              },
+              "compiled": {
+                "p50": 129,
+                "p90": 158,
+                "p95": 162,
+                "p99": 425,
+                "p999": 2245
+              },
+              "caption": "Per-operation latency (40,000 ops on Node v26)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "20,000 ops",
+              "xEnd": "40,000 ops",
+              "unit": "MB",
+              "native": [
+                4.0533203125,
+                4.9630859375,
+                4.87080078125,
+                4.7447265625,
+                4.61865234375,
+                4.48974609375,
+                4.28837890625,
+                5.05556640625,
+                4.82255859375,
+                4.62099609375,
+                4.38798828125,
+                4.18623046875,
+                4.953125,
+                4.7388671875,
+                4.53583984375,
+                4.26923828125,
+                5.03388671875,
+                4.8296875,
+                4.562890625,
+                4.3591796875,
+                4.125
+              ],
+              "compiled": [
+                3.9943359375,
+                4.45380859375,
+                4.90751953125,
+                4.394921875,
+                4.8484375,
+                4.3388671875,
+                4.79228515625,
+                4.28564453125,
+                4.73916015625,
+                4.19375,
+                4.42822265625,
+                4.65283203125,
+                4.87744140625,
+                4.134375,
+                4.358984375,
+                4.6021484375,
+                4.8244140625,
+                4.11044921875,
+                4.33271484375,
+                4.55498046875,
+                4.7775390625
+              ]
+            }
+          }
+        },
+        "bun": {
+          "bundle": {
+            "headline": "-40%",
+            "before": "1.8",
+            "after": "1.1",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "2.6×",
+            "before": "3.6M",
+            "after": "9.6M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-73%",
+            "before": "66",
+            "after": "18",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "1.4×",
+            "before": "0.4",
+            "after": "0.29",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "40,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "5.5 → 2.6 KB",
+            "extraLabel": "Compile",
+            "extraValue": "7.77 ms · 28 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 246,
+                "p90": 284,
+                "p95": 345,
+                "p99": 508,
+                "p999": 8275
+              },
+              "compiled": {
+                "p50": 92,
+                "p90": 127,
+                "p95": 134,
+                "p99": 211,
+                "p999": 616
+              },
+              "caption": "Per-operation latency (40,000 ops on Bun 1.4.5)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "20,000 ops",
+              "xEnd": "40,000 ops",
+              "unit": "MB",
+              "native": [
+                0.42734375,
+                0.42734375,
+                0.42734375,
+                0.42734375,
+                0.42734375,
+                0.42734375,
+                0.42734375,
+                0.42734375,
+                0.42734375,
+                0.4548828125,
+                0.4548828125,
+                0.4548828125,
+                0.4548828125,
+                0.4548828125,
+                0.4548828125,
+                0.4548828125,
+                0.4548828125,
+                0.4548828125,
+                0.4552734375,
+                0.4552734375,
+                0.4552734375
+              ],
+              "compiled": [
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875,
+                0.34482421875
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "slug": "arktype",
+      "name": "ArkType v2",
+      "summary": "Compiles ArkType v2 definitions into strict CSP-safe zero-eval validators (no new Function required).",
+      "kind": "lib",
+      "icon": "zod",
+      "correctness": "fuzz",
+      "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
+      "reproduceNotes": "Benchmarks ArkType v2 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "runtimes": {
+        "workerd": {
+          "bundle": {
+            "headline": "-1.3%",
+            "before": "122",
+            "after": "121",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "1.1×",
+            "before": "2.3M",
+            "after": "2.5M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "+8.1%",
+            "before": "5.7",
+            "after": "6.2",
+            "unit": "MB",
+            "tone": "neutral"
+          },
+          "boot": {
+            "headline": "1.00×",
+            "before": "8.8",
+            "after": "8.9",
+            "unit": "ms",
+            "tone": "neutral"
+          },
+          "telemetry": {
+            "volume": "543,700 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "364 → 367 KB",
+            "extraLabel": "Compile",
+            "extraValue": "400.93 ms",
+            "percentiles": {
+              "native": {
+                "p50": 327,
+                "p90": 354,
+                "p95": 360,
+                "p99": 556,
+                "p999": 556
+              },
+              "compiled": {
+                "p50": 299,
+                "p90": 322,
+                "p95": 335,
+                "p99": 435,
+                "p999": 435
+              },
+              "caption": "Per-operation latency (543,700 ops inside workerd V8)"
+            },
+            "memoryPlot": {
+              "title": "Live RSS across workload run",
+              "xStart": "0 ops",
+              "xMid": "271,850 ops",
+              "xEnd": "543,700 ops",
+              "unit": "MB",
+              "native": [
+                49.796875,
+                50.796875,
+                51.109375,
+                51.640625,
+                51.671875,
+                52.21875,
+                52.484375,
+                52.515625,
+                52.546875,
+                52.640625,
+                52.671875,
+                52.828125,
+                52.84375,
+                52.859375,
+                52.859375,
+                52.875,
+                52.90625,
+                52.953125,
+                53.015625,
+                53.03125,
+                53.046875
+              ],
+              "compiled": [
+                49.734375,
+                50.875,
+                51.609375,
+                51.8125,
+                52.515625,
+                52.546875,
+                52.546875,
+                52.5625,
+                52.8125,
+                52.8125,
+                52.84375,
+                52.875,
+                52.953125,
+                52.96875,
+                53.03125,
+                53.046875,
+                53.0625,
+                53.109375,
+                53.125,
+                53.140625,
+                53.1875
+              ]
+            }
+          }
+        },
+        "node": {
+          "bundle": {
+            "headline": "-1.3%",
+            "before": "122",
+            "after": "121",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "1.00×",
+            "before": "7.5M",
+            "after": "7.6M",
+            "unit": "/s",
+            "tone": "neutral"
+          },
+          "memory": {
+            "headline": "+23.1%",
+            "before": "1.7",
+            "after": "2.1",
+            "unit": "MB",
+            "tone": "neutral"
+          },
+          "boot": {
+            "headline": "1.00×",
+            "before": "13.8",
+            "after": "14.3",
+            "unit": "ms",
+            "tone": "neutral"
+          },
+          "telemetry": {
+            "volume": "40,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "364 → 367 KB",
+            "extraLabel": "Compile",
+            "extraValue": "400.93 ms",
+            "percentiles": {
+              "native": {
+                "p50": 123,
+                "p90": 148,
+                "p95": 152,
+                "p99": 361,
+                "p999": 2183
+              },
+              "compiled": {
+                "p50": 124,
+                "p90": 148,
+                "p95": 150,
+                "p99": 261,
+                "p999": 2196
+              },
+              "caption": "Per-operation latency (40,000 ops on Node v26)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "20,000 ops",
+              "xEnd": "40,000 ops",
+              "unit": "MB",
+              "native": [
+                6.384765625,
+                6.49423828125,
+                6.596875,
+                6.6994140625,
+                6.80576171875,
+                6.91123046875,
+                7.013671875,
+                7.11630859375,
+                7.22783203125,
+                7.33037109375,
+                7.4328125,
+                7.5353515625,
+                7.63779296875,
+                7.74033203125,
+                7.8427734375,
+                7.96357421875,
+                8.06376953125,
+                8.16396484375,
+                8.26416015625,
+                8.36435546875,
+                6.55830078125
+              ],
+              "compiled": [
+                6.81650390625,
+                6.92412109375,
+                7.02861328125,
+                7.1310546875,
+                7.2375,
+                7.34296875,
+                7.4453125,
+                7.55703125,
+                7.6595703125,
+                7.76201171875,
+                7.86455078125,
+                7.96708984375,
+                8.06953125,
+                8.1720703125,
+                8.274609375,
+                8.3955078125,
+                8.495703125,
+                8.5958984375,
+                8.69609375,
+                8.7962890625,
+                6.9875
+              ]
+            }
+          }
+        },
+        "bun": {
+          "bundle": {
+            "headline": "-1.3%",
+            "before": "122",
+            "after": "121",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "1.00×",
+            "before": "8.8M",
+            "after": "9.1M",
+            "unit": "/s",
+            "tone": "neutral"
+          },
+          "memory": {
+            "headline": "+1.1%",
+            "before": "1.5",
+            "after": "1.5",
+            "unit": "MB",
+            "tone": "neutral"
+          },
+          "boot": {
+            "headline": "1.00×",
+            "before": "13.6",
+            "after": "14.2",
+            "unit": "ms",
+            "tone": "neutral"
+          },
+          "telemetry": {
+            "volume": "40,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "364 → 367 KB",
+            "extraLabel": "Compile",
+            "extraValue": "400.93 ms",
+            "percentiles": {
+              "native": {
+                "p50": 101,
+                "p90": 125,
+                "p95": 129,
+                "p99": 182,
+                "p999": 992
+              },
+              "compiled": {
+                "p50": 98,
+                "p90": 123,
+                "p95": 126,
+                "p99": 154,
+                "p999": 792
+              },
+              "caption": "Per-operation latency (40,000 ops on Bun 1.4.5)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "20,000 ops",
+              "xEnd": "40,000 ops",
+              "unit": "MB",
+              "native": [
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625,
+                3.07119140625
+              ],
+              "compiled": [
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125,
+                3.13017578125
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "slug": "yup",
+      "name": "Yup v1",
+      "summary": "Compiles Yup v1 schemas into direct zero-eval validators and strips the library runtime.",
+      "kind": "lib",
+      "icon": "zod",
+      "correctness": "fuzz",
+      "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
+      "reproduceNotes": "Benchmarks Yup v1 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "runtimes": {
+        "workerd": {
+          "bundle": {
+            "headline": "-91%",
+            "before": "13.3",
+            "after": "1.2",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "46.4×",
+            "before": "115k",
+            "after": "5.3M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-83%",
+            "before": "847",
+            "after": "145",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "3.7×",
+            "before": "0.97",
+            "after": "0.26",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "769,700 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "41.3 → 4.1 KB",
+            "extraLabel": "Compile",
+            "extraValue": "14.15 ms · 72 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 6598,
+                "p90": 7395,
+                "p95": 7681,
+                "p99": 7989,
+                "p999": 7989
+              },
+              "compiled": {
+                "p50": 110,
+                "p90": 129,
+                "p95": 135,
+                "p99": 249,
+                "p999": 249
+              },
+              "caption": "Per-operation latency (769,700 ops inside workerd V8)"
+            },
+            "memoryPlot": {
+              "title": "Live RSS across workload run",
+              "xStart": "0 ops",
+              "xMid": "384,850 ops",
+              "xEnd": "769,700 ops",
+              "unit": "MB",
+              "native": [
+                44.828125,
+                45.015625,
+                45.03125,
+                47.09375,
+                47.140625,
+                47.203125,
+                47.234375,
+                47.234375,
+                47.46875,
+                47.5,
+                47.59375,
+                47.65625,
+                47.71875,
+                47.734375,
+                47.78125,
+                47.84375,
+                47.90625,
+                47.953125,
+                48.03125,
+                48.03125,
+                48.09375
+              ],
+              "compiled": [
+                36.34375,
+                42.171875,
+                42.1875,
+                42.1875,
+                42.234375,
+                42.25,
+                42.5,
+                42.5,
+                42.5625,
+                42.5625,
+                42.59375,
+                42.65625,
+                42.703125,
+                42.71875,
+                42.734375,
+                42.734375,
+                42.75,
+                42.78125,
+                42.796875,
+                42.8125,
+                42.828125
+              ]
+            }
+          }
+        },
+        "node": {
+          "bundle": {
+            "headline": "-91%",
+            "before": "13.3",
+            "after": "1.2",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "36.6×",
+            "before": "119k",
+            "after": "4.4M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-87%",
+            "before": "474",
+            "after": "59.4",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "25.2×",
+            "before": "2.6",
+            "after": "0.1",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "20,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "41.3 → 4.1 KB",
+            "extraLabel": "Compile",
+            "extraValue": "14.15 ms · 72 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 7815,
+                "p90": 10342,
+                "p95": 10875,
+                "p99": 12827,
+                "p999": 20435
+              },
+              "compiled": {
+                "p50": 192,
+                "p90": 208,
+                "p95": 217,
+                "p99": 1213,
+                "p999": 4283
+              },
+              "caption": "Per-operation latency (20,000 ops on Node v26)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "10,000 ops",
+              "xEnd": "20,000 ops",
+              "unit": "MB",
+              "native": [
+                4.46552734375,
+                4.96064453125,
+                5.32548828125,
+                5.0140625,
+                6.2689453125,
+                5.75458984375,
+                5.2341796875,
+                6.0171875,
+                4.7484375,
+                5.2482421875,
+                5.6810546875,
+                6.13369140625,
+                6.4923828125,
+                4.883203125,
+                5.240625,
+                5.5984375,
+                5.7935546875,
+                5.8357421875,
+                5.87431640625,
+                5.91015625,
+                5.94638671875
+              ],
+              "compiled": [
+                4.01982421875,
+                4.31787109375,
+                4.625,
+                4.91826171875,
+                4.2744140625,
+                4.5705078125,
+                4.867578125,
+                4.22666015625,
+                4.519921875,
+                4.81396484375,
+                4.14248046875,
+                4.4357421875,
+                4.72900390625,
+                5.022265625,
+                4.3158203125,
+                4.60908203125,
+                4.912890625,
+                4.23837890625,
+                4.531640625,
+                4.82490234375,
+                4.15107421875
+              ]
+            }
+          }
+        },
+        "bun": {
+          "bundle": {
+            "headline": "-91%",
+            "before": "13.3",
+            "after": "1.2",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "54.4×",
+            "before": "119k",
+            "after": "6.5M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-99.5%",
+            "before": "390",
+            "after": "2",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "12.1×",
+            "before": "2.8",
+            "after": "0.23",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "20,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "41.3 → 4.1 KB",
+            "extraLabel": "Compile",
+            "extraValue": "14.15 ms · 72 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 6862,
+                "p90": 9517,
+                "p95": 20694,
+                "p99": 27885,
+                "p999": 59119
+              },
+              "compiled": {
+                "p50": 135,
+                "p90": 173,
+                "p95": 190,
+                "p99": 363,
+                "p999": 1077
+              },
+              "caption": "Per-operation latency (20,000 ops on Bun 1.4.5)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "10,000 ops",
+              "xEnd": "20,000 ops",
+              "unit": "MB",
+              "native": [
+                0.93115234375,
+                0.9728515625,
+                1.02431640625,
+                1.05615234375,
+                1.0802734375,
+                1.13515625,
+                1.1587890625,
+                1.186328125,
+                1.221875,
+                1.249609375,
+                1.294921875,
+                1.33681640625,
+                1.36591796875,
+                1.38828125,
+                1.42373046875,
+                1.45068359375,
+                1.48916015625,
+                1.52421875,
+                1.55625,
+                1.5912109375,
+                1.6291015625
+              ],
+              "compiled": [
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625,
+                0.381640625
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "slug": "hono-zod",
+      "name": "Hono v5 + Zod v4",
+      "summary": "End-to-end Hono HTTP API with Zod v4 request validation compiled into a single straight-line Worker.",
+      "kind": "lib",
+      "icon": "hono",
+      "correctness": "HTTP",
+      "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
+      "reproduceNotes": "Benchmarks Hono v5 + Zod v4 across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "playgroundExample": "hono-effect",
+      "runtimes": {
+        "workerd": {
+          "bundle": {
+            "headline": "-98%",
+            "before": "99.7",
+            "after": "1.6",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "1.00×",
+            "before": "32.5k",
+            "after": "32.2k",
+            "unit": "/s",
+            "tone": "neutral"
+          },
+          "memory": {
+            "headline": "-98%",
+            "before": "6.6 MB",
+            "after": "105 KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "7.6×",
+            "before": "2.6",
+            "after": "0.34",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "12,100 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "462 → 4.1 KB",
+            "extraLabel": "Compile",
+            "extraValue": "40.28 ms · 830 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 22172,
+                "p90": 30252,
+                "p95": 33266,
+                "p99": 40570,
+                "p999": 40570
+              },
+              "compiled": {
+                "p50": 20634,
+                "p90": 25626,
+                "p95": 27320,
+                "p99": 33378,
+                "p999": 33378
+              },
+              "caption": "Per-operation latency (12,100 ops inside workerd V8)"
+            },
+            "memoryPlot": {
+              "title": "Live RSS across workload run",
+              "xStart": "0 ops",
+              "xMid": "6,050 ops",
+              "xEnd": "12,100 ops",
+              "unit": "MB",
+              "native": [
+                72.875,
+                76.15625,
+                79.71875,
+                83.109375,
+                86.34375,
+                89.59375,
+                93.96875,
+                97.875,
+                101.96875,
+                106.203125,
+                109.53125,
+                112.875,
+                116.1875,
+                119.5,
+                122.875,
+                126.09375,
+                129.484375,
+                132.6875,
+                136.078125,
+                139.421875,
+                142.609375
+              ],
+              "compiled": [
+                56.90625,
+                62.328125,
+                68.015625,
+                72.578125,
+                77.5,
+                82.265625,
+                87.015625,
+                91.96875,
+                96.5625,
+                101.40625,
+                106.75,
+                112.703125,
+                117.34375,
+                123.125,
+                128.734375,
+                133.421875,
+                138.421875,
+                142.953125,
+                147.609375,
+                152.53125,
+                157.203125
+              ]
+            }
+          }
+        },
+        "node": {
+          "bundle": {
+            "headline": "-98%",
+            "before": "99.7",
+            "after": "1.6",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "1.1×",
+            "before": "56.2k",
+            "after": "64k",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-98%",
+            "before": "2.4 MB",
+            "after": "57.3 KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "100×",
+            "before": "14.7",
+            "after": "0.15",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "10,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "462 → 4.1 KB",
+            "extraLabel": "Compile",
+            "extraValue": "40.28 ms · 830 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 14812,
+                "p90": 24242,
+                "p95": 25929,
+                "p99": 57188,
+                "p999": 82071
+              },
+              "compiled": {
+                "p50": 12896,
+                "p90": 21238,
+                "p95": 22250,
+                "p99": 51550,
+                "p999": 67417
+              },
+              "caption": "Per-operation latency (10,000 ops on Node v26)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "5,000 ops",
+              "xEnd": "10,000 ops",
+              "unit": "MB",
+              "native": [
+                9.52021484375,
+                12.37294921875,
+                15.5716796875,
+                25.726171875,
+                21.1673828125,
+                16.7498046875,
+                26.74619140625,
+                21.89677734375,
+                16.64013671875,
+                26.37333984375,
+                21.1052734375,
+                15.87412109375,
+                25.1275390625,
+                20.26591796875,
+                29.43564453125,
+                24.41787109375,
+                19.221484375,
+                28.39658203125,
+                23.2158203125,
+                32.4021484375,
+                27.2068359375
+              ],
+              "compiled": [
+                7.54013671875,
+                9.5923828125,
+                12.07880859375,
+                14.51591796875,
+                23.765625,
+                18.38017578125,
+                12.9470703125,
+                22.1767578125,
+                16.25859375,
+                25.21396484375,
+                19.25126953125,
+                13.03466796875,
+                21.51474609375,
+                15.83896484375,
+                24.3123046875,
+                18.88115234375,
+                27.34921875,
+                21.63232421875,
+                30.026171875,
+                24.21982421875,
+                32.6115234375
+              ]
+            }
+          }
+        },
+        "bun": {
+          "bundle": {
+            "headline": "-98%",
+            "before": "99.7",
+            "after": "1.6",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "1.4×",
+            "before": "462k",
+            "after": "664k",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-98%",
+            "before": "1.6 MB",
+            "after": "33 KB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "40.8×",
+            "before": "11.7",
+            "after": "0.29",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "10,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "462 → 4.1 KB",
+            "extraLabel": "Compile",
+            "extraValue": "40.28 ms · 830 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 1763,
+                "p90": 2313,
+                "p95": 2825,
+                "p99": 4742,
+                "p999": 73158
+              },
+              "compiled": {
+                "p50": 1321,
+                "p90": 1658,
+                "p95": 1896,
+                "p99": 2708,
+                "p999": 45721
+              },
+              "caption": "Per-operation latency (10,000 ops on Bun 1.4.5)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "5,000 ops",
+              "xEnd": "10,000 ops",
+              "unit": "MB",
+              "native": [
+                1.803125,
+                1.803125,
+                1.803125,
+                1.803125,
+                1.8421875,
+                1.8421875,
+                1.8421875,
+                1.8421875,
+                1.85146484375,
+                1.85146484375,
+                1.85146484375,
+                1.85146484375,
+                1.85146484375,
+                1.86044921875,
+                1.86044921875,
+                1.86044921875,
+                1.86044921875,
+                1.870703125,
+                1.870703125,
+                1.870703125,
+                1.870703125
+              ],
+              "compiled": [
+                0.40791015625,
+                0.40791015625,
+                0.40791015625,
+                0.40791015625,
+                0.40791015625,
+                0.40791015625,
+                0.40791015625,
+                0.40791015625,
+                0.40791015625,
+                0.40791015625,
+                0.40791015625,
+                0.44248046875,
+                0.44248046875,
+                0.44248046875,
+                0.44248046875,
+                0.44248046875,
+                0.44248046875,
+                0.44248046875,
+                0.44248046875,
+                0.44248046875,
+                0.44248046875
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "slug": "react-ssr",
+      "name": "React 19 SSR",
+      "summary": "Compiles React 19 renderToString components into direct HTML string concatenation and strips react-dom/server.",
+      "kind": "lib",
+      "icon": "react",
+      "correctness": "HTML",
+      "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
+      "reproduceNotes": "Benchmarks React 19 SSR across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "runtimes": {
+        "workerd": {
+          "bundle": {
+            "headline": "-1%",
+            "before": "67.6",
+            "after": "66.9",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "4.3×",
+            "before": "15.2k",
+            "after": "66k",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "-15%",
+            "before": "3",
+            "after": "2.6",
+            "unit": "MB",
+            "tone": "good"
+          },
+          "boot": {
+            "headline": "10×",
+            "before": "3.5",
+            "after": "0.35",
+            "unit": "ms",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "17,100 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "219 → 217 KB",
+            "extraLabel": "Compile",
+            "extraValue": "114.1 ms · 3 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 54599,
+                "p90": 58034,
+                "p95": 58724,
+                "p99": 61728,
+                "p999": 61728
+              },
+              "compiled": {
+                "p50": 11939,
+                "p90": 12645,
+                "p95": 13130,
+                "p99": 15129,
+                "p999": 15129
+              },
+              "caption": "Per-operation latency (17,100 ops inside workerd V8)"
+            },
+            "memoryPlot": {
+              "title": "Live RSS across workload run",
+              "xStart": "0 ops",
+              "xMid": "8,550 ops",
+              "xEnd": "17,100 ops",
+              "unit": "MB",
+              "native": [
+                54.78125,
+                54.875,
+                54.875,
+                54.890625,
+                54.921875,
+                58.8125,
+                63.296875,
+                63.296875,
+                63.375,
+                63.375,
+                63.40625,
+                63.453125,
+                63.484375,
+                63.5,
+                63.515625,
+                63.5625,
+                63.578125,
+                63.625,
+                63.640625,
+                63.640625,
+                63.6875
+              ],
+              "compiled": [
+                48.578125,
+                48.65625,
+                48.703125,
+                48.734375,
+                48.828125,
+                49.890625,
+                53.203125,
+                53.234375,
+                53.265625,
+                53.3125,
+                53.34375,
+                53.40625,
+                53.40625,
+                53.453125,
+                53.46875,
+                53.46875,
+                53.484375,
+                53.578125,
+                53.625,
+                53.640625,
+                53.65625
+              ]
+            }
+          }
+        },
+        "node": {
+          "bundle": {
+            "headline": "-1%",
+            "before": "67.6",
+            "after": "66.9",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "4.4×",
+            "before": "16k",
+            "after": "71k",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "+10.7%",
+            "before": "621",
+            "after": "687",
+            "unit": "KB",
+            "tone": "neutral"
+          },
+          "boot": {
+            "headline": "1.00×",
+            "before": "8.5",
+            "after": "8.8",
+            "unit": "ms",
+            "tone": "neutral"
+          },
+          "telemetry": {
+            "volume": "5,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "219 → 217 KB",
+            "extraLabel": "Compile",
+            "extraValue": "114.1 ms · 3 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 59408,
+                "p90": 72917,
+                "p95": 80075,
+                "p99": 124025,
+                "p999": 157075
+              },
+              "compiled": {
+                "p50": 12533,
+                "p90": 18025,
+                "p95": 24450,
+                "p99": 30008,
+                "p999": 37792
+              },
+              "caption": "Per-operation latency (5,000 ops on Node v26)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "2,500 ops",
+              "xEnd": "5,000 ops",
+              "unit": "MB",
+              "native": [
+                5.2279296875,
+                20.116796875,
+                10.717578125,
+                17.21708984375,
+                7.65478515625,
+                14.2203125,
+                20.79833984375,
+                11.36494140625,
+                17.87685546875,
+                8.51025390625,
+                15.05048828125,
+                5.508203125,
+                12.04501953125,
+                18.55029296875,
+                9.19716796875,
+                15.72490234375,
+                6.36943359375,
+                12.87724609375,
+                19.3767578125,
+                9.87841796875,
+                16.37841796875
+              ],
+              "compiled": [
+                4.60751953125,
+                5.66904296875,
+                4.74814453125,
+                4.94990234375,
+                7.1107421875,
+                5.22783203125,
+                7.23115234375,
+                5.20224609375,
+                7.076171875,
+                4.99951171875,
+                6.8810546875,
+                4.8044921875,
+                6.6861328125,
+                8.5599609375,
+                6.49111328125,
+                8.36494140625,
+                6.29404296875,
+                8.169921875,
+                6.09912109375,
+                7.975,
+                5.90439453125
+              ]
+            }
+          }
+        },
+        "bun": {
+          "bundle": {
+            "headline": "-1%",
+            "before": "67.6",
+            "after": "66.9",
+            "unit": "KB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "5.1×",
+            "before": "17.9k",
+            "after": "91.2k",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "memory": {
+            "headline": "+5.8%",
+            "before": "551",
+            "after": "583",
+            "unit": "KB",
+            "tone": "neutral"
+          },
+          "boot": {
+            "headline": "0.90×",
+            "before": "4.9",
+            "after": "5.2",
+            "unit": "ms",
+            "tone": "neutral"
+          },
+          "telemetry": {
+            "volume": "5,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "219 → 217 KB",
+            "extraLabel": "Compile",
+            "extraValue": "114.1 ms · 3 stmts erased",
+            "percentiles": {
+              "native": {
+                "p50": 46050,
+                "p90": 106867,
+                "p95": 119442,
+                "p99": 150583,
+                "p999": 198167
+              },
+              "compiled": {
+                "p50": 9242,
+                "p90": 11225,
+                "p95": 11917,
+                "p99": 63058,
+                "p999": 374092
+              },
+              "caption": "Per-operation latency (5,000 ops on Bun 1.4.5)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "2,500 ops",
+              "xEnd": "5,000 ops",
+              "unit": "MB",
+              "native": [
+                1.97744140625,
+                2.9228515625,
+                4.06923828125,
+                5.309765625,
+                6.46865234375,
+                7.4287109375,
+                8.59404296875,
+                9.76123046875,
+                10.8921875,
+                2.161328125,
+                3.18447265625,
+                4.35986328125,
+                5.559375,
+                6.74873046875,
+                7.90986328125,
+                9.1087890625,
+                10.14462890625,
+                11.2931640625,
+                2.68828125,
+                3.83173828125,
+                5.03505859375
+              ],
+              "compiled": [
+                0.72939453125,
+                0.7609375,
+                0.79267578125,
+                0.83427734375,
+                0.8595703125,
+                0.88466796875,
+                0.90771484375,
+                0.90771484375,
+                0.9212890625,
+                0.96220703125,
+                0.977734375,
+                1.00556640625,
+                1.01923828125,
+                1.0451171875,
+                1.0451171875,
+                1.06181640625,
+                1.08681640625,
+                1.12568359375,
+                1.1447265625,
+                1.1564453125,
+                1.1564453125
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "slug": "plain-ts",
+      "name": "Plain TypeScript",
+      "summary": "Zero-framework TypeScript — fuses chained .flatMap().filter().reduce() loops and eliminates intermediate allocations.",
+      "kind": "ts",
+      "icon": "typescript",
+      "correctness": "exact",
+      "reproduceCmd": "bun bench/stacks-multi-runtime.ts",
+      "reproduceNotes": "Benchmarks Plain TypeScript across Cloudflare workerd, Node v26, and Bun 1.4.5 with parity checks, latency percentiles, and live memory telemetry.",
+      "playgroundExample": "flambda",
+      "runtimes": {
+        "workerd": {
+          "speed": {
+            "headline": "1.3×",
+            "before": "446k",
+            "after": "601k",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "140,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "0 deps (in-place)",
+            "extraLabel": "Compile",
+            "extraValue": "0.65 ms",
+            "percentiles": {
+              "native": {
+                "p50": 1757,
+                "p90": 1904,
+                "p95": 1953,
+                "p99": 2121,
+                "p999": 2121
+              },
+              "compiled": {
+                "p50": 1057,
+                "p90": 1779,
+                "p95": 1846,
+                "p99": 1884,
+                "p999": 1884
+              },
+              "caption": "Per-operation latency (140,000 ops inside workerd V8)"
+            },
+            "memoryPlot": {
+              "title": "Live RSS across workload run",
+              "xStart": "0 ops",
+              "xMid": "70,000 ops",
+              "xEnd": "140,000 ops",
+              "unit": "MB",
+              "native": [
+                39.4375,
+                39.515625,
+                39.734375,
+                39.75,
+                39.78125,
+                40.609375,
+                40.625,
+                40.640625,
+                40.6875,
+                40.703125,
+                40.71875,
+                40.765625,
+                40.8125,
+                40.8125,
+                40.828125,
+                40.859375,
+                40.875,
+                40.921875,
+                40.9375,
+                40.9375,
+                40.96875
+              ],
+              "compiled": [
+                39.171875,
+                39.234375,
+                39.46875,
+                39.46875,
+                40.375,
+                40.40625,
+                40.421875,
+                40.46875,
+                40.484375,
+                40.515625,
+                40.546875,
+                40.5625,
+                40.625,
+                40.640625,
+                40.65625,
+                40.65625,
+                40.65625,
+                40.71875,
+                40.75,
+                40.75,
+                40.765625
+              ]
+            }
+          }
+        },
+        "node": {
+          "speed": {
+            "headline": "1.00×",
+            "before": "609k",
+            "after": "617k",
+            "unit": "/s",
+            "tone": "neutral"
+          },
+          "telemetry": {
+            "volume": "40,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "0 deps (in-place)",
+            "extraLabel": "Compile",
+            "extraValue": "0.65 ms",
+            "percentiles": {
+              "native": {
+                "p50": 1734,
+                "p90": 1917,
+                "p95": 2749,
+                "p99": 3056,
+                "p999": 4482
+              },
+              "compiled": {
+                "p50": 1711,
+                "p90": 1827,
+                "p95": 2655,
+                "p99": 3029,
+                "p999": 5375
+              },
+              "caption": "Per-operation latency (40,000 ops on Node v26)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "20,000 ops",
+              "xEnd": "40,000 ops",
+              "unit": "MB",
+              "native": [
+                3.95654296875,
+                4.81650390625,
+                4.634765625,
+                4.4228515625,
+                4.2109375,
+                4.10205078125,
+                4.88935546875,
+                4.7076171875,
+                4.4958984375,
+                4.283984375,
+                4.0720703125,
+                4.8591796875,
+                4.64716796875,
+                4.5458984375,
+                4.25517578125,
+                4.8263671875,
+                4.39765625,
+                4.9689453125,
+                4.540625,
+                4.1125,
+                4.71396484375
+              ],
+              "compiled": [
+                3.95888671875,
+                4.52294921875,
+                4.08056640625,
+                4.63916015625,
+                4.1982421875,
+                4.79580078125,
+                4.32236328125,
+                4.84873046875,
+                4.37705078125,
+                4.8720703125,
+                4.3986328125,
+                4.926171875,
+                4.48525390625,
+                4.0625,
+                4.5595703125,
+                4.0845703125,
+                4.57783203125,
+                4.07158203125,
+                4.56474609375,
+                4.08974609375,
+                4.58388671875
+              ]
+            }
+          }
+        },
+        "bun": {
+          "speed": {
+            "headline": "1.3×",
+            "before": "1.2M",
+            "after": "1.6M",
+            "unit": "/s",
+            "tone": "good"
+          },
+          "telemetry": {
+            "volume": "40,000 ops",
+            "errorRate": "0.00% (0 errors · parity verified)",
+            "minifiedBundle": "0 deps (in-place)",
+            "extraLabel": "Compile",
+            "extraValue": "0.65 ms",
+            "percentiles": {
+              "native": {
+                "p50": 717,
+                "p90": 758,
+                "p95": 779,
+                "p99": 5339,
+                "p999": 21753
+              },
+              "compiled": {
+                "p50": 534,
+                "p90": 586,
+                "p95": 617,
+                "p99": 5687,
+                "p999": 17078
+              },
+              "caption": "Per-operation latency (40,000 ops on Bun 1.4.5)"
+            },
+            "memoryPlot": {
+              "title": "Live heap across workload run",
+              "xStart": "0 ops",
+              "xMid": "20,000 ops",
+              "xEnd": "40,000 ops",
+              "unit": "MB",
+              "native": [
+                0.33818359375,
+                0.33818359375,
+                0.35361328125,
+                0.35361328125,
+                0.357421875,
+                0.357421875,
+                0.360546875,
+                0.3703125,
+                0.3703125,
+                0.37275390625,
+                0.37275390625,
+                0.375,
+                0.375,
+                0.37861328125,
+                0.3802734375,
+                0.3802734375,
+                0.38291015625,
+                0.38291015625,
+                0.38525390625,
+                0.38759765625,
+                0.38759765625
+              ],
+              "compiled": [
+                0.33271484375,
+                0.33271484375,
+                0.3607421875,
+                0.3607421875,
+                0.3626953125,
+                0.3626953125,
+                0.3640625,
+                0.3640625,
+                0.3658203125,
+                0.367578125,
+                0.367578125,
+                0.36923828125,
+                0.36923828125,
+                0.37099609375,
+                0.37099609375,
+                0.3724609375,
+                0.3724609375,
+                0.37421875,
+                0.38251953125,
+                0.38251953125,
+                0.3841796875
+              ]
+            }
+          }
+        }
+      }
+    }
+  ]
+}

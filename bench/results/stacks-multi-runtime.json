@@ -1,0 +1,4356 @@
+{
+  "timestamp": "2026-12-14T04:23:10.283Z",
+  "machine": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpu": "Apple M4 Pro"
+  },
+  "runtimes": {
+    "workerd": "Cloudflare workerd (V8)",
+    "node": "Node v26.14.0",
+    "bun": "Bun 1.4.5"
+  },
+  "stacks": {
+    "effect": {
+      "slug": "effect",
+      "label": "EffectTS v4",
+      "kind": "lib",
+      "icon": "effect",
+      "summary": "Lowers Effect.gen, pipe chains, Layer DAGs, ManagedRuntime, and Effect Schema into direct fiber-free JS and strips the Effect runtime.",
+      "correctness": "485/485",
+      "playgroundExample": "effect",
+      "bundle": {
+        "nativeMinBytes": 373711,
+        "compiledMinBytes": 2188,
+        "nativeGzBytes": 124446,
+        "compiledGzBytes": 914,
+        "minRatio": 170.8,
+        "gzRatio": 136.2,
+        "compileMs": 37.97,
+        "deletedStatements": 191
+      },
+      "workerd": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 1909.4,
+          "compiled": 108.3,
+          "speedup": 17.6
+        },
+        "rssDeltaPerIsolateKb": {
+          "native": 7504,
+          "compiled": 29,
+          "ratio": 258.8
+        },
+        "coldBootDeltaPerIsolateMs": {
+          "native": 1.7,
+          "compiled": 0.13,
+          "speedup": 12.8
+        },
+        "telemetry": {
+          "totalOps": 1177600,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 1366,
+              "p90": 1913,
+              "p95": 2421,
+              "p99": 6019,
+              "p999": 6019
+            },
+            "compiled": {
+              "p50": 54,
+              "p90": 72,
+              "p95": 107,
+              "p99": 148,
+              "p999": 148
+            }
+          },
+          "rssOverLoadKb": {
+            "ops": 1177600,
+            "native": [
+              63792,
+              68624,
+              72960,
+              75088,
+              76864,
+              81408,
+              88480,
+              90624,
+              92816,
+              94864,
+              97008,
+              98736,
+              100832,
+              103280,
+              113520,
+              115264,
+              115280,
+              115472,
+              115472,
+              115472,
+              115488
+            ],
+            "compiled": [
+              37024,
+              43536,
+              43552,
+              43568,
+              43760,
+              43760,
+              43808,
+              43808,
+              43840,
+              43856,
+              43888,
+              43936,
+              43968,
+              43984,
+              44000,
+              44032,
+              44032,
+              44064,
+              44112,
+              44112,
+              44144
+            ]
+          }
+        }
+      },
+      "node": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 1635.4,
+          "compiled": 135.1,
+          "speedup": 12.1
+        },
+        "coldHeapDeltaKb": {
+          "native": 2576,
+          "compiled": 57.1,
+          "ratio": 45.1
+        },
+        "rssDeltaKb": {
+          "native": 11920.6,
+          "compiled": 112,
+          "ratio": 106.4
+        },
+        "coldStartupDeltaMs": {
+          "native": 19.56,
+          "compiled": 0.09,
+          "speedup": 216.1
+        },
+        "telemetry": {
+          "totalOps": 40000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 1458,
+              "p90": 1779,
+              "p95": 1919,
+              "p99": 7371,
+              "p999": 12014
+            },
+            "compiled": {
+              "p50": 107,
+              "p90": 130,
+              "p95": 135,
+              "p99": 1329,
+              "p999": 5123
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              2565.3,
+              2577.3,
+              2585.8,
+              2597.8,
+              2566.8,
+              2585.8,
+              2566.8,
+              2566.7,
+              2577.3,
+              2559.6,
+              2576,
+              2597.8,
+              2576,
+              2564.2,
+              2563.9
+            ],
+            "compiled": [
+              57.1,
+              57.1,
+              57.1,
+              57.1,
+              57.1,
+              57.1,
+              57.1,
+              57.1,
+              57.1,
+              57.1,
+              57.1,
+              57.1,
+              57.1,
+              57.1,
+              57.1
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 40000,
+            "native": [
+              6975.6,
+              13285.9,
+              11814.8,
+              10621.9,
+              16853.3,
+              15676,
+              14516.5,
+              20748,
+              19519.1,
+              18242.2,
+              16999.1,
+              23352.5,
+              22043.6,
+              20779.3,
+              26883.1,
+              25635,
+              24726.2,
+              23442.4,
+              29546.4,
+              35650.3,
+              26530.1
+            ],
+            "compiled": [
+              4074.4,
+              4809.3,
+              4549.9,
+              4258.4,
+              4991.7,
+              4730.5,
+              4471.8,
+              4217.4,
+              4947.4,
+              4686.7,
+              4371.2,
+              5032.1,
+              4724.7,
+              4355.3,
+              5007.2,
+              4952.6,
+              4345.6,
+              4995.3,
+              4621.9,
+              4247.8,
+              4897.8
+            ]
+          }
+        }
+      },
+      "bun": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 836.7,
+          "compiled": 94.9,
+          "speedup": 8.8
+        },
+        "coldHeapDeltaKb": {
+          "native": 2350,
+          "compiled": 1,
+          "ratio": 2350
+        },
+        "rssDeltaKb": {
+          "native": 9136.1,
+          "compiled": 624,
+          "ratio": 14.6
+        },
+        "coldStartupDeltaMs": {
+          "native": 20.78,
+          "compiled": 0.28,
+          "speedup": 74.5
+        },
+        "telemetry": {
+          "totalOps": 40000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 673,
+              "p90": 778,
+              "p95": 843,
+              "p99": 8832,
+              "p999": 28313
+            },
+            "compiled": {
+              "p50": 75,
+              "p90": 106,
+              "p95": 120,
+              "p99": 200,
+              "p999": 6046
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              2350,
+              2350,
+              2350,
+              2350,
+              2350,
+              2350,
+              2350,
+              2350,
+              2350,
+              2350,
+              2350,
+              2350,
+              2350,
+              2350,
+              2350
+            ],
+            "compiled": [
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 40000,
+            "native": [
+              2987.7,
+              2987.7,
+              3014.2,
+              3017.4,
+              3019.8,
+              3022,
+              3024.7,
+              3024.7,
+              3027.8,
+              3029.4,
+              3032.4,
+              3034.7,
+              3037,
+              3039.2,
+              3039.2,
+              3042.7,
+              3044.7,
+              3053.5,
+              3055.8,
+              3057.4,
+              3057.4
+            ],
+            "compiled": [
+              340,
+              340,
+              340,
+              340,
+              340,
+              340,
+              340,
+              340,
+              340,
+              340,
+              340,
+              340,
+              340,
+              340,
+              367.5,
+              367.5,
+              367.5,
+              367.5,
+              367.5,
+              367.5,
+              367.5
+            ]
+          }
+        }
+      }
+    },
+    "drizzle": {
+      "slug": "drizzle",
+      "label": "Drizzle ORM",
+      "kind": "lib",
+      "icon": "drizzle",
+      "summary": "Compiles static SQLite / D1 / Postgres query builders into constant parameterized SQL and fast row hydrators.",
+      "correctness": "SQL",
+      "playgroundExample": "drizzle",
+      "bundle": {
+        "nativeMinBytes": 71438,
+        "compiledMinBytes": 21139,
+        "nativeGzBytes": 19250,
+        "compiledGzBytes": 6654,
+        "minRatio": 3.4,
+        "gzRatio": 2.9,
+        "compileMs": 16.85,
+        "deletedStatements": 93
+      },
+      "workerd": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 26582.4,
+          "compiled": 655,
+          "speedup": 40.6
+        },
+        "rssDeltaPerIsolateKb": {
+          "native": 816,
+          "compiled": 188,
+          "ratio": 4.3
+        },
+        "coldBootDeltaPerIsolateMs": {
+          "native": 1.51,
+          "compiled": 0.18,
+          "speedup": 8.5
+        },
+        "telemetry": {
+          "totalOps": 254900,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 20812,
+              "p90": 22023,
+              "p95": 22380,
+              "p99": 23812,
+              "p999": 23812
+            },
+            "compiled": {
+              "p50": 421,
+              "p90": 479,
+              "p95": 532,
+              "p99": 642,
+              "p999": 642
+            }
+          },
+          "rssOverLoadKb": {
+            "ops": 254900,
+            "native": [
+              50848,
+              50992,
+              50992,
+              50992,
+              51040,
+              51040,
+              51072,
+              51104,
+              51152,
+              51152,
+              51200,
+              51232,
+              51264,
+              51312,
+              51328,
+              51328,
+              52288,
+              52400,
+              52432,
+              52464,
+              52480
+            ],
+            "compiled": [
+              37312,
+              42736,
+              42864,
+              42880,
+              42896,
+              42912,
+              42960,
+              42960,
+              43056,
+              43088,
+              43104,
+              43200,
+              43264,
+              43280,
+              43360,
+              43408,
+              44160,
+              44704,
+              44752,
+              44784,
+              44816
+            ]
+          }
+        }
+      },
+      "node": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 23096.1,
+          "compiled": 584.2,
+          "speedup": 39.5
+        },
+        "coldHeapDeltaKb": {
+          "native": 586.6,
+          "compiled": 173.6,
+          "ratio": 3.4
+        },
+        "rssDeltaKb": {
+          "native": 1376.1,
+          "compiled": 256,
+          "ratio": 5.4
+        },
+        "coldStartupDeltaMs": {
+          "native": 2.62,
+          "compiled": 0.8,
+          "speedup": 3.3
+        },
+        "telemetry": {
+          "totalOps": 30000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 21662,
+              "p90": 26285,
+              "p95": 31829,
+              "p99": 37471,
+              "p999": 43010
+            },
+            "compiled": {
+              "p50": 438,
+              "p90": 565,
+              "p95": 1886,
+              "p99": 3047,
+              "p999": 6689
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              586.6,
+              586.6,
+              586.6,
+              586.6,
+              586.6,
+              586.6,
+              586.6,
+              586.6,
+              586.6,
+              586.6,
+              586.6,
+              586.6,
+              586.6,
+              586.6,
+              586.6
+            ],
+            "compiled": [
+              173.6,
+              173.6,
+              173.6,
+              173.6,
+              173.6,
+              173.6,
+              173.6,
+              173.6,
+              173.6,
+              173.6,
+              173.6,
+              173.6,
+              173.6,
+              173.6,
+              173.6
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 30000,
+            "native": [
+              4927.1,
+              5472.4,
+              8840.5,
+              7568.2,
+              5991.7,
+              8518.7,
+              6604.4,
+              8531.3,
+              6398.4,
+              8324.5,
+              6214.9,
+              8143.3,
+              6145.5,
+              8023.9,
+              5858.2,
+              7697.6,
+              5529.5,
+              7101.7,
+              8500.2,
+              5842.8,
+              7241.9
+            ],
+            "compiled": [
+              4174.2,
+              4225.6,
+              4235.2,
+              4227.8,
+              4220.1,
+              5206.3,
+              5009.1,
+              4762.7,
+              4484.3,
+              5204.7,
+              4929.2,
+              4651.8,
+              4373.5,
+              5095.1,
+              4888.4,
+              4609.8,
+              4331.6,
+              5066,
+              4786.7,
+              4506.7,
+              5218.9
+            ]
+          }
+        }
+      },
+      "bun": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 10647.3,
+          "compiled": 363.6,
+          "speedup": 29.3
+        },
+        "coldHeapDeltaKb": {
+          "native": 449,
+          "compiled": 113,
+          "ratio": 4
+        },
+        "rssDeltaKb": {
+          "native": 2064,
+          "compiled": 656,
+          "ratio": 3.1
+        },
+        "coldStartupDeltaMs": {
+          "native": 3.12,
+          "compiled": 0.83,
+          "speedup": 3.8
+        },
+        "telemetry": {
+          "totalOps": 30000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 9364,
+              "p90": 17817,
+              "p95": 20051,
+              "p99": 24276,
+              "p999": 38053
+            },
+            "compiled": {
+              "p50": 285,
+              "p90": 357,
+              "p95": 425,
+              "p99": 996,
+              "p999": 15474
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              449,
+              449,
+              449,
+              449,
+              449,
+              449,
+              449,
+              449,
+              449,
+              449,
+              449,
+              449,
+              449,
+              449,
+              449
+            ],
+            "compiled": [
+              113,
+              113,
+              113,
+              113,
+              113,
+              113,
+              113,
+              113,
+              113,
+              113,
+              113,
+              113,
+              113,
+              113,
+              113
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 30000,
+            "native": [
+              1552.6,
+              1666.4,
+              1747.5,
+              1843.6,
+              1923.8,
+              1996.6,
+              2076,
+              2155.5,
+              2244.8,
+              2334.9,
+              2431.8,
+              2501.5,
+              2582.5,
+              2662.3,
+              2753.1,
+              2831,
+              2920.4,
+              3009.9,
+              3089.8,
+              3169,
+              3266.1
+            ],
+            "compiled": [
+              420,
+              420,
+              420,
+              420,
+              420,
+              448.3,
+              448.3,
+              448.3,
+              448.3,
+              450.4,
+              450.4,
+              450.4,
+              450.4,
+              453.1,
+              453.1,
+              453.1,
+              453.1,
+              455.9,
+              455.9,
+              455.9,
+              455.9
+            ]
+          }
+        }
+      }
+    },
+    "honoEffect": {
+      "slug": "hono-effect",
+      "label": "Hono v5 + Effect",
+      "kind": "lib",
+      "icon": "hono",
+      "summary": "Fuses Hono HTTP routing, middleware, Effect services, and Schema validation into a single straight-line fetch handler.",
+      "correctness": "619/619",
+      "playgroundExample": "hono-effect",
+      "bundle": {
+        "nativeMinBytes": 394214,
+        "compiledMinBytes": 6071,
+        "nativeGzBytes": 132923,
+        "compiledGzBytes": 2230,
+        "minRatio": 64.9,
+        "gzRatio": 59.6,
+        "compileMs": 54.86,
+        "deletedStatements": 452
+      },
+      "workerd": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 32029.2,
+          "compiled": 25481.7,
+          "speedup": 1.3
+        },
+        "rssDeltaPerIsolateKb": {
+          "native": 7955,
+          "compiled": 125,
+          "ratio": 63.6
+        },
+        "coldBootDeltaPerIsolateMs": {
+          "native": 3.03,
+          "compiled": 0.42,
+          "speedup": 7.2
+        },
+        "telemetry": {
+          "totalOps": 12300,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 23410,
+              "p90": 30922,
+              "p95": 32304,
+              "p99": 33143,
+              "p999": 33143
+            },
+            "compiled": {
+              "p50": 19813,
+              "p90": 24327,
+              "p95": 26173,
+              "p99": 29563,
+              "p999": 29563
+            }
+          },
+          "rssOverLoadKb": {
+            "ops": 12300,
+            "native": [
+              77760,
+              81440,
+              85152,
+              88720,
+              93696,
+              98048,
+              103520,
+              107184,
+              110960,
+              114816,
+              118368,
+              122144,
+              125696,
+              129568,
+              133312,
+              136864,
+              140672,
+              144480,
+              148016,
+              152464,
+              158064
+            ],
+            "compiled": [
+              54080,
+              59728,
+              65216,
+              70624,
+              75600,
+              80528,
+              85520,
+              90656,
+              95552,
+              100608,
+              106576,
+              112272,
+              117856,
+              124192,
+              128960,
+              133904,
+              138912,
+              143808,
+              148944,
+              153776,
+              158880
+            ]
+          }
+        }
+      },
+      "node": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 23229,
+          "compiled": 17631.5,
+          "speedup": 1.3
+        },
+        "coldHeapDeltaKb": {
+          "native": 2763.8,
+          "compiled": 65.7,
+          "ratio": 42.1
+        },
+        "rssDeltaKb": {
+          "native": 12528.7,
+          "compiled": 128,
+          "ratio": 97.9
+        },
+        "coldStartupDeltaMs": {
+          "native": 21.17,
+          "compiled": 0.18,
+          "speedup": 115.1
+        },
+        "telemetry": {
+          "totalOps": 8000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 22698,
+              "p90": 28938,
+              "p95": 30188,
+              "p99": 71146,
+              "p999": 103687
+            },
+            "compiled": {
+              "p50": 17682,
+              "p90": 21912,
+              "p95": 22984,
+              "p99": 54177,
+              "p999": 71198
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              2776.5,
+              2763.8,
+              2630.5,
+              2599.3,
+              2772.2,
+              2778.4,
+              2607.5,
+              2763.8,
+              2604.6,
+              2763.8,
+              2619.6,
+              2763.8,
+              2622,
+              2625.2,
+              2763.8
+            ],
+            "compiled": [
+              65.7,
+              65.7,
+              65.7,
+              65.7,
+              65.7,
+              65.7,
+              65.7,
+              65.7,
+              65.7,
+              65.7,
+              65.7,
+              65.7,
+              65.7,
+              65.7,
+              65.7
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 8000,
+            "native": [
+              10700.3,
+              12743.5,
+              15125.4,
+              24557,
+              19255.3,
+              28687.1,
+              23824.1,
+              18399,
+              27717.4,
+              21914.6,
+              31211,
+              25535.8,
+              19577.2,
+              28659.3,
+              22707.8,
+              31661.4,
+              25808.7,
+              34445.7,
+              28964.2,
+              37587,
+              31913.3
+            ],
+            "compiled": [
+              7716.6,
+              15620,
+              15863.4,
+              16603.6,
+              17291.6,
+              10838.1,
+              11342.8,
+              19065.6,
+              26762,
+              19045.9,
+              26720.3,
+              19178,
+              26666.7,
+              18888.1,
+              26343.6,
+              18548.9,
+              25646.2,
+              17694.9,
+              24710.6,
+              17332.7,
+              24343.3
+            ]
+          }
+        }
+      },
+      "bun": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 3532.7,
+          "compiled": 1630.1,
+          "speedup": 2.2
+        },
+        "coldHeapDeltaKb": {
+          "native": 2462,
+          "compiled": 17,
+          "ratio": 144.8
+        },
+        "rssDeltaKb": {
+          "native": 9904.1,
+          "compiled": 448,
+          "ratio": 22.1
+        },
+        "coldStartupDeltaMs": {
+          "native": 22.14,
+          "compiled": 0.31,
+          "speedup": 71.5
+        },
+        "telemetry": {
+          "totalOps": 8000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 2833,
+              "p90": 3630,
+              "p95": 4318,
+              "p99": 9167,
+              "p999": 144828
+            },
+            "compiled": {
+              "p50": 1432,
+              "p90": 1781,
+              "p95": 2016,
+              "p99": 3109,
+              "p999": 55797
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              2462,
+              2462,
+              2462,
+              2462,
+              2462,
+              2462,
+              2462,
+              2462,
+              2462,
+              2462,
+              2462,
+              2462,
+              2462,
+              2462,
+              2462
+            ],
+            "compiled": [
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 8000,
+            "native": [
+              3334.2,
+              3334.2,
+              3334.2,
+              3334.2,
+              3368.5,
+              3368.5,
+              3368.5,
+              3386.6,
+              3386.6,
+              3386.6,
+              3398.9,
+              3398.9,
+              3398.9,
+              3415.6,
+              3415.6,
+              3415.6,
+              3415.6,
+              3423.5,
+              3423.5,
+              3423.5,
+              3435.1
+            ],
+            "compiled": [
+              440.6,
+              440.6,
+              440.6,
+              440.6,
+              440.6,
+              440.6,
+              440.6,
+              440.6,
+              440.6,
+              440.6,
+              440.6,
+              473.8,
+              473.8,
+              473.8,
+              473.8,
+              473.8,
+              473.8,
+              473.8,
+              473.8,
+              473.8,
+              473.8
+            ]
+          }
+        }
+      }
+    },
+    "trpc": {
+      "slug": "trpc",
+      "label": "tRPC v11",
+      "kind": "lib",
+      "icon": "trpc",
+      "summary": "Flattens nested tRPC routers, middleware chains, and input validators into O(1) procedure dispatch.",
+      "correctness": "RPC",
+      "playgroundExample": "trpc",
+      "bundle": {
+        "nativeMinBytes": 48387,
+        "compiledMinBytes": 11328,
+        "nativeGzBytes": 16396,
+        "compiledGzBytes": 3953,
+        "minRatio": 4.3,
+        "gzRatio": 4.1,
+        "compileMs": 13.58,
+        "deletedStatements": 130
+      },
+      "workerd": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 47593.1,
+          "compiled": 15478.8,
+          "speedup": 3.1
+        },
+        "rssDeltaPerIsolateKb": {
+          "native": 725,
+          "compiled": 166,
+          "ratio": 4.4
+        },
+        "coldBootDeltaPerIsolateMs": {
+          "native": 1.16,
+          "compiled": 0.35,
+          "speedup": 3.4
+        },
+        "telemetry": {
+          "totalOps": 22300,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 34902,
+              "p90": 46102,
+              "p95": 53851,
+              "p99": 66889,
+              "p999": 66889
+            },
+            "compiled": {
+              "p50": 11159,
+              "p90": 14906,
+              "p95": 15729,
+              "p99": 16792,
+              "p999": 16792
+            }
+          },
+          "rssOverLoadKb": {
+            "ops": 22300,
+            "native": [
+              60512,
+              63536,
+              65488,
+              67504,
+              69600,
+              71712,
+              73792,
+              75808,
+              77744,
+              79840,
+              81888,
+              83984,
+              86272,
+              88400,
+              90384,
+              92400,
+              94336,
+              96416,
+              98400,
+              100448,
+              105344
+            ],
+            "compiled": [
+              46000,
+              50320,
+              54800,
+              61056,
+              66256,
+              70720,
+              75248,
+              79632,
+              84256,
+              88640,
+              93056,
+              97520,
+              102080,
+              107920,
+              119328,
+              125488,
+              130080,
+              134576,
+              138976,
+              143424,
+              149728
+            ]
+          }
+        }
+      },
+      "node": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 31567.7,
+          "compiled": 12999.9,
+          "speedup": 2.4
+        },
+        "coldHeapDeltaKb": {
+          "native": 1051.6,
+          "compiled": 75.7,
+          "ratio": 13.9
+        },
+        "rssDeltaKb": {
+          "native": 496,
+          "compiled": 144,
+          "ratio": 3.4
+        },
+        "coldStartupDeltaMs": {
+          "native": 2.09,
+          "compiled": 0.27,
+          "speedup": 7.7
+        },
+        "telemetry": {
+          "totalOps": 8000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 29177,
+              "p90": 35823,
+              "p95": 37537,
+              "p99": 109010,
+              "p999": 156922
+            },
+            "compiled": {
+              "p50": 12651,
+              "p90": 14745,
+              "p95": 15974,
+              "p99": 51255,
+              "p999": 71963
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              1043.5,
+              1051.8,
+              1051.6,
+              1051.8,
+              1054.7,
+              1051.6,
+              1051.6,
+              1051.6,
+              1043.5,
+              1051.6,
+              1051.6,
+              1051.6,
+              1051.6,
+              1051.6,
+              1043.5
+            ],
+            "compiled": [
+              75.7,
+              75.7,
+              75.7,
+              75.7,
+              75.7,
+              75.7,
+              75.7,
+              75.7,
+              75.7,
+              75.7,
+              75.7,
+              75.7,
+              75.7,
+              75.7,
+              75.7
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 8000,
+            "native": [
+              17216.8,
+              32577.8,
+              32694.3,
+              33799,
+              34575.5,
+              35090.3,
+              35522.2,
+              37256.1,
+              51877.4,
+              37006.4,
+              51609.2,
+              37815.7,
+              52362.3,
+              38433,
+              52973.5,
+              39043,
+              53586.3,
+              39675.8,
+              54220.3,
+              40290.3,
+              54832.3
+            ],
+            "compiled": [
+              7754.5,
+              9163.6,
+              10737.9,
+              15966.9,
+              13675.7,
+              11514.4,
+              16744.7,
+              14604.7,
+              12462.3,
+              17688.1,
+              15543.6,
+              13428.9,
+              18597.5,
+              16377.6,
+              14141,
+              19290.7,
+              17046.2,
+              14896.5,
+              20049,
+              17838.9,
+              15627.3
+            ]
+          }
+        }
+      },
+      "bun": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 8950.9,
+          "compiled": 1185,
+          "speedup": 7.6
+        },
+        "coldHeapDeltaKb": {
+          "native": 177,
+          "compiled": 17,
+          "ratio": 10.4
+        },
+        "rssDeltaKb": {
+          "native": 1904,
+          "compiled": 480,
+          "ratio": 4
+        },
+        "coldStartupDeltaMs": {
+          "native": 2.49,
+          "compiled": 0.37,
+          "speedup": 6.7
+        },
+        "telemetry": {
+          "totalOps": 8000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 6766,
+              "p90": 10562,
+              "p95": 15427,
+              "p99": 72271,
+              "p999": 174161
+            },
+            "compiled": {
+              "p50": 995,
+              "p90": 1318,
+              "p95": 1557,
+              "p99": 2807,
+              "p999": 55167
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              177,
+              177,
+              177,
+              177,
+              177,
+              177,
+              177,
+              177,
+              177,
+              177,
+              177,
+              177,
+              177,
+              177,
+              177
+            ],
+            "compiled": [
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 8000,
+            "native": [
+              1104.8,
+              1104.8,
+              1135,
+              1139.3,
+              1139.3,
+              1155.5,
+              1183.2,
+              1183.2,
+              1192.1,
+              1192.1,
+              1199.1,
+              1213.6,
+              1213.6,
+              1224.4,
+              1232.5,
+              1232.5,
+              1242.4,
+              1248,
+              1248,
+              1254.1,
+              1264.6
+            ],
+            "compiled": [
+              459,
+              459,
+              459,
+              459,
+              459,
+              459,
+              459,
+              459,
+              459,
+              459,
+              459,
+              494.4,
+              494.4,
+              494.4,
+              494.4,
+              494.4,
+              494.4,
+              494.4,
+              494.4,
+              494.4,
+              494.4
+            ]
+          }
+        }
+      }
+    },
+    "xstate": {
+      "slug": "xstate",
+      "label": "XState v5",
+      "kind": "lib",
+      "icon": "xstate",
+      "summary": "Compiles flat and hierarchical statecharts with guards, actions, and context updates into direct switch dispatch.",
+      "correctness": "SCXML",
+      "playgroundExample": "xstate",
+      "bundle": {
+        "nativeMinBytes": 39291,
+        "compiledMinBytes": 3978,
+        "nativeGzBytes": 13083,
+        "compiledGzBytes": 1468,
+        "minRatio": 9.9,
+        "gzRatio": 8.9,
+        "compileMs": 5.95,
+        "deletedStatements": 130
+      },
+      "workerd": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 2903.5,
+          "compiled": 91.7,
+          "speedup": 31.7
+        },
+        "rssDeltaPerIsolateKb": {
+          "native": 834,
+          "compiled": 52,
+          "ratio": 16
+        },
+        "coldBootDeltaPerIsolateMs": {
+          "native": 0.36,
+          "compiled": 0.18,
+          "speedup": 2
+        },
+        "telemetry": {
+          "totalOps": 1297300,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 2153,
+              "p90": 2461,
+              "p95": 2715,
+              "p99": 2837,
+              "p999": 2837
+            },
+            "compiled": {
+              "p50": 50,
+              "p90": 59,
+              "p95": 62,
+              "p99": 125,
+              "p999": 125
+            }
+          },
+          "rssOverLoadKb": {
+            "ops": 1297300,
+            "native": [
+              54464,
+              55024,
+              55680,
+              55872,
+              55904,
+              55920,
+              55952,
+              55984,
+              56032,
+              56064,
+              56128,
+              56208,
+              56240,
+              56288,
+              56336,
+              56400,
+              56448,
+              56512,
+              56544,
+              56560,
+              56624
+            ],
+            "compiled": [
+              35712,
+              41568,
+              41568,
+              41568,
+              42848,
+              42864,
+              42880,
+              42896,
+              42912,
+              42912,
+              42960,
+              43008,
+              43024,
+              43056,
+              43072,
+              43072,
+              43072,
+              43104,
+              43136,
+              43136,
+              43152
+            ]
+          }
+        }
+      },
+      "node": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 2064.5,
+          "compiled": 114.7,
+          "speedup": 18
+        },
+        "coldHeapDeltaKb": {
+          "native": 381,
+          "compiled": 63.8,
+          "ratio": 6
+        },
+        "rssDeltaKb": {
+          "native": 320,
+          "compiled": 128,
+          "ratio": 2.5
+        },
+        "coldStartupDeltaMs": {
+          "native": 1.76,
+          "compiled": 0.14,
+          "speedup": 12.4
+        },
+        "telemetry": {
+          "totalOps": 40000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 1947,
+              "p90": 2208,
+              "p95": 3249,
+              "p99": 3690,
+              "p999": 9106
+            },
+            "compiled": {
+              "p50": 104,
+              "p90": 123,
+              "p95": 126,
+              "p99": 351,
+              "p999": 1925
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              234.4,
+              748.2,
+              234.4,
+              745.2,
+              234.4,
+              723.7,
+              234.4,
+              234.4,
+              381,
+              381,
+              234.4,
+              381,
+              381,
+              234.4,
+              722.1
+            ],
+            "compiled": [
+              63.8,
+              63.8,
+              63.8,
+              63.8,
+              63.8,
+              63.8,
+              63.8,
+              63.8,
+              63.8,
+              63.8,
+              63.8,
+              63.8,
+              63.8,
+              63.8,
+              63.8
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 40000,
+            "native": [
+              4662.9,
+              6752.7,
+              8592.7,
+              6370.6,
+              8210.6,
+              6053.1,
+              7998.9,
+              5807.8,
+              7648,
+              5424.9,
+              7264.8,
+              5042.4,
+              6882.5,
+              8577.5,
+              5371.6,
+              6193.2,
+              7015.1,
+              7838.7,
+              8660,
+              5418.6,
+              6274.2
+            ],
+            "compiled": [
+              4077.9,
+              4406.6,
+              4730.5,
+              5060.5,
+              4428.5,
+              4755.3,
+              5078.9,
+              4447.2,
+              4716.9,
+              4978.1,
+              4249.2,
+              4510.4,
+              4771.6,
+              5032.8,
+              4303.3,
+              4901,
+              4843.9,
+              5102.7,
+              4402.1,
+              4661,
+              4920.3
+            ]
+          }
+        }
+      },
+      "bun": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 1993.2,
+          "compiled": 80.3,
+          "speedup": 24.8
+        },
+        "coldHeapDeltaKb": {
+          "native": 193,
+          "compiled": 49,
+          "ratio": 3.9
+        },
+        "rssDeltaKb": {
+          "native": 864,
+          "compiled": 976,
+          "ratio": 0.9
+        },
+        "coldStartupDeltaMs": {
+          "native": 2.1,
+          "compiled": 0.44,
+          "speedup": 4.7
+        },
+        "telemetry": {
+          "totalOps": 40000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 1502,
+              "p90": 1698,
+              "p95": 1982,
+              "p99": 15147,
+              "p999": 61200
+            },
+            "compiled": {
+              "p50": 68,
+              "p90": 94,
+              "p95": 113,
+              "p99": 170,
+              "p999": 616
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              193,
+              193,
+              193,
+              193,
+              193,
+              193,
+              193,
+              193,
+              193,
+              193,
+              193,
+              193,
+              193,
+              193,
+              193
+            ],
+            "compiled": [
+              49,
+              49,
+              49,
+              49,
+              49,
+              49,
+              49,
+              49,
+              49,
+              49,
+              49,
+              49,
+              49,
+              49,
+              49
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 40000,
+            "native": [
+              1125.5,
+              1154.9,
+              1163.3,
+              1171.6,
+              1177.7,
+              1183.5,
+              1189.8,
+              1196.6,
+              1205.7,
+              1212.2,
+              1217.4,
+              1221.6,
+              1227.3,
+              1232.8,
+              1236.1,
+              1240.8,
+              1252.1,
+              1256.7,
+              1261,
+              1265.4,
+              1270.7
+            ],
+            "compiled": [
+              338.1,
+              338.1,
+              338.1,
+              338.1,
+              338.1,
+              338.1,
+              338.1,
+              338.1,
+              338.1,
+              338.1,
+              338.1,
+              338.1,
+              338.1,
+              338.1,
+              338.1,
+              338.1,
+              338.1,
+              338.1,
+              338.1,
+              338.1,
+              338.1
+            ]
+          }
+        }
+      }
+    },
+    "zod": {
+      "slug": "zod",
+      "label": "Zod v4",
+      "kind": "lib",
+      "icon": "zod",
+      "summary": "Compiles Zod v4 validators into direct zero-eval checks and strips the schema runtime.",
+      "correctness": "fuzz",
+      "playgroundExample": "zod",
+      "bundle": {
+        "nativeMinBytes": 454123,
+        "compiledMinBytes": 1939,
+        "nativeGzBytes": 94195,
+        "compiledGzBytes": 861,
+        "minRatio": 234.2,
+        "gzRatio": 109.4,
+        "compileMs": 31.05,
+        "deletedStatements": 800
+      },
+      "workerd": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 1012.4,
+          "compiled": 213.8,
+          "speedup": 4.7
+        },
+        "rssDeltaPerIsolateKb": {
+          "native": 6624,
+          "compiled": 106,
+          "ratio": 62.5
+        },
+        "coldBootDeltaPerIsolateMs": {
+          "native": 1.35,
+          "compiled": 0.35,
+          "speedup": 3.9
+        },
+        "telemetry": {
+          "totalOps": 1338500,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 728,
+              "p90": 1100,
+              "p95": 1239,
+              "p99": 1586,
+              "p999": 1586
+            },
+            "compiled": {
+              "p50": 127,
+              "p90": 176,
+              "p95": 212,
+              "p99": 249,
+              "p999": 249
+            }
+          },
+          "rssOverLoadKb": {
+            "ops": 1338500,
+            "native": [
+              55392,
+              55664,
+              55664,
+              55680,
+              55744,
+              55760,
+              55776,
+              55792,
+              55840,
+              55840,
+              55856,
+              55920,
+              55984,
+              56064,
+              56080,
+              56080,
+              56080,
+              56160,
+              56192,
+              56208,
+              56240
+            ],
+            "compiled": [
+              41376,
+              42544,
+              42560,
+              42560,
+              43312,
+              43312,
+              43328,
+              43344,
+              43376,
+              43376,
+              43392,
+              43456,
+              43488,
+              43520,
+              43536,
+              43536,
+              43536,
+              43600,
+              43632,
+              43632,
+              43648
+            ]
+          }
+        }
+      },
+      "node": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 593.1,
+          "compiled": 193.2,
+          "speedup": 3.1
+        },
+        "coldHeapDeltaKb": {
+          "native": 2634.9,
+          "compiled": 52.3,
+          "ratio": 50.4
+        },
+        "rssDeltaKb": {
+          "native": 10416.7,
+          "compiled": 112,
+          "ratio": 93
+        },
+        "coldStartupDeltaMs": {
+          "native": 14.77,
+          "compiled": 0.07,
+          "speedup": 197
+        },
+        "telemetry": {
+          "totalOps": 40000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 528,
+              "p90": 598,
+              "p95": 741,
+              "p99": 2163,
+              "p999": 3035
+            },
+            "compiled": {
+              "p50": 161,
+              "p90": 183,
+              "p95": 191,
+              "p99": 1511,
+              "p999": 7325
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              2628.3,
+              2646.2,
+              2631.9,
+              2625.9,
+              2641.2,
+              2625.4,
+              2639.4,
+              2627.1,
+              2623.8,
+              2634.9,
+              2654.3,
+              2645.6,
+              2608.3,
+              2648.3,
+              2641.6
+            ],
+            "compiled": [
+              52.3,
+              52.3,
+              52.3,
+              52.3,
+              52.3,
+              52.3,
+              52.3,
+              52.3,
+              52.3,
+              52.3,
+              52.3,
+              52.3,
+              36.7,
+              52.3,
+              52.3
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 40000,
+            "native": [
+              6033.1,
+              7055.6,
+              8030.5,
+              6919,
+              7758.6,
+              6586.4,
+              7465,
+              6290.1,
+              7129.9,
+              7969.3,
+              6794.3,
+              7633.8,
+              6457.4,
+              7347.9,
+              6169.9,
+              6974.9,
+              7812,
+              6601.4,
+              7438.4,
+              6259.7,
+              7097.5
+            ],
+            "compiled": [
+              4086.4,
+              4524.4,
+              4961.3,
+              4405.8,
+              4838.9,
+              4285.9,
+              4719,
+              5093.4,
+              4456.7,
+              4811.7,
+              4216.8,
+              4571.7,
+              4926.7,
+              4258.5,
+              4613.6,
+              4987.9,
+              4349.2,
+              4701.8,
+              5054.5,
+              4383.8,
+              4736.8
+            ]
+          }
+        }
+      },
+      "bun": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 953.6,
+          "compiled": 122.9,
+          "speedup": 7.8
+        },
+        "coldHeapDeltaKb": {
+          "native": 1610,
+          "compiled": 2,
+          "ratio": 805
+        },
+        "rssDeltaKb": {
+          "native": 6128,
+          "compiled": 784,
+          "ratio": 7.8
+        },
+        "coldStartupDeltaMs": {
+          "native": 16.46,
+          "compiled": 0.46,
+          "speedup": 35.6
+        },
+        "telemetry": {
+          "totalOps": 40000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 521,
+              "p90": 966,
+              "p95": 1652,
+              "p99": 9789,
+              "p999": 53176
+            },
+            "compiled": {
+              "p50": 102,
+              "p90": 149,
+              "p95": 161,
+              "p99": 230,
+              "p999": 876
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              1610,
+              1610,
+              1610,
+              1610,
+              1610,
+              1610,
+              1610,
+              1610,
+              1610,
+              1610,
+              1610,
+              1610,
+              1610,
+              1610,
+              1610
+            ],
+            "compiled": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 40000,
+            "native": [
+              1681.9,
+              1681.9,
+              1698.2,
+              1698.2,
+              1699.7,
+              1699.7,
+              1700.9,
+              1700.9,
+              1702.5,
+              1702.5,
+              1703.1,
+              1703.1,
+              1704,
+              1705,
+              1705,
+              1706.1,
+              1706.1,
+              1706.8,
+              1706.8,
+              1713.9,
+              1713.9
+            ],
+            "compiled": [
+              349.8,
+              349.8,
+              349.8,
+              349.8,
+              349.8,
+              349.8,
+              349.8,
+              349.8,
+              349.8,
+              349.8,
+              349.8,
+              349.8,
+              349.8,
+              349.8,
+              349.8,
+              349.8,
+              349.8,
+              349.8,
+              349.8,
+              349.8,
+              349.8
+            ]
+          }
+        }
+      }
+    },
+    "valibot": {
+      "slug": "valibot",
+      "label": "Valibot v1",
+      "kind": "lib",
+      "icon": "zod",
+      "summary": "Compiles Valibot v1 pipelines into direct zero-eval checks and strips the library runtime.",
+      "correctness": "fuzz",
+      "playgroundExample": "valibot",
+      "bundle": {
+        "nativeMinBytes": 5660,
+        "compiledMinBytes": 2705,
+        "nativeGzBytes": 1885,
+        "compiledGzBytes": 1135,
+        "minRatio": 2.1,
+        "gzRatio": 1.7,
+        "compileMs": 7.77,
+        "deletedStatements": 28
+      },
+      "workerd": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 828.1,
+          "compiled": 163.7,
+          "speedup": 5.1
+        },
+        "rssDeltaPerIsolateKb": {
+          "native": 139,
+          "compiled": 121,
+          "ratio": 1.1
+        },
+        "coldBootDeltaPerIsolateMs": {
+          "native": 0.42,
+          "compiled": 0.28,
+          "speedup": 1.5
+        },
+        "telemetry": {
+          "totalOps": 1270500,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 548,
+              "p90": 660,
+              "p95": 864,
+              "p99": 2174,
+              "p999": 2174
+            },
+            "compiled": {
+              "p50": 115,
+              "p90": 126,
+              "p95": 134,
+              "p99": 208,
+              "p999": 208
+            }
+          },
+          "rssOverLoadKb": {
+            "ops": 1270500,
+            "native": [
+              42464,
+              42960,
+              42960,
+              42976,
+              43008,
+              43024,
+              43040,
+              43056,
+              43088,
+              43120,
+              44192,
+              44224,
+              44256,
+              44272,
+              44272,
+              44288,
+              44288,
+              44320,
+              44384,
+              44384,
+              44416
+            ],
+            "compiled": [
+              36896,
+              42928,
+              42960,
+              42960,
+              43008,
+              43008,
+              43056,
+              43088,
+              43104,
+              43136,
+              43184,
+              43216,
+              43232,
+              43232,
+              43248,
+              43264,
+              43264,
+              43344,
+              43376,
+              43376,
+              43392
+            ]
+          }
+        }
+      },
+      "node": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 453.1,
+          "compiled": 145.5,
+          "speedup": 3.1
+        },
+        "coldHeapDeltaKb": {
+          "native": 84.1,
+          "compiled": 55.4,
+          "ratio": 1.5
+        },
+        "rssDeltaKb": {
+          "native": 144,
+          "compiled": 112,
+          "ratio": 1.3
+        },
+        "coldStartupDeltaMs": {
+          "native": 0.32,
+          "compiled": 0.1,
+          "speedup": 3.4
+        },
+        "telemetry": {
+          "totalOps": 40000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 402,
+              "p90": 445,
+              "p95": 500,
+              "p99": 1673,
+              "p999": 2416
+            },
+            "compiled": {
+              "p50": 129,
+              "p90": 158,
+              "p95": 162,
+              "p99": 425,
+              "p999": 2245
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              84.1,
+              84.1,
+              84.1,
+              84.1,
+              84.1,
+              84.1,
+              84.1,
+              84.1,
+              84.1,
+              84.1,
+              84.1,
+              84.1,
+              84.1,
+              84.1,
+              84.1
+            ],
+            "compiled": [
+              55.4,
+              55.4,
+              55.4,
+              55.4,
+              55.4,
+              55.4,
+              55.4,
+              55.4,
+              55.4,
+              55.4,
+              55.4,
+              55.4,
+              55.4,
+              55.4,
+              55.4
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 40000,
+            "native": [
+              4150.6,
+              5082.2,
+              4987.7,
+              4858.6,
+              4729.5,
+              4597.5,
+              4391.3,
+              5176.9,
+              4938.3,
+              4731.9,
+              4493.3,
+              4286.7,
+              5072,
+              4852.6,
+              4644.7,
+              4371.7,
+              5154.7,
+              4945.6,
+              4672.4,
+              4463.8,
+              4224
+            ],
+            "compiled": [
+              4090.2,
+              4560.7,
+              5025.3,
+              4500.4,
+              4964.8,
+              4443,
+              4907.3,
+              4388.5,
+              4852.9,
+              4294.4,
+              4534.5,
+              4764.5,
+              4994.5,
+              4233.6,
+              4463.6,
+              4712.6,
+              4940.2,
+              4209.1,
+              4436.7,
+              4664.3,
+              4892.2
+            ]
+          }
+        }
+      },
+      "bun": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 277.3,
+          "compiled": 104.7,
+          "speedup": 2.6
+        },
+        "coldHeapDeltaKb": {
+          "native": 66,
+          "compiled": 18,
+          "ratio": 3.7
+        },
+        "rssDeltaKb": {
+          "native": 512,
+          "compiled": 864,
+          "ratio": 0.6
+        },
+        "coldStartupDeltaMs": {
+          "native": 0.4,
+          "compiled": 0.29,
+          "speedup": 1.4
+        },
+        "telemetry": {
+          "totalOps": 40000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 246,
+              "p90": 284,
+              "p95": 345,
+              "p99": 508,
+              "p999": 8275
+            },
+            "compiled": {
+              "p50": 92,
+              "p90": 127,
+              "p95": 134,
+              "p99": 211,
+              "p999": 616
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66
+            ],
+            "compiled": [
+              18,
+              18,
+              18,
+              18,
+              18,
+              18,
+              18,
+              18,
+              18,
+              18,
+              18,
+              18,
+              18,
+              18,
+              18
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 40000,
+            "native": [
+              437.6,
+              437.6,
+              437.6,
+              437.6,
+              437.6,
+              437.6,
+              437.6,
+              437.6,
+              437.6,
+              465.8,
+              465.8,
+              465.8,
+              465.8,
+              465.8,
+              465.8,
+              465.8,
+              465.8,
+              465.8,
+              466.2,
+              466.2,
+              466.2
+            ],
+            "compiled": [
+              353.1,
+              353.1,
+              353.1,
+              353.1,
+              353.1,
+              353.1,
+              353.1,
+              353.1,
+              353.1,
+              353.1,
+              353.1,
+              353.1,
+              353.1,
+              353.1,
+              353.1,
+              353.1,
+              353.1,
+              353.1,
+              353.1,
+              353.1,
+              353.1
+            ]
+          }
+        }
+      }
+    },
+    "arktype": {
+      "slug": "arktype",
+      "label": "ArkType v2",
+      "kind": "lib",
+      "icon": "zod",
+      "summary": "Compiles ArkType v2 definitions into strict CSP-safe zero-eval validators (no new Function required).",
+      "correctness": "fuzz",
+      "bundle": {
+        "nativeMinBytes": 372873,
+        "compiledMinBytes": 375713,
+        "nativeGzBytes": 125311,
+        "compiledGzBytes": 123655,
+        "minRatio": 1,
+        "gzRatio": 1,
+        "compileMs": 400.93,
+        "deletedStatements": 0
+      },
+      "workerd": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 442.6,
+          "compiled": 405.2,
+          "speedup": 1.1
+        },
+        "rssDeltaPerIsolateKb": {
+          "native": 5830,
+          "compiled": 6305,
+          "ratio": 0.9
+        },
+        "coldBootDeltaPerIsolateMs": {
+          "native": 8.82,
+          "compiled": 8.86,
+          "speedup": 1
+        },
+        "telemetry": {
+          "totalOps": 543700,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 327,
+              "p90": 354,
+              "p95": 360,
+              "p99": 556,
+              "p999": 556
+            },
+            "compiled": {
+              "p50": 299,
+              "p90": 322,
+              "p95": 335,
+              "p99": 435,
+              "p999": 435
+            }
+          },
+          "rssOverLoadKb": {
+            "ops": 543700,
+            "native": [
+              50992,
+              52016,
+              52336,
+              52880,
+              52912,
+              53472,
+              53744,
+              53776,
+              53808,
+              53904,
+              53936,
+              54096,
+              54112,
+              54128,
+              54128,
+              54144,
+              54176,
+              54224,
+              54288,
+              54304,
+              54320
+            ],
+            "compiled": [
+              50928,
+              52096,
+              52848,
+              53056,
+              53776,
+              53808,
+              53808,
+              53824,
+              54080,
+              54080,
+              54112,
+              54144,
+              54224,
+              54240,
+              54304,
+              54320,
+              54336,
+              54384,
+              54400,
+              54416,
+              54464
+            ]
+          }
+        }
+      },
+      "node": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 133.6,
+          "compiled": 131.1,
+          "speedup": 1
+        },
+        "coldHeapDeltaKb": {
+          "native": 1787.1,
+          "compiled": 2199.7,
+          "ratio": 0.8
+        },
+        "rssDeltaKb": {
+          "native": 7920.5,
+          "compiled": 8816.5,
+          "ratio": 0.9
+        },
+        "coldStartupDeltaMs": {
+          "native": 13.83,
+          "compiled": 14.26,
+          "speedup": 1
+        },
+        "telemetry": {
+          "totalOps": 40000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 123,
+              "p90": 148,
+              "p95": 152,
+              "p99": 361,
+              "p999": 2183
+            },
+            "compiled": {
+              "p50": 124,
+              "p90": 148,
+              "p95": 150,
+              "p99": 261,
+              "p999": 2196
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              1785.1,
+              1775.5,
+              1771.2,
+              1785.1,
+              1805.6,
+              1769.1,
+              1787.1,
+              1814.6,
+              1786.5,
+              1787.3,
+              1783,
+              1787.1,
+              1788,
+              1787.3,
+              1787.5
+            ],
+            "compiled": [
+              2189.7,
+              2208.8,
+              2208.1,
+              2187.9,
+              2194.5,
+              2185.8,
+              2215.5,
+              2208.1,
+              2195.7,
+              2204.3,
+              2190.6,
+              2178.2,
+              2207.5,
+              2204.6,
+              2199.7
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 40000,
+            "native": [
+              6538,
+              6650.1,
+              6755.2,
+              6860.2,
+              6969.1,
+              7077.1,
+              7182,
+              7287.1,
+              7401.3,
+              7506.3,
+              7611.2,
+              7716.2,
+              7821.1,
+              7926.1,
+              8031,
+              8154.7,
+              8257.3,
+              8359.9,
+              8462.5,
+              8565.1,
+              6715.7
+            ],
+            "compiled": [
+              6980.1,
+              7090.3,
+              7197.3,
+              7302.2,
+              7411.2,
+              7519.2,
+              7624,
+              7738.4,
+              7843.4,
+              7948.3,
+              8053.3,
+              8158.3,
+              8263.2,
+              8368.2,
+              8473.2,
+              8597,
+              8699.6,
+              8802.2,
+              8904.8,
+              9007.4,
+              7155.2
+            ]
+          }
+        }
+      },
+      "bun": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 113.6,
+          "compiled": 110.4,
+          "speedup": 1
+        },
+        "coldHeapDeltaKb": {
+          "native": 1513,
+          "compiled": 1529,
+          "ratio": 1
+        },
+        "rssDeltaKb": {
+          "native": 6752.1,
+          "compiled": 6928,
+          "ratio": 1
+        },
+        "coldStartupDeltaMs": {
+          "native": 13.61,
+          "compiled": 14.15,
+          "speedup": 1
+        },
+        "telemetry": {
+          "totalOps": 40000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 101,
+              "p90": 125,
+              "p95": 129,
+              "p99": 182,
+              "p999": 992
+            },
+            "compiled": {
+              "p50": 98,
+              "p90": 123,
+              "p95": 126,
+              "p99": 154,
+              "p999": 792
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              1513,
+              1513,
+              1513,
+              1513,
+              1513,
+              1513,
+              1513,
+              1513,
+              1513,
+              1513,
+              1513,
+              1513,
+              1513,
+              1513,
+              1513
+            ],
+            "compiled": [
+              1529,
+              1529,
+              1529,
+              1529,
+              1529,
+              1529,
+              1529,
+              1529,
+              1529,
+              1529,
+              1529,
+              1529,
+              1529,
+              1529,
+              1529
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 40000,
+            "native": [
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9,
+              3144.9
+            ],
+            "compiled": [
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3,
+              3205.3
+            ]
+          }
+        }
+      }
+    },
+    "yup": {
+      "slug": "yup",
+      "label": "Yup v1",
+      "kind": "lib",
+      "icon": "zod",
+      "summary": "Compiles Yup v1 schemas into direct zero-eval validators and strips the library runtime.",
+      "correctness": "fuzz",
+      "bundle": {
+        "nativeMinBytes": 42299,
+        "compiledMinBytes": 4236,
+        "nativeGzBytes": 13614,
+        "compiledGzBytes": 1237,
+        "minRatio": 10,
+        "gzRatio": 11,
+        "compileMs": 14.15,
+        "deletedStatements": 72
+      },
+      "workerd": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 8676.5,
+          "compiled": 187.2,
+          "speedup": 46.4
+        },
+        "rssDeltaPerIsolateKb": {
+          "native": 847,
+          "compiled": 145,
+          "ratio": 5.8
+        },
+        "coldBootDeltaPerIsolateMs": {
+          "native": 0.97,
+          "compiled": 0.26,
+          "speedup": 3.7
+        },
+        "telemetry": {
+          "totalOps": 769700,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 6598,
+              "p90": 7395,
+              "p95": 7681,
+              "p99": 7989,
+              "p999": 7989
+            },
+            "compiled": {
+              "p50": 110,
+              "p90": 129,
+              "p95": 135,
+              "p99": 249,
+              "p999": 249
+            }
+          },
+          "rssOverLoadKb": {
+            "ops": 769700,
+            "native": [
+              45904,
+              46096,
+              46112,
+              48224,
+              48272,
+              48336,
+              48368,
+              48368,
+              48608,
+              48640,
+              48736,
+              48800,
+              48864,
+              48880,
+              48928,
+              48992,
+              49056,
+              49104,
+              49184,
+              49184,
+              49248
+            ],
+            "compiled": [
+              37216,
+              43184,
+              43200,
+              43200,
+              43248,
+              43264,
+              43520,
+              43520,
+              43584,
+              43584,
+              43616,
+              43680,
+              43728,
+              43744,
+              43760,
+              43760,
+              43776,
+              43808,
+              43824,
+              43840,
+              43856
+            ]
+          }
+        }
+      },
+      "node": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 8398.2,
+          "compiled": 229.7,
+          "speedup": 36.6
+        },
+        "coldHeapDeltaKb": {
+          "native": 474,
+          "compiled": 59.4,
+          "ratio": 8
+        },
+        "rssDeltaKb": {
+          "native": 752.1,
+          "compiled": 112,
+          "ratio": 6.7
+        },
+        "coldStartupDeltaMs": {
+          "native": 2.6,
+          "compiled": 0.1,
+          "speedup": 25.2
+        },
+        "telemetry": {
+          "totalOps": 20000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 7815,
+              "p90": 10342,
+              "p95": 10875,
+              "p99": 12827,
+              "p999": 20435
+            },
+            "compiled": {
+              "p50": 192,
+              "p90": 208,
+              "p95": 217,
+              "p99": 1213,
+              "p999": 4283
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              474,
+              474,
+              474,
+              474,
+              474,
+              474,
+              474,
+              474,
+              474,
+              474,
+              474,
+              474,
+              474,
+              474,
+              474
+            ],
+            "compiled": [
+              59.4,
+              59.4,
+              59.4,
+              59.4,
+              59.4,
+              59.4,
+              59.4,
+              59.4,
+              59.4,
+              59.4,
+              59.4,
+              59.4,
+              59.4,
+              59.4,
+              59.4
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 20000,
+            "native": [
+              4572.7,
+              5079.7,
+              5453.3,
+              5134.4,
+              6419.4,
+              5892.7,
+              5359.8,
+              6161.6,
+              4862.4,
+              5374.2,
+              5817.4,
+              6280.9,
+              6648.2,
+              5000.4,
+              5366.4,
+              5732.8,
+              5932.6,
+              5975.8,
+              6015.3,
+              6052,
+              6089.1
+            ],
+            "compiled": [
+              4116.3,
+              4421.5,
+              4736,
+              5036.3,
+              4377,
+              4680.2,
+              4984.4,
+              4328.1,
+              4628.4,
+              4929.5,
+              4241.9,
+              4542.2,
+              4842.5,
+              5142.8,
+              4419.4,
+              4719.7,
+              5030.8,
+              4340.1,
+              4640.4,
+              4940.7,
+              4250.7
+            ]
+          }
+        }
+      },
+      "bun": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 8410.7,
+          "compiled": 154.6,
+          "speedup": 54.4
+        },
+        "coldHeapDeltaKb": {
+          "native": 390,
+          "compiled": 2,
+          "ratio": 195
+        },
+        "rssDeltaKb": {
+          "native": 2576,
+          "compiled": 432,
+          "ratio": 6
+        },
+        "coldStartupDeltaMs": {
+          "native": 2.76,
+          "compiled": 0.23,
+          "speedup": 12.1
+        },
+        "telemetry": {
+          "totalOps": 20000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 6862,
+              "p90": 9517,
+              "p95": 20694,
+              "p99": 27885,
+              "p999": 59119
+            },
+            "compiled": {
+              "p50": 135,
+              "p90": 173,
+              "p95": 190,
+              "p99": 363,
+              "p999": 1077
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              390,
+              390,
+              390,
+              390,
+              390,
+              390,
+              390,
+              390,
+              390,
+              390,
+              390,
+              390,
+              390,
+              390,
+              390
+            ],
+            "compiled": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 20000,
+            "native": [
+              953.5,
+              996.2,
+              1048.9,
+              1081.5,
+              1106.2,
+              1162.4,
+              1186.6,
+              1214.8,
+              1251.2,
+              1279.6,
+              1326,
+              1368.9,
+              1398.7,
+              1421.6,
+              1457.9,
+              1485.5,
+              1524.9,
+              1560.8,
+              1593.6,
+              1629.4,
+              1668.2
+            ],
+            "compiled": [
+              390.8,
+              390.8,
+              390.8,
+              390.8,
+              390.8,
+              390.8,
+              390.8,
+              390.8,
+              390.8,
+              390.8,
+              390.8,
+              390.8,
+              390.8,
+              390.8,
+              390.8,
+              390.8,
+              390.8,
+              390.8,
+              390.8,
+              390.8,
+              390.8
+            ]
+          }
+        }
+      }
+    },
+    "honoZod": {
+      "slug": "hono-zod",
+      "label": "Hono v5 + Zod v4",
+      "kind": "lib",
+      "icon": "hono",
+      "summary": "End-to-end Hono HTTP API with Zod v4 request validation compiled into a single straight-line Worker.",
+      "correctness": "HTTP",
+      "playgroundExample": "hono-effect",
+      "bundle": {
+        "nativeMinBytes": 473407,
+        "compiledMinBytes": 4241,
+        "nativeGzBytes": 102108,
+        "compiledGzBytes": 1658,
+        "minRatio": 111.6,
+        "gzRatio": 61.6,
+        "compileMs": 40.28,
+        "deletedStatements": 830
+      },
+      "workerd": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 30734.1,
+          "compiled": 31070.4,
+          "speedup": 1
+        },
+        "rssDeltaPerIsolateKb": {
+          "native": 6742,
+          "compiled": 105,
+          "ratio": 64.2
+        },
+        "coldBootDeltaPerIsolateMs": {
+          "native": 2.57,
+          "compiled": 0.34,
+          "speedup": 7.6
+        },
+        "telemetry": {
+          "totalOps": 12100,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 22172,
+              "p90": 30252,
+              "p95": 33266,
+              "p99": 40570,
+              "p999": 40570
+            },
+            "compiled": {
+              "p50": 20634,
+              "p90": 25626,
+              "p95": 27320,
+              "p99": 33378,
+              "p999": 33378
+            }
+          },
+          "rssOverLoadKb": {
+            "ops": 12100,
+            "native": [
+              74624,
+              77984,
+              81632,
+              85104,
+              88416,
+              91744,
+              96224,
+              100224,
+              104416,
+              108752,
+              112160,
+              115584,
+              118976,
+              122368,
+              125824,
+              129120,
+              132592,
+              135872,
+              139344,
+              142768,
+              146032
+            ],
+            "compiled": [
+              58272,
+              63824,
+              69648,
+              74320,
+              79360,
+              84240,
+              89104,
+              94176,
+              98880,
+              103840,
+              109312,
+              115408,
+              120160,
+              126080,
+              131824,
+              136624,
+              141744,
+              146384,
+              151152,
+              156192,
+              160976
+            ]
+          }
+        }
+      },
+      "node": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 17803,
+          "compiled": 15627.7,
+          "speedup": 1.1
+        },
+        "coldHeapDeltaKb": {
+          "native": 2476.7,
+          "compiled": 57.3,
+          "ratio": 43.3
+        },
+        "rssDeltaKb": {
+          "native": 10656.6,
+          "compiled": 112,
+          "ratio": 95.1
+        },
+        "coldStartupDeltaMs": {
+          "native": 14.74,
+          "compiled": 0.15,
+          "speedup": 100.4
+        },
+        "telemetry": {
+          "totalOps": 10000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 14812,
+              "p90": 24242,
+              "p95": 25929,
+              "p99": 57188,
+              "p999": 82071
+            },
+            "compiled": {
+              "p50": 12896,
+              "p90": 21238,
+              "p95": 22250,
+              "p99": 51550,
+              "p999": 67417
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              2485.3,
+              2499.2,
+              2492,
+              2472,
+              2472,
+              2479.7,
+              2502.6,
+              2492.2,
+              2473.6,
+              2475.2,
+              2475.2,
+              2476.7,
+              2476.7,
+              2472,
+              2475.4
+            ],
+            "compiled": [
+              57.3,
+              57.3,
+              57.3,
+              57.3,
+              57.3,
+              57.3,
+              57.3,
+              57.3,
+              57.3,
+              57.3,
+              57.3,
+              57.3,
+              57.3,
+              57.3,
+              57.3
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 10000,
+            "native": [
+              9748.7,
+              12669.9,
+              15945.4,
+              26343.6,
+              21675.4,
+              17151.8,
+              27388.1,
+              22422.3,
+              17039.5,
+              27006.3,
+              21611.8,
+              16255.1,
+              25730.6,
+              20752.3,
+              30142.1,
+              25003.9,
+              19682.8,
+              29078.1,
+              23773,
+              33179.8,
+              27859.8
+            ],
+            "compiled": [
+              7721.1,
+              9822.6,
+              12368.7,
+              14864.3,
+              24336,
+              18821.3,
+              13257.8,
+              22709,
+              16648.8,
+              25819.1,
+              19713.3,
+              13347.5,
+              22031.1,
+              16219.1,
+              24895.8,
+              19334.3,
+              28005.6,
+              22151.5,
+              30746.8,
+              24801.1,
+              33394.2
+            ]
+          }
+        }
+      },
+      "bun": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 2164.6,
+          "compiled": 1506.5,
+          "speedup": 1.4
+        },
+        "coldHeapDeltaKb": {
+          "native": 1641,
+          "compiled": 33,
+          "ratio": 49.7
+        },
+        "rssDeltaKb": {
+          "native": 6432,
+          "compiled": 448,
+          "ratio": 14.4
+        },
+        "coldStartupDeltaMs": {
+          "native": 11.66,
+          "compiled": 0.29,
+          "speedup": 40.8
+        },
+        "telemetry": {
+          "totalOps": 10000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 1763,
+              "p90": 2313,
+              "p95": 2825,
+              "p99": 4742,
+              "p999": 73158
+            },
+            "compiled": {
+              "p50": 1321,
+              "p90": 1658,
+              "p95": 1896,
+              "p99": 2708,
+              "p999": 45721
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              1641,
+              1641,
+              1641,
+              1641,
+              1641,
+              1641,
+              1641,
+              1641,
+              1641,
+              1641,
+              1641,
+              1641,
+              1641,
+              1641,
+              1641
+            ],
+            "compiled": [
+              33,
+              33,
+              33,
+              33,
+              33,
+              33,
+              33,
+              33,
+              33,
+              33,
+              33,
+              33,
+              33,
+              33,
+              33
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 10000,
+            "native": [
+              1846.4,
+              1846.4,
+              1846.4,
+              1846.4,
+              1886.4,
+              1886.4,
+              1886.4,
+              1886.4,
+              1895.9,
+              1895.9,
+              1895.9,
+              1895.9,
+              1895.9,
+              1905.1,
+              1905.1,
+              1905.1,
+              1905.1,
+              1915.6,
+              1915.6,
+              1915.6,
+              1915.6
+            ],
+            "compiled": [
+              417.7,
+              417.7,
+              417.7,
+              417.7,
+              417.7,
+              417.7,
+              417.7,
+              417.7,
+              417.7,
+              417.7,
+              417.7,
+              453.1,
+              453.1,
+              453.1,
+              453.1,
+              453.1,
+              453.1,
+              453.1,
+              453.1,
+              453.1,
+              453.1
+            ]
+          }
+        }
+      }
+    },
+    "reactSsr": {
+      "slug": "react-ssr",
+      "label": "React 19 SSR",
+      "kind": "lib",
+      "icon": "react",
+      "summary": "Compiles React 19 renderToString components into direct HTML string concatenation and strips react-dom/server.",
+      "correctness": "HTML",
+      "bundle": {
+        "nativeMinBytes": 224642,
+        "compiledMinBytes": 222223,
+        "nativeGzBytes": 69190,
+        "compiledGzBytes": 68472,
+        "minRatio": 1,
+        "gzRatio": 1,
+        "compileMs": 114.1,
+        "deletedStatements": 3
+      },
+      "workerd": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 65840,
+          "compiled": 15148.9,
+          "speedup": 4.3
+        },
+        "rssDeltaPerIsolateKb": {
+          "native": 3074,
+          "compiled": 2625,
+          "ratio": 1.2
+        },
+        "coldBootDeltaPerIsolateMs": {
+          "native": 3.55,
+          "compiled": 0.35,
+          "speedup": 10
+        },
+        "telemetry": {
+          "totalOps": 17100,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 54599,
+              "p90": 58034,
+              "p95": 58724,
+              "p99": 61728,
+              "p999": 61728
+            },
+            "compiled": {
+              "p50": 11939,
+              "p90": 12645,
+              "p95": 13130,
+              "p99": 15129,
+              "p999": 15129
+            }
+          },
+          "rssOverLoadKb": {
+            "ops": 17100,
+            "native": [
+              56096,
+              56192,
+              56192,
+              56208,
+              56240,
+              60224,
+              64816,
+              64816,
+              64896,
+              64896,
+              64928,
+              64976,
+              65008,
+              65024,
+              65040,
+              65088,
+              65104,
+              65152,
+              65168,
+              65168,
+              65216
+            ],
+            "compiled": [
+              49744,
+              49824,
+              49872,
+              49904,
+              50000,
+              51088,
+              54480,
+              54512,
+              54544,
+              54592,
+              54624,
+              54688,
+              54688,
+              54736,
+              54752,
+              54752,
+              54768,
+              54864,
+              54912,
+              54928,
+              54944
+            ]
+          }
+        }
+      },
+      "node": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 62398.8,
+          "compiled": 14086.2,
+          "speedup": 4.4
+        },
+        "coldHeapDeltaKb": {
+          "native": 620.8,
+          "compiled": 687.4,
+          "ratio": 0.9
+        },
+        "rssDeltaKb": {
+          "native": 2400.1,
+          "compiled": 2736.1,
+          "ratio": 0.9
+        },
+        "coldStartupDeltaMs": {
+          "native": 8.46,
+          "compiled": 8.83,
+          "speedup": 1
+        },
+        "telemetry": {
+          "totalOps": 5000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 59408,
+              "p90": 72917,
+              "p95": 80075,
+              "p99": 124025,
+              "p999": 157075
+            },
+            "compiled": {
+              "p50": 12533,
+              "p90": 18025,
+              "p95": 24450,
+              "p99": 30008,
+              "p999": 37792
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              620.8,
+              620.8,
+              620.8,
+              620.8,
+              620.8,
+              620.8,
+              620.8,
+              620.8,
+              620.8,
+              620.8,
+              620.8,
+              620.8,
+              620.8,
+              620.8,
+              620.8
+            ],
+            "compiled": [
+              687.4,
+              687.4,
+              687.4,
+              687.4,
+              687.4,
+              687.4,
+              687.4,
+              687.4,
+              687.4,
+              687.4,
+              687.4,
+              687.4,
+              687.4,
+              687.4,
+              687.4
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 5000,
+            "native": [
+              5353.4,
+              20599.6,
+              10974.8,
+              17630.3,
+              7838.5,
+              14561.6,
+              21297.5,
+              11637.7,
+              18305.9,
+              8714.5,
+              15411.7,
+              5640.4,
+              12334.1,
+              18995.5,
+              9417.9,
+              16102.3,
+              6522.3,
+              13186.3,
+              19841.8,
+              10115.5,
+              16771.5
+            ],
+            "compiled": [
+              4718.1,
+              5805.1,
+              4862.1,
+              5068.7,
+              7281.4,
+              5353.3,
+              7404.7,
+              5327.1,
+              7246,
+              5119.5,
+              7046.2,
+              4919.8,
+              6846.6,
+              8765.4,
+              6646.9,
+              8565.7,
+              6445.1,
+              8366,
+              6245.5,
+              8166.4,
+              6046.1
+            ]
+          }
+        }
+      },
+      "bun": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 55749.2,
+          "compiled": 10964.1,
+          "speedup": 5.1
+        },
+        "coldHeapDeltaKb": {
+          "native": 551,
+          "compiled": 583,
+          "ratio": 0.9
+        },
+        "rssDeltaKb": {
+          "native": 3168.1,
+          "compiled": 3184,
+          "ratio": 1
+        },
+        "coldStartupDeltaMs": {
+          "native": 4.93,
+          "compiled": 5.22,
+          "speedup": 0.9
+        },
+        "telemetry": {
+          "totalOps": 5000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 46050,
+              "p90": 106867,
+              "p95": 119442,
+              "p99": 150583,
+              "p999": 198167
+            },
+            "compiled": {
+              "p50": 9242,
+              "p90": 11225,
+              "p95": 11917,
+              "p99": 63058,
+              "p999": 374092
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              551,
+              551,
+              551,
+              551,
+              551,
+              551,
+              551,
+              551,
+              551,
+              551,
+              551,
+              551,
+              551,
+              551,
+              551
+            ],
+            "compiled": [
+              583,
+              583,
+              583,
+              583,
+              583,
+              583,
+              583,
+              583,
+              583,
+              583,
+              583,
+              583,
+              583,
+              583,
+              583
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 5000,
+            "native": [
+              2024.9,
+              2993,
+              4166.9,
+              5437.2,
+              6623.9,
+              7607,
+              8800.3,
+              9995.5,
+              11153.6,
+              2213.2,
+              3260.9,
+              4464.5,
+              5692.8,
+              6910.7,
+              8099.7,
+              9327.4,
+              10388.1,
+              11564.2,
+              2752.8,
+              3923.7,
+              5155.9
+            ],
+            "compiled": [
+              746.9,
+              779.2,
+              811.7,
+              854.3,
+              880.2,
+              905.9,
+              929.5,
+              929.5,
+              943.4,
+              985.3,
+              1001.2,
+              1029.7,
+              1043.7,
+              1070.2,
+              1070.2,
+              1087.3,
+              1112.9,
+              1152.7,
+              1172.2,
+              1184.2,
+              1184.2
+            ]
+          }
+        }
+      }
+    },
+    "plainTs": {
+      "slug": "plain-ts",
+      "label": "Plain TypeScript",
+      "kind": "ts",
+      "icon": "typescript",
+      "summary": "Zero-framework TypeScript — fuses chained .flatMap().filter().reduce() loops and eliminates intermediate allocations.",
+      "correctness": "exact",
+      "playgroundExample": "flambda",
+      "bundle": {
+        "nativeMinBytes": 136,
+        "compiledMinBytes": 160,
+        "nativeGzBytes": 134,
+        "compiledGzBytes": 148,
+        "minRatio": 0.9,
+        "gzRatio": 0.9,
+        "compileMs": 0.65,
+        "deletedStatements": 0
+      },
+      "workerd": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 2243.6,
+          "compiled": 1663,
+          "speedup": 1.3
+        },
+        "rssDeltaPerIsolateKb": {
+          "native": 45,
+          "compiled": 43,
+          "ratio": 1
+        },
+        "coldBootDeltaPerIsolateMs": {
+          "native": 0.05,
+          "compiled": 0.02,
+          "speedup": 2.5
+        },
+        "telemetry": {
+          "totalOps": 140000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 1757,
+              "p90": 1904,
+              "p95": 1953,
+              "p99": 2121,
+              "p999": 2121
+            },
+            "compiled": {
+              "p50": 1057,
+              "p90": 1779,
+              "p95": 1846,
+              "p99": 1884,
+              "p999": 1884
+            }
+          },
+          "rssOverLoadKb": {
+            "ops": 140000,
+            "native": [
+              40384,
+              40464,
+              40688,
+              40704,
+              40736,
+              41584,
+              41600,
+              41616,
+              41664,
+              41680,
+              41696,
+              41744,
+              41792,
+              41792,
+              41808,
+              41840,
+              41856,
+              41904,
+              41920,
+              41920,
+              41952
+            ],
+            "compiled": [
+              40112,
+              40176,
+              40416,
+              40416,
+              41344,
+              41376,
+              41392,
+              41440,
+              41456,
+              41488,
+              41520,
+              41536,
+              41600,
+              41616,
+              41632,
+              41632,
+              41632,
+              41696,
+              41728,
+              41728,
+              41744
+            ]
+          }
+        }
+      },
+      "node": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 1641.7,
+          "compiled": 1620.1,
+          "speedup": 1
+        },
+        "coldHeapDeltaKb": {
+          "native": 43.8,
+          "compiled": 45.2,
+          "ratio": 1
+        },
+        "rssDeltaKb": {
+          "native": 128,
+          "compiled": 96,
+          "ratio": 1.3
+        },
+        "coldStartupDeltaMs": {
+          "native": 0.05,
+          "compiled": 0.02,
+          "speedup": 2.1
+        },
+        "telemetry": {
+          "totalOps": 40000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 1734,
+              "p90": 1917,
+              "p95": 2749,
+              "p99": 3056,
+              "p999": 4482
+            },
+            "compiled": {
+              "p50": 1711,
+              "p90": 1827,
+              "p95": 2655,
+              "p99": 3029,
+              "p999": 5375
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              43.8,
+              43.8,
+              43.8,
+              43.8,
+              43.8,
+              43.8,
+              43.8,
+              43.8,
+              43.8,
+              43.8,
+              43.8,
+              43.8,
+              43.8,
+              43.8,
+              43.8
+            ],
+            "compiled": [
+              45.2,
+              45.2,
+              45.2,
+              45.2,
+              45.2,
+              45.2,
+              45.2,
+              45.2,
+              45.2,
+              45.2,
+              45.2,
+              45.2,
+              45.2,
+              45.2,
+              45.2
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 40000,
+            "native": [
+              4051.5,
+              4932.1,
+              4746,
+              4529,
+              4312,
+              4200.5,
+              5006.7,
+              4820.6,
+              4603.8,
+              4386.8,
+              4169.8,
+              4975.8,
+              4758.7,
+              4655,
+              4357.3,
+              4942.2,
+              4503.2,
+              5088.2,
+              4649.6,
+              4211.2,
+              4827.1
+            ],
+            "compiled": [
+              4053.9,
+              4631.5,
+              4178.5,
+              4750.5,
+              4299,
+              4910.9,
+              4426.1,
+              4965.1,
+              4482.1,
+              4989,
+              4504.2,
+              5044.4,
+              4592.9,
+              4160,
+              4669,
+              4182.6,
+              4687.7,
+              4169.3,
+              4674.3,
+              4187.9,
+              4693.9
+            ]
+          }
+        }
+      },
+      "bun": {
+        "parityOk": true,
+        "nsPerOp": {
+          "native": 826.4,
+          "compiled": 641.1,
+          "speedup": 1.3
+        },
+        "coldHeapDeltaKb": {
+          "native": 1,
+          "compiled": 17,
+          "ratio": 0.1
+        },
+        "rssDeltaKb": {
+          "native": 576,
+          "compiled": 624,
+          "ratio": 0.9
+        },
+        "coldStartupDeltaMs": {
+          "native": 0.05,
+          "compiled": 0.07,
+          "speedup": 0.8
+        },
+        "telemetry": {
+          "totalOps": 40000,
+          "errors": 0,
+          "percentilesNs": {
+            "native": {
+              "p50": 717,
+              "p90": 758,
+              "p95": 779,
+              "p99": 5339,
+              "p999": 21753
+            },
+            "compiled": {
+              "p50": 534,
+              "p90": 586,
+              "p95": 617,
+              "p99": 5687,
+              "p999": 17078
+            }
+          },
+          "memorySamplesKb": {
+            "native": [
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "compiled": [
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17
+            ]
+          },
+          "heapOverLoadKb": {
+            "ops": 40000,
+            "native": [
+              346.3,
+              346.3,
+              362.1,
+              362.1,
+              366,
+              366,
+              369.2,
+              379.2,
+              379.2,
+              381.7,
+              381.7,
+              384,
+              384,
+              387.7,
+              389.4,
+              389.4,
+              392.1,
+              392.1,
+              394.5,
+              396.9,
+              396.9
+            ],
+            "compiled": [
+              340.7,
+              340.7,
+              369.4,
+              369.4,
+              371.4,
+              371.4,
+              372.8,
+              372.8,
+              374.6,
+              376.4,
+              376.4,
+              378.1,
+              378.1,
+              379.9,
+              379.9,
+              381.4,
+              381.4,
+              383.2,
+              391.7,
+              391.7,
+              393.4
+            ]
+          }
+        }
+      }
+    }
+  }
+}
