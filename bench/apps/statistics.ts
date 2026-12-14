@@ -52,7 +52,7 @@ function distribution(samples: Sample[]) {
   };
 }
 
-export function summarize(blocks: Block[], runtime: Runtime, expected: { blocks: number; samples: number }) {
+export function summarize(blocks: Block[], runtime: Runtime | "http", expected: { blocks: number; samples: number }) {
   if (blocks.length !== expected.blocks) throw new Error("Incomplete block set");
   const original = blocks.map(b => b.original);
   const compiled = blocks.map(b => b.compiled);
@@ -61,7 +61,7 @@ export function summarize(blocks: Block[], runtime: Runtime, expected: { blocks:
     positive([x.elapsedMs]);
   }
   const latency = (x: Sample) => median(x.latencyUs);
-  const startup = (x: Sample) => (runtime === "workerd" ? x.spawnToBodyMs : x.importToBodyMs) ?? NaN;
+  const startup = (x: Sample) => (runtime === "workerd" || runtime === "http" ? x.spawnToBodyMs : x.importToBodyMs) ?? NaN;
   return {
     latencyUs: paired(original.map(latency), compiled.map(latency)),
     firstBodyMs: paired(original.map(startup), compiled.map(startup)),

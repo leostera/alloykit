@@ -4,7 +4,7 @@ How does compiling the same production bundle with `alloyc --optimize balanced` 
 
 ## Reproduce a run
 
-Use Git, tar, Rust, Bun and Node. The Worker runner also needs a local workerd binary. Browser runs also use npm, pnpm and headless Chrome or Chromium. Use a clean checkout and an idle machine. The first build downloads pinned sources and packages. Browser fixtures run upstream build scripts. Use an isolated development environment with no private credentials or services.
+Use Git, tar, Rust, Bun and Node. The Worker runner also needs a local workerd binary. The native HTTP runner uses workerd and pnpm. Browser runs also use npm, pnpm and headless Chrome or Chromium. Use a clean checkout and an idle machine. The first build downloads pinned sources and packages. Browser fixtures run upstream build scripts. Use an isolated development environment with no private credentials or services.
 
 ```sh
 bun install --frozen-lockfile
@@ -18,21 +18,24 @@ bun run test:bench
 bun run bench:real-apps --smoke
 bun run bench:real-apps --control
 bun run bench:real-apps
+bun run bench:http --smoke
+bun run bench:http --control
+bun run bench:http
 bun run bench:browser --app shadcn-admin,drawdb
 ```
 
 Run commands individually. The application commands exit nonzero when a selected row fails or a prerequisite is missing. The runner's own tests can pass while an application fails its behavior checks. `WORKERD`, `ALLOYC_BIN` and `CHROME_BIN` can select binaries. Use `--help` for selections. For example, `bun run bench:real-apps --runtime workerd --app honoJsxSsr,honoBasic` runs a diagnostic subset.
 
-Every attempt has its own `bench/results/runs/<run-id>/workers.json`, `browser.json` or `cli.json`. Share the whole run including failures and raw observations. Incomplete attempts remain visible. Inspect the recorded commit, dirty flag, compiler hash, runtime versions, machine, arguments and artifact hashes before comparing results. Build the compiler from that same commit. The runner checks binary identity during the run but cannot prove where an externally supplied executable came from.
+Every attempt has its own `bench/results/runs/<run-id>/workers.json`, `http.json`, `browser.json` or `cli.json`. Share the whole run including failures and raw observations. Incomplete attempts remain visible. Inspect the recorded commit, dirty flag, compiler hash, runtime versions, machine, arguments and artifact hashes before comparing results. Build the compiler from that same commit. The runner checks binary identity during the run but cannot prove where an externally supplied executable came from.
 
-The old `bench/results/real-apps.json`, `frontend-browser.json` and site matrix are historical. The site and the matrix builder still consume those snapshots. All three application commands leave those snapshots unchanged. Combining old and new observations or rerunning the matrix builder will not reproduce this study.
+The old `bench/results/real-apps.json`, `frontend-browser.json` and site matrix are historical. The site and the matrix builder still consume those snapshots. All four application commands leave those snapshots unchanged. Combining old and new observations or rerunning the matrix builder will not reproduce this study.
 
 ## Worker fixtures
 
 These are five example entry points from three upstream repositories. Three come from honojs/examples. Treat them as regression fixtures. Running each on three runtimes gives 15 comparisons, with no additional independent apps or native server workloads.
 
 * [Fixture definitions](apps/fixtures.ts) select full Git commits, source trees and TypeScript configs. Each entry uses a minimal manifest with a frozen [runtime dependency lock](apps/locks/). Bun builds one production browser-target bundle with minification and a linked source map. Each target uses those input bytes.
-* [Behavior checks](apps/probes.ts) call the Worker API directly in fresh processes to expose even a body on a HEAD response. Check baseline status and selected content expectations, then compare status, headers and complete UTF-8 bodies. Keep error responses, invalid input, batched JSONL, writes and follow-up reads. Normalize only integer `x-response-time` values on the Hono basic fixture. Exceptions fail the check. The probes cover specific behaviors. They do not verify stream timing, every chunk boundary or every route.
+* [Behavior checks](apps/probes.ts) call the Worker API directly in fresh processes to expose even a body on a HEAD response. Check baseline status and selected content expectations, then compare status, headers and complete UTF-8 bodies. Keep error responses, invalid input, encoded routes, batched JSONL, writes and follow-up reads. After each rejected tRPC write, verify the complete list against the expected state on both sides. Check method and error headers independently. Normalize only integer `x-response-time` values on the Hono basic fixture. Exceptions fail the check. The probes cover specific behaviors. They do not verify stream timing, every chunk boundary or every route.
 * The tRPC example needs a WorkerEntrypoint base class. Node and Bun use the same minimal class substitution on both sides. Record both hashes. Timing uses just the first GET from each sequence with fresh state. For the Hono blog API that is a greeting, so no database or write performance can be inferred.
 * Each side starts in a new process. Alternate order over six paired blocks. Measure the first response separately, warm up with 100 requests, then record 250 sequential requests. Check status and body bytes throughout. `--smoke` uses two blocks, four warmups and ten requests without scoring.
 * `--control` runs a second identical original in the `compiled` slot, verifies matching executable bytes and skips the compiler. Inspect the paired differences and repeat on another quiet session to estimate noise. Control runs never earn a suite score. Treat changes in the range seen with identical code as inconclusive.
@@ -48,6 +51,17 @@ These are five example entry points from three upstream repositories. Three come
 [Statistics](apps/statistics.ts) retain raw observations and report p50, p95, p99 and max. For each paired block, divide original by compiled using that block's median latency or corresponding first-response or RSS observation. Report the median and range of paired ratios. A ratio below one is a regression. The range describes the trials and is not a confidence interval. Use blocks as the unit for uncertainty. Requests within a process share state.
 
 A clean, complete non-control run may report the geometric mean of fixture latency ratios separately for each runtime. Smoke runs, subsets, duplicates, missing samples, failures and dirty checkouts cannot earn that score. Never select a best runtime per app. Never combine the transports or equate fixture results with a population estimate.
+
+## Native HTTP applications
+
+Run `bun run bench:http` for both applications or select one with `--app json-server` or `--app shortener`. The original is a minified deployment bundle. The candidate uses that same file as input to the balanced preset for the corresponding runtime. Compare actual entry file bytes and gzip bytes, recording source maps separately. Assets and the runtime are excluded. There is no combined score.
+
+* [JSON Server](apps/json-server.ts) is a development project. Install its pinned production dependencies with frozen pnpm and lifecycle scripts disabled. Bundle its CLI as Node ESM using esbuild with a linked map. A preload on both sides binds to loopback and signals readiness without serving a request. Start each trial with the same 480 posts and 12 authors. Time four GETs covering lookup, relation embedding, filtering and sorted pagination. Preflight also rejects an invalid POST, creates a record, reads it back, checks its position on a page, edits it, verifies the edit, deletes it and checks the resulting page.
+* [URL Shorten Worker](apps/shortener.ts) is a pilot. Bun minifies the classic Worker into an IIFE. Run it in workerd with a seeded read-only disk KV namespace and outbound fetch restricted to an empty directory. Time three successful redirects, including query merging. Follow none of them. Check HEAD, a missing key, raw content, and method errors separately. Local KV timings exclude remote storage latency.
+
+[Preflight](apps/http.ts) runs each side in a separate process. Save raw observations. Require the expected status, specified headers and body checks, then compare all headers exposed by fetch and the complete UTF-8 bodies. Normalize valid HTTP dates and the single validated server-generated ID. Use that actual ID in follow-up requests. A mismatch or an unavailable dependency prevents a result for that row and causes a nonzero exit.
+
+Use six alternating pairs of fresh processes. Measure spawn through the first full body, excluding fixture setup. Then warm up for 25 cycles and measure 100 cycles of serial reads in the recorded order. Each read has equal weight and must match its preflight response. Record RSS in KiB after the first body and after load. Latency ends at body receipt. Serial rates include validation. These measurements exclude write latency, peak memory and concurrent load. `--smoke` uses two pairs with two warmup and five measured cycles and omits summaries. `--control` runs identical bytes in both slots. Inspect the raw pairs for noise before interpreting any difference.
 
 ## Browser fixtures
 
@@ -92,7 +106,7 @@ Each row has one excluded preflight per side and ten order-balanced pairs of new
 | Frontends | 5 | 35 | 7 | Initial navigation and a verifiable rendered or persisted result |
 | CLIs | 5 | 25 | 5 | Fresh process, representative local operation, expected output or persisted file |
 
-`candidate` means selected. `source-reviewed` adds a pinned production entry and lock hashes where available. Neither status implies a successful build. `browser` and `cli` identify available drivers. A driver is not a passing result. The browser limitations above still apply. The earlier Worker examples and shadcn-admin template stay outside the roster. Count each product once. Keep forks, templates and runtime variants together. Flag shared implementations when attributing gains or defects, including Markdown processing in Pi and Marked.
+`candidate` means selected. `source-reviewed` adds a pinned production entry and lock hashes where available. Neither status implies a successful build. `browser`, `cli` and `http` identify available drivers. A driver is not a passing result. The browser limitations above still apply. The earlier Worker examples and shadcn-admin template stay outside the roster. Count each product once. Keep forks, templates and runtime variants together. Flag shared implementations when attributing gains or defects, including Markdown processing in Pi and Marked.
 
 The pilot set is fixed. For the other 80 repositories, sort within category by SHA-256 of `alloykit-apps-v1/` followed by the lowercased upstream repository slug. Reserve the first 20% of each category's **total** count as holdouts. Keep those families out of tuning. Report them separately at release evaluation. Version any later replacements and preserve the reasons for exclusions.
 

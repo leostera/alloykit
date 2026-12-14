@@ -77,12 +77,14 @@ npx alloyc dist/ --target cloudflare-workerd-v8 --diagnostics pretty
 
 ## Benchmarks
 
-[Run the application benchmarks](bench/README.md) to compare a production build with the same build processed by AlloyKit. The Worker runner checks behavior before timing and keeps failed comparisons in the report. The [100-project roster](bench/apps/applications.json) separates candidates from runnable workloads. The CLI runner checks Pi, OpenCode, Prettier, Marked and Terser on local inputs. The browser runner measures all JavaScript assets separately from initial page transfer and records which interactions have verified outcomes.
+[Run the application benchmarks](bench/README.md) to compare a production build with the same build processed by AlloyKit. The Worker runner checks behavior before timing and keeps failed comparisons in the report. The [100-project roster](bench/apps/applications.json) separates candidates from runnable workloads. The HTTP runner checks JSON Server on Node and URL Shorten Worker in workerd. The CLI runner checks Pi, OpenCode, Prettier, Marked and Terser on local inputs. The browser runner measures all JavaScript assets separately from initial page transfer and records which interactions have verified outcomes.
 
 ```sh
 bun run test:bench
 bun run bench:real-apps --control  # Run identical Worker bundles to estimate noise
 bun run bench:real-apps            # Compare the original and compiled Worker bundles
+bun run bench:http --control      # Estimate noise on the native HTTP workloads
+bun run bench:http
 bun run bench:browser --app shadcn-admin,drawdb
 bun run bench:cli --app pi,opencode
 ```

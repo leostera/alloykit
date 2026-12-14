@@ -255,8 +255,13 @@
         "license": "MIT",
         "stars": 75750,
         "split": "development",
-        "status": "candidate",
-        "operation": "Create a record and query the sorted page"
+        "status": "http",
+        "operation": "Time lookup, embedded author, filtering and sorted pagination. Verify creation, edits and deletion by reading back.",
+        "entry": "src/bin.ts",
+        "entrySha256": "d49943a333916c313917b6f9a41d65f361ced314cc0aee9641fa60b6e4810796",
+        "lockSha256": {
+          "pnpm-lock.yaml": "e096c4d631579683065728527782af63d413831003cb6916d3cf5dbfd050b6c6"
+        }
       },
       {
         "name": "Reactive Resume",
@@ -382,8 +387,8 @@
         "license": "MIT",
         "stars": 1793,
         "split": "pilot",
-        "status": "source-reviewed",
-        "operation": "Check a seeded redirect and a missing code",
+        "status": "http",
+        "operation": "Time redirects for seeded keys. Verify query merging, HEAD, missing keys, raw text and method errors.",
         "entry": "index.js",
         "entrySha256": "af507540c2e16c9bf7fa0f3aeaf7b09b642f208fe8b0466497c6f755a0dde753",
         "lockSha256": {}

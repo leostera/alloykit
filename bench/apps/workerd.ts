@@ -25,10 +25,10 @@ const config :W.Config = (
 );`;
 }
 
-function launch(binary: string, dir: string, modules: readonly string[]) {
+function launch(binary: string, dir: string, source: string) {
   const file = `alloykit-${crypto.randomUUID()}.capnp`;
   const config = join(dir, file);
-  writeFileSync(config, configuration(modules), { flag: "wx" });
+  writeFileSync(config, source, { flag: "wx" });
   try {
     const startedAt = performance.now();
     const child = spawn(binary, ["serve", "--experimental", "--control-fd=1", file], {
@@ -44,7 +44,11 @@ function launch(binary: string, dir: string, modules: readonly string[]) {
 
 // Listening is a separate milestone. A health probe here would warm the first request.
 export async function startWorker(binary: string, dir: string, modules: readonly string[]) {
-  const { child, startedAt, config } = launch(binary, dir, modules);
+  return startConfiguredWorker(binary, dir, configuration(modules));
+}
+
+export async function startConfiguredWorker(binary: string, dir: string, source: string) {
+  const { child, startedAt, config } = launch(binary, dir, source);
   let diagnostic = "";
   child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
     diagnostic = (diagnostic + chunk).slice(-2048);
@@ -102,7 +106,7 @@ export async function startWorker(binary: string, dir: string, modules: readonly
   }
 }
 
-function processRssKiB(pid: number): number | null {
+export function processRssKiB(pid: number): number | null {
   const result = spawnSync("ps", ["-p", String(pid), "-o", "rss="], {
     encoding: "utf8",
     timeout: timeoutMs,
