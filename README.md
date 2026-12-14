@@ -99,7 +99,7 @@ bun run bench:matrix      # Regenerates bench/results/matrix.json
 | [`Hono JSX SSR Blog`](https://github.com/honojs/examples/tree/3b0b62875a/jsx-ssr) | **-39%** (14.1 → 8.6 KB) | 0.59× · **-18%** · **1.2×** | **1.1×** · **-34%** · **1.5×** | 0.81× · **-20%** · **1.8×** |
 | [`tRPC Cloudflare Worker`](https://github.com/trpc/trpc/tree/5f78df5dc8/examples/cloudflare-workers) | **-32%** (38.5 → 26.2 KB) | **6.2×** · **-21%** · 0.50× | **4.2×** · **-35%** · **1.2×** | **7.9×** · **-31%** · **1.4×** |
 
-*(Honest client-side SPA baselines in headless Chromium via `bun bench/frontend-browser.ts`: [`Excalidraw`](https://github.com/excalidraw/excalidraw) -2.2% gz / -1% JS heap / 0 errs; [`shadcn-admin`](https://github.com/satnaing/shadcn-admin) +0.5% gz / 0 errs.)*
+*(Client-side SPA baselines in headless Chromium via `bun bench/frontend-browser.ts` — 689 JS chunks, 0 errors across 5 SPAs: [`Mermaid Live`](https://github.com/mermaid-js/mermaid-live-editor) -23.2% gz / -2.0% script / -0.8% heap; [`IT-Tools`](https://github.com/CorentinTh/it-tools) -2.2% gz / -3.6% wire; [`Excalidraw`](https://github.com/excalidraw/excalidraw) -2.2% gz / -1% heap; [`drawDB`](https://github.com/drawdb-io/drawdb) -7.2% interactive script; [`shadcn-admin`](https://github.com/satnaing/shadcn-admin) +0.5% gz.)*
 
 ### Library & TypeScript suites (`workerd`, Node v26, Bun 1.4.5, Apple JSC)
 

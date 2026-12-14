@@ -69,6 +69,7 @@ export const WORKSPACE_CRATES = [
   "alloyc-opt",
   "alloyc-cli",
   "alloyc-napi",
+  "alloyc-wasm",
 ] as const;
 
 export const TARGETS = {

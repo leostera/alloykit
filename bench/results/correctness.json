@@ -1,9 +1,9 @@
 {
-  "generatedAt": "2026-12-14T06:53:31.092Z",
+  "generatedAt": "2026-12-14T07:12:54.719Z",
   "compiler": "alloyc 0.1.0",
   "totals": {
     "suites": 10,
-    "passingChecks": 25179,
+    "passingChecks": 25653,
     "regressions": 0
   },
   "categories": [
@@ -332,8 +332,8 @@
       "kind": "oracle",
       "icon": "typescript",
       "status": "pass",
-      "passed": 421,
-      "total": 421,
+      "passed": 426,
+      "total": 426,
       "unit": "tests",
       "scope": "24 workspace crates",
       "parity": "0 failures",
@@ -344,7 +344,7 @@
       "facts": [
         {
           "label": "Passing",
-          "value": "421 / 421"
+          "value": "426 / 426"
         },
         {
           "label": "Failures",
@@ -362,9 +362,9 @@
       "breakdown": [
         {
           "name": "alloyc-opt",
-          "target": "63 Rust files",
-          "passed": 136,
-          "total": 136
+          "target": "64 Rust files",
+          "passed": 140,
+          "total": 140
         },
         {
           "name": "alloyc-adapter-schema",
@@ -397,16 +397,16 @@
           "total": 17
         },
         {
-          "name": "alloyc-adapter-solid",
+          "name": "alloyc-adapter-react",
           "target": "5 Rust files",
           "passed": 17,
           "total": 17
         },
         {
-          "name": "alloyc-adapter-react",
+          "name": "alloyc-adapter-solid",
           "target": "5 Rust files",
-          "passed": 16,
-          "total": 16
+          "passed": 17,
+          "total": 17
         },
         {
           "name": "alloyc-adapter-vue",
@@ -496,10 +496,10 @@
       "kind": "app",
       "icon": "react",
       "status": "pass",
-      "passed": 220,
-      "total": 220,
+      "passed": 689,
+      "total": 689,
       "unit": "chunks",
-      "scope": "2 SPAs · Chromium",
+      "scope": "5 SPAs · Chromium",
       "parity": "0 console errs",
       "summary": "Compiles every production Vite chunk of large client-side SPAs and runs cold loads + multi-step interactive user flows in headless Chromium, asserting zero console errors, zero exceptions, and exact DOM parity.",
       "sourceLabel": "bench/frontend-browser.ts",
@@ -508,7 +508,7 @@
       "facts": [
         {
           "label": "JS chunks verified",
-          "value": "220 / 220"
+          "value": "689 / 689"
         },
         {
           "label": "Browser",
@@ -536,6 +536,27 @@
           "target": "excalidraw/excalidraw",
           "passed": 141,
           "total": 141,
+          "note": "0 console/page errors · 0 DOM nodes matched"
+        },
+        {
+          "name": "drawDB",
+          "target": "drawdb-io/drawdb",
+          "passed": 6,
+          "total": 6,
+          "note": "0 console/page errors · 0 DOM nodes matched"
+        },
+        {
+          "name": "IT-Tools",
+          "target": "CorentinTh/it-tools",
+          "passed": 234,
+          "total": 234,
+          "note": "0 console/page errors · 0 DOM nodes matched"
+        },
+        {
+          "name": "Mermaid Live",
+          "target": "mermaid-js/mermaid-live-editor",
+          "passed": 229,
+          "total": 229,
           "note": "0 console/page errors · 0 DOM nodes matched"
         }
       ]

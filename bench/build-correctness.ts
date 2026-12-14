@@ -159,6 +159,9 @@ function build(): CorrectnessMatrix {
   const BROWSER_REPOS: Record<string, { name: string; repo: string }> = {
     "shadcn-admin": { name: "shadcn-admin", repo: "satnaing/shadcn-admin" },
     excalidraw: { name: "Excalidraw", repo: "excalidraw/excalidraw" },
+    drawdb: { name: "drawDB", repo: "drawdb-io/drawdb" },
+    "it-tools": { name: "IT-Tools", repo: "CorentinTh/it-tools" },
+    "mermaid-live-editor": { name: "Mermaid Live", repo: "mermaid-js/mermaid-live-editor" },
   };
 
   const browserBreakdown: CorrectnessBreakdownRow[] = Object.entries(frontendBrowser.apps).map(

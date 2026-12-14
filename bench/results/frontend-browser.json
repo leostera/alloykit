@@ -1,6 +1,6 @@
 {
-  "timestamp": "2026-12-14T06:27:56.632Z",
-  "gitSha": "686d9eb",
+  "timestamp": "2026-12-14T07:10:31.013Z",
+  "gitSha": "15d0bd0",
   "alloycVersion": "alloyc 0.1.0",
   "target": "google-chromium-v8",
   "runs": 7,
@@ -462,6 +462,720 @@
               "max": 11.08
             },
             "stepsCompleted": 20,
+            "consoleErrors": 0,
+            "pageExceptions": 0
+          }
+        }
+      }
+    },
+    "drawdb": {
+      "viteBuildMs": 0,
+      "bundle": {
+        "baseline": {
+          "jsFiles": 6,
+          "rawBytes": 23994684,
+          "gzipBytes": 4734797,
+          "brotliBytes": 3563085
+        },
+        "alloyc": {
+          "jsFiles": 6,
+          "rawBytes": 24038268,
+          "gzipBytes": 4750843,
+          "brotliBytes": 3576910
+        }
+      },
+      "alloyc": {
+        "compileMs": 9952.28,
+        "chunksCompiled": 6,
+        "adapterSites": 995,
+        "constFoldSites": 2883,
+        "deletedLibraryStatements": 0,
+        "erasedPackages": [],
+        "warningCount": 950,
+        "sampleWarnings": [
+          "assets/index-C3EM8e6K.js: [schema.quickjs.skipped_unevaluable] Skipped QuickJS fallback for 0 external-import and 8 oversized schema root(s)",
+          "assets/index-C3EM8e6K.js: [react.vnode.mutated] JSX element assigned to mutated/inspected binding is not hoisted",
+          "assets/index-C3EM8e6K.js: [react.vnode.mutated] JSX element assigned to mutated/inspected binding is not hoisted",
+          "assets/index-C3EM8e6K.js: [react.vnode.mutated] JSX element assigned to mutated/inspected binding is not hoisted",
+          "assets/index-C3EM8e6K.js: [react.vnode.mutated] JSX element assigned to mutated/inspected binding is not hoisted",
+          "assets/index-C3EM8e6K.js: [react.vnode.mutated] JSX element assigned to mutated/inspected binding is not hoisted",
+          "assets/index-C3EM8e6K.js: [react.jsx_fastpath.dynamic_tag] non-intrinsic component/dynamic tag falls back to jsx runtime",
+          "assets/index-C3EM8e6K.js: [react.jsx_fastpath.dynamic_tag] non-intrinsic component/dynamic tag falls back to jsx runtime"
+        ]
+      },
+      "browser": {
+        "coldLoad": {
+          "baseline": {
+            "runs": 7,
+            "fcpMs": {
+              "median": 0,
+              "mean": 0,
+              "p95": 0,
+              "min": 0,
+              "max": 0
+            },
+            "domInteractiveMs": {
+              "median": 207.5,
+              "mean": 233.86,
+              "p95": 385.2,
+              "min": 176.1,
+              "max": 385.2
+            },
+            "domContentLoadedMs": {
+              "median": 709.7,
+              "mean": 721.7,
+              "p95": 792.7,
+              "min": 698.8,
+              "max": 792.7
+            },
+            "loadMs": {
+              "median": 709.9,
+              "mean": 721.79,
+              "p95": 792.8,
+              "min": 698.9,
+              "max": 792.8
+            },
+            "readyMs": {
+              "median": 764,
+              "mean": 778.98,
+              "p95": 851.25,
+              "min": 752.82,
+              "max": 851.25
+            },
+            "scriptDurationMs": {
+              "median": 420.38,
+              "mean": 422.46,
+              "p95": 436.51,
+              "min": 412.12,
+              "max": 436.51
+            },
+            "taskDurationMs": {
+              "median": 469.07,
+              "mean": 471.91,
+              "p95": 485.16,
+              "min": 461.67,
+              "max": 485.16
+            },
+            "jsHeapUsedMb": {
+              "median": 95.4,
+              "mean": 95.4,
+              "p95": 95.41,
+              "min": 95.37,
+              "max": 95.41
+            },
+            "nodes": 482,
+            "initialJsRequests": 3,
+            "initialJsBytes": 22150865,
+            "consoleErrors": 0,
+            "pageExceptions": 0
+          },
+          "alloyc": {
+            "runs": 7,
+            "fcpMs": {
+              "median": 0,
+              "mean": 0,
+              "p95": 0,
+              "min": 0,
+              "max": 0
+            },
+            "domInteractiveMs": {
+              "median": 202.6,
+              "mean": 227.07,
+              "p95": 296.3,
+              "min": 186.6,
+              "max": 296.3
+            },
+            "domContentLoadedMs": {
+              "median": 713.5,
+              "mean": 714.14,
+              "p95": 724.8,
+              "min": 708.3,
+              "max": 724.8
+            },
+            "loadMs": {
+              "median": 713.6,
+              "mean": 714.23,
+              "p95": 724.9,
+              "min": 708.4,
+              "max": 724.9
+            },
+            "readyMs": {
+              "median": 770.07,
+              "mean": 771.82,
+              "p95": 781.26,
+              "min": 766.1,
+              "max": 781.26
+            },
+            "scriptDurationMs": {
+              "median": 421.68,
+              "mean": 421.77,
+              "p95": 428.27,
+              "min": 417.77,
+              "max": 428.27
+            },
+            "taskDurationMs": {
+              "median": 471.01,
+              "mean": 472.04,
+              "p95": 479.23,
+              "min": 468.08,
+              "max": 479.23
+            },
+            "jsHeapUsedMb": {
+              "median": 95.88,
+              "mean": 95.91,
+              "p95": 96.12,
+              "min": 95.86,
+              "max": 96.12
+            },
+            "nodes": 482,
+            "initialJsRequests": 3,
+            "initialJsBytes": 22192384,
+            "consoleErrors": 0,
+            "pageExceptions": 0
+          }
+        },
+        "interactive": {
+          "baseline": {
+            "runs": 5,
+            "wallMs": {
+              "median": 585.34,
+              "mean": 584.44,
+              "p95": 586.12,
+              "min": 582.05,
+              "max": 586.12
+            },
+            "scriptDurationMs": {
+              "median": 81.09,
+              "mean": 82.8,
+              "p95": 95.77,
+              "min": 76.43,
+              "max": 95.77
+            },
+            "taskDurationMs": {
+              "median": 112.41,
+              "mean": 115.69,
+              "p95": 134.58,
+              "min": 107.4,
+              "max": 134.58
+            },
+            "jsHeapUsedMb": {
+              "median": 110.74,
+              "mean": 110.74,
+              "p95": 110.79,
+              "min": 110.7,
+              "max": 110.79
+            },
+            "stepsCompleted": 7,
+            "consoleErrors": 0,
+            "pageExceptions": 0
+          },
+          "alloyc": {
+            "runs": 5,
+            "wallMs": {
+              "median": 583.59,
+              "mean": 586.14,
+              "p95": 598.37,
+              "min": 579.23,
+              "max": 598.37
+            },
+            "scriptDurationMs": {
+              "median": 75.27,
+              "mean": 76.07,
+              "p95": 79.58,
+              "min": 74.63,
+              "max": 79.58
+            },
+            "taskDurationMs": {
+              "median": 105.81,
+              "mean": 106.94,
+              "p95": 112,
+              "min": 104.6,
+              "max": 112
+            },
+            "jsHeapUsedMb": {
+              "median": 110.77,
+              "mean": 110.84,
+              "p95": 110.97,
+              "min": 110.74,
+              "max": 110.97
+            },
+            "stepsCompleted": 7,
+            "consoleErrors": 0,
+            "pageExceptions": 0
+          }
+        }
+      }
+    },
+    "it-tools": {
+      "viteBuildMs": 0,
+      "bundle": {
+        "baseline": {
+          "jsFiles": 234,
+          "rawBytes": 12601208,
+          "gzipBytes": 3743514,
+          "brotliBytes": 3200768
+        },
+        "alloyc": {
+          "jsFiles": 234,
+          "rawBytes": 12289348,
+          "gzipBytes": 3660954,
+          "brotliBytes": 3123184
+        }
+      },
+      "alloyc": {
+        "compileMs": 1732.23,
+        "chunksCompiled": 234,
+        "adapterSites": 9,
+        "constFoldSites": 4640,
+        "deletedLibraryStatements": 0,
+        "erasedPackages": [],
+        "warningCount": 41,
+        "sampleWarnings": [
+          "assets/index-f54861de.js: [vue.normalize_class.fallback] dynamic argument to `normalizeClass` cannot be statically evaluated",
+          "assets/index-f54861de.js: [vue.normalize_class.fallback] dynamic argument to `normalizeClass` cannot be statically evaluated",
+          "assets/index-f54861de.js: [vue.dynamic_props.fallback] dynamic props spread or computed key prevents static compilation",
+          "assets/index-f54861de.js: [vue.dynamic_props.fallback] dynamic props spread or computed key prevents static compilation",
+          "assets/index-f54861de.js: [vue.dynamic_props.fallback] dynamic props spread or computed key prevents static compilation",
+          "assets/index-f54861de.js: [vue.dynamic_props.fallback] dynamic props spread or computed key prevents static compilation",
+          "assets/index-f54861de.js: [vue.dynamic_props.fallback] dynamic props spread or computed key prevents static compilation",
+          "assets/index-f54861de.js: [vue.dynamic_props.fallback] dynamic props spread or computed key prevents static compilation"
+        ]
+      },
+      "browser": {
+        "coldLoad": {
+          "baseline": {
+            "runs": 7,
+            "fcpMs": {
+              "median": 212,
+              "mean": 213.14,
+              "p95": 224,
+              "min": 208,
+              "max": 224
+            },
+            "domInteractiveMs": {
+              "median": 5.7,
+              "mean": 5.69,
+              "p95": 6.5,
+              "min": 5.2,
+              "max": 6.5
+            },
+            "domContentLoadedMs": {
+              "median": 177.9,
+              "mean": 180.24,
+              "p95": 190.7,
+              "min": 174.8,
+              "max": 190.7
+            },
+            "loadMs": {
+              "median": 197.5,
+              "mean": 200.04,
+              "p95": 211.1,
+              "min": 194.3,
+              "max": 211.1
+            },
+            "readyMs": {
+              "median": 224.16,
+              "mean": 223.91,
+              "p95": 235.24,
+              "min": 216.4,
+              "max": 235.24
+            },
+            "scriptDurationMs": {
+              "median": 112.98,
+              "mean": 114.47,
+              "p95": 120.76,
+              "min": 110.13,
+              "max": 120.76
+            },
+            "taskDurationMs": {
+              "median": 179.39,
+              "mean": 181.65,
+              "p95": 192.35,
+              "min": 176.05,
+              "max": 192.35
+            },
+            "jsHeapUsedMb": {
+              "median": 18.9,
+              "mean": 18.9,
+              "p95": 18.94,
+              "min": 18.87,
+              "max": 18.94
+            },
+            "nodes": 4986,
+            "initialJsRequests": 2,
+            "initialJsBytes": 1062305,
+            "consoleErrors": 0,
+            "pageExceptions": 0
+          },
+          "alloyc": {
+            "runs": 7,
+            "fcpMs": {
+              "median": 216,
+              "mean": 217.71,
+              "p95": 224,
+              "min": 212,
+              "max": 224
+            },
+            "domInteractiveMs": {
+              "median": 5.3,
+              "mean": 5.49,
+              "p95": 6.1,
+              "min": 5.1,
+              "max": 6.1
+            },
+            "domContentLoadedMs": {
+              "median": 185.8,
+              "mean": 186.1,
+              "p95": 192.6,
+              "min": 182,
+              "max": 192.6
+            },
+            "loadMs": {
+              "median": 205.8,
+              "mean": 205.94,
+              "p95": 213.1,
+              "min": 201.4,
+              "max": 213.1
+            },
+            "readyMs": {
+              "median": 236.79,
+              "mean": 235.41,
+              "p95": 242.88,
+              "min": 221.49,
+              "max": 242.88
+            },
+            "scriptDurationMs": {
+              "median": 117.81,
+              "mean": 118.09,
+              "p95": 122.76,
+              "min": 113.97,
+              "max": 122.76
+            },
+            "taskDurationMs": {
+              "median": 186.16,
+              "mean": 186.03,
+              "p95": 192.78,
+              "min": 182.31,
+              "max": 192.78
+            },
+            "jsHeapUsedMb": {
+              "median": 21.47,
+              "mean": 21.47,
+              "p95": 21.52,
+              "min": 21.43,
+              "max": 21.52
+            },
+            "nodes": 4986,
+            "initialJsRequests": 2,
+            "initialJsBytes": 1024561,
+            "consoleErrors": 0,
+            "pageExceptions": 0
+          }
+        },
+        "interactive": {
+          "baseline": {
+            "runs": 5,
+            "wallMs": {
+              "median": 1030.63,
+              "mean": 1035.87,
+              "p95": 1066.17,
+              "min": 1016.91,
+              "max": 1066.17
+            },
+            "scriptDurationMs": {
+              "median": 8.25,
+              "mean": 8.32,
+              "p95": 8.62,
+              "min": 8.15,
+              "max": 8.62
+            },
+            "taskDurationMs": {
+              "median": 467.69,
+              "mean": 469.34,
+              "p95": 477.15,
+              "min": 465.04,
+              "max": 477.15
+            },
+            "jsHeapUsedMb": {
+              "median": 50.14,
+              "mean": 50.16,
+              "p95": 50.26,
+              "min": 50.13,
+              "max": 50.26
+            },
+            "stepsCompleted": 14,
+            "consoleErrors": 0,
+            "pageExceptions": 0
+          },
+          "alloyc": {
+            "runs": 5,
+            "wallMs": {
+              "median": 1060.84,
+              "mean": 1055.31,
+              "p95": 1066.74,
+              "min": 1033.43,
+              "max": 1066.74
+            },
+            "scriptDurationMs": {
+              "median": 8.33,
+              "mean": 8.37,
+              "p95": 8.49,
+              "min": 8.26,
+              "max": 8.49
+            },
+            "taskDurationMs": {
+              "median": 461.59,
+              "mean": 471.06,
+              "p95": 491.57,
+              "min": 460.28,
+              "max": 491.57
+            },
+            "jsHeapUsedMb": {
+              "median": 49.71,
+              "mean": 49.7,
+              "p95": 49.87,
+              "min": 49.46,
+              "max": 49.87
+            },
+            "stepsCompleted": 14,
+            "consoleErrors": 0,
+            "pageExceptions": 0
+          }
+        }
+      }
+    },
+    "mermaid-live-editor": {
+      "viteBuildMs": 0,
+      "bundle": {
+        "baseline": {
+          "jsFiles": 229,
+          "rawBytes": 24391688,
+          "gzipBytes": 6232937,
+          "brotliBytes": 5486661
+        },
+        "alloyc": {
+          "jsFiles": 229,
+          "rawBytes": 17516299,
+          "gzipBytes": 4785782,
+          "brotliBytes": 4335347
+        }
+      },
+      "alloyc": {
+        "compileMs": 1692.7,
+        "chunksCompiled": 229,
+        "adapterSites": 18,
+        "constFoldSites": 6479,
+        "deletedLibraryStatements": 0,
+        "erasedPackages": [],
+        "warningCount": 58,
+        "sampleWarnings": [
+          "_app/immutable/chunks/0ogMXexr.js: [schema.quickjs.skipped_unevaluable] Skipped QuickJS fallback for 1 external-import and 0 oversized schema root(s)",
+          "_app/immutable/chunks/B4rDjx9S.js: [schema.quickjs.skipped_unevaluable] Skipped QuickJS fallback for 1 external-import and 0 oversized schema root(s)",
+          "_app/immutable/chunks/BD_gpoJG.js: [schema.quickjs.skipped_unevaluable] Skipped QuickJS fallback for 1 external-import and 0 oversized schema root(s)",
+          "_app/immutable/chunks/CUiK2ONv.js: [schema.quickjs.skipped_unevaluable] Skipped QuickJS fallback for 1 external-import and 0 oversized schema root(s)",
+          "_app/immutable/chunks/CiANmNcY.js: [schema.quickjs.skipped_unevaluable] Skipped QuickJS fallback for 1 external-import and 0 oversized schema root(s)",
+          "_app/immutable/chunks/DATSQaG1.js: [schema.quickjs.eval_error] quickjs eval failed: Exception generated by QuickJS",
+          "_app/immutable/chunks/DATSQaG1.js: [solid.escape.fallback] Cannot statically fold `escape(...)` with dynamic argument",
+          "_app/immutable/chunks/DATSQaG1.js: [solid.escape.fallback] Cannot statically fold `escape(...)` with dynamic argument"
+        ]
+      },
+      "browser": {
+        "coldLoad": {
+          "baseline": {
+            "runs": 7,
+            "fcpMs": {
+              "median": 344,
+              "mean": 221.14,
+              "p95": 428,
+              "min": 0,
+              "max": 428
+            },
+            "domInteractiveMs": {
+              "median": 14.6,
+              "mean": 15.86,
+              "p95": 21.9,
+              "min": 12.9,
+              "max": 21.9
+            },
+            "domContentLoadedMs": {
+              "median": 14.6,
+              "mean": 15.9,
+              "p95": 22.1,
+              "min": 12.9,
+              "max": 22.1
+            },
+            "loadMs": {
+              "median": 14.7,
+              "mean": 16.26,
+              "p95": 22.1,
+              "min": 13,
+              "max": 22.1
+            },
+            "readyMs": {
+              "median": 401.97,
+              "mean": 425.85,
+              "p95": 478.14,
+              "min": 384.26,
+              "max": 478.14
+            },
+            "scriptDurationMs": {
+              "median": 238.01,
+              "mean": 252.86,
+              "p95": 282.34,
+              "min": 229,
+              "max": 282.34
+            },
+            "taskDurationMs": {
+              "median": 379.47,
+              "mean": 391.65,
+              "p95": 435.32,
+              "min": 358.82,
+              "max": 435.32
+            },
+            "jsHeapUsedMb": {
+              "median": 27.44,
+              "mean": 27.69,
+              "p95": 28.56,
+              "min": 26.73,
+              "max": 28.56
+            },
+            "nodes": 4215,
+            "initialJsRequests": 58,
+            "initialJsBytes": 6482073,
+            "consoleErrors": 0,
+            "pageExceptions": 0
+          },
+          "alloyc": {
+            "runs": 7,
+            "fcpMs": {
+              "median": 348,
+              "mean": 260.57,
+              "p95": 400,
+              "min": 0,
+              "max": 400
+            },
+            "domInteractiveMs": {
+              "median": 15.6,
+              "mean": 16.36,
+              "p95": 21.6,
+              "min": 12.4,
+              "max": 21.6
+            },
+            "domContentLoadedMs": {
+              "median": 15.7,
+              "mean": 16.39,
+              "p95": 21.6,
+              "min": 12.4,
+              "max": 21.6
+            },
+            "loadMs": {
+              "median": 15.8,
+              "mean": 16.46,
+              "p95": 21.7,
+              "min": 12.5,
+              "max": 21.7
+            },
+            "readyMs": {
+              "median": 397.95,
+              "mean": 401.33,
+              "p95": 442,
+              "min": 377.46,
+              "max": 442
+            },
+            "scriptDurationMs": {
+              "median": 233.25,
+              "mean": 235.5,
+              "p95": 251.96,
+              "min": 223.91,
+              "max": 251.96
+            },
+            "taskDurationMs": {
+              "median": 365.62,
+              "mean": 374.02,
+              "p95": 409.68,
+              "min": 353.05,
+              "max": 409.68
+            },
+            "jsHeapUsedMb": {
+              "median": 27.23,
+              "mean": 27.77,
+              "p95": 28.98,
+              "min": 26.87,
+              "max": 28.98
+            },
+            "nodes": 4199,
+            "initialJsRequests": 58,
+            "initialJsBytes": 6520299,
+            "consoleErrors": 0,
+            "pageExceptions": 0
+          }
+        },
+        "interactive": {
+          "baseline": {
+            "runs": 5,
+            "wallMs": {
+              "median": 267.8,
+              "mean": 294.76,
+              "p95": 356.35,
+              "min": 262.69,
+              "max": 356.35
+            },
+            "scriptDurationMs": {
+              "median": 90.23,
+              "mean": 102.85,
+              "p95": 130.87,
+              "min": 88.35,
+              "max": 130.87
+            },
+            "taskDurationMs": {
+              "median": 209.99,
+              "mean": 253.08,
+              "p95": 336.27,
+              "min": 207.13,
+              "max": 336.27
+            },
+            "jsHeapUsedMb": {
+              "median": 34.19,
+              "mean": 35.76,
+              "p95": 41.57,
+              "min": 33.85,
+              "max": 41.57
+            },
+            "stepsCompleted": 6,
+            "consoleErrors": 0,
+            "pageExceptions": 0
+          },
+          "alloyc": {
+            "runs": 5,
+            "wallMs": {
+              "median": 294.69,
+              "mean": 299.55,
+              "p95": 340.39,
+              "min": 252.78,
+              "max": 340.39
+            },
+            "scriptDurationMs": {
+              "median": 105.62,
+              "mean": 104.99,
+              "p95": 124.93,
+              "min": 86.83,
+              "max": 124.93
+            },
+            "taskDurationMs": {
+              "median": 240.15,
+              "mean": 250.26,
+              "p95": 303.4,
+              "min": 202.03,
+              "max": 303.4
+            },
+            "jsHeapUsedMb": {
+              "median": 34.06,
+              "mean": 34.23,
+              "p95": 34.91,
+              "min": 33.91,
+              "max": 34.91
+            },
+            "stepsCompleted": 6,
             "consoleErrors": 0,
             "pageExceptions": 0
           }

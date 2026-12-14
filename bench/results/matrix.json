@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-14T06:37:00.711Z",
+  "generatedAt": "2026-12-14T07:12:54.657Z",
   "machine": {
     "cpu": "Apple M4 Pro",
     "platform": "darwin",
@@ -2097,6 +2097,579 @@
                     "after": "11.1 MB",
                     "ratio": "0.83×",
                     "tone": "neutral"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "slug": "drawdb",
+      "name": "drawDB",
+      "summary": "Large client-side React + Semi UI + Monaco + Lexical database diagram editor — honest CSR baseline.",
+      "kind": "app",
+      "icon": "react",
+      "correctness": "0 errs",
+      "reproduceCmd": "bun bench/frontend-browser.ts",
+      "reproduceNotes": "Builds drawDB with Vite, compiles all 6 chunks with @alloykit/alloyc, and benchmarks cold load + interactive UI runs in headless Chromium.",
+      "sourceLabel": "drawdb-io/drawdb",
+      "href": "https://github.com/drawdb-io/drawdb",
+      "runtimes": {
+        "browser": {
+          "bundle": {
+            "headline": "+0.3%",
+            "before": "4.5",
+            "after": "4.5",
+            "unit": "MB",
+            "tone": "neutral"
+          },
+          "speed": {
+            "headline": "1.00×",
+            "before": "420",
+            "after": "422",
+            "unit": "ms",
+            "tone": "neutral"
+          },
+          "memory": {
+            "headline": "+0.5%",
+            "before": "95.4",
+            "after": "95.88",
+            "unit": "MB",
+            "tone": "neutral"
+          },
+          "boot": {
+            "headline": "0.99×",
+            "before": "764",
+            "after": "770",
+            "unit": "ms",
+            "tone": "neutral"
+          },
+          "telemetry": {
+            "volume": "7 cold + 5 interactive runs",
+            "errorRate": "0.00% (0 console · 0 page errs)",
+            "minifiedBundle": "3.4 → 3.4 MB br · 22.9 → 22.9 MB raw",
+            "extraLabel": "Compile",
+            "extraValue": "6 chunks · 2,883 const folds (10.0s)",
+            "barPanels": [
+              {
+                "title": "Cold load timeline (median)",
+                "caption": "Chromium cold load · 3 initial JS requests (21632 → 21672 KB transferred)",
+                "rows": [
+                  {
+                    "label": "DOM Interactive",
+                    "nativeVal": 207.5,
+                    "compiledVal": 202.6,
+                    "before": "208 ms",
+                    "after": "203 ms",
+                    "ratio": "1.02×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "DOMContentLoaded",
+                    "nativeVal": 709.7,
+                    "compiledVal": 713.5,
+                    "before": "710 ms",
+                    "after": "714 ms",
+                    "ratio": "0.99×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Window Load",
+                    "nativeVal": 709.9,
+                    "compiledVal": 713.6,
+                    "before": "710 ms",
+                    "after": "714 ms",
+                    "ratio": "0.99×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "First Contentful Paint",
+                    "nativeVal": 0,
+                    "compiledVal": 0,
+                    "before": "0.0 ms",
+                    "after": "0.0 ms",
+                    "ratio": "0.00×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "App Ready",
+                    "nativeVal": 764,
+                    "compiledVal": 770.07,
+                    "before": "764 ms",
+                    "after": "770 ms",
+                    "ratio": "0.99×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Main-thread Script",
+                    "nativeVal": 420.38,
+                    "compiledVal": 421.68,
+                    "before": "420 ms",
+                    "after": "422 ms",
+                    "ratio": "1.00×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Main-thread Task",
+                    "nativeVal": 469.07,
+                    "compiledVal": 471.01,
+                    "before": "469 ms",
+                    "after": "471 ms",
+                    "ratio": "1.00×",
+                    "tone": "neutral"
+                  }
+                ]
+              },
+              {
+                "title": "Interactive session & memory",
+                "caption": "Automated UI interaction (7 steps) · 482 DOM nodes",
+                "rows": [
+                  {
+                    "label": "Interactive Wall",
+                    "nativeVal": 585.34,
+                    "compiledVal": 583.59,
+                    "before": "585 ms",
+                    "after": "584 ms",
+                    "ratio": "1.00×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Script",
+                    "nativeVal": 81.09,
+                    "compiledVal": 75.27,
+                    "before": "81.1 ms",
+                    "after": "75.3 ms",
+                    "ratio": "1.1×",
+                    "tone": "good"
+                  },
+                  {
+                    "label": "Interactive Task",
+                    "nativeVal": 112.41,
+                    "compiledVal": 105.81,
+                    "before": "112 ms",
+                    "after": "106 ms",
+                    "ratio": "1.1×",
+                    "tone": "good"
+                  },
+                  {
+                    "label": "Cold JS Heap (med)",
+                    "nativeVal": 95.4,
+                    "compiledVal": 95.88,
+                    "before": "95.4 MB",
+                    "after": "95.9 MB",
+                    "ratio": "0.99×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Cold JS Heap (p95)",
+                    "nativeVal": 95.41,
+                    "compiledVal": 96.12,
+                    "before": "95.4 MB",
+                    "after": "96.1 MB",
+                    "ratio": "0.99×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Heap (med)",
+                    "nativeVal": 110.74,
+                    "compiledVal": 110.77,
+                    "before": "111 MB",
+                    "after": "111 MB",
+                    "ratio": "1.00×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Heap (p95)",
+                    "nativeVal": 110.79,
+                    "compiledVal": 110.97,
+                    "before": "111 MB",
+                    "after": "111 MB",
+                    "ratio": "1.00×",
+                    "tone": "neutral"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "slug": "it-tools",
+      "name": "IT-Tools",
+      "summary": "Large client-side Vue 3 + Naive UI + TipTap developer utility suite (80+ tools) — honest Vue SPA baseline.",
+      "kind": "app",
+      "icon": "vue",
+      "correctness": "0 errs",
+      "reproduceCmd": "bun bench/frontend-browser.ts",
+      "reproduceNotes": "Builds IT-Tools with Vite, compiles all 234 chunks with @alloykit/alloyc, and benchmarks cold load + interactive UI runs in headless Chromium.",
+      "sourceLabel": "CorentinTh/it-tools",
+      "href": "https://github.com/CorentinTh/it-tools",
+      "runtimes": {
+        "browser": {
+          "bundle": {
+            "headline": "-2.2%",
+            "before": "3.6",
+            "after": "3.5",
+            "unit": "MB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "0.96×",
+            "before": "113",
+            "after": "118",
+            "unit": "ms",
+            "tone": "neutral"
+          },
+          "memory": {
+            "headline": "+13.6%",
+            "before": "18.9",
+            "after": "21.47",
+            "unit": "MB",
+            "tone": "neutral"
+          },
+          "boot": {
+            "headline": "0.95×",
+            "before": "224",
+            "after": "237",
+            "unit": "ms",
+            "tone": "neutral"
+          },
+          "telemetry": {
+            "volume": "7 cold + 5 interactive runs",
+            "errorRate": "0.00% (0 console · 0 page errs)",
+            "minifiedBundle": "3.1 → 3 MB br · 12 → 11.7 MB raw",
+            "extraLabel": "Compile",
+            "extraValue": "234 chunks · 4,640 const folds (1.7s)",
+            "barPanels": [
+              {
+                "title": "Cold load timeline (median)",
+                "caption": "Chromium cold load · 2 initial JS requests (1037 → 1001 KB transferred)",
+                "rows": [
+                  {
+                    "label": "DOM Interactive",
+                    "nativeVal": 5.7,
+                    "compiledVal": 5.3,
+                    "before": "5.7 ms",
+                    "after": "5.3 ms",
+                    "ratio": "1.1×",
+                    "tone": "good"
+                  },
+                  {
+                    "label": "DOMContentLoaded",
+                    "nativeVal": 177.9,
+                    "compiledVal": 185.8,
+                    "before": "178 ms",
+                    "after": "186 ms",
+                    "ratio": "0.96×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Window Load",
+                    "nativeVal": 197.5,
+                    "compiledVal": 205.8,
+                    "before": "198 ms",
+                    "after": "206 ms",
+                    "ratio": "0.96×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "First Contentful Paint",
+                    "nativeVal": 212,
+                    "compiledVal": 216,
+                    "before": "212 ms",
+                    "after": "216 ms",
+                    "ratio": "0.98×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "App Ready",
+                    "nativeVal": 224.16,
+                    "compiledVal": 236.79,
+                    "before": "224 ms",
+                    "after": "237 ms",
+                    "ratio": "0.95×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Main-thread Script",
+                    "nativeVal": 112.98,
+                    "compiledVal": 117.81,
+                    "before": "113 ms",
+                    "after": "118 ms",
+                    "ratio": "0.96×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Main-thread Task",
+                    "nativeVal": 179.39,
+                    "compiledVal": 186.16,
+                    "before": "179 ms",
+                    "after": "186 ms",
+                    "ratio": "0.96×",
+                    "tone": "neutral"
+                  }
+                ]
+              },
+              {
+                "title": "Interactive session & memory",
+                "caption": "Automated UI interaction (14 steps) · 4,986 DOM nodes",
+                "rows": [
+                  {
+                    "label": "Interactive Wall",
+                    "nativeVal": 1030.63,
+                    "compiledVal": 1060.84,
+                    "before": "1031 ms",
+                    "after": "1061 ms",
+                    "ratio": "0.97×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Script",
+                    "nativeVal": 8.25,
+                    "compiledVal": 8.33,
+                    "before": "8.3 ms",
+                    "after": "8.3 ms",
+                    "ratio": "0.99×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Task",
+                    "nativeVal": 467.69,
+                    "compiledVal": 461.59,
+                    "before": "468 ms",
+                    "after": "462 ms",
+                    "ratio": "1.01×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Cold JS Heap (med)",
+                    "nativeVal": 18.9,
+                    "compiledVal": 21.47,
+                    "before": "18.9 MB",
+                    "after": "21.5 MB",
+                    "ratio": "0.88×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Cold JS Heap (p95)",
+                    "nativeVal": 18.94,
+                    "compiledVal": 21.52,
+                    "before": "18.9 MB",
+                    "after": "21.5 MB",
+                    "ratio": "0.88×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Heap (med)",
+                    "nativeVal": 50.14,
+                    "compiledVal": 49.71,
+                    "before": "50.1 MB",
+                    "after": "49.7 MB",
+                    "ratio": "1.01×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Heap (p95)",
+                    "nativeVal": 50.26,
+                    "compiledVal": 49.87,
+                    "before": "50.3 MB",
+                    "after": "49.9 MB",
+                    "ratio": "1.01×",
+                    "tone": "neutral"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "slug": "mermaid-live-editor",
+      "name": "Mermaid Live",
+      "summary": "Large client-side Svelte + SvelteKit + Monaco + Mermaid diagram editor — honest Svelte SPA baseline.",
+      "kind": "app",
+      "icon": "svelte",
+      "correctness": "0 errs",
+      "reproduceCmd": "bun bench/frontend-browser.ts",
+      "reproduceNotes": "Builds Mermaid Live with Vite, compiles all 229 chunks with @alloykit/alloyc, and benchmarks cold load + interactive UI runs in headless Chromium.",
+      "sourceLabel": "mermaid-js/mermaid-live-editor",
+      "href": "https://github.com/mermaid-js/mermaid-live-editor",
+      "runtimes": {
+        "browser": {
+          "bundle": {
+            "headline": "-23%",
+            "before": "5.9",
+            "after": "4.6",
+            "unit": "MB",
+            "tone": "good"
+          },
+          "speed": {
+            "headline": "1.02×",
+            "before": "238",
+            "after": "233",
+            "unit": "ms",
+            "tone": "neutral"
+          },
+          "memory": {
+            "headline": "0.8%",
+            "before": "27.44",
+            "after": "27.23",
+            "unit": "MB",
+            "tone": "neutral"
+          },
+          "boot": {
+            "headline": "1.01×",
+            "before": "402",
+            "after": "398",
+            "unit": "ms",
+            "tone": "neutral"
+          },
+          "telemetry": {
+            "volume": "7 cold + 5 interactive runs",
+            "errorRate": "0.00% (0 console · 0 page errs)",
+            "minifiedBundle": "5.2 → 4.1 MB br · 23.3 → 16.7 MB raw",
+            "extraLabel": "Compile",
+            "extraValue": "229 chunks · 6,479 const folds (1.7s)",
+            "barPanels": [
+              {
+                "title": "Cold load timeline (median)",
+                "caption": "Chromium cold load · 58 initial JS requests (6330 → 6367 KB transferred)",
+                "rows": [
+                  {
+                    "label": "DOM Interactive",
+                    "nativeVal": 14.6,
+                    "compiledVal": 15.6,
+                    "before": "14.6 ms",
+                    "after": "15.6 ms",
+                    "ratio": "0.94×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "DOMContentLoaded",
+                    "nativeVal": 14.6,
+                    "compiledVal": 15.7,
+                    "before": "14.6 ms",
+                    "after": "15.7 ms",
+                    "ratio": "0.93×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Window Load",
+                    "nativeVal": 14.7,
+                    "compiledVal": 15.8,
+                    "before": "14.7 ms",
+                    "after": "15.8 ms",
+                    "ratio": "0.93×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "First Contentful Paint",
+                    "nativeVal": 344,
+                    "compiledVal": 348,
+                    "before": "344 ms",
+                    "after": "348 ms",
+                    "ratio": "0.99×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "App Ready",
+                    "nativeVal": 401.97,
+                    "compiledVal": 397.95,
+                    "before": "402 ms",
+                    "after": "398 ms",
+                    "ratio": "1.01×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Main-thread Script",
+                    "nativeVal": 238.01,
+                    "compiledVal": 233.25,
+                    "before": "238 ms",
+                    "after": "233 ms",
+                    "ratio": "1.02×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Main-thread Task",
+                    "nativeVal": 379.47,
+                    "compiledVal": 365.62,
+                    "before": "379 ms",
+                    "after": "366 ms",
+                    "ratio": "1.04×",
+                    "tone": "neutral"
+                  }
+                ]
+              },
+              {
+                "title": "Interactive session & memory",
+                "caption": "Automated UI interaction (6 steps) · 4,215 DOM nodes",
+                "rows": [
+                  {
+                    "label": "Interactive Wall",
+                    "nativeVal": 267.8,
+                    "compiledVal": 294.69,
+                    "before": "268 ms",
+                    "after": "295 ms",
+                    "ratio": "0.91×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Script",
+                    "nativeVal": 90.23,
+                    "compiledVal": 105.62,
+                    "before": "90.2 ms",
+                    "after": "106 ms",
+                    "ratio": "0.85×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Task",
+                    "nativeVal": 209.99,
+                    "compiledVal": 240.15,
+                    "before": "210 ms",
+                    "after": "240 ms",
+                    "ratio": "0.87×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Cold JS Heap (med)",
+                    "nativeVal": 27.44,
+                    "compiledVal": 27.23,
+                    "before": "27.4 MB",
+                    "after": "27.2 MB",
+                    "ratio": "1.01×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Cold JS Heap (p95)",
+                    "nativeVal": 28.56,
+                    "compiledVal": 28.98,
+                    "before": "28.6 MB",
+                    "after": "29 MB",
+                    "ratio": "0.99×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Heap (med)",
+                    "nativeVal": 34.19,
+                    "compiledVal": 34.06,
+                    "before": "34.2 MB",
+                    "after": "34.1 MB",
+                    "ratio": "1.00×",
+                    "tone": "neutral"
+                  },
+                  {
+                    "label": "Interactive Heap (p95)",
+                    "nativeVal": 41.57,
+                    "compiledVal": 34.91,
+                    "before": "41.6 MB",
+                    "after": "34.9 MB",
+                    "ratio": "1.2×",
+                    "tone": "good"
                   }
                 ]
               }
