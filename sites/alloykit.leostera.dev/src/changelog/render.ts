@@ -470,6 +470,7 @@ body { margin: 0; font-family: var(--font-sans); line-height: 1.58; background: 
 
 @media (max-width: 720px) {
   .container { padding: 0 20px; }
+  .topbar-inner { padding: 10px 20px; }
   .prose-col { padding: 0 18px; }
   .topnav { display: none; }
   .mobile-bar-actions { display: inline-flex; }
