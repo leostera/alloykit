@@ -416,7 +416,7 @@ impl<'a> SccpProgramVisitor<'_> {
             compiled_sites: &mut self.compiled_sites,
             summary_only: false,
             return_summary: None,
-            break_states: Vec::new(),
+            labeled_breaks: Vec::new(),
         };
         analyzer.analyze_stmts(stmts, &mut initial);
     }
@@ -453,9 +453,9 @@ struct FnSccpAnalyzer<'s, 'b> {
     compiled_sites: &'b mut usize,
     summary_only: bool,
     return_summary: Option<DenseVal>,
-    /// States captured at `break [label];` statements so enclosing `LabeledStatement`, loops,
-    /// and `SwitchStatement` soundly join all abrupt-completion edges (Audit #17 P0.2 `label`).
-    break_states: Vec<(Option<String>, RegionState)>,
+    /// Only explicit labels need a saved completion edge. Loops and switches
+    /// already widen all their writes. They must leave enclosing labels' marks intact.
+    labeled_breaks: Vec<(String, RegionState)>,
 }
 
 impl<'a> FnSccpAnalyzer<'_, '_> {
@@ -686,8 +686,10 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 state.reachable = false;
             }
             Statement::BreakStatement(brk) => {
-                let label = brk.label.as_ref().map(|l| l.name.to_string());
-                self.break_states.push((label, state.clone()));
+                if let Some(label) = &brk.label {
+                    self.labeled_breaks
+                        .push((label.name.to_string(), state.clone()));
+                }
                 state.reachable = false;
             }
             Statement::ContinueStatement(_) => {
@@ -795,7 +797,6 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 self.eval_and_rewrite_expr(&w.test, &mut body_state, false);
                 self.refine_from_guard(&w.test, true, &mut body_state);
                 self.analyze_stmt(&w.body, &mut body_state);
-                self.break_states.retain(|(lbl, _)| lbl.is_some());
                 state.widen_names(&written);
             }
             Statement::DoWhileStatement(dw) => {
@@ -806,7 +807,6 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                 let mut body_state = state.clone();
                 self.analyze_stmt(&dw.body, &mut body_state);
                 self.eval_and_rewrite_expr(&dw.test, &mut body_state, false);
-                self.break_states.retain(|(lbl, _)| lbl.is_some());
                 state.widen_names(&written);
             }
             Statement::ForStatement(f) => {
@@ -866,7 +866,6 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                     let mut upd_state = state.clone();
                     self.eval_and_rewrite_expr(u, &mut upd_state, false);
                 }
-                self.break_states.retain(|(lbl, _)| lbl.is_some());
                 state.widen_names(&written);
                 for (name, prev) in header_shadowed {
                     match prev {
@@ -890,7 +889,6 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                     }
                 }
                 self.analyze_stmt(&fi.body, &mut body_state);
-                self.break_states.retain(|(lbl, _)| lbl.is_some());
                 state.widen_names(&written);
             }
             Statement::ForOfStatement(fo) => {
@@ -904,7 +902,6 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                     }
                 }
                 self.analyze_stmt(&fo.body, &mut body_state);
-                self.break_states.retain(|(lbl, _)| lbl.is_some());
                 state.widen_names(&written);
             }
             Statement::TryStatement(ts) => {
@@ -952,7 +949,6 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
                     }
                     self.analyze_stmts(&case.consequent, &mut case_state);
                 }
-                self.break_states.retain(|(lbl, _)| lbl.is_some());
                 state.widen_names(&written);
                 for (name, prev) in shadowed {
                     match prev {
@@ -968,17 +964,17 @@ impl<'a> FnSccpAnalyzer<'_, '_> {
             Statement::LabeledStatement(ls) => {
                 // Audit #17 P0.2 (`label`): drain & join every `break <label>` completion edge!
                 let target_label = ls.label.name.as_str();
-                let mark = self.break_states.len();
+                let mark = self.labeled_breaks.len();
                 self.analyze_stmt(&ls.body, state);
                 let mut remaining = Vec::new();
-                for (lbl, bstate) in self.break_states.drain(mark..) {
-                    if lbl.as_deref() == Some(target_label) {
+                for (lbl, bstate) in self.labeled_breaks.drain(mark..) {
+                    if lbl == target_label {
                         *state = state.join(&bstate);
                     } else {
                         remaining.push((lbl, bstate));
                     }
                 }
-                self.break_states.extend(remaining);
+                self.labeled_breaks.extend(remaining);
             }
             _ => {
                 // Any other statement: conservatively widen anything it writes.
@@ -2654,7 +2650,7 @@ fn summarize_arrow<'a>(
                 compiled_sites: &mut count,
                 summary_only: true,
                 return_summary: None,
-                break_states: Vec::new(),
+                labeled_breaks: Vec::new(),
             };
             let rv = analyzer.eval_and_rewrite_expr(expr, &mut state, false);
             if matches!(rv, DenseVal::Top) {
@@ -2706,7 +2702,7 @@ fn summarize_body<'a>(
         compiled_sites: &mut count,
         summary_only: true,
         return_summary: None,
-        break_states: Vec::new(),
+        labeled_breaks: Vec::new(),
     };
     analyzer.analyze_stmts(stmts, &mut state);
     let mut summary = analyzer.return_summary?;
@@ -2717,5 +2713,65 @@ fn summarize_body<'a>(
         None
     } else {
         Some(summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_sccp_pass;
+    use alloyc_mir::apply_text_edits;
+    use oxc_allocator::Allocator;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    fn rewrite(source: &str) -> String {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let result = run_sccp_pass(&parsed.program, source);
+        apply_text_edits(source, &result.edits)
+    }
+
+    #[test]
+    fn outer_unlabeled_break_before_labeled_loop_or_switch() {
+        for inner in [
+            "while(x)x=0;",
+            "do{x=0}while(x);",
+            "for(;x;)x=0;",
+            "for(const k in {a:1})x=0;",
+            "for(const k of [1])x=0;",
+            "switch(x){case 1:x=0;break;}",
+        ] {
+            let source = format!(
+                "export function f(x){{let n=1;while(x){{if(x>1)break;L:{inner}}}return n}}"
+            );
+            // The outer break used to make the saved mark for L invalid.
+            let output = rewrite(&source);
+            assert!(output.contains("return 1"), "{output}");
+        }
+    }
+
+    #[test]
+    fn outer_label_joins_exits_before_and_inside_nested_loop() {
+        let source = "function f(a,b,c,d){
+            let value=0;
+            outer:{
+                if(a){value=1;break outer}
+                while(b){
+                    if(c)break;
+                    inner:while(d){value=2;break outer}
+                    break;
+                }
+                return 0;
+            }
+            return value;
+        }";
+        // Both 1 and 2 reach this return. Dropping either edge folds the other.
+        let output = rewrite(source);
+        assert!(output.contains("return value;"), "{output}");
+
+        // With identical exits the join must remain reachable and fold.
+        let same = rewrite(&source.replace("value=2", "value=1"));
+        assert!(same.contains("return 1;"), "{same}");
     }
 }
