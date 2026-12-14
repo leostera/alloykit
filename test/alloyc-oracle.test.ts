@@ -313,10 +313,24 @@ describe("@alloykit/alloyc post-bundle compiler", () => {
           const recovered = recoverOriginalSource(res.map!, userIdx);
           expect(recovered).toContain("UserCreateSchema");
 
-          const needleCol = res.code.lastIndexOf("export{");
-          expect(needleCol).toBeGreaterThanOrEqual(0);
-          const pos = lookupOriginalPosition(res.map!, 1, needleCol);
-          expect(pos.source).toContain("hono-zod-worker.ts");
+          // esbuild can place the synthetic export list on an unmapped
+          // line. Match its actual segment and check the authored property
+          // separately, including the exact original TypeScript column.
+          const exportCol = res.code.lastIndexOf("export{");
+          expect(exportCol).toBeGreaterThanOrEqual(0);
+          const beforeExport = code.slice(0, code.lastIndexOf("export")).split("\n");
+          const upstream = lookupOriginalPosition(map, beforeExport.length, beforeExport.at(-1)?.length ?? 0);
+          const generated = lookupOriginalPosition(res.map!, 1, exportCol);
+          expect(generated).toEqual(upstream);
+
+          const propCol = res.code.lastIndexOf("fetch:");
+          expect(propCol).toBeGreaterThanOrEqual(0);
+          const prop = lookupOriginalPosition(res.map!, 1, propCol);
+          const original = HONO_ZOD_SOURCE.split("\n");
+          const line = original.findIndex(text => text.startsWith("export default"));
+          expect(prop.source).toContain("hono-zod-worker.ts");
+          expect(prop.line).toBe(line + 1);
+          expect(prop.column).toBe(original[line]?.indexOf("fetch:") ?? -1);
         }
       }
     }
