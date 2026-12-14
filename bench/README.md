@@ -4,7 +4,7 @@ How does compiling the same production bundle with `alloyc --optimize balanced` 
 
 ## Reproduce a run
 
-Use Git, tar, Rust, Bun, Node and a local workerd binary. Browser runs also use npm, pnpm and headless Chrome or Chromium. Use a clean checkout and an idle machine. The first build downloads pinned sources and packages. Browser fixtures run upstream build scripts. Use an isolated development environment with no private credentials or services.
+Use Git, tar, Rust, Bun and Node. The Worker runner also needs a local workerd binary. Browser runs also use npm, pnpm and headless Chrome or Chromium. Use a clean checkout and an idle machine. The first build downloads pinned sources and packages. Browser fixtures run upstream build scripts. Use an isolated development environment with no private credentials or services.
 
 ```sh
 bun install --frozen-lockfile
@@ -23,9 +23,9 @@ bun run bench:browser --app shadcn-admin,drawdb
 
 Run commands individually. The application commands exit nonzero when a selected row fails or a prerequisite is missing. The runner's own tests can pass while an application fails its behavior checks. `WORKERD`, `ALLOYC_BIN` and `CHROME_BIN` can select binaries. Use `--help` for selections. For example, `bun run bench:real-apps --runtime workerd --app honoJsxSsr,honoBasic` runs a diagnostic subset.
 
-Every attempt has its own `bench/results/runs/<run-id>/workers.json` or `browser.json`. Share the whole run including failures and raw observations. Incomplete attempts remain visible. Inspect the recorded commit, dirty flag, compiler hash, runtime versions, machine, arguments and artifact hashes before comparing results. Build the compiler from that same commit. The runner checks binary identity during the run but cannot prove where an externally supplied executable came from.
+Every attempt has its own `bench/results/runs/<run-id>/workers.json`, `browser.json` or `cli.json`. Share the whole run including failures and raw observations. Incomplete attempts remain visible. Inspect the recorded commit, dirty flag, compiler hash, runtime versions, machine, arguments and artifact hashes before comparing results. Build the compiler from that same commit. The runner checks binary identity during the run but cannot prove where an externally supplied executable came from.
 
-The old `bench/results/real-apps.json`, `frontend-browser.json` and site matrix are historical. The site and the matrix builder still consume those snapshots. Neither application command updates them. Combining old and new observations or rerunning the matrix builder will not reproduce this study.
+The old `bench/results/real-apps.json`, `frontend-browser.json` and site matrix are historical. The site and the matrix builder still consume those snapshots. All three application commands leave those snapshots unchanged. Combining old and new observations or rerunning the matrix builder will not reproduce this study.
 
 ## Worker fixtures
 
@@ -57,16 +57,43 @@ A clean, complete non-control run may report the geometric mean of fixture laten
 * Alternate order, use fresh browser contexts with the cache disabled and check page load, readiness, paint, script errors, console errors and recorded actions. The browser process stays alive. Ready time includes automation and two animation frames. Heap is Chrome's used JS heap in MiB. This is a local page load with selected third parties blocked and drawDB social responses fixed.
 * shadcn-admin checks navigation and headings. drawDB creates a PostgreSQL diagram and verifies a table appeared. Excalidraw, IT-Tools and Mermaid Live Editor have exploratory interactions. Their input traces do not establish equivalent UI outcomes. Withhold interactive comparisons until each has an observable result. No browser-wide score is produced.
 
-## Proposed expansion
+## Command lines
 
-Start with 15 independent applications, five per category. Before measuring, record candidates, licensing, inclusion rules, upstream commit and lock, deployment mode, expected output, normal and large inputs, and a failure case. Keep a register of every attempted app, including unsupported builds. Do not select by whether an AlloyKit adapter fires.
+Can the compiler preserve the output of an offline CLI operation while reducing the bytes of its bundled JavaScript, time to exit or peak resident memory? Use the same application build before and after `--optimize balanced`. Require a correct result on both preflight calls and every timed invocation. Preserve failures and withhold timing comparisons on any failed row. A pilot can identify regressions. No combined CLI score is produced.
 
-| Category | Pilot | Target | Held out | Required operation |
+```sh
+bun run bench:cli --app pi,opencode --smoke
+bun run bench:cli --control
+bun run bench:cli
+```
+
+Use the setup above with Bun 1.4.4 and Node 26.13.0 to match the pilot. This suite needs Git and the release CLI. It has no workerd or Chrome dependency. The first build downloads public repositories and packages. Measured commands use local inputs, fresh home and work directories, an allowlist of environment variables, disabled Node compile cache, and no model or user account. The runner does not impose an OS network sandbox.
+
+| CLI | Source and code measured | Operation and check |
+| --- | --- | --- |
+| [Pi](https://github.com/earendil-works/pi/tree/v1.10.0) | Published `@earendil-works/pi-coding-agent` 1.10.0, JS under `dist/bundle` | Export 100 messages with a branch, Unicode and embedded markup. Decode the HTML payload and compare the header, entries and leaf. Check the full HTML bytes against the original. |
+| [OpenCode](https://github.com/anomalyco/opencode/tree/f4e363c8295fa90a03dddc451882fffe8fbce357) | Bun JS build of 1.19.6 with upstream lock, Solid transform, TUI workers and local model catalog | Seed 500 SQLite records using the original schema. Check the 25 newest root sessions in the current project against a list computed directly from the input records. |
+| [Prettier](https://github.com/prettier/prettier) | 3.10.3, legacy CLI, index, TypeScript and ESTree chunks | Format 300 TypeScript records in place. Check the entire file. |
+| [Marked](https://github.com/markedjs/marked) | 18.4.1, ESM renderer | Render a 300-section Markdown file. Check the exact HTML including escaping. |
+| [Terser](https://github.com/terser/terser) | 5.51.4, bundled minifier | Compress 300 exports. Verify all names and folded return values in the emitted module. |
+
+[Inputs](apps/cli-inputs.ts), [package staging](apps/cli-build.ts), [OpenCode build and seed](apps/opencode.ts) and [measurement](apps/cli-run.ts) define the fixtures. Node launches the upstream CLI entry in a full package copy. Only the listed JS is processed. OpenCode runs from a single minified split JS build per attempt, using Bun as the runtime. Its native executable and embedded web UI are outside the comparison. Asset and dependency sizes are excluded. Absolute paths embedded by Bun can vary across clean builds. Compare variants from the same run. The npm lock, selected paths, chunk hashes, compiler and runtime versions are recorded in `cli.json`.
+
+Each row has one excluded preflight per side and ten order-balanced pairs of new processes. `--smoke` keeps two pairs and omits summaries. `--control` checks two copies of the original without invoking AlloyKit. The clock covers process launch through exit, including the operation and its file I/O. Fixture creation, schema setup and output validation are outside the clock. Check exit status, stderr, stdout and output bytes every time. Report absolute milliseconds, macOS peak process RSS in KiB where available, and median within-pair original/compiled ratios. These observations are command-specific. They cannot measure inference, persistent interactive sessions, disk-cold startup or saturated throughput.
+
+## Application roster
+
+[The roster](apps/applications.json) is a selection of 100 open-source projects, with five pilots per category. It lists proposed operations, upstream revisions, license metadata and repository star counts at selection. Popularity helps identify familiar software and carries no statistical weight. Coverage is intentionally varied. The Worker group includes smaller projects with real bindings, scheduling and queue behavior. Wildebeest is a historical queue workload. Keep it separate from HTTP latency.
+
+| Category | Pilot | Total | Held out | Required operation |
 | --- | ---: | ---: | ---: | --- |
-| Servers | 5 | 35 | 7 | Native process over HTTP, seeded reads, mutation plus read-back, SSR or streaming where applicable |
-| Workers | 5 | 25 | 5 | Actual Worker deployment entry, deterministic local bindings, cache hit and miss or state change |
-| Frontends | 5 | 40 | 8 | Initial navigation and an interaction with verifiable rendered or persisted state |
+| Servers | 5 | 30 | 6 | Native process over HTTP, seeded reads, mutation plus read-back, SSR or streaming where applicable |
+| Workers | 5 | 10 | 2 | Actual deployment entry, deterministic local bindings, cache hit and miss or state change |
+| Frontends | 5 | 35 | 7 | Initial navigation and a verifiable rendered or persisted result |
+| CLIs | 5 | 25 | 5 | Fresh process, representative local operation, expected output or persisted file |
 
-Count one independent upstream product once. Group forks, templates, common codebases, multiple entry points and runtime variants together. Keep the existing examples as diagnostics outside the target count. Balance framework families, bundle sizes and workloads within each category. Freeze the split by repository family before tuning. Reserve 20 applications for release evaluation and track their results separately.
+`candidate` means selected. `source-reviewed` adds a pinned production entry and lock hashes where available. Neither status implies a successful build. `browser` and `cli` identify available drivers. A driver is not a passing result. The browser limitations above still apply. The earlier Worker examples and shadcn-admin template stay outside the roster. Count each product once. Keep forks, templates and runtime variants together. Flag shared implementations when attributing gains or defects, including Markdown processing in Pi and Marked.
 
-Advance from 15 to 40 to 100 after independent clean builds, A/A repeats, differential checks and reproducible failures work for each category. Add a separate ramped load study for concurrent throughput, tail latency, errors and peak memory. Keep request mixes, datasets, machine limits and stopping rules fixed for both variants. Publish absolute distributions, uncertainty across independent trials, coverage and regressions by category, including every failed or unsupported application.
+The pilot set is fixed. For the other 80 repositories, sort within category by SHA-256 of `alloykit-apps-v1/` followed by the lowercased upstream repository slug. Reserve the first 20% of each category's **total** count as holdouts. Keep those families out of tuning. Report them separately at release evaluation. Version any later replacements and preserve the reasons for exclusions.
+
+Before promoting candidates, verify licensing, dependencies, production entry, clean rebuilds, A/A stability, differential checks and representative inputs, including a failure case and a large workload. Preserve every blocked attempt. Add a separate load study for concurrency, tail latency and peak memory. Keep request mixes, datasets, machine limits and stopping rules fixed for both variants. Publish absolute distributions, uncertainty across independent trials, coverage and regressions by category.

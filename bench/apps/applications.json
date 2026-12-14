@@ -1,0 +1,1063 @@
+{
+  "schemaVersion": 1,
+  "selectedOn": "2026-12-14",
+  "groups": {
+    "server": [
+      {
+        "name": "Node-RED",
+        "repo": "node-red/node-red",
+        "commit": "762636bc62b7f065913642733648c514eef5ddcd",
+        "license": "Apache-2.0",
+        "stars": 23976,
+        "split": "pilot",
+        "status": "source-reviewed",
+        "operation": "POST orders through an HTTP flow and check totals",
+        "entry": "packages/node_modules/node-red/red.js",
+        "entrySha256": "7c5d1a3a0a1029546e10a419de13d69ee22299ecd30ad2f00bf7033797f88d9c",
+        "lockSha256": {
+          "package-lock.json": "6af5ae9f3833faabc8e7755816274ad1bc777344cce99ee061d414f84f57c042"
+        }
+      },
+      {
+        "name": "Verdaccio",
+        "repo": "verdaccio/verdaccio",
+        "commit": "9ada3b9062bf02dca26e387d27d2ee57e3df8fa1",
+        "license": "MIT",
+        "stars": 18054,
+        "split": "pilot",
+        "status": "source-reviewed",
+        "operation": "Fetch scoped package metadata and verify a local tarball",
+        "entry": "packages/verdaccio/bin/verdaccio",
+        "entrySha256": "23d91c6f16ce56168535635edcbebe80265eaaecbdb4ef2baae9883acd611ca4",
+        "lockSha256": {
+          "pnpm-lock.yaml": "79e5084d70a87eb8d2dc93e65ae6236173daa9fe476990f56df52bb7d02c0103"
+        }
+      },
+      {
+        "name": "Actual Budget",
+        "repo": "actualbudget/actual",
+        "commit": "20b629eb05a7dcecb9543621228fee1b93347bbf",
+        "license": "MIT",
+        "stars": 30855,
+        "split": "pilot",
+        "status": "source-reviewed",
+        "operation": "Synchronize a seeded budget and check the resulting state",
+        "entry": "packages/sync-server/app.ts",
+        "entrySha256": "6b958ff83c050f7afc9c4f0439ac6f9f30cadedeb2d13c53eab9125aeaa1560e",
+        "lockSha256": {
+          "yarn.lock": "e686b74fd1439bd5a1747f39c2ab8c8ff7bf85164c7cdfb7050555175ca43ca3"
+        }
+      },
+      {
+        "name": "Uptime Kuma",
+        "repo": "louislam/uptime-kuma",
+        "commit": "43ee942d84296e34a64399821987b7abe77d9356",
+        "license": "MIT",
+        "stars": 95556,
+        "split": "pilot",
+        "status": "source-reviewed",
+        "operation": "Load a seeded public status page and verify monitor states",
+        "entry": "server/server.js",
+        "entrySha256": "f0a44adcc05b621610e221c4341968703e86a3afd94fff411d903c1f23bd739c",
+        "lockSha256": {
+          "package-lock.json": "6d77f3582ad9cfde485b9cbd5f80b93e0987a74a28dd4df96cbbd5896af0fa23"
+        }
+      },
+      {
+        "name": "Ghost",
+        "repo": "TryGhost/Ghost",
+        "commit": "a6db6c8e0896437fcb8dc6e1299637f576939a09",
+        "license": "MIT",
+        "stars": 56041,
+        "split": "pilot",
+        "status": "source-reviewed",
+        "operation": "Render a post and verify tags and pagination",
+        "entry": "ghost/index.js",
+        "entrySha256": "84e241f07907751bda5b2e34ae5c7016c40ba628330168dde72f6d604b162065",
+        "lockSha256": {
+          "pnpm-lock.yaml": "b12e3cf4a073f7fd6e93a85671f500f27bc959b75fe42b40ecc8c3584febf52e"
+        }
+      },
+      {
+        "name": "NodeBB",
+        "repo": "NodeBB/NodeBB",
+        "commit": "19eacc82fc1a29fd148a8ea847c1847e30071ee0",
+        "license": "GPL-3.0",
+        "stars": 15265,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Fetch a topic and page its replies"
+      },
+      {
+        "name": "Wiki.js",
+        "repo": "requarks/wiki",
+        "commit": "da7436eba3ff6fcfb9e1ef6e40d30c0b8287391d",
+        "license": "AGPL-3.0",
+        "stars": 29499,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Read a page by locale and path"
+      },
+      {
+        "name": "Etherpad",
+        "repo": "ether/etherpad",
+        "commit": "4c8d4f5a90584ecac82117586f03d67a1101854b",
+        "license": "Apache-2.0",
+        "stars": 18666,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Apply a changeset and verify the next revision"
+      },
+      {
+        "name": "Umami",
+        "repo": "umami-software/umami",
+        "commit": "71b7be542490e6b7b342e4cf6873af592fbc1833",
+        "license": "MIT",
+        "stars": 40801,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Record events and check counts for a date range"
+      },
+      {
+        "name": "Hoppscotch",
+        "repo": "hoppscotch/hoppscotch",
+        "commit": "f690151d3f262c97305f87ddf141c6c39699b21e",
+        "license": "MIT",
+        "stars": 81109,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Load a collection and verify nested requests"
+      },
+      {
+        "name": "Homepage",
+        "repo": "gethomepage/homepage",
+        "commit": "d563466fb49774966f0041f63b5fd51db807672f",
+        "license": "GPL-3.0",
+        "stars": 34071,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Render configured service groups against local services"
+      },
+      {
+        "name": "Immich",
+        "repo": "immich-app/immich",
+        "commit": "b701b6fa06a7dd39a974f09ba10617e336378f07",
+        "license": "AGPL-3.0",
+        "stars": 121447,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Query a seeded album and verify asset membership"
+      },
+      {
+        "name": "HedgeDoc",
+        "repo": "hedgedoc/hedgedoc",
+        "commit": "389206fce19abb92c8a2490e0ae95c66f1ea0903",
+        "license": "AGPL-3.0",
+        "stars": 7623,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Save a Markdown note and retrieve its revision"
+      },
+      {
+        "name": "Documenso",
+        "repo": "documenso/documenso",
+        "commit": "24f5841736c0687df0be7932a356e727812e734a",
+        "license": "AGPL-3.0",
+        "stars": 16101,
+        "split": "development",
+        "status": "candidate",
+        "operation": "List drafts and retrieve a local document"
+      },
+      {
+        "name": "RSSHub",
+        "repo": "DIYgod/RSSHub",
+        "commit": "72d562910aef3a43ff08961fea95b265b68bd4e7",
+        "license": "AGPL-3.0",
+        "stars": 47677,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Transform a recorded upstream response into a feed"
+      },
+      {
+        "name": "PeerTube",
+        "repo": "Chocobozzz/PeerTube",
+        "commit": "fc99bb46d3cc46fcd098fb94a58b88232e3c99c6",
+        "license": "AGPL-3.0",
+        "stars": 15476,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Page a local channel and verify video metadata"
+      },
+      {
+        "name": "Misskey",
+        "repo": "misskey-dev/misskey",
+        "commit": "e010ff6e6423f9e4c9585fbafc360e65d79f105f",
+        "license": "AGPL-3.0",
+        "stars": 11429,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Fetch a local timeline with a fixed cursor"
+      },
+      {
+        "name": "Linkwarden",
+        "repo": "linkwarden/linkwarden",
+        "commit": "a244b74bc31e9fdba3ec5c9c760d7fb05d732292",
+        "license": "AGPL-3.0",
+        "stars": 20701,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Search bookmarks and verify tag filters"
+      },
+      {
+        "name": "Parse Server",
+        "repo": "parse-community/parse-server",
+        "commit": "d45450fb212e442c5e23783c514177823b4ea754",
+        "license": "Apache-2.0",
+        "stars": 21400,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Write an object and retrieve it through a filtered query"
+      },
+      {
+        "name": "Ackee",
+        "repo": "electerious/Ackee",
+        "commit": "e575f018436451d5289a3788d412aae5296b5e92",
+        "license": "MIT",
+        "stars": 4735,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Aggregate a seeded site traffic series"
+      },
+      {
+        "name": "Seerr",
+        "repo": "seerr-team/seerr",
+        "commit": "a60e1da63d94d28c417141ce49eeb25faaaf4b5a",
+        "license": "MIT",
+        "stars": 13529,
+        "split": "development",
+        "status": "candidate",
+        "operation": "List media requests against a local catalog"
+      },
+      {
+        "name": "MailDev",
+        "repo": "maildev/maildev",
+        "commit": "bc21e4e51bb56e3d7e277d1fd3308d00b77a5fd9",
+        "license": "MIT",
+        "stars": 6173,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Submit mail over local SMTP and check its parsed MIME body"
+      },
+      {
+        "name": "JSON Server",
+        "repo": "typicode/json-server",
+        "commit": "89a34a44b7a6a5311dc84f3b8a1b8b45c0905aea",
+        "license": "MIT",
+        "stars": 75750,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Create a record and query the sorted page"
+      },
+      {
+        "name": "Reactive Resume",
+        "repo": "reactive-resume/reactive-resume",
+        "commit": "649d04bc5e832822f12f6603e1c0ca8187254ea3",
+        "license": "MIT",
+        "stars": 46613,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Save a resume and verify its public JSON"
+      },
+      {
+        "name": "Trilium",
+        "repo": "TriliumNext/Trilium",
+        "commit": "ecb246a8867ab92a15e9d4ebaee2fc9beb0974d9",
+        "license": "AGPL-3.0",
+        "stars": 39478,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Read a note tree and verify attachment metadata"
+      },
+      {
+        "name": "Docmost",
+        "repo": "docmost/docmost",
+        "commit": "f8aadb9f7525dbd0df42d53bea105e7bda81d61e",
+        "license": "AGPL-3.0",
+        "stars": 22658,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Read a page tree and verify revision order"
+      },
+      {
+        "name": "Overleaf",
+        "repo": "overleaf/overleaf",
+        "commit": "e039ad26c5bf5422eb57b89fc7e57c75055e631d",
+        "license": "AGPL-3.0",
+        "stars": 18418,
+        "split": "development",
+        "status": "candidate",
+        "operation": "List project files with local storage"
+      },
+      {
+        "name": "Payload",
+        "repo": "payloadcms/payload",
+        "commit": "ecc55bcf924c150a37beca9008945066d3186e27",
+        "license": "MIT",
+        "stars": 46262,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Create and fetch a document with populated relations"
+      },
+      {
+        "name": "Homarr",
+        "repo": "homarr-labs/homarr",
+        "commit": "54c4e05b2a965405328112917fcbd416d5d008e7",
+        "license": "Apache-2.0",
+        "stars": 5557,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Load a dashboard with local widget data"
+      },
+      {
+        "name": "Cal.diy",
+        "repo": "calcom/cal.diy",
+        "commit": "ae027bb70e694e2d2c44569f398d6cbcee0389b1",
+        "license": "MIT",
+        "stars": 50839,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Compute open slots from seeded calendars"
+      }
+    ],
+    "worker": [
+      {
+        "name": "UNPKG",
+        "repo": "unpkg/unpkg",
+        "commit": "58327bc6630545b24abbad666106db95e4d3ef19",
+        "license": "MIT",
+        "stars": 3414,
+        "split": "pilot",
+        "status": "source-reviewed",
+        "operation": "Browse a pinned package and distinguish cache hits from misses",
+        "entry": "packages/unpkg-app/src/worker.ts",
+        "entrySha256": "fa53e073323a08b8e5e17f01474f2caf8f9ac93936393656f035cfc07af43dc2",
+        "lockSha256": {
+          "pnpm-lock.yaml": "ab59a96f42576d23f3338564959cb4102170b2106ec8e456f3673237f625436d"
+        }
+      },
+      {
+        "name": "Cloudflare R2 registry",
+        "repo": "cloudflare/serverless-registry",
+        "commit": "a73605d6d5587286eb9cfcb910148f7d1423f218",
+        "license": "Apache-2.0",
+        "stars": 1623,
+        "split": "pilot",
+        "status": "source-reviewed",
+        "operation": "Fetch a manifest and verify a local layer digest",
+        "entry": "index.ts",
+        "entrySha256": "736668991b4516380aee422fe73eadd6c48c8847b1750e5613701165ae7653b2",
+        "lockSha256": {
+          "pnpm-lock.yaml": "fbc3fe201da2601506384a2e315647cfd80ff3a7a248f1c9c3e5672fa5e7c486"
+        }
+      },
+      {
+        "name": "Workers Static Assets",
+        "repo": "cloudflare/workers-sdk",
+        "commit": "543be9ccedde30b2691677ee6ae77717d2f24d2d",
+        "license": "MIT OR Apache-2.0",
+        "stars": 4816,
+        "split": "pilot",
+        "status": "source-reviewed",
+        "operation": "Resolve a local manifest entry and verify ETag revalidation",
+        "entry": "packages/workers-shared/asset-worker/src/worker.ts",
+        "entrySha256": "50d76f44cb420ea347b8a43c27f6fb1458d24dae35061212f8e9436bff2f556b",
+        "lockSha256": {
+          "pnpm-lock.yaml": "85542c2865fdcb8e7539068f8d55256a7eeae70a46e0283eb882fd1725d920af"
+        }
+      },
+      {
+        "name": "URL Shorten Worker",
+        "repo": "xyTom/Url-Shorten-Worker",
+        "commit": "a155f6af0abc76186da855cf95d9a992ec0782a4",
+        "license": "MIT",
+        "stars": 1793,
+        "split": "pilot",
+        "status": "source-reviewed",
+        "operation": "Check a seeded redirect and a missing code",
+        "entry": "index.js",
+        "entrySha256": "af507540c2e16c9bf7fa0f3aeaf7b09b642f208fe8b0466497c6f755a0dde753",
+        "lockSha256": {}
+      },
+      {
+        "name": "Wildebeest",
+        "repo": "cloudflare/wildebeest",
+        "commit": "b056670a7204bc4d852c8a0cda9a3c9e39f8a0e1",
+        "license": "Apache-2.0",
+        "stars": 2117,
+        "split": "pilot",
+        "status": "source-reviewed",
+        "operation": "Consume a recorded ActivityPub queue batch and verify persisted effects",
+        "entry": "consumer/src/index.ts",
+        "entrySha256": "387236c8dccd5f29e319edaf5b6a45b912673582ab3adc50128acd51973860bc",
+        "lockSha256": {
+          "yarn.lock": "5580aa062225534e9f31cca1f5af597c569737c5afdd4737a9e2688ef1eeaddc",
+          "consumer/yarn.lock": "d04649889c7868c27a3e1e3b432e91914905324ce50da20ce2e73dc59ec2020a"
+        }
+      },
+      {
+        "name": "Sink",
+        "repo": "miantiao-me/Sink",
+        "commit": "10132c8fd843aaa1e3b7c8193b11fac90713f344",
+        "license": "AGPL-3.0",
+        "stars": 7340,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Aggregate clicks for a local short link by date"
+      },
+      {
+        "name": "Cloudflare Temp Email",
+        "repo": "dreamhunter2333/cloudflare_temp_email",
+        "commit": "27c89c9861ac5da13ec31268d8d3f2ec9b4159a8",
+        "license": "MIT",
+        "stars": 12242,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Ingest a fixture email and check its decoded fields"
+      },
+      {
+        "name": "CloudFlare ImgBed",
+        "repo": "MarSeventh/CloudFlare-ImgBed",
+        "commit": "c8fc6f15816cc3634bc5bdc17947a141c3c1e5f3",
+        "license": "MIT",
+        "stars": 7060,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Fetch a local image and check bytes and cache headers"
+      },
+      {
+        "name": "Workers Status Page",
+        "repo": "eidam/cf-workers-status-page",
+        "commit": "f5b49dcae71e12c613b8f00094ed16b735925f64",
+        "license": "MIT",
+        "stars": 2813,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Run a scheduled check on local services and read the page"
+      },
+      {
+        "name": "Hono website",
+        "repo": "honojs/website",
+        "commit": "28960b9ea75897a63618d4c24a0619dd7d0e1190",
+        "license": "MIT",
+        "stars": 187,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Check a documentation route and a missing asset with local bindings"
+      }
+    ],
+    "frontend": [
+      {
+        "name": "drawDB",
+        "repo": "drawdb-io/drawdb",
+        "commit": "19e1dc4fb8baf5972f5023f0f3b7f57a1b73d0f9",
+        "license": "AGPL-3.0",
+        "stars": 40512,
+        "split": "pilot",
+        "status": "browser",
+        "operation": "Create a PostgreSQL diagram and add a table"
+      },
+      {
+        "name": "Excalidraw",
+        "repo": "excalidraw/excalidraw",
+        "commit": "a97628b79786b2c42dd044c5bcb587a1edc72960",
+        "license": "MIT",
+        "stars": 137419,
+        "split": "pilot",
+        "status": "browser",
+        "operation": "Draw shapes and verify the saved scene"
+      },
+      {
+        "name": "Mermaid Live Editor",
+        "repo": "mermaid-js/mermaid-live-editor",
+        "commit": "d65e919b59f2e96d54a4511d03059152122cdc83",
+        "license": "MIT",
+        "stars": 6949,
+        "split": "pilot",
+        "status": "browser",
+        "operation": "Edit diagram source and verify rendered nodes"
+      },
+      {
+        "name": "IT-Tools",
+        "repo": "CorentinTh/it-tools",
+        "commit": "d505845f918e946ec300af7b36efc107e2f66e9e",
+        "license": "GPL-3.0",
+        "stars": 41495,
+        "split": "pilot",
+        "status": "browser",
+        "operation": "Format JSON and compare the rendered result"
+      },
+      {
+        "name": "Squoosh",
+        "repo": "GoogleChromeLabs/squoosh",
+        "commit": "e8d35e0fb66eb16eff6fe8fc773eabcbb7128de3",
+        "license": "Apache-2.0",
+        "stars": 26298,
+        "split": "pilot",
+        "status": "candidate",
+        "operation": "Resize an image and check decoded dimensions"
+      },
+      {
+        "name": "JupyterLab",
+        "repo": "jupyterlab/jupyterlab",
+        "commit": "990c2add91eb8810bd0dd267a01eb8648fb719cd",
+        "license": "BSD-3-Clause",
+        "stars": 15454,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Open a notebook and verify cell editing"
+      },
+      {
+        "name": "JSON Crack",
+        "repo": "AykutSarac/jsoncrack.com",
+        "commit": "bf642ceb1a49fdf87a800c1c86c181b61f1d6499",
+        "license": "Apache-2.0",
+        "stars": 44725,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Load JSON and verify tree labels"
+      },
+      {
+        "name": "GraphiQL",
+        "repo": "graphql/graphiql",
+        "commit": "e6ca4cd56da8eae563a10620326d2b1977d4e5de",
+        "license": "MIT",
+        "stars": 16961,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Run a local query and inspect the response pane"
+      },
+      {
+        "name": "Swagger UI",
+        "repo": "swagger-api/swagger-ui",
+        "commit": "2e8644f2ea749c26761b4d99eb88f8547b707857",
+        "license": "Apache-2.0",
+        "stars": 29114,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Expand an endpoint and render its example response"
+      },
+      {
+        "name": "DevDocs",
+        "repo": "freeCodeCamp/devdocs",
+        "commit": "55e9fce9002af50793b0134545e21e28c93c1c64",
+        "license": "MPL-2.0",
+        "stars": 39718,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Search a local documentation index and follow a result"
+      },
+      {
+        "name": "OpenStreetMap iD",
+        "repo": "openstreetmap/iD",
+        "commit": "bab8ab1338a0603d08ef557c24440c26cc41002a",
+        "license": "ISC",
+        "stars": 3949,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Modify a feature and verify the changeset"
+      },
+      {
+        "name": "VS Code for the Web",
+        "repo": "microsoft/vscode",
+        "commit": "58f8560302fdd9af4a0e09c188bc94bac31df221",
+        "license": "MIT",
+        "stars": 195594,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Edit a local file and check the saved text"
+      },
+      {
+        "name": "Nextcloud Files",
+        "repo": "nextcloud/server",
+        "commit": "69e45f3b12267ace3977f984c029deb88ec0747a",
+        "license": "AGPL-3.0",
+        "stars": 37856,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Rename a file and verify the folder listing"
+      },
+      {
+        "name": "Jellyfin Web",
+        "repo": "jellyfin/jellyfin-web",
+        "commit": "3bd64bb1fa36bbd5c3e1ba7bbffc684d12144ae7",
+        "license": "GPL-2.0",
+        "stars": 4045,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Filter a local media library and inspect a title"
+      },
+      {
+        "name": "Grafana",
+        "repo": "grafana/grafana",
+        "commit": "fd32c6ab47d3440b841f8736bd5d5a81c81c4c63",
+        "license": "AGPL-3.0",
+        "stars": 78552,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Change a dashboard time range and verify panel values"
+      },
+      {
+        "name": "Home Assistant",
+        "repo": "home-assistant/frontend",
+        "commit": "a3b5505bf65297949e30a397e9f49847f418b84a",
+        "license": "Apache-2.0",
+        "stars": 5863,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Toggle an entity and verify the updated state"
+      },
+      {
+        "name": "Element Web",
+        "repo": "element-hq/element-web",
+        "commit": "aec37e5bdcea803c06c985e6666bd0ae0424f726",
+        "license": "AGPL-3.0",
+        "stars": 13707,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Open a room and paginate a local timeline"
+      },
+      {
+        "name": "Portainer",
+        "repo": "portainer/portainer",
+        "commit": "ae203b421ac2e5f5e761ab6432fe917485b7526f",
+        "license": "Zlib",
+        "stars": 38996,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Filter a local snapshot of containers"
+      },
+      {
+        "name": "Headlamp",
+        "repo": "kubernetes-sigs/headlamp",
+        "commit": "040c1e2164ce6e6db3c6324ccd63af2c3c9a1855",
+        "license": "Apache-2.0",
+        "stars": 7767,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Inspect a workload in a local cluster fixture"
+      },
+      {
+        "name": "Gitea",
+        "repo": "go-gitea/gitea",
+        "commit": "3a5634350e41b24abd74551521a4fb3a6a15bf4e",
+        "license": "MIT",
+        "stars": 59634,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Browse a repository and render a diff"
+      },
+      {
+        "name": "Zulip",
+        "repo": "zulip/zulip",
+        "commit": "b78dd34a1e0b9fb8c50e4d887975d610f0c1a21e",
+        "license": "Apache-2.0",
+        "stars": 26447,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Filter by topic and verify matching messages"
+      },
+      {
+        "name": "Chrome DevTools",
+        "repo": "ChromeDevTools/devtools-frontend",
+        "commit": "9025e6332e34505a8595beb09c6eb3e46dee2c81",
+        "license": "BSD-3-Clause",
+        "stars": 4127,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Load a local performance trace and verify event counts"
+      },
+      {
+        "name": "Mastodon",
+        "repo": "mastodon/mastodon",
+        "commit": "ae5e2df99a5a00f5b0445b381339f9cee8f97c15",
+        "license": "AGPL-3.0",
+        "stars": 50664,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Open a thread and verify local reply order"
+      },
+      {
+        "name": "CyberChef",
+        "repo": "gchq/CyberChef",
+        "commit": "6382d41a16444386e4f1b2f45e8fac606af92b27",
+        "license": "Apache-2.0",
+        "stars": 36745,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Convert Unicode to Base64 and back"
+      },
+      {
+        "name": "diagrams.net",
+        "repo": "jgraph/drawio",
+        "commit": "2b09b3e228467cb4b74c2318ad364d5542ec76fb",
+        "license": "Apache-2.0",
+        "stars": 9884,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Connect nodes and verify exported XML"
+      },
+      {
+        "name": "Monkeytype",
+        "repo": "monkeytypegame/monkeytype",
+        "commit": "300735fcea316b30fcc7f55e9f52f2c8485c1e55",
+        "license": "GPL-3.0",
+        "stars": 21187,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Complete a fixed word list and verify accuracy"
+      },
+      {
+        "name": "Lichess",
+        "repo": "lichess-org/lila",
+        "commit": "4f6400fdb0fb67ab2373ac84a9d6b7760afce815",
+        "license": "AGPL-3.0",
+        "stars": 19128,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Replay a PGN and compare the final board"
+      },
+      {
+        "name": "Cinny",
+        "repo": "cinnyapp/cinny",
+        "commit": "0c46352346bbeb615b2670b2fd3527a1ee9a7b7e",
+        "license": "AGPL-3.0",
+        "stars": 4023,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Search locally seeded room history"
+      },
+      {
+        "name": "PairDrop",
+        "repo": "schlagmichdoch/PairDrop",
+        "commit": "7874a7a7fea0bcd951114a9ac02ce52899113e31",
+        "license": "GPL-3.0",
+        "stars": 12034,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Transfer a file across two local contexts and compare its hash"
+      },
+      {
+        "name": "Piskel",
+        "repo": "piskelapp/piskel",
+        "commit": "13da6650ee5d20d6230a00b274a76476583cdfd5",
+        "license": "Apache-2.0",
+        "stars": 13067,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Edit two frames and verify exported pixels"
+      },
+      {
+        "name": "Blockbench",
+        "repo": "JannisX11/blockbench",
+        "commit": "a9603c8f144de07ef2fad03102fe0ef648ff014e",
+        "license": "GPL-3.0",
+        "stars": 6349,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Add a cube and verify exported geometry"
+      },
+      {
+        "name": "Redux DevTools",
+        "repo": "reduxjs/redux-devtools",
+        "commit": "b7e180dbc23d061d8bca9b9e879dbe7948944cc8",
+        "license": "MIT",
+        "stars": 14382,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Replay actions and inspect the state diff"
+      },
+      {
+        "name": "Kiwix JS",
+        "repo": "kiwix/kiwix-js",
+        "commit": "755ff85478441d9e527845fcdbb80441009fdd2d",
+        "license": "GPL-3.0",
+        "stars": 511,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Open a local archive and search for an article"
+      },
+      {
+        "name": "Internet Archive BookReader",
+        "repo": "internetarchive/bookreader",
+        "commit": "2d7d8cfcf45f16d3a428f541462bd38c96eb0e9c",
+        "license": "AGPL-3.0",
+        "stars": 1197,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Navigate to a page and verify its image"
+      },
+      {
+        "name": "Standard Notes",
+        "repo": "standardnotes/app",
+        "commit": "9cd8ddcf6aca08cca504310ad3b3aa144dc93079",
+        "license": "AGPL-3.0",
+        "stars": 6762,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Edit a local note and verify after reload"
+      }
+    ],
+    "cli": [
+      {
+        "name": "Pi",
+        "repo": "earendil-works/pi",
+        "commit": "23b38e60d3506a7fefc2b31db65e680f4d7a8350",
+        "license": "MIT",
+        "stars": 127150,
+        "split": "pilot",
+        "status": "cli",
+        "operation": "Export a branched session to HTML"
+      },
+      {
+        "name": "OpenCode",
+        "repo": "anomalyco/opencode",
+        "commit": "f4e363c8295fa90a03dddc451882fffe8fbce357",
+        "license": "MIT",
+        "stars": 233074,
+        "split": "pilot",
+        "status": "cli",
+        "operation": "List root sessions from a seeded SQLite database"
+      },
+      {
+        "name": "Prettier",
+        "repo": "prettier/prettier",
+        "commit": "bd676aae6a3805672a21d02198e5d17c9cb1a97b",
+        "license": "MIT",
+        "stars": 52808,
+        "split": "pilot",
+        "status": "cli",
+        "operation": "Format TypeScript records in place"
+      },
+      {
+        "name": "Marked",
+        "repo": "markedjs/marked",
+        "commit": "50de1c16520551875f8f17c5357bc395d5c0205c",
+        "license": "MIT",
+        "stars": 37360,
+        "split": "pilot",
+        "status": "cli",
+        "operation": "Render a Markdown document to HTML"
+      },
+      {
+        "name": "Terser",
+        "repo": "terser/terser",
+        "commit": "bd270d079070403e398df8a3b6652de0ed4dcc20",
+        "license": "BSD-2-Clause",
+        "stars": 9380,
+        "split": "pilot",
+        "status": "cli",
+        "operation": "Compress an ES module and check folded exports"
+      },
+      {
+        "name": "ESLint",
+        "repo": "eslint/eslint",
+        "commit": "990a02259ff67868d8fa311ad58eb2a0bfed1040",
+        "license": "MIT",
+        "stars": 27715,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Lint a local package and compare diagnostics"
+      },
+      {
+        "name": "Stylelint",
+        "repo": "stylelint/stylelint",
+        "commit": "75bd87550d5afcfbc4ff0301ccefb6a211dcf1a1",
+        "license": "MIT",
+        "stars": 11577,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Fix CSS and verify the resulting file"
+      },
+      {
+        "name": "Vite",
+        "repo": "vitejs/vite",
+        "commit": "c271288a5bde1c9231fd65d1ebc4ee38f1709c8f",
+        "license": "MIT",
+        "stars": 84493,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Build a small application and load the emitted page"
+      },
+      {
+        "name": "webpack",
+        "repo": "webpack/webpack",
+        "commit": "d5cca36556596f574a93bc832a32b1e8dd7c3bc0",
+        "license": "MIT",
+        "stars": 66025,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Bundle dynamic imports and execute the result"
+      },
+      {
+        "name": "Babel",
+        "repo": "babel/babel",
+        "commit": "cbe388068c014e991f98d52f4b013fef820527a5",
+        "license": "MIT",
+        "stars": 44092,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Transpile JSX and verify its rendered output"
+      },
+      {
+        "name": "pnpm",
+        "repo": "pnpm/pnpm",
+        "commit": "e524462736d648403384b5ab11dbeaad50aa5137",
+        "license": "MIT",
+        "stars": 37267,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Inspect a local workspace dependency tree"
+      },
+      {
+        "name": "Yarn",
+        "repo": "yarnpkg/berry",
+        "commit": "fef92b195a858acbec577579e03cd90425df8769",
+        "license": "BSD-2-Clause",
+        "stars": 8157,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Enumerate workspaces and dependencies"
+      },
+      {
+        "name": "Vitest",
+        "repo": "vitest-dev/vitest",
+        "commit": "25fee541c9b98a55f5ec622862b87641b4e40d30",
+        "license": "MIT",
+        "stars": 17609,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Run a fixed test suite with known results"
+      },
+      {
+        "name": "Jest",
+        "repo": "jestjs/jest",
+        "commit": "a47fa649a8f20e79f7740d59941e2388cfe89a51",
+        "license": "MIT",
+        "stars": 45460,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Run snapshot assertions and verify counts"
+      },
+      {
+        "name": "Mocha",
+        "repo": "mochajs/mocha",
+        "commit": "7ba3304e7cacc9e34ee28e820fc3c9184c630d4f",
+        "license": "MIT",
+        "stars": 22906,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Run local asynchronous tests and verify failures"
+      },
+      {
+        "name": "Playwright",
+        "repo": "microsoft/playwright",
+        "commit": "b0ad5d877bb999e87241c86af981b90b1c5b8f03",
+        "license": "Apache-2.0",
+        "stars": 102519,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Discover test projects and verify the test list"
+      },
+      {
+        "name": "Nx",
+        "repo": "nrwl/nx",
+        "commit": "2ec01d6967f566549efc07e7de751eef46d19c52",
+        "license": "MIT",
+        "stars": 29497,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Compute the local project graph"
+      },
+      {
+        "name": "tsx",
+        "repo": "privatenumber/tsx",
+        "commit": "1cf040bd70669f726953ca2029d376b1756e8906",
+        "license": "MIT",
+        "stars": 12301,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Execute a multi-module TypeScript program"
+      },
+      {
+        "name": "Docusaurus",
+        "repo": "meta/docusaurus",
+        "commit": "d77c0e76daeac90be45aa7fd2af15a11022b694a",
+        "license": "MIT",
+        "stars": 66907,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Build documentation and verify internal links"
+      },
+      {
+        "name": "Tailwind CSS",
+        "repo": "tailwindlabs/tailwindcss",
+        "commit": "4a74dde2ee972de7f58548ac6f8b626ffc19f002",
+        "license": "MIT",
+        "stars": 99160,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Scan a template and verify generated rules"
+      },
+      {
+        "name": "Lighthouse",
+        "repo": "GoogleChrome/lighthouse",
+        "commit": "317a8e792219c37dc9054bb46d1c35f87ddf6434",
+        "license": "Apache-2.0",
+        "stars": 31367,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Analyze a prerecorded trace and verify audit data"
+      },
+      {
+        "name": "Gemini CLI",
+        "repo": "google-gemini/gemini-cli",
+        "commit": "a637190d501a37d2d25982944c2454512a9c1fee",
+        "license": "Apache-2.0",
+        "stars": 109972,
+        "split": "development",
+        "status": "candidate",
+        "operation": "List local sessions with provider calls disabled"
+      },
+      {
+        "name": "TypeDoc",
+        "repo": "TypeStrong/typedoc",
+        "commit": "6d8c856bbb46b089371952981f113c3e318818fd",
+        "license": "Apache-2.0",
+        "stars": 8467,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Generate JSON documentation and verify symbols"
+      },
+      {
+        "name": "Angular CLI",
+        "repo": "angular/angular-cli",
+        "commit": "380653c86e31ab270c5f54600ac538a8a2184d7e",
+        "license": "MIT",
+        "stars": 27021,
+        "split": "holdout",
+        "status": "candidate",
+        "operation": "Generate a component and inspect the written files"
+      },
+      {
+        "name": "Changesets",
+        "repo": "changesets/changesets",
+        "commit": "093c67c0dba56239feb8285e40387cf01f8d055a",
+        "license": "MIT",
+        "stars": 12621,
+        "split": "development",
+        "status": "candidate",
+        "operation": "Compute a release plan in a local workspace"
+      }
+    ]
+  }
+}
