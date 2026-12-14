@@ -98,4 +98,5 @@ export function alloykitRolldown(options: AlloyKitRolldownOptions = {}): AlloyKi
   };
 }
 
-export default alloykitRolldown;
+export const alloykit = alloykitRolldown;
+export default alloykit;

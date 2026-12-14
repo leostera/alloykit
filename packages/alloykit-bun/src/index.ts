@@ -91,5 +91,6 @@ export function alloykitBun(options: AlloyKitBunOptions = {}): BunPlugin {
   };
 }
 
+export const alloykit = alloykitBun;
 export const alloykitBunPostBundle = alloykitBun;
-export default alloykitBun;
+export default alloykit;

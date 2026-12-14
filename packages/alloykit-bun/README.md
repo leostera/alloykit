@@ -13,12 +13,12 @@ bun add -D @alloykit/bun
 ## Usage
 
 ```ts
-import { alloykitBun } from "@alloykit/bun";
+import { alloykit } from "@alloykit/bun";
 
 await Bun.build({
   entrypoints: ["src/index.ts"],
   plugins: [
-    alloykitBun({
+    alloykit({
       optimize: "balanced", // "size" | "balanced" | "speed"
     }),
   ],

@@ -182,5 +182,6 @@ export function alloykitEsbuild(options: AlloyKitEsbuildOptions = {}): Plugin {
   };
 }
 
+export const alloykit = alloykitEsbuild;
 export const alloykitEsbuildPostBundle = alloykitEsbuild;
-export default alloykitEsbuild;
+export default alloykit;

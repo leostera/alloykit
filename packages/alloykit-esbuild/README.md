@@ -12,13 +12,13 @@ npm install -D @alloykit/esbuild
 
 ```ts
 import * as esbuild from "esbuild";
-import { alloykitEsbuild } from "@alloykit/esbuild";
+import { alloykit } from "@alloykit/esbuild";
 
 await esbuild.build({
   entryPoints: ["src/index.ts"],
   bundle: true,
   plugins: [
-    alloykitEsbuild({
+    alloykit({
       target: "cloudflare-workerd-v8", // optional
       optimize: "balanced",            // "size" | "balanced" | "speed"
     }),

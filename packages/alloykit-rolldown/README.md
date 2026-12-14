@@ -14,12 +14,12 @@ npm install -D @alloykit/rolldown
 
 ```ts
 import { defineConfig } from "rolldown";
-import { alloykitRolldown } from "@alloykit/rolldown";
+import { alloykit } from "@alloykit/rolldown";
 
 export default defineConfig({
   input: "src/index.ts",
   plugins: [
-    alloykitRolldown({
+    alloykit({
       target: "nodejs-node-v8", // optional
       optimize: "balanced",     // "size" | "balanced" | "speed"
     }),

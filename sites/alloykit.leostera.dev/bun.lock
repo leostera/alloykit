@@ -15,6 +15,7 @@
         "zod": "^4.6.7",
       },
       "devDependencies": {
+        "@alloykit/vite": "^0.0.1",
         "@cloudflare/vite-plugin": "2.0.0-beta.v.17",
         "@cloudflare/workers-types": "^5.20261115.1",
         "@types/bun": "^1.4.4",
@@ -28,6 +29,10 @@
     },
   },
   "packages": {
+    "@alloykit/alloyc": ["@alloykit/alloyc@0.0.1", "", { "bin": { "alloyc": "bin/alloyc" } }, "sha512-Cp7U2EHy5rCuyMVqJ43Exn+AvrMHa3ii+L+p5d/cn8DRzzCfNkMtyKmqbR49qW2hF9dnuSqTEaVqmahLeelJ/Q=="],
+
+    "@alloykit/vite": ["@alloykit/vite@0.0.1", "", { "dependencies": { "@alloykit/alloyc": "0.0.1" }, "peerDependencies": { "vite": ">=5.0.0" } }, "sha512-LAJl6ie7Z/jgfIg9ZLcXtXmBcPTu0JP1nZOTDX7al5jm8M2MfTOQ9gyRO9RmaNDBvPC7X15zYg4ThFEIZn9vDA=="],
+
     "@cloudflare/build-output-utils": ["@cloudflare/build-output-utils@0.9.14", "", { "dependencies": { "@cloudflare/config": "0.32.1" } }, "sha512-rr28N/PxViQ/g3lKmmh4hFbSCD+e+gu5fDzo8Mve9/mO8+JCB9z2TFggTtpWn52qPRxBvyplT0rsXNdkNXPAGQ=="],
 
     "@cloudflare/config": ["@cloudflare/config@0.32.1", "", { "dependencies": { "zod": "4.6.6" } }, "sha512-ksIV3OtDJi6CbCWzQjmutFpMGKeALkueX21TyyQOs8NxS2v+DlBYoiYEKVeZOJ4eTDsTLoWyXcyJzOySgImTtg=="],
