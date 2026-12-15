@@ -4,7 +4,8 @@ use crate::codegen::{can_produce_text, element_prefix, element_suffix};
 use crate::ir::{
     format_js_number, format_static_style_number, hyphenate_style_name, is_raw_text_element,
     is_unitless_css_prop, is_valid_html_attr_name, is_void_element, map_react_prop_to_html,
-    ByteSpan, FastPathJsxSite, FastPathKeyIr, FastPathRefIr, HoistedPropObj, HoistedVNode,
+    ByteSpan, FastPathJsxSite, FastPathKeyIr, FastPathRefIr, FastPathTagIr, HoistedPropObj,
+    HoistedVNode,
     PropHtmlMapping, ReactError, ReactRuntimeRefs, ReactVersion, SsrAttrIr, SsrCallSite,
     SsrHelperFnIr, SsrMode, SsrNodeIr, StaticAttrVal, StyleEntryIr, StyleValueIr,
 };
@@ -4622,10 +4623,18 @@ impl<'a> JsxOptVisitor<'a, '_> {
         {
             match self.check_fast_path_site(call) {
                 Ok(site) => {
+                    let msg = match &site.tag {
+                        FastPathTagIr::StaticStr(tag) => {
+                            format!("Lowered intrinsic `{tag}` JSX call to monomorphic element object")
+                        }
+                        FastPathTagIr::Expr(_) => {
+                            "Lowered React 19 component/dynamic-tag JSX call to monomorphic element factory".to_string()
+                        }
+                    };
                     self.diagnostics.push(Diagnostic::compiled(
                         "react",
                         "react.jsx_fastpath.lowered",
-                        format!("Lowered intrinsic `{}` JSX call to monomorphic element object", site.tag),
+                        msg,
                         Some(call_span.as_tuple()),
                     ));
                     self.fast_path_sites.push(site);
@@ -4946,7 +4955,14 @@ impl<'a> JsxOptVisitor<'a, '_> {
                 Some(call_span),
             ));
         };
-        let Some(tag) = get_static_string(tag_expr) else {
+        let tag = if let Some(s) = get_static_string(tag_expr) {
+            FastPathTagIr::StaticStr(s)
+        } else if self.info.version == ReactVersion::React19 {
+            // React 19 `jsxProd(type, config, maybeKey)` never accesses `type.defaultProps`
+            // (class defaultProps moved to the reconciler), so lowering component/Fragment tags
+            // through our monomorphic element factory is 100% semantics-preserving.
+            FastPathTagIr::Expr(span_to_byte(call.arguments[0].span()))
+        } else {
             return Err(ReactError::fallback(
                 "react.jsx_fastpath.dynamic_tag",
                 "non-intrinsic component/dynamic tag falls back to jsx runtime",
@@ -4970,10 +4986,22 @@ impl<'a> JsxOptVisitor<'a, '_> {
 
         let ref_val = self.validate_fast_path_props(obj, call_span)?;
         let key = self.validate_fast_path_key(call.arguments.get(2), obj, call_span)?;
+        if matches!(ref_val, FastPathRefIr::React19SimpleIdent(_))
+            && matches!(
+                key,
+                FastPathKeyIr::DynamicExpr(_) | FastPathKeyIr::DynamicExprSpan(_)
+            )
+        {
+            return Err(ReactError::fallback(
+                "react.jsx_fastpath.dynamic_ref",
+                "complex key with React 19 ref falls back to preserve ref read timing",
+                Some(call_span),
+            ));
+        }
 
         Ok(FastPathJsxSite {
             call_span,
-            props_span: span_to_byte(obj.span),
+            props_span: span_to_byte(call.arguments[1].span()),
             tag,
             key,
             ref_val,
@@ -5085,17 +5113,9 @@ impl<'a> JsxOptVisitor<'a, '_> {
         {
             return Ok(FastPathKeyIr::DynamicIdent(id.name.to_string()));
         }
-        if object_is_side_effect_free(props_obj) {
-            let sp = u.span();
-            return Ok(FastPathKeyIr::DynamicExpr(
-                self.ctx.source[sp.start as usize..sp.end as usize].to_string(),
-            ));
-        }
-        Err(ReactError::fallback(
-            "react.jsx_fastpath.dynamic_key",
-            "dynamic key with potentially side-effectful props falls back to preserve evaluation order",
-            Some(call_span),
-        ))
+        // Factory-based lowering `_jx(tag, props, _rk(keyExpr))` evaluates `tag`, then `props`,
+        // then `keyExpr` in exact left-to-right call order — safe even when `props` has side effects!
+        Ok(FastPathKeyIr::DynamicExprSpan(span_to_byte(arg.span())))
     }
 }
 
@@ -5380,31 +5400,4 @@ fn object_mutates_ident(obj: &ObjectExpression<'_>, name: &str) -> bool {
             true
         }
     })
-}
-
-fn object_is_side_effect_free(obj: &ObjectExpression<'_>) -> bool {
-    obj.properties.iter().all(|prop| {
-        let ObjectPropertyKind::ObjectProperty(p) = prop else {
-            return false;
-        };
-        expr_is_side_effect_free(&p.value)
-    })
-}
-
-fn expr_is_side_effect_free(expr: &Expression<'_>) -> bool {
-    let u = unwrap_parens(expr);
-    if is_pure_constant_literal(u) {
-        return true;
-    }
-    match u {
-        Expression::Identifier(_)
-        | Expression::ArrowFunctionExpression(_)
-        | Expression::FunctionExpression(_) => true,
-        Expression::ArrayExpression(a) => a
-            .elements
-            .iter()
-            .all(|el| el.as_expression().is_some_and(expr_is_side_effect_free)),
-        Expression::ObjectExpression(o) => object_is_side_effect_free(o),
-        _ => false,
-    }
 }

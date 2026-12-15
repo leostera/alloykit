@@ -6,7 +6,10 @@ use oxc_ast_visit::{walk, Visit};
 use rustc_hash::FxHashMap;
 
 const MIN_STRING_POOL_BYTES: usize = 32;
+const MIN_FREQ_STRING_POOL_BYTES: usize = 12;
+const MIN_FREQ_STRING_COUNT: usize = 6;
 const MIN_STRING_NET_SAVINGS: usize = 24;
+const MIN_FREQ_STRING_NET_SAVINGS: usize = 48;
 const MIN_DUP_STR_ARRAY_LEN: usize = 8;
 const MIN_SINGLE_STR_ARRAY_LEN: usize = 16;
 const MIN_STR_ARRAY_NET_SAVINGS: usize = 24;
@@ -86,18 +89,32 @@ pub fn run_const_pool_pass(program: &Program<'_>, source: &str) -> ConstPoolOutp
         }
     }
 
-    // 2. Pool long duplicate string literals (net raw byte savings >= 24 B).
+    // 2. Pool duplicate string literals:
+    //    - Long strings (>= 32 B, count >= 2, net raw byte savings >= 24 B)
+    //    - High-frequency medium strings (12..32 B, count >= 6, net post-mangle savings >= 48 B),
+    //      capturing repeated SVG paths / CSS tokens / MIME types like `"M0 0h24v24H0z"` or `"currentColor"`.
     let mut str_list: Vec<(String, Vec<(usize, usize)>)> = scan
         .string_groups
         .into_iter()
         .filter(|(raw, spans)| {
-            if spans.len() < 2 || raw.len() < MIN_STRING_POOL_BYTES {
-                return false;
+            if raw.len() >= MIN_STRING_POOL_BYTES {
+                if spans.len() < 2 {
+                    return false;
+                }
+                let ident_len = str_prefix.len() + 2;
+                let orig_bytes = spans.len() * raw.len();
+                let new_bytes = raw.len() + ident_len + 2 + spans.len() * ident_len;
+                orig_bytes >= new_bytes + MIN_STRING_NET_SAVINGS
+            } else if raw.len() >= MIN_FREQ_STRING_POOL_BYTES && spans.len() >= MIN_FREQ_STRING_COUNT
+            {
+                let mangled_ident_len = 3;
+                let orig_bytes = spans.len() * raw.len();
+                let new_bytes =
+                    raw.len() + mangled_ident_len + 2 + spans.len() * mangled_ident_len;
+                orig_bytes >= new_bytes + MIN_FREQ_STRING_NET_SAVINGS
+            } else {
+                false
             }
-            let ident_len = str_prefix.len() + 2;
-            let orig_bytes = spans.len() * raw.len();
-            let new_bytes = raw.len() + ident_len + 2 + spans.len() * ident_len;
-            orig_bytes >= new_bytes + MIN_STRING_NET_SAVINGS
         })
         .collect();
     str_list.sort_by_key(|(_, spans)| spans[0].0);
@@ -411,7 +428,7 @@ impl<'a> Visit<'a> for PoolScanner<'a> {
     fn visit_string_literal(&mut self, s: &oxc_ast::ast::StringLiteral<'a>) {
         let sp = s.span;
         let len = (sp.end - sp.start) as usize;
-        if len < MIN_STRING_POOL_BYTES {
+        if len < MIN_FREQ_STRING_POOL_BYTES {
             return;
         }
         let raw = self.source[sp.start as usize..sp.end as usize].to_string();
@@ -486,6 +503,35 @@ export function inLoop(n) {
         assert!(
             code.contains(",\" \")"),
             "must pass explicit space delimiter argument:\n{code}"
+        );
+    }
+
+    #[test]
+    fn pools_high_frequency_medium_strings_but_skips_low_frequency_ones() {
+        let src = r#"export function icons() {
+  return [
+    { d: "M0 0h24v24H0z", fill: "currentColor" },
+    { d: "M0 0h24v24H0z", fill: "currentColor" },
+    { d: "M0 0h24v24H0z", fill: "currentColor" },
+    { d: "M0 0h24v24H0z", fill: "currentColor" },
+    { d: "M0 0h24v24H0z", fill: "currentColor" },
+    { d: "M0 0h24v24H0z", fill: "currentColor" },
+    { d: "M0 0h24v24H0z", fill: "currentColor" },
+    { d: "M0 0h24v24H0z", fill: "rareToken123" },
+    { d: "M0 0h24v24H0z", fill: "rareToken123" }
+  ];
+}"#;
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, src, SourceType::mjs()).parse();
+        let out = run_const_pool_pass(&parsed.program, src);
+        assert_eq!(out.pooled_strings, 2, "must pool both 9x and 7x medium strings");
+        let code = apply_text_edits(src, &out.edits);
+        assert!(code.contains("const __ak_sp0=\"M0 0h24v24H0z\""), "got:\n{code}");
+        assert!(code.contains("\"currentColor\""), "got:\n{code}");
+        assert_eq!(
+            code.matches("\"rareToken123\"").count(),
+            2,
+            "2x medium string must stay unpooled:\n{code}"
         );
     }
 }

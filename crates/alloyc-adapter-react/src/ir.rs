@@ -224,6 +224,10 @@ pub enum FastPathKeyIr {
     StaticStr(String),
     DynamicIdent(String),
     DynamicExpr(String),
+    /// In-place span of the 3rd argument (`maybeKey`), wrapped in a shared key coercer helper
+    /// inside a factory call (`_jx(tag, props, _rk(keyExpr))`) so `props` evaluates before `key`
+    /// with zero per-site closure allocation and zero overlap with nested sub-expressions.
+    DynamicExprSpan(ByteSpan),
 }
 
 /// Ref value for JSX runtime fast-path lowering (React 19 allows simple refs in props).
@@ -233,12 +237,20 @@ pub enum FastPathRefIr {
     React19SimpleIdent(String),
 }
 
-/// A dynamic `jsx("tag", props, key?)` / `jsxs(...)` site lowered via non-overlapping boundary edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FastPathTagIr {
+    StaticStr(String),
+    /// React 19 component/Fragment/expression tag span (safe because React 19 `jsxProd` never
+    /// reads `type.defaultProps`, and factory lowering preserves left-to-right arg eval order).
+    Expr(ByteSpan),
+}
+
+/// A dynamic `jsx(tag, props, key?)` / `jsxs(...)` site lowered via non-overlapping boundary edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FastPathJsxSite {
     pub call_span: ByteSpan,
     pub props_span: ByteSpan,
-    pub tag: String,
+    pub tag: FastPathTagIr,
     pub key: FastPathKeyIr,
     pub ref_val: FastPathRefIr,
     pub version: ReactVersion,

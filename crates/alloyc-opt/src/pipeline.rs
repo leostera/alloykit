@@ -307,6 +307,48 @@ fn finish_from_parsed<'a>(
                 const_fold_ms: best.const_fold_ms,
                 minify_ms: round_ms(t_dm.elapsed()),
             };
+            // When full Balanced/Speed const-fold exceeded the gzip budget (e.g. due to
+            // size-expanding speed passes like deforest/inline/loop_unswitch/specialize on
+            // large browser SPA chunks), try the size-monotone pass subset (`OptimizePreset::Size`)
+            // before reverting all the way to `const_fold_sites = 0`!
+            if options.target.optimize != OptimizePreset::Size {
+                let mut size_target = options.target;
+                size_target.optimize = OptimizePreset::Size;
+                let size_opts = CompileOptions {
+                    target: size_target,
+                    ..*options
+                };
+                let mut size_chain = b_chain.clone();
+                let size_alloc = Allocator::default();
+                let size_parsed =
+                    Parser::new(&size_alloc, code, SourceType::mjs()).parse();
+                if size_parsed.diagnostics.is_empty()
+                    && let Ok((size_cand, _, size_ran)) = finish_from_parsed_inner(
+                        &size_alloc,
+                        size_parsed.program,
+                        code,
+                        initial_code,
+                        &mut size_chain,
+                        &size_opts,
+                        parsed_input_map,
+                    )
+                    && size_ran
+                {
+                    let size_cost = (gzip_size(size_cand.code.as_bytes()), size_cand.code.len());
+                    // Require a clear gzip improvement (>= 0.1%, capped at 1 KiB) over `best_cost`
+                    // so minor miniz_oxide vs zlib level-9 variance on multi-MB chunks cannot flip
+                    // a tie into a net gzip regression.
+                    let min_gain = (best_cost.0 / 1000).clamp(1, 1024);
+                    if size_cost.0 + min_gain <= best_cost.0 {
+                        best_cost = size_cost;
+                        *chain = size_chain;
+                        best = FinishOutput {
+                            const_fold_ms: best.const_fold_ms + size_cand.const_fold_ms,
+                            ..size_cand
+                        };
+                    }
+                }
+            }
         }
     }
 

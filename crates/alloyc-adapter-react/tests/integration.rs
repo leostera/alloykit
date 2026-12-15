@@ -1111,3 +1111,88 @@ export function Card(p) {
         "Browser Speed preset must enable jsx_fastpath lowering"
     );
 }
+
+#[test]
+fn react19_lowers_component_tags_and_side_effectful_dynamic_keys_preserving_eval_order() {
+    let r19_src = r#"
+function __commonJS(cb) {
+  let mod;
+  return () => (mod || Object.values(cb)[0]((mod = { exports: {} }).exports), mod.exports);
+}
+var require_jsx = __commonJS({
+  "node_modules/react/cjs/react-jsx-runtime.production.js"(exports) {
+    var l = Symbol.for("react.transitional.element");
+    exports.jsx = function(c, a, g) {
+      return { $$typeof: l, type: c, key: g !== void 0 ? "" + g : null, ref: a.ref !== void 0 ? a.ref : null, props: a };
+    };
+    exports.jsxs = exports.jsx;
+  }
+});
+var import_jsx = require_jsx();
+
+function Item(props) { return props; }
+export function renderList(log, items) {
+  return items.map((it) =>
+    import_jsx.jsx(
+      (log.push("tag:" + it.id), Item),
+      { value: (log.push("prop:" + it.id), it.v), child: import_jsx.jsx("span", { children: it.v }) },
+      (log.push("key:" + it.id), it.k)
+    )
+  );
+}
+"#;
+    let (out, res) = transform_only(r19_src, None);
+    assert!(
+        res.compiled_sites >= 2,
+        "React 19 must lower both component tag and nested intrinsic JSX:\n{out}"
+    );
+    assert!(
+        !res.diagnostics
+            .iter()
+            .any(|d| d.code == "react.jsx_fastpath.dynamic_tag" || d.code == "react.jsx_fastpath.dynamic_key"),
+        "React 19 component tag + dynamic key must not fall back: {:?}",
+        res.diagnostics
+    );
+
+    let check = eval_node_esm(
+        &out,
+        r#"
+const log = [];
+const els = renderList(log, [{ id: 1, v: "a", k: 42 }, { id: 2, v: "b", k: undefined }]);
+if (log.join(",") !== "tag:1,prop:1,key:1,tag:2,prop:2,key:2") {
+  throw new Error("eval order mismatch: " + log.join(","));
+}
+if (els[0].$$typeof !== Symbol.for("react.transitional.element")) throw new Error("bad $$typeof");
+if (els[0].key !== "42" || els[1].key !== null) throw new Error("bad keys: " + els[0].key + "," + els[1].key);
+if (els[0].ref !== null || els[0].props.child.type !== "span") throw new Error("bad child/ref");
+console.log("R19_COMP_OK");
+"#,
+    );
+    assert_eq!(check.trim(), "R19_COMP_OK");
+
+    // React 18 MUST still fall back on component tags (because React 18 jsxProd resolves defaultProps).
+    let r18_src = r#"
+function __commonJS(cb) {
+  let mod;
+  return () => (mod || Object.values(cb)[0]((mod = { exports: {} }).exports), mod.exports);
+}
+var require_jsx = __commonJS({
+  "node_modules/react/cjs/react-jsx-runtime.production.min.js"(exports) {
+    var l = Symbol.for("react.element");
+    exports.jsx = function(c, a, g) {
+      return { $$typeof: l, type: c, key: g !== void 0 ? "" + g : null, ref: null, props: a, _owner: null };
+    };
+    exports.jsxs = exports.jsx;
+  }
+});
+var import_jsx = require_jsx();
+function Item(p) { return p; }
+export function renderOne(v) { return import_jsx.jsx(Item, { v }); }
+"#;
+    let (_out18, res18) = transform_only(r18_src, None);
+    assert_eq!(res18.compiled_sites, 0, "React 18 must NOT lower component tag");
+    assert!(
+        res18.diagnostics.iter().any(|d| d.code == "react.jsx_fastpath.dynamic_tag"),
+        "React 18 component tag must emit dynamic_tag fallback"
+    );
+}

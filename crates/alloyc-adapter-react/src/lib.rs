@@ -14,10 +14,10 @@ pub mod ir;
 
 use crate::analyze::{analyze_with_origins, detect_react_module, CjsModuleKind, ReactBindingKind, VNodeOrigins};
 use crate::codegen::{
-    emit_fast_path_factory_call, emit_fast_path_factory_init, emit_fast_path_prefix,
+    emit_fast_path_factory_edits, emit_fast_path_factory_init, emit_fast_path_prefix,
     emit_fast_path_suffix, emit_react_runtime, emit_ssr_helper_fn, emit_ssr_root,
 };
-use crate::ir::{ReactRuntimeFeature, ReactRuntimeRefs, ReactVersion};
+use crate::ir::{FastPathKeyIr, FastPathTagIr, ReactRuntimeFeature, ReactRuntimeRefs, ReactVersion};
 use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter, DiscoveredSymbol, ExportOrigin};
 use alloyc_mir::{pick_safe_prefix, TextEdit};
 use rustc_hash::FxHashSet;
@@ -211,8 +211,17 @@ impl BundleAdapter for ReactAdapter {
             compiled_sites += 1;
         }
 
-        let use_jsx_factory = ctx.target.optimize != alloyc_air::OptimizePreset::Speed
-            && analysis.fast_path_sites.len() >= 8;
+        let has_factory_required_site = analysis.fast_path_sites.iter().any(|s| {
+            matches!(s.tag, FastPathTagIr::Expr(_))
+                || matches!(s.key, FastPathKeyIr::DynamicExprSpan(_))
+        });
+        let has_dynamic_key_span = analysis
+            .fast_path_sites
+            .iter()
+            .any(|s| matches!(s.key, FastPathKeyIr::DynamicExprSpan(_)));
+        let use_jsx_factory = has_factory_required_site
+            || (ctx.target.optimize != alloyc_air::OptimizePreset::Speed
+                && analysis.fast_path_sites.len() >= 8);
         let jsx_factory_var = if use_jsx_factory {
             used_runtime.insert(ReactRuntimeFeature::ElementSymbol);
             let var_name = format!("{}_jx", refs.prefix);
@@ -222,13 +231,22 @@ impl BundleAdapter for ReactAdapter {
         } else {
             None
         };
+        let key_helper_var = if has_dynamic_key_span {
+            let var_name = format!("{}_rk", refs.prefix);
+            prelude.declare(&var_name, "(k=>k!==void 0?\"\"+k:null)", None);
+            Some(var_name)
+        } else {
+            None
+        };
 
         for site in &analysis.fast_path_sites {
             used_runtime.insert(ReactRuntimeFeature::ElementSymbol);
             if let Some(ref fvar) = jsx_factory_var {
-                let (pfx, sfx) = emit_fast_path_factory_call(site, fvar);
-                edits.push(TextEdit::new(site.call_span.start, site.props_span.start, pfx));
-                edits.push(TextEdit::new(site.props_span.end, site.call_span.end, sfx));
+                for (start, end, text) in
+                    emit_fast_path_factory_edits(site, fvar, key_helper_var.as_deref())
+                {
+                    edits.push(TextEdit::new(start, end, text));
+                }
             } else {
                 edits.push(TextEdit::new(
                     site.call_span.start,

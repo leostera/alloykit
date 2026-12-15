@@ -1,7 +1,7 @@
 //! JS code generation for React 18/19 fast-path elements, hoisted constants, and AOT SSR HTML.
 
 use crate::ir::{
-    escape_html, format_static_attr, FastPathJsxSite, FastPathKeyIr, FastPathRefIr,
+    escape_html, format_static_attr, FastPathJsxSite, FastPathKeyIr, FastPathRefIr, FastPathTagIr,
     ReactRuntimeFeature, ReactRuntimeRefs, ReactVersion, SsrAttrIr, SsrHelperFnIr, SsrMode,
     SsrNodeIr, StyleEntryIr, StyleValueIr,
 };
@@ -129,10 +129,13 @@ fn emit_child_hydrate_fn(refs: &ReactRuntimeRefs) -> String {
 pub fn emit_fast_path_prefix(site: &FastPathJsxSite, refs: &ReactRuntimeRefs) -> String {
     let key_js = emit_fast_path_key(&site.key);
     let ref_js = emit_fast_path_ref(&site.ref_val);
+    let FastPathTagIr::StaticStr(ref tag) = site.tag else {
+        unreachable!("FastPathTagIr::Expr must be lowered through emit_fast_path_factory_call");
+    };
     format!(
         "({{$$typeof:{},type:{},key:{key_js},ref:{ref_js},props:",
         refs.el_sym,
-        js_string_literal(&site.tag),
+        js_string_literal(tag),
     )
 }
 
@@ -159,18 +162,56 @@ pub fn emit_fast_path_factory_init(version: ReactVersion, refs: &ReactRuntimeRef
     }
 }
 
-/// Emit `<fn_var>("tag",` prefix and optional `,key[,ref])` suffix for factory-lowered JSX sites.
-pub fn emit_fast_path_factory_call(
+/// Emit `<fn_var>("tag",` (or `<fn_var>(` for expression tags) prefix and trailing edits.
+/// For `DynamicExprSpan(key_span)`, returns two trailing edits wrapping the in-place key expression
+/// in `key_helper_var(...)` without overlapping nested expressions inside `key_span`.
+pub fn emit_fast_path_factory_edits(
     site: &FastPathJsxSite,
     factory_var: &str,
-) -> (String, String) {
-    let prefix = format!("{factory_var}({},", js_string_literal(&site.tag));
-    let suffix = match (&site.key, &site.ref_val) {
-        (FastPathKeyIr::Null, FastPathRefIr::Null) => ")".to_string(),
-        (k, FastPathRefIr::Null) => format!(",{})", emit_fast_path_key(k)),
-        (k, r) => format!(",{},{})", emit_fast_path_key(k), emit_fast_path_ref(r)),
+    key_helper_var: Option<&str>,
+) -> Vec<(usize, usize, String)> {
+    let (prefix_end, prefix) = match &site.tag {
+        FastPathTagIr::StaticStr(tag) => (
+            site.props_span.start,
+            format!("{factory_var}({},", js_string_literal(tag)),
+        ),
+        FastPathTagIr::Expr(tag_span) => (tag_span.start, format!("{factory_var}(")),
     };
-    (prefix, suffix)
+    let mut edits = vec![(site.call_span.start, prefix_end, prefix)];
+    match (&site.key, &site.ref_val) {
+        (FastPathKeyIr::DynamicExprSpan(key_span), FastPathRefIr::Null) => {
+            let rk = key_helper_var.expect("key_helper_var required for DynamicExprSpan");
+            edits.push((site.props_span.end, key_span.start, format!(",{rk}(")));
+            edits.push((key_span.end, site.call_span.end, "))".to_string()));
+        }
+        (FastPathKeyIr::DynamicExprSpan(key_span), r) => {
+            let rk = key_helper_var.expect("key_helper_var required for DynamicExprSpan");
+            edits.push((site.props_span.end, key_span.start, format!(",{rk}(")));
+            edits.push((
+                key_span.end,
+                site.call_span.end,
+                format!("),{})", emit_fast_path_ref(r)),
+            ));
+        }
+        (FastPathKeyIr::Null, FastPathRefIr::Null) => {
+            edits.push((site.props_span.end, site.call_span.end, ")".to_string()));
+        }
+        (k, FastPathRefIr::Null) => {
+            edits.push((
+                site.props_span.end,
+                site.call_span.end,
+                format!(",{})", emit_fast_path_key(k)),
+            ));
+        }
+        (k, r) => {
+            edits.push((
+                site.props_span.end,
+                site.call_span.end,
+                format!(",{},{})", emit_fast_path_key(k), emit_fast_path_ref(r)),
+            ));
+        }
+    }
+    edits
 }
 
 /// Emit a complete monomorphic inline React element literal for a hoisted static VNode.
@@ -208,6 +249,9 @@ fn emit_fast_path_key(key: &FastPathKeyIr) -> String {
         FastPathKeyIr::DynamicIdent(id) => format!("({id}!==void 0?\"\"+{id}:null)"),
         FastPathKeyIr::DynamicExpr(expr) => {
             format!("((__k=>__k!==void 0?\"\"+__k:null)({expr}))")
+        }
+        FastPathKeyIr::DynamicExprSpan(_) => {
+            unreachable!("DynamicExprSpan must be lowered through emit_fast_path_factory_edits")
         }
     }
 }
