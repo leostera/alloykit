@@ -1,0 +1,15 @@
+{
+  "name": "alloykit-bench-generic",
+  "private": true,
+  "type": "module",
+  "description": "Adapter-free bundles that measure the generic optimizer and give per-app headroom (coverage, compile share).",
+  "dependencies": {
+    "hono": "^4",
+    "marked": "^15",
+    "prettier": "^3",
+    "react": "^19",
+    "react-dom": "^19",
+    "terser": "^5",
+    "zod": "^3"
+  }
+}

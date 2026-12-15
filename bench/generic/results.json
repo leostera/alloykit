@@ -1,0 +1,133 @@
+{
+  "timestamp": "2026-12-15T22:43:15.605Z",
+  "target": "nodejs-node-v8",
+  "pairs": 5,
+  "node": "v26.3.0",
+  "rows": [
+    {
+      "app": "prettier",
+      "rawBytes": [
+        1213883,
+        1397001
+      ],
+      "gzipBytes": [
+        305358,
+        302158
+      ],
+      "executedPct": 59.4,
+      "compileSharePct": 51,
+      "node": {
+        "parity": true,
+        "importRatio": 0.81,
+        "workRatio": 0.9,
+        "rssRatio": 0.91
+      },
+      "bun": {
+        "parity": true,
+        "importRatio": 0.86,
+        "workRatio": 0.9,
+        "rssRatio": 1.03
+      }
+    },
+    {
+      "app": "reactssr",
+      "rawBytes": [
+        226042,
+        214589
+      ],
+      "gzipBytes": [
+        68299,
+        65572
+      ],
+      "executedPct": 15.8,
+      "compileSharePct": 22,
+      "node": {
+        "parity": true,
+        "importRatio": 0.92,
+        "workRatio": 0.92,
+        "rssRatio": 0.99
+      },
+      "bun": {
+        "parity": true,
+        "importRatio": 1.16,
+        "workRatio": 1.05,
+        "rssRatio": 1.02
+      }
+    },
+    {
+      "app": "terser",
+      "rawBytes": [
+        515061,
+        486488
+      ],
+      "gzipBytes": [
+        140486,
+        137209
+      ],
+      "executedPct": 52.9,
+      "compileSharePct": 40,
+      "node": {
+        "parity": true,
+        "importRatio": 0.98,
+        "workRatio": 0.94,
+        "rssRatio": 1.02
+      },
+      "bun": {
+        "parity": true,
+        "importRatio": 1.32,
+        "workRatio": 1.02,
+        "rssRatio": 0.98
+      }
+    },
+    {
+      "app": "honozod",
+      "rawBytes": [
+        80131,
+        78166
+      ],
+      "gzipBytes": [
+        21755,
+        21256
+      ],
+      "executedPct": 25.2,
+      "compileSharePct": 50,
+      "node": {
+        "parity": true,
+        "importRatio": 1.06,
+        "workRatio": 1.01,
+        "rssRatio": 0.99
+      },
+      "bun": {
+        "parity": true,
+        "importRatio": 1.06,
+        "workRatio": 1.14,
+        "rssRatio": 0.99
+      }
+    },
+    {
+      "app": "marked",
+      "rawBytes": [
+        39273,
+        38648
+      ],
+      "gzipBytes": [
+        11983,
+        11841
+      ],
+      "executedPct": 61.4,
+      "compileSharePct": 28,
+      "node": {
+        "parity": true,
+        "importRatio": 0.94,
+        "workRatio": 1.1,
+        "rssRatio": 1
+      },
+      "bun": {
+        "parity": true,
+        "importRatio": 0.77,
+        "workRatio": 0.99,
+        "rssRatio": 0.98
+      }
+    }
+  ]
+}
