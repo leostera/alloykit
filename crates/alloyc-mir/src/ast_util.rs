@@ -313,7 +313,9 @@ pub fn try_eval_static_json(expr: &Expression<'_>) -> Option<serde_json::Value> 
                 }
                 let key = match &p.key {
                     PropertyKey::StaticIdentifier(id) => id.name.as_str().to_string(),
-                    PropertyKey::StringLiteral(s) => s.value.as_str()?.to_string(),
+                    PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                        s.value.as_str()?.to_string()
+                    }
                     _ => return None,
                 };
                 if key == "__proto__" || !seen.insert(key.clone()) {

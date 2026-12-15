@@ -274,6 +274,10 @@ pub enum SchemaIr {
         #[serde(default)]
         msg: Option<String>,
     },
+    SuperRefine {
+        inner: Box<SchemaIr>,
+        refine_js: String,
+    },
     CustomTransform {
         inner: Box<SchemaIr>,
         transform_js: String,
@@ -340,6 +344,18 @@ impl SchemaIr {
                 match crate::closed_fn::verify_closed_pure_fn(predicate_js) {
                     Some(clean) => {
                         *predicate_js = clean;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            SchemaIr::SuperRefine { inner, refine_js } => {
+                if !inner.verify_closed_fns() {
+                    return false;
+                }
+                match crate::closed_fn::verify_closed_pure_fn(refine_js) {
+                    Some(clean) => {
+                        *refine_js = clean;
                         true
                     }
                     None => false,

@@ -28,6 +28,7 @@ fn schema_can_accept_undefined(schema: &SchemaIr) -> bool {
         | SchemaIr::Readonly { inner }
         | SchemaIr::NonOptional { inner }
         | SchemaIr::CustomCheck { inner, .. }
+        | SchemaIr::SuperRefine { inner, .. }
         | SchemaIr::CustomTransform { inner, .. }
         | SchemaIr::NotOneOf { inner, .. }
         | SchemaIr::YupCoerce { inner, .. } => schema_can_accept_undefined(inner),
@@ -78,6 +79,10 @@ struct EmitState {
     regexes: Vec<RegexBinding>,
     hoisted_fns: Vec<(String, String)>,
     rec_fns: FxHashMap<usize, String>,
+    /// Bottom-up DAG hash-consing cache: identical generated validator bodies share one function
+    /// (collapses repeated `z.string()`, `z.string().optional()`, shared sub-schemas like
+    /// `descriptorSchema` referenced N times across unions/arrays into a single monomorphic fn).
+    body_cache: FxHashMap<String, String>,
     decls: String,
 }
 
@@ -88,6 +93,8 @@ struct EmitCtx<'a> {
     fail_fn: &'a str,
     err_path: &'a str,
     err_issues: &'a str,
+    ref_issues: &'a str,
+    has_super_refine: bool,
     pre_fn: &'a str,
     collect_all_issues: bool,
     email_re_var: &'a str,
@@ -101,7 +108,11 @@ pub const VALIBOT_SHARED_HELPERS: &str = "\nfunction __ak_vpath(p){if(!p||!p.len
 /// Uses a lazily-initialized shared prototype extending `Error.prototype` with lazy `message`
 /// and `stack` getters and prototype `.flatten()`/`.format()` methods (Audit #17 P5: ~6 ns/op
 /// on invalid `safeParse` vs ~1845 ns/op eager `new Error(JSON.stringify(iss))`).
-pub const ZOD_SHARED_HELPERS: &str = "\nfunction __ak_zt(v){if(v===null)return\"null\";if(Array.isArray(v))return\"array\";const t=typeof v;if(t===\"number\"&&Number.isNaN(v))return\"NaN\";if(t===\"object\"&&v.constructor&&v.constructor.name&&v.constructor.name!==\"Object\")return v.constructor.name;return t}\nfunction __ak_zerr(a,m,p){let z=__ak_zerr._p;if(!z){z=Object.create(Error.prototype);Object.defineProperties(z,{name:{value:\"ZodError\",writable:true,configurable:true},message:{get(){return JSON.stringify(this.issues,null,2)},set(v){Object.defineProperty(this,\"message\",{value:v,writable:true,enumerable:true,configurable:true})},enumerable:true,configurable:true},stack:{get(){const s=new Error(this.message).stack;Object.defineProperty(this,\"stack\",{value:s,writable:true,configurable:true});return s},set(v){Object.defineProperty(this,\"stack\",{value:v,writable:true,configurable:true})},configurable:true},toJSON:{value(){return{name:this.name,message:this.message}},writable:true,configurable:true},flatten:{value(mp){const fe=[],fl={},iss=this.issues;for(let i=0;i<iss.length;i++){const x=iss[i],v=mp?mp(x):x.message;if(x.path&&x.path.length){const k=x.path[0];(fl[k]||(fl[k]=[])).push(v)}else fe.push(v)}return{formErrors:fe,fieldErrors:fl}},writable:true,configurable:true},format:{value(mp){const f={_errors:[]},iss=this.issues;for(let i=0;i<iss.length;i++){const x=iss[i],v=mp?mp(x):x.message;let cur=f;const pt=x.path||[];for(let j=0;j<pt.length;j++){const k=pt[j];if(!cur[k])cur[k]={_errors:[]};cur=cur[k]}cur._errors.push(v)}return f},writable:true,configurable:true}});__ak_zerr._p=z}const e=Object.create(z);e.issues=(a&&a.length)?a:[{code:\"custom\",path:p||[],message:m}];return e}\n";
+pub const ZOD_SHARED_HELPERS: &str = "\nfunction __ak_zt(v){if(v===null)return\"null\";if(Array.isArray(v))return\"array\";const t=typeof v;if(t===\"number\"&&Number.isNaN(v))return\"NaN\";if(t===\"object\"&&v.constructor&&v.constructor.name&&v.constructor.name!==\"Object\")return v.constructor.name;return t}\nfunction __ak_ZodError(a){if(!__ak_zerr._p)__ak_zerr([]);const e=Object.create(__ak_ZodError.prototype);e.issues=Array.isArray(a)?a:[];return e}\nfunction __ak_zerr(a,m,p){let z=__ak_zerr._p;if(!z){z=Object.create(Error.prototype);Object.defineProperties(z,{constructor:{value:__ak_ZodError,writable:true,configurable:true},name:{value:\"ZodError\",writable:true,configurable:true},message:{get(){return JSON.stringify(this.issues,null,2)},set(v){Object.defineProperty(this,\"message\",{value:v,writable:true,enumerable:true,configurable:true})},enumerable:true,configurable:true},stack:{get(){const s=new Error(this.message).stack;Object.defineProperty(this,\"stack\",{value:s,writable:true,configurable:true});return s},set(v){Object.defineProperty(this,\"stack\",{value:v,writable:true,configurable:true})},configurable:true},toJSON:{value(){return{name:this.name,message:this.message}},writable:true,configurable:true},flatten:{value(mp){const fe=[],fl={},iss=this.issues;for(let i=0;i<iss.length;i++){const x=iss[i],v=mp?mp(x):x.message;if(x.path&&x.path.length){const k=x.path[0];(fl[k]||(fl[k]=[])).push(v)}else fe.push(v)}return{formErrors:fe,fieldErrors:fl}},writable:true,configurable:true},format:{value(mp){const f={_errors:[]},iss=this.issues;for(let i=0;i<iss.length;i++){const x=iss[i],v=mp?mp(x):x.message;let cur=f;const pt=x.path||[];for(let j=0;j<pt.length;j++){const k=pt[j];if(!cur[k])cur[k]={_errors:[]};cur=cur[k]}cur._errors.push(v)}return f},writable:true,configurable:true}});__ak_ZodError.prototype=z;__ak_zerr._p=z}const e=Object.create(z);e.issues=(a&&a.length)?a:[{code:\"custom\",path:p||[],message:m}];return e}\n";
+
+/// Lightweight Zod v4 `prettifyError` helper emitted only when user code invokes `prettifyError`
+/// alongside 100% AOT-compiled Zod schemas. Matches Zod v4.4+ formatting character-for-character.
+pub const ZOD_PRETTIFY_HELPER: &str = "\nfunction __ak_zpretty(e){const t=[],r=[...(e&&e.issues||[])].sort((n,o)=>(n.path??[]).length-(o.path??[]).length);for(let i=0;i<r.length;i++){const n=r[i];t.push(\"\\u2716 \"+n.message);if(n.path&&n.path.length){const p=[];for(let j=0;j<n.path.length;j++){const raw=n.path[j],k=typeof raw===\"object\"&&raw!==null?raw.key:raw;if(typeof k===\"number\")p.push(\"[\"+k+\"]\");else if(typeof k===\"symbol\")p.push(\"[\"+JSON.stringify(String(k))+\"]\");else if(/[^\\w$]/.test(k))p.push(\"[\"+JSON.stringify(k)+\"]\");else{if(p.length)p.push(\".\");p.push(k)}}t.push(\"  \\u2192 at \"+p.join(\"\"))}}return t.join(\"\\n\")}\n";
 
 /// Emit a zero-eval, monomorphic, V8/JSC-optimized Zod-compatible parser object expression
 /// supporting `.parse`, `.safeParse`, `.parseAsync`, `.safeParseAsync`, `.is`, and Standard Schema v1 (`~standard`).
@@ -253,6 +264,46 @@ fn emit_stringify_node(
     fn_name
 }
 
+fn ir_has_super_refine(ir: &SchemaIr) -> bool {
+    match ir {
+        SchemaIr::SuperRefine { .. } => true,
+        SchemaIr::Optional { inner }
+        | SchemaIr::ExactOptional { inner }
+        | SchemaIr::Nullable { inner }
+        | SchemaIr::NonOptional { inner }
+        | SchemaIr::Readonly { inner }
+        | SchemaIr::Default { inner, .. }
+        | SchemaIr::Prefault { inner, .. }
+        | SchemaIr::Catch { inner, .. }
+        | SchemaIr::CustomCheck { inner, .. }
+        | SchemaIr::CustomTransform { inner, .. }
+        | SchemaIr::NotOneOf { inner, .. }
+        | SchemaIr::YupCoerce { inner, .. } => ir_has_super_refine(inner),
+        SchemaIr::Array { element, .. } => ir_has_super_refine(element),
+        SchemaIr::Tuple { items, rest } => {
+            items.iter().any(ir_has_super_refine) || rest.as_deref().is_some_and(ir_has_super_refine)
+        }
+        SchemaIr::Object {
+            fields, catchall, ..
+        } => {
+            fields.iter().any(|f| ir_has_super_refine(&f.schema))
+                || catchall.as_deref().is_some_and(ir_has_super_refine)
+        }
+        SchemaIr::Record { value, key, .. } => {
+            ir_has_super_refine(value) || key.as_deref().is_some_and(ir_has_super_refine)
+        }
+        SchemaIr::Union { options, .. } => options.iter().any(ir_has_super_refine),
+        SchemaIr::Intersection { left, right, .. } => {
+            ir_has_super_refine(left) || ir_has_super_refine(right)
+        }
+        SchemaIr::Pipe { input, output } => {
+            ir_has_super_refine(input) || ir_has_super_refine(output)
+        }
+        SchemaIr::Rec { body, .. } => ir_has_super_refine(body),
+        _ => false,
+    }
+}
+
 fn emit_parser_core(
     ir: &SchemaIr,
     prefix: &str,
@@ -265,6 +316,8 @@ fn emit_parser_core(
     let err_msg = format!("{prefix}_msg");
     let err_path = format!("{prefix}_path");
     let err_issues = format!("{prefix}_iss");
+    let ref_issues = format!("{prefix}_ref");
+    let has_super_refine = ir_has_super_refine(ir);
     let fail_fn = format!("{prefix}_fail");
     let pre_fn = format!("{prefix}_pre");
     let email_re_var = format!("{prefix}_EMAIL_RE");
@@ -279,6 +332,8 @@ fn emit_parser_core(
         fail_fn: &fail_fn,
         err_path: &err_path,
         err_issues: &err_issues,
+        ref_issues: &ref_issues,
+        has_super_refine,
         pre_fn: &pre_fn,
         collect_all_issues,
         email_re_var: &email_re_var,
@@ -295,9 +350,15 @@ fn emit_parser_core(
     let mut out = String::new();
     out.push_str("(() => {\n");
     if collect_all_issues {
-        out.push_str(&format!(
-            "const {err_sym}=Symbol();let {err_msg}=\"\",{err_path}=null,{err_issues}=null;\n"
-        ));
+        if has_super_refine {
+            out.push_str(&format!(
+                "const {err_sym}=Symbol();let {err_msg}=\"\",{err_path}=null,{err_issues}=null,{ref_issues}=null;\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "const {err_sym}=Symbol();let {err_msg}=\"\",{err_path}=null,{err_issues}=null;\n"
+            ));
+        }
         if vendor == "valibot" {
             out.push_str(&format!(
                 "function {fail_fn}(m,p,c){{const cp=p?p.slice():[];if(!{err_issues}){{{err_msg}=m;{err_path}=cp.length?cp:null;{err_issues}=[]}}{err_issues}.push({{kind:\"validation\",type:c||\"custom\",input:undefined,expected:\"valid\",received:\"unknown\",message:m,path:cp}});return {err_sym}}}\n"
@@ -454,14 +515,19 @@ fn emit_parser_core(
             ));
             "_mkErr()".to_string()
         };
+        let reset_ref = if has_super_refine {
+            format!("{ref_issues}=null;")
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "function _p(v){{{err_issues}=null;const r={root_fn}(v);if(r==={err_sym})throw {mk_err_call};return r}}\n"
+            "function _p(v){{{err_issues}=null;{reset_ref}const r={root_fn}(v);if(r==={err_sym})throw {mk_err_call};return r}}\n"
         ));
         out.push_str(&format!(
-            "function _sp(v){{{err_issues}=null;const r={root_fn}(v);return r==={err_sym}?{{success:false,error:{mk_err_call}}}:{{success:true,data:r}}}}\n"
+            "function _sp(v){{{err_issues}=null;{reset_ref}const r={root_fn}(v);return r==={err_sym}?{{success:false,error:{mk_err_call}}}:{{success:true,data:r}}}}\n"
         ));
         out.push_str(&format!(
-            "return{{\n  parse:_p,\n  safeParse:_sp,\n  parseAsync(v){{try{{return Promise.resolve(_p(v))}}catch(e){{return Promise.reject(e)}}}},\n  safeParseAsync(v){{return Promise.resolve(_sp(v))}},\n  is(v){{{err_issues}=null;return {root_fn}(v)!=={err_sym}}},\n  \"~standard\":{{version:1,vendor:\"zod\",validate(v){{{err_issues}=null;const r={root_fn}(v);if(r==={err_sym}){{const a={err_issues};return{{issues:(a&&a.length)?a.map(x=>x.expected?{{expected:x.expected,code:x.code,path:(x.path&&x.path.length)?x.path:undefined,message:x.message}}:{{code:x.code,path:(x.path&&x.path.length)?x.path:undefined,message:x.message}}):[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}}}return{{value:r}}}}}}\n}};\n}})()"
+            "return{{\n  parse:_p,\n  safeParse:_sp,\n  parseAsync(v){{try{{return Promise.resolve(_p(v))}}catch(e){{return Promise.reject(e)}}}},\n  safeParseAsync(v){{return Promise.resolve(_sp(v))}},\n  is(v){{{err_issues}=null;{reset_ref}return {root_fn}(v)!=={err_sym}}},\n  \"~standard\":{{version:1,vendor:\"zod\",validate(v){{{err_issues}=null;{reset_ref}const r={root_fn}(v);if(r==={err_sym}){{const a={err_issues};return{{issues:(a&&a.length)?a.map(x=>x.expected?{{expected:x.expected,code:x.code,path:(x.path&&x.path.length)?x.path:undefined,message:x.message}}:{{code:x.code,path:(x.path&&x.path.length)?x.path:undefined,message:x.message}}):[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}}}return{{value:r}}}}}}\n}};\n}})()"
         ));
     }
     out
@@ -976,10 +1042,10 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
     {
         return existing.clone();
     }
-    let id = st.counter;
-    st.counter += 1;
-    let fn_name = format!("{}_n{id}", ectx.prefix);
     if let SchemaIr::Rec { id: rec_id, body } = ir {
+        let id = st.counter;
+        st.counter += 1;
+        let fn_name = format!("{}_n{id}", ectx.prefix);
         st.rec_fns.insert(*rec_id, fn_name.clone());
         let inner_fn = emit_node_fn(body, ectx, st);
         st.decls
@@ -1510,13 +1576,28 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                 let mut b = String::new();
                 if ectx.collect_all_issues {
                     let err_issues = ectx.err_issues;
+                    let ref_issues = ectx.ref_issues;
                     b.push_str(&format!(
                         "const _ui={err_issues}?{err_issues}.length:0;"
                     ));
+                    if ectx.has_super_refine {
+                        b.push_str("let _ur=null;");
+                    }
                     for (oi, opt) in options.iter().enumerate() {
                         let o_fn = emit_node_fn(opt, ectx, st);
+                        if ectx.has_super_refine {
+                            b.push_str(&format!(
+                                "{ref_issues}=null;const _u{oi}={o_fn}(v);if(_u{oi}!=={err_sym}){{if(_ui===0){err_issues}=null;else {err_issues}.length=_ui;{ref_issues}=null;return _u{oi}}}if(!_ur&&{ref_issues})_ur={ref_issues};if(_ui===0){err_issues}=null;else {err_issues}.length=_ui;"
+                            ));
+                        } else {
+                            b.push_str(&format!(
+                                "const _u{oi}={o_fn}(v);if(_u{oi}!=={err_sym}){{if(_ui===0){err_issues}=null;else {err_issues}.length=_ui;return _u{oi}}}if(_ui===0){err_issues}=null;else {err_issues}.length=_ui;"
+                            ));
+                        }
+                    }
+                    if ectx.has_super_refine {
                         b.push_str(&format!(
-                            "const _u{oi}={o_fn}(v);if(_u{oi}!=={err_sym}){{if(_ui===0){err_issues}=null;else {err_issues}.length=_ui;return _u{oi}}}if(_ui===0){err_issues}=null;else {err_issues}.length=_ui;"
+                            "if(_ur){{if(!{err_issues}){err_issues}=[];for(let _k=0;_k<_ur.length;_k++){err_issues}.push(_ur[_k]);{ref_issues}=_ur;return {err_sym}}}"
                         ));
                     }
                 } else {
@@ -1646,6 +1727,23 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                 "const _cv={inner_fn}(v);if(_cv==={err_sym})return {err_sym};if(!{fvar}(_cv))return {fail_fn}({m});return _cv;"
             )
         }
+        SchemaIr::SuperRefine { inner, refine_js } => {
+            let inner_fn = emit_node_fn(inner, ectx, st);
+            let fidx = st.hoisted_fns.len();
+            let fvar = format!("{}_SR{fidx}", ectx.prefix);
+            st.hoisted_fns.push((fvar.clone(), refine_js.clone()));
+            let err_issues = ectx.err_issues;
+            let ref_issues = ectx.ref_issues;
+            if ectx.collect_all_issues {
+                format!(
+                    "const _sv={inner_fn}(v);if(_sv==={err_sym})return {err_sym};const _si=[];{fvar}(_sv,{{addIssue(x){{_si.push(typeof x===\"string\"?{{code:\"custom\",path:[],message:x}}:{{code:x&&x.code||\"custom\",path:x&&Array.isArray(x.path)?x.path:[],message:x&&x.message||\"Invalid input\"}})}}}});if(_si.length){{if(!{err_issues}){err_issues}=[];for(let _k=0;_k<_si.length;_k++){err_issues}.push(_si[_k]);{ref_issues}=_si;return {err_sym}}}return _sv;"
+                )
+            } else {
+                format!(
+                    "const _sv={inner_fn}(v);if(_sv==={err_sym})return {err_sym};const _si=[];{fvar}(_sv,{{addIssue(x){{_si.push(typeof x===\"string\"?{{message:x,path:[]}}:{{message:x&&x.message||\"Invalid input\",path:x&&Array.isArray(x.path)?x.path:[]}})}}}});if(_si.length)return {fail_fn}(_si[0].message,_si[0].path);return _sv;"
+                )
+            }
+        }
         SchemaIr::CustomTransform {
             inner,
             transform_js,
@@ -1699,7 +1797,14 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
         SchemaIr::Any => "return v;".to_string(),
     };
 
+    if let Some(existing) = st.body_cache.get(&body) {
+        return existing.clone();
+    }
+    let id = st.counter;
+    st.counter += 1;
+    let fn_name = format!("{}_n{id}", ectx.prefix);
     st.decls.push_str(&format!("function {fn_name}(v){{{body}}}\n"));
+    st.body_cache.insert(body, fn_name.clone());
     fn_name
 }
 

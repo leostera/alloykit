@@ -212,7 +212,9 @@ fn eval_key_mask(expr: &Expression<'_>) -> Option<FxHashSet<String>> {
 fn prop_key_name(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_string()),
-        PropertyKey::StringLiteral(s) => s.value.as_str().map(str::to_string),
+        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+            s.value.as_str().map(str::to_string)
+        }
         PropertyKey::NumericLiteral(n) => Some(n.value.to_string()),
         _ => None,
     }
@@ -864,6 +866,7 @@ fn collect_stmt_var_names(stmt: &Statement<'_>, out: &mut FxHashSet<String>) {
 struct RecExtractState {
     next_id: usize,
     active: FxHashMap<String, (usize, bool)>,
+    source: Option<String>,
 }
 
 fn extract_thunk_body<'a>(expr: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
@@ -894,21 +897,35 @@ fn extract_thunk_body<'a>(expr: &'a Expression<'a>) -> Option<&'a Expression<'a>
 /// Pure-Rust static Zod AST extractor. Returns `Some(SchemaIr)` ONLY when the expression is a
 /// 100% statically known Zod schema with identical semantics to QuickJS inspection; otherwise
 /// returns `None` so the caller seamlessly falls back to QuickJS.
+#[cfg(test)]
 pub fn try_extract_zod_expr(
     expr: &Expression<'_>,
     env: &StaticZodEnv,
     resolved: &FxHashMap<String, SchemaIr>,
 ) -> Option<SchemaIr> {
-    try_extract_zod_expr_for_binding(None, expr, env, resolved)
+    try_extract_zod_expr_for_binding_with_source(None, expr, None, env, resolved)
 }
 
-pub fn try_extract_zod_expr_for_binding(
-    binding_name: Option<&str>,
+pub fn try_extract_zod_expr_with_source(
     expr: &Expression<'_>,
+    source: &str,
     env: &StaticZodEnv,
     resolved: &FxHashMap<String, SchemaIr>,
 ) -> Option<SchemaIr> {
-    let mut rec = RecExtractState::default();
+    try_extract_zod_expr_for_binding_with_source(None, expr, Some(source), env, resolved)
+}
+
+pub fn try_extract_zod_expr_for_binding_with_source(
+    binding_name: Option<&str>,
+    expr: &Expression<'_>,
+    source: Option<&str>,
+    env: &StaticZodEnv,
+    resolved: &FxHashMap<String, SchemaIr>,
+) -> Option<SchemaIr> {
+    let mut rec = RecExtractState {
+        source: source.map(str::to_string),
+        ..Default::default()
+    };
     try_extract_zod_inner(binding_name, expr, env, resolved, &mut rec)
 }
 
@@ -2176,6 +2193,21 @@ fn apply_zod_modifier(
                 None
             }
         }
+        "superRefine" if call.arguments.len() == 1 => {
+            let fn_arg = unwrap_parens(call.arguments[0].as_expression()?);
+            let source = rec.source.as_deref()?;
+            let sp = fn_arg.span();
+            let raw_fn = source.get(sp.start as usize..sp.end as usize)?;
+            let clean_fn = crate::closed_fn::verify_closed_pure_fn_with_consts(
+                raw_fn,
+                &env.const_strings,
+                &env.const_numbers,
+            )?;
+            Some(SchemaIr::SuperRefine {
+                inner: Box::new(base),
+                refine_js: clean_fn,
+            })
+        }
         _ => None,
     }
 }
@@ -2352,6 +2384,12 @@ fn classify_zod_core_def_obj(obj: &oxc_ast::ast::ObjectExpression<'_>) -> Option
             Some("coerced_boolean")
         }
         ("null", false) if !has_check && format_str.is_none() && !has_element => Some("null"),
+        ("undefined", false) if !has_check && format_str.is_none() && !has_element => {
+            Some("undefined")
+        }
+        ("unknown", false) if !has_check && format_str.is_none() && !has_element => Some("unknown"),
+        ("any", false) if !has_check && format_str.is_none() && !has_element => Some("any"),
+        ("never", false) if !has_check && format_str.is_none() && !has_element => Some("never"),
         ("array", false) if !has_check && format_str.is_none() => Some("array"),
         _ => None,
     }
@@ -2476,6 +2514,10 @@ fn detect_direct_zod_factory(
                 | ("int" | "int32" | "uint32", "ZodNumberFormat")
                 | ("boolean" | "coerced_boolean", "ZodBoolean")
                 | ("null", "ZodNull")
+                | ("undefined", "ZodUndefined")
+                | ("unknown", "ZodUnknown")
+                | ("any", "ZodAny")
+                | ("never", "ZodNever")
                 | ("array", "ZodArray")
         );
         if valid {

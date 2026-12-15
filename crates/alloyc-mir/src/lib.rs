@@ -34,6 +34,6 @@ pub use js_emit::{
 };
 pub use purity::{
     is_closed_pure_fn_expr, is_pure_constant_literal, is_pure_global, verify_closed_pure_fn,
-    PURE_GLOBALS,
+    verify_closed_pure_fn_with_consts, PURE_GLOBALS,
 };
 pub use scope::ScopeStack;

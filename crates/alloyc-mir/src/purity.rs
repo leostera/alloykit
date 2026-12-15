@@ -1,4 +1,6 @@
 use crate::ast_util::{push_binding_names, push_stmt_decl_names, unwrap_parens};
+use crate::edits::{apply_text_edits, TextEdit};
+use crate::js_emit::emit_js_string;
 use crate::ScopeStack;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -6,7 +8,8 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
-use oxc_span::SourceType;
+use oxc_span::{GetSpan, SourceType};
+use rustc_hash::FxHashMap;
 
 /// Side-effect-free standard ECMAScript / Web globals safe to reference from closed pure functions.
 pub const PURE_GLOBALS: &[&str] = &[
@@ -104,12 +107,45 @@ impl<'a> Visit<'a> for VarHoistCollector<'a, '_> {
     }
 }
 
-struct ClosedFnChecker<'a> {
+struct ClosedFnChecker<'a, 'c> {
     scope: ScopeStack<'a>,
     safe: bool,
+    const_strings: Option<&'c FxHashMap<String, String>>,
+    const_numbers: Option<&'c FxHashMap<String, f64>>,
+    const_substs: Vec<TextEdit>,
 }
 
-impl<'a> Visit<'a> for ClosedFnChecker<'a> {
+impl<'a> Visit<'a> for ClosedFnChecker<'a, '_> {
+    fn visit_simple_assignment_target(
+        &mut self,
+        target: &oxc_ast::ast::SimpleAssignmentTarget<'a>,
+    ) {
+        if !self.safe {
+            return;
+        }
+        if let oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(it) = target
+            && !self.scope.is_shadowed(it.name.as_str())
+        {
+            self.safe = false;
+            return;
+        }
+        walk::walk_simple_assignment_target(self, target);
+    }
+
+    fn visit_object_property(&mut self, prop: &oxc_ast::ast::ObjectProperty<'a>) {
+        if !self.safe {
+            return;
+        }
+        if prop.shorthand
+            && let Expression::Identifier(id) = &prop.value
+            && !self.scope.is_shadowed(id.name.as_str())
+            && !is_pure_global(id.name.as_str())
+        {
+            self.safe = false;
+            return;
+        }
+        walk::walk_object_property(self, prop);
+    }
     fn visit_this_expression(&mut self, _: &oxc_ast::ast::ThisExpression) {
         self.safe = false;
     }
@@ -285,6 +321,23 @@ impl<'a> Visit<'a> for ClosedFnChecker<'a> {
             return;
         }
         if !self.scope.is_shadowed(name) && !is_pure_global(name) {
+            let sp = it.span();
+            if let Some(s) = self.const_strings.and_then(|m| m.get(name)) {
+                self.const_substs
+                    .push(TextEdit::new(sp.start as usize, sp.end as usize, emit_js_string(s)));
+                return;
+            } else if let Some(&n) = self.const_numbers.and_then(|m| m.get(name))
+                && n.is_finite()
+            {
+                let lit = if n < 0.0 {
+                    format!("({n})")
+                } else {
+                    format!("{n}")
+                };
+                self.const_substs
+                    .push(TextEdit::new(sp.start as usize, sp.end as usize, lit));
+                return;
+            }
             self.safe = false;
         }
     }
@@ -296,6 +349,9 @@ pub fn is_closed_pure_fn_expr(expr: &Expression<'_>) -> bool {
     let mut checker = ClosedFnChecker {
         scope: ScopeStack::new(),
         safe: true,
+        const_strings: None,
+        const_numbers: None,
+        const_substs: Vec::new(),
     };
     match unwrap_parens(expr) {
         Expression::ArrowFunctionExpression(arrow) => {
@@ -339,6 +395,66 @@ pub fn verify_closed_pure_fn(raw_src: &str) -> Option<String> {
     }
 }
 
+/// Like `verify_closed_pure_fn`, but also allows unshadowed read-only references to verified
+/// immutable top-level primitive constants (`const_strings`, `const_numbers`), inlining them
+/// as literals so the returned function source is 100% self-contained and closed.
+pub fn verify_closed_pure_fn_with_consts(
+    raw_src: &str,
+    const_strings: &FxHashMap<String, String>,
+    const_numbers: &FxHashMap<String, f64>,
+) -> Option<String> {
+    let trimmed = raw_src.trim();
+    if trimmed.is_empty() || trimmed.contains("[native code]") {
+        return None;
+    }
+    let wrapped = format!("({trimmed});");
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ExpressionStatement(es) = &parsed.program.body[0] else {
+        return None;
+    };
+    let mut checker = ClosedFnChecker {
+        scope: ScopeStack::new(),
+        safe: true,
+        const_strings: Some(const_strings),
+        const_numbers: Some(const_numbers),
+        const_substs: Vec::new(),
+    };
+    match unwrap_parens(&es.expression) {
+        Expression::ArrowFunctionExpression(arrow) => {
+            if arrow.r#async {
+                return None;
+            }
+            checker.visit_arrow_function_expression(arrow);
+        }
+        Expression::FunctionExpression(func) => {
+            if func.r#async || func.generator {
+                return None;
+            }
+            checker.visit_function(func, oxc_syntax::scope::ScopeFlags::empty());
+        }
+        _ => return None,
+    }
+    if !checker.safe {
+        return None;
+    }
+    if checker.const_substs.is_empty() {
+        return Some(trimmed.to_string());
+    }
+    let mut adjusted = Vec::with_capacity(checker.const_substs.len());
+    for e in checker.const_substs {
+        if e.start < 1 || e.end > trimmed.len() + 1 {
+            return None;
+        }
+        adjusted.push(TextEdit::new(e.start - 1, e.end - 1, e.replacement));
+    }
+    let inlined = apply_text_edits(trimmed, &adjusted);
+    verify_closed_pure_fn(&inlined)
+}
+
 /// Check if an expression is a pure compile-time constant literal tree (primitives, static
 /// templates, non-computed plain arrays/objects without getters/spreads/methods, and unary
 /// `-`/`+`/`!`/`~`/`void` over pure constants). Safe to hoist to module scope without side effects.
@@ -371,7 +487,8 @@ pub fn is_pure_constant_literal(expr: &Expression<'_>) -> bool {
             };
             let key_ok = match &p.key {
                 oxc_ast::ast::PropertyKey::StaticIdentifier(id) => id.name.as_str() != "__proto__",
-                oxc_ast::ast::PropertyKey::StringLiteral(s) => {
+                oxc_ast::ast::PropertyKey::StaticStringLiteral(s)
+                | oxc_ast::ast::PropertyKey::StringLiteral(s) => {
                     s.value.as_str().is_some_and(|v| v != "__proto__")
                 }
                 oxc_ast::ast::PropertyKey::NumericLiteral(_) => true,

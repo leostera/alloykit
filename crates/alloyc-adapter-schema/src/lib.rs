@@ -7,7 +7,8 @@ mod static_zod;
 use crate::codegen::{
     emit_alloykit_compiled_parser, emit_arktype_parser, emit_json_parser, emit_json_schema_expr,
     emit_stringify, emit_valibot_parser, emit_valibot_parser_shared, emit_yup_parser,
-    emit_zod_parser, emit_zod_parser_shared, VALIBOT_SHARED_HELPERS, ZOD_SHARED_HELPERS,
+    emit_zod_parser, emit_zod_parser_shared, VALIBOT_SHARED_HELPERS, ZOD_PRETTIFY_HELPER,
+    ZOD_SHARED_HELPERS,
 };
 use crate::ir::SchemaIr;
 use alloyc_adapter::{
@@ -2255,6 +2256,7 @@ impl BundleAdapter for SchemaAdapter {
         //     like `const Base = z.string(); const Req = z.object({ id: Base }); compile(Req)`
         //     resolve 100% statically without touching QuickJS.
         let mut inspected_map: FxHashMap<String, InspectedSchema> = FxHashMap::default();
+        let mut pure_static_schema_vars: FxHashSet<String> = FxHashSet::default();
         if !static_env.is_empty() || !static_valibot_env.is_empty() {
             let root_var_set: FxHashSet<&str> = root_vars.iter().map(String::as_str).collect();
             // Collect initializer AST expressions by var name (preserving source order for fast convergence)
@@ -2305,12 +2307,15 @@ impl BundleAdapter for SchemaAdapter {
                             continue;
                         }
                         if let Some(&init_expr) = decl_exprs.get(v)
-                            && let Some(ir) = static_zod::try_extract_zod_expr_for_binding(
-                                Some(v),
-                                init_expr,
-                                &static_env,
-                                &resolved_ir,
-                            ) {
+                            && let Some(ir) =
+                                static_zod::try_extract_zod_expr_for_binding_with_source(
+                                    Some(v),
+                                    init_expr,
+                                    Some(ctx.source),
+                                    &static_env,
+                                    &resolved_ir,
+                                )
+                        {
                                 resolved_ir.insert(v.to_string(), ir);
                             }
                     }
@@ -2319,6 +2324,7 @@ impl BundleAdapter for SchemaAdapter {
                     }
                 }
                 for (v, ir) in &resolved_ir {
+                    pure_static_schema_vars.insert(v.clone());
                     if root_var_set.contains(v.as_str()) {
                         inspected_map.insert(
                             v.clone(),
@@ -2341,6 +2347,7 @@ impl BundleAdapter for SchemaAdapter {
                 if !span_to_tmp.is_empty() {
                     struct InlineStaticExtractor<'b> {
                         span_to_tmp: &'b FxHashMap<(usize, usize), String>,
+                        source: &'b str,
                         env: &'b static_zod::StaticZodEnv,
                         resolved: &'b FxHashMap<String, SchemaIr>,
                         out: &'b mut FxHashMap<String, InspectedSchema>,
@@ -2350,22 +2357,27 @@ impl BundleAdapter for SchemaAdapter {
                             let sp = expr.span();
                             if let Some(tmp) =
                                 self.span_to_tmp.get(&(sp.start as usize, sp.end as usize))
-                                && let Some(ir) =
-                                    static_zod::try_extract_zod_expr(expr, self.env, self.resolved)
-                                {
-                                    self.out.insert(
-                                        tmp.clone(),
-                                        InspectedSchema {
-                                            vendor: "zod".to_string(),
-                                            ir,
-                                        },
-                                    );
-                                }
+                                && let Some(ir) = static_zod::try_extract_zod_expr_with_source(
+                                    expr,
+                                    self.source,
+                                    self.env,
+                                    self.resolved,
+                                )
+                            {
+                                self.out.insert(
+                                    tmp.clone(),
+                                    InspectedSchema {
+                                        vendor: "zod".to_string(),
+                                        ir,
+                                    },
+                                );
+                            }
                             walk::walk_expression(self, expr);
                         }
                     }
                     let mut ext = InlineStaticExtractor {
                         span_to_tmp: &span_to_tmp,
+                        source: ctx.source,
                         env: &static_env,
                         resolved: &resolved_ir,
                         out: &mut inspected_map,
@@ -2398,6 +2410,7 @@ impl BundleAdapter for SchemaAdapter {
                     }
                 }
                 for (v, ir) in &resolved_val_ir {
+                    pure_static_schema_vars.insert(v.clone());
                     if root_var_set.contains(v.as_str()) {
                         inspected_map.insert(
                             v.clone(),
@@ -2909,6 +2922,162 @@ impl BundleAdapter for SchemaAdapter {
             }
         }
 
+        // 4b. Dead pure helper schema pruning (e.g. `const Desc = z.object(...); const Manifest = z.object({ config: Desc });`):
+        //     Once `Manifest` (or inline `Base.array()`) compiles AOT, intermediate helper schemas
+        //     in `pure_static_schema_vars` with ZERO remaining live references or exports are dead
+        //     pure allocations whose initializers still pin runtime `zod`/`valibot` constructors
+        //     in `erase.rs`. Replace their dead initializers with `void 0` so full library erasure succeeds.
+        let mut dead_helper_schema_vars: FxHashSet<String> = FxHashSet::default();
+        if !pure_static_schema_vars.is_empty() && (!safe_root_vars.is_empty() || !inline_targets.is_empty()) {
+            let mut exported_names: FxHashSet<String> = FxHashSet::default();
+            for stmt in &ctx.program.body {
+                if let Statement::ExportDeclaration(exp) = stmt {
+                    if let oxc_ast::ast::Declaration::VariableDeclaration(vd) = &exp.declaration {
+                        for d in &vd.declarations {
+                            let mut names = Vec::new();
+                            collect_binding_names_owned(&d.id, &mut names);
+                            exported_names.extend(names);
+                        }
+                    }
+                } else if let Statement::ExportNamedDeclaration(exp) = stmt {
+                    for s in &exp.specifiers {
+                        exported_names.insert(s.local.name().as_str().to_string());
+                    }
+                } else if let Statement::ExportDefaultDeclaration(exp) = stmt
+                    && let oxc_ast::ast::ExportDefaultDeclarationKind::Identifier(id) =
+                        &exp.declaration
+                {
+                    exported_names.insert(id.name.as_str().to_string());
+                }
+            }
+
+            // Build the final replaced-span set (compiled root vars + compiled inline targets + json schemas).
+            let mut replaced_spans: Vec<(usize, usize)> = static_non_compile_inline_spans.clone();
+            for (idx, t) in inline_targets.iter().enumerate() {
+                if !inspected_map.contains_key(&t.tmp) || unsafe_inline_targets.contains(&idx) {
+                    continue;
+                }
+                if inline_target_owner[idx]
+                    .as_ref()
+                    .is_none_or(|vn| safe_root_vars.contains(vn))
+                {
+                    replaced_spans.push((t.start, t.end));
+                }
+            }
+            for v in &safe_root_vars {
+                if let Some(&(_, s, e)) = decl_inits.get(v) {
+                    replaced_spans.push((s, e));
+                }
+            }
+
+            // Candidates: all pure static schema vars that are not exported and have a known init span.
+            let mut candidate_dead: FxHashSet<String> = pure_static_schema_vars
+                .iter()
+                .filter(|v| !exported_names.contains(*v) && decl_inits.contains_key(*v))
+                .cloned()
+                .collect();
+
+            // Fixpoint: keep removing any candidate referenced outside (replaced_spans U candidate_dead init spans).
+            loop {
+                let mut skip = replaced_spans.clone();
+                for v in &candidate_dead {
+                    if let Some(&(_, s, e)) = decl_inits.get(v) {
+                        skip.push((s, e));
+                    }
+                }
+                struct LiveSchemaRefScan<'a> {
+                    tracked: &'a FxHashSet<String>,
+                    skip: &'a [(usize, usize)],
+                    scope: ScopeStack<'a>,
+                    live: FxHashSet<String>,
+                }
+                impl<'a> Visit<'a> for LiveSchemaRefScan<'a> {
+                    fn visit_expression(&mut self, expr: &Expression<'a>) {
+                        let sp = expr.span();
+                        let s = sp.start as usize;
+                        let e = sp.end as usize;
+                        if self.skip.iter().any(|&(ss, se)| s >= ss && e <= se) {
+                            return;
+                        }
+                        walk::walk_expression(self, expr);
+                    }
+                    fn visit_function(
+                        &mut self,
+                        func: &oxc_ast::ast::Function<'a>,
+                        flags: oxc_syntax::scope::ScopeFlags,
+                    ) {
+                        let mark = self.scope.mark();
+                        let pred = |n: &str| self.tracked.contains(n);
+                        if let Some(id) = &func.id {
+                            self.scope.push_if(id.name.as_str(), pred);
+                        }
+                        for p in &func.params.items {
+                            push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
+                        }
+                        if let Some(r) = &func.params.rest {
+                            push_binding_names_filtered(&r.rest.argument, &mut self.scope, &pred);
+                        }
+                        walk::walk_function(self, func, flags);
+                        self.scope.pop_to(mark);
+                    }
+                    fn visit_arrow_function_expression(
+                        &mut self,
+                        arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+                    ) {
+                        let mark = self.scope.mark();
+                        let pred = |n: &str| self.tracked.contains(n);
+                        for p in &arrow.params.items {
+                            push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
+                        }
+                        if let Some(r) = &arrow.params.rest {
+                            push_binding_names_filtered(&r.rest.argument, &mut self.scope, &pred);
+                        }
+                        walk::walk_arrow_function_expression(self, arrow);
+                        self.scope.pop_to(mark);
+                    }
+                    fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
+                        let mark = self.scope.mark();
+                        let pred = |n: &str| self.tracked.contains(n);
+                        for st in &block.body {
+                            push_stmt_decl_names_filtered(st, &mut self.scope, &pred);
+                        }
+                        walk::walk_block_statement(self, block);
+                        self.scope.pop_to(mark);
+                    }
+                    fn visit_identifier_reference(
+                        &mut self,
+                        it: &oxc_ast::ast::IdentifierReference<'a>,
+                    ) {
+                        let name = it.name.as_str();
+                        if !self.scope.is_shadowed(name) && self.tracked.contains(name) {
+                            self.live.insert(name.to_string());
+                        }
+                    }
+                }
+                let mut scan = LiveSchemaRefScan {
+                    tracked: &candidate_dead,
+                    skip: &skip,
+                    scope: ScopeStack::new(),
+                    live: FxHashSet::default(),
+                };
+                scan.visit_program(ctx.program);
+                if scan.live.is_empty() {
+                    break;
+                }
+                for v in scan.live {
+                    candidate_dead.remove(&v);
+                }
+            }
+
+            for v in candidate_dead {
+                // If a compiled root var (e.g. `bc` only used via compiled `bc.array().parse()`)
+                // has zero live references left, drop it from `safe_root_vars` too so we emit `void 0`
+                // instead of a dead duplicate parser.
+                safe_root_vars.remove(&v);
+                dead_helper_schema_vars.insert(v);
+            }
+        }
+
         // 5. Emit monomorphic parsers for every safe compiled schema var, inline zValidator schema, and compile() site.
         // Pre-count Valibot & Zod parsers to decide whether to hoist shared module-level helpers
         // (`__ak_vpath` + `__ak_vfiss` for Valibot, `__ak_zerr` for Zod) once per bundle (>= 2 schemas).
@@ -2962,16 +3131,295 @@ impl BundleAdapter for SchemaAdapter {
                 valibot_emit_count += 1;
             }
         }
+        // Detect user-code references to ZodError (err instanceof ZodError / new ZodError(...))
+        // and prettifyError(err) when 100% of Zod schemas compile AOT with zero fallbacks, so we
+        // can lower them to __ak_ZodError / __ak_zpretty and unlock full zod package erasure.
+        let mut zod_error_edits: Vec<TextEdit> = Vec::new();
+        let mut zod_prettify_edits: Vec<TextEdit> = Vec::new();
+        let mut force_shared_zod = false;
+        let mut emit_zod_prettify = false;
+        if zod_emit_count > 0
+            && !fallback_vendors.contains("zod")
+            && !has_openapi_spec_gen
+            && !ctx.source.contains("__ak_zerr")
+            && !ctx.source.contains("__ak_ZodError")
+            && !ctx.source.contains("__ak_zpretty")
+        {
+            let mut zod_error_vars: FxHashSet<String> = FxHashSet::default();
+            let mut prettify_error_vars: FxHashSet<String> = FxHashSet::default();
+            for stmt in &ctx.program.body {
+                if let Statement::ImportDeclaration(imp) = stmt
+                    && imp
+                        .source
+                        .value
+                        .as_str()
+                        .is_some_and(|s| s == "zod" || s.starts_with("zod/"))
+                    && let Some(specs) = &imp.specifiers
+                {
+                    for spec in specs {
+                        if let oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(s) = spec {
+                            let orig = s.imported.name().as_str();
+                            if orig == "ZodError" || orig == "$ZodError" {
+                                zod_error_vars.insert(s.local.name.as_str().to_string());
+                            } else if orig == "prettifyError" {
+                                prettify_error_vars.insert(s.local.name.as_str().to_string());
+                            }
+                        }
+                    }
+                }
+                let sp = stmt.span();
+                match stmt {
+                    Statement::VariableDeclaration(vd) => {
+                        for d in &vd.declarations {
+                            if let (
+                                BindingPattern::BindingIdentifier(id),
+                                Some(init),
+                            ) = (&d.id, &d.init)
+                            {
+                                let d_sp = d.span();
+                                let d_pkg = ctx
+                                    .provenance
+                                    .map(|p| p.pkg_at(d_sp.start as usize))
+                                    .unwrap_or("");
+                                if d_pkg != "zod" {
+                                    continue;
+                                }
+                                if let Expression::CallExpression(call) = unwrap_parens(init)
+                                    && call.arguments.len() >= 2
+                                    && let Some(Expression::StringLiteral(lit)) = call
+                                        .arguments
+                                        .first()
+                                        .and_then(|a| a.as_expression())
+                                        .map(unwrap_parens)
+                                    && matches!(
+                                        lit.value.as_str(),
+                                        Some("ZodError") | Some("$ZodError")
+                                    )
+                                {
+                                    zod_error_vars.insert(id.name.as_str().to_string());
+                                }
+                            }
+                        }
+                    }
+                    Statement::FunctionDeclaration(f) => {
+                        if ctx
+                            .provenance
+                            .is_some_and(|p| p.pkg_at(sp.start as usize) == "zod")
+                            && let Some(id) = &f.id
+                        {
+                            let f_text = &ctx.source[sp.start as usize..sp.end as usize];
+                            if f_text.contains("✖ ")
+                                && f_text.contains("→ at ")
+                                && f_text.contains(".issues")
+                            {
+                                prettify_error_vars.insert(id.name.as_str().to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(prov) = ctx.provenance {
+                for (local, origin) in &prov.cross_chunk_imports().symbols {
+                    if origin.package == "zod" {
+                        match origin.original_name.as_deref() {
+                            Some("ZodError") | Some("$ZodError") => {
+                                zod_error_vars.insert(local.clone());
+                            }
+                            Some("prettifyError") => {
+                                prettify_error_vars.insert(local.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if !zod_error_vars.is_empty() || !prettify_error_vars.is_empty() {
+                struct ZodUtilRefCollector<'s> {
+                    zod_error_vars: &'s FxHashSet<String>,
+                    prettify_error_vars: &'s FxHashSet<String>,
+                    scope: ScopeStack<'s>,
+                    safe_zod_error_spans: Vec<(usize, usize)>,
+                    unsafe_zod_error_ref: bool,
+                    prettify_spans: Vec<(usize, usize)>,
+                    in_safe_zod_error_pos: bool,
+                }
+                impl<'a> Visit<'a> for ZodUtilRefCollector<'a> {
+                    fn visit_function(
+                        &mut self,
+                        func: &oxc_ast::ast::Function<'a>,
+                        flags: oxc_syntax::scope::ScopeFlags,
+                    ) {
+                        let mark = self.scope.mark();
+                        let pred = |n: &str| {
+                            self.zod_error_vars.contains(n) || self.prettify_error_vars.contains(n)
+                        };
+                        if let Some(id) = &func.id {
+                            self.scope.push_if(id.name.as_str(), pred);
+                        }
+                        for p in &func.params.items {
+                            push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
+                        }
+                        if let Some(r) = &func.params.rest {
+                            push_binding_names_filtered(&r.rest.argument, &mut self.scope, &pred);
+                        }
+                        walk::walk_function(self, func, flags);
+                        self.scope.pop_to(mark);
+                    }
+                    fn visit_arrow_function_expression(
+                        &mut self,
+                        arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+                    ) {
+                        let mark = self.scope.mark();
+                        let pred = |n: &str| {
+                            self.zod_error_vars.contains(n) || self.prettify_error_vars.contains(n)
+                        };
+                        for p in &arrow.params.items {
+                            push_binding_names_filtered(&p.pattern, &mut self.scope, &pred);
+                        }
+                        if let Some(r) = &arrow.params.rest {
+                            push_binding_names_filtered(&r.rest.argument, &mut self.scope, &pred);
+                        }
+                        walk::walk_arrow_function_expression(self, arrow);
+                        self.scope.pop_to(mark);
+                    }
+                    fn visit_block_statement(&mut self, block: &oxc_ast::ast::BlockStatement<'a>) {
+                        let mark = self.scope.mark();
+                        let pred = |n: &str| {
+                            self.zod_error_vars.contains(n) || self.prettify_error_vars.contains(n)
+                        };
+                        for s in &block.body {
+                            push_stmt_decl_names_filtered(s, &mut self.scope, &pred);
+                        }
+                        walk::walk_block_statement(self, block);
+                        self.scope.pop_to(mark);
+                    }
+                    fn visit_binary_expression(&mut self, bin: &BinaryExpression<'a>) {
+                        self.visit_expression(&bin.left);
+                        if bin.operator == BinaryOperator::Instanceof
+                            && matches!(
+                                unwrap_parens(&bin.right),
+                                Expression::Identifier(id)
+                                    if self.zod_error_vars.contains(id.name.as_str())
+                            )
+                        {
+                            let prev = self.in_safe_zod_error_pos;
+                            self.in_safe_zod_error_pos = true;
+                            self.visit_expression(&bin.right);
+                            self.in_safe_zod_error_pos = prev;
+                        } else {
+                            self.visit_expression(&bin.right);
+                        }
+                    }
+                    fn visit_new_expression(&mut self, ne: &oxc_ast::ast::NewExpression<'a>) {
+                        if matches!(
+                            unwrap_parens(&ne.callee),
+                            Expression::Identifier(id)
+                                if self.zod_error_vars.contains(id.name.as_str())
+                        ) {
+                            let prev = self.in_safe_zod_error_pos;
+                            self.in_safe_zod_error_pos = true;
+                            self.visit_expression(&ne.callee);
+                            self.in_safe_zod_error_pos = prev;
+                        } else {
+                            self.visit_expression(&ne.callee);
+                        }
+                        for arg in &ne.arguments {
+                            self.visit_argument(arg);
+                        }
+                    }
+                    fn visit_identifier_reference(
+                        &mut self,
+                        it: &oxc_ast::ast::IdentifierReference<'a>,
+                    ) {
+                        let name = it.name.as_str();
+                        if self.scope.is_shadowed(name) {
+                            return;
+                        }
+                        let sp = it.span();
+                        if self.zod_error_vars.contains(name) {
+                            if self.in_safe_zod_error_pos {
+                                self.safe_zod_error_spans
+                                    .push((sp.start as usize, sp.end as usize));
+                            } else {
+                                self.unsafe_zod_error_ref = true;
+                            }
+                        } else if self.prettify_error_vars.contains(name) {
+                            self.prettify_spans
+                                .push((sp.start as usize, sp.end as usize));
+                        }
+                    }
+                }
+                let mut collector = ZodUtilRefCollector {
+                    zod_error_vars: &zod_error_vars,
+                    prettify_error_vars: &prettify_error_vars,
+                    scope: ScopeStack::new(),
+                    safe_zod_error_spans: Vec::new(),
+                    unsafe_zod_error_ref: false,
+                    prettify_spans: Vec::new(),
+                    in_safe_zod_error_pos: false,
+                };
+                for stmt in &ctx.program.body {
+                    if let Statement::VariableDeclaration(vd) = stmt
+                        && vd.declarations.len() > 1
+                    {
+                        for d in &vd.declarations {
+                            let sp = d.span();
+                            if ctx
+                                .provenance
+                                .is_some_and(|p| p.pkg_at(sp.start as usize) == "zod")
+                            {
+                                continue;
+                            }
+                            if let Some(init) = &d.init {
+                                collector.visit_expression(init);
+                            }
+                        }
+                        continue;
+                    }
+                    let sp = stmt.span();
+                    if ctx
+                        .provenance
+                        .is_some_and(|p| p.pkg_at(sp.start as usize) == "zod")
+                    {
+                        continue;
+                    }
+                    collector.visit_statement(stmt);
+                }
+                if !collector.unsafe_zod_error_ref && !collector.safe_zod_error_spans.is_empty() {
+                    force_shared_zod = true;
+                    for (s, e) in collector.safe_zod_error_spans {
+                        zod_error_edits.push(TextEdit::new(s, e, "__ak_ZodError"));
+                    }
+                }
+                if !collector.prettify_spans.is_empty() {
+                    emit_zod_prettify = true;
+                    for (s, e) in collector.prettify_spans {
+                        zod_prettify_edits.push(TextEdit::new(s, e, "__ak_zpretty"));
+                    }
+                }
+            }
+        }
+
         let use_shared_valibot = valibot_emit_count >= 2
             && !ctx.source.contains("__ak_vpath")
             && !ctx.source.contains("__ak_vfiss");
-        let use_shared_zod = zod_emit_count >= 2 && !ctx.source.contains("__ak_zerr");
+        let use_shared_zod =
+            (zod_emit_count >= 2 || force_shared_zod) && !ctx.source.contains("__ak_zerr");
         let mut used_shared_valibot = false;
-        let mut used_shared_zod = false;
+        let mut used_shared_zod = force_shared_zod;
 
         let mut edits = Vec::new();
+        let mut hoisted_decls = String::new();
         let mut compiled_sites = 0usize;
         let mut compiled_vendors: FxHashSet<String> = FxHashSet::default();
+        edits.extend(zod_error_edits);
+        edits.extend(zod_prettify_edits);
+        for v in &dead_helper_schema_vars {
+            if let Some(&(_, init_start, init_end)) = decl_inits.get(v) {
+                edits.push(TextEdit::new(init_start, init_end, "void 0"));
+            }
+        }
 
         for (idx, var_name) in root_vars.iter().enumerate() {
             if !safe_root_vars.contains(var_name) || compile_decl_vars.contains(var_name) {
@@ -3118,7 +3566,15 @@ impl BundleAdapter for SchemaAdapter {
                     }
                 },
             };
-            edits.push(TextEdit::new(target.start, target.end, replacement));
+            if target.kind == CompileSiteKind::InlineValidator
+                && insp.vendor == "zod"
+                && !ctx.source.contains(&prefix)
+            {
+                hoisted_decls.push_str(&format!("\nconst {prefix} = {replacement};\n"));
+                edits.push(TextEdit::new(target.start, target.end, prefix));
+            } else {
+                edits.push(TextEdit::new(target.start, target.end, replacement));
+            }
             diagnostics.push(Diagnostic::compiled(
                 "schema",
                 "schema.compiled",
@@ -3131,7 +3587,6 @@ impl BundleAdapter for SchemaAdapter {
         // Rewrite safe direct `.parse` / `.safeParse` / `.parseAsync` / `.safeParseAsync` calls
         // on unwrapped escaped Zod v4 `compile()` bindings to a hoisted AOT validator while
         // keeping the binding itself as a raw Zod schema for `.extend()` / `.pick()` / etc.
-        let mut hoisted_decls = String::new();
         if !unwrapped_zod_owners.is_empty() {
             let mut uw_vis = UnwrappedZodCallCollector {
                 tracked: unwrapped_zod_owners.keys().cloned().collect(),
@@ -3251,6 +3706,9 @@ impl BundleAdapter for SchemaAdapter {
         }
         if used_shared_zod {
             preamble.push_str(ZOD_SHARED_HELPERS);
+        }
+        if emit_zod_prettify {
+            preamble.push_str(ZOD_PRETTIFY_HELPER);
         }
         preamble.push_str(&hoisted_decls);
         if !preamble.is_empty() {
@@ -3728,10 +4186,32 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
                         "validateSync" | "isValidSync" | "validate" | "isValid" | "cast"
                     ));
             if is_schema_method {
-                if let Expression::Identifier(id) = unwrap_parens(&me.object) {
+                let obj_u = unwrap_parens(&me.object);
+                if let Expression::Identifier(id) = obj_u {
                     let name = id.name.as_str();
                     if self.decl_inits.contains_key(name) && !self.scope.is_shadowed(name) {
                         self.candidates.insert(name.to_string());
+                    }
+                } else if matches!(prop, "safeParse" | "parse" | "safeParseAsync" | "parseAsync")
+                    && matches!(obj_u, Expression::CallExpression(_))
+                {
+                    let mut rc = RefCollector {
+                        refs: FxHashSet::default(),
+                    };
+                    rc.visit_expression(obj_u);
+                    let any_shadowed = rc.refs.iter().any(|r| self.scope.is_shadowed(r));
+                    let has_zod_root = rc.refs.iter().any(|r| {
+                        self.decl_inits.contains_key(r)
+                            || self.zod_namespaces.contains(r)
+                            || self.static_zod_env.direct_factories.contains_key(r)
+                    });
+                    if !any_shadowed && has_zod_root {
+                        let o_sp = me.object.span();
+                        self.inline_exprs.push((
+                            o_sp.start as usize,
+                            o_sp.end as usize,
+                            rc.refs.into_iter().collect(),
+                        ));
                     }
                 }
                 // Also handle v.safeParse(Schema, input) / v.parse(Schema, input) / v.is(Schema, input)
@@ -7283,6 +7763,152 @@ export const createPost = proc.input(object({ title: string() })).mutation(({ in
         assert!(
             transformed.contains("Invalid input: expected ") && transformed.contains("received "),
             "compiled Zod schema must emit Zod v4 invalid_type message format:\n{transformed}"
+        );
+    }
+
+    #[test]
+    fn superrefine_quoted_keys_union_refinement_zod_error_prettify_and_dag_dedup() {
+        let src = r#"
+import { z, ZodError, prettifyError } from "zod";
+const LIST_MEDIA = "application/vnd.docker.distribution.manifest.list.v2+json";
+const Platform = z.object({
+  architecture: z.string(),
+  "os.version": z.string().optional(),
+});
+const Descriptor = z.object({
+  mediaType: z.string(),
+  digest: z.string(),
+  size: z.int(),
+});
+const IndexDesc = Descriptor.extend({ platform: Platform.optional() });
+const Manifest = z.object({
+  schemaVersion: z.literal(2),
+  config: Descriptor,
+  layers: z.array(Descriptor),
+  subject: Descriptor.optional(),
+}).or(
+  z.object({
+    schemaVersion: z.literal(2),
+    mediaType: z.string(),
+    manifests: z.array(IndexDesc),
+  }).superRefine((m, ctx) => {
+    if (m.mediaType !== LIST_MEDIA) return;
+    m.manifests.forEach((d, idx) => {
+      if (d.platform !== undefined) return;
+      ctx.addIssue({
+        code: "custom",
+        path: ["manifests", idx, "platform"],
+        message: "platform is required for docker manifest lists",
+      });
+    });
+  })
+);
+const RegItem = z.object({ registry: z.url() }).and(
+  z.object({ user: z.string() }).or(z.object({ user: z.undefined().optional() }))
+);
+export function checkManifest(v) { return Manifest.safeParse(v); }
+export function parseRegs(v) {
+  try {
+    return RegItem.array().parse(v);
+  } catch (e) {
+    if (e instanceof ZodError) return "zod:" + prettifyError(e);
+    return "other";
+  }
+}
+"#;
+        let res = run_adapter(src);
+        let transformed = alloyc_mir::apply_text_edits(src, &res.edits);
+        assert!(
+            res.compiled_sites >= 2,
+            "Manifest + RegItem.array() must compile AOT:\n{transformed}"
+        );
+        assert!(
+            res.erased_packages.contains("zod"),
+            "zod must be eligible for full erasure"
+        );
+        assert!(
+            transformed.contains("__ak_ZodError") && transformed.contains("__ak_zpretty"),
+            "ZodError instanceof and prettifyError must lower to lightweight helpers:\n{transformed}"
+        );
+        // Dead pure helper schemas (`Platform`, `Descriptor`, `IndexDesc`, `RegItem`) must be pruned to `void 0`.
+        assert!(
+            transformed.contains("const Platform = void 0;")
+                && transformed.contains("const Descriptor = void 0;")
+                && transformed.contains("const IndexDesc = void 0;")
+                && transformed.contains("const RegItem = void 0;"),
+            "dead pure helper schemas must be pruned to void 0:\n{transformed}"
+        );
+        // Bottom-up DAG hash-consing: identical `z.string()` validator body emitted only once inside Manifest
+        // (total 3 across bundle: 1 `z.url()` + 1 plain `z.string()` in RegItem + 1 shared `z.string()` across all 8 Manifest fields).
+        let str_fn_count = transformed
+            .matches("\"invalid_type\",\"string\",v)")
+            .count();
+        assert_eq!(
+            str_fn_count, 3,
+            "DAG hash-consing must deduplicate identical string validators across Manifest & RegItem (got {str_fn_count}):\n{transformed}"
+        );
+
+        let rt = rquickjs::Runtime::new().unwrap();
+        let qctx = rquickjs::Context::full(&rt).unwrap();
+        let runnable = transformed
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("import "))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("export function checkManifest", "function checkManifest")
+            .replace("export function parseRegs", "function parseRegs");
+        let out_json: String = qctx.with(|ctx| {
+            ctx.eval::<String, _>(format!(
+                r#"(() => {{
+                    if (typeof URL === "undefined") {{
+                      globalThis.URL = function URL(s) {{ if (!/^https?:\/\//.test(s)) throw new TypeError("Invalid URL"); }};
+                    }}
+                    {runnable}
+                    const badList = checkManifest({{
+                      schemaVersion: 2,
+                      mediaType: "application/vnd.docker.distribution.manifest.list.v2+json",
+                      manifests: [{{ mediaType: "m", digest: "sha256:1", size: 10 }}]
+                    }});
+                    const okList = checkManifest({{
+                      schemaVersion: 2,
+                      mediaType: "application/vnd.docker.distribution.manifest.list.v2+json",
+                      manifests: [{{ mediaType: "m", digest: "sha256:1", size: 10, platform: {{ architecture: "amd64", "os.version": "1.0" }} }}]
+                    }});
+                    const okReg = parseRegs([{{ registry: "https://reg.example.com", user: "alice" }}]);
+                    const badReg = parseRegs([{{ registry: "not-a-url" }}]);
+                    return JSON.stringify({{
+                      badListSuccess: badList.success,
+                      badListIssue0: badList.error && badList.error.issues[0],
+                      badListIsZodErr: badList.error instanceof __ak_ZodError,
+                      badListIsErr: badList.error instanceof Error,
+                      okListSuccess: okList.success,
+                      okOsVer: okList.data && okList.data.manifests[0].platform["os.version"],
+                      okRegLen: Array.isArray(okReg) ? okReg.length : -1,
+                      badRegStr: badReg,
+                    }});
+                }})()"#
+            ))
+            .unwrap()
+        });
+        let v: serde_json::Value = serde_json::from_str(&out_json).unwrap();
+        assert_eq!(v["badListSuccess"], false);
+        assert_eq!(
+            v["badListIssue0"]["message"],
+            "platform is required for docker manifest lists"
+        );
+        assert_eq!(
+            v["badListIssue0"]["path"],
+            serde_json::json!(["manifests", 0, "platform"])
+        );
+        assert_eq!(v["badListIsZodErr"], true);
+        assert_eq!(v["badListIsErr"], true);
+        assert_eq!(v["okListSuccess"], true);
+        assert_eq!(v["okOsVer"], "1.0");
+        assert_eq!(v["okRegLen"], 1);
+        let bad_reg_str = v["badRegStr"].as_str().unwrap();
+        assert!(
+            bad_reg_str.starts_with("zod:\u{2716} ") && bad_reg_str.contains("\u{2192} at [0].registry"),
+            "prettifyError must match Zod v4 formatting: {bad_reg_str:?}"
         );
     }
 }

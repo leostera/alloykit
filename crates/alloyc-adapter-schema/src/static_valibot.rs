@@ -92,7 +92,9 @@ fn eval_json_const(expr: &Expression<'_>) -> Option<serde_json::Value> {
 fn prop_key_name(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_string()),
-        PropertyKey::StringLiteral(s) => s.value.as_str().map(str::to_string),
+        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+            s.value.as_str().map(str::to_string)
+        }
         PropertyKey::NumericLiteral(n) => Some(n.value.to_string()),
         _ => None,
     }
