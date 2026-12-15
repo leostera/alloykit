@@ -1196,6 +1196,48 @@ impl<'a> LicmVisitor<'a, '_> {
         name
     }
 
+    fn intern_lazy_hoisted(&mut self, expr: String, copies: &[(usize, Span)]) -> String {
+        // Lazy memoized top-level getter for heavy native objects like `Intl.*`:
+        // avoids faulting in ~4.5 MiB of ICU locale data tables at cold boot when the
+        // formatter is never called, while still caching a single instance across all
+        // loop iterations and requests on first use.
+        let key = format!("lazy:{expr}");
+        if let Some(existing) = self.hoisted_by_expr.get(&key) {
+            return format!("{existing}()");
+        }
+        let idx = self.hoisted_by_expr.len();
+        let fn_name = format!("{}{idx}", self.prefix);
+        let slot_name = format!("{}{idx}_", self.prefix);
+        if self.decl_block.is_empty() {
+            self.decl_block.push('\n');
+        }
+        self.decl_block.push_str("let ");
+        self.decl_block.push_str(&slot_name);
+        self.decl_block.push_str(";function ");
+        self.decl_block.push_str(&fn_name);
+        self.decl_block.push_str("(){return ");
+        self.decl_block.push_str(&slot_name);
+        self.decl_block.push_str("||=/* @__PURE__ */");
+        if self.origins.enabled() {
+            for &(offset, span) in copies {
+                self.origins.copy(
+                    (self.insert_at, self.insert_at),
+                    self.decl_block.len() + offset,
+                    span.start as usize..span.end as usize,
+                );
+            }
+        }
+        self.decl_block.push_str(&expr);
+        self.decl_block.push_str(";}\n");
+        self.hoisted_by_expr.insert(key, fn_name.clone());
+        format!("{fn_name}()")
+    }
+
+    fn intern_lazy_span(&mut self, span: Span) -> String {
+        let expr = self.source[span.start as usize..span.end as usize].trim();
+        self.intern_lazy_hoisted(expr.to_owned(), &[(0, span)])
+    }
+
     fn intern_span(&mut self, span: Span) -> String {
         let expr = self.source[span.start as usize..span.end as usize].trim();
         self.intern_hoisted(expr.to_owned(), &[(0, span)])
@@ -1512,11 +1554,23 @@ impl<'a> Visit<'a> for LicmVisitor<'a, '_> {
                 && self.is_hoistable_stateless_receiver(call, ne, me.property.name.as_str())
             {
                 let sp = ne.span;
-                let var_name = self.intern_span(sp);
+                let is_intl = matches!(
+                    unwrap_parens(&ne.callee),
+                    Expression::StaticMemberExpression(callee_me)
+                        if matches!(
+                            unwrap_parens(&callee_me.object),
+                            Expression::Identifier(ns) if ns.name.as_str() == "Intl"
+                        )
+                );
+                let replacement = if is_intl {
+                    self.intern_lazy_span(sp)
+                } else {
+                    self.intern_span(sp)
+                };
                 self.edits.push(TextEdit::new(
                     me.object.span().start as usize,
                     me.object.span().end as usize,
-                    var_name,
+                    replacement,
                 ));
                 self.hoisted_sites += 1;
                 // Still walk call arguments for nested hoistable expressions
@@ -1897,5 +1951,31 @@ function reply(body, status) {
         }
         let wrapper = output.find("new Headers(").unwrap();
         assert_eq!(chain.map_verbatim_to_original(wrapper), None);
+    }
+
+    #[test]
+    fn intl_formatters_hoist_lazily_without_eager_icu_init() {
+        let source = r#"export function fmt(n) {
+  return new Intl.NumberFormat("en").format(n) + "/" + new Intl.NumberFormat("en").format(n + 1);
+}"#;
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, source, SourceType::mjs()).parse();
+        assert!(parsed.diagnostics.is_empty());
+        let out = run_licm_pass(&parsed.program, source);
+        assert_eq!(out.hoisted_sites, 2);
+        let code = apply_text_edits(source, &out.edits);
+        assert!(
+            !code.contains("const __ak_lc0=/* @__PURE__ */new Intl.NumberFormat"),
+            "Intl.NumberFormat must NOT be eagerly constructed at module top level:\n{code}"
+        );
+        assert!(
+            code.contains("function __ak_lc0(){return __ak_lc0_||=/* @__PURE__ */new Intl.NumberFormat(\"en\");}"),
+            "Intl.NumberFormat must hoist into a lazy memoized getter:\n{code}"
+        );
+        assert_eq!(
+            code.matches("__ak_lc0().format(").count(),
+            2,
+            "both sites must share the single lazy memoized getter:\n{code}"
+        );
     }
 }

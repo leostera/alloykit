@@ -2,6 +2,7 @@ use crate::arg_promote::run_arg_promote_pass;
 use crate::bag_specialize::run_bag_specialize_pass;
 use crate::buffer_reclaim::run_buffer_reclaim_pass;
 use crate::capture_project::run_capture_project_pass;
+use crate::cjs_shake::{run_cjs_shake_pass, run_lazy_cjs_pass};
 use crate::collapse_ns::run_collapse_ns_pass;
 use crate::const_fold::run_const_fold_pass;
 use crate::const_pool::run_const_pool_pass;
@@ -397,9 +398,27 @@ fn finish_from_parsed_inner<'a>(
     let mut origins = EditOrigins::new(options.source_map_json.is_some());
     let mut first_dirty: Option<(usize, Vec<TextEdit>)> = None;
 
+    // Pre-pass: General CJS barrel export-property tree-shaking & dead CJS module pruning.
+    // Runs before all downstream passes so orphaned CJS modules are dropped immediately,
+    // followed by lazy pure-CJS deferral (stage 0) before const_pool/inline rewrite call shapes.
+    {
+        let cs0 = run_cjs_shake_pass(&program, code);
+        if !cs0.edits.is_empty() {
+            const_fold_sites += cs0.total_sites();
+            first_dirty = Some((0, cs0.edits));
+        }
+    }
+    if first_dirty.is_none() {
+        let lc0 = run_lazy_cjs_pass(&program, code);
+        if !lc0.edits.is_empty() {
+            const_fold_sites += lc0.deferred_modules;
+            first_dirty = Some((1, lc0.edits));
+        }
+    }
+
     // Pass 0..9 fast path on the borrowed `(allocator, &program, code)`
     let mut fe0_fired = false;
-    {
+    if first_dirty.is_none() {
         let fe0 = run_fuel_eval_pass(&program, code);
         if !fe0.edits.is_empty() {
             fe0_fired = true;
@@ -772,6 +791,23 @@ fn finish_from_parsed_inner<'a>(
 
         while stage < 26 {
             let edits = match stage {
+                0 => {
+                    let mut batch = Vec::new();
+                    let lc = run_lazy_cjs_pass(&parsed.program, &cur_code);
+                    if !lc.edits.is_empty() {
+                        const_fold_sites += lc.deferred_modules;
+                        batch = lc.edits;
+                    } else {
+                        let fe = run_fuel_eval_pass(&parsed.program, &cur_code);
+                        if !fe.edits.is_empty() {
+                            fe0_fired = true;
+                            const_fold_sites += fe.compiled_sites;
+                            batch = fe.edits;
+                        }
+                    }
+                    stage = 1;
+                    batch
+                }
                 1 => {
                     let cf = run_const_fold_pass(&parsed.program, &cur_code);
                     const_fold_sites += cf.compiled_sites;

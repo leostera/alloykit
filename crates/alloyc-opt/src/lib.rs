@@ -2,6 +2,7 @@ pub mod arg_promote;
 pub mod bag_specialize;
 pub mod buffer_reclaim;
 pub mod capture_project;
+pub mod cjs_shake;
 pub mod collapse_ns;
 pub mod const_fold;
 pub mod const_pool;
