@@ -11,11 +11,13 @@ import { jsonServerCases, prepareJsonServer, startJsonServer } from "./apps/json
 import { prepareR2Registry, r2RegistryCases, startR2Registry } from "./apps/r2-registry";
 import { prepareShortener, shortenerCases, startShortener } from "./apps/shortener";
 import { orderFor, summarizeHttp, type Block, type Sample, type Variant } from "./apps/statistics";
+import { prepareUnpkg, startUnpkg, unpkgCases } from "./apps/unpkg";
 
 const apps = [
   { id: "json-server", runtime: "node", cases: jsonServerCases, prepare: prepareJsonServer, start: startJsonServer },
   { id: "shortener", runtime: "workerd", cases: shortenerCases, prepare: prepareShortener, start: startShortener },
   { id: "r2-registry", runtime: "workerd", cases: r2RegistryCases, prepare: prepareR2Registry, start: startR2Registry },
+  { id: "unpkg", runtime: "workerd", cases: unpkgCases, prepare: prepareUnpkg, start: startUnpkg },
 ] as const;
 type App = typeof apps[number];
 const root = resolve(import.meta.dir, "..");

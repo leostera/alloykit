@@ -9,6 +9,7 @@ import { jsonServerCases } from "../bench/apps/json-server";
 import { OPENCODE } from "../bench/apps/opencode";
 import { r2RegistryCases } from "../bench/apps/r2-registry";
 import { shortenerCases } from "../bench/apps/shortener";
+import { unpkgCases } from "../bench/apps/unpkg";
 
 type Candidate = {
   name: string;
@@ -46,6 +47,10 @@ const http = [
   {
     repo: "cloudflare/serverless-registry", group: "worker", split: "pilot", entry: "index.ts",
     locks: ["pnpm-lock.yaml"], cases: r2RegistryCases,
+  },
+  {
+    repo: "unpkg/unpkg", group: "worker", split: "pilot", entry: "packages/unpkg-app/src/worker.ts",
+    locks: ["pnpm-lock.yaml"], cases: unpkgCases,
   },
 ];
 

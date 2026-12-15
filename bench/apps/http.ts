@@ -25,7 +25,7 @@ export function sourcePin(repo: string) {
   if (matches.length !== 1 || !entry || entry.status !== "http" ||
       !["pilot", "development"].includes(entry.split) || !/^[0-9a-f]{40}$/.test(entry.commit) ||
       !entry.entry || !/^[0-9a-f]{64}$/.test(entry.entrySha256) ||
-      ((repo === "typicode/json-server" || repo === "cloudflare/serverless-registry") && !/^[0-9a-f]{64}$/.test(entry.lockSha256?.["pnpm-lock.yaml"] ?? ""))) {
+      ((repo === "typicode/json-server" || repo === "cloudflare/serverless-registry" || repo === "unpkg/unpkg") && !/^[0-9a-f]{64}$/.test(entry.lockSha256?.["pnpm-lock.yaml"] ?? ""))) {
     throw new Error(`Expected one pinned non-holdout application for ${repo}`);
   }
   return entry;

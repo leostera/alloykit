@@ -342,7 +342,7 @@
         "license": "MIT",
         "stars": 3414,
         "split": "pilot",
-        "status": "source-reviewed",
+        "status": "http",
         "operation": "Browse a pinned package and distinguish cache hits from misses",
         "entry": "packages/unpkg-app/src/worker.ts",
         "entrySha256": "fa53e073323a08b8e5e17f01474f2caf8f9ac93936393656f035cfc07af43dc2",

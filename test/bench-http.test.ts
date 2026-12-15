@@ -218,7 +218,7 @@ test("a missing compiler blocks both HTTP rows before any upstream installation"
   unlinkSync(path);
   rmdirSync(dirname(path));
   expect(report.status).toBe("failed");
-  expect(report.rows).toHaveLength(3);
+  expect(report.rows).toHaveLength(4);
   for (const row of report.rows) {
     expect(row).toMatchObject({ status: "blocked", stage: "setup", blocks: [] });
     expect(row.error).toContain("absent-alloyc");
