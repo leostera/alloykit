@@ -357,7 +357,7 @@
         "license": "Apache-2.0",
         "stars": 1623,
         "split": "pilot",
-        "status": "source-reviewed",
+        "status": "http",
         "operation": "Fetch a manifest and verify a local layer digest",
         "entry": "index.ts",
         "entrySha256": "736668991b4516380aee422fe73eadd6c48c8847b1750e5613701165ae7653b2",

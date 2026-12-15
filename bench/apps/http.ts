@@ -25,7 +25,7 @@ export function sourcePin(repo: string) {
   if (matches.length !== 1 || !entry || entry.status !== "http" ||
       !["pilot", "development"].includes(entry.split) || !/^[0-9a-f]{40}$/.test(entry.commit) ||
       !entry.entry || !/^[0-9a-f]{64}$/.test(entry.entrySha256) ||
-      (repo === "typicode/json-server" && !/^[0-9a-f]{64}$/.test(entry.lockSha256?.["pnpm-lock.yaml"] ?? ""))) {
+      ((repo === "typicode/json-server" || repo === "cloudflare/serverless-registry") && !/^[0-9a-f]{64}$/.test(entry.lockSha256?.["pnpm-lock.yaml"] ?? ""))) {
     throw new Error(`Expected one pinned non-holdout application for ${repo}`);
   }
   return entry;
@@ -76,10 +76,15 @@ async function request(origin: string, c: HttpCase, id?: string) {
   return { data, bytes: bytes.byteLength, end, latencyUs: (end - start) * 1000 };
 }
 
-function check(c: HttpCase, raw: ResponseData, id?: string): ResponseData {
+function check(c: HttpCase, raw: ResponseData, id?: string, origin?: string): ResponseData {
   const replaceId = (v: string) => {
     if (id && v.includes(":createdId")) throw new Error("Reserved ID marker in response");
     return id ? v.replaceAll(id, ":createdId") : v;
+  };
+  const normalizeHeader = (v: string) => {
+    if (origin && v.includes("<origin>")) throw new Error("Reserved origin marker in response");
+    const withId = replaceId(v);
+    return origin ? withId.replaceAll(origin, "<origin>") : withId;
   };
   const headers: Record<string, string> = {};
   for (const [name, value] of Object.entries(raw.headers)) {
@@ -87,7 +92,7 @@ function check(c: HttpCase, raw: ResponseData, id?: string): ResponseData {
       const date = new Date(value);
       if (!Number.isFinite(date.valueOf()) || date.toUTCString() !== value) throw new Error("Invalid HTTP date");
       headers[name] = "<date>";
-    } else headers[name] = replaceId(value);
+    } else headers[name] = normalizeHeader(value);
   }
   const body = replaceId(raw.body);
   if (raw.status !== c.status || (c.body !== undefined && c.body !== body) ||
@@ -112,7 +117,7 @@ export async function preflight(
       if (id || typeof next !== "string" || !/^[A-Za-z0-9_-]{11}$/.test(next)) throw new Error("Invalid generated ID");
       id = next;
     }
-    const row = check(c, data, id);
+    const row = check(c, data, id, origin);
     if (expected && !isDeepStrictEqual(row, expected[index])) throw new Error(`Parity failed for ${c.method} ${c.path}`);
     verifyState?.(c, id);
     rows.push(row);
@@ -130,7 +135,7 @@ export async function measureHttp(
   async function read(index: number) {
     const c = cases[index]!;
     const result = await request(server.url, c);
-    if (!isDeepStrictEqual(check(c, result.data), expected[index])) {
+    if (!isDeepStrictEqual(check(c, result.data, undefined, server.url), expected[index])) {
       throw new Error(`Timed response changed for ${c.path}`);
     }
     return result;

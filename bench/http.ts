@@ -8,12 +8,14 @@ import { gzipSync } from "node:zlib";
 import { sha256, TARGET } from "./apps/bundle";
 import { measureHttp, preflight, timedReads, type HttpServer, type ResponseData } from "./apps/http";
 import { jsonServerCases, prepareJsonServer, startJsonServer } from "./apps/json-server";
+import { prepareR2Registry, r2RegistryCases, startR2Registry } from "./apps/r2-registry";
 import { prepareShortener, shortenerCases, startShortener } from "./apps/shortener";
 import { orderFor, summarizeHttp, type Block, type Sample, type Variant } from "./apps/statistics";
 
 const apps = [
   { id: "json-server", runtime: "node", cases: jsonServerCases, prepare: prepareJsonServer, start: startJsonServer },
   { id: "shortener", runtime: "workerd", cases: shortenerCases, prepare: prepareShortener, start: startShortener },
+  { id: "r2-registry", runtime: "workerd", cases: r2RegistryCases, prepare: prepareR2Registry, start: startR2Registry },
 ] as const;
 type App = typeof apps[number];
 const root = resolve(import.meta.dir, "..");

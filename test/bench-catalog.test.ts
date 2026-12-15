@@ -7,6 +7,7 @@ import { CLI_IDS } from "../bench/apps/cli-inputs";
 import { sourcePin } from "../bench/apps/http";
 import { jsonServerCases } from "../bench/apps/json-server";
 import { OPENCODE } from "../bench/apps/opencode";
+import { r2RegistryCases } from "../bench/apps/r2-registry";
 import { shortenerCases } from "../bench/apps/shortener";
 
 type Candidate = {
@@ -41,6 +42,10 @@ const http = [
   {
     repo: "xyTom/Url-Shorten-Worker", group: "worker", split: "pilot", entry: "index.js",
     locks: [], cases: shortenerCases,
+  },
+  {
+    repo: "cloudflare/serverless-registry", group: "worker", split: "pilot", entry: "index.ts",
+    locks: ["pnpm-lock.yaml"], cases: r2RegistryCases,
   },
 ];
 
