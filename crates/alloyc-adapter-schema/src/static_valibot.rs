@@ -1109,6 +1109,7 @@ fn try_extract_valibot_inner(
             Some(SchemaIr::Union {
                 options,
                 discriminator: None,
+                msg: None,
             })
         }
         "variant" if call.arguments.len() >= 2 && call.arguments.len() <= 3 => {
@@ -1134,6 +1135,7 @@ fn try_extract_valibot_inner(
             Some(SchemaIr::Union {
                 options,
                 discriminator: Some(disc),
+                msg: None,
             })
         }
         "intersect" if !call.arguments.is_empty() && call.arguments.len() <= 2 => {

@@ -337,7 +337,7 @@ function __ak_inspect_zod(s, seen, ctx) {
         if (lit) { opts.push(lit); }
         else { setReason("literal"); return null; }
       }
-      return { kind: "union", options: opts, discriminator: null };
+      return { kind: "union", options: opts, discriminator: null, msg: s._zod ? "Invalid input" : null };
     }
     const val = "value" in def ? def.value : (Array.isArray(def.values) && def.values.length === 1 ? def.values[0] : undefined);
     const lit = __ak_make_literal(val, null);
@@ -522,7 +522,7 @@ function __ak_inspect_zod(s, seen, ctx) {
       if (!sub) return null;
       opts.push(sub);
     }
-    return opts.length ? { kind: "union", options: opts, discriminator: typeof def.discriminator === "string" ? def.discriminator : null } : null;
+    return opts.length ? { kind: "union", options: opts, discriminator: typeof def.discriminator === "string" ? def.discriminator : null, msg: s._zod ? "Invalid input" : null } : null;
   }
   if (t === "intersection" || t === "ZodIntersection") {
     if (__ak_has_checks(def)) { setReason("refine"); return null; }
@@ -6237,6 +6237,7 @@ export function run(x) { return [Independent.safeParse(x), ReferencedByLazy.safe
     fn discriminated_union_emits_o1_switch_and_intersection_merges_strict_peer_keys() {
         let union_ir = SchemaIr::Union {
             discriminator: Some("kind".to_string()),
+            msg: None,
             options: vec![
                 SchemaIr::Object {
                     fields: vec![
@@ -7909,6 +7910,36 @@ export function parseRegs(v) {
         assert!(
             bad_reg_str.starts_with("zod:\u{2716} ") && bad_reg_str.contains("\u{2192} at [0].registry"),
             "prettifyError must match Zod v4 formatting: {bad_reg_str:?}"
+        );
+    }
+
+    #[test]
+    fn zod_v4_compat_stub_preserves_v4_detection_and_invalid_input_union_message() {
+        let code = r#"
+const $constructor = (n, i) => { function C(d) { this._zod = { def: d }; } return C; };
+const ZodString = /* @__PURE__ */ $constructor("ZodString", () => {});
+const ZodNumber = /* @__PURE__ */ $constructor("ZodNumber", () => {});
+const ZodUnion = /* @__PURE__ */ $constructor("ZodUnion", () => {});
+var ZodFirstPartyTypeKind;
+(function(ZodFirstPartyTypeKind2) {})(ZodFirstPartyTypeKind || (ZodFirstPartyTypeKind = {}));
+function string(p) { return new ZodString({ type: "string", ...p }); }
+function number(p) { return new ZodNumber({ type: "number", ...p }); }
+function union(options, p) { return new ZodUnion({ type: "union", options, ...p }); }
+const s = union([string(), number()]);
+export function check(x) {
+  const r = s.safeParse(x);
+  return r.success ? r.data : r.error.issues[0].message;
+}
+"#;
+        let res = run_adapter(code);
+        let out = alloyc_mir::apply_text_edits(code, &res.edits);
+        assert!(
+            out.contains("\"Invalid input\""),
+            "Zod v4 union with empty ZodFirstPartyTypeKind compat stub must emit 'Invalid input', got:\n{out}"
+        );
+        assert!(
+            !out.contains("\"Invalid union\""),
+            "Zod v4 union must not fall back to Zod v3 'Invalid union', got:\n{out}"
         );
     }
 }

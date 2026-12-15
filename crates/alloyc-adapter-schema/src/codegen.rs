@@ -1539,6 +1539,7 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
         SchemaIr::Union {
             options,
             discriminator,
+            msg,
         } => {
             // Try O(1) switch dispatch when discriminator is specified and every option has a distinct literal key!
             let disc_cases: Option<(&str, Vec<(&serde_json::Value, &SchemaIr)>)> =
@@ -1608,7 +1609,8 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
                         ));
                     }
                 }
-                b.push_str(&format!("return {fail_fn}(\"Invalid union\");"));
+                let union_msg = msg.as_deref().unwrap_or("Invalid union");
+                b.push_str(&format!("return {fail_fn}({});", js_str(union_msg)));
                 b
             }
         }

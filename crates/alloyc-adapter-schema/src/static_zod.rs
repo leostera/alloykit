@@ -695,7 +695,15 @@ impl StaticZodEnv {
             || source.contains("_zod")
             || source.contains("$Zod")
             || !zod_classes.is_empty();
-        let has_v3 = source.contains("ZodFirstPartyTypeKind");
+        // Zod v4 ships an empty `var ZodFirstPartyTypeKind = {}` stub in `zod/v4/classic/compat.js`
+        // for zod-to-json-schema compatibility, AND uses `"ZodString"` in `$constructor("ZodString", ...)`.
+        // Only treat a bundle as containing Zod v3 when v3-specific enum/runtime signatures are present,
+        // or when `ZodFirstPartyTypeKind` appears without any Zod v4 signatures.
+        let has_v3 = source.contains("ZodParsedType")
+            || source.contains(".ZodString=\"ZodString\"")
+            || source.contains(".ZodString = \"ZodString\"")
+            || source.contains("ZodFirstPartyTypeKind.ZodString")
+            || (source.contains("ZodFirstPartyTypeKind") && !has_v4);
         let version = match (has_v4, has_v3) {
             (true, false) => ZodMajorVersion::V4,
             (false, true) => ZodMajorVersion::V3,
@@ -1166,6 +1174,7 @@ fn extract_zod_ctor(
                 return Some(SchemaIr::Union {
                     options,
                     discriminator: None,
+                    msg: matches!(env.version, ZodMajorVersion::V4).then(|| "Invalid input".to_string()),
                 });
             }
             extract_one(arg)
@@ -1278,6 +1287,7 @@ fn extract_zod_ctor(
             Some(SchemaIr::Union {
                 options,
                 discriminator: None,
+                msg: matches!(env.version, ZodMajorVersion::V4).then(|| "Invalid input".to_string()),
             })
         }
         "discriminatedUnion" if (2..=3).contains(&call.arguments.len()) && opt_msg_ok(2) => {
@@ -1296,6 +1306,7 @@ fn extract_zod_ctor(
             Some(SchemaIr::Union {
                 options,
                 discriminator: Some(disc),
+                msg: matches!(env.version, ZodMajorVersion::V4).then(|| "Invalid input".to_string()),
             })
         }
         "intersection" if call.arguments.len() == 2 => {
@@ -1628,6 +1639,7 @@ fn apply_zod_modifier(
             Some(SchemaIr::Union {
                 options: vec![base, right],
                 discriminator: None,
+                msg: matches!(env.version, ZodMajorVersion::V4).then(|| "Invalid input".to_string()),
             })
         }
         "pipe" if call.arguments.len() == 1 => {

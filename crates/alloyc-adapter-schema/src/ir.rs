@@ -257,6 +257,8 @@ pub enum SchemaIr {
         options: Vec<SchemaIr>,
         #[serde(default)]
         discriminator: Option<String>,
+        #[serde(default)]
+        msg: Option<String>,
     },
     Intersection {
         left: Box<SchemaIr>,
