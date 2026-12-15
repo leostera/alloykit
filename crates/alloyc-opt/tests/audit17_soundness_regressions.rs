@@ -762,3 +762,64 @@ fn audit17_r2_guard_merge_jsc_gate_and_size_preset_gate() {
     );
 }
 
+#[test]
+fn bundled_multi_declarator_var_erases_when_all_declarators_map_to_erased_package() {
+    use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter};
+
+    struct EraseZodStub;
+    impl BundleAdapter for EraseZodStub {
+        fn name(&self) -> &'static str {
+            "zod-stub"
+        }
+        fn transform(&self, ctx: &AdapterContext<'_>) -> AdapterResult {
+            let mut erased_packages = rustc_hash::FxHashSet::default();
+            erased_packages.insert("zod".to_string());
+            AdapterResult {
+                edits: vec![alloyc_mir::TextEdit::new(
+                    ctx.source.len(),
+                    ctx.source.len(),
+                    "\n".to_string(),
+                )],
+                compiled_sites: 1,
+                erased_packages,
+                ..AdapterResult::default()
+            }
+        }
+    }
+
+    let src = "function mk(n){return{n}}\nvar a=mk(\"ZodA\"),b=mk(\"ZodB\");\nexport const keep=42;\n";
+    let mut sm_builder = oxc_sourcemap::SourceMapBuilder::default();
+    let zod_sid = sm_builder.add_source_and_content("node_modules/zod/v4/core/schemas.js", "");
+    let app_sid = sm_builder.add_source_and_content("src/app.ts", "");
+    sm_builder.add_token(0, 0, 0, 0, Some(zod_sid), None);
+    sm_builder.add_token(1, 4, 1, 0, Some(zod_sid), None);
+    sm_builder.add_token(1, 17, 2, 0, Some(zod_sid), None);
+    sm_builder.add_token(2, 0, 0, 0, Some(app_sid), None);
+    let sm_json = sm_builder.into_sourcemap().to_json_string();
+
+    let stub = EraseZodStub;
+    let adapters: [&dyn BundleAdapter; 1] = [&stub];
+    let out = compile_bundle(
+        src,
+        &adapters,
+        &CompileOptions {
+            file_path: "bundle.js",
+            source_map_json: Some(&sm_json),
+            target: CLOUDFLARE_WORKERD_V8,
+            enable_adapters: true,
+            enable_const_fold: true,
+            minify: false,
+            compute_gzip_stats: false,
+        },
+    )
+    .expect("compile_bundle");
+    assert!(
+        !out.code.contains("ZodA") && !out.code.contains("ZodB"),
+        "stats={:?} diags={:?}\ncode:\n{}",
+        out.stats,
+        out.diagnostics,
+        out.code
+    );
+    assert!(out.code.contains("keep"));
+}
+

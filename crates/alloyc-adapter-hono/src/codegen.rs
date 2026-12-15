@@ -226,10 +226,20 @@ fn emit_inline_runtime(
             t = rt.text
         ));
     }
-    if used.contains("html") {
+    if used.contains("html_esc") {
         parts.push(format!(
-            "function {}(t,s,h){{return new Response(t,{{status:s||200,headers:h?{{\"content-type\":\"text/html; charset=UTF-8\",...h}}:{{\"content-type\":\"text/html; charset=UTF-8\"}}}})}}",
-            rt.html
+            "function {esc}(v){{if(v==null||typeof v===\"boolean\")return\"\";if(typeof v===\"number\")return\"\"+v;if(Array.isArray(v)){{let o=\"\";for(let i=0;i<v.length;i++)o+={esc}(v[i]);return o}}if(typeof v===\"object\"&&v.isEscaped)return\"\"+v;const s=\"\"+v;const m=s.search(/[&<>\"']/);if(m===-1)return s;let o=\"\",a=0;for(let i=m;i<s.length;i++){{let r;switch(s.charCodeAt(i)){{case 34:r=\"&quot;\";break;case 39:r=\"&#39;\";break;case 38:r=\"&amp;\";break;case 60:r=\"&lt;\";break;case 62:r=\"&gt;\";break;default:continue}}o+=s.slice(a,i)+r;a=i+1}}return o+s.slice(a)}}",
+            esc = rt.html_esc
+        ));
+    }
+    if used.contains("html") {
+        let hh = emit_hoisted_headers_for_profile(
+            &[("content-type", "text/html; charset=UTF-8")],
+            target,
+        );
+        parts.push(format!(
+            "let {hm}_HI;function {hm}(t,s,h){{if(!s&&!h)return new Response(t,{hm}_HI??=({{status:200,headers:{hh}}}));return new Response(t,{{status:s||200,headers:h?{{\"content-type\":\"text/html; charset=UTF-8\",...h}}:{{\"content-type\":\"text/html; charset=UTF-8\"}}}})}}",
+            hm = rt.html
         ));
     }
     if used.contains("redirect") {

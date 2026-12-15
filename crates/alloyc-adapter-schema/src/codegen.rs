@@ -303,8 +303,11 @@ fn emit_parser_core(
                 "function {fail_fn}(m,p,c){{const cp=p?p.slice():[];if(!{err_issues}){{{err_msg}=m;{err_path}=cp.length?cp:null;{err_issues}=[]}}{err_issues}.push({{kind:\"validation\",type:c||\"custom\",input:undefined,expected:\"valid\",received:\"unknown\",message:m,path:cp}});return {err_sym}}}\n"
             ));
         } else {
+            out.push_str(
+                "function _zType(v){if(v===null)return\"null\";if(Array.isArray(v))return\"array\";const t=typeof v;if(t===\"number\"&&Number.isNaN(v))return\"NaN\";if(t===\"object\"&&v.constructor&&v.constructor.name&&v.constructor.name!==\"Object\")return v.constructor.name;return t}\n",
+            );
             out.push_str(&format!(
-                "function {fail_fn}(m,p,c){{const cp=p?p.slice():[];if(!{err_issues}){{{err_msg}=m;{err_path}=cp.length?cp:null;{err_issues}=[]}}{err_issues}.push({{code:c||\"custom\",path:cp,message:m}});return {err_sym}}}\n"
+                "function {fail_fn}(m,p,c,exp,val){{const cp=p?p.slice():[];const msg=(exp&&!m)?(\"Invalid input: expected \"+exp+\", received \"+_zType(val)):m;if(!{err_issues}){{{err_msg}=msg;{err_path}=cp.length?cp:null;{err_issues}=[]}}{err_issues}.push(exp?{{expected:exp,code:c||\"invalid_type\",path:cp,message:msg}}:{{code:c||\"custom\",path:cp,message:msg}});return {err_sym}}}\n"
             ));
         }
         out.push_str(&format!(
@@ -453,7 +456,7 @@ fn emit_parser_core(
             "function _sp(v){{{err_issues}=null;const r={root_fn}(v);return r==={err_sym}?{{success:false,error:{mk_err_call}}}:{{success:true,data:r}}}}\n"
         ));
         out.push_str(&format!(
-            "return{{\n  parse:_p,\n  safeParse:_sp,\n  parseAsync(v){{try{{return Promise.resolve(_p(v))}}catch(e){{return Promise.reject(e)}}}},\n  safeParseAsync(v){{return Promise.resolve(_sp(v))}},\n  is(v){{{err_issues}=null;return {root_fn}(v)!=={err_sym}}},\n  \"~standard\":{{version:1,vendor:\"zod\",validate(v){{{err_issues}=null;const r={root_fn}(v);if(r==={err_sym}){{const a={err_issues};return{{issues:(a&&a.length)?a.map(x=>({{message:x.message,path:(x.path&&x.path.length)?x.path:undefined}})):[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}}}return{{value:r}}}}}}\n}};\n}})()"
+            "return{{\n  parse:_p,\n  safeParse:_sp,\n  parseAsync(v){{try{{return Promise.resolve(_p(v))}}catch(e){{return Promise.reject(e)}}}},\n  safeParseAsync(v){{return Promise.resolve(_sp(v))}},\n  is(v){{{err_issues}=null;return {root_fn}(v)!=={err_sym}}},\n  \"~standard\":{{version:1,vendor:\"zod\",validate(v){{{err_issues}=null;const r={root_fn}(v);if(r==={err_sym}){{const a={err_issues};return{{issues:(a&&a.length)?a.map(x=>x.expected?{{expected:x.expected,code:x.code,path:(x.path&&x.path.length)?x.path:undefined,message:x.message}}:{{code:x.code,path:(x.path&&x.path.length)?x.path:undefined,message:x.message}}):[{{message:{err_msg},path:({err_path}&&{err_path}.length)?{err_path}:undefined}}]}}}}return{{value:r}}}}}}\n}};\n}})()"
         ));
     }
     out
@@ -623,6 +626,10 @@ fn emit_object_body(spec: ObjectEmitSpec<'_>, ectx: &EmitCtx<'_>, st: &mut EmitS
     let mut b = if ectx.vendor == "valibot" {
         format!(
             "if(typeof v!==\"object\"||v===null)return {fail_fn}(\"Expected object\",null,\"{obj_err_code}\");"
+        )
+    } else if ectx.vendor == "zod" {
+        format!(
+            "if(typeof v!==\"object\"||v===null||Array.isArray(v))return {fail_fn}(null,null,\"{obj_err_code}\",\"object\",v);"
         )
     } else {
         format!(
@@ -994,12 +1001,18 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
             to_upper,
             regex,
         } => {
-            let exp_msg = js_str(msg.as_deref().unwrap_or("Expected string"));
             let str_code = type_err_code(ectx.vendor, "string");
-            let mut b = if *coerce {
-                format!("if(typeof v!==\"string\"){{try{{v=String(v)}}catch(_){{return {fail_fn}({exp_msg},null,\"{str_code}\")}}}}")
+            let fail_call = if ectx.vendor == "zod" {
+                let custom = msg.as_deref().map_or_else(|| "null".to_string(), js_str);
+                format!("{fail_fn}({custom},null,\"{str_code}\",\"string\",v)")
             } else {
-                format!("if(typeof v!==\"string\")return {fail_fn}({exp_msg},null,\"{str_code}\");")
+                let exp_msg = js_str(msg.as_deref().unwrap_or("Expected string"));
+                format!("{fail_fn}({exp_msg},null,\"{str_code}\")")
+            };
+            let mut b = if *coerce {
+                format!("if(typeof v!==\"string\"){{try{{v=String(v)}}catch(_){{return {fail_call}}}}}")
+            } else {
+                format!("if(typeof v!==\"string\")return {fail_call};")
             };
             if !steps.is_empty() {
                 emit_string_steps(steps, ectx, st, &mut b);
@@ -1053,19 +1066,25 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
             multiple_of_mode,
             msg,
         } => {
-            let exp_msg = js_str(msg.as_deref().unwrap_or("Expected number"));
             let num_code = type_err_code(ectx.vendor, "number");
+            let fail_call = if ectx.vendor == "zod" {
+                let custom = msg.as_deref().map_or_else(|| "null".to_string(), js_str);
+                format!("{fail_fn}({custom},null,\"{num_code}\",\"number\",v)")
+            } else {
+                let exp_msg = js_str(msg.as_deref().unwrap_or("Expected number"));
+                format!("{fail_fn}({exp_msg},null,\"{num_code}\")")
+            };
             let mut b = String::new();
             if *coerce {
-                b.push_str(&format!("if(typeof v!==\"number\"){{try{{v=Number(v)}}catch(_){{return {fail_fn}({exp_msg},null,\"{num_code}\")}}}}"));
+                b.push_str(&format!("if(typeof v!==\"number\"){{try{{v=Number(v)}}catch(_){{return {fail_call}}}}}"));
             }
             if *finite {
                 b.push_str(&format!(
-                    "if(typeof v!==\"number\"||!Number.isFinite(v))return {fail_fn}({exp_msg},null,\"{num_code}\");"
+                    "if(typeof v!==\"number\"||!Number.isFinite(v))return {fail_call};"
                 ));
             } else {
                 b.push_str(&format!(
-                    "if(typeof v!==\"number\"||Number.isNaN(v))return {fail_fn}({exp_msg},null,\"{num_code}\");"
+                    "if(typeof v!==\"number\"||Number.isNaN(v))return {fail_call};"
                 ));
             }
             if *int {
@@ -1122,12 +1141,18 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
             b
         }
         SchemaIr::Boolean { coerce, msg } => {
-            let exp_msg = js_str(msg.as_deref().unwrap_or("Expected boolean"));
             let bool_code = type_err_code(ectx.vendor, "boolean");
+            let fail_call = if ectx.vendor == "zod" {
+                let custom = msg.as_deref().map_or_else(|| "null".to_string(), js_str);
+                format!("{fail_fn}({custom},null,\"{bool_code}\",\"boolean\",v)")
+            } else {
+                let exp_msg = js_str(msg.as_deref().unwrap_or("Expected boolean"));
+                format!("{fail_fn}({exp_msg},null,\"{bool_code}\")")
+            };
             if *coerce {
                 "return Boolean(v);".to_string()
             } else {
-                format!("if(typeof v!==\"boolean\")return {fail_fn}({exp_msg},null,\"{bool_code}\");return v;")
+                format!("if(typeof v!==\"boolean\")return {fail_call};return v;")
             }
         }
         SchemaIr::Date {
@@ -1251,7 +1276,11 @@ fn emit_node_fn(ir: &SchemaIr, ectx: &EmitCtx<'_>, st: &mut EmitState) -> String
             exact_len,
         } => {
             let elem_fn = emit_node_fn(element, ectx, st);
-            let mut b = format!("if(!Array.isArray(v))return {fail_fn}(\"Expected array\");");
+            let mut b = if ectx.vendor == "zod" {
+                format!("if(!Array.isArray(v))return {fail_fn}(null,null,\"invalid_type\",\"array\",v);")
+            } else {
+                format!("if(!Array.isArray(v))return {fail_fn}(\"Expected array\");")
+            };
             if let Some(n) = exact_len {
                 b.push_str(&format!(
                     "if(v.length!=={n})return {fail_fn}(\"Invalid array length\");"

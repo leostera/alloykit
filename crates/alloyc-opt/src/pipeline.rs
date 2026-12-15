@@ -1366,6 +1366,7 @@ pub fn compile_bundle_with_hints(
                 matches!(
                     s,
                     oxc_ast::ast::Statement::ImportDeclaration(_)
+                        | oxc_ast::ast::Statement::ExportDeclaration(_)
                         | oxc_ast::ast::Statement::ExportNamedDeclaration(_)
                         | oxc_ast::ast::Statement::ExportDefaultDeclaration(_)
                         | oxc_ast::ast::Statement::ExportAllDeclaration(_)

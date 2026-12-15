@@ -917,4 +917,58 @@ fn json_response_never_invokes_to_json_getter_twice_and_preserves_bun_fast_path(
     );
 }
 
+#[test]
+fn hono_jsx_and_html_ssr_partially_evaluates_to_direct_strings() {
+    let src = r#"
+        const RENDERED_JSX = Symbol("RENDERED_JSX");
+        const htmlTag = (t, ...e) => { let r = [""]; r[0] += t.at(-1); return "callbacks" in r ? r[0] : r[0]; };
+        function jsxFn(t, e, r) { let n; if (!e || !("children" in e)) n = [t, e, []]; else { let o = e.children; n = Array.isArray(o) ? [t, e, o] : [t, e, [o]]; } return n.key = r, n; }
+        const Layout = (p) => htmlTag`<!DOCTYPE html><html><head><title>${p.title}</title></head><body>${p.children}</body></html>`;
+        const Item = (p) => jsxFn("li", { children: jsxFn("a", { href: `/post/${p.post.id}`, children: p.post.title }) });
+        const Top = (p) => jsxFn(Layout, { title: "Top", children: jsxFn("ul", { children: p.posts.map((x) => jsxFn(Item, { post: x })) }) });
+        const app = new Hono();
+        app.get("/", (c) => c.html(jsxFn(Top, { posts: [{ id: "1", title: "Hi" }] })));
+        export default app;
+    "#;
+    let (out, res) = run_adapter(src);
+    assert_eq!(res.compiled_sites, 1, "{out}");
+    assert!(
+        out.contains("__ak_rh_esc(") && out.contains("<title>Top</title></head><body><ul>"),
+        "c.html(<Top />) must partially evaluate Layout + Top + Item into fused static HTML + __ak_rh_esc:\n{out}"
+    );
+    assert!(
+        !out.contains("__ak_rh_html(jsxFn("),
+        "compiled handler must not call jsxFn at runtime:\n{out}"
+    );
+}
+
+#[test]
+fn hono5_dead_matched_routes_and_shadowed_ident_keep_scalar_fast_path() {
+    let src = r#"
+        const SYM = Symbol("GET_MATCH_RESULT");
+        var et = (c) => c.req[SYM][0].map(([[, e]]) => e),
+            Pe = (c, i) => et(c).at(i ?? c.req.routeIndex)?.path ?? "";
+        class SmartRouter { name = "SmartRouter"; }
+        class HonoBase {
+          constructor() { this.router = new SmartRouter(); this.routes = []; }
+          notFoundHandler() {}
+          errorHandler() {}
+          dispatch() {}
+          basePath() {}
+          mount() { return (c) => Pe(c); }
+        }
+        class Hono extends HonoBase {}
+        function unrelatedHelper(x) { let et = x + 1; return et; }
+        const app = new Hono();
+        app.get("/ping", (c) => c.text("ok:" + unrelatedHelper(1)));
+        export default app;
+    "#;
+    let (out, res) = run_adapter(src);
+    assert_eq!(res.compiled_sites, 1, "{out}");
+    assert!(
+        !out.contains("_mr") && !out.contains("class __ak_rh_Ctx"),
+        "dead Hono 5.0 matchedRoutes/routePath + shadowed local 'et' must not disable scalar fast path:\n{out}"
+    );
+}
+
 

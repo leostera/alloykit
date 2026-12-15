@@ -1668,6 +1668,8 @@ impl BundleAdapter for SchemaAdapter {
             || ctx.source.contains("zValidator")
             || ctx.source.contains("sValidator")
             || ctx.source.contains("vValidator")
+            || ctx.source.contains("_zod")
+            || ctx.source.contains("$Zod")
             || ctx.provenance.is_some_and(|p| {
                 p.imports_package("zod")
                     || p.imports_package("valibot")
@@ -2162,6 +2164,8 @@ impl BundleAdapter for SchemaAdapter {
             alloykit_compile_json_fns: &alloykit_compile_json_fns,
             alloykit_compile_stringify_fns: &alloykit_compile_stringify_fns,
             zod_namespaces: &zod_namespaces,
+            static_zod_env: &static_env,
+            static_valibot_env: &static_valibot_env,
             has_arktype,
             has_yup,
             has_valibot,
@@ -3570,6 +3574,8 @@ struct SchemaCallScanner<'a, 's> {
     alloykit_compile_json_fns: &'s FxHashSet<String>,
     alloykit_compile_stringify_fns: &'s FxHashSet<String>,
     zod_namespaces: &'s FxHashSet<String>,
+    static_zod_env: &'s static_zod::StaticZodEnv,
+    static_valibot_env: &'s static_valibot::StaticValibotEnv,
     has_arktype: bool,
     has_yup: bool,
     has_valibot: bool,
@@ -3866,12 +3872,41 @@ impl<'a> Visit<'a> for SchemaCallScanner<'a, '_> {
                 }
             }
             // Handle Standard Schema RPC builder hooks: `.input(Schema)` / `.output(Schema)`
-            if matches!(prop, "input" | "output") && call.arguments.len() == 1
+            // (both named top-level schema identifiers and inline factory expressions like
+            // `publicProcedure.input(z.object({ title: z.string() }))` or tree-shaken direct factories).
+            if matches!(prop, "input" | "output")
+                && call.arguments.len() == 1
                 && let Some(arg0) = call.arguments[0].as_expression()
-                    && let Expression::Identifier(id) = unwrap_parens(arg0)
-                        && self.decl_inits.contains_key(id.name.as_str()) {
-                            self.candidates.insert(id.name.as_str().to_string());
-                        }
+            {
+                let arg0_u = unwrap_parens(arg0);
+                if let Expression::Identifier(id) = arg0_u {
+                    if self.decl_inits.contains_key(id.name.as_str()) {
+                        self.candidates.insert(id.name.as_str().to_string());
+                    }
+                } else if matches!(arg0_u, Expression::CallExpression(_)) {
+                    let mut rc = RefCollector {
+                        refs: FxHashSet::default(),
+                    };
+                    rc.visit_expression(arg0_u);
+                    let has_shadowed_local = rc.refs.iter().any(|r| self.scope.is_shadowed(r));
+                    let has_verified_schema_ctor = !has_shadowed_local
+                        && rc.refs.iter().any(|r| {
+                            self.zod_namespaces.contains(r)
+                                || self.static_zod_env.namespaces.contains(r)
+                                || self.static_zod_env.direct_factories.contains_key(r)
+                                || self.static_valibot_env.namespaces.contains(r)
+                                || self.static_valibot_env.direct_fns.contains_key(r)
+                        });
+                    if has_verified_schema_ctor {
+                        let sp = arg0.span();
+                        self.inline_exprs.push((
+                            sp.start as usize,
+                            sp.end as usize,
+                            rc.refs.into_iter().collect(),
+                        ));
+                    }
+                }
+            }
             // R10-10a: ONLY rewrite `obj.compile(Schema, opts?)` if `obj` is a verified Zod namespace!
             if prop == "compile" && !call.arguments.is_empty() && call.arguments.len() <= 2
                 && let Expression::Identifier(obj_id) = unwrap_parens(&me.object)
@@ -7212,6 +7247,42 @@ export const r1=oaVal("param",Ps),r2=gen({routes:[]}),fn=x=>In.safeParse(x);
         assert_eq!(
             res_min.compiled_sites, 1,
             "non-OpenAPI schema `In.safeParse(x)` should still compile AOT on minified OpenAPI bundle"
+        );
+    }
+
+    #[test]
+    fn inline_trpc_input_schemas_compile_aot_with_zod4_invalid_type_issues_and_erase_zod() {
+        let src = r#"
+function $constructor(name, init) {
+  function Cls(def) { this._zod = { def }; }
+  Cls.prototype.nullish = function() {
+    return new ZodOptional({ type: "optional", innerType: new ZodNullable({ type: "nullable", innerType: this }) });
+  };
+  return Cls;
+}
+const ZodString = /* @__PURE__ */ $constructor("ZodString", () => {});
+const ZodObject = /* @__PURE__ */ $constructor("ZodObject", () => {});
+const ZodNullable = /* @__PURE__ */ $constructor("ZodNullable", () => {});
+const ZodOptional = /* @__PURE__ */ $constructor("ZodOptional", () => {});
+function string() { return new ZodString({ type: "string", checks: [] }); }
+function object(shape) { return new ZodObject({ type: "object", shape }); }
+const proc = { input(s) { return { s, query(fn) { return { s, fn }; }, mutation(fn) { return { s, fn }; } }; } };
+export const hello = proc.input(string().nullish()).query(({ input }) => input);
+export const createPost = proc.input(object({ title: string() })).mutation(({ input }) => input);
+"#;
+        let res = run_adapter(src);
+        let transformed = alloyc_mir::apply_text_edits(src, &res.edits);
+        assert_eq!(
+            res.compiled_sites, 2,
+            "both inline .input(...) Zod v4 schemas must compile AOT:\n{transformed}"
+        );
+        assert!(
+            res.erased_packages.contains("zod"),
+            "zod must be marked for erasure when all inline .input(...) schemas compile AOT"
+        );
+        assert!(
+            transformed.contains("Invalid input: expected ") && transformed.contains("received "),
+            "compiled Zod schema must emit Zod v4 invalid_type message format:\n{transformed}"
         );
     }
 }

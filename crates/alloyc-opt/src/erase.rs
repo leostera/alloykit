@@ -1387,9 +1387,7 @@ pub fn compute_dead_library_erase_with_chain<'a>(
             let sp = stmt.span();
             let start = sp.start as usize;
             let end = sp.end as usize;
-            let Some(pkg) = pkg_at_pos(start) else {
-                continue;
-            };
+            let pkg = pkg_at_pos(start).unwrap_or("<unmapped>");
             let matched_pkg = erased_pkgs.contains(pkg);
             // Audit #17 (`erase.rs:1388`): NEVER match strict vendor markers against `<user>`
             // expression statements (e.g. `console.log("registered", "ZodError")`)!
@@ -1415,6 +1413,17 @@ pub fn compute_dead_library_erase_with_chain<'a>(
                     erased_pkg_bindings.insert(name);
                 }
             } else if let Statement::VariableDeclaration(vd) = stmt {
+                // Bundlers like `bun build --minify` emit `var ` at `<unmapped>` while mapping
+                // each declarator identifier (`d.span.start`) to its source package!
+                for d in &vd.declarations {
+                    if pkg_at_pos(d.span.start as usize).is_some_and(|p| erased_pkgs.contains(p)) {
+                        let mut d_names = Vec::new();
+                        collect_binding_names(&d.id, &mut d_names);
+                        for name in d_names {
+                            erased_pkg_bindings.insert(name);
+                        }
+                    }
+                }
                 // Minified esbuild lazy CJS/ESM wrappers (`var po = yl(Nt => { ... })`) place
                 // `var po = yl(` in `<unmapped>` bundler glue while the callback body maps to
                 // the wrapped npm package (e.g. `react-dom`). Check the callback body's provenance!
@@ -1484,9 +1493,7 @@ pub fn compute_dead_library_erase_with_chain<'a>(
                     continue;
                 }
                 let start = stmt.span().start as usize;
-                let Some(pkg) = pkg_at_pos(start) else {
-                    continue;
-                };
+                let pkg = pkg_at_pos(start).unwrap_or("<unmapped>");
                 if let Statement::VariableDeclaration(vd) = stmt {
                     let mut all_erased = true;
                     for d in &vd.declarations {
@@ -1569,7 +1576,7 @@ pub fn compute_dead_library_erase_with_chain<'a>(
         let is_pure_decl = is_pure_top_level_decl_stmt(stmt);
 
         match stmt {
-            Statement::VariableDeclaration(_) => {
+            Statement::VariableDeclaration(vd) => {
                 is_decl_stmt[idx] = true;
                 // Keep `var init_X = __esm({ ... outerVar = ... })` alive whenever ANY
                 // assigned outer variable stays live!
@@ -1581,6 +1588,11 @@ pub fn compute_dead_library_erase_with_chain<'a>(
                     if provenance.is_some() {
                         let is_erased = pkg_at_pos(start)
                             .is_some_and(|p| erased_pkgs.contains(p))
+                            || (!vd.declarations.is_empty()
+                                && vd.declarations.iter().all(|d| {
+                                    pkg_at_pos(d.span.start as usize)
+                                        .is_some_and(|p| erased_pkgs.contains(p))
+                                }))
                             || (!stmt_decls[idx].is_empty()
                                 && stmt_decls[idx]
                                     .iter()

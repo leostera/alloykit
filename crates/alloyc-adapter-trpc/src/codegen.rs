@@ -485,6 +485,7 @@ if(typeof s===\"function\")return s(raw);\
 if(s!==null&&typeof s===\"object\"){{\
 const st=s[\"~standard\"];\
 if(st!==null&&typeof st===\"object\"&&typeof st.validate===\"function\"){{\
+if(st.vendor===\"zod\"){{if(typeof s.is===\"function\"&&typeof s.parse===\"function\")return s.parse(raw);if(typeof s.parseAsync===\"function\")return s.parseAsync(raw)}}\
 const m=st.validate(raw);\
 return {prefix}_isThen(m)?m.then({prefix}_finStd):{prefix}_finStd(m);\
 }}\

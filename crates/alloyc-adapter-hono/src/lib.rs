@@ -1,5 +1,6 @@
 pub mod codegen;
 pub mod ir;
+mod jsx_ssr;
 mod scalarize;
 #[cfg(test)]
 mod tests;
@@ -9,6 +10,7 @@ use crate::ir::{
     join_hono_paths, parse_hono_path, CompiledHandlerIr, HonoAppIr, HonoRuntimeRefs, HttpMethod,
     RouteEntryIr, ValidatorSpecIr,
 };
+use crate::jsx_ssr::HonoJsxEnv;
 use crate::scalarize::scalarize_handler;
 use alloyc_adapter::{
     AdapterContext, AdapterResult, BundleAdapter, Diagnostic, DiscoveredSymbol, ExportOrigin,
@@ -160,7 +162,7 @@ impl BundleAdapter for HonoAdapter {
         let rt = HonoRuntimeRefs::with_prefix(&prefix);
 
         let matched_routes_edits = if analyzed.uncompiled_apps == 0 {
-            find_bundled_matched_routes_edits(ctx)
+            find_bundled_matched_routes_edits(ctx, &detected.classes)
         } else {
             Vec::new()
         };
@@ -509,6 +511,7 @@ impl BundleAdapter for HonoAdapter {
                         "RegExpRouter",
                         "LinearRouter",
                         "TrieRouter",
+                        "RENDERED_JSX",
                     ],
                 )
             } else {
@@ -539,19 +542,48 @@ impl BundleAdapter for HonoAdapter {
 
 /// Detect bundled `hono/route`'s `matchedRoutes` helper:
 /// `const matchedRoutes = (c) => c.req[GET_MATCH_RESULT][0].map(([[, route]]) => route);`
-fn find_bundled_matched_routes_edits(ctx: &AdapterContext<'_>) -> Vec<TextEdit> {
+///
+/// Only rewrites `matchedRoutes` (and returns non-empty edits triggering `track_route_meta`)
+/// when `matchedRoutes` or one of its `hono/route` wrappers (`routePath`, `baseRoutePath`)
+/// is actually referenced outside dead `HonoBase`/`Hono` class bodies (e.g. Hono 5.0 bundles
+/// `matchedRoutes` + `routePath` inside `HonoBase.prototype.mount` even when user code never
+/// imports `hono/route`).
+fn find_bundled_matched_routes_edits(
+    ctx: &AdapterContext<'_>,
+    hono_classes: &FxHashSet<String>,
+) -> Vec<TextEdit> {
     let mut edits = Vec::new();
+    let mut m0_names: FxHashSet<&str> = FxHashSet::default();
+    let mut excluded_spans: Vec<(u32, u32)> = Vec::new();
+
     let looks_like_matched_routes = |txt: &str| -> bool {
         txt.contains(".req[") && txt.contains("][0].map(") && txt.contains("[[,")
     };
     for stmt in &ctx.program.body {
         match stmt {
+            Statement::ClassDeclaration(cd) => {
+                if let Some(id) = &cd.id
+                    && hono_classes.contains(id.name.as_str())
+                {
+                    excluded_spans.push((cd.span.start, cd.span.end));
+                }
+            }
             Statement::VariableDeclaration(vd) => {
                 for d in &vd.declarations {
+                    if let BindingPattern::BindingIdentifier(id) = &d.id
+                        && hono_classes.contains(id.name.as_str())
+                    {
+                        excluded_spans.push((d.span.start, d.span.end));
+                        continue;
+                    }
                     if let Some(init) = &d.init {
                         let sp = init.span();
                         let txt = &ctx.source[sp.start as usize..sp.end as usize];
                         if looks_like_matched_routes(txt) {
+                            if let BindingPattern::BindingIdentifier(id) = &d.id {
+                                m0_names.insert(id.name.as_str());
+                                excluded_spans.push((d.span.start, d.span.end));
+                            }
                             edits.push(TextEdit::new(
                                 sp.start as usize,
                                 sp.end as usize,
@@ -566,6 +598,10 @@ fn find_bundled_matched_routes_edits(ctx: &AdapterContext<'_>) -> Vec<TextEdit> 
                     let sp = body.span;
                     let txt = &ctx.source[sp.start as usize..sp.end as usize];
                     if looks_like_matched_routes(txt) {
+                        if let Some(id) = &f.id {
+                            m0_names.insert(id.name.as_str());
+                            excluded_spans.push((f.span.start, f.span.end));
+                        }
                         let pname = f
                             .params
                             .items
@@ -586,7 +622,65 @@ fn find_bundled_matched_routes_edits(ctx: &AdapterContext<'_>) -> Vec<TextEdit> 
             _ => {}
         }
     }
-    edits
+    if edits.is_empty() || m0_names.is_empty() {
+        return edits;
+    }
+
+    // Collect `hono/route` sibling wrappers (`routePath`, `baseRoutePath`) that forward directly
+    // to `matchedRoutes(c).at(index ?? c.req.routeIndex)?.path ?? ""`.
+    let mut meta_helpers = m0_names.clone();
+    for stmt in &ctx.program.body {
+        match stmt {
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    let BindingPattern::BindingIdentifier(id) = &d.id else {
+                        continue;
+                    };
+                    if meta_helpers.contains(id.name.as_str())
+                        || hono_classes.contains(id.name.as_str())
+                    {
+                        continue;
+                    }
+                    if let Some(init) = &d.init {
+                        let sp = init.span();
+                        let txt = &ctx.source[sp.start as usize..sp.end as usize];
+                        if txt.contains(".routeIndex")
+                            && m0_names.iter().any(|m| txt.contains(m))
+                        {
+                            meta_helpers.insert(id.name.as_str());
+                            excluded_spans.push((d.span.start, d.span.end));
+                        }
+                    }
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                let Some(id) = &f.id else { continue };
+                if meta_helpers.contains(id.name.as_str())
+                    || hono_classes.contains(id.name.as_str())
+                {
+                    continue;
+                }
+                if let Some(body) = &f.body {
+                    let txt = &ctx.source[body.span.start as usize..body.span.end as usize];
+                    if txt.contains(".routeIndex") && m0_names.iter().any(|m| txt.contains(m)) {
+                        meta_helpers.insert(id.name.as_str());
+                        excluded_spans.push((f.span.start, f.span.end));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if crate::jsx_ssr::has_unshadowed_ref_outside_spans(
+        ctx.program,
+        &meta_helpers,
+        &excluded_spans,
+    ) {
+        edits
+    } else {
+        Vec::new()
+    }
 }
 
 fn pick_safe_prefix(source: &str, base: &str) -> String {
@@ -1288,10 +1382,12 @@ fn expand_handler_args<'a>(
     Some(out)
 }
 
-fn compile_handler_arg(
-    expr: &Expression<'_>,
-    source: &str,
-    rt: &HonoRuntimeRefs,
+#[expect(clippy::too_many_arguments)]
+fn compile_handler_arg<'a>(
+    expr: &'a Expression<'a>,
+    source: &'a str,
+    rt: &'a HonoRuntimeRefs,
+    jsx_env: &'a HonoJsxEnv<'a>,
     hono_wrapper_fns: &FxHashMap<String, bool>,
     used_runtime: &mut BTreeSet<&'static str>,
     allow_scalarize: bool,
@@ -1310,9 +1406,11 @@ fn compile_handler_arg(
         };
     }
     if allow_scalarize
-        && let Some(scalar) = scalarize_handler(expr, source, rt, used_runtime, param_names) {
-            return scalar;
-        }
+        && let Some(scalar) =
+            scalarize_handler(expr, source, rt, jsx_env, used_runtime, param_names)
+    {
+        return scalar;
+    }
     let s = expr.span();
     CompiledHandlerIr {
         raw_fn_source: source[s.start as usize..s.end as usize].to_string(),
@@ -1328,6 +1426,7 @@ fn compile_handler_arg(
 struct CallApplyEnv<'a> {
     source: &'a str,
     rt: &'a HonoRuntimeRefs,
+    jsx_env: &'a HonoJsxEnv<'a>,
     hono_classes: &'a FxHashSet<String>,
     hono_wrapper_fns: &'a FxHashMap<String, bool>,
     factory_info: &'a HonoFactoryInfo,
@@ -1525,6 +1624,7 @@ fn apply_hono_calls<'a>(
                         e,
                         env.source,
                         env.rt,
+                        env.jsx_env,
                         env.hono_wrapper_fns,
                         &mut target.used_runtime,
                         false,
@@ -1712,6 +1812,7 @@ fn apply_hono_calls<'a>(
                         e,
                         env.source,
                         env.rt,
+                        env.jsx_env,
                         env.hono_wrapper_fns,
                         &mut target.used_runtime,
                         false,
@@ -1825,6 +1926,7 @@ fn apply_hono_calls<'a>(
                     e,
                     env.source,
                     env.rt,
+                    env.jsx_env,
                     env.hono_wrapper_fns,
                     &mut target.used_runtime,
                     single_handler,
@@ -1903,6 +2005,7 @@ fn extract_factory_sub_apps<'a>(
     top_handler_arrays: &FxHashMap<String, Vec<&'a Expression<'a>>>,
     openapi: &OpenApiInfo,
     rt: &HonoRuntimeRefs,
+    jsx_env: &'a HonoJsxEnv<'a>,
 ) -> FxHashMap<String, FactorySubAppIr> {
     let mut factories: FxHashMap<String, FactorySubAppIr> = FxHashMap::default();
     let empty_subs = FxHashMap::default();
@@ -1993,6 +2096,7 @@ fn extract_factory_sub_apps<'a>(
                 let apply_env = CallApplyEnv {
                     source: ctx.source,
                     rt,
+                    jsx_env,
                     hono_classes,
                     hono_wrapper_fns,
                     factory_info,
@@ -2431,6 +2535,7 @@ fn pass1_collect_scope<'a>(
     stmts: &'a [Statement<'a>],
     source: &'a str,
     rt: &'a HonoRuntimeRefs,
+    jsx_env: &'a HonoJsxEnv<'a>,
     hono_classes: &FxHashSet<String>,
     hono_wrapper_fns: &FxHashMap<String, bool>,
     factory_info: &HonoFactoryInfo,
@@ -2525,6 +2630,7 @@ fn pass1_collect_scope<'a>(
                         let apply_env = CallApplyEnv {
                             source,
                             rt,
+                            jsx_env,
                             hono_classes,
                             hono_wrapper_fns,
                             factory_info,
@@ -2684,6 +2790,7 @@ fn pass1_collect_scope<'a>(
                     let apply_env = CallApplyEnv {
                         source,
                         rt,
+                        jsx_env,
                         hono_classes,
                         hono_wrapper_fns,
                         factory_info,
@@ -3052,6 +3159,7 @@ fn body_has_direct_hono_decl(
 struct NestedScopeAnalyzer<'a, 'b> {
     ctx: &'a AdapterContext<'a>,
     rt: &'b HonoRuntimeRefs,
+    jsx_env: &'b HonoJsxEnv<'a>,
     detected: &'b HonoClassDetection,
     hono_wrapper_fns: &'b FxHashMap<String, bool>,
     factory_info: &'b HonoFactoryInfo,
@@ -3144,6 +3252,7 @@ impl<'a, 'b> Visit<'a> for NestedScopeAnalyzer<'a, 'b> {
                 &body.statements,
                 self.ctx.source,
                 self.rt,
+                self.jsx_env,
                 &self.detected.classes,
                 self.hono_wrapper_fns,
                 self.factory_info,
@@ -3417,6 +3526,7 @@ fn analyze_hono_apps(
 ) -> HonoAnalysisResult {
     let prefix = pick_safe_prefix(ctx.source, "__ak_rh");
     let rt = HonoRuntimeRefs::with_prefix(&prefix);
+    let jsx_env = HonoJsxEnv::detect(ctx);
 
     let fetch_wrappers = collect_fetch_only_wrappers(ctx.program);
 
@@ -3492,6 +3602,7 @@ fn analyze_hono_apps(
         &top_handler_arrays,
         openapi,
         &rt,
+        &jsx_env,
     );
 
     let empty_outer_subs: FxHashMap<String, SubAppSnapshot> = FxHashMap::default();
@@ -3501,6 +3612,7 @@ fn analyze_hono_apps(
         &ctx.program.body,
         ctx.source,
         &rt,
+        &jsx_env,
         &detected.classes,
         hono_wrapper_fns,
         factory_info,
@@ -3519,6 +3631,7 @@ fn analyze_hono_apps(
     let mut nested = NestedScopeAnalyzer {
         ctx,
         rt: &rt,
+        jsx_env: &jsx_env,
         detected,
         hono_wrapper_fns,
         factory_info,

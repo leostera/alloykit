@@ -1,4 +1,5 @@
 use crate::ir::{CompiledHandlerIr, HonoRuntimeRefs};
+use crate::jsx_ssr::{try_compile_hono_html_arg, HonoJsxEnv};
 use crate::{
     get_static_string, push_binding_names_filtered, push_stmt_decl_names_filtered, unwrap_parens,
 };
@@ -23,10 +24,11 @@ fn try_eval_static_http_status(expr: &Expression<'_>) -> Option<u16> {
 /// Scalarize a route handler `(c) => ...` or `async (c) => { ... }` by rewriting all
 /// `c.json(...)`, `c.text(...)`, `c.req.param(...)`, `c.req.query(...)`, `c.req.json()`, etc.
 /// into direct `__ak_req` / `__ak_pm_*` / inline runtime expressions (zero `_HonoCtx` allocation!).
-pub(crate) fn scalarize_handler(
-    expr: &Expression<'_>,
-    source: &str,
-    rt: &HonoRuntimeRefs,
+pub(crate) fn scalarize_handler<'a>(
+    expr: &'a Expression<'a>,
+    source: &'a str,
+    rt: &'a HonoRuntimeRefs,
+    jsx_env: &'a HonoJsxEnv<'a>,
     used_runtime: &mut BTreeSet<&'static str>,
     param_names: &[String],
 ) -> Option<CompiledHandlerIr> {
@@ -98,6 +100,7 @@ pub(crate) fn scalarize_handler(
         source,
         ctx_param: &ctx_param,
         rt,
+        jsx_env,
         param_index: &param_index,
         scope: ScopeStack::new(),
         edits: Vec::new(),
@@ -153,6 +156,7 @@ struct CtxScalarizer<'a> {
     source: &'a str,
     ctx_param: &'a str,
     rt: &'a HonoRuntimeRefs,
+    jsx_env: &'a HonoJsxEnv<'a>,
     param_index: &'a FxHashMap<String, usize>,
     scope: ScopeStack<'a>,
     edits: Vec<TextEdit>,
@@ -175,6 +179,27 @@ impl<'a> CtxScalarizer<'a> {
             .map(|e| TextEdit::new(e.start - a_start, e.end - a_start, e.replacement))
             .collect();
         apply_text_edits(&self.source[a_start..a_end], &inner)
+    }
+
+    fn render_expr_opt(&mut self, expr: &Expression<'a>) -> Option<String> {
+        let s = expr.span();
+        let a_start = s.start as usize;
+        let a_end = s.end as usize;
+        let edit_checkpoint = self.edits.len();
+        let prev_failed = self.failed;
+        self.visit_expression(expr);
+        if self.failed {
+            self.edits.truncate(edit_checkpoint);
+            self.failed = prev_failed;
+            return None;
+        }
+        let inner: Vec<TextEdit> = self
+            .edits
+            .drain(edit_checkpoint..)
+            .filter(|e| e.start >= a_start && e.end <= a_end)
+            .map(|e| TextEdit::new(e.start - a_start, e.end - a_start, e.replacement))
+            .collect();
+        Some(apply_text_edits(&self.source[a_start..a_end], &inner))
     }
 
     fn is_ctx_ident(&self, expr: &Expression<'_>) -> bool {
@@ -369,6 +394,38 @@ impl<'a> Visit<'a> for CtxScalarizer<'a> {
                         format!("new Response({a0})"),
                     ));
                     return;
+                }
+
+                // AOT partial evaluation for `c.html(<JSX / hono/html template>)`:
+                if method == "html"
+                    && (1..=3).contains(&call.arguments.len())
+                    && let Some(arg0_expr) = call.arguments[0].as_expression()
+                {
+                    let esc_fn = self.rt.html_esc.clone();
+                    let jsx_env = self.jsx_env;
+                    let src = self.source;
+                    let mut compiled_jsx = {
+                        let mut render_leaf = |e: &Expression<'a>| self.render_expr_opt(e);
+                        try_compile_hono_html_arg(arg0_expr, src, &esc_fn, jsx_env, &mut render_leaf)
+                    };
+                    if let Some(html_js) = compiled_jsx.take() {
+                        let mut rest_args = Vec::with_capacity(call.arguments.len());
+                        rest_args.push(html_js);
+                        for extra in call.arguments.iter().skip(1) {
+                            rest_args.push(self.render_arg(extra));
+                        }
+                        if self.failed {
+                            return;
+                        }
+                        self.used_runtime.insert("html");
+                        self.used_runtime.insert("html_esc");
+                        self.edits.push(TextEdit::new(
+                            call.span.start as usize,
+                            call.span.end as usize,
+                            format!("{}({})", self.rt.html, rest_args.join(", ")),
+                        ));
+                        return;
+                    }
                 }
 
                 let rendered_args: Vec<String> =
