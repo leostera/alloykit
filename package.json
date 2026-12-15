@@ -24,6 +24,7 @@
     "bench:correctness": "bun bench/build-correctness.ts",
     "bench:http": "bun bench/http.ts",
     "bench:cli": "bun bench/cli.ts",
+    "bench:corpus": "bun bench/corpus.ts",
     "bench:browser": "bun bench/frontend-browser.ts",
     "test:upstream": "bun scripts/upstream-oracle.ts",
     "test:upstream:rust": "bun scripts/upstream-oracle.ts",
