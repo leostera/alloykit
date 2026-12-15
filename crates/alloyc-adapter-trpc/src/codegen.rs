@@ -612,14 +612,26 @@ if(r.endsWith(\"/\"))r=r.slice(0,-1);\
 return r;\
 }}\
 const {prefix}_JH={{\"content-type\":\"application/json\",vary:\"trpc-accept, accept\"}};\
-const {prefix}_JI={{status:200,headers:{prefix}_JH}};\
-function {prefix}_jsonRes(body,st,rh,allow){{\
-if(rh===null&&!allow)return new Response(JSON.stringify(body),st===200?{prefix}_JI:{{status:st,headers:{prefix}_JH}});\
+let {prefix}_JI;\
+function {prefix}_rawJsonRes(s,st,rh,allow){{\
+if(rh===null&&!allow)return new Response(s,st===200?({prefix}_JI??=({{status:200,headers:new Headers({prefix}_JH)}})):{{status:st,headers:{prefix}_JH}});\
 const h=rh??new Headers();\
 if(!h.has(\"content-type\"))h.set(\"content-type\",\"application/json\");\
 if(!h.has(\"vary\"))h.set(\"vary\",\"trpc-accept, accept\");\
 if(allow&&!h.has(\"allow\"))h.set(\"allow\",allow);\
-return new Response(JSON.stringify(body),{{status:st,headers:h}});\
+return new Response(s,{{status:st,headers:h}});\
+}}\
+function {prefix}_jsonRes(body,st,rh,allow){{return {prefix}_rawJsonRes(JSON.stringify(body),st,rh,allow)}}\
+function {prefix}_okRes(d,rh){{\
+let s;\
+if(d===undefined)s='{{\"result\":{{}}}}';\
+else if(d===null)s='{{\"result\":{{\"data\":null}}}}';\
+else{{const t=typeof d;\
+if(t===\"string\")s='{{\"result\":{{\"data\":'+JSON.stringify(d)+'}}}}';\
+else if(t===\"number\")s=Number.isFinite(d)?'{{\"result\":{{\"data\":'+d+'}}}}':'{{\"result\":{{\"data\":null}}}}';\
+else if(t===\"boolean\")s=d?'{{\"result\":{{\"data\":true}}}}':'{{\"result\":{{\"data\":false}}}}';\
+else s=JSON.stringify({{result:{{data:d}}}});}}\
+return {prefix}_rawJsonRes(s,200,rh);\
 }}\
 function {prefix}_parseCp(s,errCls){{\
 let p;\
@@ -712,7 +724,7 @@ pbp=req.text().then(t=>{{try{{pbs=t.length===0?undefined:JSON.parse(t);pbl=true;
 return pbp;\
 }}\
 if(!ib){{\
-try{{const md=dispatch(rp,ctx,loadBody,method);const data={prefix}_isThen(md)?await md:md;return {prefix}_jsonRes({{result:{{data}}}},200,rh)}}catch(e){{\
+try{{const md=dispatch(rp,ctx,loadBody,method);const data={prefix}_isThen(md)?await md:md;return {prefix}_okRes(data,rh)}}catch(e){{\
 const te={to}(e);\
 opts.onError?.({{error:te,type:te._procType??(method===\"GET\"?\"query\":method===\"POST\"?\"mutation\":\"unknown\"),path:rp,input:pbs,ctx,req}});\
 const f={prefix}_fmtErr(te,rp,isDev);\

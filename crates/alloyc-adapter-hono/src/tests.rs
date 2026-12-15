@@ -971,4 +971,38 @@ fn hono5_dead_matched_routes_and_shadowed_ident_keep_scalar_fast_path() {
     );
 }
 
+#[test]
+fn full_ctx_middleware_app_preserializes_static_json_and_partially_evaluates_jsx_ssr() {
+    let src = r#"
+        const RENDERED_JSX = Symbol("RENDERED_JSX");
+        function jsxFn(t, e, r) { let n; if (!e || !("children" in e)) n = [t, e, []]; else { let o = e.children; n = Array.isArray(o) ? [t, e, o] : [t, e, [o]]; } return n.key = r, n; }
+        const Badge = (p) => jsxFn("span", { class: "badge", children: p.label });
+        const app = new Hono();
+        app.use(async (c, next) => { await next(); c.header("X-Powered", "Alloy"); });
+        app.get("/api", (c) => c.json({ ok: true, msg: "Hello" }));
+        app.get("/ui", (c) => c.html(jsxFn(Badge, { label: c.req.param("x") ?? "hi" })));
+        app.notFound((c) => c.json({ ok: false }, 404));
+        export default app;
+    "#;
+    let (out, res) = run_adapter(src);
+    assert_eq!(res.compiled_sites, 1, "{out}");
+    assert!(
+        out.contains(r#"c._sj("{\"ok\":true,\"msg\":\"Hello\"}")"#)
+            && out.contains(r#"c._sj("{\"ok\":false}",404)"#),
+        "full-ctx c.json(<const>) must pre-serialize static JSON via c._sj:\n{out}"
+    );
+    assert!(
+        out.contains("header(k,v,o){")
+            && !out.contains("get header()")
+            && out.contains("c.html(")
+            && out.contains(r#"<span class=\"badge\">"#),
+        "inline-only full-ctx app must emit direct prototype methods (zero getter closures) and compile JSX SSR:\n{out}"
+    );
+    assert!(
+        !out.contains("function __ak_rh_json(") && !out.contains("function __ak_rh_html("),
+        "full-ctx app must not emit unused scalar __ak_rh_json / __ak_rh_html helpers:\n{out}"
+    );
+}
+
+
 

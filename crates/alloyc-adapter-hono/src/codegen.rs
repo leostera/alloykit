@@ -293,9 +293,12 @@ fn emit_inline_runtime(
         ));
     }
     if used.contains("ctx_class") {
+        let jh =
+            emit_hoisted_headers_for_profile(&[("content-type", "application/json")], target);
+        let need_sj = used.contains("ctx_sj");
+        let need_hi = used.contains("ctx_hi");
+        let need_bound = used.contains("ctx_bound");
         let ctx_json_fast = if target.use_fast_json_response && target.engine != TargetEngine::V8 {
-            let jh =
-                emit_hoisted_headers_for_profile(&[("content-type", "application/json")], target);
             let fast_resp = emit_default_json_response_for_profile(
                 "d",
                 &format!("({c}_JI??=({{status:200,headers:{jh}}}))", c = rt.ctx_class),
@@ -305,8 +308,6 @@ fn emit_inline_runtime(
                 "if(!this._h&&!this._res&&!this._st&&!s&&!h&&!this.finalized&&d!==undefined&&typeof d!==\"function\"&&typeof d!==\"symbol\"&&!(d&&typeof d===\"object\"&&\"toJSON\"in d))return this._fin({fast_resp});",
             )
         } else if target.use_fast_json_response {
-            let jh =
-                emit_hoisted_headers_for_profile(&[("content-type", "application/json")], target);
             format!(
                 "if(!this._h&&!this._res&&!this._st&&!s&&!h&&!this.finalized){{const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");return this._fin(new Response(b,({c}_JI??=({{status:200,headers:{jh}}}))))}}",
                 c = rt.ctx_class
@@ -314,14 +315,47 @@ fn emit_inline_runtime(
         } else {
             String::new()
         };
-        let ctx_ji_decl = if target.use_fast_json_response {
-            format!("let {}_JI;", rt.ctx_class)
+        let mut cache_vars = Vec::new();
+        if target.use_fast_json_response || need_sj {
+            cache_vars.push(format!("{}_JI", rt.ctx_class));
+        }
+        if need_hi {
+            cache_vars.push(format!("{}_HI", rt.ctx_class));
+        }
+        let ctx_ji_decl = if cache_vars.is_empty() {
+            String::new()
+        } else {
+            format!("let {};", cache_vars.join(","))
+        };
+        let sj_method = if need_sj {
+            format!(
+                "_sj(b,s,h){{if(!this._h&&!this._res&&!this._st&&!s&&!h&&!this.finalized)return this._fin(new Response(b,({c}_JI??=({{status:200,headers:{jh}}}))));const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(b,{{status:st,headers:this._mkH(\"application/json\",h||(s&&s.headers))}}))}}",
+                c = rt.ctx_class
+            )
         } else {
             String::new()
         };
-        // Monomorphic V8-friendly _HonoReq (R10-11 body memoization!) + _HonoCtx
-        // Exact Hono v5 parity: destructurable getters, _res header merging + Vary, c.res=undefined reset,
-        // Hono v5 fast-path c.text(s) returning bare new Response(s), ordered Set-Cookie, custom notFound.
+        let html_fast = if need_hi {
+            let hh = emit_hoisted_headers_for_profile(
+                &[("content-type", "text/html; charset=UTF-8")],
+                target,
+            );
+            format!(
+                "if(!this._h&&!this._res&&!this._st&&!s&&!h&&!this.finalized)return this._fin(new Response(t,({c}_HI??=({{status:200,headers:{hh}}}))));",
+                c = rt.ctx_class
+            )
+        } else {
+            String::new()
+        };
+        let ctx_methods = if need_bound {
+            format!(
+                "get status(){{return s=>{{this._st=s}}}}_hdr(k,v,o){{const app=!!(o&&o.append);if(this._res){{if(!(this._res instanceof Response))this._res=new Response(this._res.body,this._res);try{{if(v===undefined)this._res.headers.delete(k);else if(app)this._res.headers.append(k,v);else this._res.headers.set(k,v)}}catch(_){{const h=new Headers(this._res.headers);if(v===undefined)h.delete(k);else if(app)h.append(k,v);else h.set(k,v);this._res=new Response(this._res.body,{{status:this._res.status,statusText:this._res.statusText,headers:h}})}}return}}if(!this._h)this._h=[];this._h.push([k,v,app])}}get header(){{return(k,v,o)=>this._hdr(k,v,o)}}get get(){{return k=>this._var?this._var.get(k):undefined}}get set(){{return(k,v)=>{{if(!this._var)this._var=new Map();this._var.set(k,v)}}}}get var(){{return this._var?Object.fromEntries(this._var.entries()):{{}}}}_mkH(ct,extra){{if(!this._h&&!this._res&&!extra)return ct?{{\"content-type\":ct}}:undefined;let h;if(this._res){{h=new Headers(this._res.headers)}}else{{h=new Headers();this._applyH(h);this._h=null}}if(ct)h.set(\"content-type\",ct);if(extra){{const eh=new Headers(extra);eh.forEach((v,k)=>{{if(k.toLowerCase()===\"set-cookie\")h.append(k,v);else h.set(k,v)}})}}return h}}_fin(r){{if(!this.finalized){{this._res=r;this.finalized=true}}return r}}{sj_method}_json(d,s,h){{{ctx_json_fast}const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(b,{{status:st,headers:this._mkH(\"application/json\",h||(s&&s.headers))}}))}}get json(){{return(d,s,h)=>this._json(d,s,h)}}_text(t,s,h){{if(!this._h&&!this._res&&!this._st&&!s&&!h&&!this.finalized)return this._fin(new Response(t));const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(t,{{status:st,headers:this._mkH(\"text/plain; charset=UTF-8\",h||(s&&s.headers))}}))}}get text(){{return(t,s,h)=>this._text(t,s,h)}}_html(t,s,h){{{html_fast}const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(t,{{status:st,headers:this._mkH(\"text/html; charset=UTF-8\",h||(s&&s.headers))}}))}}get html(){{return(t,s,h)=>this._html(t,s,h)}}get body(){{return(d,s,h)=>{{const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(d,{{status:st,headers:this._mkH(null,h||(s&&s.headers))}}))}}}}get newResponse(){{return(d,s,h)=>this.body(d,s,h)}}get redirect(){{return(l,s=302)=>{{const h=this._mkH(null,null)||new Headers();h.set(\"location\",String(l));return this._fin(new Response(null,{{status:s,headers:h}}))}}}}get notFound(){{return()=>this._nf?this._nf(this):new Response(\"404 Not Found\",{{status:404,headers:{{\"content-type\":\"text/plain; charset=UTF-8\"}}}})}}get setRenderer(){{return f=>{{this._rnd=f}}}}get render(){{return(x,...a)=>this._rnd?this._rnd(x,...a):this._html(x)}}}}"
+            )
+        } else {
+            format!(
+                "status(s){{this._st=s}}header(k,v,o){{const app=!!(o&&o.append);if(this._res){{if(!(this._res instanceof Response))this._res=new Response(this._res.body,this._res);try{{if(v===undefined)this._res.headers.delete(k);else if(app)this._res.headers.append(k,v);else this._res.headers.set(k,v)}}catch(_){{const h=new Headers(this._res.headers);if(v===undefined)h.delete(k);else if(app)h.append(k,v);else h.set(k,v);this._res=new Response(this._res.body,{{status:this._res.status,statusText:this._res.statusText,headers:h}})}}return}}if(!this._h)this._h=[];this._h.push([k,v,app])}}get(k){{return this._var?this._var.get(k):undefined}}set(k,v){{if(!this._var)this._var=new Map();this._var.set(k,v)}}get var(){{return this._var?Object.fromEntries(this._var.entries()):{{}}}}_mkH(ct,extra){{if(!this._h&&!this._res&&!extra)return ct?{{\"content-type\":ct}}:undefined;let h;if(this._res){{h=new Headers(this._res.headers)}}else{{h=new Headers();this._applyH(h);this._h=null}}if(ct)h.set(\"content-type\",ct);if(extra){{const eh=new Headers(extra);eh.forEach((v,k)=>{{if(k.toLowerCase()===\"set-cookie\")h.append(k,v);else h.set(k,v)}})}}return h}}_fin(r){{if(!this.finalized){{this._res=r;this.finalized=true}}return r}}{sj_method}json(d,s,h){{{ctx_json_fast}const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(b,{{status:st,headers:this._mkH(\"application/json\",h||(s&&s.headers))}}))}}text(t,s,h){{if(!this._h&&!this._res&&!this._st&&!s&&!h&&!this.finalized)return this._fin(new Response(t));const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(t,{{status:st,headers:this._mkH(\"text/plain; charset=UTF-8\",h||(s&&s.headers))}}))}}html(t,s,h){{{html_fast}const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(t,{{status:st,headers:this._mkH(\"text/html; charset=UTF-8\",h||(s&&s.headers))}}))}}body(d,s,h){{const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(d,{{status:st,headers:this._mkH(null,h||(s&&s.headers))}}))}}newResponse(d,s,h){{return this.body(d,s,h)}}redirect(l,s=302){{const h=this._mkH(null,null)||new Headers();h.set(\"location\",String(l));return this._fin(new Response(null,{{status:s,headers:h}}))}}notFound(){{return this._nf?this._nf(this):new Response(\"404 Not Found\",{{status:404,headers:{{\"content-type\":\"text/plain; charset=UTF-8\"}}}})}}setRenderer(f){{this._rnd=f}}render(x,...a){{return this._rnd?this._rnd(x,...a):this.html(x)}}}}"
+            )
+        };
         parts.push(format!(
             "class {c}_Req{{\
 constructor(r,p,path){{this.raw=r;this._p=p||{{}};this.path=path;this._v=null;this._bcJ=undefined;this._bcT=undefined;this._bcA=undefined;this._bcB=undefined;this._bcF=undefined;this.routeIndex=0;this._lri=0;this._mr=[]}}\
@@ -349,23 +383,7 @@ get executionCtx(){{return this._ec}}\
 get res(){{if(!this._res){{const h=new Headers();this._applyH(h);this._h=null;this._res=new Response(null,{{status:404,headers:h}})}}return this._res}}\
 set res(v){{if(this._res&&v&&v!==this._res){{const h=new Headers(v.headers);this._res.headers.forEach((val,k)=>{{const lk=k.toLowerCase();if(lk===\"content-type\")return;if(lk===\"set-cookie\")h.append(k,val);else if(lk===\"vary\"){{const cur=h.get(\"vary\");if(!cur)h.set(\"vary\",val);else if(!cur.includes(val))h.set(\"vary\",val+\", \"+cur)}}else if(!h.has(k))h.set(k,val)}});this._applyH(h);this._h=null;v=new Response(v.body,{{status:v.status,statusText:v.statusText,headers:h}})}}this._res=v;this.finalized=true}}\
 _applyH(h){{if(!this._h)return;for(let i=0;i<this._h.length;i++){{const[k,val,app]=this._h[i];if(val===undefined)h.delete(k);else if(app)h.append(k,val);else if(!h.has(k)||k.toLowerCase()!==\"set-cookie\")h.set(k,val);else h.append(k,val)}}}}\
-get status(){{return s=>{{this._st=s}}}}\
-get header(){{return(k,v,o)=>{{const app=!!(o&&o.append);if(this._res){{if(!(this._res instanceof Response))this._res=new Response(this._res.body,this._res);try{{if(v===undefined)this._res.headers.delete(k);else if(app)this._res.headers.append(k,v);else this._res.headers.set(k,v)}}catch(_){{const h=new Headers(this._res.headers);if(v===undefined)h.delete(k);else if(app)h.append(k,v);else h.set(k,v);this._res=new Response(this._res.body,{{status:this._res.status,statusText:this._res.statusText,headers:h}})}}return}}if(!this._h)this._h=[];this._h.push([k,v,app])}}}}\
-get get(){{return k=>this._var?this._var.get(k):undefined}}\
-get set(){{return(k,v)=>{{if(!this._var)this._var=new Map();this._var.set(k,v)}}}}\
-get var(){{return this._var?Object.fromEntries(this._var.entries()):{{}}}}\
-_mkH(ct,extra){{if(!this._h&&!this._res&&!extra)return ct?{{\"content-type\":ct}}:undefined;let h;if(this._res){{h=new Headers(this._res.headers)}}else{{h=new Headers();this._applyH(h);this._h=null}}if(ct)h.set(\"content-type\",ct);if(extra){{const eh=new Headers(extra);eh.forEach((v,k)=>{{if(k.toLowerCase()===\"set-cookie\")h.append(k,v);else h.set(k,v)}})}}return h}}\
-_fin(r){{if(!this.finalized){{this._res=r;this.finalized=true}}return r}}\
-get json(){{return(d,s,h)=>{{{ctx_json_fast}const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(b,{{status:st,headers:this._mkH(\"application/json\",h||(s&&s.headers))}}))}}}}\
-get text(){{return(t,s,h)=>{{if(!this._h&&!this._res&&!this._st&&!s&&!h&&!this.finalized)return this._fin(new Response(t));const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(t,{{status:st,headers:this._mkH(\"text/plain; charset=UTF-8\",h||(s&&s.headers))}}))}}}}\
-get html(){{return(t,s,h)=>{{const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(t,{{status:st,headers:this._mkH(\"text/html; charset=UTF-8\",h||(s&&s.headers))}}))}}}}\
-get body(){{return(d,s,h)=>{{const st=typeof s===\"number\"?s:(s&&s.status)||this._st||200;return this._fin(new Response(d,{{status:st,headers:this._mkH(null,h||(s&&s.headers))}}))}}}}\
-get newResponse(){{return(d,s,h)=>this.body(d,s,h)}}\
-get redirect(){{return(l,s=302)=>{{const h=this._mkH(null,null)||new Headers();h.set(\"location\",String(l));return this._fin(new Response(null,{{status:s,headers:h}}))}}}}\
-get notFound(){{return()=>this._nf?this._nf(this):new Response(\"404 Not Found\",{{status:404,headers:{{\"content-type\":\"text/plain; charset=UTF-8\"}}}})}}\
-get setRenderer(){{return f=>{{this._rnd=f}}}}\
-get render(){{return(x,...a)=>this._rnd?this._rnd(x,...a):this.html(x)}}}}\
-{ctx_ji_decl}const {c}_RV=Promise.resolve();const {c}_EP={{}};function {c}_E(e){{return e instanceof Error?e:new Error(typeof e===\"string\"?e:undefined,{{cause:e}})}}",
+{ctx_methods}{ctx_ji_decl}const {c}_RV=Promise.resolve();const {c}_EP={{}};function {c}_E(e){{return e instanceof Error?e:new Error(typeof e===\"string\"?e:undefined,{{cause:e}})}}",
             c = rt.ctx_class
         ));
     }
@@ -507,6 +525,9 @@ pub fn emit_hono_fetch_with_hoist(
     }
 
     // Full Hono middleware onion + validators + sub-app error boundaries + shared params object
+    for scalar_only in ["json", "json_hdrs", "text", "html", "redirect", "query", "queries", "async_fin"] {
+        used.remove(scalar_only);
+    }
     used.insert("ctx_class");
     used.insert("run_chain");
     if app.not_found_handler.is_none() {

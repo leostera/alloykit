@@ -101,7 +101,7 @@ pub const VALIBOT_SHARED_HELPERS: &str = "\nfunction __ak_vpath(p){if(!p||!p.len
 /// Uses a lazily-initialized shared prototype extending `Error.prototype` with lazy `message`
 /// and `stack` getters and prototype `.flatten()`/`.format()` methods (Audit #17 P5: ~6 ns/op
 /// on invalid `safeParse` vs ~1845 ns/op eager `new Error(JSON.stringify(iss))`).
-pub const ZOD_SHARED_HELPERS: &str = "\nfunction __ak_zerr(a,m,p){let z=__ak_zerr._p;if(!z){z=Object.create(Error.prototype);Object.defineProperties(z,{name:{value:\"ZodError\",writable:true,configurable:true},message:{get(){return JSON.stringify(this.issues,null,2)},set(v){Object.defineProperty(this,\"message\",{value:v,writable:true,enumerable:true,configurable:true})},enumerable:true,configurable:true},stack:{get(){const s=new Error(this.message).stack;Object.defineProperty(this,\"stack\",{value:s,writable:true,configurable:true});return s},set(v){Object.defineProperty(this,\"stack\",{value:v,writable:true,configurable:true})},configurable:true},toJSON:{value(){return{name:this.name,message:this.message}},writable:true,configurable:true},flatten:{value(mp){const fe=[],fl={},iss=this.issues;for(let i=0;i<iss.length;i++){const x=iss[i],v=mp?mp(x):x.message;if(x.path&&x.path.length){const k=x.path[0];(fl[k]||(fl[k]=[])).push(v)}else fe.push(v)}return{formErrors:fe,fieldErrors:fl}},writable:true,configurable:true},format:{value(mp){const f={_errors:[]},iss=this.issues;for(let i=0;i<iss.length;i++){const x=iss[i],v=mp?mp(x):x.message;let cur=f;const pt=x.path||[];for(let j=0;j<pt.length;j++){const k=pt[j];if(!cur[k])cur[k]={_errors:[]};cur=cur[k]}cur._errors.push(v)}return f},writable:true,configurable:true}});__ak_zerr._p=z}const e=Object.create(z);e.issues=(a&&a.length)?a:[{code:\"custom\",path:p||[],message:m}];return e}\n";
+pub const ZOD_SHARED_HELPERS: &str = "\nfunction __ak_zt(v){if(v===null)return\"null\";if(Array.isArray(v))return\"array\";const t=typeof v;if(t===\"number\"&&Number.isNaN(v))return\"NaN\";if(t===\"object\"&&v.constructor&&v.constructor.name&&v.constructor.name!==\"Object\")return v.constructor.name;return t}\nfunction __ak_zerr(a,m,p){let z=__ak_zerr._p;if(!z){z=Object.create(Error.prototype);Object.defineProperties(z,{name:{value:\"ZodError\",writable:true,configurable:true},message:{get(){return JSON.stringify(this.issues,null,2)},set(v){Object.defineProperty(this,\"message\",{value:v,writable:true,enumerable:true,configurable:true})},enumerable:true,configurable:true},stack:{get(){const s=new Error(this.message).stack;Object.defineProperty(this,\"stack\",{value:s,writable:true,configurable:true});return s},set(v){Object.defineProperty(this,\"stack\",{value:v,writable:true,configurable:true})},configurable:true},toJSON:{value(){return{name:this.name,message:this.message}},writable:true,configurable:true},flatten:{value(mp){const fe=[],fl={},iss=this.issues;for(let i=0;i<iss.length;i++){const x=iss[i],v=mp?mp(x):x.message;if(x.path&&x.path.length){const k=x.path[0];(fl[k]||(fl[k]=[])).push(v)}else fe.push(v)}return{formErrors:fe,fieldErrors:fl}},writable:true,configurable:true},format:{value(mp){const f={_errors:[]},iss=this.issues;for(let i=0;i<iss.length;i++){const x=iss[i],v=mp?mp(x):x.message;let cur=f;const pt=x.path||[];for(let j=0;j<pt.length;j++){const k=pt[j];if(!cur[k])cur[k]={_errors:[]};cur=cur[k]}cur._errors.push(v)}return f},writable:true,configurable:true}});__ak_zerr._p=z}const e=Object.create(z);e.issues=(a&&a.length)?a:[{code:\"custom\",path:p||[],message:m}];return e}\n";
 
 /// Emit a zero-eval, monomorphic, V8/JSC-optimized Zod-compatible parser object expression
 /// supporting `.parse`, `.safeParse`, `.parseAsync`, `.safeParseAsync`, `.is`, and Standard Schema v1 (`~standard`).
@@ -303,11 +303,16 @@ fn emit_parser_core(
                 "function {fail_fn}(m,p,c){{const cp=p?p.slice():[];if(!{err_issues}){{{err_msg}=m;{err_path}=cp.length?cp:null;{err_issues}=[]}}{err_issues}.push({{kind:\"validation\",type:c||\"custom\",input:undefined,expected:\"valid\",received:\"unknown\",message:m,path:cp}});return {err_sym}}}\n"
             ));
         } else {
-            out.push_str(
-                "function _zType(v){if(v===null)return\"null\";if(Array.isArray(v))return\"array\";const t=typeof v;if(t===\"number\"&&Number.isNaN(v))return\"NaN\";if(t===\"object\"&&v.constructor&&v.constructor.name&&v.constructor.name!==\"Object\")return v.constructor.name;return t}\n",
-            );
+            let zt_fn = if shared_helpers {
+                "__ak_zt"
+            } else {
+                out.push_str(
+                    "function _zType(v){if(v===null)return\"null\";if(Array.isArray(v))return\"array\";const t=typeof v;if(t===\"number\"&&Number.isNaN(v))return\"NaN\";if(t===\"object\"&&v.constructor&&v.constructor.name&&v.constructor.name!==\"Object\")return v.constructor.name;return t}\n",
+                );
+                "_zType"
+            };
             out.push_str(&format!(
-                "function {fail_fn}(m,p,c,exp,val){{const cp=p?p.slice():[];const msg=(exp&&!m)?(\"Invalid input: expected \"+exp+\", received \"+_zType(val)):m;if(!{err_issues}){{{err_msg}=msg;{err_path}=cp.length?cp:null;{err_issues}=[]}}{err_issues}.push(exp?{{expected:exp,code:c||\"invalid_type\",path:cp,message:msg}}:{{code:c||\"custom\",path:cp,message:msg}});return {err_sym}}}\n"
+                "function {fail_fn}(m,p,c,exp,val){{const cp=p?p.slice():[];const msg=(exp&&!m)?(\"Invalid input: expected \"+exp+\", received \"+{zt_fn}(val)):m;if(!{err_issues}){{{err_msg}=msg;{err_path}=cp.length?cp:null;{err_issues}=[]}}{err_issues}.push(exp?{{expected:exp,code:c||\"invalid_type\",path:cp,message:msg}}:{{code:c||\"custom\",path:cp,message:msg}});return {err_sym}}}\n"
             ));
         }
         out.push_str(&format!(

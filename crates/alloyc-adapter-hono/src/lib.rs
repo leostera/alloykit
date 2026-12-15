@@ -11,7 +11,7 @@ use crate::ir::{
     RouteEntryIr, ValidatorSpecIr,
 };
 use crate::jsx_ssr::HonoJsxEnv;
-use crate::scalarize::scalarize_handler;
+use crate::scalarize::{scalarize_handler, specialize_full_ctx_handler_js};
 use alloyc_adapter::{
     AdapterContext, AdapterResult, BundleAdapter, Diagnostic, DiscoveredSymbol, ExportOrigin,
 };
@@ -1394,6 +1394,10 @@ fn compile_handler_arg<'a>(
     param_names: &[String],
 ) -> CompiledHandlerIr {
     if let Some(val) = try_parse_validator(expr, source, hono_wrapper_fns) {
+        // Custom validator hook `(result, c) => ...` may pass or destructure `c`.
+        if val.hook_expr.is_some() {
+            used_runtime.insert("ctx_bound");
+        }
         let s = expr.span();
         return CompiledHandlerIr {
             raw_fn_source: source[s.start as usize..s.end as usize].to_string(),
@@ -1406,14 +1410,15 @@ fn compile_handler_arg<'a>(
         };
     }
     if allow_scalarize
-        && let Some(scalar) =
+        && let Some(mut scalar) =
             scalarize_handler(expr, source, rt, jsx_env, used_runtime, param_names)
     {
+        scalar.raw_fn_source =
+            specialize_full_ctx_handler_js(expr, source, rt, jsx_env, used_runtime, 0);
         return scalar;
     }
-    let s = expr.span();
     CompiledHandlerIr {
-        raw_fn_source: source[s.start as usize..s.end as usize].to_string(),
+        raw_fn_source: specialize_full_ctx_handler_js(expr, source, rt, jsx_env, used_runtime, 0),
         scalar_body_js: None,
         scalar_expr_js: None,
         scalar_is_async: false,
@@ -1549,8 +1554,14 @@ fn apply_hono_calls<'a>(
                     detail: "argument",
                 });
             };
-            let s = e.span();
-            target.on_error = Some(env.source[s.start as usize..s.end as usize].to_string());
+            target.on_error = Some(specialize_full_ctx_handler_js(
+                e,
+                env.source,
+                env.rt,
+                env.jsx_env,
+                &mut target.used_runtime,
+                1,
+            ));
             target.on_error_span = eval_span;
             continue;
         }
@@ -1568,8 +1579,14 @@ fn apply_hono_calls<'a>(
                     detail: "argument",
                 });
             };
-            let s = e.span();
-            target.not_found = Some(env.source[s.start as usize..s.end as usize].to_string());
+            target.not_found = Some(specialize_full_ctx_handler_js(
+                e,
+                env.source,
+                env.rt,
+                env.jsx_env,
+                &mut target.used_runtime,
+                0,
+            ));
             target.not_found_span = eval_span;
             continue;
         }

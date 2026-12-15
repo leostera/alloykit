@@ -353,3 +353,75 @@ export { caught, LATER };
     );
 }
 
+#[test]
+fn minify_preserves_bun_lchar_pragma_and_7bit_ascii_surrogates_with_sourcemap() {
+    use alloyc_air::target::OVEN_BUN_JSC;
+
+    let src = "// @bun\nvar r = \"\\uD800-\\uDB7F\\uDC00-\\uDFFF\";\nexport function check(s) { return new RegExp(\"^[\" + r + \"]$\").test(s); }\n";
+    let mut smb = oxc_sourcemap::SourceMapBuilder::default();
+    let sid = smb.add_source_and_content("src/xmlnames.ts", src);
+    smb.add_token(1, 0, 1, 0, Some(sid), None);
+    smb.add_token(2, 0, 2, 0, Some(sid), None);
+    let sm_json = smb.into_sourcemap().to_json_string();
+
+    for minify in [true, false] {
+        let out = compile_bundle(
+            src,
+            &[],
+            &CompileOptions {
+                file_path: "chunk.js",
+                source_map_json: Some(&sm_json),
+                target: OVEN_BUN_JSC,
+                enable_adapters: false,
+                enable_const_fold: true,
+                minify,
+                compute_gzip_stats: false,
+            },
+        )
+        .expect("compile_bundle");
+        assert!(
+            out.code.starts_with("// @bun\n"),
+            "// @bun pragma must be preserved on line 0 (minify={minify}):\n{}",
+            out.code
+        );
+        assert!(
+            out.code.is_ascii(),
+            "// @bun output must remain 100% 7-bit ASCII for JSC::LChar loader (minify={minify}):\n{}",
+            out.code
+        );
+        let map_str = out.source_map.expect("chained map");
+        let parsed_map = oxc_sourcemap::SourceMap::from_json_string(&map_str).expect("valid map");
+        // Line 0 is `// @bun`, so all mapped tokens must sit on line >= 1.
+        assert!(
+            parsed_map
+                .get_tokens()
+                .filter(|t| t.get_source_id().is_some())
+                .all(|t| t.get_dst_line() >= 1),
+            "mapped tokens must be shifted past // @bun header line (minify={minify}): {map_str}"
+        );
+    }
+
+    // Non-ASCII TaggedTemplateExpression must drop `// @bun` rather than altering `strings.raw`!
+    let tagged_src = "// @bun\nexport const rawPi = String.raw`π`;\n";
+    let tagged_out = compile_bundle(
+        tagged_src,
+        &[],
+        &CompileOptions {
+            file_path: "tagged.js",
+            source_map_json: None,
+            target: OVEN_BUN_JSC,
+            enable_adapters: false,
+            enable_const_fold: true,
+            minify: true,
+            compute_gzip_stats: false,
+        },
+    )
+    .expect("compile_bundle tagged");
+    assert!(
+        !tagged_out.code.starts_with("// @bun"),
+        "non-ASCII tagged template must omit // @bun to preserve strings.raw:\n{}",
+        tagged_out.code
+    );
+}
+
+

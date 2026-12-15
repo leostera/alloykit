@@ -26,7 +26,10 @@ use crate::lazy_rodata::run_lazy_rodata_pass;
 use crate::let_float::run_let_float_pass;
 use crate::licm::run_licm_mapped;
 use crate::loop_unswitch::run_loop_unswitch_pass;
-use crate::minify::{minify_js_with_parsed_chain, minify_program_with_chain, MinifyOptions};
+use crate::minify::{
+    apply_bun_pragma_and_ascii, has_leading_bun_pragma, has_non_ascii_tagged_template,
+    minify_js_with_parsed_chain, minify_program_with_chain, MinifyOptions,
+};
 use crate::object_spread::run_object_spread_pass;
 use crate::regexp_specialize::run_regexp_specialize_pass;
 use crate::rodata::run_rodata_pass;
@@ -1101,6 +1104,17 @@ fn finish_from_parsed_inner<'a>(
         )?;
         (min_out.code, min_out.source_map)
     } else {
+        if has_leading_bun_pragma(initial_code) || has_leading_bun_pragma(&cur_code) {
+            let bun_alloc = Allocator::default();
+            let bun_parsed = Parser::new(&bun_alloc, &cur_code, SourceType::mjs()).parse();
+            let allow_pragma = bun_parsed.diagnostics.is_empty()
+                && !has_non_ascii_tagged_template(&bun_parsed.program);
+            apply_bun_pragma_and_ascii(
+                &mut cur_code,
+                None,
+                has_leading_bun_pragma(initial_code) && allow_pragma,
+            );
+        }
         (cur_code, None)
     };
     Ok((

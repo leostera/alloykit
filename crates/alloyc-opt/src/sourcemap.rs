@@ -458,18 +458,35 @@ pub fn compose_source_maps(
         .map(|(i, n)| (n, i as u32))
         .collect();
 
+    // In ECMA-426 SourceMap V3, each generated line starts unmapped at column 0 and mappings
+    // never carry across newlines. Emit a 1-field `Token::unmapped` ONLY when terminating an
+    // active mapped span on the same `dst_line`; elide redundant leading or consecutive
+    // unmapped tokens so synthesized prelude lines do not emit all-unmapped VLQ runs.
+    let mut prev_dst_line = u32::MAX;
+    let mut line_has_active_mapping = false;
+
     for tok in gen_map.get_tokens() {
         let dst_line = tok.get_dst_line();
         let dst_col = tok.get_dst_col();
+        if dst_line != prev_dst_line {
+            prev_dst_line = dst_line;
+            line_has_active_mapping = false;
+        }
         if tok.get_source_id().is_none() {
-            tokens.push(Token::unmapped(dst_line, dst_col));
+            if line_has_active_mapping {
+                tokens.push(Token::unmapped(dst_line, dst_col));
+                line_has_active_mapping = false;
+            }
             continue;
         }
         let lookup_pos = match &tables {
             Some((post_tbl, orig_tbl, chain)) => {
                 let post_byte = post_tbl.line_col_to_byte(tok.get_src_line(), tok.get_src_col());
                 let Some(orig_byte) = chain.source_position(post_byte) else {
-                    tokens.push(Token::unmapped(dst_line, dst_col));
+                    if line_has_active_mapping {
+                        tokens.push(Token::unmapped(dst_line, dst_col));
+                        line_has_active_mapping = false;
+                    }
                     continue;
                 };
                 orig_tbl.byte_to_line_col(orig_byte)
@@ -480,10 +497,10 @@ pub fn compose_source_maps(
             },
         };
 
-        // Dropping a gap would extend the preceding segment across generated code.
-        // If `input` was unminified, `orig.get_name_id()` is `None`; fall back to
-        // `gen_map`'s pre-mangle identifier name so stack traces recover original symbol names!
-        let token = match cursor.lookup_token(lookup_pos.line, lookup_pos.col) {
+        // Dropping a gap after an active mapping would extend the preceding segment across
+        // generated code. If `input` was unminified, `orig.get_name_id()` is `None`; fall back
+        // to `gen_map`'s pre-mangle identifier name so stack traces recover original symbol names!
+        match cursor.lookup_token(lookup_pos.line, lookup_pos.col) {
             Some(orig) if orig.get_source_id().is_some() => {
                 let name_id = orig.get_name_id().or_else(|| {
                     let gen_nid = tok.get_name_id()?;
@@ -500,18 +517,23 @@ pub fn compose_source_maps(
                         Some(id)
                     }
                 });
-                Token::new(
+                tokens.push(Token::new(
                     dst_line,
                     dst_col,
                     orig.get_src_line(),
                     orig.get_src_col(),
                     orig.get_source_id(),
                     name_id,
-                )
+                ));
+                line_has_active_mapping = true;
             }
-            _ => Token::unmapped(dst_line, dst_col),
-        };
-        tokens.push(token);
+            _ => {
+                if line_has_active_mapping {
+                    tokens.push(Token::unmapped(dst_line, dst_col));
+                    line_has_active_mapping = false;
+                }
+            }
+        }
     }
 
     // Source indexes are positional, including null slots and repeated paths.

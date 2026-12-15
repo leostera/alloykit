@@ -206,9 +206,20 @@ fn finish_minify_program<'a>(
     if let Some(sc) = scoping {
         cg = cg.with_scoping(sc);
     }
+    let allow_bun_pragma = !has_non_ascii_tagged_template(&program);
+    let orig_src = chain_ctx.map_or(active_source, |ctx| ctx.original_bundle);
+    let orig_has_bun_pragma = has_leading_bun_pragma(orig_src);
+
     let mut printed = cg.build(&program);
     if options.mangle {
         fix_minified_import_backticks(&mut printed.code, printed.map.as_mut());
+    }
+    if orig_has_bun_pragma || has_leading_bun_pragma(&printed.code) {
+        apply_bun_pragma_and_ascii(
+            &mut printed.code,
+            printed.map.as_mut(),
+            orig_has_bun_pragma && allow_bun_pragma,
+        );
     }
 
     let out_map = match (printed.map, parsed_input_map, options.input_map_json) {
@@ -237,6 +248,110 @@ fn finish_minify_program<'a>(
         code: printed.code,
         source_map: out_map,
     })
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Bun `// @bun` Zero-Copy 8-Bit `JSC::LChar` Pragma & 7-Bit ASCII Preservation
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// `bun build` emits `// @bun\n` at the start of pure-ASCII JS chunks so Bun's
+// module loader maps the buffer directly into JavaScriptCore as an 8-bit `LChar`
+// source provider without running Bun's Zig JS transpiler (+60 MiB RSS on large
+// multi-chunk CLIs) and without misdecoding raw UTF-8 bytes as Latin-1.
+
+pub(crate) fn has_leading_bun_pragma(src: &str) -> bool {
+    let rest = if src.starts_with("#!") {
+        match src.find('\n') {
+            Some(nl) => &src[nl + 1..],
+            None => return false,
+        }
+    } else {
+        src
+    };
+    rest.starts_with("// @bun\n") || rest.starts_with("// @bun\r\n")
+}
+
+pub(crate) fn has_non_ascii_tagged_template(program: &Program<'_>) -> bool {
+    struct TaggedNonAsciiScan {
+        found: bool,
+    }
+    impl<'a> Visit<'a> for TaggedNonAsciiScan {
+        fn visit_tagged_template_expression(
+            &mut self,
+            it: &oxc_ast::ast::TaggedTemplateExpression<'a>,
+        ) {
+            if self.found {
+                return;
+            }
+            if it
+                .quasi
+                .quasis
+                .iter()
+                .any(|q| !q.value.raw.as_str().is_ascii())
+            {
+                self.found = true;
+                return;
+            }
+            walk::walk_tagged_template_expression(self, it);
+        }
+    }
+    let mut scan = TaggedNonAsciiScan { found: false };
+    scan.visit_program(program);
+    scan.found
+}
+
+pub(crate) fn apply_bun_pragma_and_ascii(
+    code: &mut String,
+    map: Option<&mut oxc_sourcemap::SourceMap<'_>>,
+    want_pragma: bool,
+) {
+    let mut edits: Vec<TextEdit> = Vec::new();
+    let pragma_body_offset = if code.starts_with("#!") {
+        code.find('\n').map_or(code.len(), |nl| nl + 1)
+    } else {
+        0
+    };
+    let already_has = has_leading_bun_pragma(code);
+
+    if want_pragma {
+        if !already_has {
+            edits.push(TextEdit::new(
+                pragma_body_offset,
+                pragma_body_offset,
+                "// @bun\n".to_string(),
+            ));
+        }
+        if !code.is_ascii() {
+            let mut u16_buf = [0u16; 2];
+            for (byte_idx, ch) in code.char_indices() {
+                if (ch as u32) >= 0x80 {
+                    let units = ch.encode_utf16(&mut u16_buf);
+                    let esc = if units.len() == 1 {
+                        format!("\\u{:04x}", units[0])
+                    } else {
+                        format!("\\u{:04x}\\u{:04x}", units[0], units[1])
+                    };
+                    edits.push(TextEdit::new(byte_idx, byte_idx + ch.len_utf8(), esc));
+                }
+            }
+        }
+    } else if already_has {
+        let rest = &code[pragma_body_offset..];
+        let len = if rest.starts_with("// @bun\r\n") {
+            "// @bun\r\n".len()
+        } else {
+            "// @bun\n".len()
+        };
+        edits.push(TextEdit::delete(pragma_body_offset, pragma_body_offset + len));
+    }
+
+    if !edits.is_empty() {
+        let rewritten = apply_text_edits(code, &edits);
+        if let Some(m) = map {
+            crate::sourcemap::remap_generated_literals(m, code, &rewritten, &edits);
+        }
+        *code = rewritten;
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
