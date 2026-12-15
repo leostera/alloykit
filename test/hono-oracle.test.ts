@@ -965,4 +965,171 @@ describe("@alloykit/hono differential oracle", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("Adversarial c.json() toJSON getters, Proxy traps, and status/header paths match native Hono v5 across both scalar fast routes and full-ctx middleware routes on workerd, node, and bun", async () => {
+    const makeAppSource = (mode: "scalar" | "full_ctx" | "full_ctx_destructured") => `
+      import { Hono } from "hono";
+
+      function buildPayload(kind: string) {
+        switch (kind) {
+          case "getter-count": {
+            let reads = 0;
+            return { get toJSON() { const n = ++reads; return () => ({ n }); } };
+          }
+          case "getter-throw-second": {
+            let reads = 0;
+            return { get toJSON() { if (++reads > 1) throw new Error("double-read"); return () => ({ single: true, reads }); } };
+          }
+          case "getter-non-callable": {
+            let reads = 0;
+            return { a: 7, get toJSON() { reads++; return 42 as any; }, get reads() { return reads; } };
+          }
+          case "getter-throws": {
+            return { get toJSON(): any { throw new Error("getter-boom"); } };
+          }
+          case "tojson-undef": {
+            let calls = 0;
+            return { toJSON() { calls++; return undefined; } };
+          }
+          case "tojson-key-root": {
+            const obj = { toJSON(k: string) { return { k, isSelf: this === obj }; } };
+            return obj;
+          }
+          case "tojson-key-nested": {
+            const inner = { toJSON(k: string) { return { k, isInner: this === inner }; } };
+            return { child: inner };
+          }
+          case "proxy-throw-has": {
+            return new Proxy({ ok: 1, b: "two" }, {
+              has() { throw new Error("Proxy has trap must never run"); },
+            });
+          }
+          case "proxy-trap-trace": {
+            const trace: string[] = [];
+            const p = new Proxy({ x: 10 }, {
+              has(t, k) { trace.push("has:" + String(k)); return Reflect.has(t, k); },
+              get(t, k, r) { trace.push("get:" + String(k)); return Reflect.get(t, k, r); },
+              ownKeys(t) { trace.push("ownKeys"); return Reflect.ownKeys(t); },
+              getOwnPropertyDescriptor(t, k) { trace.push("gopd:" + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },
+            });
+            return { payload: p, trace };
+          }
+          case "proto-tojson": {
+            const proto = { toJSON(this: any) { return { fromProto: this.v }; } };
+            const inst = Object.create(proto);
+            inst.v = 99;
+            return inst;
+          }
+          case "date":
+            return new Date("2026-01-02T03:04:05.000Z");
+          case "bigint":
+            return { big: 1n } as any;
+          case "neg-zero":
+            return -0;
+          case "null-prim":
+            return null;
+          default:
+            return { unknown: kind };
+        }
+      }
+
+      const app = new Hono();
+      ${mode !== "scalar" ? `app.use("*", async (c, next) => {
+        if (c.req.header("x-pre-hdr") === "1") c.header("x-from-mw", "mw");
+        if (c.req.header("x-pre-st") === "1") c.status(202);
+        await next();
+      });` : ""}
+      app.get("/case/:kind", (c) => {
+        const p = buildPayload(c.req.param("kind"));
+        ${mode === "full_ctx_destructured" ? "const { json } = c; return json(p);" : "return c.json(p);"}
+      });
+      app.get("/status/:kind", (c) => {
+        const p = buildPayload(c.req.param("kind"));
+        ${mode === "full_ctx_destructured" ? "const { json } = c; return json(p, 201);" : "return c.json(p, 201);"}
+      });
+      app.get("/custom/:kind", (c) => {
+        const p = buildPayload(c.req.param("kind"));
+        ${mode === "full_ctx_destructured" ? 'const { json } = c; return json(p, 201, { "x-extra": "yes" });' : 'return c.json(p, 201, { "x-extra": "yes" });'}
+      });
+      export default app;
+    `;
+
+    const cases = [
+      "getter-count",
+      "getter-throw-second",
+      "getter-non-callable",
+      "getter-throws",
+      "tojson-undef",
+      "tojson-key-root",
+      "tojson-key-nested",
+      "proxy-throw-has",
+      "proxy-trap-trace",
+      "proto-tojson",
+      "date",
+      "bigint",
+      "neg-zero",
+      "null-prim",
+    ];
+
+    const dir = await mkdtemp(join(tmpdir(), "alloykit-hono-tojson14-"));
+    try {
+      for (const mode of ["scalar", "full_ctx", "full_ctx_destructured"] as const) {
+        const entry = join(dir, `${mode}.ts`);
+        const natOut = join(dir, `${mode}.nat.mjs`);
+        await writeFile(entry, makeAppSource(mode), "utf8");
+        await esbuild.build({
+          entryPoints: [entry],
+          bundle: true,
+          format: "esm",
+          platform: "neutral",
+          mainFields: ["module", "main"],
+          sourcemap: true,
+          outfile: natOut,
+          nodePaths: [join(REPO_ROOT, "node_modules")],
+        });
+        const natCode = await readFile(natOut, "utf8");
+        const natMap = await readFile(`${natOut}.map`, "utf8");
+        const natMod = await import(pathToFileURL(natOut).href);
+
+        for (const target of ["cloudflare-workerd-v8", "nodejs-node-v8", "oven-bun-jsc"] as const) {
+          for (const optimize of ["balanced", "speed"] as const) {
+            const opt = await compileNativeBundleWithOracle(natCode, {
+              filePath: natOut,
+              sourceMap: natMap,
+              target,
+              optimize,
+              minify: true,
+            });
+            expect(opt.code).not.toContain("SmartRouter");
+            expect(opt.code).not.toContain('"toJSON"in');
+            expect(opt.code).not.toContain(".toJSON");
+            const cmpOut = join(dir, `${mode}-${target}-${optimize}.mjs`);
+            await writeFile(cmpOut, opt.code, "utf8");
+            const cmpMod = await import(pathToFileURL(cmpOut).href);
+
+            for (const kind of cases) {
+              for (const prefix of ["/case", "/status", "/custom"]) {
+                for (const hdrs of [{}, { "x-pre-hdr": "1", "x-pre-st": "1" }]) {
+                  if (mode === "scalar" && Object.keys(hdrs).length > 0) continue;
+                  const req1 = new Request(`http://localhost${prefix}/${kind}`, { headers: hdrs });
+                  const req2 = new Request(`http://localhost${prefix}/${kind}`, { headers: hdrs });
+                  const [nSnap, cSnap] = await Promise.all([
+                    Promise.resolve(natMod.default.fetch(req1)).then(snap),
+                    Promise.resolve(cmpMod.default.fetch(req2)).then(snap),
+                  ]);
+                  expect(cSnap.status).toBe(nSnap.status);
+                  expect(cSnap.body).toBe(nSnap.body);
+                  expect(cSnap.headers["content-type"]).toBe(nSnap.headers["content-type"]);
+                  expect(cSnap.headers["x-extra"]).toBe(nSnap.headers["x-extra"]);
+                  expect(cSnap.headers["x-from-mw"]).toBe(nSnap.headers["x-from-mw"]);
+                }
+              }
+            }
+          }
+        }
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

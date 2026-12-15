@@ -478,8 +478,8 @@ fn m2_workerd_sync_get_fast_path_response_json_static_json_and_hoisted_regex() {
     assert!(!out.contains("(() => {"));
     // Pre-serialized static JSON literal (zero runtime JSON.stringify)
     assert!(out.contains(r#"new Response("{\"ok\":true,\"v\":1}""#));
-    // Dynamic JSON uses workerd native Response.json(...)
-    assert!(out.contains("Response.json(d,"));
+    // Dynamic JSON serializes once via JSON.stringify(d) + cached _GI() init (zero toJSON probe)
+    assert!(out.contains("const b=JSON.stringify(d);") && out.contains("new Response(b,__ak_rh_json_GI())"));
     // Route RegExp is hoisted outside the fetch handler function
     let fetch_pos = out.find("function __ak_rh_fetch_0(").unwrap();
     let re_pos = out.find("new RegExp(").unwrap();
@@ -888,9 +888,10 @@ fn non_response_handler_return_isolates_error_headers_like_upstream_hono() {
 }
 
 #[test]
-fn json_response_never_invokes_to_json_getter_twice_and_preserves_bun_fast_path() {
-    use alloyc_air::OVEN_BUN_JSC;
-    let src = r#"
+fn json_response_serializes_once_without_to_json_or_in_probes_on_scalar_and_full_ctx_routes() {
+    use alloyc_air::{OptimizePreset, NODEJS_NODE_V8, OVEN_BUN_JSC};
+
+    let full_ctx_src = r#"
         const app = new Hono();
         app.use("*", async (c, next) => { await next(); });
         app.get("/api", (c) => {
@@ -899,22 +900,42 @@ fn json_response_never_invokes_to_json_getter_twice_and_preserves_bun_fast_path(
         });
         export default app;
     "#;
-    let (v8_out, v8_res) = run_adapter_for_target(src, &CLOUDFLARE_WORKERD_V8);
-    assert_eq!(v8_res.compiled_sites, 1);
-    assert!(
-        !v8_out.contains("d.toJSON"),
-        "V8 target must not probe d.toJSON before JSON.stringify:
-{v8_out}"
-    );
+    let scalar_fast_src = r#"
+        const app = new Hono();
+        app.get("/api", (c) => {
+            let reads = 0;
+            return c.json({ get toJSON() { const n = ++reads; return () => ({ n }); } });
+        });
+        app.get("/created", (c) => c.json(c.req.param("x") ?? { a: 1 }, 201));
+        export default app;
+    "#;
 
-    let (bun_out, bun_res) = run_adapter_for_target(src, &OVEN_BUN_JSC);
-    assert_eq!(bun_res.compiled_sites, 1);
-    assert!(
-        !bun_out.contains("d.toJSON")
-            && bun_out.contains(r#""toJSON"in d"#)
-            && bun_out.contains("Response.json(d"),
-        "Bun target must use getter-free toJSON-in-d while keeping Response.json fast path:\n{bun_out}"
-    );
+    for base_target in [CLOUDFLARE_WORKERD_V8, NODEJS_NODE_V8, OVEN_BUN_JSC] {
+        for preset in [OptimizePreset::Size, OptimizePreset::Balanced, OptimizePreset::Speed] {
+            let mut target = base_target;
+            target.optimize = preset;
+
+            for (label, src) in [("full_ctx", full_ctx_src), ("scalar_fast", scalar_fast_src)] {
+                let (out, res) = run_adapter_for_target(src, &target);
+                assert_eq!(res.compiled_sites, 1, "{label} {target:?}");
+                assert!(
+                    !out.contains("d.toJSON")
+                        && !out.contains(r#""toJSON"in d"#)
+                        && !out.contains("Response.json(d"),
+                    "{label} ({:?} {:?}) must never probe d.toJSON or 'toJSON' in d or call Response.json(d):\n{out}",
+                    target.triple,
+                    preset
+                );
+                assert_eq!(
+                    out.matches("JSON.stringify(d)").count(),
+                    1,
+                    "{label} ({:?} {:?}) must emit JSON.stringify(d) once in its JSON helper:\n{out}",
+                    target.triple,
+                    preset
+                );
+            }
+        }
+    }
 }
 
 #[test]
