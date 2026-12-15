@@ -705,8 +705,20 @@ fn enforce_coherent_chunk_gzip_baseline(
         .iter()
         .enumerate()
         .filter_map(|(i, c)| {
+            let code_in = chunks[i].input_code.as_str();
+            let is_minified_or_large_chunk = code_in.len() >= 2048
+                || (config.minify
+                    && code_in.len() >= 384
+                    && code_in
+                        .lines()
+                        .filter(|l| {
+                            let t = l.trim_start();
+                            !t.is_empty() && !t.starts_with("//")
+                        })
+                        .count()
+                        <= 3);
             if pass3_coupled[i]
-                || chunks[i].input_code.len() < 2048
+                || !is_minified_or_large_chunk
                 || c.res.stats.adapter_sites == 0
                 || c.res.stats.deleted_library_statements > 0
             {

@@ -1068,3 +1068,46 @@ export function View() {
         }
     }
 }
+
+#[test]
+fn size_preset_skips_jsx_fastpath_bloat_while_speed_enables_it() {
+    use alloyc_air::target::{OptimizePreset, GOOGLE_CHROMIUM_V8};
+
+    let src = r#"
+import { jsx } from "react/jsx-runtime";
+export function Card(p) {
+  return jsx("div", { className: "card", children: p.label });
+}
+"#;
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, src, SourceType::mjs()).parse();
+    assert!(parsed.diagnostics.is_empty());
+
+    let mut size_target = GOOGLE_CHROMIUM_V8;
+    size_target.optimize = OptimizePreset::Size;
+    let sz_ctx = AdapterContext {
+        source: src,
+        program: &parsed.program,
+        provenance: None,
+        target: &size_target,
+    };
+    let sz_res = ReactAdapter.transform(&sz_ctx);
+    assert_eq!(
+        sz_res.compiled_sites, 0,
+        "Size preset must keep compact jsx() calls instead of expanding dynamic JSX literals"
+    );
+
+    let mut speed_target = GOOGLE_CHROMIUM_V8;
+    speed_target.optimize = OptimizePreset::Speed;
+    let spd_ctx = AdapterContext {
+        source: src,
+        program: &parsed.program,
+        provenance: None,
+        target: &speed_target,
+    };
+    let spd_res = ReactAdapter.transform(&spd_ctx);
+    assert_eq!(
+        spd_res.compiled_sites, 1,
+        "Browser Speed preset must enable jsx_fastpath lowering"
+    );
+}
