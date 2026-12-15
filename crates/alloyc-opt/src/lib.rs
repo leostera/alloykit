@@ -45,7 +45,7 @@ pub mod uncurry;
 pub use error::{CompileError, CompileStage};
 pub use minify::{minify_js, minify_js_with_chain, minify_js_with_map, MinifyOptions, MinifyOutput};
 pub use pipeline::{
-    compile_bundle, compile_bundle_with_hints, CompileOptions, CompileResult, CompileStats,
-    CompileTimings, CrossChunkCompileHints,
+    compile_bundle, compile_bundle_with_hints, gzip_size, CompileOptions, CompileResult,
+    CompileStats, CompileTimings, CrossChunkCompileHints,
 };
 pub use sourcemap::{compose_source_maps, ChainedSourceContext, EditOffsetChain, EditOffsetPass};

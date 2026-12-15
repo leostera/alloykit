@@ -14,8 +14,8 @@ pub mod ir;
 
 use crate::analyze::{analyze_with_origins, detect_react_module, CjsModuleKind, ReactBindingKind, VNodeOrigins};
 use crate::codegen::{
-    emit_fast_path_prefix, emit_fast_path_suffix, emit_react_runtime, emit_ssr_helper_fn,
-    emit_ssr_root,
+    emit_fast_path_factory_call, emit_fast_path_factory_init, emit_fast_path_prefix,
+    emit_fast_path_suffix, emit_react_runtime, emit_ssr_helper_fn, emit_ssr_root,
 };
 use crate::ir::{ReactRuntimeFeature, ReactRuntimeRefs, ReactVersion};
 use alloyc_adapter::{AdapterContext, AdapterResult, BundleAdapter, DiscoveredSymbol, ExportOrigin};
@@ -211,18 +211,36 @@ impl BundleAdapter for ReactAdapter {
             compiled_sites += 1;
         }
 
+        let use_jsx_factory = ctx.target.optimize != alloyc_air::OptimizePreset::Speed
+            && analysis.fast_path_sites.len() >= 8;
+        let jsx_factory_var = if use_jsx_factory {
+            used_runtime.insert(ReactRuntimeFeature::ElementSymbol);
+            let var_name = format!("{}_jx", refs.prefix);
+            let init_js = emit_fast_path_factory_init(analysis.info.version, &refs);
+            prelude.declare(&var_name, &init_js, None);
+            Some(var_name)
+        } else {
+            None
+        };
+
         for site in &analysis.fast_path_sites {
             used_runtime.insert(ReactRuntimeFeature::ElementSymbol);
-            edits.push(TextEdit::new(
-                site.call_span.start,
-                site.props_span.start,
-                emit_fast_path_prefix(site, &refs),
-            ));
-            edits.push(TextEdit::new(
-                site.props_span.end,
-                site.call_span.end,
-                emit_fast_path_suffix(site),
-            ));
+            if let Some(ref fvar) = jsx_factory_var {
+                let (pfx, sfx) = emit_fast_path_factory_call(site, fvar);
+                edits.push(TextEdit::new(site.call_span.start, site.props_span.start, pfx));
+                edits.push(TextEdit::new(site.props_span.end, site.call_span.end, sfx));
+            } else {
+                edits.push(TextEdit::new(
+                    site.call_span.start,
+                    site.props_span.start,
+                    emit_fast_path_prefix(site, &refs),
+                ));
+                edits.push(TextEdit::new(
+                    site.props_span.end,
+                    site.call_span.end,
+                    emit_fast_path_suffix(site),
+                ));
+            }
             compiled_sites += 1;
         }
 

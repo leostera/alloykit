@@ -67,12 +67,33 @@ const SAFE_GLOBAL_SINKS: &[&str] = &[
 ];
 
 pub fn run_lambda_lift_pass(program: &Program<'_>, source: &str) -> LambdaLiftOutput {
-    run_lambda_lift_mapped(program, source, &mut Default::default())
+    run_lambda_lift_inner(program, source, false, &mut Default::default())
 }
 
 pub(crate) fn run_lambda_lift_mapped(
     program: &Program<'_>,
     source: &str,
+    target: &alloyc_air::TargetProfile,
+    origins: &mut crate::sourcemap::EditOrigins,
+) -> LambdaLiftOutput {
+    // In Balanced / Size presets, only hoist closures that either execute inside a loop
+    // (`loop_depth > 0`) or deduplicate across >= 2 identical occurrences (`count >= 2`).
+    // Hoisting hundreds of unique single-use callbacks out of cold functions to module top-level
+    // eagerly allocates & pins JSFunctions at startup and hurts LZ77 gzip locality.
+    let require_loop_or_dedup = target.optimize != alloyc_air::OptimizePreset::Speed;
+    run_lambda_lift_inner(program, source, require_loop_or_dedup, origins)
+}
+
+struct LiftCandidate<'s> {
+    bs: ByteSpan,
+    raw_src: &'s str,
+    in_loop: bool,
+}
+
+fn run_lambda_lift_inner(
+    program: &Program<'_>,
+    source: &str,
+    require_loop_or_dedup: bool,
     origins: &mut crate::sourcemap::EditOrigins,
 ) -> LambdaLiftOutput {
     let prefix = pick_safe_prefix(source, "__ak_ll");
@@ -83,23 +104,47 @@ pub(crate) fn run_lambda_lift_mapped(
         local_scope: ScopeStack::new(),
         fn_depth: 0,
         loop_depth: 0,
-        pool: ClosurePool::new(prefix, origins),
         occupied: SpanSet::new(),
-        edits: Vec::new(),
-        hoisted_closures: 0,
+        candidates: Vec::new(),
     };
     visitor.visit_program(program);
 
-    let mut edits = visitor.edits;
-    let unique_count = visitor.pool.len();
-    let deduplicated = visitor.hoisted_closures.saturating_sub(unique_count);
+    let mut counts: rustc_hash::FxHashMap<&str, usize> = rustc_hash::FxHashMap::default();
+    if require_loop_or_dedup {
+        for c in &visitor.candidates {
+            *counts.entry(c.raw_src).or_insert(0) += 1;
+        }
+    }
+
+    let mut pool = ClosurePool::new(prefix, origins);
+    let mut edits = Vec::new();
+    let mut hoisted_closures = 0usize;
+    for cand in visitor.candidates {
+        if require_loop_or_dedup
+            && !cand.in_loop
+            && counts.get(cand.raw_src).copied().unwrap_or(0) < 2
+        {
+            continue;
+        }
+        let expr_init = format!("{PURE_OPEN}{})", cand.raw_src);
+        let hoisted_name = pool.intern(expr_init, PURE_OPEN.len(), cand.bs.start..cand.bs.end);
+        edits.push(TextEdit {
+            start: cand.bs.start,
+            end: cand.bs.end,
+            replacement: hoisted_name,
+        });
+        hoisted_closures += 1;
+    }
+
+    let unique_count = pool.len();
+    let deduplicated = hoisted_closures.saturating_sub(unique_count);
     if unique_count != 0 {
-        edits.push(visitor.pool.emit(hoist_pos, "", origins));
+        edits.push(pool.emit(hoist_pos, "", origins));
     }
 
     LambdaLiftOutput {
         edits,
-        hoisted_closures: visitor.hoisted_closures,
+        hoisted_closures,
         deduplicated_closures: deduplicated,
     }
 }
@@ -111,10 +156,8 @@ struct LambdaLiftVisitor<'a, 's> {
     local_scope: ScopeStack<'a>,
     fn_depth: usize,
     loop_depth: usize,
-    pool: ClosurePool,
     occupied: SpanSet,
-    edits: Vec<TextEdit>,
-    hoisted_closures: usize,
+    candidates: Vec<LiftCandidate<'s>>,
 }
 
 impl<'a> LambdaLiftVisitor<'a, '_> {
@@ -131,8 +174,6 @@ impl<'a> LambdaLiftVisitor<'a, '_> {
                 af.span
             }
             Expression::FunctionExpression(f) => {
-                // Named FunctionExpression preserves `.name`; skip named ones to avoid altering
-                // self-recursive or stack-trace names, hoist anonymous ones cleanly.
                 if f.id.is_some() || !is_closure_zero_local_capture_fn(f, &self.local_scope) {
                     return false;
                 }
@@ -154,16 +195,12 @@ impl<'a> LambdaLiftVisitor<'a, '_> {
             return false;
         }
 
-        let expr_init = format!("{PURE_OPEN}{raw_src})");
-        let hoisted_name = self.pool.intern(expr_init, PURE_OPEN.len(), bs.start..bs.end);
-
         self.occupied.try_insert(bs);
-        self.edits.push(TextEdit {
-            start: bs.start,
-            end: bs.end,
-            replacement: hoisted_name,
+        self.candidates.push(LiftCandidate {
+            bs,
+            raw_src,
+            in_loop: self.loop_depth > 0,
         });
-        self.hoisted_closures += 1;
         true
     }
 }
@@ -291,6 +328,12 @@ impl<'a> Visit<'a> for LambdaLiftVisitor<'a, '_> {
     fn visit_while_statement(&mut self, stmt: &oxc_ast::ast::WhileStatement<'a>) {
         self.loop_depth += 1;
         walk::walk_while_statement(self, stmt);
+        self.loop_depth -= 1;
+    }
+
+    fn visit_do_while_statement(&mut self, stmt: &oxc_ast::ast::DoWhileStatement<'a>) {
+        self.loop_depth += 1;
+        walk::walk_do_while_statement(self, stmt);
         self.loop_depth -= 1;
     }
 

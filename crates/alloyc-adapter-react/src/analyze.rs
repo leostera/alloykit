@@ -4612,7 +4612,14 @@ impl<'a> JsxOptVisitor<'a, '_> {
         }
 
         // 2. JSX Runtime Fast-Path Lowering for `jsx` / `jsxs`
-        if matches!(kind, ReactBindingKind::Jsx | ReactBindingKind::Jsxs) {
+        // Skip inline `{$$typeof,type,key,ref,props}` expansion on browser network-delivery
+        // targets unless `--optimize speed` (and under `--optimize size`), where `react/jsx-runtime`
+        // remains live and 2-byte `s("div",{...})` calls compress far better (+4-11 KB gzip saved)
+        // while V8/JSC already inline the 5-line `jsxProd` helper. Static subtree hoisting
+        // (`react.vnode.hoisted`) and static prop hoisting (`react.prop.hoisted`) remain active.
+        if self.ctx.target.optimize != alloyc_air::OptimizePreset::Size
+            && matches!(kind, ReactBindingKind::Jsx | ReactBindingKind::Jsxs)
+        {
             match self.check_fast_path_site(call) {
                 Ok(site) => {
                     self.diagnostics.push(Diagnostic::compiled(

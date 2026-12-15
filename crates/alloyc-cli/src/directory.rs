@@ -553,13 +553,14 @@ fn run_pass3_producer_erasure(
     compiled: &mut [CompiledChunk],
     graph: &CrossChunkGraph,
     config: DirCompileConfig,
-) -> Result<(), CliError> {
+) -> Result<Vec<bool>, CliError> {
+    let mut pass3_coupled = vec![false; chunks.len()];
     if !config.enable_adapters || chunks.len() <= 1 {
-        return Ok(());
+        return Ok(pass3_coupled);
     }
     let markers = collect_pass3_markers(compiled);
     if markers.packages.is_empty() {
-        return Ok(());
+        return Ok(pass3_coupled);
     }
 
     let dead_per_chunk =
@@ -570,7 +571,10 @@ fn run_pass3_producer_erasure(
         .filter_map(|(i, s)| (!s.is_empty()).then_some(i))
         .collect();
     if affected.is_empty() {
-        return Ok(());
+        return Ok(pass3_coupled);
+    }
+    for &i in &affected {
+        pass3_coupled[i] = true;
     }
 
     let recompiled: Vec<(usize, CompileResult)> = affected
@@ -659,7 +663,103 @@ fn run_pass3_producer_erasure(
             })
             .collect::<Result<Vec<_>, CliError>>()?;
         for (i, res) in consumer_updates {
+            pass3_coupled[i] = true;
             compiled[i].res = res;
+        }
+    }
+    // Any consumer chunk whose erased_packages triggered a Pass 3 producer sweep is part of the
+    // coherent cross-chunk erasure group and must stay paired with its swept producer chunk.
+    for (i, comp) in compiled.iter().enumerate() {
+        if !comp.res.stats.erased_packages.is_empty() {
+            pass3_coupled[i] = true;
+        }
+    }
+    Ok(pass3_coupled)
+}
+
+#[inline]
+fn gzip_len(bytes: &[u8]) -> usize {
+    alloyc_opt::gzip_size(bytes)
+}
+
+/// Coherent chunk-group size discipline for browser / `OptimizePreset::Size` directory builds:
+/// when a chunk is NOT part of a cross-chunk Pass 3 erasure group (`!pass3_coupled[i]`) and
+/// erased zero library statements locally (`deleted_library_statements == 0`), non-erasing
+/// client-side adapter expansions (e.g. inline form validators while `zod` stays live in a
+/// shared vendor chunk) must not inflate compressed output above the internal minifier baseline.
+fn enforce_coherent_chunk_gzip_baseline(
+    chunks: &[LoadedChunk],
+    compiled: &mut [CompiledChunk],
+    pass3_coupled: &[bool],
+    config: DirCompileConfig,
+) -> Result<(), CliError> {
+    if !config.enable_adapters || !config.target.enforce_generic_gzip_budget() {
+        return Ok(());
+    }
+    let min_only_cfg = DirCompileConfig {
+        enable_adapters: false,
+        enable_const_fold: false,
+        ..config
+    };
+    let candidates: Vec<usize> = compiled
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            if pass3_coupled[i]
+                || chunks[i].input_code.len() < 2048
+                || c.res.stats.adapter_sites == 0
+                || c.res.stats.deleted_library_statements > 0
+            {
+                return None;
+            }
+            let in_cost = (
+                gzip_len(chunks[i].input_code.as_bytes()),
+                chunks[i].input_code.len(),
+            );
+            let cur_cost = (
+                gzip_len(c.res.code.as_bytes()),
+                c.res.code.len(),
+            );
+            // Only replace when non-erasing adapter output actually grew larger than the input chunk
+            // (e.g. standalone inline Zod validators on already-minified SPA chunks where zod remains
+            // live in vendor), keeping unminified or size-reducing React VNode hoists intact!
+            (cur_cost > in_cost).then_some(i)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    let replacements: Vec<(usize, Option<CompileResult>)> = candidates
+        .par_iter()
+        .map(|&i| {
+            let base = compile_chunk_with_hints(
+                &chunks[i],
+                min_only_cfg,
+                &CrossChunkCompileHints::default(),
+            )?;
+            let cur_cost = (
+                gzip_len(compiled[i].res.code.as_bytes()),
+                compiled[i].res.code.len(),
+            );
+            let base_cost = (gzip_len(base.code.as_bytes()), base.code.len());
+            if base_cost < cur_cost {
+                Ok((i, Some(base)))
+            } else {
+                Ok((i, None))
+            }
+        })
+        .collect::<Result<Vec<_>, CliError>>()?;
+
+    for (i, maybe_base) in replacements {
+        if let Some(mut base) = maybe_base {
+            // Retain non-Compiled fallback/warning diagnostics from the adapter scan for auditability.
+            for d in &compiled[i].res.diagnostics {
+                if d.kind != DiagnosticKind::Compiled {
+                    base.diagnostics.push(d.clone());
+                }
+            }
+            compiled[i].res = base;
         }
     }
     Ok(())
@@ -729,7 +829,8 @@ pub fn compile_directory(
         .collect::<Result<Vec<_>, CliError>>()?;
 
     // Pass 3: Sweep dead cross-chunk exports and erase dead library code in producer chunks.
-    run_pass3_producer_erasure(&loaded, &mut compiled, &graph, config)?;
+    let pass3_coupled = run_pass3_producer_erasure(&loaded, &mut compiled, &graph, config)?;
+    enforce_coherent_chunk_gzip_baseline(&loaded, &mut compiled, &pass3_coupled, config)?;
 
     // Write all compiled chunks and build per-file reports in parallel.
     let chunks: Vec<FileReport> = loaded

@@ -144,6 +144,35 @@ pub fn emit_fast_path_suffix(site: &FastPathJsxSite) -> &'static str {
     }
 }
 
+/// Emit a compact monomorphic element factory initializer for chunks with many JSX sites,
+/// eliminating +41 bytes/site of repeated `{$$typeof,type,key,ref,props}` object-key bloat.
+pub fn emit_fast_path_factory_init(version: ReactVersion, refs: &ReactRuntimeRefs) -> String {
+    match version {
+        ReactVersion::React18 => format!(
+            "/* @__PURE__ */ ((t,p,k=null,r=null)=>({{$$typeof:{},type:t,key:k,ref:r,props:p,_owner:null}}))",
+            refs.el_sym
+        ),
+        ReactVersion::React19 | ReactVersion::Unknown => format!(
+            "/* @__PURE__ */ ((t,p,k=null,r=null)=>({{$$typeof:{},type:t,key:k,ref:r,props:p}}))",
+            refs.el_sym
+        ),
+    }
+}
+
+/// Emit `<fn_var>("tag",` prefix and optional `,key[,ref])` suffix for factory-lowered JSX sites.
+pub fn emit_fast_path_factory_call(
+    site: &FastPathJsxSite,
+    factory_var: &str,
+) -> (String, String) {
+    let prefix = format!("{factory_var}({},", js_string_literal(&site.tag));
+    let suffix = match (&site.key, &site.ref_val) {
+        (FastPathKeyIr::Null, FastPathRefIr::Null) => ")".to_string(),
+        (k, FastPathRefIr::Null) => format!(",{})", emit_fast_path_key(k)),
+        (k, r) => format!(",{},{})", emit_fast_path_key(k), emit_fast_path_ref(r)),
+    };
+    (prefix, suffix)
+}
+
 /// Emit a complete monomorphic inline React element literal for a hoisted static VNode.
 pub fn emit_monomorphic_element(
     tag: &str,

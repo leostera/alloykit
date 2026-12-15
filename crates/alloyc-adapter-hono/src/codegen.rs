@@ -202,8 +202,11 @@ fn emit_inline_runtime(
             } else {
                 String::new()
             };
+            // Use getter-free `"toJSON"in d` (`[[HasProperty]]`) rather than `typeof d.toJSON`
+            // so `get toJSON()` accessors are evaluated AT MOST ONCE inside `JSON.stringify(d)`,
+            // while ordinary plain objects still take `Response.json(d)` fast paths!
             parts.push(format!(
-                "function {j}(d,s,h){{{default_branch}if(d===undefined||typeof d===\"function\"||typeof d===\"symbol\")throw new TypeError(\"Value is not JSON serializable\");if(d&&typeof d===\"object\"&&typeof d.toJSON===\"function\"){{const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");if(!s&&!h)return new Response(b,{j}_GI());const st=typeof s===\"number\"?s:(s&&s.status)||200;const eh=h||(s&&s.headers);if(!eh)return new Response(b,{{status:st,headers:{j}_GH()}});const hd=new Headers(eh);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"application/json\");return new Response(b,{{status:st,headers:hd}})}}if(!s&&!h)return {fast_default};if(typeof s===\"number\"&&!h)return {fast_status};const st=typeof s===\"number\"?s:(s&&s.status)||200;const eh=h||(s&&s.headers);if(!eh)return Response.json(d,{{status:st,headers:{j}_GH()}});const hd=new Headers(eh);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"application/json\");return {fast_custom}}}",
+                "function {j}(d,s,h){{{default_branch}if(d===undefined||typeof d===\"function\"||typeof d===\"symbol\")throw new TypeError(\"Value is not JSON serializable\");if(d&&typeof d===\"object\"&&\"toJSON\"in d){{const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");if(!s&&!h)return new Response(b,{j}_GI());const st=typeof s===\"number\"?s:(s&&s.status)||200;const eh=h||(s&&s.headers);if(!eh)return new Response(b,{{status:st,headers:{j}_GH()}});const hd=new Headers(eh);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"application/json\");return new Response(b,{{status:st,headers:hd}})}}if(!s&&!h)return {fast_default};if(typeof s===\"number\"&&!h)return {fast_status};const st=typeof s===\"number\"?s:(s&&s.status)||200;const eh=h||(s&&s.headers);if(!eh)return Response.json(d,{{status:st,headers:{j}_GH()}});const hd=new Headers(eh);if(!hd.has(\"content-type\"))hd.set(\"content-type\",\"application/json\");return {fast_custom}}}",
                 j = rt.json
             ));
         } else {
@@ -280,7 +283,7 @@ fn emit_inline_runtime(
         ));
     }
     if used.contains("ctx_class") {
-        let ctx_json_fast = if target.use_fast_json_response {
+        let ctx_json_fast = if target.use_fast_json_response && target.engine != TargetEngine::V8 {
             let jh =
                 emit_hoisted_headers_for_profile(&[("content-type", "application/json")], target);
             let fast_resp = emit_default_json_response_for_profile(
@@ -289,7 +292,14 @@ fn emit_inline_runtime(
                 target,
             );
             format!(
-                "if(!this._h&&!this._res&&!this._st&&!s&&!h&&!this.finalized&&d!==undefined&&typeof d!==\"function\"&&typeof d!==\"symbol\"&&!(d&&typeof d===\"object\"&&typeof d.toJSON===\"function\"))return this._fin({fast_resp});",
+                "if(!this._h&&!this._res&&!this._st&&!s&&!h&&!this.finalized&&d!==undefined&&typeof d!==\"function\"&&typeof d!==\"symbol\"&&!(d&&typeof d===\"object\"&&\"toJSON\"in d))return this._fin({fast_resp});",
+            )
+        } else if target.use_fast_json_response {
+            let jh =
+                emit_hoisted_headers_for_profile(&[("content-type", "application/json")], target);
+            format!(
+                "if(!this._h&&!this._res&&!this._st&&!s&&!h&&!this.finalized){{const b=JSON.stringify(d);if(b===undefined)throw new TypeError(\"Value is not JSON serializable\");return this._fin(new Response(b,({c}_JI??=({{status:200,headers:{jh}}}))))}}",
+                c = rt.ctx_class
             )
         } else {
             String::new()

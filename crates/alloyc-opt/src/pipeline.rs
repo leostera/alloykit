@@ -138,7 +138,7 @@ fn round_ms(elapsed: std::time::Duration) -> f64 {
     (elapsed.as_secs_f64() * 1000.0 * 100.0).round() / 100.0
 }
 
-fn gzip_size(bytes: &[u8]) -> usize {
+pub fn gzip_size(bytes: &[u8]) -> usize {
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
     let _ = enc.write_all(bytes);
     enc.finish().map(|v| v.len()).unwrap_or(0)
@@ -248,10 +248,11 @@ fn finish_from_parsed<'a>(
     chain: &mut EditOffsetChain,
     options: &CompileOptions<'_>,
     parsed_input_map: Option<&OwnedSourceMap>,
-    allow_cost_guard: bool,
+    allow_dm_guard: bool,
+    allow_passthrough: bool,
 ) -> Result<FinishOutput, CompileError> {
     let base_chain_empty = chain.is_empty();
-    let base_chain = allow_cost_guard.then(|| chain.clone());
+    let base_chain = allow_dm_guard.then(|| chain.clone());
     let (cand, fe0_fired, ran_generic_edits) = finish_from_parsed_inner(
         allocator,
         program,
@@ -262,7 +263,7 @@ fn finish_from_parsed<'a>(
         parsed_input_map,
     )?;
     let explicit_comptime = fe0_fired && code.contains("@alloykit/comptime");
-    if !allow_cost_guard || explicit_comptime {
+    if !allow_dm_guard || explicit_comptime {
         return Ok(cand);
     }
     let mut best_cost = (gzip_size(cand.code.as_bytes()), cand.code.len());
@@ -305,7 +306,7 @@ fn finish_from_parsed<'a>(
         }
     }
 
-    if options.minify && base_chain_empty {
+    if allow_passthrough && options.minify && base_chain_empty {
         let pt_ref = if options.source_map_json.is_some() {
             initial_code
         } else {
@@ -583,7 +584,7 @@ fn finish_from_parsed_inner<'a>(
         }
     }
     if first_dirty.is_none() {
-        let ll0 = run_lambda_lift_mapped(&program, code, &mut origins);
+        let ll0 = run_lambda_lift_mapped(&program, code, &options.target, &mut origins);
         if !ll0.edits.is_empty() {
             const_fold_sites += ll0.hoisted_closures;
             first_dirty = Some((19, ll0.edits));
@@ -944,7 +945,7 @@ fn finish_from_parsed_inner<'a>(
                     }
                 }
                 18 => {
-                    let ll = run_lambda_lift_mapped(&parsed.program, &cur_code, &mut origins);
+                    let ll = run_lambda_lift_mapped(&parsed.program, &cur_code, &options.target, &mut origins);
                     const_fold_sites += ll.hoisted_closures;
                     stage = 19;
                     ll.edits
@@ -1151,6 +1152,7 @@ fn merge_non_overlapping_edits(acc: &mut Vec<TextEdit>, incoming: Vec<TextEdit>)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_from_code(
     code: &str,
     initial_code: &str,
@@ -1158,7 +1160,8 @@ fn finish_from_code(
     chain: &mut EditOffsetChain,
     options: &CompileOptions<'_>,
     parsed_input_map: Option<&OwnedSourceMap>,
-    allow_cost_guard: bool,
+    allow_dm_guard: bool,
+    allow_passthrough: bool,
 ) -> Result<FinishOutput, CompileError> {
     if !options.enable_const_fold && !options.minify && options.source_map_json.is_none() {
         return Ok(FinishOutput {
@@ -1186,7 +1189,8 @@ fn finish_from_code(
         chain,
         options,
         parsed_input_map,
-        allow_cost_guard,
+        allow_dm_guard,
+        allow_passthrough,
     )
 }
 
@@ -1487,8 +1491,8 @@ pub fn compile_bundle_with_hints(
                     }
                 }
                 if first_edits.is_none() && !has_post_hints {
-                    let allow_cg = options.target.enforce_generic_gzip_budget()
-                        && ad_state.adapter_sites == 0;
+                    let allow_dm = options.target.enforce_generic_gzip_budget();
+                    let allow_pt = allow_dm && ad_state.adapter_sites == 0;
                     let finish = finish_from_parsed(
                         &alloc0,
                         parsed0.program,
@@ -1498,7 +1502,8 @@ pub fn compile_bundle_with_hints(
                         &mut chain,
                         options,
                         parsed_input_map,
-                        allow_cg,
+                        allow_dm,
+                        allow_pt,
                     )?;
                     return Ok(build_compile_result(
                         bundle_code,
@@ -1560,8 +1565,8 @@ pub fn compile_bundle_with_hints(
                     && hints.imports.is_none_or(ChunkImportProvenance::is_empty)
                 {
                     if ad_state.erased_packages.is_empty() {
-                        let allow_cg = options.target.enforce_generic_gzip_budget()
-                            && ad_state.adapter_sites == 0;
+                        let allow_dm = options.target.enforce_generic_gzip_budget();
+                        let allow_pt = allow_dm && ad_state.adapter_sites == 0;
                         let finish = finish_from_parsed(
                             &alloc_a,
                             parsed_a.program,
@@ -1571,7 +1576,8 @@ pub fn compile_bundle_with_hints(
                             &mut chain,
                             options,
                             parsed_input_map,
-                            allow_cg,
+                            allow_dm,
+                            allow_pt,
                         )?;
                         return Ok(build_compile_result(
                             bundle_code,
@@ -1603,8 +1609,8 @@ pub fn compile_bundle_with_hints(
                     );
                     if out.edits.is_empty() {
                         let erase_ms = round_ms(t_erase.elapsed());
-                        let allow_cg = options.target.enforce_generic_gzip_budget()
-                            && ad_state.adapter_sites == 0;
+                        let allow_dm = options.target.enforce_generic_gzip_budget();
+                        let allow_pt = allow_dm && ad_state.adapter_sites == 0;
                         let finish = finish_from_parsed(
                             &alloc_a,
                             parsed_a.program,
@@ -1614,7 +1620,8 @@ pub fn compile_bundle_with_hints(
                             &mut chain,
                             options,
                             parsed_input_map,
-                            allow_cg,
+                            allow_dm,
+                            allow_pt,
                         )?;
                         return Ok(build_compile_result(
                             bundle_code,
@@ -1630,9 +1637,9 @@ pub fn compile_bundle_with_hints(
                     chain.record_pass(&cur_code, &out.edits);
                     let erased_code = apply_text_edits(&cur_code, &out.edits);
                     let erase_ms = round_ms(t_erase.elapsed());
-                    let allow_cg = options.target.enforce_generic_gzip_budget()
-                        && ad_state.adapter_sites == 0
-                        && out.deleted_statements == 0;
+                    let allow_dm = options.target.enforce_generic_gzip_budget();
+                    let allow_pt =
+                        allow_dm && ad_state.adapter_sites == 0 && out.deleted_statements == 0;
                     let finish = finish_from_code(
                         &erased_code,
                         &initial_code,
@@ -1640,7 +1647,8 @@ pub fn compile_bundle_with_hints(
                         &mut chain,
                         options,
                         parsed_input_map,
-                        allow_cg,
+                        allow_dm,
+                        allow_pt,
                     )?;
                     return Ok(build_compile_result(
                         bundle_code,
@@ -1717,8 +1725,8 @@ pub fn compile_bundle_with_hints(
         );
         if out.edits.is_empty() {
             let erase_ms = round_ms(t_erase.elapsed());
-            let allow_cg = options.target.enforce_generic_gzip_budget()
-                && ad_state.adapter_sites == 0;
+            let allow_dm = options.target.enforce_generic_gzip_budget();
+            let allow_pt = allow_dm && ad_state.adapter_sites == 0;
             let finish = finish_from_parsed(
                 &alloc_e,
                 parsed_e.program,
@@ -1728,7 +1736,8 @@ pub fn compile_bundle_with_hints(
                 &mut chain,
                 options,
                 parsed_input_map,
-                allow_cg,
+                allow_dm,
+                allow_pt,
             )?;
             return Ok(build_compile_result(
                 bundle_code,
@@ -1744,9 +1753,8 @@ pub fn compile_bundle_with_hints(
         chain.record_pass(&cur_code, &out.edits);
         cur_code = apply_text_edits(&cur_code, &out.edits);
         let erase_ms = round_ms(t_erase.elapsed());
-        let allow_cg = options.target.enforce_generic_gzip_budget()
-            && ad_state.adapter_sites == 0
-            && out.deleted_statements == 0;
+        let allow_dm = options.target.enforce_generic_gzip_budget();
+        let allow_pt = allow_dm && ad_state.adapter_sites == 0 && out.deleted_statements == 0;
         let finish = finish_from_code(
             &cur_code,
             &initial_code,
@@ -1754,7 +1762,8 @@ pub fn compile_bundle_with_hints(
             &mut chain,
             options,
             parsed_input_map,
-            allow_cg,
+            allow_dm,
+            allow_pt,
         )?;
         return Ok(build_compile_result(
             bundle_code,
@@ -1769,7 +1778,8 @@ pub fn compile_bundle_with_hints(
     }
 
     let erase_ms = round_ms(t_erase.elapsed());
-    let allow_cg = options.target.enforce_generic_gzip_budget() && ad_state.adapter_sites == 0;
+    let allow_dm = options.target.enforce_generic_gzip_budget();
+    let allow_pt = allow_dm && ad_state.adapter_sites == 0;
     let finish = finish_from_code(
         &cur_code,
         &initial_code,
@@ -1777,7 +1787,8 @@ pub fn compile_bundle_with_hints(
         &mut chain,
         options,
         parsed_input_map,
-        allow_cg,
+        allow_dm,
+        allow_pt,
     )?;
     Ok(build_compile_result(
         bundle_code,

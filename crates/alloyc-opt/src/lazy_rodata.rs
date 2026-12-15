@@ -189,7 +189,16 @@ pub fn run_lazy_rodata_pass(
         // Audit #17 R2: flat numeric arrays parse faster as native JS literals than
         // `JSON.parse("[1,2,...]")` on JSC/V8 (2.12ms vs 3.27ms for 20k numbers), while
         // still getting full lazy startup deferral when uncalled!
-        let init_rhs = if use_json_parse && !is_flat_numeric_array(cand.init_expr) {
+        // Cap `JSON.parse("...")` at 32 KiB: on multi-hundred-KB / multi-MB embedded catalogs
+        // (e.g. OpenCode's models-api.json), `JSON.parse("...")` forces JSC to retain both the
+        // giant escaped StringImpl in bytecode and the parsed JS heap object (+76 MiB peak RSS!)
+        // while adding thousands of `\"` escapes to gzip. Lazy function-body deferral
+        // (`??= <literal>`) skips startup allocation when uncalled with zero string duplication!
+        let lit_bytes = cand.init_end - cand.init_start;
+        let init_rhs = if use_json_parse
+            && lit_bytes <= 32_768
+            && !is_flat_numeric_array(cand.init_expr)
+        {
             let Some(json_str) = serialize_ast_to_json(cand.init_expr) else {
                 continue;
             };

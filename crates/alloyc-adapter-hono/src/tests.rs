@@ -887,4 +887,34 @@ fn non_response_handler_return_isolates_error_headers_like_upstream_hono() {
     );
 }
 
+#[test]
+fn json_response_never_invokes_to_json_getter_twice_and_preserves_bun_fast_path() {
+    use alloyc_air::OVEN_BUN_JSC;
+    let src = r#"
+        const app = new Hono();
+        app.use("*", async (c, next) => { await next(); });
+        app.get("/api", (c) => {
+            let reads = 0;
+            return c.json({ get toJSON() { const n = ++reads; return () => ({ n }); } });
+        });
+        export default app;
+    "#;
+    let (v8_out, v8_res) = run_adapter_for_target(src, &CLOUDFLARE_WORKERD_V8);
+    assert_eq!(v8_res.compiled_sites, 1);
+    assert!(
+        !v8_out.contains("d.toJSON"),
+        "V8 target must not probe d.toJSON before JSON.stringify:
+{v8_out}"
+    );
+
+    let (bun_out, bun_res) = run_adapter_for_target(src, &OVEN_BUN_JSC);
+    assert_eq!(bun_res.compiled_sites, 1);
+    assert!(
+        !bun_out.contains("d.toJSON")
+            && bun_out.contains(r#""toJSON"in d"#)
+            && bun_out.contains("Response.json(d"),
+        "Bun target must use getter-free toJSON-in-d while keeping Response.json fast path:\n{bun_out}"
+    );
+}
+
 
