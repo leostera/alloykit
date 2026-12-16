@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { rmSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -115,6 +115,16 @@ export function processRssKiB(pid: number): number | null {
   return result.status === 0 && Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
+/** Peak resident set (VmHWM) of a process in KiB. Linux only; null elsewhere. */
+export function processPeakRssKiB(pid: number): number | null {
+  try {
+    const match = /^VmHWM:\s+(\d+) kB/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"));
+    return match ? Number(match[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface WorkerOptions {
   binary: string;
   file: string;
@@ -166,6 +176,7 @@ export async function measureWorker(options: WorkerOptions) {
       readyMs: worker.readyMs,
       coldRssKiB,
       rssKiB: processRssKiB(worker.pid),
+      peakRssKiB: processPeakRssKiB(worker.pid),
       latencyUs,
       elapsedMs,
       bytes: samples * body.length,

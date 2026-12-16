@@ -35,6 +35,10 @@ if (options.probes) {
   const warm = process.memoryUsage();
   console.log(JSON.stringify({
     importMs: loaded - origin, importToBodyMs: first - origin,
+    // Boot phases: module evaluation vs the first request. Peak RSS is the process high-water mark
+    // (resourceUsage reports KiB in Node and Bun on Linux).
+    firstRequestMs: first - loaded,
+    peakRssKiB: process.resourceUsage().maxRSS,
     coldRssKiB: cold.rss / 1024, rssKiB: warm.rss / 1024,
     coldHeapBytes: cold.heapUsed, heapBytes: warm.heapUsed,
     latencyUs, elapsedMs, bytes: expectedBytes.length * samples,
