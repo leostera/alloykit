@@ -36,6 +36,7 @@ export interface EsbuildStep {
   readonly external?: readonly string[];
   readonly loader?: Readonly<Record<string, "text" | "file" | "empty" | "json" | "binary">>;
   readonly define?: Readonly<Record<string, string>>;
+  readonly mainFields?: readonly string[];
   readonly jsx?: "automatic" | "transform";
   readonly jsxImportSource?: string;
   readonly tsconfig?: string;
@@ -186,8 +187,10 @@ async function esbuildBundle(step: EsbuildStep, cwd: string, outfile: string) {
     format: step.format,
     target: "es2022",
     conditions: step.conditions ? [...step.conditions] : step.platform === "browser" ? ["workerd", "worker", "browser"] : undefined,
+    mainFields: step.mainFields ? [...step.mainFields] : undefined,
     external: step.external ? [...step.external] : undefined,
-    loader: step.loader ? { ...step.loader } : undefined,
+    // Native addons are not JavaScript. They stay out of the measured bytes.
+    loader: { ".node": "empty", ...step.loader },
     define: { "process.env.NODE_ENV": '"production"', ...step.define },
     jsx: step.jsx,
     jsxImportSource: step.jsxImportSource,
@@ -251,13 +254,16 @@ export async function buildCorpusEntry(
   try {
     checkout(row.repo, row.commit, src);
     const cwd = join(src, recipe.dir ?? ".");
-    const lockFile = detectLock(src);
-    const lock = lockFile ? { file: lockFile, sha256: sha256(readFileSync(join(src, lockFile))) } : undefined;
+    // Most repositories lock at the root. Some Worker repositories keep the
+    // lockfile next to the Worker, so install there instead.
+    const root = detectLock(src) || !detectLock(cwd) ? src : cwd;
+    const lockFile = detectLock(root);
+    const lock = lockFile ? { file: lockFile, sha256: sha256(readFileSync(join(root, lockFile))) } : undefined;
     const started = performance.now();
     stage = "install";
     const install = recipe.install === undefined ? inferInstall(lockFile) : recipe.install;
-    if (install) run(install, src, env, timeout);
-    if (lock && sha256(readFileSync(join(src, lock.file))) !== lock.sha256) throw new Error("Install changed the lockfile");
+    if (install) run(install, root, env, timeout);
+    if (lock && sha256(readFileSync(join(root, lock.file))) !== lock.sha256) throw new Error("Install changed the lockfile");
     stage = "build";
     for (const cmd of recipe.build ?? []) run(cmd, cwd, { ...env, NODE_ENV: "production" }, timeout);
     const slot = join(options.outDir, slug(row.repo), recipeSha256.slice(0, 16));
