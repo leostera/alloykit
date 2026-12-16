@@ -243,6 +243,82 @@ struct FinishOutput {
 /// Complete const-fold + minify using an already-parsed `(allocator, program)` for `code`,
 /// avoiding redundant Oxc parses whenever preceding stages made no text edits!
 #[allow(clippy::too_many_arguments)]
+/// Inputs below this size are snippets where guards and specialization legitimately add bytes.
+const RAW_GROWTH_GUARD_MIN_BYTES: usize = 32 * 1024;
+
+/// Re-runs the generic pipeline with the size-monotone preset on the same input.
+fn try_size_candidate(
+    code: &str,
+    initial_code: &str,
+    base_chain: &EditOffsetChain,
+    options: &CompileOptions<'_>,
+    parsed_input_map: Option<&OwnedSourceMap>,
+) -> Option<(FinishOutput, EditOffsetChain)> {
+    let mut size_target = options.target;
+    size_target.optimize = OptimizePreset::Size;
+    let size_opts = CompileOptions {
+        target: size_target,
+        ..*options
+    };
+    let mut size_chain = base_chain.clone();
+    let size_alloc = Allocator::default();
+    let size_parsed = Parser::new(&size_alloc, code, SourceType::mjs()).parse();
+    if !size_parsed.diagnostics.is_empty() {
+        return None;
+    }
+    match finish_from_parsed_inner(
+        &size_alloc,
+        size_parsed.program,
+        code,
+        initial_code,
+        &mut size_chain,
+        &size_opts,
+        parsed_input_map,
+    ) {
+        Ok((cand, _, true)) => Some((cand, size_chain)),
+        _ => None,
+    }
+}
+
+/// Minify-only fallback: no generic passes, just the final minifier over the input text.
+fn minify_only_candidate(
+    code: &str,
+    initial_code: &str,
+    base_chain: &EditOffsetChain,
+    options: &CompileOptions<'_>,
+    parsed_input_map: Option<&OwnedSourceMap>,
+) -> Option<FinishOutput> {
+    let t = Instant::now();
+    let (out, map) = if options.minify || options.source_map_json.is_some() {
+        let chain_ctx = ChainedSourceContext {
+            original_bundle: initial_code,
+            post_edit_code: code,
+            chain: base_chain,
+        };
+        let min_out = minify_js_with_parsed_chain(
+            code,
+            &MinifyOptions {
+                file_path: options.file_path,
+                mangle: options.minify,
+                input_map_json: options.source_map_json,
+            },
+            parsed_input_map,
+            Some(&chain_ctx),
+        )
+        .ok()?;
+        (min_out.code, min_out.source_map)
+    } else {
+        (code.to_string(), None)
+    };
+    Some(FinishOutput {
+        code: out,
+        source_map: map,
+        const_fold_sites: 0,
+        const_fold_ms: 0.0,
+        minify_ms: round_ms(t.elapsed()),
+    })
+}
+
 fn finish_from_parsed<'a>(
     allocator: &'a Allocator,
     program: Program<'a>,
@@ -256,7 +332,9 @@ fn finish_from_parsed<'a>(
     allow_passthrough: bool,
 ) -> Result<FinishOutput, CompileError> {
     let base_chain_empty = chain.is_empty();
-    let base_chain = allow_dm_guard.then(|| chain.clone());
+    // Balanced on non-web targets skips the gzip budget (speed-biased), but still gets the raw-size guard.
+    let raw_guard = !allow_dm_guard && options.target.optimize == OptimizePreset::Balanced;
+    let base_chain = (allow_dm_guard || raw_guard).then(|| chain.clone());
     let (cand, fe0_fired, ran_generic_edits) = finish_from_parsed_inner(
         allocator,
         program,
@@ -267,13 +345,15 @@ fn finish_from_parsed<'a>(
         parsed_input_map,
     )?;
     let explicit_comptime = fe0_fired && code.contains("@alloykit/comptime");
-    if !allow_dm_guard || explicit_comptime {
+    if !(allow_dm_guard || raw_guard) || explicit_comptime {
         return Ok(cand);
     }
     let mut best_cost = (gzip_size(cand.code.as_bytes()), cand.code.len());
     let mut best = cand;
+    let mut size_fallback_taken = false;
 
     if ran_generic_edits
+        && allow_dm_guard
         && let Some(ref b_chain) = base_chain
     {
         let t_dm = Instant::now();
@@ -311,43 +391,67 @@ fn finish_from_parsed<'a>(
             // size-expanding speed passes like deforest/inline/loop_unswitch/specialize on
             // large browser SPA chunks), try the size-monotone pass subset (`OptimizePreset::Size`)
             // before reverting all the way to `const_fold_sites = 0`!
-            if options.target.optimize != OptimizePreset::Size {
-                let mut size_target = options.target;
-                size_target.optimize = OptimizePreset::Size;
-                let size_opts = CompileOptions {
-                    target: size_target,
-                    ..*options
-                };
-                let mut size_chain = b_chain.clone();
-                let size_alloc = Allocator::default();
-                let size_parsed =
-                    Parser::new(&size_alloc, code, SourceType::mjs()).parse();
-                if size_parsed.diagnostics.is_empty()
-                    && let Ok((size_cand, _, size_ran)) = finish_from_parsed_inner(
-                        &size_alloc,
-                        size_parsed.program,
-                        code,
-                        initial_code,
-                        &mut size_chain,
-                        &size_opts,
-                        parsed_input_map,
-                    )
-                    && size_ran
-                {
-                    let size_cost = (gzip_size(size_cand.code.as_bytes()), size_cand.code.len());
-                    // Require a clear gzip improvement (>= 0.1%, capped at 1 KiB) over `best_cost`
-                    // so minor miniz_oxide vs zlib level-9 variance on multi-MB chunks cannot flip
-                    // a tie into a net gzip regression.
-                    let min_gain = (best_cost.0 / 1000).clamp(1, 1024);
-                    if size_cost.0 + min_gain <= best_cost.0 {
-                        best_cost = size_cost;
-                        *chain = size_chain;
-                        best = FinishOutput {
-                            const_fold_ms: best.const_fold_ms + size_cand.const_fold_ms,
-                            ..size_cand
-                        };
-                    }
+            if options.target.optimize != OptimizePreset::Size
+                && let Some((size_cand, size_chain)) =
+                    try_size_candidate(code, initial_code, b_chain, options, parsed_input_map)
+            {
+                let size_cost = (gzip_size(size_cand.code.as_bytes()), size_cand.code.len());
+                // Require a clear gzip improvement (>= 0.1%, capped at 1 KiB) over `best_cost`
+                // so minor miniz_oxide vs zlib level-9 variance on multi-MB chunks cannot flip
+                // a tie into a net gzip regression.
+                let min_gain = (best_cost.0 / 1000).clamp(1, 1024);
+                if size_cost.0 + min_gain <= best_cost.0 {
+                    best_cost = size_cost;
+                    *chain = size_chain;
+                    best = FinishOutput {
+                        const_fold_ms: best.const_fold_ms + size_cand.const_fold_ms,
+                        ..size_cand
+                    };
+                    size_fallback_taken = true;
                 }
+            }
+        }
+    }
+
+    if ran_generic_edits
+        && let Some(ref b_chain) = base_chain
+    {
+        // Raw-size guard: gzip hides code growth, but parse/compile time and code-space RSS
+        // follow raw bytes. When the full preset inflated the bundle by more than 5% over its
+        // input, take the size-monotone subset if it is smaller in raw bytes and no worse in gzip.
+        if !size_fallback_taken
+            && options.target.optimize != OptimizePreset::Size
+            && best.const_fold_sites > 0
+            && code.len() >= RAW_GROWTH_GUARD_MIN_BYTES
+            && best.code.len() > code.len() + code.len() / 20
+            && let Some((size_cand, size_chain)) =
+                try_size_candidate(code, initial_code, b_chain, options, parsed_input_map)
+        {
+            let size_cost = (gzip_size(size_cand.code.as_bytes()), size_cand.code.len());
+            if size_cost.1 < best_cost.1 && size_cost.0 <= best_cost.0 {
+                best_cost = size_cost;
+                *chain = size_chain;
+                best = FinishOutput {
+                    const_fold_ms: best.const_fold_ms + size_cand.const_fold_ms,
+                    ..size_cand
+                };
+            }
+        }
+        // Still inflated: the generic passes cost more bytes than they save here, so keep the
+        // minify-only output when it is smaller in raw bytes and no worse in gzip.
+        if options.target.optimize != OptimizePreset::Size
+            && code.len() >= RAW_GROWTH_GUARD_MIN_BYTES
+            && best.code.len() > code.len() + code.len() / 20
+            && let Some(mo) =
+                minify_only_candidate(code, initial_code, b_chain, options, parsed_input_map)
+        {
+            let mo_cost = (gzip_size(mo.code.as_bytes()), mo.code.len());
+            if mo_cost.1 < best_cost.1 && mo_cost.0 <= best_cost.0 {
+                *chain = b_chain.clone();
+                best = FinishOutput {
+                    const_fold_ms: best.const_fold_ms,
+                    ..mo
+                };
             }
         }
     }
